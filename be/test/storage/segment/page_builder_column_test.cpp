@@ -63,6 +63,8 @@
 #include "storage/segment/plain_page.h"
 #include "storage/segment/rle_page.h"
 #include "storage/storage_layout.h"
+#include "testutil/datetime_ut_util.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -343,9 +345,7 @@ ColumnPtr int32_column(size_t n) {
 ColumnPtr date_column(size_t n) {
     auto column = ColumnDate::create();
     for (size_t i = 0; i < n; ++i) {
-        VecDateTimeValue value;
-        EXPECT_TRUE(value.from_date_int64(20200101 + static_cast<int64_t>(i % 28)));
-        column->insert_value(value);
+        column->insert_value(make_date_v1(2020, 1, 1 + static_cast<int>(i % 28)));
     }
     return column;
 }
@@ -353,9 +353,7 @@ ColumnPtr date_column(size_t n) {
 ColumnPtr datetime_column(size_t n) {
     auto column = ColumnDateTime::create();
     for (size_t i = 0; i < n; ++i) {
-        VecDateTimeValue value;
-        EXPECT_TRUE(value.from_date_int64(20200101000000 + static_cast<int64_t>(i % 59)));
-        column->insert_value(value);
+        column->insert_value(make_datetime_v1(2020, 1, 1, 0, 0, static_cast<int>(i % 59)));
     }
     return column;
 }
@@ -394,10 +392,11 @@ void expect_batch_rejected_before_writing(ColumnWriter& writer, const IColumn& i
 
 } // namespace
 
-TEST(PageBuilderColumnTest, StringWriterValidatesOnlySelectedNonNullRows) {
-    const auto saved_limit = config::string_type_length_soft_limit_bytes;
+DORIS_TEST_CONFIG(PageBuilderColumnTest, StringWriterValidatesOnlySelectedNonNullRows) {
     config::string_type_length_soft_limit_bytes = 8;
-    Defer restore {[&] { config::string_type_length_soft_limit_bytes = saved_limit; }};
+}
+
+TEST(PageBuilderColumnTest, StringWriterValidatesOnlySelectedNonNullRows) {
     auto strings = ColumnString::create();
     for (const std::string value :
          {"too long to store", "ok", "ignored NULL payload", "tail", "too long to store"}) {

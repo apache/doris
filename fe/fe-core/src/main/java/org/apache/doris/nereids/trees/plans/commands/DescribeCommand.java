@@ -40,6 +40,8 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.proc.IndexSchemaProcNode;
 import org.apache.doris.common.proc.ProcNodeInterface;
 import org.apache.doris.common.proc.ProcService;
+import org.apache.doris.common.proc.RemoteIndexSchemaProcDir;
+import org.apache.doris.common.proc.RemoteIndexSchemaProcNode;
 import org.apache.doris.common.proc.TableProcDir;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogIf;
@@ -91,23 +93,22 @@ public class DescribeCommand extends ShowCommand {
 
     private PartitionNamesInfo partitionNames;
 
-    private TableValuedFunctionRefInfo tableValuedFunctionRefInfo;
-    private boolean isTableValuedFunction;
+    private final TvfDefinition tvfDefinition;
 
-    private List<List<String>> rows = new LinkedList<List<String>>();
+    private record TvfDefinition(String name, String alias, Map<String, String> params) {
+    }
 
     public DescribeCommand(TableNameInfo dbTableName, boolean isAllTables, PartitionNamesInfo partitionNames) {
         super(PlanType.DESCRIBE);
         this.dbTableName = dbTableName;
         this.isAllTables = isAllTables;
         this.partitionNames = partitionNames;
+        this.tvfDefinition = null;
     }
 
-    public DescribeCommand(TableValuedFunctionRefInfo tableValuedFunctionRefInfo) {
+    public DescribeCommand(String tvfName, String alias, Map<String, String> params) {
         super(PlanType.DESCRIBE);
-        this.tableValuedFunctionRefInfo = tableValuedFunctionRefInfo;
-        this.isTableValuedFunction = true;
-        this.isAllTables = false;
+        this.tvfDefinition = new TvfDefinition(tvfName, alias, params);
     }
 
     /**
@@ -195,6 +196,8 @@ public class DescribeCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        List<List<String>> rows = new LinkedList<>();
+        TableValuedFunctionRefInfo tvfRef = null;
         if (dbTableName != null) {
             dbTableName.analyze(ctx.getNameSpaceContext());
             CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
@@ -232,15 +235,18 @@ public class DescribeCommand extends ShowCommand {
                         return new ShowResultSet(getMetaData(), rows);
                     }
 
-                    isTableValuedFunction = true;
-                    tableValuedFunctionRefInfo = sysTableDescribe.getTvfRef();
+                    tvfRef = sysTableDescribe.getTvfRef();
                 }
             }
         }
 
-        if (!isAllTables && isTableValuedFunction) {
-            validateTableValuedFunction(ctx, tableValuedFunctionRefInfo.getTableFunction().getTableName());
-            List<Column> columns = tableValuedFunctionRefInfo.getTableFunction().getTableColumns();
+        if (tvfDefinition != null) {
+            tvfRef = new TableValuedFunctionRefInfo(
+                    tvfDefinition.name(), tvfDefinition.alias(), tvfDefinition.params());
+        }
+        if (!isAllTables && tvfRef != null) {
+            validateTableValuedFunction(ctx, tvfRef.getTableFunction().getTableName());
+            List<Column> columns = tvfRef.getTableFunction().getTableColumns();
             for (Column column : columns) {
                 List<String> row = Arrays.asList(
                         column.getName(),
@@ -276,6 +282,7 @@ public class DescribeCommand extends ShowCommand {
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
         DatabaseIf db = catalog.getDbOrAnalysisException(dbTableName.getDb());
         TableIf table = db.getTableOrDdlException(dbTableName.getTbl());
+        RemoteIndexSchemaProcNode remoteSchema = null;
         table.readLock();
         try {
             if (!isAllTables) {
@@ -306,7 +313,13 @@ public class DescribeCommand extends ShowCommand {
                 if (node == null) {
                     throw new AnalysisException("Describe table[" + dbTableName.getTbl() + "] failed");
                 }
-                rows.addAll(getResultRows(node));
+                if (node instanceof RemoteIndexSchemaProcDir) {
+                    remoteSchema = ((RemoteIndexSchemaProcDir) node).snapshot();
+                } else if (node instanceof RemoteIndexSchemaProcNode) {
+                    remoteSchema = (RemoteIndexSchemaProcNode) node;
+                } else {
+                    rows.addAll(getResultRows(node));
+                }
             } else {
                 Util.prohibitExternalCatalog(dbTableName.getCtl(), this.getClass().getSimpleName() + " ALL");
                 if (table instanceof OlapTable) {
@@ -418,6 +431,10 @@ public class DescribeCommand extends ShowCommand {
             table.readUnlock();
         }
 
+        // Read the captured tablet schema without holding the table lock across the BE RPC.
+        if (remoteSchema != null) {
+            rows.addAll(getResultRows(remoteSchema));
+        }
         return new ShowResultSet(getMetaData(), rows);
     }
 

@@ -47,3 +47,18 @@ production code with a stricter bar than the code they guard.
 - Performance envelope: the combined configure gate is ~1s today; keep any
   addition within a low single-digit second budget, with zero build
   dependency (no compiler, no compile_commands.json).
+
+## BE unit test runner
+
+`run-be-ut.sh --run -j N` hands the tests to `run-be-ut-parallel.py`. Keep
+its contract: compared with one process running the same tests, it changes
+nothing about which tests pass, fail, crash or time out; whole suites are
+the unit of scheduling, so `SetUpTestSuite` state stays in one process; and
+every worker has its own working directory, `DORIS_HOME` and `TMPDIR`.
+
+- Do not add retries, serial or solo lists, or other per-test special
+  cases. A test that would need one has a defect to fix instead
+  (`be/test/AGENTS.md`).
+- A change to the runner, or to how `run-be-ut.sh` configures, prepares or
+  launches the tests, updates and runs the matching self-test:
+  `tests/test-run-be-ut-parallel.sh` or `tests/test-run-be-ut-configure.sh`.

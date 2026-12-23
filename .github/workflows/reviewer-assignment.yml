@@ -35,7 +35,7 @@ jobs:
       # Comment events use trusted default-branch code. Never check out the PR head.
       - name: Checkout trusted routing tools
         timeout-minutes: 2
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -264,7 +264,7 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reviewer-assignment-usage
           path: ${{ runner.temp }}/reviewer-assignment-metrics/usage.json
@@ -344,7 +344,7 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reviewer-assignment-diagnostics-select-${{ github.run_attempt }}
           path: ${{ runner.temp }}/reviewer-assignment-diagnostics/
@@ -353,7 +353,7 @@ jobs:
 
       - name: Publish the validated assignment plan
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reviewer-assignment-plan
           path: |
@@ -374,7 +374,7 @@ jobs:
     steps:
       - name: Checkout trusted assignment helper
         timeout-minutes: 2
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -383,7 +383,7 @@ jobs:
 
       - name: Download the validated assignment plan
         timeout-minutes: 2
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reviewer-assignment-plan
           path: ${{ runner.temp }}/reviewer-assignment-plan
@@ -401,7 +401,7 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reviewer-assignment-diagnostics-assign-${{ github.run_attempt }}
           path: ${{ runner.temp }}/reviewer-assignment-diagnostics/github/*.json

@@ -18,16 +18,20 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <string>
 #include <vector>
 
 #include "common/config.h"
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
+#include "load/group_commit/group_commit_mgr.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -75,7 +79,7 @@ void WalManagerTest::_prepare() {
     }
 }
 void WalManagerTest::init() {
-    config::group_commit_wal_max_disk_limit = "100M";
+    test::set_config(config::group_commit_wal_max_disk_limit, "100M");
     _prepare();
     WARN_IF_ERROR(io::global_local_filesystem()->create_directory(
                           _wal_dir + "/" + std::to_string(_db_id) + "/" + std::to_string(_tb_id)),
@@ -105,14 +109,242 @@ void WalManagerTest::init() {
     std::filesystem::copy(src, dst);
 }
 
+namespace wal_manager_test {
+class ScopedSyncPointProcessing {
+public:
+    ScopedSyncPointProcessing() : _sp(SyncPoint::get_instance()), _was_enabled(_sp->get_enable()) {
+        _sp->enable_processing();
+    }
+    ~ScopedSyncPointProcessing() {
+        if (!_was_enabled) {
+            _sp->disable_processing();
+        }
+    }
+    SyncPoint* operator->() const { return _sp; }
+
+private:
+    SyncPoint* _sp;
+    bool _was_enabled;
+};
+} // namespace wal_manager_test
+
+DORIS_TEST_CONFIG(WalManagerTest, DefaultWalRootSyncStopsAtStorePath) {
+    config::group_commit_wal_sync_before_ack = true;
+}
+
+TEST_F(WalManagerTest, DefaultWalRootSyncStopsAtStorePath) {
+    const auto store = std::filesystem::canonical(_wal_dir);
+    const auto root = store / "wal";
+    WalManager mgr(_env, "");
+    mgr._wal_dirs = {root.string()};
+
+    wal_manager_test::ScopedSyncPointProcessing sp;
+    std::vector<io::Path> synced;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                synced.push_back(try_any_cast<io::Path>(args[0]));
+                *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+            },
+            &guard);
+
+    ASSERT_TRUE(mgr._init_wal_dirs().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {store}));
+    EXPECT_TRUE(std::filesystem::is_directory(root / "tmp"));
+
+    // Once created, subsequent startups do not resync the pre-existing parent directory.
+    synced.clear();
+    ASSERT_TRUE(mgr._init_wal_dirs().ok());
+    EXPECT_TRUE(synced.empty());
+}
+
+DORIS_TEST_CONFIG(WalManagerTest, PersistNestedWalRootBeforeUse) {
+    config::group_commit_wal_sync_before_ack = true;
+}
+
+TEST_F(WalManagerTest, PersistNestedWalRootBeforeUse) {
+    const auto base = std::filesystem::canonical(_wal_dir);
+    const auto parent = base / "nested";
+    const auto root = parent / "wal";
+    auto* mgr = _env->wal_mgr();
+    mgr->_wal_dirs = {root.string()};
+
+    std::vector<io::Path> synced;
+    io::Path fail_at = base;
+    wal_manager_test::ScopedSyncPointProcessing sp;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                auto dir = try_any_cast<io::Path>(args[0]);
+                synced.push_back(dir);
+                auto st = dir == fail_at ? Status::IOError("directory sync failed") : Status::OK();
+                *try_any_cast_ret<Status>(args) = {st, true};
+            },
+            &guard);
+
+    ASSERT_FALSE(mgr->_init_wal_dirs().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {base}));
+    EXPECT_TRUE(std::filesystem::is_directory(parent));
+    EXPECT_FALSE(std::filesystem::exists(root));
+
+    synced.clear();
+    fail_at = parent;
+    ASSERT_FALSE(mgr->_init_wal_dirs().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {parent}));
+    EXPECT_TRUE(std::filesystem::is_directory(root));
+    EXPECT_FALSE(std::filesystem::exists(root / "tmp"));
+
+    synced.clear();
+    fail_at.clear();
+    mgr->_wal_dirs = {(root / ".").string()};
+    ASSERT_TRUE(mgr->_init_wal_dirs().ok());
+    EXPECT_TRUE(synced.empty());
+    EXPECT_TRUE(std::filesystem::is_directory(root / "tmp"));
+}
+
+DORIS_TEST_CONFIG(WalManagerTest, SyncDirectoryEntriesAtCreation) {
+    config::group_commit_wal_sync_before_ack = true;
+}
+
+TEST_F(WalManagerTest, SyncDirectoryEntriesAtCreation) {
+    const io::Path root = _wal_dir;
+    const auto db = root / "31";
+    const auto table = db / "47";
+    std::vector<io::Path> synced;
+    io::Path fail_at = db;
+    wal_manager_test::ScopedSyncPointProcessing sp;
+    std::mutex lock;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                std::lock_guard callback_lock(lock);
+                auto dir = try_any_cast<io::Path>(args[0]);
+                synced.push_back(dir);
+                if (dir == fail_at) {
+                    *try_any_cast_ret<Status>(args) = {Status::IOError("directory sync failed"),
+                                                       true};
+                }
+            },
+            &guard);
+
+    auto create = [&](int64_t id) -> Status {
+        std::string label = "sync_at_creation";
+        LoadBlockQueue queue(UniqueId(), label, id, 0, 1, std::make_shared<std::atomic_size_t>(0),
+                             false, 1000, 1024);
+        std::vector<TSlotDescriptor> slots;
+        RETURN_IF_ERROR(queue.create_wal(31, 47, id, label, _env->wal_mgr(), slots, 0));
+        RETURN_IF_ERROR(queue._v_wal_writer->sync());
+        RETURN_IF_ERROR(queue._v_wal_writer->sync());
+        return queue.close_wal();
+    };
+    // mkdir succeeded but syncing the table entry failed. Retry must sync root and db again.
+    EXPECT_FALSE(create(800).ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {root, db}));
+    fail_at = table;
+    synced.clear();
+    EXPECT_FALSE(create(800).ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {root, db, table}));
+    EXPECT_TRUE(std::filesystem::is_empty(table));
+    std::string wal_path;
+    EXPECT_FALSE(_env->wal_mgr()->get_wal_path(800, wal_path).ok());
+    EXPECT_EQ(0, _env->wal_mgr()->get_wal_queue_size(47));
+
+    // Recreate the empty table directory under concurrent creators. Both must persist
+    // root/db/table entries at creation (plus LocalFileWriter::close() syncing table).
+    ASSERT_TRUE(std::filesystem::remove(table));
+    synced.clear();
+    fail_at.clear();
+    auto first = std::async(std::launch::async, create, 801);
+    auto second = std::async(std::launch::async, create, 802);
+    EXPECT_TRUE(first.get().ok());
+    EXPECT_TRUE(second.get().ok());
+    EXPECT_EQ(2, std::count(synced.begin(), synced.end(), root));
+    EXPECT_EQ(2, std::count(synced.begin(), synced.end(), db));
+    EXPECT_EQ(4, std::count(synced.begin(), synced.end(), table));
+}
+
+DORIS_TEST_CONFIG(WalManagerTest, DisabledWalSyncSkipsDirectorySyncAtCreation) {
+    config::group_commit_wal_sync_before_ack = false;
+}
+
+TEST_F(WalManagerTest, DisabledWalSyncSkipsDirectorySyncAtCreation) {
+    const auto store = std::filesystem::canonical(_wal_dir);
+    const auto root = store / "wal_disabled";
+    WalManager init_mgr(_env, "");
+    init_mgr._wal_dirs = {root.string()};
+
+    std::vector<io::Path> synced;
+    wal_manager_test::ScopedSyncPointProcessing sp;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                synced.push_back(try_any_cast<io::Path>(args[0]));
+                *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+            },
+            &guard);
+
+    ASSERT_TRUE(init_mgr._init_wal_dirs().ok());
+    EXPECT_TRUE(synced.empty());
+    EXPECT_TRUE(std::filesystem::is_directory(root / "tmp"));
+
+    std::string label = "disabled_create";
+    LoadBlockQueue queue(UniqueId(), label, 803, 0, 1, std::make_shared<std::atomic_size_t>(0),
+                         false, 1000, 1024);
+    std::vector<TSlotDescriptor> slots;
+    ASSERT_TRUE(queue.create_wal(32, 48, 803, label, _env->wal_mgr(), slots, 0).ok());
+    EXPECT_TRUE(synced.empty());
+    EXPECT_TRUE(queue.close_wal().ok());
+}
+
+DORIS_TEST_CONFIG(WalManagerTest, PreExistingWalRootUnderSearchOnlyParent) {
+    config::group_commit_wal_sync_before_ack = true;
+}
+
+TEST_F(WalManagerTest, PreExistingWalRootUnderSearchOnlyParent) {
+    const auto base = std::filesystem::canonical(_wal_dir);
+    const auto preexisting_root = base / "preexisting_wal";
+    const auto doris_dir = base / "doris";
+    const auto new_root = doris_dir / "wal";
+    ASSERT_TRUE(std::filesystem::create_directories(preexisting_root));
+    ASSERT_TRUE(std::filesystem::create_directories(doris_dir));
+
+    wal_manager_test::ScopedSyncPointProcessing sp;
+    std::vector<io::Path> synced;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                const auto dir = try_any_cast<io::Path>(args[0]);
+                synced.push_back(dir);
+                if (dir == base) {
+                    *try_any_cast_ret<Status>(args) = {
+                            Status::Error<ErrorCode::PERMISSION_DENIED>("permission denied"), true};
+                    return;
+                }
+                *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+            },
+            &guard);
+
+    // Neither a pre-existing WAL root nor a newly created WAL dir under a pre-existing
+    // subdirectory should touch an external search-only (0711) ancestor directory.
+    WalManager preexisting_mgr(_env, preexisting_root.string());
+    ASSERT_TRUE(preexisting_mgr._init_wal_dirs().ok());
+    EXPECT_TRUE(synced.empty());
+
+    WalManager nested_mgr(_env, new_root.string());
+    ASSERT_TRUE(nested_mgr._init_wal_dirs().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {doris_dir}));
+    EXPECT_TRUE(std::filesystem::is_directory(new_root / "tmp"));
+}
+
 TEST_F(WalManagerTest, TestLastReplayWalFailedReason) {
-    const auto origin_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("WalTable.replay_wals.stop");
-    Defer defer([origin_enable_debug_points]() {
-        DebugPoints::instance()->remove("WalTable.replay_wals.stop");
-        config::enable_debug_points = origin_enable_debug_points;
-    });
+    Defer defer([]() { DebugPoints::instance()->remove("WalTable.replay_wals.stop"); });
 
     const int64_t wal_id = 789;
     const std::string label = "test_last_replay_failed_reason";
@@ -141,81 +373,81 @@ TEST_F(WalManagerTest, TestDynamicWalSpaceLimt) {
     size_t wal_limit_bytes;
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "0%";
+    test::set_config(config::group_commit_wal_max_disk_limit, "0%");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 0);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "5%";
+    test::set_config(config::group_commit_wal_max_disk_limit, "5%");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     wal_limit_bytes = size_t(available_bytes * 0.05);
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, wal_limit_bytes);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "50%";
+    test::set_config(config::group_commit_wal_max_disk_limit, "50%");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     wal_limit_bytes = size_t(available_bytes * 0.5);
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, wal_limit_bytes);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "200%";
+    test::set_config(config::group_commit_wal_max_disk_limit, "200%");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     wal_limit_bytes = available_bytes * 2;
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, wal_limit_bytes);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "-10%";
+    test::set_config(config::group_commit_wal_max_disk_limit, "-10%");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::InternalError(""));
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, available_bytes);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "0";
+    test::set_config(config::group_commit_wal_max_disk_limit, "0");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 0);
 
     // 1M
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "1048576";
+    test::set_config(config::group_commit_wal_max_disk_limit, "1048576");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 1048576);
 
     // 1G
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "1073741824";
+    test::set_config(config::group_commit_wal_max_disk_limit, "1073741824");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 1073741824);
 
     // 100G
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "107374182400";
+    test::set_config(config::group_commit_wal_max_disk_limit, "107374182400");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 107374182400);
 
     // 1M
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "1M";
+    test::set_config(config::group_commit_wal_max_disk_limit, "1M");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 1048576);
 
     // 1G
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "1G";
+    test::set_config(config::group_commit_wal_max_disk_limit, "1G");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 1073741824);
 
     // 100G
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "100G";
+    test::set_config(config::group_commit_wal_max_disk_limit, "100G");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 107374182400);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "-1024";
+    test::set_config(config::group_commit_wal_max_disk_limit, "-1024");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::InternalError(""));
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, available_bytes);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "-1M";
+    test::set_config(config::group_commit_wal_max_disk_limit, "-1M");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::InternalError(""));
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, available_bytes);
 }

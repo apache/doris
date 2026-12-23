@@ -300,6 +300,14 @@ enum TRuntimeFilterMode {
   GLOBAL = 3
 }
 
+// How a VARIANT column shreds its paths. It only changes what variant_max_subcolumns_count == 0
+// means: V1 materializes every dynamic path, V2 none and keeps them in the sparse column.
+// Mirrors VariantSerializeTypePB in olap_file.proto.
+enum TVariantSerializeType {
+  V1 = 0,
+  V2 = 1
+}
+
 struct TColumnType {
   1: required TPrimitiveType type
   // Only set if type == CHAR_ARRAY
@@ -442,6 +450,8 @@ struct TFunction {
   17: optional TDictFunction dict_function
   18: optional string runtime_version
   19: optional string function_code
+  20: optional i32 pool_size = 3
+  21: optional i64 auto_suspend = 14400 // idle timeout in seconds; -1 disables suspension
 
   // New FE sends true for Python functions; absent fields preserve the legacy DATETIME mapping.
   // Keep this field id reserved after removing the compatibility option.

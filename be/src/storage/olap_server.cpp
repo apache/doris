@@ -57,6 +57,7 @@
 #include "io/fs/file_writer.h" // IWYU pragma: keep
 #include "io/fs/path.h"
 #include "load/memtable/memtable_flush_executor.h"
+#include "runtime/exec_env.h"
 #include "runtime/memory/cache_manager.h"
 #include "runtime/memory/global_memory_arbitrator.h"
 #include "service/backend_options.h"
@@ -730,10 +731,13 @@ void StorageEngine::_compaction_tasks_producer_callback() {
                 std::unique_lock<std::mutex> lock(_compaction_producer_sleep_mutex);
                 _wakeup_producer_flag = 0;
                 // It is necessary to wake up the thread on timeout to prevent deadlock
-                // in case of no running compaction task.
+                // in case of no running compaction task. Shutdown can also arrive before
+                // this wait starts, so observe the stop latch in the predicate.
                 _compaction_producer_sleep_cv.wait_for(
-                        lock, std::chrono::milliseconds(2000),
-                        [this] { return _wakeup_producer_flag == 1; });
+                        lock, std::chrono::milliseconds(2000), [this] {
+                            return _wakeup_producer_flag == 1 ||
+                                   _stop_background_threads_latch.count() == 0;
+                        });
                 continue;
             }
 
@@ -1352,6 +1356,8 @@ void StorageEngine::_cooldown_tasks_producer_callback() {
     // until it has done uploaded
     int64_t skip_failed_interval = interval * 10;
     do {
+        // Cooldown meta writes that failed since the last round are retried here, once a round.
+        ExecEnv::GetInstance()->write_cooldown_meta_executors()->resubmit_failed(*_tablet_manager);
         // these tables are ordered by priority desc
         std::vector<TabletSharedPtr> tablets;
         std::vector<RowsetSharedPtr> rowsets;

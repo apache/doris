@@ -204,7 +204,7 @@ suite("test_bm25_score", "p0") {
     if (!isCloudMode()) {
         try {
             sql "DROP TABLE IF EXISTS t1"
-            sql """ create table t1(a int, b int, v variant) DISTRIBUTED BY HASH(a) buckets 1 PROPERTIES ("replication_allocation" = "tag.location.default: 1"); """
+            sql """ create table t1(a int, b int, v variant<PROPERTIES("variant_enable_doc_mode" = "false", "variant_max_subcolumns_count" = "2048", "variant_doc_materialization_min_rows" = "0")>) DISTRIBUTED BY HASH(a) buckets 1 PROPERTIES ("replication_allocation" = "tag.location.default: 1"); """
             sql """ insert into t1 values(2, 2, ${variantV2Function}('{"key": "abc hhh"}')); """
 
             sql """ sync """

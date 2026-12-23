@@ -45,6 +45,8 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/segment/segment_index_file_cache_loader.h"
 #include "storage/storage_engine.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/threadpool.h"
 #include "util/time.h"
 
@@ -101,44 +103,22 @@ struct S3WriteCounters {
 
 class CloudFileCacheWriteIndexOnlyConfigTest : public testing::Test {
 protected:
-    void SetUp() override {
-        _origin_index_only = config::enable_file_cache_write_index_file_only;
-        _origin_enable_file_cache = config::enable_file_cache;
-        _origin_cloud_unique_id = config::cloud_unique_id;
-    }
-
     void TearDown() override {
         auto sp = SyncPoint::get_instance();
         sp->disable_processing();
         sp->clear_all_call_backs();
         sp->clear_trace();
-
-        config::enable_file_cache_write_index_file_only = _origin_index_only;
-        config::enable_file_cache = _origin_enable_file_cache;
-        config::cloud_unique_id = _origin_cloud_unique_id;
     }
 
 private:
-    bool _origin_index_only = false;
-    bool _origin_enable_file_cache = false;
-    std::string _origin_cloud_unique_id;
 };
 
 class CloudFileCacheWriteIndexOnlyTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
-        _origin_index_only = config::enable_file_cache_write_index_file_only;
-        _origin_enable_file_cache = config::enable_file_cache;
-        _origin_enable_flush_file_cache_async = config::enable_flush_file_cache_async;
-        _origin_cloud_unique_id = config::cloud_unique_id;
-        _origin_enable_packed_file = config::enable_packed_file;
-
-        config::enable_file_cache_write_index_file_only = true;
-        config::enable_file_cache = true;
-        config::enable_flush_file_cache_async = false;
-        config::cloud_unique_id = "cloud_file_cache_write_index_only_e2e";
-        config::enable_packed_file = false;
-
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(std::string(kTestDir)).ok());
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(std::string(kTestDir)).ok());
 
@@ -162,7 +142,7 @@ protected:
         paths.emplace_back(std::string(kTmpDir), -1);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         if (ExecEnv::GetInstance()->obj_storage_upload_thread_pool() == nullptr) {
             std::unique_ptr<ThreadPool> pool;
@@ -206,18 +186,12 @@ protected:
         if (_created_upload_pool) {
             ExecEnv::GetInstance()->_obj_storage_upload_thread_pool.reset();
         }
-        ExecEnv::GetInstance()->set_tmp_file_dir(nullptr);
+        _tmp_file_dirs_scope.restore();
 
         _owned_file_cache_factory.reset();
         ExecEnv::GetInstance()->_file_cache_factory = _origin_file_cache_factory;
 
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(std::string(kTestDir)).ok());
-
-        config::enable_file_cache_write_index_file_only = _origin_index_only;
-        config::enable_file_cache = _origin_enable_file_cache;
-        config::enable_flush_file_cache_async = _origin_enable_flush_file_cache_async;
-        config::cloud_unique_id = _origin_cloud_unique_id;
-        config::enable_packed_file = _origin_enable_packed_file;
     }
 
     TabletSchemaSPtr create_schema(bool with_inverted_index = false,
@@ -493,17 +467,23 @@ protected:
     std::unique_ptr<io::FileCacheFactory> _owned_file_cache_factory;
     bool _created_upload_pool = false;
 
-    bool _origin_index_only = false;
-    bool _origin_enable_file_cache = false;
-    bool _origin_enable_flush_file_cache_async = false;
-    std::string _origin_cloud_unique_id;
-    bool _origin_enable_packed_file = false;
     int64_t _next_rowset_id = 20000;
 };
 
-TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, FileWriterOptionsKeepLegacyWhenIndexOnlyDisabled) {
-    config::enable_file_cache_write_index_file_only = false;
+DORIS_TEST_SUITE_CONFIG(CloudFileCacheWriteIndexOnlyTest) {
+    config::enable_file_cache_write_index_file_only = true;
+    config::enable_file_cache = true;
+    config::enable_flush_file_cache_async = false;
+    config::cloud_unique_id = "cloud_file_cache_write_index_only_e2e";
+    config::enable_packed_file = false;
+}
 
+DORIS_TEST_CONFIG(CloudFileCacheWriteIndexOnlyConfigTest,
+                  FileWriterOptionsKeepLegacyWhenIndexOnlyDisabled) {
+    config::enable_file_cache_write_index_file_only = false;
+}
+
+TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, FileWriterOptionsKeepLegacyWhenIndexOnlyDisabled) {
     RowsetWriterContext context;
     context.write_file_cache = false;
     context.approximate_bytes_to_write = 12345;
@@ -519,9 +499,12 @@ TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, FileWriterOptionsKeepLegacyWhenIn
     EXPECT_EQ(index_opts.approximate_bytes_to_write, 12345);
 }
 
-TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, IndexOnlyOptionsSplitSegmentAndInvertedIndexFiles) {
+DORIS_TEST_CONFIG(CloudFileCacheWriteIndexOnlyConfigTest,
+                  IndexOnlyOptionsSplitSegmentAndInvertedIndexFiles) {
     config::enable_file_cache_write_index_file_only = true;
+}
 
+TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, IndexOnlyOptionsSplitSegmentAndInvertedIndexFiles) {
     RowsetWriterContext context;
     context.write_file_cache = false;
     context.approximate_bytes_to_write = 12345;
@@ -537,10 +520,13 @@ TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, IndexOnlyOptionsSplitSegmentAndIn
     EXPECT_EQ(index_opts.approximate_bytes_to_write, 0);
 }
 
+DORIS_TEST_CONFIG(CloudFileCacheWriteIndexOnlyConfigTest,
+                  IndexOnlyIgnoresRequestWriteFileCacheForSegmentData) {
+    config::enable_file_cache_write_index_file_only = true;
+}
+
 TEST_F(CloudFileCacheWriteIndexOnlyConfigTest,
        IndexOnlyIgnoresRequestWriteFileCacheForSegmentData) {
-    config::enable_file_cache_write_index_file_only = true;
-
     RowsetWriterContext context;
     context.write_file_cache = true;
     context.approximate_bytes_to_write = 12345;
@@ -554,10 +540,13 @@ TEST_F(CloudFileCacheWriteIndexOnlyConfigTest,
     EXPECT_FALSE(index_opts.allow_adaptive_file_cache_write);
 }
 
-TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, SegmentIndexFileCacheLoaderSkipsWhenConfigDisabled) {
+DORIS_TEST_CONFIG(CloudFileCacheWriteIndexOnlyConfigTest,
+                  SegmentIndexFileCacheLoaderSkipsWhenConfigDisabled) {
     config::enable_file_cache = false;
     config::enable_file_cache_write_index_file_only = true;
+}
 
+TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, SegmentIndexFileCacheLoaderSkipsWhenConfigDisabled) {
     segment_v2::SegmentIndexFileCacheLoadContext context;
     context.range = {.offset = 1, .size = 1};
     context.segment_file_size = 2;
@@ -566,12 +555,15 @@ TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, SegmentIndexFileCacheLoaderSkipsW
                         .ok());
 }
 
-TEST_F(CloudFileCacheWriteIndexOnlyConfigTest,
-       SegmentIndexFileCacheLoaderSkipsEmptyRangeBeforeOpenFile) {
+DORIS_TEST_CONFIG(CloudFileCacheWriteIndexOnlyConfigTest,
+                  SegmentIndexFileCacheLoaderSkipsEmptyRangeBeforeOpenFile) {
     config::enable_file_cache = true;
     config::enable_file_cache_write_index_file_only = true;
     config::cloud_unique_id = "cloud_file_cache_empty_range_ut";
+}
 
+TEST_F(CloudFileCacheWriteIndexOnlyConfigTest,
+       SegmentIndexFileCacheLoaderSkipsEmptyRangeBeforeOpenFile) {
     ObjStorageResourceConfig s3_conf {
             .bucket = "fake_s3_bucket",
             .prefix = "cloud_file_cache_empty_range_ut",

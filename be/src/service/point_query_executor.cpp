@@ -36,7 +36,10 @@
 #include "common/consts.h"
 #include "common/status.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/primitive_type.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "core/data_type_serde/olap_string.h"
+#include "core/field.h"
 #include "exec/sink/writer/vmysql_result_writer.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -97,6 +100,9 @@ static void get_missing_and_include_cids(const TabletSchema& schema,
         missing_cids.insert(slot->col_unique_id());
     }
     // insert delete sign column id
+    // Point queries only run on merge-on-write unique key tables, whose tablet schema always has
+    // the hidden delete sign column.
+    DORIS_CHECK_GE(schema.delete_sign_idx(), 0);
     missing_cids.insert(schema.columns()[schema.delete_sign_idx()]->unique_id());
     if (target_rs_column_id == -1) {
         // no row store columns
@@ -169,7 +175,6 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
     RETURN_IF_ERROR(VExpr::open(_output_exprs_ctxs, _runtime_state.get()));
     _create_timestamp = butil::gettimeofday_ms();
     _data_type_serdes = create_data_type_serdes(tuple_desc()->slots());
-    _col_default_values.resize(tuple_desc()->slots().size());
     bool has_delete_sign = false;
     for (int i = 0; i < tuple_desc()->slots().size(); ++i) {
         auto* slot = tuple_desc()->slots()[i];
@@ -177,7 +182,6 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
             has_delete_sign = true;
         }
         _col_uid_to_idx[slot->col_unique_id()] = i;
-        _col_default_values[i] = slot->col_default_value();
     }
 
     // Get the output slot descriptors
@@ -188,6 +192,7 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
 
     // get the delete sign idx in block
     if (has_delete_sign) {
+        DORIS_CHECK_GE(schema.delete_sign_idx(), 0);
         _delete_sign_idx = _col_uid_to_idx[schema.columns()[schema.delete_sign_idx()]->unique_id()];
     }
 
@@ -197,7 +202,52 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
     }
     get_missing_and_include_cids(schema, output_slot_descs, _row_store_column_ids,
                                  _missing_col_uids, _include_col_uids);
+    // An empty include set means JSONB decodes every slot only for full-row storage.
+    // Otherwise, e.g. tuple [k, v, delete_sign] with row-store columns [v, z, w], k is
+    // read by neither storage path even though the two collections have the same size.
+    for (size_t i = 0; i < tuple_desc()->slots().size(); ++i) {
+        int uid = tuple_desc()->slots()[i]->col_unique_id();
+        if (has_full_row_store() || _include_col_uids.contains(uid)) {
+            _row_store_slot_indices.push_back(i);
+        } else if (!_missing_col_uids.contains(uid)) {
+            _unmaterialized_slot_indices.push_back(i);
+        }
+    }
 
+    return Status::OK();
+}
+
+Status Reusable::append_row_store(const Slice& row, MutableColumns& columns) const {
+    const size_t old_size = columns.front()->size();
+    const auto filled = DORIS_TRY(JsonbSerializeUtil::append_present_columns(
+            _data_type_serdes, row.data, row.size, _col_uid_to_idx, columns, _include_col_uids));
+    if (filled == _row_store_slot_indices.size()) {
+        return Status::OK();
+    }
+
+    // A light schema change can leave a UID absent from older rows. A stored NULL
+    // already advanced the column and must never be replaced by a schema default.
+    const auto& slots = tuple_desc()->slots();
+    for (size_t pos : _row_store_slot_indices) {
+        auto& column = *columns[pos];
+        if (column.size() != old_size) {
+            DCHECK_EQ(column.size(), old_size + 1);
+            continue;
+        }
+        const auto* slot = slots[pos];
+        const auto& value = slot->col_default_value();
+        if (!value.has_value()) {
+            column.insert_default();
+        } else if (const auto type = slot->col_type(); is_string_type(type)) {
+            // Copy the literal directly from the descriptor into the result. For example,
+            // DEFAULT '"abc"' includes both quotes, even when the column is nullable.
+            const auto text = normalize_olap_string(type, *value);
+            column.insert_data(text.data, text.size);
+        } else {
+            StringRef text(*value);
+            RETURN_IF_ERROR(_data_type_serdes[pos]->default_from_string(text, column));
+        }
+    }
     return Status::OK();
 }
 
@@ -514,9 +564,12 @@ Status PointQueryExecutor::_lookup_row_key() {
     io_ctx.file_cache_stats = &_profile_metrics.read_stats.file_cache_stats;
     io_ctx.remote_scan_cache_write_limiter = _remote_scan_cache_write_limiter.get();
     std::vector<std::unique_ptr<SegmentCacheHandle>> segment_caches(specified_rowsets.size());
+    // A cached partial row (e.g. only v) has no row location for reading k or the delete sign.
+    const bool use_row_cache =
+            !config::disable_storage_row_cache && _reusable->has_full_row_store();
     for (size_t i = 0; i < _row_read_ctxs.size(); ++i) {
         RowLocation location;
-        if (!config::disable_storage_row_cache) {
+        if (use_row_cache) {
             RowCache::CacheHandle cache_handle;
             auto hit_cache = RowCache::instance()->lookup(
                     {_tablet->tablet_id(), _row_read_ctxs[i]._primary_key}, &cache_handle);
@@ -555,12 +608,8 @@ Status PointQueryExecutor::_lookup_row_data() {
         MutableColumns& result_columns = result_columns_guard.mutable_columns();
         for (size_t i = 0; i < _row_read_ctxs.size(); ++i) {
             if (_row_read_ctxs[i]._cached_row_data.valid()) {
-                RETURN_IF_ERROR(JsonbSerializeUtil::jsonb_to_columns(
-                        _reusable->get_data_type_serdes(),
-                        _row_read_ctxs[i]._cached_row_data.data().data,
-                        _row_read_ctxs[i]._cached_row_data.data().size,
-                        _reusable->get_col_uid_to_idx(), result_columns,
-                        _reusable->get_col_default_values(), _reusable->include_col_uids()));
+                RETURN_IF_ERROR(_reusable->append_row_store(
+                        _row_read_ctxs[i]._cached_row_data.data(), result_columns));
                 continue;
             }
             if (!_row_read_ctxs[i]._row_location.has_value()) {
@@ -569,7 +618,9 @@ Status PointQueryExecutor::_lookup_row_data() {
             std::string value;
             // fill block by row store
             if (_reusable->rs_column_uid() != -1) {
-                bool use_row_cache = !config::disable_storage_row_cache;
+                // Match the lookup guard: partial payloads cannot satisfy column-store reads.
+                const bool use_row_cache =
+                        !config::disable_storage_row_cache && _reusable->has_full_row_store();
                 io::IOContext io_ctx;
                 io_ctx.reader_type = ReaderType::READER_QUERY;
                 io_ctx.file_cache_stats = &_profile_metrics.read_stats.file_cache_stats;
@@ -578,11 +629,7 @@ Status PointQueryExecutor::_lookup_row_data() {
                         _row_read_ctxs[i]._primary_key, _row_read_ctxs[i]._row_location.value(),
                         _row_read_ctxs[i]._segment, *(_row_read_ctxs[i]._rowset_ptr),
                         _profile_metrics.read_stats, value, use_row_cache, &io_ctx));
-                // serialize value to block, currently only jsonb row format
-                RETURN_IF_ERROR(JsonbSerializeUtil::jsonb_to_columns(
-                        _reusable->get_data_type_serdes(), value.data(), value.size(),
-                        _reusable->get_col_uid_to_idx(), result_columns,
-                        _reusable->get_col_default_values(), _reusable->include_col_uids()));
+                RETURN_IF_ERROR(_reusable->append_row_store(Slice(value), result_columns));
             }
             if (!_reusable->missing_col_uids().empty()) {
                 if (!_reusable->runtime_state()->enable_short_circuit_query_access_column_store()) {
@@ -651,19 +698,10 @@ Status PointQueryExecutor::_lookup_row_data() {
                             read_column, slot, row_ids, column, storage_read_options, iter));
                 }
             }
-        }
-        if (result_columns.size() > _reusable->include_col_uids().size()) {
-            // Padding rows for some columns that no need to output to mysql client
-            // eg. SELECT k1,v1,v2 FROM TABLE WHERE k1 = 1, k1 is not in output slots, tuple as bellow
-            // TupleDescriptor{id=1, tbl=table_with_column_group}
-            // SlotDescriptor{id=8, col=v1, colUniqueId=1 ...}
-            // SlotDescriptor{id=9, col=v2, colUniqueId=2 ...}
-            // thus missing in include_col_uids and missing_col_uids
-            for (auto& column : result_columns) {
-                int padding_rows = _row_hits - cast_set<int>(column->size());
-                if (padding_rows > 0) {
-                    column->insert_many_defaults(padding_rows);
-                }
+            // Keep every tuple slot aligned before the next key: JSONB decoding uses the
+            // first column's size as the number of rows already materialized.
+            for (size_t pos : _reusable->unmaterialized_slot_indices()) {
+                result_columns[pos]->insert_default();
             }
         }
     }

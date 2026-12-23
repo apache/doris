@@ -67,6 +67,8 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -76,17 +78,11 @@ static const uint32_t MAX_PATH_LEN = 1024;
 static StorageEngine* engine_ref = nullptr;
 
 class OrderedDataCompactionTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
-        _saved_enable_ordered_data_compaction = config::enable_ordered_data_compaction;
-        _saved_ordered_data_compaction_min_segment_size =
-                config::ordered_data_compaction_min_segment_size;
-        _saved_segments_key_bounds_truncation_threshold =
-                config::segments_key_bounds_truncation_threshold;
-        config::enable_ordered_data_compaction = true;
-        config::ordered_data_compaction_min_segment_size = 10;
-        config::segments_key_bounds_truncation_threshold = -1;
-
         char buffer[MAX_PATH_LEN];
         EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
         absolute_dir = std::string(buffer) + kTestDir;
@@ -105,7 +101,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         st = tmp_file_dirs->init();
         EXPECT_TRUE(st.ok()) << st.to_json();
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         doris::EngineOptions options;
         auto engine = std::make_unique<StorageEngine>(options);
@@ -120,16 +116,7 @@ protected:
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
         // Otherwise the relaxed minimum segment size leaks into every later suite and sends its
         // compactions down the ordered link-file path instead of a real merge.
-        config::enable_ordered_data_compaction = _saved_enable_ordered_data_compaction;
-        config::ordered_data_compaction_min_segment_size =
-                _saved_ordered_data_compaction_min_segment_size;
-        config::segments_key_bounds_truncation_threshold =
-                _saved_segments_key_bounds_truncation_threshold;
     }
-
-    bool _saved_enable_ordered_data_compaction = true;
-    int32_t _saved_ordered_data_compaction_min_segment_size = 0;
-    int32_t _saved_segments_key_bounds_truncation_threshold = 0;
 
     TabletSchemaSPtr create_schema(KeysType keys_type = DUP_KEYS, bool with_version_column = false,
                                    bool with_commit_tso_column = false,
@@ -310,9 +297,7 @@ protected:
                                       uint32_t max_rows_per_segment,
                                       RowsetWriterContext* rowset_writer_context) {
         static int64_t inc_id = 1000;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        rowset_writer_context->rowset_id = rowset_id;
+        rowset_writer_context->rowset_id = engine_ref->next_rowset_id();
         rowset_writer_context->rowset_type = BETA_ROWSET;
         rowset_writer_context->data_dir = _data_dir.get();
         rowset_writer_context->rowset_state = VISIBLE;
@@ -549,6 +534,12 @@ private:
     std::string absolute_dir;
     std::unique_ptr<DataDir> _data_dir;
 };
+
+DORIS_TEST_SUITE_CONFIG(OrderedDataCompactionTest) {
+    config::enable_ordered_data_compaction = true;
+    config::ordered_data_compaction_min_segment_size = 10;
+    config::segments_key_bounds_truncation_threshold = -1;
+}
 
 TEST_F(OrderedDataCompactionTest, RowTtlRequiresRowMergeForOrderedInputs) {
     TabletSchemaPB schema_pb;

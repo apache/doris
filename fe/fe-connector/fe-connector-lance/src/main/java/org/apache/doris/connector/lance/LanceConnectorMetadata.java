@@ -24,6 +24,8 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
+import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.NamedColumnHandle;
@@ -102,9 +104,11 @@ final class LanceConnectorMetadata implements ConnectorMetadata, ConnectorSearch
             INDEX_ENTRIES.getName() + " is not supported for Lance REST catalogs";
 
     private final LanceCatalogClient client;
+    private final LanceDdl ddl;
 
     LanceConnectorMetadata(LanceCatalogClient client) {
         this.client = client;
+        this.ddl = new LanceDdl(client);
     }
 
     /**
@@ -144,6 +148,89 @@ final class LanceConnectorMetadata implements ConnectorMetadata, ConnectorSearch
 
     private static ConnectorColumn notNullColumn(String name, String type) {
         return new ConnectorColumn(name, ConnectorType.of(type), null, false, null);
+    }
+
+    @Override
+    public String getTableComment(ConnectorSession session, String database, String table) {
+        LanceTableMetadata current = client.loadTableMetadata(database, table, LanceRefSelector.latest(),
+                LanceMetadataMetrics.forTable(session, database, table));
+        return tableProperties(database, table, current).getOrDefault("comment", "");
+    }
+
+    @Override
+    public Optional<String> renderShowCreateTableDdl(ConnectorSession session, ConnectorTableHandle handle) {
+        LanceTableHandle table = ((LanceTableHandle) handle).unpinned();
+        LanceTableMetadata current = client.loadTableMetadata(table.getDbName(), table.getTableName(),
+                LanceRefSelector.latest(), LanceMetadataMetrics.forTable(session, table.getDbName(),
+                        table.getTableName()));
+        return Optional.of(LanceShowCreate.render(table.getDbName(), table.getTableName(),
+                LanceTypeMapping.toColumns(current.getSchema()),
+                tableProperties(table.getDbName(), table.getTableName(), current)));
+    }
+
+    private Map<String, String> tableProperties(String database, String table, LanceTableMetadata metadata) {
+        Map<String, String> properties = new HashMap<>();
+        if (!client.isRest()) {
+            metadata.getSchema().getCustomMetadata().forEach((key, value) -> {
+                if (key.startsWith(LanceWriteSchema.TABLE_PROPERTY_PREFIX)) {
+                    properties.put(key.substring(LanceWriteSchema.TABLE_PROPERTY_PREFIX.length()), value);
+                }
+            });
+        }
+        properties.putAll(client.tableProperties(database, table));
+        return properties;
+    }
+
+    @Override
+    public void createDatabase(ConnectorSession session, String name, Map<String, String> properties) {
+        ddl.createDatabase(name, properties);
+    }
+
+    @Override
+    public void dropDatabase(ConnectorSession session, String name, boolean ifExists, boolean force) {
+        ddl.dropDatabase(name, ifExists, force);
+    }
+
+    @Override
+    public void createTable(ConnectorSession session, ConnectorCreateTableRequest request) {
+        ddl.createTable(request);
+    }
+
+    @Override
+    public void dropTable(ConnectorSession session, ConnectorTableHandle table) {
+        ddl.dropTable((LanceTableHandle) table);
+    }
+
+    @Override
+    public void renameTable(ConnectorSession session, ConnectorTableHandle table, String name) {
+        ddl.renameTable((LanceTableHandle) table, name);
+    }
+
+    @Override
+    public void addColumn(ConnectorSession session, ConnectorTableHandle table, ConnectorColumn column,
+            ConnectorColumnPosition position) {
+        ddl.addColumns(session, (LanceTableHandle) table, Collections.singletonList(column), position);
+    }
+
+    @Override
+    public void addColumns(ConnectorSession session, ConnectorTableHandle table, List<ConnectorColumn> columns) {
+        ddl.addColumns(session, (LanceTableHandle) table, columns, null);
+    }
+
+    @Override
+    public void dropColumn(ConnectorSession session, ConnectorTableHandle table, String name) {
+        ddl.dropColumn(session, (LanceTableHandle) table, name);
+    }
+
+    @Override
+    public void renameColumn(ConnectorSession session, ConnectorTableHandle table, String oldName, String newName) {
+        ddl.renameColumn(session, (LanceTableHandle) table, oldName, newName);
+    }
+
+    @Override
+    public void modifyColumn(ConnectorSession session, ConnectorTableHandle table, ConnectorColumn column,
+            ConnectorColumnPosition position) {
+        ddl.modifyColumn(session, (LanceTableHandle) table, column, position);
     }
 
     // ========= ConnectorSchemaOps =========
@@ -271,6 +358,11 @@ final class LanceConnectorMetadata implements ConnectorMetadata, ConnectorSearch
             ConnectorSearchRequest request) {
         LanceSearchArguments arguments = LanceSearchArguments.parse(request);
         LanceTableHandle lanceTable = (LanceTableHandle) table;
+        if (arguments.getTimeTravel().isPresent()) {
+            // Resolve before binding the search column: a historical version may have another schema or field ID.
+            lanceTable = pinned(lanceTable, resolveTimeTravel(session, lanceTable,
+                    arguments.getTimeTravel().get()).get());
+        }
         LanceTableMetadata metadata = metadata(session, lanceTable);
         LanceTableHandle pinned = lanceTable.withVersion(metadata.getVersion());
         LanceSearchArguments.Bound search = arguments.bind(metadata.getSchema());

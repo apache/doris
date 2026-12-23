@@ -81,18 +81,16 @@ public:
 
     std::unique_ptr<Block> get_block();
 
-    const DataTypeSerDeSPtrs& get_data_type_serdes() const { return _data_type_serdes; }
+    Status append_row_store(const Slice& row, MutableColumns& columns) const;
 
     const std::unordered_map<uint32_t, uint32_t>& get_col_uid_to_idx() const {
         return _col_uid_to_idx;
     }
 
-    const std::vector<std::string>& get_col_default_values() const { return _col_default_values; }
-
     // do not touch block after returned
     void return_block(std::unique_ptr<Block>& block);
 
-    TupleDescriptor* tuple_desc() { return _desc_tbl->get_tuple_descriptor(0); }
+    TupleDescriptor* tuple_desc() const { return _desc_tbl->get_tuple_descriptor(0); }
 
     const VExprContextSPtrs& output_exprs() { return _output_exprs_ctxs; }
 
@@ -101,6 +99,14 @@ public:
     const std::unordered_set<int32_t> missing_col_uids() const { return _missing_col_uids; }
 
     const std::unordered_set<int32_t> include_col_uids() const { return _include_col_uids; }
+
+    bool has_full_row_store() const {
+        return _row_store_column_ids != -1 && _include_col_uids.empty();
+    }
+
+    const std::vector<size_t>& unmaterialized_slot_indices() const {
+        return _unmaterialized_slot_indices;
+    }
 
     RuntimeState* runtime_state() { return _runtime_state.get(); }
 
@@ -118,13 +124,15 @@ private:
     int64_t _create_timestamp = 0;
     DataTypeSerDeSPtrs _data_type_serdes;
     std::unordered_map<uint32_t, uint32_t> _col_uid_to_idx;
-    std::vector<std::string> _col_default_values;
+    std::vector<size_t> _row_store_slot_indices;
     // picked rowstore(column group) column unique id
     int32_t _row_store_column_ids = -1;
     // some column is missing in rowstore(column group), we need to fill them with column store values
     std::unordered_set<int32_t> _missing_col_uids;
     // included cids in rowstore(column group)
     std::unordered_set<int32_t> _include_col_uids;
+    // Scan tuple slots read by neither row storage nor column storage.
+    std::vector<size_t> _unmaterialized_slot_indices;
     // delete sign idx in block
     int32_t _delete_sign_idx = -1;
 };

@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 
 import org.junit.jupiter.api.Assertions;
@@ -69,7 +70,7 @@ public class HiveConnectorMetadataTableHandleDivertTest {
 
     // getTableHandle routes BY TYPE (the two by-TYPE suppliers), NEVER via the by-handle owner resolver — so wire
     // the owner resolver to fail loud if anything reaches for it.
-    private static final Function<ConnectorTableHandle, SiblingOwner> OWNER_RESOLVER_UNUSED = handle -> {
+    private static final Function<ConnectorTableHandle, SiblingConnector> OWNER_RESOLVER_UNUSED = handle -> {
         throw new AssertionError("getTableHandle must divert BY TYPE, never via the by-handle owner resolver");
     };
 
@@ -185,7 +186,7 @@ public class HiveConnectorMetadataTableHandleDivertTest {
     public void missingTableReturnsEmptyWithoutConsultingSibling() {
         HiveConnectorMetadata md = new HiveConnectorMetadata(
                 new FakeHmsClient(icebergTable(), false), HiveTestProperties.minimal(), new FakeConnectorContext(),
-                () -> icebergSibling, () -> hudiSibling, OWNER_RESOLVER_UNUSED);
+                this::siblingFor, OWNER_RESOLVER_UNUSED);
 
         Assertions.assertFalse(md.getTableHandle(session, "db", "t").isPresent(),
                 "a non-existent table short-circuits to empty before any format detection or divert");
@@ -221,7 +222,15 @@ public class HiveConnectorMetadataTableHandleDivertTest {
         // getTableHandle diverts iceberg/hudi BY TYPE (the two by-TYPE suppliers); the by-handle owner resolver is
         // never used on this path, so it fails loud if anything reaches for it.
         return new HiveConnectorMetadata(new FakeHmsClient(tableInfo, true), HiveTestProperties.minimal(),
-                new FakeConnectorContext(), () -> icebergSibling, () -> hudiSibling, OWNER_RESOLVER_UNUSED);
+                new FakeConnectorContext(), this::siblingFor, OWNER_RESOLVER_UNUSED);
+    }
+
+    private SiblingConnector siblingFor(HiveTableType type) {
+        return switch (type) {
+            case ICEBERG -> new SiblingConnector("iceberg", icebergSibling);
+            case HUDI -> new SiblingConnector("hudi", hudiSibling);
+            default -> throw new AssertionError(type);
+        };
     }
 
     private static HmsTableInfo hiveTable(String inputFormat) {
@@ -245,6 +254,11 @@ public class HiveConnectorMetadataTableHandleDivertTest {
 
         RecordingSibling(ConnectorTableHandle handle) {
             this.metadata = new RecordingSiblingMetadata(handle);
+        }
+
+        @Override
+        public boolean ownsHandle(ConnectorTableHandle handle) {
+            return handle == metadata.returnHandle;
         }
 
         @Override
@@ -272,7 +286,7 @@ public class HiveConnectorMetadataTableHandleDivertTest {
     }
 
     /** Minimal {@link HmsClient} double serving one prebuilt table; the rest fail loud. */
-    private static final class FakeHmsClient implements HmsClient {
+    static final class FakeHmsClient implements HmsClient {
         private final HmsTableInfo table;
         private final boolean exists;
 

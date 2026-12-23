@@ -30,9 +30,13 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ScanNodePropertiesResult;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
+import org.apache.doris.thrift.TBlobReadProvider;
+import org.apache.doris.thrift.TBlobReadResource;
 import org.apache.doris.thrift.TExternalSearchRequest;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TLanceBlobResource;
 import org.apache.doris.thrift.TLanceScanParams;
+import org.apache.doris.thrift.TVectorApproxMode;
 
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -53,6 +57,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -95,6 +101,8 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
     /** Connector-private node-property keys: from {@link #getScanNodePropertiesResult} to the params and EXPLAIN. */
     static final String PROP_STORAGE_OPTION_PREFIX = "lance.storage_option.";
     static final String PROP_CATALOG_TYPE = "lance.catalog_type";
+    static final String PROP_DATASET_URI = "lance.dataset_uri";
+    static final String PROP_BLOB_COLUMN_PREFIX = "lance.blob_column.";
     static final String PROP_VERSION = "lance.version";
     /** Whether the namespace, not the dataset's {@code _versions/}, decides the table's versions. */
     static final String PROP_MANAGED_VERSIONING = "lance.managed_versioning";
@@ -168,7 +176,16 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
     private List<ConnectorScanRange> planRanges(ConnectorSession session, ConnectorScanRequest request,
             ConnectorTableHandle handle, LanceTableMetadata metadata, LanceMetadataMetrics metrics) {
         if (handle instanceof LanceSearchTableHandle) {
-            return planSearch(session, (LanceSearchTableHandle) handle, metadata, metrics).ranges();
+            LanceSearchTableHandle search = (LanceSearchTableHandle) handle;
+            if (search.getRequest().isSetVectorSearchOptions()
+                    && search.getRequest().getVectorSearchOptions().isSetApproxMode()
+                    && search.getRequest().getVectorSearchOptions().getApproxMode() != TVectorApproxMode.NORMAL
+                    && !request.allBackendsSupport("lance-approx-mode")) {
+                // Old readers ignore the optional wire field. FAST/ACCURATE would then run as NORMAL
+                // on part of a rolling-upgrade cluster and mix different candidate policies.
+                throw new DorisConnectorException("Lance approx_mode requires all candidate backends to support it");
+            }
+            return planSearch(session, search, metadata, metrics).ranges();
         }
         List<ConnectorExpression> conjuncts = LancePredicateConverter.conjuncts(request.getFilter());
         // Any filter, pushed or not, makes the version's row count larger than the result.
@@ -209,6 +226,18 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
             props.put(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS, ADDITIONAL_TYPES_SEMANTICS);
         }
         props.put(PROP_CATALOG_TYPE, source.catalogType());
+        props.put(PROP_DATASET_URI, metadata.getDatasetUri());
+        Set<String> projected = new HashSet<>();
+        for (String column : readColumns) {
+            projected.add(column.toLowerCase(Locale.ROOT));
+        }
+        for (Field field : metadata.getSchema().getFields()) {
+            if (projected.contains(field.getName().toLowerCase(Locale.ROOT))
+                    && LanceTypeMapping.isBlob(field)) {
+                metadata.validateBlobStorage();
+                props.put(PROP_BLOB_COLUMN_PREFIX + field.getName(), field.getName());
+            }
+        }
         props.put(PROP_VERSION, String.valueOf(metadata.getVersion()));
         props.put(PROP_MANAGED_VERSIONING, String.valueOf(metadata.isManagedVersioning()));
         metadata.getBranch().ifPresent(branch -> props.put(PROP_BRANCH, branch));
@@ -247,10 +276,15 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
         }
         String substraitFilter = nodeProperties.get(PROP_SUBSTRAIT_FILTER);
         String searchRequest = nodeProperties.get(PROP_SEARCH_REQUEST);
-        if (storageOptions.isEmpty() && substraitFilter == null && searchRequest == null) {
-            return;
-        }
         TLanceScanParams lanceScanParams = new TLanceScanParams();
+        lanceScanParams.setDatasetUri(nodeProperties.get(PROP_DATASET_URI));
+        lanceScanParams.setVersion(Long.parseLong(nodeProperties.get(PROP_VERSION)));
+        Set<String> blobColumns = new TreeSet<>();
+        for (Map.Entry<String, String> entry : nodeProperties.entrySet()) {
+            if (entry.getKey().startsWith(PROP_BLOB_COLUMN_PREFIX)) {
+                blobColumns.add(entry.getValue());
+            }
+        }
         if (!storageOptions.isEmpty()) {
             lanceScanParams.setLanceStorageOptions(storageOptions);
         }
@@ -260,7 +294,15 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
         if (searchRequest != null) {
             lanceScanParams.setExternalSearchRequest(decodeSearchRequest(searchRequest));
         }
+        params.unsetBlobReadResources();
         params.setLanceScanParams(lanceScanParams);
+        for (String column : blobColumns) {
+            TLanceBlobResource lanceBlobResource = new TLanceBlobResource()
+                    .setDatasetUri(lanceScanParams.getDatasetUri()).setVersion(lanceScanParams.getVersion())
+                    .setColumnName(column).setStorageOptions(new TreeMap<>(storageOptions));
+            params.putToBlobReadResources(column, new TBlobReadResource()
+                    .setProvider(TBlobReadProvider.LANCE).setLanceResource(lanceBlobResource));
+        }
     }
 
     /**
@@ -269,17 +311,19 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
      */
     @Override
     public void appendExplainInfo(StringBuilder output, String prefix, Map<String, String> nodeProperties) {
-        if (LanceSearchPlan.isSearch(nodeProperties)) {
-            LanceSearchPlan.appendExplain(output, prefix, nodeProperties, nodeProperties.get(PROP_VERSION));
-            return;
-        }
         output.append(prefix).append("lanceCatalogType=").append(nodeProperties.get(PROP_CATALOG_TYPE))
                 .append("\n");
-        output.append(prefix).append("lanceVersion=").append(nodeProperties.get(PROP_VERSION)).append("\n");
+        if (!LanceSearchPlan.isSearch(nodeProperties)) {
+            output.append(prefix).append("lanceVersion=").append(nodeProperties.get(PROP_VERSION)).append("\n");
+        }
         output.append(prefix).append("lanceManagedVersioning=").append(nodeProperties.get(PROP_MANAGED_VERSIONING))
                 .append("\n");
         if (nodeProperties.containsKey(PROP_BRANCH)) {
             output.append(prefix).append("lanceBranch=").append(nodeProperties.get(PROP_BRANCH)).append("\n");
+        }
+        if (LanceSearchPlan.isSearch(nodeProperties)) {
+            LanceSearchPlan.appendExplain(output, prefix, nodeProperties, nodeProperties.get(PROP_VERSION));
+            return;
         }
         output.append(prefix).append("lanceFragments=").append(nodeProperties.get(PROP_FRAGMENTS)).append("\n");
         LanceScanPlan.appendExplain(output, prefix, nodeProperties);

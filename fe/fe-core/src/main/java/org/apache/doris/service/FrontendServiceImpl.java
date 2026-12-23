@@ -111,6 +111,7 @@ import org.apache.doris.load.routineload.RoutineLoadManager;
 import org.apache.doris.master.MasterImpl;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.AuthenticationProtocol;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanNodeAndHash;
 import org.apache.doris.nereids.trees.plans.commands.RestoreCommand;
@@ -1154,6 +1155,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     @Override
     public TFetchSplitBatchResult fetchSplitBatch(TFetchSplitBatchRequest request) throws TException {
         TFetchSplitBatchResult result = new TFetchSplitBatchResult();
+        // Source ids restart from zero with the FE. An old query must not drain a new query's
+        // same-numbered source after reconnecting; absent/zero UUIDs preserve legacy callers.
+        if (request.isSetFeProcessUuid() && request.getFeProcessUuid() != 0
+                && request.getFeProcessUuid() != exeEnv.getProcessUUID()) {
+            result.status = new TStatus(TStatusCode.NOT_FOUND);
+            result.status.addToErrorMsgs("Split source belongs to a different frontend process");
+            return result;
+        }
         SplitSource splitSource =
                 Env.getCurrentEnv().getSplitSourceManager().getSplitSource(request.getSplitSourceId());
         if (splitSource == null) {
@@ -1489,6 +1498,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         if (certDecision.shouldSkipPasswordVerification()
                 && !Env.getCurrentEnv().getAuth().isAuthenticationBound(certDecision.getUserIdentity())) {
+            Env.getCurrentEnv().getAuth().checkBootstrapAuthentication(
+                    certDecision.getUserIdentity(), clientIp, AuthenticationProtocol.OTHER);
             return certDecision.getUserIdentity();
         }
 
@@ -6268,8 +6279,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             + "fallback to currentBeId={}, tableId={}, queryId={}",
                     partition.getId(), currentBeId, tableId, queryId);
         }
-        if (LOG.isInfoEnabled()) {
-            LOG.info("Adaptive random bucket replanning partition={}, currentBeId={}, tableId={}, queryId={}, "
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("Adaptive random bucket replanning partition={}, currentBeId={}, tableId={}, queryId={}, "
                             + "sinkBackendIds={}, sinkInstanceNum={}",
                     partition.getId(), currentBeId, tableId, queryId, sinkContext.sinkBackendIds,
                     sinkContext.sinkInstanceNum);
@@ -6289,8 +6300,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         if (partitionAssignments != null && partitionAssignments.containsKey(partition.getId())) {
             OlapTableSink.AdaptiveBucketAssignment assignment = partitionAssignments.get(partition.getId());
-            if (LOG.isInfoEnabled()) {
-                LOG.info("Adaptive random bucket replan result partition={}, currentBeId={}, tableId={}, "
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Adaptive random bucket replan result partition={}, currentBeId={}, tableId={}, "
                                 + "bucketBeId={}, loadTabletIdx={}, localBucketSeqs={}",
                         partition.getId(), currentBeId, tableId, assignment.getBucketBeId(),
                         assignment.getLoadTabletIdx(), assignment.getLocalBucketSeqs());

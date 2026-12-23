@@ -38,6 +38,7 @@
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
 #include "storage/segment/virtual_column_iterator.h"
+#include "testutil/test_config.h"
 
 namespace doris::segment_v2 {
 
@@ -77,7 +78,7 @@ protected:
         runtime.is_ann_range_search = true;
         runtime.dim = 4;
         runtime.metric_type = AnnIndexMetric::L2;
-        runtime.user_params.ann_index_candidate_rows_percent_threshold = 0;
+        runtime.user_params.ann_index_max_distance_computations = 0;
         roaring::Roaring candidates;
         candidates.addRange(0, 10);
         const auto original_candidates = candidates;
@@ -115,7 +116,7 @@ protected:
         iter._ann_topn_runtime = std::make_shared<AnnTopNRuntime>(true, 5, order_ctx);
         iter._ann_topn_runtime->_src_column_idx = 0;
         iter._ann_topn_runtime->_metric_type = AnnIndexMetric::L2;
-        iter._ann_topn_runtime->_user_params.ann_index_candidate_rows_percent_threshold = 0;
+        iter._ann_topn_runtime->_user_params.ann_index_max_distance_computations = 0;
         // Model prepare()'s non-empty query so the test reaches index loading, not NULL fallback.
         iter._ann_topn_runtime->_query_array = ColumnFloat32::create(4, 0.0f);
 
@@ -131,6 +132,10 @@ protected:
     std::shared_ptr<MockIndexFileReader> _file_reader;
     std::shared_ptr<AnnIndexReader> _reader;
 };
+
+DORIS_TEST_SUITE_CONFIG(AnnIndexLoadTest) {
+    doris::declare_vector_search_test_config();
+}
 
 TEST_P(AnnIndexLoadTest, OpenStatusReachesIterator) {
     expect_open_failure();
@@ -290,9 +295,13 @@ TEST_F(AnnIndexLoadTest, SparseTopNRanksOnlyIndexedCandidates) {
                         });
                 auto reader = std::make_shared<AnnIndexReader>(&_meta, file_reader);
                 // Keep empty rows, delete only empty placeholders, or delete an indexed row too.
-                // Every case must use ANN even though the segment has 193 rows and <=64 vectors.
+                // ANN ranks only indexed vectors below the candidate count. At or above that
+                // count, scalar fallback must retain every surviving row, including empty ones.
                 for (int delete_mode : {0, 1, 2}) {
-                    for (int limit : {1, 1000}) {
+                    // The three deletion patterns leave 193, 64 and 192 candidates respectively.
+                    const int candidate_count =
+                            delete_mode == 1 ? 64 : (delete_mode == 2 ? 192 : 193);
+                    for (int limit : {1, 63, 64, 65, 191, 192, 193, 1000}) {
                         SCOPED_TRACE(fmt::format("delete_mode={} limit={}", delete_mode, limit));
                         auto schema = std::make_shared<TabletSchema>();
                         auto segment = std::make_shared<Segment>(0, RowsetId(), schema,
@@ -307,7 +316,7 @@ TEST_F(AnnIndexLoadTest, SparseTopNRanksOnlyIndexedCandidates) {
                         iter._index_iterators.resize(1);
                         iter._index_iterators[0] = std::make_unique<AnnIndexIterator>(reader);
                         iter._column_states.resize(1);
-                        iter._column_states[0].need_read_data = true;
+                        iter._column_states[0].need_read_data = false;
                         iter._column_iterators.resize(2);
                         auto distance_iter = std::make_unique<VirtualColumnIterator>();
                         auto* materialized = distance_iter.get();
@@ -322,6 +331,8 @@ TEST_F(AnnIndexLoadTest, SparseTopNRanksOnlyIndexedCandidates) {
                         } else if (delete_mode == 2) {
                             iter._row_bitmap.remove(l2 ? 1 : 190);
                         }
+                        const auto candidates = iter._row_bitmap;
+                        ASSERT_EQ(candidates.cardinality(), candidate_count);
                         VExprContextSPtr order_ctx;
                         ASSERT_TRUE(VExpr::create_expr_tree(
                                             read_from_json<TExpr>(_distance_function_call_thrift),
@@ -331,22 +342,34 @@ TEST_F(AnnIndexLoadTest, SparseTopNRanksOnlyIndexedCandidates) {
                         runtime->_src_column_idx = 0;
                         runtime->_dest_column_idx = 1;
                         runtime->_metric_type = l2 ? AnnIndexMetric::L2 : AnnIndexMetric::IP;
-                        runtime->_user_params.ann_index_candidate_rows_percent_threshold = 0;
+                        runtime->_user_params.ann_index_max_distance_computations = 0;
                         runtime->_user_params.hnsw_ef_search = 256;
                         auto query = ColumnFloat32::create(4, 0.0f);
                         query->get_data()[0] = l2 ? 0.0f : 1.0f;
                         runtime->_query_array = std::move(query);
                         iter._ann_topn_runtime = std::move(runtime);
 
+                        ASSERT_TRUE(iter._apply_ann_topn_predicate().ok());
+                        // For example, k=64 falls back after deleting empty placeholders, but
+                        // still uses ANN when all 193 rows remain. k=1000 always falls back.
+                        if (limit >= candidate_count) {
+                            EXPECT_EQ(stats.ann_fall_back_brute_force_cnt, 1);
+                            EXPECT_EQ(stats.ann_index_topn_search_cnt, 0);
+                            EXPECT_TRUE(iter._column_states[0].need_read_data);
+                            EXPECT_EQ(iter._row_bitmap, candidates);
+                            EXPECT_EQ(materialized->get_materialized_column()->size(), 0);
+                            EXPECT_TRUE(materialized->get_row_id_to_idx().empty());
+                            continue;
+                        }
+
                         roaring::Roaring expected;
                         for (int i = 0;
                              i < 64 && expected.cardinality() < static_cast<size_t>(limit); ++i) {
                             const auto row = static_cast<uint32_t>(3 * (l2 ? i : 63 - i) + 1);
-                            if (!all_empty && iter._row_bitmap.contains(row)) {
+                            if (!all_empty && candidates.contains(row)) {
                                 expected.add(row);
                             }
                         }
-                        ASSERT_TRUE(iter._apply_ann_topn_predicate().ok());
                         EXPECT_EQ(stats.ann_fall_back_brute_force_cnt, 0);
                         EXPECT_EQ(stats.ann_index_topn_search_cnt, 1);
                         EXPECT_FALSE(iter._column_states[0].need_read_data);

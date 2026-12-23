@@ -46,7 +46,7 @@ jobs:
             exit 1
           fi
 
-      - name: Select checks for the PR snapshot
+      - name: Select Clang Formatter for the PR snapshot
         id: paths
         env:
           GH_TOKEN: ${{ github.token }}
@@ -54,7 +54,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         shell: bash
         run: |
-          # The first compare page lists at most 300 files. At the limit, run both checks.
+          # The first compare page lists at most 300 files. At the limit, run Clang Formatter.
           files="$RUNNER_TEMP/code-style-files.json"
           if ! gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" \
               --jq '{merge_base: .merge_base_commit.sha, files: (.files | map({filename, previous_filename, status, sha}))}' > "$files" ||
@@ -62,11 +62,10 @@ jobs:
               .files | select(type == "array" and length < 300)
               | [.[] | .filename, (.previous_filename // empty)]
               | any(.[]; . == ".github/workflows/code-style.yml") as $workflow
-              | ($workflow or any(.[]; test("^(fe/|gensrc/(proto|thrift)/)"))) as $java
               | ($workflow or any(.[]; test("^(be|cloud)/(src|test)/"))) as $cpp
-              | "java=\($java)\ncpp=\($cpp)"' "$files"); then
-            echo "::warning::Changed paths unavailable or incomplete; running both style checks"
-            selection=$'java=true\ncpp=true'
+              | "cpp=\($cpp)"' "$files"); then
+            echo "::warning::Changed paths unavailable or incomplete; running Clang Formatter"
+            selection='cpp=true'
           fi
           printf '%s\n' "$selection" >> "$GITHUB_OUTPUT"
 
@@ -153,7 +152,7 @@ jobs:
 
       - name: Checkout source
         id: source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -168,7 +167,7 @@ jobs:
       - name: Checkout clang-format action
         id: clang-action
         if: "!cancelled() && steps.source.outcome == 'success' && steps.paths.outputs.cpp == 'true'"
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: DoozyX/clang-format-lint-action
           ref: c71d0bf4e21876ebec3e5647491186f8797fde31 # v0.18.2
@@ -178,7 +177,7 @@ jobs:
       - name: Set up Python for clang-format
         id: clang-python
         if: "!cancelled() && steps.clang-action.outcome == 'success'"
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.10'
 
@@ -189,18 +188,3 @@ jobs:
           source: 'be/src be/test cloud/src cloud/test'
           clangFormatVersion: 16
           inplace: false
-
-      - name: Set up JDK with Maven
-        id: jdk
-        # Report Java violations even if the C++ check failed on the same PR.
-        if: "!cancelled() && steps.source.outcome == 'success' && steps.paths.outputs.java == 'true'"
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: maven
-
-      - name: Run Java CheckStyle
-        if: "!cancelled() && steps.jdk.outcome == 'success'"
-        working-directory: fe
-        run: mvn clean checkstyle:check

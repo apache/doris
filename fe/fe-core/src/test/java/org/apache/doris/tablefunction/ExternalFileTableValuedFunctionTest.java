@@ -19,12 +19,16 @@ package org.apache.doris.tablefunction;
 
 import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.Resource;
+import org.apache.doris.catalog.ResourceMgr;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.FileFormatConstants;
@@ -34,10 +38,19 @@ import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.GlobListing;
 import org.apache.doris.filesystem.Location;
 import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.NotSupportedException;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.DescribeCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.proto.InternalService.PFetchTableSchemaResult;
 import org.apache.doris.proto.Types.PScalarType;
 import org.apache.doris.proto.Types.PStructField;
 import org.apache.doris.proto.Types.PTypeNode;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.thrift.TBrokerFileStatus;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TPrimitiveType;
@@ -47,16 +60,167 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 public class ExternalFileTableValuedFunctionTest {
+    @Test
+    public void testResourceUsageCheckedBeforeLoadingProperties() throws Exception {
+        String resourceName = "external_source";
+        Map<String, String> properties = Map.of("resource", resourceName);
+        Env env = Mockito.mock(Env.class);
+        ResourceMgr resourceMgr = Mockito.mock(ResourceMgr.class);
+        Resource resource = Mockito.mock(Resource.class);
+        AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+        ConnectContext ctx = Mockito.mock(ConnectContext.class);
+        Mockito.when(env.getAccessManager()).thenReturn(access);
+        Mockito.when(env.getResourceMgr()).thenReturn(resourceMgr);
+        Mockito.when(access.checkResourcePriv(ctx, resourceName, PrivPredicate.USAGE)).thenReturn(false, true, false);
+        Mockito.when(resourceMgr.getResource(resourceName)).thenReturn(resource);
+        Mockito.when(resource.getCopiedProperties()).thenReturn(new HashMap<>(Map.of("format", "parquet")));
+
+        try (MockedStatic<Env> envMock = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> contextMock = Mockito.mockStatic(ConnectContext.class)) {
+            envMock.when(Env::getCurrentEnv).thenReturn(env);
+            contextMock.when(ConnectContext::get).thenReturn(ctx);
+            String deniedMessage = ErrorCode.ERR_RESOURCE_ACCESS_DENIED_ERROR.formatErrorMsg(
+                    PrivPredicate.USAGE.getPrivs().toString(), resourceName);
+            org.apache.doris.nereids.exceptions.AnalysisException denied = Assertions.assertThrows(
+                    org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> new ListingTvf(null).parseCommonProperties(properties));
+            Assertions.assertEquals(deniedMessage, denied.getMessage());
+            Mockito.verifyNoInteractions(resourceMgr, resource);
+
+            ListingTvf tvf = new ListingTvf(null);
+            tvf.parseCommonProperties(properties);
+            Assertions.assertEquals(Optional.of(resourceName), tvf.resourceName);
+            Mockito.verify(resourceMgr).getResource(resourceName);
+            Mockito.verify(resource).getCopiedProperties();
+
+            Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> tvf.checkAuth(ctx));
+        }
+    }
+
+    @Test
+    public void testResourceUsageFollowsViewPrivilegeBoundary() throws Exception {
+        Map<String, String> properties = Map.of("resource", "view_source");
+        Env env = Mockito.mock(Env.class);
+        ResourceMgr resourceMgr = Mockito.mock(ResourceMgr.class);
+        Resource resource = Mockito.mock(Resource.class);
+        AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+        ConnectContext ctx = Mockito.mock(ConnectContext.class);
+        StatementContext statement = new StatementContext(0);
+        statement.enterExternalView("invoker_view");
+        Mockito.when(ctx.getStatementContext()).thenReturn(statement);
+        Mockito.when(env.getAccessManager()).thenReturn(access);
+        Mockito.when(env.getResourceMgr()).thenReturn(resourceMgr);
+        Mockito.when(resourceMgr.getResource("view_source")).thenReturn(resource);
+        Mockito.when(resource.getCopiedProperties()).thenReturn(new HashMap<>(Map.of("format", "parquet")));
+
+        try (MockedStatic<Env> envMock = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> contextMock = Mockito.mockStatic(ConnectContext.class)) {
+            envMock.when(Env::getCurrentEnv).thenReturn(env);
+            contextMock.when(ConnectContext::get).thenReturn(ctx);
+            boolean previous = statement.exchangeViewPrivilegeBoundary(true);
+            try {
+                new ListingTvf(null).parseCommonProperties(properties);
+            } finally {
+                statement.exchangeViewPrivilegeBoundary(previous);
+            }
+            Mockito.verifyNoInteractions(access);
+            Mockito.verify(resource).getCopiedProperties();
+
+            Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> new ListingTvf(null).parseCommonProperties(properties));
+            Mockito.verifyNoMoreInteractions(resource);
+        }
+    }
+
+    @Test
+    public void testDescribeResourceAuthorizationIsDeferredUntilExecution() {
+        Env env = Mockito.mock(Env.class);
+        AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+        ResourceMgr resourceMgr = Mockito.mock(ResourceMgr.class);
+        ConnectContext ctx = new ConnectContext();
+        ctx.getSessionVariable().setEnableSqlCache(false);
+        Mockito.when(env.getAccessManager()).thenReturn(access);
+        Mockito.when(env.getResourceMgr()).thenReturn(resourceMgr);
+
+        try (MockedStatic<Env> envMock = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> contextMock = Mockito.mockStatic(ConnectContext.class)) {
+            envMock.when(Env::getCurrentEnv).thenReturn(env);
+            contextMock.when(ConnectContext::get).thenReturn(ctx);
+            List<Pair<LogicalPlan, StatementContext>> statements = new NereidsParser()
+                    .parseMultiple("SELECT 1; DESC FUNCTION S3(\"resource\" = \"external_source\")");
+            Assertions.assertEquals(2, statements.size());
+            DescribeCommand describe = Assertions.assertInstanceOf(DescribeCommand.class, statements.get(1).first);
+            Mockito.verifyNoInteractions(access, resourceMgr);
+
+            Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> describe.doRun(ctx, null));
+            Mockito.verify(access).checkResourcePriv(ctx, "external_source", PrivPredicate.USAGE);
+            Mockito.verifyNoInteractions(resourceMgr);
+        }
+    }
+
+    @Test
+    public void testRepeatedDescribeReturnsOnlyTheCurrentSchema() throws Exception {
+        DescribeCommand describe = new DescribeCommand(S3TableValuedFunction.NAME, null, Map.of());
+        ConnectContext ctx = new ConnectContext();
+        try (MockedConstruction<S3TableValuedFunction> ignored = Mockito.mockConstruction(S3TableValuedFunction.class,
+                (tvf, construction) -> {
+                    Mockito.when(tvf.getTableName()).thenReturn(S3TableValuedFunction.NAME);
+                    Mockito.when(tvf.getTableColumns()).thenReturn(List.of(
+                            new Column("col_" + construction.getCount(), PrimitiveType.INT)));
+                })) {
+            ShowResultSet first = describe.doRun(ctx, null);
+            ShowResultSet second = describe.doRun(ctx, null);
+            Assertions.assertEquals(List.of("col_1"), Lists.transform(first.getResultRows(), row -> row.get(0)));
+            Assertions.assertEquals(List.of("col_2"), Lists.transform(second.getResultRows(), row -> row.get(0)));
+        }
+    }
+
+    @Test
+    public void testNamedResourceRequiresConnectionContext() {
+        try (MockedStatic<ConnectContext> contextMock = Mockito.mockStatic(ConnectContext.class);
+                MockedStatic<Env> envMock = Mockito.mockStatic(Env.class)) {
+            contextMock.when(ConnectContext::get).thenReturn(null);
+            Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> new ListingTvf(null).parseCommonProperties(Map.of("resource", "external_source")));
+            envMock.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void emptyAvroSchemaKeepsACountCarrierWithoutReplacingPathColumns() throws Exception {
+        Method fill = ExternalFileTableValuedFunction.class.getDeclaredMethod(
+                "fillColumns", PFetchTableSchemaResult.class);
+        fill.setAccessible(true);
+        for (boolean withPath : new boolean[] {false, true}) {
+            ListingTvf tvf = new ListingTvf(null);
+            tvf.parseCommonProperties(withPath ? Map.of("format", "avro", "path_partition_keys", "part")
+                    : Map.of("format", "avro"));
+            tvf.columns = new ArrayList<>();
+            fill.invoke(tvf, PFetchTableSchemaResult.newBuilder().setColumnNums(0).build());
+            Assertions.assertEquals(1, tvf.columns.size());
+            Assertions.assertEquals(withPath ? "part" : "__dummy_col", tvf.columns.get(0).getName());
+            if (!withPath) {
+                Assertions.assertTrue(tvf.columns.get(0).isAllowNull());
+            }
+        }
+    }
+
     @Test
     public void testListedFilesCarryTheirModificationTime() throws Exception {
         // BE keys cached blocks of an external file by path and modification time. Listing files

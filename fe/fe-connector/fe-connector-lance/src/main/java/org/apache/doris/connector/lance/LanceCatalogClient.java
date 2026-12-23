@@ -26,11 +26,14 @@ import org.apache.doris.filesystem.properties.StorageProperties;
 import com.github.benmanes.caffeine.cache.Ticker;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.lance.BasePath;
 import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.ReadOptions;
@@ -40,10 +43,13 @@ import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.errors.TableBranchNotFoundException;
 import org.lance.namespace.errors.TableNotFoundException;
 import org.lance.namespace.errors.TableVersionNotFoundException;
+import org.lance.namespace.model.AddColumnsEntry;
+import org.lance.namespace.model.AlterColumnsEntry;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.TableVersion;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -130,6 +136,81 @@ final class LanceCatalogClient implements AutoCloseable {
         this.resources = resources;
         this.ticker = ticker;
         this.catalogSecrets = properties.secretValues();
+    }
+
+    Map<String, String> tableProperties(String db, String table) {
+        return call(generation -> generation.namespaceClient.tableProperties(db, table),
+                "describe Lance table properties");
+    }
+
+    boolean isRootDatabase(String name) {
+        return properties.getRootDatabase().equals(name);
+    }
+
+    void createDatabase(String name, Map<String, String> properties) {
+        call(generation -> {
+            generation.namespaceClient.createDatabase(name, properties);
+            return null;
+        }, "create Lance namespace");
+    }
+
+    void dropDatabase(String name, boolean ifExists, boolean force) {
+        call(generation -> {
+            generation.namespaceClient.dropDatabase(name, ifExists, force);
+            return null;
+        }, "drop Lance namespace");
+    }
+
+    void createTable(String db, String table, Schema schema, Map<String, String> properties) {
+        call(generation -> {
+            try (BufferAllocator allocator = generation.allocator.newChildAllocator("lance-create-table", 0,
+                    generation.allocator.getLimit());
+                    VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+                    ByteArrayOutputStream output = new ByteArrayOutputStream();
+                    ArrowStreamWriter writer = new ArrowStreamWriter(root, null, output)) {
+                writer.start();
+                root.setRowCount(0);
+                writer.writeBatch();
+                writer.end();
+                generation.namespaceClient.createTable(db, table, properties, output.toByteArray());
+            }
+            return null;
+        }, "create Lance table");
+    }
+
+    void dropTable(String db, String table) {
+        call(generation -> {
+            generation.namespaceClient.dropTable(db, table);
+            return null;
+        }, "drop Lance table");
+    }
+
+    void renameTable(String db, String oldName, String newName) {
+        call(generation -> {
+            generation.namespaceClient.renameTable(db, oldName, newName);
+            return null;
+        }, "rename Lance table");
+    }
+
+    void addColumns(String db, String table, List<AddColumnsEntry> columns) {
+        call(generation -> {
+            generation.namespaceClient.addColumns(db, table, columns);
+            return null;
+        }, "add Lance columns");
+    }
+
+    void alterColumns(String db, String table, List<AlterColumnsEntry> columns) {
+        call(generation -> {
+            generation.namespaceClient.alterColumns(db, table, columns);
+            return null;
+        }, "alter Lance columns");
+    }
+
+    void dropColumns(String db, String table, List<String> columns) {
+        call(generation -> {
+            generation.namespaceClient.dropColumns(db, table, columns);
+            return null;
+        }, "drop Lance columns");
     }
 
     List<String> listDatabaseNames() {
@@ -343,7 +424,12 @@ final class LanceCatalogClient implements AutoCloseable {
             }
             return infos;
         });
-        return new LanceTableMetadata(access, dataset.version(), schema, fragments);
+        // Read the registry from this same snapshot, not a later open of the dataset.
+        List<String> basePaths = new ArrayList<>();
+        for (BasePath basePath : dataset.getBasePaths()) {
+            basePaths.add(basePath.getPath());
+        }
+        return new LanceTableMetadata(access, dataset.version(), schema, fragments, basePaths);
     }
 
     /** What a read has resolved so far; {@link #readFailure} reports errors against it. */
@@ -891,7 +977,7 @@ final class LanceCatalogClient implements AutoCloseable {
             session = resources.newSession();
             LanceNamespaceClient namespaceClient = new LanceNamespaceClient(namespace, properties.isRest(),
                     properties.getRootDatabase(), properties.getParentNamespace(), storage,
-                    properties.getTableAccessCacheTtlSeconds(), ticker);
+                    properties.getTableAccessCacheTtlSeconds(), ticker, properties.getWarehouse(), storageOptions);
             return new Generation(allocator, namespace, session, namespaceClient, storageOptions);
         } catch (LinkageError e) {
             closeResource(namespace);

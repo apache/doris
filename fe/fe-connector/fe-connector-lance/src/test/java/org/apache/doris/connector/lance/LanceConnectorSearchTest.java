@@ -243,7 +243,9 @@ class LanceConnectorSearchTest {
 
         StringBuilder explain = new StringBuilder();
         provider().appendExplainInfo(explain, "  ", props);
-        Assertions.assertEquals("  externalSearchType=VECTOR\n"
+        Assertions.assertEquals("  lanceCatalogType=filesystem\n"
+                + "  lanceManagedVersioning=false\n"
+                + "  externalSearchType=VECTOR\n"
                 + "  lanceVectorIndexStatus=USED\n"
                 + "  lanceVectorColumn=Embedding\n"
                 + "  lanceMetric=l2\n"
@@ -287,10 +289,32 @@ class LanceConnectorSearchTest {
                 Collections.singletonList("null_col")));
     }
 
+    @Test
+    void explicitApproximationModesRequireFreshBackendCapabilities() {
+        readInThisStatement(SCHEMA, indexes(Collections.singletonMap("Embedding", 9)));
+        for (String mode : new String[] {"fast", "accurate", "normal"}) {
+            ConnectorSearch search = metadata().prepareSearch(session, TABLE, vector(map("column", "embedding",
+                    "query_vector", "[1, 2]", "approx_mode", mode)));
+            ConnectorScanRequest legacy = ConnectorScanRequest.builder(search.getScanHandle(),
+                    Collections.emptyList()).build();
+            if (mode.equals("normal")) {
+                Assertions.assertFalse(provider().planScan(session, legacy).isEmpty());
+            } else {
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider().planScan(session, legacy));
+                Assertions.assertTrue(error.getMessage().contains("all candidate backends"));
+            }
+            ConnectorScanRequest capable = ConnectorScanRequest.builder(search.getScanHandle(),
+                    Collections.emptyList()).backendCapabilities(Collections.singleton("lance-approx-mode")).build();
+            Assertions.assertFalse(provider().planScan(session, capable).isEmpty());
+        }
+    }
+
     private void readInThisStatement(Schema schema, LanceIndexMetadata indexes) {
         LanceTableMetadata metadata = new LanceTableMetadata(new LanceTableAccess(URI,
                 Collections.singletonMap("aws_region", "us-east-1"), false), 3, schema,
-                Arrays.asList(new LanceFragmentInfo(1, 8, 8), new LanceFragmentInfo(2, 7, 7)));
+                Arrays.asList(new LanceFragmentInfo(1, 8, 8), new LanceFragmentInfo(2, 7, 7)),
+                Collections.emptyList());
         LanceStatementScope.sharedMetadata(session, TABLE, () -> metadata);
         if (indexes != null) {
             LanceStatementScope.sharedIndexMetadata(session, TABLE.withVersion(3), metadata, () -> indexes);

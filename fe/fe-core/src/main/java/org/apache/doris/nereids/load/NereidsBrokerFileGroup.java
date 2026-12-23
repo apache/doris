@@ -28,10 +28,9 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
-import org.apache.doris.datasource.property.fileformat.OrcFileFormatProperties;
-import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
 import org.apache.doris.load.loadv2.LoadTask;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.thrift.TFileFormatType;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
@@ -289,8 +288,10 @@ public class NereidsBrokerFileGroup {
     }
 
     public boolean isBinaryFileFormat() {
-        return fileFormatProperties instanceof ParquetFileFormatProperties
-                || fileFormatProperties instanceof OrcFileFormatProperties;
+        // Deferred format properties retain their wrapper class after suffix inference.
+        TFileFormatType format = fileFormatProperties.getFileFormatType();
+        return format == TFileFormatType.FORMAT_PARQUET || format == TFileFormatType.FORMAT_ORC
+                || format == TFileFormatType.FORMAT_AVRO;
     }
 
     public FileFormatProperties getFileFormatProperties() {

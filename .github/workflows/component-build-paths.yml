@@ -1,0 +1,78 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Detect component build paths
+
+on:
+  workflow_call:
+    outputs:
+      ui_changes:
+        value: ${{ jobs.changes.outputs.ui_changes }}
+      cdc_client_changes:
+        value: ${{ jobs.changes.outputs.cdc_client_changes }}
+      thirdparty_changes:
+        value: ${{ jobs.changes.outputs.thirdparty_changes }}
+      focused_test_changes:
+        value: ${{ jobs.changes.outputs.focused_test_changes }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect component build paths
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    # If the comparison is unavailable, run every build whose result is unknown.
+    outputs:
+      ui_changes: ${{ steps.filter.outputs.ui_changes != 'false' }}
+      cdc_client_changes: ${{ steps.filter.outputs.cdc_client_changes != 'false' }}
+      thirdparty_changes: ${{ steps.filter.outputs.thirdparty_changes != 'false' }}
+      focused_test_changes: ${{ steps.filter.outputs.focused_test_changes != 'false' }}
+    steps:
+      - name: Detect changed paths
+        id: filter
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Compare the PR snapshot even if a newer commit arrives while this run is queued.
+          merge_base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" --jq '.merge_base_commit.sha')
+          git init --bare --quiet
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          gh auth setup-git
+          git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$merge_base" "$HEAD_SHA"
+
+          changed() {
+            local output=$1
+            shift
+            git diff --no-renames --name-only "$merge_base" "$HEAD_SHA" -- "$@" > "$RUNNER_TEMP/changed-paths"
+            if [[ -s "$RUNNER_TEMP/changed-paths" ]]; then
+              echo "$output=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "$output=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          changed ui_changes ui/ .github/workflows/build-ui.yml
+          changed cdc_client_changes fs_brokers/cdc_client/
+          changed thirdparty_changes thirdparty/ env.sh
+          changed focused_test_changes regression-test/pipeline/external/conf/fe.conf \
+            thirdparty/test/adbc-jni-config-test.sh .github/workflows/build-thirdparty.yml

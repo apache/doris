@@ -135,11 +135,6 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_CLONE_CROSS_AZ_SLOT_FULL;
     public static LongCounterMetric COUNTER_CLONE_CROSS_AZ_NO_LOCAL;
 
-    public static LongCounterMetric HTTP_COUNTER_COPY_INFO_UPLOAD_REQUEST;
-    public static LongCounterMetric HTTP_COUNTER_COPY_INFO_UPLOAD_ERR;
-    public static LongCounterMetric HTTP_COUNTER_COPY_INFO_QUERY_REQUEST;
-    public static LongCounterMetric HTTP_COUNTER_COPY_INFO_QUERY_ERR;
-
     public static AutoMappedMetric<LongCounterMetric> USER_COUNTER_QUERY_ALL;
     public static AutoMappedMetric<LongCounterMetric> USER_COUNTER_QUERY_ERR;
     public static Histogram HISTO_QUERY_LATENCY;
@@ -181,8 +176,6 @@ public final class MetricRepo {
     public static Histogram HISTO_JOURNAL_WRITE_LATENCY;
     public static Histogram HISTO_JOURNAL_BATCH_SIZE;
     public static Histogram HISTO_JOURNAL_BATCH_DATA_SIZE;
-    public static Histogram HISTO_HTTP_COPY_INTO_UPLOAD_LATENCY;
-    public static Histogram HISTO_HTTP_COPY_INTO_QUERY_LATENCY;
 
     public static LongCounterMetric COUNTER_IMAGE_WRITE_SUCCESS;
     public static LongCounterMetric COUNTER_IMAGE_WRITE_FAILED;
@@ -326,6 +319,8 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_AGENT_TASK_REQUEST_TOTAL;
     public static AutoMappedMetric<LongCounterMetric> COUNTER_AGENT_TASK_TOTAL;
     public static AutoMappedMetric<LongCounterMetric> COUNTER_AGENT_TASK_RESEND_TOTAL;
+
+    public static AutoMappedMetric<LongCounterMetric> COUNTER_CONNECTOR_WRITE_EVENTS;
 
     // TSO
     public static LongCounterMetric COUNTER_TSO_CLOCK_DRIFT_DETECTED;
@@ -871,24 +866,6 @@ public final class MetricRepo {
         THRIFT_COUNTER_RPC_LATENCY = addLabeledMetrics("method", () ->
                 new LongCounterMetric("thrift_rpc_latency_ms", MetricUnit.MILLISECONDS, ""));
 
-        // copy into
-        HTTP_COUNTER_COPY_INFO_UPLOAD_REQUEST = new LongCounterMetric("http_copy_into_upload_request_total",
-                MetricUnit.REQUESTS, "http copy into upload total request");
-        DORIS_METRIC_REGISTER.addMetrics(HTTP_COUNTER_COPY_INFO_UPLOAD_REQUEST);
-        HTTP_COUNTER_COPY_INFO_UPLOAD_ERR = new LongCounterMetric("http_copy_into_upload_err_total",
-                MetricUnit.REQUESTS, "http copy into upload err request");
-        DORIS_METRIC_REGISTER.addMetrics(HTTP_COUNTER_COPY_INFO_UPLOAD_ERR);
-        HTTP_COUNTER_COPY_INFO_QUERY_REQUEST = new LongCounterMetric("http_copy_into_query_request_total",
-                MetricUnit.REQUESTS, "http copy into total query request");
-        DORIS_METRIC_REGISTER.addMetrics(HTTP_COUNTER_COPY_INFO_QUERY_REQUEST);
-        HTTP_COUNTER_COPY_INFO_QUERY_ERR = new LongCounterMetric("http_copy_into_upload_err_total",
-                MetricUnit.REQUESTS, "http copy into err query request");
-        DORIS_METRIC_REGISTER.addMetrics(HTTP_COUNTER_COPY_INFO_QUERY_ERR);
-        HISTO_HTTP_COPY_INTO_UPLOAD_LATENCY = METRIC_REGISTER.histogram(
-                MetricRegistry.name("http_copy_into_upload", "latency", "ms"));
-        HISTO_HTTP_COPY_INTO_QUERY_LATENCY = METRIC_REGISTER.histogram(
-                MetricRegistry.name("http_copy_into_query", "latency", "ms"));
-
         HISTO_COMMIT_AND_PUBLISH_LATENCY = METRIC_REGISTER.histogram(
                 MetricRegistry.name("txn_commit_and_publish", "latency", "ms"));
 
@@ -1242,6 +1219,10 @@ public final class MetricRepo {
                 "number of dynamic partition tables where partition count exceeded 80% of max_dynamic_partition_num",
                 0L);
         DORIS_METRIC_REGISTER.addMetrics(GAUGE_DYNAMIC_PARTITION_NEAR_LIMIT);
+
+        COUNTER_CONNECTOR_WRITE_EVENTS = addLabeledMetrics("event", () ->
+                new LongCounterMetric("connector_write_events_total", MetricUnit.NOUNIT,
+                        "Connector write transaction events"));
 
         COUNTER_AGENT_TASK_REQUEST_TOTAL = new LongCounterMetric("agent_task_request_total", MetricUnit.NOUNIT,
                 "total agent batch task request send to BE");

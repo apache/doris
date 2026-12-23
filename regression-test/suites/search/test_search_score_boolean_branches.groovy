@@ -107,7 +107,8 @@ suite("test_search_score_boolean_branches", "p0") {
     // Keep every path materialized and indexed; the fuzzy defaults may store paths in the sparse
     // or doc-value column, where a segment cannot prove a path absent.
     sql """ set debug_variant_enable_doc_mode = false """
-    sql """ set debug_variant_max_subcolumns_count = 0 """
+    sql """ set debug_variant_doc_materialization_min_rows = 0 """
+    sql """ set debug_variant_max_subcolumns_count = 2048 """
     sql "DROP TABLE IF EXISTS test_search_score_variant_absent_path"
     sql """
         CREATE TABLE test_search_score_variant_absent_path (

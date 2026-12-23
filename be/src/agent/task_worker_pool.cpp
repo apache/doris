@@ -1942,6 +1942,7 @@ void create_tablet_callback(StorageEngine& engine, const TAgentTaskRequest& req)
 #include "common/compile_check_avoid_begin.h"
             COUNTER_UPDATE(profile->total_time_counter(), elapsed_time);
 #include "common/compile_check_avoid_end.h"
+#include "storage/data_dir_info.h"
             std::stringstream ss;
             profile->pretty_print(&ss);
             LOG(WARNING) << "create tablet cost(s) " << elapsed_time / 1e9 << std::endl << ss.str();
@@ -2682,7 +2683,7 @@ void clean_udf_cache_callback(const TAgentTaskRequest& req) {
     }
     if (drop_by_function_id) {
         UserFunctionCache::instance()->drop_function_cache(clean_req.function_id);
-        PythonServerManager::instance().clear_udaf_state_cache(clean_req.function_id);
+        PythonServerManager::instance().drop_function(clean_req.function_id);
     }
 
     LOG(INFO) << "clean udf cache callback finish: function_signature="

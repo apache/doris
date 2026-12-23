@@ -27,23 +27,36 @@ import com.github.benmanes.caffeine.cache.Ticker;
 import org.apache.commons.lang3.StringUtils;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.errors.NamespaceNotFoundException;
+import org.lance.namespace.errors.TableAlreadyExistsException;
 import org.lance.namespace.errors.TableNotFoundException;
 import org.lance.namespace.errors.TableVersionNotFoundException;
+import org.lance.namespace.model.AddColumnsEntry;
+import org.lance.namespace.model.AlterColumnsEntry;
+import org.lance.namespace.model.AlterTableAddColumnsRequest;
+import org.lance.namespace.model.AlterTableAlterColumnsRequest;
+import org.lance.namespace.model.AlterTableDropColumnsRequest;
+import org.lance.namespace.model.CreateNamespaceRequest;
+import org.lance.namespace.model.CreateTableRequest;
 import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.namespace.model.DescribeTableVersionRequest;
 import org.lance.namespace.model.DescribeTableVersionResponse;
+import org.lance.namespace.model.DropNamespaceRequest;
+import org.lance.namespace.model.DropTableRequest;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
 import org.lance.namespace.model.ListTableVersionsRequest;
 import org.lance.namespace.model.ListTableVersionsResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
+import org.lance.namespace.model.RegisterTableRequest;
+import org.lance.namespace.model.RenameTableRequest;
 import org.lance.namespace.model.TableExistsRequest;
 import org.lance.namespace.model.TableVersion;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.file.Paths;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -78,6 +91,8 @@ final class LanceNamespaceClient {
     private final LanceNamespace namespace;
     /** Whether to ask the namespace for each table's storage credentials, as a REST namespace can vend them. */
     private final boolean vendCredentials;
+    private final String warehouse;
+    private final Map<String, String> namespaceStorageOptions;
     private final String rootDatabase;
     private final List<String> parentNamespace;
     private final List<StorageProperties> storageProperties;
@@ -100,6 +115,15 @@ final class LanceNamespaceClient {
     LanceNamespaceClient(LanceNamespace namespace, boolean vendCredentials, String rootDatabase,
             List<String> parentNamespace, List<StorageProperties> storageProperties, long tableAccessTtlSeconds,
             Ticker ticker) {
+        this(namespace, vendCredentials, rootDatabase, parentNamespace, storageProperties, tableAccessTtlSeconds,
+                ticker, "", Collections.emptyMap());
+    }
+
+    LanceNamespaceClient(LanceNamespace namespace, boolean vendCredentials, String rootDatabase,
+            List<String> parentNamespace, List<StorageProperties> storageProperties, long tableAccessTtlSeconds,
+            Ticker ticker, String warehouse, Map<String, String> namespaceStorageOptions) {
+        this.warehouse = warehouse;
+        this.namespaceStorageOptions = namespaceStorageOptions;
         this.namespace = namespace;
         this.vendCredentials = vendCredentials;
         this.rootDatabase = rootDatabase;
@@ -108,6 +132,117 @@ final class LanceNamespaceClient {
         this.tableAccessTtlNanos = TimeUnit.SECONDS.toNanos(tableAccessTtlSeconds);
         this.ticker = ticker;
         this.tableAccessCache = newTableAccessCache();
+    }
+
+    Map<String, String> tableProperties(String dbName, String tableName) {
+        // The namespace instance is shared with mutations and its directory implementation is mutable.
+        synchronized (namespaceLock) {
+            DescribeTableResponse response = namespace.describeTable(new DescribeTableRequest()
+                    .id(buildTableId(dbName, tableName)).withTableUri(false).vendCredentials(false));
+            // Namespace table properties are independent of storage options and vended credentials.
+            return response.getProperties() == null ? Collections.emptyMap()
+                    : new java.util.HashMap<>(response.getProperties());
+        }
+    }
+
+    void createDatabase(String dbName, Map<String, String> properties) {
+        synchronized (namespaceLock) {
+            namespace.createNamespace(new CreateNamespaceRequest().id(buildNamespaceId(dbName))
+                    .mode("Create").properties(properties));
+        }
+    }
+
+    void dropDatabase(String dbName, boolean ifExists, boolean force) {
+        synchronized (namespaceLock) {
+            namespace.dropNamespace(new DropNamespaceRequest().id(buildNamespaceId(dbName))
+                    .mode(ifExists ? "Skip" : "Fail").behavior(force ? "Cascade" : "Restrict"));
+        }
+    }
+
+    void createTable(String dbName, String tableName, Map<String, String> properties, byte[] arrowStream) {
+        synchronized (namespaceLock) {
+            namespace.createTable(new CreateTableRequest().id(buildTableId(dbName, tableName)).mode("Create")
+                    .properties(properties).storageOptions(namespaceStorageOptions), arrowStream);
+        }
+    }
+
+    void dropTable(String dbName, String tableName) {
+        executeTableMutation(dbName, tableName,
+                () -> namespace.dropTable(new DropTableRequest().id(buildTableId(dbName, tableName))));
+    }
+
+    void renameTable(String dbName, String oldName, String newName) {
+        synchronized (namespaceLock) {
+            namespace.renameTable(new RenameTableRequest().id(buildTableId(dbName, oldName)).newTableName(newName));
+        }
+    }
+
+    void addColumns(String dbName, String tableName, List<AddColumnsEntry> columns) {
+        executeTableMutation(dbName, tableName, () -> namespace.alterTableAddColumns(
+                new AlterTableAddColumnsRequest().id(buildTableId(dbName, tableName)).newColumns(columns)));
+    }
+
+    void alterColumns(String dbName, String tableName, List<AlterColumnsEntry> columns) {
+        executeTableMutation(dbName, tableName, () -> namespace.alterTableAlterColumns(
+                new AlterTableAlterColumnsRequest().id(buildTableId(dbName, tableName)).alterations(columns)));
+    }
+
+    void dropColumns(String dbName, String tableName, List<String> columns) {
+        executeTableMutation(dbName, tableName, () -> namespace.alterTableDropColumns(
+                new AlterTableDropColumnsRequest().id(buildTableId(dbName, tableName)).columns(columns)));
+    }
+
+    private void executeTableMutation(String dbName, String tableName, Runnable mutation) {
+        List<String> namespaceId = buildNamespaceId(dbName);
+        List<String> tableId = buildTableId(dbName, tableName);
+        synchronized (namespaceLock) {
+            try {
+                mutation.run();
+                return;
+            } catch (TableNotFoundException original) {
+                // A directory listing discovers root datasets before the manifest registers them. Mutation
+                // APIs require registration; a missing nested/REST table must never be registered implicitly.
+                if (vendCredentials || !namespaceId.isEmpty()) {
+                    throw original;
+                }
+                try {
+                    namespace.tableExists(new TableExistsRequest().id(tableId));
+                } catch (TableNotFoundException | NamespaceNotFoundException missing) {
+                    throw original;
+                }
+                String relativeLocation = tableName + ".lance";
+                try {
+                    namespace.registerTable(new RegisterTableRequest().id(tableId)
+                            .location(relativeLocation).mode("Create"));
+                } catch (TableAlreadyExistsException concurrent) {
+                    String expected = warehouseTableLocation(relativeLocation);
+                    String location = namespace.describeTable(new DescribeTableRequest().id(tableId)
+                            .withTableUri(true).vendCredentials(vendCredentials)).getLocation();
+                    String actual = location != null && location.startsWith("/")
+                            ? Paths.get(location).toUri().toString() : location;
+                    // A concurrent registration must still identify the dataset we discovered, rather
+                    // than redirecting a DROP or ALTER to an unrelated table.
+                    if (!LanceManifestPaths.normalizedLocation(expected)
+                            .equals(LanceManifestPaths.normalizedLocation(actual))) {
+                        throw new DorisConnectorException("Concurrent Lance registration changed table location");
+                    }
+                }
+                mutation.run();
+            }
+        }
+    }
+
+    private String warehouseTableLocation(String relativeLocation) {
+        if (StringUtils.isBlank(warehouse)) {
+            throw new DorisConnectorException("Cannot verify Lance registration without a warehouse");
+        }
+        try {
+            String root = warehouse.startsWith("/") ? Paths.get(warehouse).toUri().toString() : warehouse;
+            String path = new URI(null, null, "/" + relativeLocation, null).getRawPath().substring(1);
+            return StringUtils.appendIfMissing(root, "/") + path;
+        } catch (URISyntaxException e) {
+            throw new DorisConnectorException("Invalid Lance warehouse URI", e);
+        }
     }
 
     List<String> listDatabaseNames() {
