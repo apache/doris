@@ -1030,6 +1030,132 @@ TEST_F(AvroLoadSourceTest, JsonParserRetainsItsSecondArgumentWhenTheSourceIsRebo
     }
 }
 
+TEST_F(AvroLoadSourceTest, ScalarBinaryAndBooleanUseJsonValues) {
+    const auto path = (temp.path() / "scalars.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":["null","bytes"]},{"name":"payload","type":"boolean"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& record = datum.value<::avro::GenericRecord>();
+        record.fieldAt(0).selectBranch(1);
+        record.fieldAt(0).value<std::vector<uint8_t>>() = {0xab, 0};
+        record.fieldAt(1).value<bool>() = true;
+        writer.write(datum);
+        record.fieldAt(0).value<std::vector<uint8_t>>().clear();
+        record.fieldAt(1).value<bool>() = false;
+        writer.write(datum);
+        record.fieldAt(0).selectBranch(0);
+        writer.write(datum);
+        writer.close();
+    }
+    const auto variant = make_nullable(std::make_shared<DataTypeVariant>());
+    for (const bool strict : {false, true}) {
+        Block output;
+        const auto status = read_load_destinations(
+                path, {variant, variant}, {.strict = strict, .fe_null_defaults = true}, &output);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 3);
+        const auto& bytes = output.get_by_position(0).column;
+        const auto& flag = output.get_by_position(1).column;
+        EXPECT_EQ(variant->to_string(*bytes, 0), "0xAB00");
+        EXPECT_EQ(variant->to_string(*bytes, 1), "0x");
+        EXPECT_TRUE(bytes->is_null_at(2));
+        EXPECT_EQ(variant->to_string(*flag, 0), "true");
+        EXPECT_EQ(variant->to_string(*flag, 1), "false");
+    }
+}
+
+TEST_F(AvroLoadSourceTest, ReorderedStructRetainsBytesAndIndependentAliases) {
+    const auto path = (temp.path() / "reorder.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":["null",{"type":"record","name":"p","fields":[
+        {"name":"blob","type":"bytes"},{"name":"n","type":"int"}]}]},
+        {"name":"payload","type":"string"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& field = datum.value<::avro::GenericRecord>().fieldAt(0);
+        field.selectBranch(1);
+        auto& record = field.value<::avro::GenericRecord>();
+        record.fieldAt(0).value<std::vector<uint8_t>>() = {0xab, 0};
+        record.fieldAt(1).value<int32_t>() = 42;
+        writer.write(datum);
+        field.selectBranch(0);
+        writer.write(datum);
+        writer.close();
+    }
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    const auto number = make_nullable(std::make_shared<DataTypeInt64>());
+    const auto reordered = make_nullable(
+            std::make_shared<DataTypeStruct>(DataTypes {number, text}, Strings {"n", "blob"}));
+    const auto original = make_nullable(
+            std::make_shared<DataTypeStruct>(DataTypes {text, number}, Strings {"blob", "n"}));
+    Block output;
+    const auto status = read_load_destinations(path, {reordered, original, text},
+                                               {.raw_source_position = 2}, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 2);
+    for (size_t i = 0; i < 2; ++i) {
+        const auto& column = output.get_by_position(i).column;
+        ASSERT_FALSE(column->is_null_at(0));
+        const auto fields = (*column)[0].get<TYPE_STRUCT>();
+        EXPECT_EQ(fields[i].get<TYPE_BIGINT>(), 42);
+        EXPECT_EQ(fields[1 - i].get<TYPE_STRING>(), std::string("\xab\0", 2));
+        EXPECT_TRUE(column->is_null_at(1));
+    }
+    EXPECT_EQ(output.get_by_position(2).column->get_data_at(0).to_string(),
+              R"({"blob":0xAB00, "n":42})");
+}
+
+TEST_F(AvroLoadSourceTest, ReorderStructUnderArrayAndMapPreservesOffsets) {
+    const auto path = (temp.path() / "containers.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"array","items":{"type":"map","values":
+        {"type":"record","name":"p","fields":[{"name":"blob","type":"bytes"},
+        {"name":"n","type":"int"}]}}}},{"name":"payload","type":"string"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& array = datum.value<::avro::GenericRecord>()
+                              .fieldAt(0)
+                              .value<::avro::GenericArray>()
+                              .value();
+        writer.write(datum);
+        const auto& map_schema = schema.root()->leafAt(0)->leafAt(0);
+        array.emplace_back(map_schema);
+        array.emplace_back(map_schema);
+        auto& map = array.back().value<::avro::GenericMap>().value();
+        map.emplace_back("key", ::avro::GenericDatum(map_schema->leafAt(1)));
+        auto& record = map.back().second.value<::avro::GenericRecord>();
+        record.fieldAt(0).value<std::vector<uint8_t>>() = {0xab, 0};
+        record.fieldAt(1).value<int32_t>() = 42;
+        writer.write(datum);
+        writer.close();
+    }
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    const auto record = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {make_nullable(std::make_shared<DataTypeInt32>()), text},
+            Strings {"n", "blob"}));
+    const auto map = make_nullable(std::make_shared<DataTypeMap>(text, record));
+    const auto type = make_nullable(std::make_shared<DataTypeArray>(map));
+    Block output;
+    const auto status = read_load_file(path, type, false, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 2);
+    const auto& column = *output.get_by_position(0).column;
+    EXPECT_TRUE(column[0].get<TYPE_ARRAY>().empty());
+    const auto array = column[1].get<TYPE_ARRAY>();
+    ASSERT_EQ(array.size(), 2);
+    EXPECT_TRUE(array[0].get<TYPE_MAP>()[0].get<TYPE_ARRAY>().empty());
+    const auto entries = array[1].get<TYPE_MAP>();
+    ASSERT_EQ(entries[0].get<TYPE_ARRAY>().size(), 1);
+    EXPECT_EQ(entries[0].get<TYPE_ARRAY>()[0].get<TYPE_STRING>(), "key");
+    const auto fields = entries[1].get<TYPE_ARRAY>()[0].get<TYPE_STRUCT>();
+    EXPECT_EQ(fields[0].get<TYPE_INT>(), 42);
+    EXPECT_EQ(fields[1].get<TYPE_STRING>(), std::string("\xab\0", 2));
+}
+
 TEST_F(AvroLoadSourceTest, SafeWideningOfASiblingRetainsNestedBinaryBytes) {
     const auto path = (temp.path() / "widen.avro").string();
     const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
