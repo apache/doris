@@ -19,6 +19,7 @@ package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.NamedColumnHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.scan.ConnectorColumnCategory;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
@@ -239,8 +240,10 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
-    void rejectGlobalRowIdPrefixOnAnotherTableReadByDelete() throws Exception {
-        var schema = DATA.add("__DORIS_GLOBAL_ROWID_COL__source", StringType.STRING);
+    void checkOnlyProjectedDeleteSourceFields() throws Exception {
+        String reserved = "__DORIS_GLOBAL_ROWID_COL__source";
+        var schema = DATA.add(reserved, StringType.STRING)
+                .add("address", new StructType().add(reserved, StringType.STRING));
         DeltaKernelCompat.createTable(runtime.engine, location, schema, DataLayoutSpec.noDataLayout(), Map.of(), null);
         var source = new DeltaLakeTableHandle("db", "regions", latest());
         var target = tableWithLogPath();
@@ -248,9 +251,17 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
         DeltaLakeStatementScope.beginDelete(delete, target, runtime, target.snapshot(runtime));
         try (var c = connector()) {
             var scan = c.getScanPlanProvider(source);
-            var error = Assertions.assertThrows(DorisConnectorException.class,
-                    () -> scan.getScanNodeProperties(delete, source, List.of(), Optional.empty()));
-            Assertions.assertTrue(error.getMessage().contains("conflicts with the Doris global row ID"));
+            var id = new NamedColumnHandle("id");
+            var properties = scan.getScanNodeProperties(delete, source, List.of(id), Optional.empty());
+            var params = new TFileScanRangeParams();
+            scan.populateScanLevelParams(params, properties);
+            Assertions.assertTrue(params.isStrictMode());
+            for (String name : List.of(reserved, "address")) {
+                var error = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> scan.getScanNodeProperties(delete, source,
+                                List.of(id, new NamedColumnHandle(name)), Optional.empty()));
+                Assertions.assertTrue(error.getMessage().contains(reserved), error::getMessage);
+            }
         }
     }
 
@@ -276,6 +287,18 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
         var failure = Assertions.assertThrows(DorisConnectorException.class,
                 () -> DeltaKernelCompat.validateDelete(base, DeltaLakeCatalogType.FILESYSTEM));
         Assertions.assertTrue(failure.getMessage().contains("renamed"), failure::getMessage);
+
+        var source = new DeltaLakeTableHandle("db", "regions", base);
+        var target = tableWithLogPath();
+        var delete = new TestingConnectorSession("a-b");
+        DeltaLakeStatementScope.beginDelete(delete, target, runtime, target.snapshot(runtime));
+        try (var c = connector()) {
+            var scan = c.getScanPlanProvider(source);
+            var error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> scan.getScanNodeProperties(delete, source,
+                            List.of(new NamedColumnHandle("renamed")), Optional.empty()));
+            Assertions.assertTrue(error.getMessage().contains("renamed"), error::getMessage);
+        }
     }
 
     @Test

@@ -182,15 +182,21 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
                     sql deleteSql("date_survivor", "b.d is null")
                     exception "Parquet DATE value is out of range"
                 }
-                test {
-                    sql deleteSql("global_id_name", "lower(b.${userField})='west'")
-                    exception "conflicts with the Doris global row ID"
+                for (String op in ["=", "<>"]) {
+                    test {
+                        sql deleteSql("global_id_name", "lower(b.${userField})${op}'west'")
+                        exception "conflicts with the Doris global row ID"
+                    }
                 }
             }
             quickTest("source_abort_${orders}", "select max(version) from `${orders}\$history`")
             // A source that only needs the ID must still work without decoding the unrelated DATE.
             sql "delete from ${orders} a using date_survivor b where a.id=b.id and b.id=1"
             quickTest("source_keep_${orders}", "select id from ${orders} order by id")
+            // The source has a reserved-prefix field, but this join reads only its ordinary ID.
+            sql (dv ? "delete from ${orders} a using global_id_name b where a.id=b.id and b.id=2" :
+                    "delete from ${orders} where id in (select id from global_id_name where id=2)")
+            quickTest("source_id_only_${orders}", "select id from ${orders} order by id")
         }
 
         // The same file first acquires a DV, then gets rewritten with that DV applied.

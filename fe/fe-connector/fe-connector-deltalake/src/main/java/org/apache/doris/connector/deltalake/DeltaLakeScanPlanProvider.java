@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.NamedColumnHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.scan.ConnectorColumnCategory;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
@@ -43,6 +44,7 @@ import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.expressions.Predicate;
 import io.delta.kernel.types.BinaryType;
+import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.FileStatus;
 
@@ -590,7 +592,12 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             Map<String, String> properties = new HashMap<>();
             if (DeltaLakeStatementScope.isDeleteStatement(session)) {
                 if (!columns.contains(DeltaLakeDeleteScan.Locator.INSTANCE)) {
-                    DeltaKernelCompat.validateDeleteReadSchema(snapshot);
+                    // Sources only read projected fields. Keep their full nested schemas and physical names.
+                    // The target is checked in full by validateDelete because CoW can rewrite every column.
+                    var projected = new HashSet<>(columns);
+                    DeltaKernelCompat.validateDeleteReadSchema(new StructType(snapshot.getSchema().fields().stream()
+                            .filter(field -> projected.contains(new NamedColumnHandle(field.getName())))
+                            .toList()));
                 }
                 properties.put(DELETE_READ, "true");
             }
