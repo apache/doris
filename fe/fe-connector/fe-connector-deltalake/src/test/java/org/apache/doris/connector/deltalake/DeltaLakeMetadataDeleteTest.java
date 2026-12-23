@@ -34,16 +34,20 @@ import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.commit.CommitFailedException;
+import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.transaction.DataLayoutSpec;
 import io.delta.kernel.types.DoubleType;
 import io.delta.kernel.types.StringType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.file.Files;
 import java.time.ZoneOffset;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -167,6 +171,8 @@ class DeltaLakeMetadataDeleteTest extends DeltaLakeWriteTestBase {
         var empty = proof(base, new ConnectorAnd(List.of(cmp(Operator.GE, 7),
                 new ConnectorComparison(Operator.EQ, P, ConnectorLiteral.ofString("")))));
         Assertions.assertNotEquals("p", p);
+        Assertions.assertEquals(OptionalLong.of(0), empty.deletedRows(Map.of(p, "other"), RANGE, 5,
+                () -> Assertions.fail("Unrelated partitions must not open Parquet")));
         Assertions.assertEquals(OptionalLong.of(5), empty.deletedRows(Map.of(p, ""), RANGE.replace("id", id), 0));
         Assertions.assertTrue(empty.deletedRows(Map.of(p, ""), RANGE, 0).isEmpty());
         Assertions.assertEquals(OptionalLong.of(0), empty.deletedRows(Collections.singletonMap(p, null), null, 0));
@@ -189,6 +195,46 @@ class DeltaLakeMetadataDeleteTest extends DeltaLakeWriteTestBase {
 
     private DeltaLakeConnector connector() {
         return new DeltaLakeConnector(Map.of("warehouse", warehouse.toString()), new RecordingConnectorContext());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,0,2", "2,2,3", "2,2,2", "2,0,2"})
+    void verifyEmptyFilesAgainstParquetBeforeSkipping(int records, int deleted, int physical)
+            throws Exception {
+        table = warehouse.resolve("db/t");
+        location = table.toUri().toString();
+        DeltaKernelCompat.createTable(runtime.engine, location, DATA.add("p", StringType.STRING),
+                DataLayoutSpec.partitioned(List.of(new Column("p"))),
+                Map.of("delta.enableDeletionVectors", "true"), null);
+        String rows = "{\"id\":1}\n{\"id\":2}\n" + (physical == 3 ? "{\"id\":3}\n" : "");
+        var source = Files.writeString(warehouse.resolve("rows.json"), rows);
+        var file = Files.createDirectories(table.resolve("p=a")).resolve("data file.parquet");
+        var status = runtime.engine.getFileSystemClient().getFileStatus(source.toUri().toString());
+        try (var batches = runtime.engine.getJsonHandler().readJsonFiles(
+                DeltaKernelCompat.singleLogFile(status), DATA, Optional.empty())) {
+            runtime.engine.getParquetHandler().writeParquetFileAtomically(file.toString(),
+                    batches.map(batch -> new FilteredColumnarBatch(batch, Optional.empty())));
+        }
+        var add = new HashMap<String, Object>();
+        add.put("path", "p=a/data%20file.parquet");
+        add.put("size", Files.size(file));
+        add.put("modificationTime", 1);
+        add.put("partitionValues", Map.of("p", "a"));
+        add.put("dataChange", true);
+        add.put("stats", "{\"numRecords\":" + records + "}");
+        if (deleted > 0) {
+            add.put("deletionVector", DV);
+        }
+        log(1, Map.of("add", add));
+        var base = latest();
+        if (records == physical) {
+            var selection = DeltaKernelCompat.metadataDelete(runtime.engine, base, proof(base, TRUE), () -> false);
+            Assertions.assertEquals(records - deleted, selection.orElseThrow().affectedRows());
+        } else {
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> DeltaKernelCompat.metadataDelete(runtime.engine, base, proof(base, TRUE), () -> false));
+            Assertions.assertTrue(failure.getMessage().contains("numRecords"), failure::getMessage);
+        }
     }
 
     @Test

@@ -124,6 +124,10 @@ import io.delta.kernel.utils.DataFileStatus;
 import io.delta.kernel.utils.FileStatus;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.io.DelegatingSeekableInputStream;
+import org.apache.parquet.io.InputFile;
+import org.apache.parquet.io.SeekableInputStream;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -977,6 +981,43 @@ final class DeltaKernelCompat {
         }
     }
 
+    // Open through the snapshot engine so UC reads retain their table-scoped credentials.
+    // A footer-only read sums physical row groups without applying an existing deletion vector.
+    private static long footerRows(Engine engine, Snapshot base, AddFile add) {
+        if (!(engine instanceof DeltaLakeEngine delta)) {
+            throw new DorisConnectorException("Delta DELETE requires FileIO to verify an empty file");
+        }
+        String path = dataPath(base.getPath(), add.getPath());
+        var source = delta.fileIO().newInputFile(path, add.getSize());
+        InputFile input = new InputFile() {
+            @Override
+            public long getLength() throws IOException {
+                return source.length();
+            }
+
+            @Override
+            public SeekableInputStream newStream() throws IOException {
+                var stream = source.newStream();
+                return new DelegatingSeekableInputStream(stream) {
+                    @Override
+                    public long getPos() throws IOException {
+                        return stream.getPos();
+                    }
+
+                    @Override
+                    public void seek(long position) throws IOException {
+                        stream.seek(position);
+                    }
+                };
+            }
+        };
+        try (var reader = ParquetFileReader.open(input)) {
+            return reader.getRecordCount();
+        } catch (IOException e) {
+            throw new DorisConnectorException("Cannot verify Delta DELETE row count for " + add.getPath(), e);
+        }
+    }
+
     static Optional<DeleteFiles> metadataDelete(Engine engine, Snapshot base, DeltaLakeMetadataDelete predicate,
             BooleanSupplier cancelled) throws IOException {
         DeleteFiles removed = new DeleteFiles(base, cancelled);
@@ -987,7 +1028,8 @@ final class DeltaKernelCompat {
         }, add -> {
             OptionalLong matches = predicate.deletedRows(stringMap(add.getPartitionValues()),
                     add.getStatsJson().orElse(null),
-                    add.getDeletionVector().map(DeletionVectorDescriptor::getCardinality).orElse(0L));
+                    add.getDeletionVector().map(DeletionVectorDescriptor::getCardinality).orElse(0L),
+                    () -> footerRows(engine, base, add));
             if (matches.isEmpty()) {
                 return false;
             }

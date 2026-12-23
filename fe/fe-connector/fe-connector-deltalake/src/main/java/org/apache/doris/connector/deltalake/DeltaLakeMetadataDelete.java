@@ -58,6 +58,7 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.LongSupplier;
 
 /** Prove a whole-file DELETE from the complete SQL predicate. No residual may be discarded. */
 final class DeltaLakeMetadataDelete {
@@ -125,8 +126,15 @@ final class DeltaLakeMetadataDelete {
         return test.apply(new File(partitions, null, -1, -1)).yes;
     }
 
-    /** Empty means a row scan is required, zero means this file cannot match. */
+    // For predicate tests without a backing Parquet file.
     OptionalLong deletedRows(Map<String, String> partitions, String statsJson, long deleted) {
+        return deletedRows(partitions, statsJson, deleted, () -> {
+            throw new DorisConnectorException("Missing Parquet row count for Delta DELETE");
+        });
+    }
+
+    /** Empty means a row scan is required, zero means this file cannot match. */
+    OptionalLong deletedRows(Map<String, String> partitions, String statsJson, long deleted, LongSupplier footerRows) {
         JsonNode stats;
         try {
             stats = statsJson == null ? null : JSON.readTree(statsJson);
@@ -139,6 +147,14 @@ final class DeltaLakeMetadataDelete {
         }
         long live = count < 0 ? -1 : count - deleted;
         if (live == 0) {
+            // A stale count equal to the DV cardinality would silently skip live rows, even for DELETE ALL.
+            if (mayMatchPartition(partitions)) {
+                long physical = footerRows.getAsLong();
+                if (physical != count) {
+                    throw new DorisConnectorException("Delta DELETE numRecords " + count
+                            + " differs from Parquet row count " + physical);
+                }
+            }
             return OptionalLong.of(0);
         }
         Truth result = test.apply(new File(partitions, stats, count, live));
