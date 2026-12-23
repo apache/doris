@@ -154,13 +154,17 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         }
         assertEquals(nestedSnapshots, sql("SELECT COUNT(*) FROM t_nested\$snapshots"))
         assertEquals(6L, sql("SELECT COUNT(*) FROM t_nested")[0][0] as long)
-        sql """INSERT OVERWRITE TABLE t_nested
-            SELECT 7, array(named_struct('a',7,'b',CAST(NULL AS STRING))), map('key',CAST(NULL AS INT))
+        def replacementRows = """
+            SELECT 7 AS id, array(named_struct('a',7,'b',CAST(NULL AS STRING))) AS items,
+                   map('key',CAST(NULL AS INT)) AS attrs
             UNION ALL SELECT 8, array(), map()"""
+        // Compare the same projection before and after the write so both size columns retain JDBC BIGINT types.
+        def projection = "id, array_size(items), map_size(attrs), struct_element(items[1],'b'), attrs['key']"
+        def expectedRows = sql("SELECT ${projection} FROM (${replacementRows}) src ORDER BY id")
+        sql "INSERT OVERWRITE TABLE t_nested ${replacementRows}"
         checkWriter("Rust FFI", "supported_overwrite", ["RustWriteTime"])
-        def replaced = sql("""SELECT id, array_size(items), map_size(attrs), struct_element(items[1],'b'), attrs['key']
-                FROM t_nested ORDER BY id""")
-        assertEquals([[7,1,1,null,null],[8,0,0,null,null]], replaced)
+        def replaced = sql("SELECT ${projection} FROM t_nested ORDER BY id")
+        assertEquals(expectedRows, replaced)
         assertSparkDorisResultEquals(spark_paimon("""SELECT id, size(items), size(attrs), items[0].b, attrs['key']
                 FROM paimon.test_paimon_rust_write_db.t_nested ORDER BY id"""), replaced)
 
@@ -212,7 +216,8 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         checkWriter("Rust FFI", "supported_overwrite", ["RustWriteTime"])
         assertEquals([[7,"new"]], sql("SELECT * FROM t_evolved"))
         sql "INSERT INTO t_orc_nested SELECT 1, array(11,22)"
-        checkWriter("Java JNI", "file_format", [])
+        // Uncompressed ORC passes the format check before the writer rejects the array column.
+        checkWriter("Java JNI", "column_type:ARRAY", [])
         assertEquals([[22]], sql("SELECT v[2] FROM t_orc_nested"))
         ["t_orc", "t_orc_zstd"].each { table ->
             sql "INSERT INTO ${table} SELECT 1, 'first' UNION ALL SELECT 2, CAST(NULL AS STRING)"
