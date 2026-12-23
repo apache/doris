@@ -18,6 +18,7 @@
 package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
@@ -346,18 +347,19 @@ class IvmDeltaRewriteState {
     }
 
     /**
-     * Returns true when a SNAPSHOT stream scan actually has pending delta partitions that require
-     * historical version reconstruction; an unchanged snapshot scan lowers to a plain OlapScan.
+     * Returns true when a SNAPSHOT stream scan actually has consumed partitions with pending delta
+     * that require historical changelog reconstruction. DUP_KEYS snapshots and unconsumed or
+     * caught-up partitions lower to a plain single-table OlapScan and should stay inline.
      */
     boolean requiresSnapshotRebuild(LogicalOlapTableStreamScan scan) {
         if (!scan.isSnapshot()) {
             return false;
         }
-        if (includeExhaustedStreams) {
-            return true;
-        }
         OlapTable baseTable = scan.getTable().getBaseTable();
-        OlapTableStream stream = baseTable == null ? null : streams.get(baseTable);
+        if (baseTable == null || baseTable.getKeysType() == KeysType.DUP_KEYS) {
+            return false;
+        }
+        OlapTableStream stream = streams.get(baseTable);
         if (stream == null) {
             return false;
         }
@@ -365,7 +367,14 @@ class IvmDeltaRewriteState {
         if (partitionIds.isEmpty()) {
             partitionIds = new ArrayList<>(baseTable.getPartitionIds());
         }
-        return hasPendingData(stream, partitionIds);
+        for (Long partitionId : partitionIds) {
+            Partition partition = baseTable.getPartition(partitionId);
+            if (partition != null && stream.hasConsumedData(partitionId)
+                    && (includeExhaustedStreams || stream.hasData(partition))) {
+                return true;
+            }
+        }
+        return false;
     }
     boolean preferPostSnapshotOnRight(Plan left, Plan right) {
         long leftRows = estimatePreSnapshotRebuildRows(left);

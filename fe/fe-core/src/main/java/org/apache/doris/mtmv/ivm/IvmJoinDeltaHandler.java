@@ -20,6 +20,7 @@ package org.apache.doris.mtmv.ivm;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -338,7 +339,8 @@ class IvmJoinDeltaHandler {
         slotMapping.putAll(deltaContext.isDeltaOnLeft ? retainedInput.second : deltaInput.second);
         LogicalJoin<?, ?> newJoin = helper.withDeltaOnRight(new LogicalJoin<>(joinType,
                 ExpressionUtils.replace(join.getHashJoinConjuncts(), slotMapping),
-                ExpressionUtils.replace(join.getOtherJoinConjuncts(), slotMapping), join.getDistributeHint(),
+                ExpressionUtils.replace(join.getOtherJoinConjuncts(), slotMapping),
+                remapDistributeHint(join.getDistributeHint(), slotMapping),
                 leftPlan, rightPlan, JoinReorderContext.EMPTY),
                 deltaContext.isDeltaOnLeft, deltaContext.rewriteState);
         // The joined-row branch changes the join type, so its output slots/schema are not the same as the
@@ -372,7 +374,8 @@ class IvmJoinDeltaHandler {
         LogicalJoin<Plan, Plan> matches = new LogicalJoin<>(JoinType.INNER_JOIN,
                 ExpressionUtils.replace(context.join.getHashJoinConjuncts(), mapping),
                 ExpressionUtils.replace(context.join.getOtherJoinConjuncts(), mapping),
-                context.join.getDistributeHint(), retained.first, delta.first, JoinReorderContext.EMPTY);
+                remapDistributeHint(context.join.getDistributeHint(), mapping),
+                retained.first, delta.first, JoinReorderContext.EMPTY);
         // Keep the payload probe inline rather than sharing the retained CTE with `matches`:
         // `changedRows` probes `payload` against the blocking `aggregate` built from `matches`,
         // so sharing a MultiCastDataStreamer CTE would buffer the entire retained side while
@@ -974,6 +977,14 @@ class IvmJoinDeltaHandler {
         }
     }
 
+    private DistributeHint remapDistributeHint(DistributeHint hint, Map<Slot, Slot> slotMapping) {
+        if (hint == null || hint.getSkewInfo() == null) {
+            return hint;
+        }
+        Expression remappedSkewExpr = ExpressionUtils.replace(hint.getSkewExpr(), slotMapping);
+        return new DistributeHint(hint.distributeType, hint.getSkewInfo().withSkewExpr(remappedSkewExpr));
+    }
+
     /**
      * Only materialize a shared outer-join subtree as an explicit CTE when it contains non-trivial
      * computation (joins, aggregates, unions, repeats, or historical snapshot rebuilds with pending
@@ -1042,14 +1053,15 @@ class IvmJoinDeltaHandler {
         }
 
         /**
-         * For FULL OUTER JOIN, the detail branch is a LEFT_OUTER_JOIN (delta on left) or a
-         * RIGHT_OUTER_JOIN (delta on right, which ConvertRightJoinToLeftJoin can commute to a
-         * LEFT_OUTER_JOIN probe). In either orientation the detail delta can stall behind the
-         * opposite snapshot's hash build, so keep the detail delta inline to prevent an unblocked
-         * repair-key aggregate consumer from backing up wide delta blocks in MultiCastDataStreamer.
+         * Keep the detail branch's delta inline whenever it can remain on the probe side of a hash
+         * join (FULL OUTER JOIN in either orientation, or a left-side delta when a distribute hint
+         * or join-order constraint prevents {@code withDeltaOnRight} from placing it on the build
+         * side). Otherwise an unblocked repair consumer sharing the same CTE can back up wide delta
+         * blocks in MultiCastDataStreamer while the detail probe waits for the opposite build.
          */
         private boolean shouldKeepDetailDeltaInline() {
-            return join.getJoinType().isFullOuterJoin();
+            return join.getJoinType().isFullOuterJoin()
+                    || (isDeltaOnLeft && (join.hasDistributeHint() || rewriteState.keepJoinOrder()));
         }
 
         private Pair<Plan, Map<Slot, Slot>> freshDeltaPlan(String alias) {
