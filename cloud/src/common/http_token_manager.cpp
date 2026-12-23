@@ -90,14 +90,9 @@ HttpTokenManager::RotateResult HttpTokenManager::rotate(int64_t grace_period_sec
                                                         const std::string& custom_conf_path) {
     std::lock_guard rotate_lock(rotate_mtx_);
 
-    int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
-    TEST_SYNC_POINT_CALLBACK("HttpTokenManager::now_ms", &now);
-    int64_t expire_at_ms = 0;
+    int64_t grace_ms = 0;
     if (grace_period_seconds < 0 ||
-        __builtin_mul_overflow(grace_period_seconds, int64_t {1000}, &expire_at_ms) ||
-        __builtin_add_overflow(expire_at_ms, now, &expire_at_ms) || expire_at_ms <= 0) {
+        __builtin_mul_overflow(grace_period_seconds, int64_t {1000}, &grace_ms)) {
         return {MetaServiceCode::INVALID_ARGUMENT, "invalid grace_period_seconds", 0};
     }
 
@@ -113,6 +108,7 @@ HttpTokenManager::RotateResult HttpTokenManager::rotate(int64_t grace_period_sec
         return {MetaServiceCode::INVALID_ARGUMENT, "Configured http_token must not be empty", 0};
     }
 
+    int64_t expire_at_ms = 0;
     {
         std::unique_lock lock(mtx_);
         const std::string& current = rotated_ ? current_token_ : config::http_token;
@@ -123,6 +119,14 @@ HttpTokenManager::RotateResult HttpTokenManager::rotate(int64_t grace_period_sec
             }
             LOG(INFO) << "rotate_http_token succeeded (idempotent, unchanged)";
             return {MetaServiceCode::OK, "", previous_expire_at_ms_};
+        }
+
+        int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+        TEST_SYNC_POINT_CALLBACK("HttpTokenManager::now_ms", &now);
+        if (__builtin_add_overflow(now, grace_ms, &expire_at_ms) || expire_at_ms <= 0) {
+            return {MetaServiceCode::INVALID_ARGUMENT, "invalid grace_period_seconds", 0};
         }
 
         if (grace_period_seconds == 0) {

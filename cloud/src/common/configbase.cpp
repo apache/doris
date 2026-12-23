@@ -46,6 +46,7 @@ std::shared_mutex mutable_string_config_lock;
 std::mutex conf_persist_lock;
 std::mutex base_conf_path_lock;
 std::string g_base_conf_path;
+std::string g_custom_conf_path;
 
 // trim string
 std::string& trim(std::string& s) {
@@ -515,14 +516,29 @@ std::string get_base_conf_path() {
     return g_base_conf_path;
 }
 
+void set_custom_conf_path(const std::string& conf_path) {
+    std::lock_guard<std::mutex> lock(base_conf_path_lock);
+    g_custom_conf_path = conf_path;
+}
+
+std::string get_custom_conf_path() {
+    std::lock_guard<std::mutex> lock(base_conf_path_lock);
+    return g_custom_conf_path;
+}
+
 bool read_effective_string_config(const std::string& key, std::string* value, bool* found,
                                   const std::string& base_conf_path,
                                   const std::string& custom_conf_path) {
     *found = false;
     value->clear();
     std::string base_path = base_conf_path.empty() ? get_base_conf_path() : base_conf_path;
-    std::string custom_path =
-            custom_conf_path.empty() ? config::custom_conf_path : custom_conf_path;
+    std::string custom_path = custom_conf_path;
+    if (custom_path.empty()) {
+        custom_path = get_custom_conf_path();
+        if (custom_path.empty()) {
+            custom_path = config::custom_conf_path;
+        }
+    }
     std::error_code ec;
     Properties props;
     if (base_path.empty() || !std::filesystem::is_regular_file(base_path, ec) ||

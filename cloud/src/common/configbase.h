@@ -191,6 +191,8 @@ std::pair<bool, std::string> update_config(const std::string& configs, bool pers
 
 void set_base_conf_path(const std::string& conf_path);
 std::string get_base_conf_path();
+void set_custom_conf_path(const std::string& conf_path);
+std::string get_custom_conf_path();
 
 // Read a single string config from effective config files (base conf overlaid by custom conf if
 // present) without mutating or reloading unrelated in-memory configs.

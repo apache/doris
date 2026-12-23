@@ -89,12 +89,9 @@ Status HttpTokenManager::rotate(int64_t grace_period_seconds, int64_t* previous_
         *previous_expire_at_ms = 0;
     }
 
-    int64_t now = UnixMillis();
-    TEST_SYNC_POINT_CALLBACK("HttpTokenManager::now_ms", &now);
-    int64_t expire_at_ms = 0;
+    int64_t grace_ms = 0;
     if (grace_period_seconds < 0 ||
-        __builtin_mul_overflow(grace_period_seconds, int64_t {1000}, &expire_at_ms) ||
-        __builtin_add_overflow(expire_at_ms, now, &expire_at_ms) || expire_at_ms <= 0) {
+        __builtin_mul_overflow(grace_period_seconds, int64_t {1000}, &grace_ms)) {
         return Status::InvalidArgument("invalid grace_period_seconds");
     }
 
@@ -126,6 +123,13 @@ Status HttpTokenManager::rotate(int64_t grace_period_seconds, int64_t* previous_
             }
             LOG(INFO) << "rotate_http_token succeeded (idempotent, unchanged)";
             return Status::OK();
+        }
+
+        int64_t now = UnixMillis();
+        TEST_SYNC_POINT_CALLBACK("HttpTokenManager::now_ms", &now);
+        int64_t expire_at_ms = 0;
+        if (__builtin_add_overflow(now, grace_ms, &expire_at_ms) || expire_at_ms <= 0) {
+            return Status::InvalidArgument("invalid grace_period_seconds");
         }
 
         if (grace_period_seconds == 0) {

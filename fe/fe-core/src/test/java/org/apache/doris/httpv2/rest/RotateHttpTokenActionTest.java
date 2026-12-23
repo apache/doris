@@ -162,10 +162,14 @@ public class RotateHttpTokenActionTest {
         Assertions.assertTrue(HttpTokenManager.getInstance().verify("token-B"));
         Assertions.assertFalse(HttpTokenManager.getInstance().verify("token-base"));
 
-        // Generic config update blocked, dump masked, and resetPersist preserves overlay http_token.
+        // Generic config update blocked, dump masked, and resetPersist preserves overlay http_token
+        // (including when repairing a malformed custom config file).
         Assertions.assertThrows(ConfigException.class,
                 () -> ConfigBase.setMutableConfig("http_token", "bypassed"));
         Assertions.assertEquals(ConfigBase.SENSITIVE_CONF_MASK, ConfigBase.dump().get("http_token"));
+        ConfigBase.persistConfig(Collections.emptyMap(), true);
+        Assertions.assertEquals("token-B", ConfigBase.readEffectiveConfigValue("http_token"));
+        Files.writeString(customConf, "bad = " + "\\" + "u123\n");
         ConfigBase.persistConfig(Collections.emptyMap(), true);
         Assertions.assertEquals("token-B", ConfigBase.readEffectiveConfigValue("http_token"));
 
@@ -200,9 +204,11 @@ public class RotateHttpTokenActionTest {
         Assertions.assertFalse(HttpTokenManager.getInstance().verify("token-D"));
         Assertions.assertTrue(HttpTokenManager.getInstance().verify("token-E"));
 
-        // Empty config -> BAD_REQUEST; unreadable directory -> INTERNAL_SERVER_ERROR; state unchanged.
+        // Empty custom overlay matches startup (falls back to base); empty base + custom -> BAD_REQUEST.
         fakeNowMs.addAndGet(30L * 1000L);
         Files.writeString(customConf, "http_token =\n");
+        Assertions.assertEquals("token-base", ConfigBase.readEffectiveConfigValue("http_token"));
+        Files.writeString(baseConf, "http_token =\n");
         Assertions.assertEquals(RestApiStatusCode.BAD_REQUEST.code,
                 call(action, "token-E", null, null).getCode());
         Files.delete(customConf);

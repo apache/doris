@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.reflect.Field;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Paths;
@@ -152,6 +153,7 @@ public class ConfigBase {
     private static String confFile;
     private static String customConfFile;
     private static String lastReadableCustomAuditPolicy;
+    private static String lastReadableCustomHttpToken;
     public static Class<? extends ConfigBase> confClass;
     public static Map<String, Field> confFields;
 
@@ -201,24 +203,28 @@ public class ConfigBase {
     public void initCustom(String customConfFile) throws Exception {
         this.customConfFile = customConfFile;
         lastReadableCustomAuditPolicy = null;
+        lastReadableCustomHttpToken = null;
         File file = new File(customConfFile);
         if (file.exists() && file.isFile()) {
             // customConfFile is introduced in version 0.14, for compatibility, check if it exist
             // config in customConfFile will overwrite the config in confFile
-            lastReadableCustomAuditPolicy = initConf(customConfFile);
+            Properties customProps = initConf(customConfFile);
+            lastReadableCustomAuditPolicy = customProps.getProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON);
+            lastReadableCustomHttpToken = customProps.getProperty("http_token");
         }
     }
 
-    private String initConf(String confFile) throws Exception {
+    private Properties initConf(String confFile) throws Exception {
         Properties props = new Properties();
         try (FileReader fr = new FileReader(confFile)) {
             props.load(fr);
         }
-        String auditPolicy = props.getProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON);
+        Properties rawProps = new Properties();
+        rawProps.putAll(props);
         replacedByEnv(props);
         setFields(props, isLdapConfig);
         warnUnknownConfigKeys(confFile, props);
-        return auditPolicy;
+        return rawProps;
     }
 
     // Keys that start with an uppercase letter and consist only of uppercase letters,
@@ -573,6 +579,7 @@ public class ConfigBase {
             // Reset must still repair an invalid overlay. Keep the opt-in from the last readable version.
             LOG.warn("Resetting malformed custom configuration", e);
             auditPolicy = lastReadableCustomAuditPolicy;
+            persistedHttpToken = lastReadableCustomHttpToken;
         }
 
         if (resetPersist) {
@@ -595,6 +602,7 @@ public class ConfigBase {
                     + "will overwrite the configurations in fe.conf");
         }
         lastReadableCustomAuditPolicy = props.getProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON);
+        lastReadableCustomHttpToken = props.getProperty("http_token");
     }
 
     public static int getConfigNumByVariableAnnotation(VariableAnnotation type) {
@@ -611,24 +619,8 @@ public class ConfigBase {
         return num;
     }
 
-    // Reads a single string config from fe.conf overlaid by fe_custom.conf without mutating
-    // unrelated runtime configs.
-    public static synchronized String readEffectiveConfigValue(String key) throws Exception {
-        if (Strings.isNullOrEmpty(confFile)) {
-            throw new IOException("FE config file path is not initialized");
-        }
-        Properties merged = new Properties();
-        try (FileReader fr = new FileReader(confFile)) {
-            merged.load(fr);
-        }
-        if (!Strings.isNullOrEmpty(customConfFile)) {
-            try (BufferedReader br = Files.newBufferedReader(Paths.get(customConfFile))) {
-                merged.load(br);
-            } catch (NoSuchFileException e) {
-                // Optional custom overlay does not exist.
-            }
-        }
-        String raw = merged.getProperty(key);
+    private static String resolvePropertyValue(Properties props, String key) throws Exception {
+        String raw = props.getProperty(key);
         if (raw == null) {
             return "";
         }
@@ -636,5 +628,34 @@ public class ConfigBase {
         single.setProperty(key, raw);
         replacedByEnv(single);
         return single.getProperty(key).trim();
+    }
+
+    // Reads a single string config from fe.conf overlaid by fe_custom.conf without mutating
+    // unrelated runtime configs, matching startup precedence (non-empty custom value overrides base).
+    public static synchronized String readEffectiveConfigValue(String key) throws Exception {
+        if (Strings.isNullOrEmpty(confFile)) {
+            throw new IOException("FE config file path is not initialized");
+        }
+        Properties baseProps = new Properties();
+        try (FileReader fr = new FileReader(confFile)) {
+            baseProps.load(fr);
+        }
+        String value = resolvePropertyValue(baseProps, key);
+        if (!Strings.isNullOrEmpty(customConfFile)) {
+            Properties customProps = new Properties();
+            try (BufferedReader br = Files.newBufferedReader(Paths.get(customConfFile), Charset.defaultCharset())) {
+                customProps.load(br);
+                if ("http_token".equals(key)) {
+                    lastReadableCustomHttpToken = customProps.getProperty("http_token");
+                }
+                String customValue = resolvePropertyValue(customProps, key);
+                if (!customValue.isEmpty()) {
+                    value = customValue;
+                }
+            } catch (NoSuchFileException e) {
+                // Optional custom overlay does not exist.
+            }
+        }
+        return value;
     }
 }

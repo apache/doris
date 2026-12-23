@@ -98,16 +98,12 @@ public class HttpTokenManager {
 
     public RotateResult rotate(long gracePeriodSeconds) {
         synchronized (rotateLock) {
-            long now = clockMs.getAsLong();
-            long expireAtMs;
+            long graceMs;
             try {
                 if (gracePeriodSeconds < 0L) {
                     throw new ArithmeticException();
                 }
-                expireAtMs = Math.addExact(now, Math.multiplyExact(gracePeriodSeconds, 1000L));
-                if (expireAtMs <= 0L) {
-                    throw new ArithmeticException();
-                }
+                graceMs = Math.multiplyExact(gracePeriodSeconds, 1000L);
             } catch (ArithmeticException e) {
                 return new RotateResult(false, true, "invalid grace_period_seconds", 0L);
             }
@@ -132,6 +128,17 @@ public class HttpTokenManager {
                 LOG.info("rotate_http_token succeeded (idempotent, unchanged)");
                 return new RotateResult(true, false, "", state.previousExpireAtMs);
             }
+
+            long expireAtMs;
+            try {
+                expireAtMs = Math.addExact(clockMs.getAsLong(), graceMs);
+                if (expireAtMs <= 0L) {
+                    throw new ArithmeticException();
+                }
+            } catch (ArithmeticException e) {
+                return new RotateResult(false, true, "invalid grace_period_seconds", 0L);
+            }
+
             state = new TokenState(configuredToken, gracePeriodSeconds == 0L ? "" : current, expireAtMs, true);
             Config.http_token = configuredToken;
             LOG.info("rotate_http_token succeeded");
