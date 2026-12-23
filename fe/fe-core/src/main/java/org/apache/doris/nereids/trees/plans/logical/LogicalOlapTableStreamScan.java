@@ -49,7 +49,6 @@ import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 import org.apache.commons.lang3.tuple.Pair;
 
 import java.util.Collection;
@@ -194,8 +193,6 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
                                 exprIdGenerator.getNextId(), table, baseSchema.get(i), qualified()
                         ).withSubPath(subPath);
                         slots.add(slotReference);
-                        subPathToSlotMap.computeIfAbsent(slot, k -> Maps.newHashMap())
-                                .put(subPath, slotReference);
                     }
                 }
             }

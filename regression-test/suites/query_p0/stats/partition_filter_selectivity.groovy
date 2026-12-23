@@ -73,4 +73,20 @@ suite("partition_filter_selectivity") {
         WHERE (dt = '2026-01-01' AND payload = 0) OR dt = '2026-01-02'
         GROUP BY dt
     """
+
+    // A second IN selectivity would reduce the estimate from 4,000 rows to 160.
+    sql """
+        ALTER TABLE partition_filter_selectivity MODIFY COLUMN dt SET STATS (
+            'row_count'='4000', 'ndv'='100', 'num_nulls'='0', 'data_size'='16000',
+            'min_value'='2026-01-01', 'max_value'='2026-04-10'
+        )
+    """
+    explain {
+        sql """
+            OPTIMIZED PLAN
+            SELECT id FROM partition_filter_selectivity
+            WHERE dt IN ('2026-01-01', '2026-01-02', '2026-01-03', '2026-01-04')
+        """
+        contains "stats=4,000, projects="
+    }
 }

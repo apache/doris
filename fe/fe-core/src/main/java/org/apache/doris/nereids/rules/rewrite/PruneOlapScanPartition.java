@@ -36,6 +36,7 @@ import org.apache.doris.nereids.rules.expression.rules.PartitionPruner.Partition
 import org.apache.doris.nereids.rules.expression.rules.SortedPartitionRanges;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.plans.PartitionPrunablePredicate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -108,6 +109,10 @@ public class PruneOlapScanPartition implements RewriteRuleFactory {
                             LogicalOlapScan prunedScan = (LogicalOlapScan) rewrittenLogicalRelation;
                             Set<Expression> prunableConjuncts = ExpressionUtils.extractConjunctionToSet(
                                     prunedRes.second.get());
+                            // A filter on non-partition columns produces a synthetic TRUE.
+                            if (prunableConjuncts.size() == 1 && prunableConjuncts.contains(BooleanLiteral.TRUE)) {
+                                return filter.withChildren(ImmutableList.of(prunedScan));
+                            }
                             List<Slot> partitionSlots = getPartitionSlots(prunedScan, prunedScan.getTable());
                             if (partitionSlots != null) {
                                 PartitionPrunablePredicate entry = new PartitionPrunablePredicate(
