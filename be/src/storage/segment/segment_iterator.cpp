@@ -3565,14 +3565,6 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
         }
     }
 
-    // A predicate evaluates nested definitions inline. Projection expands
-    // constants in slot order. Publishing either the inner or the outer
-    // result early can change rounding or skip a constant-argument check.
-    // Keep reuse inside the filter for scans with dependent virtual columns.
-    if (_has_nested_virtual_columns) {
-        cache.reset();
-    }
-
     std::vector<uint32_t> materialized_block_ordinals;
     materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size());
     for (auto ordinal : _predicate_ordinals) {
@@ -3582,15 +3574,16 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     }
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
-    if (cache && !can_filter_all) {
-        cache->publish_full_columns(*block, materialized_block_ordinals);
-    }
     RETURN_IF_CATCH_EXCEPTION(
             Block::filter_block_internal(block, materialized_block_ordinals, filter));
 
     selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
-    if (cache) {
-        cache->publish_subsets(*block, filter, selected_size);
+    // A predicate evaluates nested definitions inline. Projection expands
+    // constants in slot order. Keep that order for dependent slots.
+    // A read limit can still remove rows from either end of the batch.
+    if (cache && !_has_nested_virtual_columns &&
+        (_opts.read_limit == 0 || _rows_returned + selected_size <= _opts.read_limit)) {
+        cache->publish_matching_columns(*block, filter, selected_size);
     }
     _opts.stats->rows_expr_cond_filtered += original_size - selected_size;
     return Status::OK();

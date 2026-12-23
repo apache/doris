@@ -8,6 +8,12 @@
 -- !negative_zero --
 true
 
+-- !single_pattern --
+ab
+
+-- !search_position --
+1
+
 -- !null_selector --
 1
 

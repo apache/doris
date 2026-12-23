@@ -65,12 +65,6 @@ class FunctionInnerProduct final : public FunctionArrayDistance<InnerProduct> {
 public:
     static FunctionPtr create() { return std::make_shared<FunctionInnerProduct>(); }
 
-    // For maps, the one-row path can swap the probe side. This changes the
-    // order of FLOAT additions. The array path uses the same order for each row.
-    bool can_reuse_result_for_arguments(const DataTypes& arguments) const override {
-        return arguments[0]->get_primitive_type() != TYPE_MAP;
-    }
-
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
         if (arguments.size() != 2) {
             throw doris::Exception(ErrorCode::INVALID_ARGUMENT, "Invalid number of arguments");

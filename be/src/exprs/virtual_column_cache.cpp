@@ -96,24 +96,8 @@ void VirtualColumnCache::store(int cid, const IColumn::Selector* selector,
     _remaining_bytes -= bytes;
 }
 
-void VirtualColumnCache::publish_full_columns(Block& block, std::vector<uint32_t>& ordinals) {
-    DCHECK_EQ(_block, &block);
-    for (auto& [cid, entry] : _entries) {
-        if (entry.full) {
-            DCHECK(check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get()));
-            // A full result supplies the output. Release the filter-only subsets.
-            entry.subsets.clear();
-            // Transfer ownership before Block::filter_block_internal checks for shared columns.
-            block.replace_by_position(cid, std::move(entry.full));
-            if (std::ranges::find(ordinals, cid) == ordinals.end()) {
-                ordinals.push_back(cid);
-            }
-        }
-    }
-}
-
-void VirtualColumnCache::publish_subsets(Block& block, const IColumn::Filter& filter,
-                                         size_t survivors) {
+void VirtualColumnCache::publish_matching_columns(Block& block, const IColumn::Filter& filter,
+                                                  size_t survivors) {
     DCHECK_EQ(_block, &block);
     DCHECK_EQ(filter.size(), _rows);
     if (survivors == 0) {
@@ -121,6 +105,11 @@ void VirtualColumnCache::publish_subsets(Block& block, const IColumn::Filter& fi
     }
     DorisVector<uint32_t> selected;
     for (auto& [cid, entry] : _entries) {
+        DCHECK(check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get()));
+        if (entry.full && survivors == _rows) {
+            block.replace_by_position(cid, std::move(entry.full));
+            continue;
+        }
         for (auto& subset : entry.subsets) {
             if (subset.rows.size() != survivors) {
                 continue;

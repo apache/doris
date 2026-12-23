@@ -248,9 +248,9 @@ public:
 
     virtual bool is_blockable() const { return false; }
 
-    // Can a caller reuse a result for the same rows or a subset? The caller also checks
+    // Can a caller skip a repeated call on the same input rows? The caller also checks
     // determinism and the argument expressions. Opt out for per-call effects (sleep),
-    // generated values, or values and errors that depend on the batch.
+    // generated values or results tied to a particular evaluation context.
     // Handling constant columns inside execute_impl (e.g. add) is independent of reuse.
     virtual bool can_reuse_result() const { return true; }
 
@@ -447,12 +447,6 @@ public:
         return use_default_implementation_for_constants();
     }
 
-    // A single implementation can dispatch to different algorithms by argument type.
-    // DefaultFunction has the bound types. IFunction alone does not have them.
-    virtual bool can_reuse_result_for_arguments(const DataTypes&) const {
-        return can_reuse_result();
-    }
-
     using PreparedFunctionImpl::execute;
     using FunctionBuilderImpl::get_return_type_impl;
     using FunctionBuilderImpl::get_variadic_argument_types_impl;
@@ -550,9 +544,7 @@ public:
 
     bool is_blockable() const override { return function->is_blockable(); }
 
-    bool can_reuse_result() const override {
-        return function->can_reuse_result_for_arguments(arguments);
-    }
+    bool can_reuse_result() const override { return function->can_reuse_result(); }
 
     ZoneMapFilterResult evaluate_zonemap_filter(
             const ZoneMapEvalContext& ctx, const VExprSPtrs& function_arguments) const override {

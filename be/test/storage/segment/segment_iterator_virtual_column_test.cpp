@@ -86,7 +86,7 @@ public:
         }
         auto values = ColumnUInt8::create();
         for (size_t i = 0; i < count; ++i) {
-            values->insert_value((selector ? (*selector)[i] : i) % 2 == 0);
+            values->insert_value(keep_all || (selector ? (*selector)[i] : i) % 2 == 0);
         }
         result = std::move(values);
         return Status::OK();
@@ -96,6 +96,7 @@ public:
 
     mutable size_t calls = 0;
     bool deterministic = true;
+    bool keep_all = false;
     bool fail = false;
 };
 
@@ -384,6 +385,7 @@ TEST(SegmentIteratorVirtualColumnTest, ShareAcrossConjunctsAndOutputOnlyWithinOn
     StorageReadOptions options(stats);
     SegmentIterator iter(segment, read_schema, options);
     auto first = std::make_shared<CountingVirtualColumn>();
+    first->keep_all = true;
     auto second = std::make_shared<CountingVirtualColumn>();
     auto output = std::make_shared<CountingVirtualColumn>();
     iter._common_expr_ctxs_push_down = {make_counting_virtual_ref(first),
@@ -393,10 +395,10 @@ TEST(SegmentIteratorVirtualColumnTest, ShareAcrossConjunctsAndOutputOnlyWithinOn
     block.insert({ColumnNothing::create(0), first->data_type(), "virtual_column"});
     for (size_t batch = 1; batch <= 2; ++batch) {
         iter._init_virtual_columns(&block);
-        // The first column is a placeholder. Input positions 0 and 2 correspond to 3 and 11.
+        // The first column is a placeholder. Both rows survive. Their storage row IDs are 3 and 11.
         ASSERT_EQ(block.rows(), 0);
-        uint16_t rowids[] = {3, 7, 11, 12};
-        iter._selected_size = 4;
+        uint16_t rowids[] = {3, 11};
+        iter._selected_size = 2;
         ASSERT_TRUE(iter._execute_common_expr(rowids, iter._selected_size, &block).ok());
         EXPECT_EQ(iter._selected_size, 2);
         EXPECT_EQ(rowids[0], 3);
@@ -407,33 +409,75 @@ TEST(SegmentIteratorVirtualColumnTest, ShareAcrossConjunctsAndOutputOnlyWithinOn
     }
 }
 
+TEST(SegmentIteratorVirtualColumnTest, ReevaluateWhenFilterOrLimitChangesRows) {
+    auto schema = make_tablet_schema();
+    auto segment = std::make_shared<Segment>(0, RowsetId(), schema, InvertedIndexFileInfo());
+    auto read_schema = std::make_shared<::doris::ReadSchema>(schema->columns());
+    OlapReaderStatistics stats;
+    for (bool use_limit : {false, true}) {
+        SCOPED_TRACE(use_limit);
+        StorageReadOptions options(stats);
+        options.read_limit = use_limit ? 1 : 0;
+        SegmentIterator iter(segment, read_schema, options);
+        // Two rows suffice. Either the predicate removes row 1 or the limit does.
+        // Both predicates may use the same result. The projection must compute
+        // its own result because a one-row batch can select a different algorithm.
+        auto expr = std::make_shared<CountingVirtualColumn>();
+        expr->keep_all = use_limit;
+        auto ref = make_counting_virtual_ref(expr);
+        iter._common_expr_ctxs_push_down = {ref, ref};
+        iter._virtual_column_exprs[0] = std::make_shared<VExprContext>(expr);
+        Block block;
+        block.insert({ColumnNothing::create(0), expr->data_type(), "virtual_column"});
+        uint16_t rowids[] = {0, 1};
+        iter._selected_size = 2;
+        ASSERT_TRUE(iter._execute_common_expr(rowids, iter._selected_size, &block).ok());
+        ASSERT_EQ(expr->calls, 1);
+        ASSERT_TRUE(iter._apply_read_limit_to_selected_rows(&block, iter._selected_size).ok());
+        ASSERT_EQ(iter._selected_size, 1);
+        ASSERT_TRUE(iter._materialization_of_virtual_column(&block).ok());
+        EXPECT_EQ(expr->calls, 2);
+        ASSERT_EQ(block.rows(), 1);
+        EXPECT_TRUE(block.get_by_position(0).column->get_bool(0));
+    }
+}
+
 TEST(SegmentIteratorVirtualColumnTest, PreserveNestedMaterializationOrder) {
     auto schema = make_tablet_schema();
     auto segment = std::make_shared<Segment>(0, RowsetId(), schema, InvertedIndexFileInfo());
     auto read_schema = std::make_shared<::doris::ReadSchema>(schema->columns());
     OlapReaderStatistics stats;
-    StorageReadOptions options(stats);
-    auto inner = std::make_shared<CountingVirtualColumn>();
-    auto ref = make_counting_virtual_ref(inner);
-    // Column 1 reads column 0. The output step must materialize both slots
-    // in the original order even if the predicate kept every input row.
-    options.virtual_column_exprs[0] = std::make_shared<VExprContext>(inner);
-    options.virtual_column_exprs[1] = ref;
-    SegmentIterator iter(segment, read_schema, options);
-    iter._init_virtual_column_exprs();
-    auto outer = make_counting_virtual_ref(ref->root(), 1);
-    iter._common_expr_ctxs_push_down = {outer, outer};
-    Block block;
-    block.insert({ColumnNothing::create(0), inner->data_type(), "inner"});
-    block.insert({ColumnNothing::create(0), inner->data_type(), "outer"});
-    uint16_t rowids[] = {0};
-    iter._selected_size = 1;
-    ASSERT_TRUE(iter._execute_common_expr(rowids, iter._selected_size, &block).ok());
-    ASSERT_EQ(iter._selected_size, 1);
-    EXPECT_EQ(inner->calls, 1);
-    for (int cid : {0, 1}) {
-        EXPECT_NE(check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get()),
-                  nullptr);
+    for (bool wrapped : {false, true}) {
+        SCOPED_TRACE(wrapped);
+        StorageReadOptions options(stats);
+        auto inner = std::make_shared<CountingVirtualColumn>();
+        auto ref = make_counting_virtual_ref(inner);
+        // Column 1 depends on column 0. Cover both a direct reference and
+        // NOT(column 0). A root-only check misses the function argument.
+        options.virtual_column_exprs[0] = std::make_shared<VExprContext>(inner);
+        options.virtual_column_exprs[1] = ref;
+        auto predicate = ref;
+        if (wrapped) {
+            auto parent = make_virtual_function("not", inner->data_type(), {ref->root()});
+            options.virtual_column_exprs[1] = std::make_shared<VExprContext>(parent);
+        } else {
+            predicate = make_counting_virtual_ref(ref->root(), 1);
+        }
+        SegmentIterator iter(segment, read_schema, options);
+        iter._init_virtual_column_exprs();
+        iter._common_expr_ctxs_push_down = {predicate, predicate};
+        Block block;
+        block.insert({ColumnNothing::create(0), inner->data_type(), "inner"});
+        block.insert({ColumnNothing::create(0), inner->data_type(), "outer"});
+        uint16_t rowids[] = {0};
+        iter._selected_size = 1;
+        ASSERT_TRUE(iter._execute_common_expr(rowids, iter._selected_size, &block).ok());
+        ASSERT_EQ(iter._selected_size, 1);
+        EXPECT_EQ(inner->calls, 1);
+        for (int cid : {0, 1}) {
+            EXPECT_NE(check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get()),
+                      nullptr);
+        }
     }
 }
 
@@ -480,12 +524,11 @@ TEST(SegmentIteratorVirtualColumnTest, SubsetHandoffRequiresExactSurvivors) {
         ASSERT_TRUE(ctx->root()->execute_column(ctx.get(), &block, &selector, 2, result).ok());
     }
     EXPECT_FALSE(cache.lookup(0, nullptr, 4, result));
-    std::vector<uint32_t> ordinals;
-    cache.publish_full_columns(block, ordinals);
-    EXPECT_TRUE(ordinals.empty());
-    cache.publish_subsets(block, {0, 1, 0, 1}, 2);
+    // The full entry must not hide a subset with exactly the surviving rows.
+    cache.store(0, nullptr, ColumnUInt8::create(4, 0));
+    cache.publish_matching_columns(block, {0, 1, 0, 1}, 2);
     EXPECT_EQ(block.rows(), 0);
-    cache.publish_subsets(block, {1, 0, 0, 1}, 2);
+    cache.publish_matching_columns(block, {1, 0, 0, 1}, 2);
     ASSERT_EQ(block.rows(), 2);
     EXPECT_TRUE(block.get_by_position(0).column->get_bool(0));
     EXPECT_FALSE(block.get_by_position(0).column->get_bool(1));
@@ -506,8 +549,12 @@ TEST(SegmentIteratorVirtualColumnTest, ShortCircuitLowerReusesOnlyMatchingSurviv
 
     // IF(take, lower(s) > bound, fallback) evaluates lower only at positions [0, 2].
     // Three rows are sufficient for two distinct selections of size two.
-    for (bool match : {true, false}) {
+    // A read limit can turn a matching subset into a different output row set.
+    // Use three small strings to cover that case without a large LPAD allocation.
+    for (auto [match, limit] : {std::pair {true, 0}, {false, 0}, {true, 1}}) {
         SCOPED_TRACE(match);
+        SCOPED_TRACE(limit);
+        options.read_limit = limit;
         SegmentIterator iter(segment, read_schema, options);
         iter._common_expr_ordinals = {1, 2};
         TExprNode node;
@@ -557,13 +604,16 @@ TEST(SegmentIteratorVirtualColumnTest, ShortCircuitLowerReusesOnlyMatchingSurviv
         EXPECT_EQ(rowids[1], 11);
         EXPECT_EQ(lower->calls, 1);
 
-        // [0, 2] can reuse ["b", "c"]. [1, 2] needs a fresh result ["d", "c"].
+        // [0, 2] can reuse ["b", "c"]. Recompute for [1, 2] or [0].
+        ASSERT_TRUE(iter._apply_read_limit_to_selected_rows(&block, iter._selected_size).ok());
         ASSERT_TRUE(iter._materialization_of_virtual_column(&block).ok());
-        EXPECT_EQ(output->calls, match ? 0 : 1);
+        EXPECT_EQ(output->calls, match && !limit ? 0 : 1);
         const auto& result = block.get_by_position(0).column;
-        ASSERT_EQ(result->size(), 2);
+        ASSERT_EQ(result->size(), limit ? 1 : 2);
         EXPECT_EQ(result->get_data_at(0).to_string(), match ? "b" : "d");
-        EXPECT_EQ(result->get_data_at(1).to_string(), "c");
+        if (!limit) {
+            EXPECT_EQ(result->get_data_at(1).to_string(), "c");
+        }
     }
 }
 
@@ -672,23 +722,16 @@ TEST(SegmentIteratorVirtualColumnTest, KeepConstantsCompactUntilFinalRowCount) {
             ASSERT_TRUE(is_column_const(*result));
             ASSERT_EQ(result->size(), subset ? 2 : 3);
         }
-        std::vector<uint32_t> ordinals;
-        if (!subset) {
-            ordinals.push_back(0);
-        }
-        cache.publish_full_columns(block, ordinals);
-        ASSERT_EQ(ordinals.size(), subset ? 0 : 1);
-        if (!subset) {
-            ASSERT_TRUE(is_column_const(*block.get_by_position(0).column));
-        }
-        Block::filter_block_internal(&block, ordinals, {1, 0, 1});
-        iter._selected_size = 2;
-        cache.publish_subsets(block, {1, 0, 1}, iter._selected_size);
+        // Both forms match the output rows here. Exercise the constant
+        // representation independently of the iterator's read-limit guard.
+        IColumn::Filter filter {1, static_cast<uint8_t>(!subset), 1};
+        iter._selected_size = subset ? 2 : 3;
+        cache.publish_matching_columns(block, filter, iter._selected_size);
         const auto& column = block.get_by_position(0).column;
         ASSERT_TRUE(is_column_const(*column));
-        ASSERT_EQ(column->size(), 2);
+        ASSERT_EQ(column->size(), iter._selected_size);
 
-        // One row fails the filter. The read limit removes one more row.
+        // The limit trims the compact result before the final expansion.
         ASSERT_TRUE(iter._apply_read_limit_to_selected_rows(&block, iter._selected_size).ok());
         ASSERT_EQ(iter._selected_size, 1);
         ASSERT_TRUE(is_column_const(*column));

@@ -347,17 +347,9 @@ using FunctionJsonbParseErrorNull =
 using FunctionJsonbParseErrorValue =
         FunctionJsonbParseBase<NullalbeMode::FOLLOW_INPUT, JsonbParseErrorMode::RETURN_VALUE>;
 
-// A constant path is parsed before the NULL document check. A vector path
-// is parsed after that check. Filtering can turn the path into a constant.
-// Reusing a result for the remaining rows can then hide an invalid path.
-class FunctionWithJsonPathValidation : public IFunction {
-public:
-    bool can_reuse_result() const override { return false; }
-};
-
 // func(jsonb, [varchar, varchar, ...]) -> nullable(type)
 template <typename Impl>
-class FunctionJsonbExtract : public FunctionWithJsonPathValidation {
+class FunctionJsonbExtract : public IFunction {
 public:
     static constexpr auto name = Impl::name;
     static constexpr auto alias = Impl::alias;
@@ -478,7 +470,7 @@ public:
     }
 };
 
-class FunctionJsonbKeys : public FunctionWithJsonPathValidation {
+class FunctionJsonbKeys : public IFunction {
 public:
     static constexpr auto name = "json_keys";
     static constexpr auto alias = "jsonb_keys";
@@ -1332,7 +1324,7 @@ using FunctionJsonbExtractJsonb = FunctionJsonbExtract<JsonbExtractJsonb>;
 using FunctionJsonbExtractJsonbNoQuotes = FunctionJsonbExtract<JsonbExtractJsonbNoQuotes>;
 
 template <typename Impl>
-class FunctionJsonbLength : public FunctionWithJsonPathValidation {
+class FunctionJsonbLength : public IFunction {
 public:
     static constexpr auto name = "json_length";
     String get_name() const override { return name; }
@@ -1447,7 +1439,7 @@ struct JsonbLengthAndPathImpl {
 };
 
 template <typename Impl>
-class FunctionJsonbContains : public FunctionWithJsonPathValidation {
+class FunctionJsonbContains : public IFunction {
 public:
     static constexpr auto name = "json_contains";
     String get_name() const override { return name; }
@@ -2529,11 +2521,6 @@ private:
 
 public:
     static constexpr auto name = "json_search";
-
-    // A one-row batch validates the mode before it checks for a NULL document.
-    // The vector path skips the mode check for a NULL document.
-    bool can_reuse_result() const override { return false; }
-
     static FunctionPtr create() { return std::make_shared<FunctionJsonSearch>(); }
 
     String get_name() const override { return name; }

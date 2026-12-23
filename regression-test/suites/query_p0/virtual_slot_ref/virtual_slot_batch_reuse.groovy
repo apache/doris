@@ -31,15 +31,17 @@ suite("virtual_slot_batch_reuse") {
             id INT NOT NULL, x DECIMAL(20,4) NOT NULL, f BOOLEAN NOT NULL,
             y DECIMAL(20,4) NOT NULL, m MAP<INT,FLOAT> NOT NULL, j JSON NULL,
             mode_arg VARCHAR(8) NOT NULL, a DOUBLE NULL, b DOUBLE NOT NULL,
-            threshold INT NOT NULL, s STRING NULL, payload STRING NOT NULL
+            threshold INT NOT NULL, s STRING NULL, payload STRING NOT NULL,
+            d DATETIME NULL, path_arg STRING NOT NULL, needles ARRAY<STRING> NOT NULL
         ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1")
     """
     sql """
         INSERT INTO virtual_slot_batch_reuse VALUES
         (1, 0.0001, TRUE, 1, map(3,1073741824,2,-1073741824,1,1), NULL, 'bad',
-         CAST('-0.0' AS DOUBLE), 2, 1, 't', 'ab'),
-        (2, -1, FALSE, 1, map(1,-2), '{"k":"x"}', 'one', NULL, 2, 1, NULL, 'cd')
+         CAST('-0.0' AS DOUBLE), 2, 1, 't', 'ab', NULL, '', ['a']),
+        (2, -1, FALSE, 1, map(1,-2), '{"k":"x"}', 'one', NULL, 2, 1, NULL, 'cd',
+         '2025-01-01 00:00:00', '/a', ['q'])
     """
 
     // IF returns a constant after filtering. Compare every decimal digit.
@@ -77,8 +79,45 @@ suite("virtual_slot_batch_reuse") {
         }
     }
 
-    // Only row 2 reaches TRIM. LOWER must produce a constant NULL for this row.
+    // The two input rows give positions 1 and 0. Only row 1 survives.
+    // IF now returns a constant string. The search function must reject
+    // the combination of a constant string and an array column.
+    def pos = "element_at(multi_search_all_positions(IF(f,'abc','xyz'),needles),1)"
+    test {
+        sql "SELECT ${pos} FROM virtual_slot_batch_reuse WHERE ${pos} > 0 ORDER BY id"
+        exception "non-constant needles in constant haystack"
+    }
+
+    // Both rows are needed to make IF return a vector of patterns.
+    // Only row 1 passes. In the projection its pattern is constant and
+    // a limit of 1 keeps the original string instead of a NULL element.
+    def part = "element_at(split_by_regexp(payload,IF(f,'[',','),1),1)"
+    qt_single_pattern """
+        SELECT ${part} FROM virtual_slot_batch_reuse WHERE ${part} IS NULL ORDER BY id
+    """
+
+    // In a mixed batch the first row skips validation because its date
+    // is NULL or its path is empty. When row 1 is alone, IF supplies a
+    // constant. The original projection checks that constant first.
+    def zone = "convert_tz(d,IF(f,'BadZone','UTC'),'UTC')"
+    test {
+        sql "SELECT ${zone} FROM virtual_slot_batch_reuse WHERE ${zone} IS NULL ORDER BY id"
+        exception "invalid timezone"
+    }
+    def xml = "xpath_string(IF(f,'bad','<a>ok</a>'),path_arg)"
+    test {
+        sql "SELECT ${xml} FROM virtual_slot_batch_reuse WHERE ${xml} IS NULL ORDER BY id"
+        exception "failed to parse XML string"
+    }
+
     sql "set short_circuit_evaluation=true"
+    // Short-circuit IF builds a vector even for one row. The same search
+    // is valid in this mode and must return the first position.
+    qt_search_position """
+        SELECT ${pos} FROM virtual_slot_batch_reuse WHERE ${pos} > 0 ORDER BY id
+    """
+
+    // Only row 2 reaches TRIM. LOWER must produce a constant NULL for this row.
     qt_null_selector """
         SELECT id FROM virtual_slot_batch_reuse
         WHERE coalesce(length(lower(s)), length(trim(payload, lower(s))), 0) >= threshold
