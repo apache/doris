@@ -335,6 +335,15 @@ protected:
             _skip_indices.reserve(std::bit_ceil(batch));
         }
         _skip_indices.resize(batch);
+        // Gather once per fragment: even a small dictionary can expand to a large STRING
+        // buffer. Only a direct gather spanning multiple windows needs separate compact IDs.
+        DorisVector<uint32_t> compact;
+        if (consumer && batch < total) {
+            compact.resize(selection.selected_values);
+            indices = compact;
+        } else if (consumer) {
+            indices = _skip_indices;
+        }
         size_t next = 0;
         size_t written = 0;
         for (size_t start = 0; start < total;) {
@@ -342,9 +351,8 @@ protected:
             const size_t end = start + count;
             RETURN_IF_ERROR(decode_dictionary_indices_into(std::span(_skip_indices).first(count),
                                                            row_offset + start));
-            // The index path gathers once from the caller's compact buffer. Direct consumers
-            // use the validated prefix in place. Carry a range crossing the boundary forward.
-            auto* dst = consumer ? _skip_indices.data() : indices.data() + written;
+            // A single window can compact into its own validated prefix.
+            auto* dst = indices.data() + written;
             size_t kept = 0;
             while (next < selection.ranges.size() && selection.ranges[next].first < end) {
                 const auto& range = selection.ranges[next];
@@ -366,14 +374,11 @@ protected:
                 }
                 ++next;
             }
-            if (consumer && kept != 0) {
-                RETURN_IF_ERROR(consumer->consume_indices(dst, kept));
-            }
             written += kept;
             start = end;
         }
         DORIS_CHECK_EQ(written, selection.selected_values);
-        return Status::OK();
+        return consumer ? consumer->consume_indices(indices.data(), written) : Status::OK();
     }
 
     Status skip_values(size_t num_values) override {

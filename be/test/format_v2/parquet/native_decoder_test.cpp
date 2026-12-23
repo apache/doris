@@ -2471,6 +2471,31 @@ TEST(ParquetV2NativeDecoderTest, NullableSparseSelectionRemapsConversionFailures
     EXPECT_EQ(statistics.hybrid_selection_null_fallback_batches, 0);
 }
 
+TEST(ParquetV2NativeDecoderTest, SparseDictionarySizesStringOutputOnceAcrossWindows) {
+    // A small dictionary can produce a large result. Two independent appends would
+    // grow the character buffer from 4 to 8 MiB while the old 4 MiB is still charged.
+    constexpr size_t rows = 16384;
+    const std::string value(4095, 'x');
+    std::vector<uint8_t> filter(rows, 0);
+    for (size_t row = 0; row < rows; row += 8) {
+        filter[row] = 1;
+    }
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "dict-string");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto output = DataTypeString().create_column();
+    ColumnChunkReaderStatistics statistics;
+    auto status = materialize_selected_dictionary_strings({value}, std::vector<uint32_t>(rows, 0),
+                                                          rows, {rows, 0}, filter, &output, nullptr,
+                                                          &statistics);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output->size(), rows / 8);
+    EXPECT_EQ(output->get_data_at(0).to_string_view(), value);
+    EXPECT_EQ(output->get_data_at(output->size() - 1).to_string_view(), value);
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    RecordProperty("peak_memory_bytes", std::to_string(tracker->peak_consumption()));
+    EXPECT_LT(tracker->peak_consumption(), 10 * 1024 * 1024);
+}
+
 TEST(ParquetV2NativeDecoderTest, NullableSparseSelectionExpandsStringsInPlace) {
     const std::vector<std::string> dictionary {"a", "bbb", "cc", "dddd"};
     const std::vector<uint32_t> physical_ids {0, 1, 2, 3};
@@ -2829,6 +2854,7 @@ TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryCarriesRangesAndValidatesEm
         if (bad_row < count) {
             ASSERT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
             ASSERT_TRUE(index_status.is<ErrorCode::CORRUPTION>()) << index_status;
+            EXPECT_EQ(consumer.consume_calls, 0);
             EXPECT_NE(status.to_string().find("row " + std::to_string(bad_row) + " "),
                       std::string::npos)
                     << status;
@@ -2838,7 +2864,7 @@ TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryCarriesRangesAndValidatesEm
         } else {
             ASSERT_TRUE(status.ok()) << status;
             ASSERT_TRUE(index_status.ok()) << index_status;
-            EXPECT_EQ(consumer.consume_calls, 3);
+            EXPECT_EQ(consumer.consume_calls, 1);
             EXPECT_EQ(consumer.indices, expected);
             EXPECT_EQ(ids, expected);
         }
