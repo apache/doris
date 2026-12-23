@@ -47,6 +47,11 @@ abstract class AbstractRuntimeFilterPushDownVisitor<C> extends PlanVisitor<Boole
         if (plan instanceof PhysicalAssertNumRows || plan instanceof PhysicalLimit || plan instanceof PhysicalTopN) {
             return true;
         }
+        // Expanding a project alias can expose a nondeterministic function. Evaluating it
+        // again at the scan could discard a matching row or only part of a group.
+        if (probe.containsNondeterministic()) {
+            return true;
+        }
         Set<Slot> probeSlots = probe.getInputSlots();
         if (plan instanceof PhysicalPartitionTopN) {
             PhysicalPartitionTopN<?> topN = (PhysicalPartitionTopN<?>) plan;
