@@ -25,6 +25,7 @@ import org.apache.doris.common.AuthorizationException;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 public class InternalAccessController implements CatalogAccessController {
     private Auth auth;
@@ -51,6 +52,11 @@ public class InternalAccessController implements CatalogAccessController {
     @Override
     public boolean checkTblPriv(UserIdentity currentUser, String ctl, String db, String tbl, PrivPredicate wanted) {
         return auth.checkTblPriv(currentUser, ctl, db, tbl, wanted);
+    }
+
+    boolean checkTblPriv(UserIdentity currentUser, String ctl, String db, String tbl, PrivPredicate wanted,
+            UnaryOperator<String> tableNameKey) {
+        return auth.checkTblPriv(currentUser, ctl, db, tbl, wanted, tableNameKey);
     }
 
     @Override
