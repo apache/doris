@@ -50,6 +50,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.CollectRelation;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCheckPolicy;
 import org.apache.doris.persist.AlterMTMV;
 import org.apache.doris.persist.EditLog;
@@ -360,6 +361,29 @@ public class MTMVOwnerTest {
             Assertions.assertEquals(alice, registered.get(relationId));
         } finally {
             ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testInternalMvRefreshRejectsTargetIdMismatch() {
+        ConnectContext ctx = new ConnectContext();
+        ctx.getState().setInternal(true);
+        ctx.getSessionVariable().allowModifyMaterializedViewData = true;
+        try (StatementContext stmtCtx = new StatementContext(ctx, null)) {
+            ctx.setStatementContext(stmtCtx);
+            stmtCtx.setMtmvRefreshTargetId(100L);
+
+            MTMV matchingMv = Mockito.mock(MTMV.class);
+            Mockito.when(matchingMv.getId()).thenReturn(100L);
+            Mockito.when(matchingMv.getName()).thenReturn("mv_a");
+            Assertions.assertTrue(InsertIntoTableCommand.resolveInternalMvRefreshTarget(ctx, matchingMv));
+
+            MTMV swappedMv = Mockito.mock(MTMV.class);
+            Mockito.when(swappedMv.getId()).thenReturn(200L);
+            Mockito.when(swappedMv.getName()).thenReturn("mv_b");
+            AnalysisException ex = Assertions.assertThrows(AnalysisException.class,
+                    () -> InsertIntoTableCommand.resolveInternalMvRefreshTarget(ctx, swappedMv));
+            Assertions.assertTrue(ex.getMessage().contains("does not match refresh target id 100"));
         }
     }
 }

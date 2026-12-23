@@ -393,7 +393,7 @@ public class MTMVTask extends AbstractTask {
         // The planning done on this context (base table resolution, partition calculation) must see
         // the same compute group the refresh will execute in, otherwise the workload group would be
         // looked up in a different namespace.
-        applyComputeGroup(ctx);
+        Optional<String> declaredComputeGroup = applyComputeGroup(ctx);
         try {
             if (LOG.isDebugEnabled()) {
                 String taskSessionContext = ctx.getSessionVariable().toJson().toJSONString();
@@ -418,11 +418,14 @@ public class MTMVTask extends AbstractTask {
             // This checks whether an MV in SCHEMA_CHANGE state still matches
             // its base-table schema and partition definition. It is not part of
             // refresh fallback: incompatible MV definitions must fail directly.
-            ensureQueryUsableIfNeeded(ctx, tableIfs);
+            ensureQueryUsableIfNeeded(tableIfs);
             failureStage = IvmRefreshFailureStage.OTHER.name();
-            // Preflight the owner's CREATE grant on the target MV before any partition sync or
-            // durable rebuild marks so a denied refresh leaves MV partition epochs untouched.
+            // Preflight the owner's CREATE grant and explicit compute group before any partition
+            // sync or durable rebuild marks so a denied refresh leaves MV partition epochs untouched.
             checkOwnerCreatePrivilege(ctx);
+            if (Config.isCloudMode()) {
+                checkComputeGroupBeforeTask(ctx, declaredComputeGroup);
+            }
             RefreshRequest request = resolveRefreshRequest();
             failureStage = IvmRefreshFailureStage.PARTITION_SYNC_FAILED.name();
             try {
@@ -528,12 +531,25 @@ public class MTMVTask extends AbstractTask {
         }
     }
 
-    private void ensureQueryUsableIfNeeded(ConnectContext ctx, List<TableIf> tableIfs)
+    private void ensureQueryUsableIfNeeded(List<TableIf> tableIfs)
             throws JobException, AnalysisException {
         MetaLockUtils.readLockTables(tableIfs);
         try {
             if (MTMVState.SCHEMA_CHANGE.equals(mtmv.getStatus().getState())) {
-                MTMVPlanUtil.ensureMTMVQueryUsable(mtmv, ctx);
+                // Structural schema-compatibility reanalysis runs as ADMIN so it never performs
+                // synchronous external directory role lookups while holding source-table read locks.
+                ConnectContext prevCtx = ConnectContext.get();
+                try {
+                    ConnectContext adminCtx = MTMVPlanUtil.createMTMVContext(
+                            mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, UserIdentity.ADMIN);
+                    MTMVPlanUtil.ensureMTMVQueryUsable(mtmv, adminCtx);
+                } finally {
+                    if (prevCtx != null) {
+                        prevCtx.setThreadLocalInfo();
+                    } else {
+                        ConnectContext.remove();
+                    }
+                }
             }
         } finally {
             MetaLockUtils.readUnlockTables(tableIfs);
