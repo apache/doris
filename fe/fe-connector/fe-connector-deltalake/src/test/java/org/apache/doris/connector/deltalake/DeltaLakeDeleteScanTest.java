@@ -28,8 +28,10 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.transaction.DataLayoutSpec;
+import io.delta.kernel.types.FieldMetadata;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StringType;
+import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -210,6 +212,30 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
             Assertions.assertFalse(props.containsKey(ConnectorTableSchema.PARTITION_COLUMNS_KEY));
             Assertions.assertTrue(props.get(ConnectorTableSchema.SHOW_PARTITION_CLAUSE_KEY).contains("`p,q`"));
         }
+    }
+
+    @Test
+    void rejectGlobalRowIdPrefixEvenWhenDeleteOnlyFiltersOnAnotherColumn() {
+        var schema = DATA.add("__DORIS_GLOBAL_ROWID_COL__source", StringType.STRING);
+        DeltaKernelCompat.createTable(runtime.engine, location, schema, DataLayoutSpec.noDataLayout(), Map.of(), null);
+        var base = latest();
+        var error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> DeltaKernelCompat.validateDelete(base, DeltaLakeCatalogType.FILESYSTEM));
+        Assertions.assertTrue(error.getMessage().contains("__DORIS_GLOBAL_ROWID_COL__source"), error::getMessage);
+    }
+
+    @Test
+    void rejectRenamedPhysicalGlobalRowIdColumn() throws Exception {
+        var physical = FieldMetadata.builder().putLong("delta.columnMapping.id", 1)
+                .putString("delta.columnMapping.physicalName", "__DORIS_GLOBAL_ROWID_COL__old").build();
+        var schema = new StructType().add(new StructField("renamed", StringType.STRING, true, physical));
+        DeltaLakeTestTables.commit(table, 0, "mapped-id", schema, List.of(),
+                Map.of("minReaderVersion", 2, "minWriterVersion", 5),
+                Map.of("delta.columnMapping.mode", "name", "delta.columnMapping.maxColumnId", "1"), null, null);
+        var base = latest();
+        var failure = Assertions.assertThrows(DorisConnectorException.class,
+                () -> DeltaKernelCompat.validateDelete(base, DeltaLakeCatalogType.FILESYSTEM));
+        Assertions.assertTrue(failure.getMessage().contains("renamed"), failure::getMessage);
     }
 
     @Test

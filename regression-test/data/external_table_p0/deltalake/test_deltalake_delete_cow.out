@@ -78,6 +78,9 @@
 5	east
 6	east
 
+-- !global_id_version --
+1
+
 -- !split_events_delete --
 1639
 

@@ -176,6 +176,7 @@ final class DeltaKernelCompat {
             .add("remove", FILE_REFERENCE).add("cdc", new StructType().add("path", StringType.STRING));
     private static final Logger LOG = LogManager.getLogger(DeltaKernelCompat.class);
     static final String ENGINE_INFO = "Apache Doris";
+    private static final String GLOBAL_ROW_ID_PREFIX = "__DORIS_GLOBAL_ROWID_COL__";
     private static final int MAX_ALTER_RETRIES = 3;
     private static final Pattern INVALID_UNMAPPED_NAME = Pattern.compile("[\\p{javaWhitespace},;{}()=]");
 
@@ -575,6 +576,17 @@ final class DeltaKernelCompat {
             MaterializedRowTrackingColumn.validateRowTrackingConfigsNotMissing(
                     snapshot.getMetadata(), snapshot.getPath());
             MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema(snapshot.getMetadata());
+        }
+        // PluginDrivenScanNode recognizes the logical prefix, and TableColumnMapper checks physical
+        // names before field IDs. A CoW rewrite can otherwise replace a real field with NULL even
+        // when the DELETE predicate never references it.
+        for (var element : new SchemaIterable(snapshot.getSchema())) {
+            StructField field = element.getField();
+            if (field.getName().startsWith(GLOBAL_ROW_ID_PREFIX)
+                    || ColumnMapping.getPhysicalName(field).startsWith(GLOBAL_ROW_ID_PREFIX)) {
+                throw new DorisConnectorException("Delta DELETE column " + element.getNamePath()
+                        + " conflicts with the Doris global row ID");
+            }
         }
         if (snapshot.getSchema().fieldNames().stream().anyMatch(DeltaLakeDeleteScan.ROW_ID::equalsIgnoreCase)) {
             throw new DorisConnectorException("Delta DELETE row locator conflicts with an existing column: "

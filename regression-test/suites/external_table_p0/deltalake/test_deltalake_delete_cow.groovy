@@ -114,6 +114,22 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
         assertSparkDorisResultEquals(reference("select id,`p,q` from ${comma} order by id"),
                 sql("select id,`p,q` from comma_key order by id"))
 
+        // A real Spark field with this prefix would bind to Doris' synthetic global row ID.
+        sql "drop table if exists global_id_name"
+        String conflict = "delta.`${warehouse}/m4_cow/global_id_name`"
+        String userField = "`__DORIS_GLOBAL_ROWID_COL__source`"
+        reference("""create table ${conflict} (id bigint, ${userField} string) using delta
+                     tblproperties ('delta.enableDeletionVectors'='false', 'delta.enableChangeDataFeed'='true')""")
+        reference("insert into ${conflict} select /*+ coalesce(1) */ * from values (1,'west'),(2,'east')")
+        sql "refresh catalog delta_delete_cow"
+        def beforeConflict = reference("select * from ${conflict} order by id")
+        test {
+            sql "delete from global_id_name where id=1"
+            exception "conflicts with the Doris global row ID"
+        }
+        assertEquals(beforeConflict, reference("select * from ${conflict} order by id"))
+        qt_global_id_version 'select max(version) from `global_id_name$history`'
+
         // Prior DV holes shift the in-memory row indices. Split by physical position across
         // batches, including the last row, and preserve the original identities of survivors.
         sql "drop table if exists split_events"
