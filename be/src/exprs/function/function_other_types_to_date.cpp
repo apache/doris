@@ -430,7 +430,7 @@ private:
 
         // Avoid overflow in `execute_single`
         // the case {838, 59, 59.999999} will be slove in `TimeValue::from_double_with_limit`
-        if (std::abs(hour) > MAX_HOUR_FOR_MAKETIME) {
+        if (hour < -MAX_HOUR_FOR_MAKETIME || hour > MAX_HOUR_FOR_MAKETIME) {
             hour = hour > 0 ? MAX_HOUR_FOR_MAKETIME : -MAX_HOUR_FOR_MAKETIME;
             minute = sec = 59;
         }
