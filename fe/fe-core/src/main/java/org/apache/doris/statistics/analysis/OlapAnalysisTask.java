@@ -43,6 +43,7 @@ import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.statistics.repository.ResultRow;
 import org.apache.doris.statistics.repository.StatisticsRepository;
 import org.apache.doris.statistics.repository.StatsId;
+import org.apache.doris.statistics.util.InternalSqlTemplate;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -145,7 +146,7 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
         if (params.containsKey("ndvFunction")) {
             params.put("ndvFunction", resolveSqlFragment(params.get("ndvFunction"), params));
         }
-        String sql = StatisticsUtil.replaceSqlTemplate(template, params);
+        String sql = InternalSqlTemplate.replaceSqlTemplate(template, params);
         LOG.info("Analyze param: algorithm {}, partitionColumnTooMany {}, keyColumnTooMany {}",
                 collectInfo.algorithm, partitionColumnSampleTooManyRows, keyColumnSampleTooManyRows);
         LOG.debug(sql);
@@ -155,7 +156,7 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
     protected ResultRow collectMinMax() {
         long startTime = System.currentTimeMillis();
         Map<String, String> params = buildSqlParams();
-        String sql = StatisticsUtil.replaceSqlTemplate(BASIC_STATS_TEMPLATE, params);
+        String sql = InternalSqlTemplate.replaceSqlTemplate(BASIC_STATS_TEMPLATE, params);
         ResultRow resultRow;
         try (AutoCloseConnectContext r = StatisticsUtil.buildConnectContext(false)) {
             stmtExecutor = new StmtExecutor(r.connectContext, sql);
@@ -399,9 +400,9 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
                 params.put("subStringColName", resolveSqlFragment(getStringTypeColName(col), params));
                 params.put("rowCount2",
                         resolveSqlFragment("(SELECT COUNT(1) FROM cte1 WHERE ${colName} IS NOT NULL)", params));
-                runQuery(StatisticsUtil.replaceSqlTemplate(FULL_ANALYZE_TEMPLATE, params));
+                runQuery(InternalSqlTemplate.replaceSqlTemplate(FULL_ANALYZE_TEMPLATE, params));
             } else {
-                runQuery(StatisticsUtil.replaceSqlTemplate(FULL_ANALYZE_WITHOUT_HOT_VALUE_TEMPLATE, params));
+                runQuery(InternalSqlTemplate.replaceSqlTemplate(FULL_ANALYZE_WITHOUT_HOT_VALUE_TEMPLATE, params));
             }
         }
     }

@@ -20,6 +20,7 @@ package org.apache.doris.statistics.analysis;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.common.Pair;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.statistics.util.InternalSqlTemplate;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import java.util.Collections;
@@ -101,7 +102,7 @@ public class PluginDrivenSampleAnalysisTask extends ExternalAnalysisTask {
         LOG.info("Sample for column [{}]. Scale factor [{}], "
                 + "limited [{}], is distribute column [{}]",
                 col.getName(), params.get("scaleFactor"), limitFlag, bucketFlag);
-        String sql = StatisticsUtil.replaceSqlTemplate(sb.toString(), params);
+        String sql = InternalSqlTemplate.replaceSqlTemplate(sb.toString(), params);
         runQuery(sql);
     }
 

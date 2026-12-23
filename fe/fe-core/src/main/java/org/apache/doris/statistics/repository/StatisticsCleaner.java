@@ -32,6 +32,7 @@ import org.apache.doris.persist.TableStatsDeletionLog;
 import org.apache.doris.statistics.StatisticConstants;
 import org.apache.doris.statistics.analysis.AnalysisManager;
 import org.apache.doris.statistics.analysis.TableStatsMeta;
+import org.apache.doris.statistics.util.InternalSqlTemplate;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -288,7 +289,7 @@ public class StatisticsCleaner extends MasterDaemon {
         Map<String, String> params = new HashMap<>();
         params.put("left", colName);
         params.put("right", right);
-        String sql = StatisticsUtil.replaceSqlTemplate(deleteTemplate, params);
+        String sql = InternalSqlTemplate.replaceSqlTemplate(deleteTemplate, params);
         try {
             StatisticsUtil.execUpdate(sql);
         } catch (Exception e) {

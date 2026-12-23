@@ -88,7 +88,6 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.commons.text.StringSubstitutor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -113,19 +112,13 @@ public class StatisticsUtil {
     private static final String DATE_FORMAT = "yyyy-MM-dd HH:mm:ss";
     public static final int UPDATED_PARTITION_THRESHOLD = 3;
 
-    public static String replaceSqlTemplate(String template, Map<String, String> params) {
-        return new StringSubstitutor(params)
-                .setDisableSubstitutionInValues(true)
-                .replace(template);
-    }
-
     public static List<ResultRow> executeQuery(String template, Map<String, String> params) {
-        String sql = replaceSqlTemplate(template, params);
+        String sql = InternalSqlTemplate.replaceSqlTemplate(template, params);
         return execStatisticQuery(sql, true);
     }
 
     public static void execUpdate(String template, Map<String, String> params) throws Exception {
-        String sql = replaceSqlTemplate(template, params);
+        String sql = InternalSqlTemplate.replaceSqlTemplate(template, params);
         execUpdate(sql);
     }
 

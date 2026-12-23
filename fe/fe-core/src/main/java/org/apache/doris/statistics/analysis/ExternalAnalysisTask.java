@@ -24,6 +24,7 @@ import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.StatisticConstants;
+import org.apache.doris.statistics.util.InternalSqlTemplate;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import java.util.HashMap;
@@ -74,7 +75,7 @@ public class ExternalAnalysisTask extends BaseAnalysisTask {
         } else {
             template = FULL_ANALYZE_WITHOUT_HOT_VALUE_TEMPLATE;
         }
-        String sql = StatisticsUtil.replaceSqlTemplate(template, params);
+        String sql = InternalSqlTemplate.replaceSqlTemplate(template, params);
         runQuery(sql);
     }
 

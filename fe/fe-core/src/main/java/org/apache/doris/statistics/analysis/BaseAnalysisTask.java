@@ -40,6 +40,7 @@ import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.statistics.util.DBObjects;
+import org.apache.doris.statistics.util.InternalSqlTemplate;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.thrift.TStatusCode;
 
@@ -564,7 +565,7 @@ public abstract class BaseAnalysisTask {
             }
             params.put("partName", StatisticsUtil.quote(StatisticsUtil.escapeSQL(part)));
             params.put("partitionInfo", getPartitionInfo(part));
-            sqls.add(StatisticsUtil.replaceSqlTemplate(PARTITION_ANALYZE_TEMPLATE, params));
+            sqls.add(InternalSqlTemplate.replaceSqlTemplate(PARTITION_ANALYZE_TEMPLATE, params));
             count++;
             partNames.add(part);
             // 3. insert partition in batch
@@ -609,7 +610,7 @@ public abstract class BaseAnalysisTask {
                 params = buildSqlParams();
                 params.put("min", castToNumeric("min"));
                 params.put("max", castToNumeric("max"));
-                runQuery(StatisticsUtil.replaceSqlTemplate(MERGE_PARTITION_TEMPLATE, params));
+                runQuery(InternalSqlTemplate.replaceSqlTemplate(MERGE_PARTITION_TEMPLATE, params));
             } else {
                 job.taskDoneWithoutData(this);
             }
@@ -643,7 +644,7 @@ public abstract class BaseAnalysisTask {
         if (params.containsKey("type")) {
             fragmentParams.put("type", params.get("type"));
         }
-        return StatisticsUtil.replaceSqlTemplate(fragment, fragmentParams);
+        return InternalSqlTemplate.replaceSqlTemplate(fragment, fragmentParams);
     }
 
     protected Map<String, String> buildSqlParams() {

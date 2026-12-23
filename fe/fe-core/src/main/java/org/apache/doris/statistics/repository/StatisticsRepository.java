@@ -35,6 +35,7 @@ import org.apache.doris.statistics.model.ColumnStatisticBuilder;
 import org.apache.doris.statistics.model.Histogram;
 import org.apache.doris.statistics.model.StatsType;
 import org.apache.doris.statistics.util.DBObjects;
+import org.apache.doris.statistics.util.InternalSqlTemplate;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.collect.Maps;
@@ -241,7 +242,7 @@ public class StatisticsRepository {
         params.put("partitionCondition", partitionCondition);
         try {
             StatisticsUtil.execUpdate(
-                    StatisticsUtil.replaceSqlTemplate(DELETE_PARTITION_STATISTICS_TEMPLATE, params));
+                    InternalSqlTemplate.replaceSqlTemplate(DELETE_PARTITION_STATISTICS_TEMPLATE, params));
         } catch (Exception e) {
             throw new DdlException(e.getMessage(), e);
         }
@@ -281,10 +282,10 @@ public class StatisticsRepository {
         try {
             if (tableLevel) {
                 StatisticsUtil.execUpdate(
-                        StatisticsUtil.replaceSqlTemplate(DELETE_TABLE_STATISTICS_BY_COLUMN_TEMPLATE, params));
+                        InternalSqlTemplate.replaceSqlTemplate(DELETE_TABLE_STATISTICS_BY_COLUMN_TEMPLATE, params));
             }
             StatisticsUtil.execUpdate(
-                    StatisticsUtil.replaceSqlTemplate(DELETE_PARTITION_STATISTICS_TEMPLATE, params));
+                    InternalSqlTemplate.replaceSqlTemplate(DELETE_PARTITION_STATISTICS_TEMPLATE, params));
         } catch (Exception e) {
             throw new DdlException(e.getMessage(), e);
         }
@@ -298,9 +299,9 @@ public class StatisticsRepository {
         params.put("partitionCondition", "");
         try {
             StatisticsUtil.execUpdate(
-                    StatisticsUtil.replaceSqlTemplate(DELETE_TABLE_STATISTICS_ALL_COLUMN_TEMPLATE, params));
+                    InternalSqlTemplate.replaceSqlTemplate(DELETE_TABLE_STATISTICS_ALL_COLUMN_TEMPLATE, params));
             StatisticsUtil.execUpdate(
-                    StatisticsUtil.replaceSqlTemplate(DELETE_PARTITION_STATISTICS_TEMPLATE, params));
+                    InternalSqlTemplate.replaceSqlTemplate(DELETE_PARTITION_STATISTICS_TEMPLATE, params));
         } catch (Exception e) {
             throw new DdlException(e.getMessage(), e);
         }
@@ -418,7 +419,7 @@ public class StatisticsRepository {
         params.put("limit", String.valueOf(limit));
         params.put("offset", String.valueOf(offset));
         String template = isTableStats ? FETCH_TABLE_STATS_FULL_NAME : FETCH_PARTITION_STATS_FULL_NAME;
-        return StatisticsUtil.execStatisticQuery(StatisticsUtil.replaceSqlTemplate(template, params));
+        return StatisticsUtil.execStatisticQuery(InternalSqlTemplate.replaceSqlTemplate(template, params));
     }
 
     public static List<ResultRow> loadColStats(long ctlId, long dbId, long tableId, long idxId, String colName) {
@@ -427,7 +428,7 @@ public class StatisticsRepository {
         params.put("id", StatisticsUtil.escapeSQL(id));
         generateCtlDbIdParams(ctlId, dbId, params);
         return StatisticsUtil.execStatisticQuery(
-                StatisticsUtil.replaceSqlTemplate(FETCH_COLUMN_STATISTIC_TEMPLATE, params));
+                InternalSqlTemplate.replaceSqlTemplate(FETCH_COLUMN_STATISTIC_TEMPLATE, params));
     }
 
     public static List<ResultRow> loadPartitionColumnStats(long ctlId, long dbId, long tableId, long idxId,
@@ -439,7 +440,7 @@ public class StatisticsRepository {
         params.put("partName", partName);
         params.put("columnId", StatisticsUtil.escapeSQL(colName));
         return StatisticsUtil.execStatisticQuery(
-                StatisticsUtil.replaceSqlTemplate(FETCH_PARTITION_STATISTIC_TEMPLATE, params));
+                InternalSqlTemplate.replaceSqlTemplate(FETCH_PARTITION_STATISTIC_TEMPLATE, params));
     }
 
     private static void generateCtlDbIdParams(long ctdId, long dbId, Map<String, String> params) {
