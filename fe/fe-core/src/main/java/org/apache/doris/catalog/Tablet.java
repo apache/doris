@@ -188,6 +188,24 @@ public abstract class Tablet {
 
     public abstract List<Replica> getReplicas();
 
+    /** Use one compacted replica per tablet. An absent report is distinct from a reported zero. */
+    public long getReportedRowCount(long visibleVersion, boolean indexReported) {
+        long rows = Long.MAX_VALUE;
+        for (Replica replica : getReplicas()) {
+            if (replica.isBad()) {
+                continue;
+            }
+            Replica.RowCountReport report = replica.getRowCountReport();
+            // Ordinary cloud tablets and older BEs supply no version.
+            if (report != null && report.rows() >= 0
+                    && (report.version() == -1 ? indexReported : report.version() == visibleVersion)
+                    && replica.checkVersionCatchUp(visibleVersion, false)) {
+                rows = Math.min(rows, report.rows());
+            }
+        }
+        return rows == Long.MAX_VALUE ? OlapTable.UNKNOWN_ROW_COUNT : rows;
+    }
+
     public Set<Long> getBackendIds() {
         Set<Long> beIds = Sets.newHashSet();
         for (Replica replica : getReplicas()) {

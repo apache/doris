@@ -86,7 +86,7 @@ public class MaterializedIndex extends MetaObject implements GsonPostProcessable
     @SerializedName(value = "rollupFinishedVersion")
     private long rollupFinishedVersion;
 
-    private boolean rowCountReported = false;
+    private volatile boolean rowCountReported = false;
 
     // Track only the versions counted since the last complete periodic report.
     private transient Set<Long> countedChangelogVersions;

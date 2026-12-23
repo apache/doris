@@ -256,12 +256,25 @@ public abstract class Replica {
         return rowCountReport != null;
     }
 
-    public synchronized void updateRowCountReport(long rows, long version) {
-        if (rowCountReport == null || version >= rowCountReport.version()) {
-            setRowCount(rows);
-            if (rowCountReport == null || rows != rowCountReport.rows() || version != rowCountReport.version()) {
-                rowCountReport = new RowCountReport(rows, version);
+    synchronized void clearRowCountReport() {
+        rowCountReport = null;
+    }
+
+    public void updateRowCountReport(long rows, long version) {
+        updateRowCountReport(rows, version, true);
+    }
+
+    synchronized void updateRowCountReport(long rows, long version, boolean requireVersionOrder) {
+        if (rowCountReport != null && version < rowCountReport.version()) {
+            // After restore, a cached pre-restore sample may be ahead of the replica.
+            // Only an ordinary local sample at the replica's current version can replace it.
+            if (requireVersionOrder || version != getVersion()) {
+                return;
             }
+        }
+        setRowCount(rows);
+        if (rowCountReport == null || rows != rowCountReport.rows() || version != rowCountReport.version()) {
+            rowCountReport = new RowCountReport(rows, version);
         }
     }
 

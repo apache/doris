@@ -30,6 +30,8 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.TTabletStat;
+import org.apache.doris.thrift.TTabletStatResult;
 
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
@@ -45,6 +47,57 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 public class TabletStatMgrTest {
+    @Test
+    public void testRefreshReplacesCachedPreRestoreReportOnlyForOrdinaryTablets() {
+        LocalReplica base = new LocalReplica(1L, 10L, Replica.ReplicaState.NORMAL, 5L, 0);
+        LocalReplica changelog = new LocalReplica(2L, 10L, Replica.ReplicaState.NORMAL, 3L, 0);
+        TabletInvertedIndex index = Mockito.mock(TabletInvertedIndex.class);
+        TabletMeta logMeta = Mockito.mock(TabletMeta.class);
+        Mockito.when(logMeta.isChangelog()).thenReturn(true);
+        Mockito.when(index.getTabletMeta(1L)).thenReturn(Mockito.mock(TabletMeta.class));
+        Mockito.when(index.getTabletMeta(2L)).thenReturn(logMeta);
+        Mockito.when(index.getReplica(1L, 10L)).thenReturn(base);
+        Mockito.when(index.getReplica(2L, 10L)).thenReturn(changelog);
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::getCurrentInvertedIndex).thenReturn(index);
+            TabletStatMgr manager = new TabletStatMgr();
+            TTabletStatResult cached = localRows(4L, 5L);
+            manager.updateTabletStat(10L, cached);
+            base.updateVersionForRestore(2L);
+            manager.updateTabletStat(10L, cached);
+            Assertions.assertEquals(new Replica.RowCountReport(4L, 5L), base.getRowCountReport());
+            base.updateVersion(3L);
+            manager.updateTabletStat(10L, localRows(4L, 2L));
+            Assertions.assertEquals(new Replica.RowCountReport(4L, 5L), base.getRowCountReport());
+            manager.updateTabletStat(10L, localRows(101L, 3L));
+            Assertions.assertEquals(new Replica.RowCountReport(101L, 3L), base.getRowCountReport());
+            Assertions.assertEquals(101L, base.getRowCount());
+            Assertions.assertEquals(new Replica.RowCountReport(4L, 5L), changelog.getRowCountReport());
+        }
+    }
+
+    @Test
+    public void testLateOrdinaryReportDoesNotRegressReplicaRows() {
+        LocalReplica replica = new LocalReplica(1L, 10L, Replica.ReplicaState.NORMAL, 3L, 0);
+        TabletInvertedIndex index = Mockito.mock(TabletInvertedIndex.class);
+        Mockito.when(index.getTabletMeta(1L)).thenReturn(Mockito.mock(TabletMeta.class));
+        Mockito.when(index.getReplica(1L, 10L)).thenReturn(replica);
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::getCurrentInvertedIndex).thenReturn(index);
+            TabletStatMgr manager = new TabletStatMgr();
+            manager.updateTabletStat(10L, localRows(101L, 3L));
+            manager.updateTabletStat(10L, localRows(4L, 2L));
+            Assertions.assertEquals(new Replica.RowCountReport(101L, 3L), replica.getRowCountReport());
+            Assertions.assertEquals(101L, replica.getRowCount());
+        }
+    }
+
+    private TTabletStatResult localRows(long rows, long version) {
+        return new TTabletStatResult().setTabletStatList(List.of(
+                new TTabletStat().setTabletId(1L).setRowCount(rows).setVisibleVersion(version),
+                new TTabletStat().setTabletId(2L).setRowCount(rows).setVisibleVersion(version)));
+    }
+
     @Test
     public void testLocalChangelogReportsPreserveUnknownAndReplaceRetainedCount() throws Exception {
         InternalCatalog catalog = new InternalCatalog();
@@ -278,12 +331,14 @@ public class TabletStatMgrTest {
                 if (requests.size() == 2) {
                     update.invoke(manager, GetTabletStatsResponse.newBuilder()
                             .setStatus(MetaServiceResponseStatus.newBuilder().setCode(MetaServiceCode.OK))
-                            .addAllTabletStats(cloudRows(100L, 8L).getTabletStatsList())
+                            .addAllTabletStats(unversionedRows(100L, 8L).getTabletStatsList())
                             .addAllTabletStats(cloudRows(200L, 13L).getTabletStatsList()).build(), false);
                 } else if (requests.size() == 3) {
                     update.invoke(manager, cloudRows(200L, 18L, 3L), false);
                 } else if (requests.size() == 4) {
                     update.invoke(manager, cloudRows(200L, 200L, 132L), false);
+                } else if (requests.size() == 5) {
+                    update.invoke(manager, unversionedRows(100L, 80L), false);
                 }
                 return CompletableFuture.completedFuture(null);
             }).when(manager).submitGetTabletStatsTask(Mockito.any(), Mockito.anyBoolean());
@@ -329,6 +384,21 @@ public class TabletStatMgrTest {
             Assertions.assertEquals(1, requests.get(3).getTabletIdxCount());
             Assertions.assertEquals(List.of(200L), requests.get(3).getTabletIdsWithRowCountVersionList());
             Assertions.assertEquals(200L, changelog.getRowCount());
+
+            // A peer that missed the active update must eventually retry the stale zero,
+            // even without any first-load notification or change to the cached version.
+            update.invoke(manager, unversionedRows(100L, 0L), false);
+            restoredBase.setStatsIntervalIndex(8);
+            manager.runAfterCatalogReady();
+            Assertions.assertEquals(4, requests.size());
+            Assertions.assertTrue(base.getRowCountReported());
+            Assertions.assertEquals(0L, base.getRowCount());
+            restoredBase.setLastGetTabletStatsTime(0);
+            manager.runAfterCatalogReady();
+            Assertions.assertEquals(5, requests.size());
+            Assertions.assertEquals(100L, requests.get(4).getTabletIdx(0).getTabletId());
+            Assertions.assertEquals(new Replica.RowCountReport(80L, -1L), restoredBase.getRowCountReport());
+            Assertions.assertEquals(80L, base.getRowCount());
         } finally {
             Config.cloud_get_tablet_stats_version = oldStatsVersion;
         }
@@ -363,6 +433,11 @@ public class TabletStatMgrTest {
 
     private CloudReplica cloudReplica(long id) {
         return new CloudReplica(id, -1L, Replica.ReplicaState.NORMAL, 2L, 0, 10L, 20L, 30L, 50L, -1L);
+    }
+
+    private GetTabletStatsResponse unversionedRows(long tabletId, long rows) {
+        return GetTabletStatsResponse.newBuilder().addTabletStats(TabletStatsPB.newBuilder()
+                .setIdx(TabletIndexPB.newBuilder().setTabletId(tabletId)).setNumRows(rows)).build();
     }
 
     private GetTabletStatsResponse cloudRows(long tabletId, long rows) {

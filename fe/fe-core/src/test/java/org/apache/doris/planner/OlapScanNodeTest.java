@@ -46,6 +46,8 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.cloud.catalog.CloudPartition;
+import org.apache.doris.cloud.catalog.CloudReplica;
+import org.apache.doris.cloud.catalog.CloudTablet;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.DebugPointUtil;
@@ -112,6 +114,182 @@ public class OlapScanNodeTest {
         }
         index.appendTablets(tablets);
         return index;
+    }
+
+    @Test
+    public void testSelectedTabletRowsAcrossPartitions() {
+        MaterializedIndex index = createMaterializedIndex(List.of(1L, 2L, 3L));
+        Tablet first = index.getTablet(1L);
+        Tablet second = index.getTablet(2L);
+        addReportedReplica(first, 11, 6, 2);
+        addReportedReplica(first, 12, 5, 2);
+        addReportedReplica(second, 13, 4, 2);
+        OlapScanNode scan = newBucketPruneScanNode();
+        scan.setCardinality(100);
+        scan.setCardinalityAfterFilter(1);
+        scan.recordTabletSelection(index, List.of(first, second), 2);
+        Assertions.assertEquals(9, scan.getEstimatedScanRows());
+        Assertions.assertEquals(2, scan.getSelectedSplitNum());
+
+        MaterializedIndex full = createMaterializedIndex(List.of(4L, 5L));
+        addReportedReplica(full.getTablet(4L), 14, 5, 2);
+        addReportedReplica(full.getTablet(5L), 15, 7, 2);
+        full.setRowCount(1);
+        full.setRowCountReported(true);
+        scan.recordTabletSelection(full, full.getTablets(), 2);
+        Assertions.assertEquals(21, scan.getEstimatedScanRows());
+        Assertions.assertEquals(4, scan.getSelectedSplitNum());
+        Assertions.assertEquals(100, scan.getCardinality());
+        Assertions.assertEquals(1, scan.getCardinalityAfterFilter());
+        scan.setLimit(3);
+        Assertions.assertEquals(3, scan.getEstimatedScanRows());
+    }
+
+    @Test
+    public void testMixedScanUsesCurrentTabletReportBeforeIndexRefresh() {
+        MaterializedIndex full = createMaterializedIndex(List.of(1L));
+        full.setRowCount(1);
+        full.setRowCountReported(true);
+        LocalReplica replica = new LocalReplica(11L, 11L, ReplicaState.NORMAL, 3, 0);
+        full.getTablet(1L).addReplica(replica, true);
+        MaterializedIndex partial = createMaterializedIndex(List.of(2L, 3L, 4L, 5L));
+        addReportedReplica(partial.getTablet(2L), 12, 1, 3);
+
+        replica.updateRowCountReport(1, 2);
+        Assertions.assertEquals(1002, estimateMixedScanRows(full, partial));
+        // The tablet has caught up, but the stats daemon is still waiting on other backends.
+        replica.updateRowCountReport(101, 3);
+        Assertions.assertEquals(102, estimateMixedScanRows(full, partial));
+    }
+
+    private long estimateMixedScanRows(MaterializedIndex full, MaterializedIndex partial) {
+        OlapScanNode scan = newBucketPruneScanNode();
+        scan.setCardinality(1002);
+        scan.recordTabletSelection(full, full.getTablets(), 3);
+        scan.recordTabletSelection(partial, List.of(partial.getTablet(2L)), 3);
+        return scan.getEstimatedScanRows();
+    }
+
+    @Test
+    public void testUnreportedOrStaleTabletFallsBackToScanEstimate() {
+        MaterializedIndex index = createMaterializedIndex(List.of(1L, 2L, 3L));
+        Tablet first = index.getTablet(1L);
+        Tablet second = index.getTablet(2L);
+        addReportedReplica(first, 11, 5, 2);
+        LocalReplica replica = new LocalReplica(12, 12L, ReplicaState.NORMAL, 2, 0);
+        second.addReplica(replica, true);
+        List<Tablet> selected = List.of(first, second);
+        Assertions.assertEquals(100, estimateSelectedRows(index, selected));
+        // A previous version's empty report must not make this scan appear smaller.
+        replica.updateRowCountReport(0, 1);
+        Assertions.assertEquals(100, estimateSelectedRows(index, selected));
+        replica.updateRowCountReport(0, 2);
+        Assertions.assertEquals(5, estimateSelectedRows(index, selected));
+        // A report published ahead of the read snapshot must not inflate this scan.
+        replica.updateRowCountReport(120, 3);
+        Assertions.assertEquals(100, estimateSelectedRows(index, selected));
+    }
+
+    @Test
+    public void testLaggingReplicaWithCurrentReportIsIgnoredInEitherOrder() {
+        MaterializedIndex index = createMaterializedIndex(List.of(1L, 2L));
+        for (Tablet tablet : index.getTablets()) {
+            LocalReplica lagging = new LocalReplica(11L, 11L, ReplicaState.NORMAL, 1, 0);
+            lagging.updateRowCountReport(1, 2);
+            if (tablet.getId() == 1L) {
+                tablet.addReplica(lagging, true);
+                addReportedReplica(tablet, 12, 5, 2);
+            } else {
+                addReportedReplica(tablet, 12, 5, 2);
+                tablet.addReplica(lagging, true);
+            }
+            Assertions.assertEquals(5, estimateSelectedRows(index, List.of(tablet)));
+        }
+    }
+
+    @Test
+    public void testBadReplicaIsIgnoredInEitherOrderAndCannotSupplyAZero() {
+        MaterializedIndex index = createMaterializedIndex(List.of(1L, 2L));
+        for (Tablet tablet : index.getTablets()) {
+            LocalReplica bad = new LocalReplica(11L, 11L, ReplicaState.NORMAL, 2, 0);
+            bad.updateRowCountReport(0, 2);
+            bad.setBad(true);
+            LocalReplica healthy = new LocalReplica(12L, 12L, ReplicaState.NORMAL, 2, 0);
+            healthy.updateRowCountReport(101, 2);
+            boolean badFirst = tablet.getId() == 1L;
+            tablet.addReplica(badFirst ? bad : healthy, true);
+            tablet.addReplica(badFirst ? healthy : bad, true);
+            Assertions.assertEquals(101, estimateSelectedRows(index, List.of(tablet)));
+            healthy.setBad(true);
+            Assertions.assertEquals(100, estimateSelectedRows(index, List.of(tablet)));
+        }
+    }
+
+    @Test
+    public void testRecordingSelectionsAndFullScansDoNotReadReports() {
+        Tablet tablet = Mockito.spy(new LocalTablet(1L));
+        MaterializedIndex index = new MaterializedIndex();
+        index.appendTablets(List.of(tablet, new LocalTablet(2L)));
+        OlapScanNode scan = newBucketPruneScanNode();
+        scan.setCardinality(100);
+        scan.recordTabletSelection(index, List.of(tablet), 2);
+        Assertions.assertEquals(1, scan.getSelectedSplitNum());
+        Assertions.assertEquals(100, estimateSelectedRows(index, index.getTablets()));
+        Mockito.verify(tablet, Mockito.never()).getReportedRowCount(Mockito.anyLong(), Mockito.anyBoolean());
+    }
+
+    @Test
+    public void testCloudTabletReportedZeroAndUnprunedScan() {
+        CloudTablet tablet = new CloudTablet(1L);
+        CloudReplica replica = new CloudReplica(11L, -1L, ReplicaState.NORMAL, 2L, 0,
+                10L, 20L, 30L, 50L, -1L);
+        tablet.addReplica(replica, true);
+        replica.updateRowCountReport(0, -1);
+        CloudTablet second = new CloudTablet(2L);
+        CloudReplica other = new CloudReplica(12L, -1L, ReplicaState.NORMAL, 2L, 0,
+                10L, 20L, 30L, 50L, -1L);
+        second.addReplica(other, true);
+        other.updateRowCountReport(80, -1);
+        MaterializedIndex index = new MaterializedIndex();
+        index.appendTablets(List.of(tablet, second));
+        index.setRowCount(80);
+        Assertions.assertEquals(100, estimateSelectedRows(index, List.of(tablet)));
+        index.setRowCountReported(true);
+        Assertions.assertEquals(0, estimateSelectedRows(index, List.of(tablet)));
+        Assertions.assertEquals(80, estimateSelectedRows(index, List.of(second)));
+        Assertions.assertEquals(100, estimateSelectedRows(index, index.getTablets()));
+    }
+
+    @Test
+    public void testRestoreDiscardsRowCountFromPreviousVersionHistory() {
+        MaterializedIndex index = createMaterializedIndex(List.of(1L, 2L));
+        Tablet tablet = index.getTablet(1L);
+        LocalReplica replica = new LocalReplica(11L, 11L, ReplicaState.NORMAL, 5, 0);
+        tablet.addReplica(replica, true);
+        replica.updateRowCountReport(4, 5);
+        replica.updateVersionForRestore(2);
+        Assertions.assertFalse(replica.isRowCountReported());
+        Assertions.assertEquals(100, estimateSelectedRows(index, List.of(tablet)));
+        replica.updateVersion(3);
+        replica.updateRowCountReport(101, 3);
+        Assertions.assertEquals(101, estimateSelectedRows(index, List.of(tablet), 3));
+    }
+
+    private long estimateSelectedRows(MaterializedIndex index, List<Tablet> selected) {
+        return estimateSelectedRows(index, selected, 2);
+    }
+
+    private long estimateSelectedRows(MaterializedIndex index, List<Tablet> selected, long version) {
+        OlapScanNode scan = newBucketPruneScanNode();
+        scan.setCardinality(100);
+        scan.recordTabletSelection(index, selected, version);
+        return scan.getEstimatedScanRows();
+    }
+
+    private void addReportedReplica(Tablet tablet, long id, long rows, long version) {
+        LocalReplica replica = new LocalReplica(id, id, ReplicaState.NORMAL, version, 0);
+        replica.updateRowCountReport(rows, version);
+        tablet.addReplica(replica, true);
     }
 
     // columnA in (1) hashmode=3
