@@ -120,10 +120,10 @@ Status ags1_cache_identity(const AesGcmReadOptions& options, std::string* result
     transport.__set_broker_addresses(options.properties.broker_addresses);
     RETURN_IF_ERROR(serializer.serialize(&transport, &identity));
     // Serialized transport properties can contain credentials. Hash them before appending identity.
-    SHA256Digest transport_digest;
-    transport_digest.reset(identity.data(), identity.size());
+    SHA256Digest digest;
+    digest.reset(identity.data(), identity.size());
     OPENSSL_cleanse(identity.data(), identity.size());
-    identity.assign(transport_digest.digest());
+    identity.assign(digest.digest());
     if (identity.empty()) {
         return Status::InternalError("Failed to hash transport properties");
     }
@@ -136,15 +136,13 @@ Status ags1_cache_identity(const AesGcmReadOptions& options, std::string* result
     append_identity(std::to_string(options.file.mtime));
     // Hash the existing key in place: concatenation could leave an unwiped key-bearing old
     // string buffer when a large AAD causes reallocation or when an allocation throws.
-    SHA256Digest key_digest;
-    key_digest.reset(options.encryption.key.data(), options.encryption.key.size());
-    const auto key_hash = key_digest.digest();
+    digest.reset(options.encryption.key.data(), options.encryption.key.size());
+    const auto key_hash = digest.digest();
     if (key_hash.empty()) {
         return Status::InternalError("Failed to hash encryption key");
     }
     append_identity(key_hash);
     append_identity(options.encryption.aad_prefix);
-    SHA256Digest digest;
     digest.reset(identity.data(), identity.size());
     *result = digest.digest();
     if (result->empty()) {

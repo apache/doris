@@ -46,10 +46,18 @@ void md5_to_hex(const unsigned char* digest, char* out) {
 #ifndef __AVX2__
 bool md5_hex_batch_serial(const unsigned char* const inputs[], const size_t lengths[],
                           char* outputs, size_t count) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!ctx) {
+        return false;
+    }
+
     for (size_t i = 0; i < count; ++i) {
         unsigned char digest[MD5_DIGEST_LENGTH] = {0};
-        if (EVP_Digest(lengths[i] == 0 ? &MD5_DUMMY_INPUT : inputs[i], lengths[i], digest, nullptr,
-                       EVP_md5(), nullptr) != 1) {
+        unsigned int len = 0;
+        if (EVP_DigestInit_ex(ctx.get(), i == 0 ? EVP_md5() : nullptr, nullptr) != 1 ||
+            EVP_DigestUpdate(ctx.get(), lengths[i] == 0 ? &MD5_DUMMY_INPUT : inputs[i],
+                             lengths[i]) != 1 ||
+            EVP_DigestFinal_ex(ctx.get(), digest, &len) != 1 || len != MD5_DIGEST_LENGTH) {
             return false;
         }
         md5_to_hex(digest, outputs + i * MD5_HEX_LENGTH);
