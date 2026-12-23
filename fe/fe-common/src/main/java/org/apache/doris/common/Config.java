@@ -4086,6 +4086,20 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, description = "The region where the KMS key is located, used for SDK configuration")
     public static String doris_tde_key_region = "";
 
+    @ConfField(mutable = true, description = "Optional role ARN for a TDE key provider that supports AssumeRole "
+            + "when accessing KMS. Leave empty to use the provider's default identity.")
+    public static String doris_tde_key_role_arn = "";
+
+    @ConfField(mutable = true, description = "Optional external ID for the role specified by doris_tde_key_role_arn.")
+    public static String doris_tde_key_external_id = "";
+
+    @ConfField(mutable = true, description = "Session name for the role specified by doris_tde_key_role_arn.")
+    public static String doris_tde_key_role_session_name = "doris-tde";
+
+    @ConfField(mutable = true, description = "Optional Security Token Service endpoint for TDE role assumption. "
+            + "Leave empty to use the provider's default endpoint.")
+    public static String doris_tde_key_sts_endpoint = "";
+
     @ConfField(mutable = true, description = "The key provider identifier for TDE (Transparent Data Encryption). "
             + "Recognized values include aws_kms, aliyun_kms, ranger_kms, gcp_kms, azure_kms, and local. "
             + "For local mode, doris_tde_root_key_file must be set to a key file path.")
