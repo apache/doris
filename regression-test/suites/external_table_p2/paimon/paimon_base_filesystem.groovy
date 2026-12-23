@@ -31,11 +31,14 @@ suite("paimon_base_filesystem", "p2,external") {
         cos: [warehouse: "s3://${cosBucket}/${prefix}", property: "s3",
               ak: "cosAccessKey", sk: "cosSecretKey", endpoint: "cosEndpoint", region: "cosRegion"],
         cosn: [warehouse: "cosn://${cosBucket}/${prefix}", property: "cos",
-               ak: "cosAccessKey", sk: "cosSecretKey", endpoint: "cosEndpoint"],
+               ak: "cosAccessKey", sk: "cosSecretKey", endpoint: "cosEndpoint", region: "cosRegion"],
     ]
-    def createCatalog = { String catalog, Map provider, String region = null ->
+    def createCatalog = { String catalog, Map provider ->
         String property = provider.property
-        String regionProperty = region == null ? "" : ", '${property}.region' = '${region}'"
+        String region = requireConf(provider.region as String)
+        if (property == "oss") {
+            region = region.replaceFirst(/^oss-/, "")
+        }
         sql """
             CREATE CATALOG ${catalog} PROPERTIES (
                 'type' = 'paimon',
@@ -43,8 +46,8 @@ suite("paimon_base_filesystem", "p2,external") {
                 'warehouse' = '${provider.warehouse}',
                 '${property}.access_key' = '${requireConf(provider.ak as String)}',
                 '${property}.secret_key' = '${requireConf(provider.sk as String)}',
-                '${property}.endpoint' = '${requireConf(provider.endpoint as String)}'
-                ${regionProperty}
+                '${property}.endpoint' = '${requireConf(provider.endpoint as String)}',
+                '${property}.region' = '${region}'
             )
         """
     }
@@ -53,9 +56,7 @@ suite("paimon_base_filesystem", "p2,external") {
     for (String provider : ["oss", "obs", "cos"]) {
         String writer = "paimon_fs_${provider}_writer_${runId}"
         Map storage = providers[provider]
-        String region = requireConf(storage.region as String)
-        // OSS signatures use the bare region name.
-        createCatalog(writer, storage, provider == "oss" ? region.replaceFirst(/^oss-/, "") : region)
+        createCatalog(writer, storage)
         try {
             sql "CREATE DATABASE ${writer}.filesystem_db"
             sql """

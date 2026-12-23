@@ -39,7 +39,6 @@ docker_cli() {
 
 . "${ROOT}/custom_settings.env"
 . "${ROOT}/juicefs-helpers.sh"
-. "${ROOT}/docker-compose/hive/scripts/bootstrap/hive-fixture-artifacts.sh"
 . "${ROOT}/docker-health.sh"
 . "${ROOT}/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh"
 
@@ -583,7 +582,7 @@ compose_for_project() {
     if [[ -n "$env_file" ]]; then args+=(--env-file "$env_file"); fi
 
     # Only stacks we actually try to bring up belong to this launch.
-    if [[ "$1" == up ]]; then
+    if [[ "$1" == up || ( "$1" == --profile && "${3:-}" == up ) ]]; then
         register_stack_metadata "$compose_file" "$env_file" "$project_name" || return 1
     fi
     docker_cli "${args[@]}" "$@"
@@ -697,6 +696,10 @@ cleanup_started_stacks() {
         component="${START_ORDER[$i]}"
         read_stack_metadata "$component" || continue
         echo "Cleaning component '$component' after startup failure" >&2
+        if [[ "$component" == iceberg-rest && "$RUN_ICEBERG_REST" == 0 ]]; then
+            stop_iceberg_rest_hdfs "$compose_file" || true
+            continue
+        fi
         if [[ "$component" == mongodb && -x "$ROOT/docker-compose/mongodb/.ci-venv/bin/python" ]]; then
             "$ROOT/docker-compose/mongodb/.ci-venv/bin/python" \
                 "$ROOT/docker-compose/mongodb/ci_fixture.py" \
@@ -1962,6 +1965,21 @@ start_ranger() {
     fi
 }
 
+stop_iceberg_rest_hdfs() {
+    compose_cmd "$1" "" \
+        rm -s -f iceberg-rest-hdfs hdfs-datanode hdfs-namenode
+
+    # Compose rm leaves the bridge behind. Limit cleanup to this project's fixture network.
+    local network
+    network="$(docker_cli network ls --quiet \
+        --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:-iceberg-rest}" \
+        --filter "label=com.docker.compose.network=${CONTAINER_UID}iceberg-rest")"
+    if [[ -n "${network}" ]] && \
+            [[ "$(docker_cli network inspect --format '{{len .Containers}}' "${network}")" == 0 ]]; then
+        docker_cli network rm "${network}"
+    fi
+}
+
 start_iceberg_rest() {
     local compose_profiles=()
     echo "RUN_ICEBERG_REST"
@@ -1997,8 +2015,7 @@ start_iceberg_rest() {
     fi
     if [[ "${RUN_ICEBERG_REST}" -eq 0 ]]; then
         if [[ "${STOP}" -eq 1 ]]; then
-            compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" \
-                rm -s -f iceberg-rest-hdfs hdfs-datanode hdfs-namenode
+            stop_iceberg_rest_hdfs "${ICEBERG_REST_DIR}/docker-compose.yaml"
         else
             compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" up -d --wait iceberg-rest-hdfs
         fi

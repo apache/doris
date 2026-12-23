@@ -65,17 +65,25 @@ assert_selected "common,hive3_only" run_sh "data/multi_catalog/test_wide_table/r
 conf_dir="$(mktemp -d)"
 trap 'rm -r "${conf_dir}"' EXIT
 
-. "${ROOT}/docker-compose/hive/scripts/bootstrap/hive-fixture-artifacts.sh"
+. "${ROOT}/docker-compose/hive/scripts/fixture-lib.sh"
 test_key="regression/datalake/pipeline_data/tpch1.db.tar.gz"
-if HIVE_FIXTURE_ARTIFACT_DIR="" fetch_hive_fixture "" "${test_key}" "${conf_dir}/download" \
-        2>"${conf_dir}/missing-fixture.log"; then
-    fail "cold Hive fixture download succeeded without coordinates"
-fi
-grep -Fq "Set ossBucket and ossEndpoint before downloading Hive fixture ${test_key}" "${conf_dir}/missing-fixture.log"
 mkdir -p "${conf_dir}/prefetched/${test_key%/*}"
 echo "prefetched test fixture" >"${conf_dir}/prefetched/${test_key}"
-HIVE_FIXTURE_ARTIFACT_DIR="${conf_dir}/prefetched" fetch_hive_fixture "" "${test_key}" "${conf_dir}/download"
+sha=$(hive_sha256 "${conf_dir}/prefetched/${test_key}")
+unset s3BucketName s3Endpoint ossBucket ossEndpoint HIVE_FIXTURE_ARTIFACT_DIR HIVE_FIXTURE_URL_PREFIX
+assert_eq "" hive_fixture_prefix
+ossBucket=test ossEndpoint=storage.example.test assert_eq "https://test.storage.example.test" hive_fixture_prefix
+if hive_download_fixture "${conf_dir}/download" "$sha" "" "$test_key" 2>"${conf_dir}/missing-fixture.log"; then
+    fail "cold Hive fixture download succeeded without coordinates"
+fi
+grep -Fq "Set s3BucketName and s3Endpoint or stage $test_key" "${conf_dir}/missing-fixture.log"
+HIVE_FIXTURE_ARTIFACT_DIR="${conf_dir}/prefetched" hive_download_fixture "${conf_dir}/download" "$sha" "" "$test_key"
 cmp "${conf_dir}/prefetched/${test_key}" "${conf_dir}/download"
+hive_download_fixture "${conf_dir}/download" "$sha" "" "$test_key"
+echo "corrupt" >"${conf_dir}/prefetched/${test_key}"
+if HIVE_FIXTURE_ARTIFACT_DIR="${conf_dir}/prefetched" hive_download_fixture "${conf_dir}/bad" "$sha" "" "$test_key"; then
+    fail "corrupt staged fixture passed verification"
+fi
 hive_site="${conf_dir}/hive-site.xml"
 cat >"${hive_site}" <<'EOF'
 <configuration>

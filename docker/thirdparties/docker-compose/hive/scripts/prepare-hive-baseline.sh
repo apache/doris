@@ -44,7 +44,7 @@ if complete_tree "$tree" && [[ -f "$tree/.extract.ready" && $(<"$tree/.extract.r
 fi
 
 prefix="$(hive_fixture_prefix)"
-hive_download_verified "$tree.tar.gz" "$sha" "${prefix%/}/$object"
+hive_download_fixture "$tree.tar.gz" "$sha" "$prefix" "$object"
 tmp=$(mktemp -d "$tree.tmp.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 echo "[baseline] extracting verified archive: $name.tar.gz"
