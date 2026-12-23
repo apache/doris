@@ -49,10 +49,11 @@ class IndexFileWriter;
 // encoded with a coder other than its recorded field_type's is self-consistent
 // but compares in the wrong order, and no round-trip test can see it.
 //
-// The three sub-files it registers on the container:
+// The sub-files it registers on the container:
 //   bkd_data  (cold) -- leaf blocks, sized by the point count, so it is staged
 //                       through a temp file rather than held in RAM;
 //   bkd_index (hot)  -- the framed header/bounds/splits/leaf directory;
+//   bkd_leaf_crc (hot) -- the crc32c of every leaf block;
 //   bkd_nulls (hot)  -- the SNII null-bitmap POD. NULL rows own no point (a
 //                       NULL that leaked in as a point would answer `col > x`),
 //                       so they are carried here and nowhere else.

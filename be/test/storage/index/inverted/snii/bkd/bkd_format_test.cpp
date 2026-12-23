@@ -55,6 +55,8 @@ TEST(SniiBkdFormat, IndexSectionTypeDoesNotCollide) {
               static_cast<uint8_t>(doris::snii::format::SectionType::kDictBlockDirectoryZstd));
     EXPECT_NE(kBkdIndexSectionType,
               static_cast<uint8_t>(doris::snii::format::SectionType::kNormsPod));
+    EXPECT_EQ(kBkdIndexSectionType, 0x30U);
+    EXPECT_EQ(kBkdLeafCrcSectionType, 0x31U);
 }
 
 TEST(SniiBkdFormat, LeafValueModeEncoding) {
@@ -71,6 +73,7 @@ TEST(SniiBkdFormat, IndexFlagBits) {
 TEST(SniiBkdFormat, BlobFileNames) {
     EXPECT_EQ(kBkdIndexFileName, std::string_view("bkd_index"));
     EXPECT_EQ(kBkdDataFileName, std::string_view("bkd_data"));
+    EXPECT_EQ(kBkdLeafCrcFileName, std::string_view("bkd_leaf_crc"));
     EXPECT_NE(kBkdIndexFileName, kBkdDataFileName);
 }
 

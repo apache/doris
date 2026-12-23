@@ -19,12 +19,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/status.h"
@@ -179,6 +182,13 @@ struct OpenedIndex {
     std::unique_ptr<::doris::snii::reader::SniiSegmentReader> segment;
     std::unique_ptr<BkdReader> reader;
     std::vector<uint8_t> null_bitmap_bytes;
+    std::vector<NamedBlobFileRef> files;
+
+    // The extent of one sub-file, or an empty one when the container does not have it.
+    NamedBlobFileRef sub_file(std::string_view name) const {
+        const auto it = std::ranges::find(files, name, &NamedBlobFileRef::name);
+        return it == files.end() ? NamedBlobFileRef {} : *it;
+    }
 };
 
 void open_index(const std::string& prefix, OpenedIndex* out) {
@@ -190,6 +200,7 @@ void open_index(const std::string& prefix, OpenedIndex* out) {
     const LogicalIndexMetadataRef* entry = nullptr;
     assert_ok(out->segment->blob_entry(static_cast<uint64_t>(kIndexId), "", &entry));
     ASSERT_NE(entry, nullptr);
+    out->files = entry->files;
 
     BkdSections sections;
     const NamedBlobFileRef* nulls = nullptr;
@@ -200,6 +211,9 @@ void open_index(const std::string& prefix, OpenedIndex* out) {
         } else if (blob.name == "bkd_index") {
             sections.index_offset = blob.offset;
             sections.index_length = blob.length;
+        } else if (blob.name == "bkd_leaf_crc") {
+            sections.leaf_crc_offset = blob.offset;
+            sections.leaf_crc_length = blob.length;
         } else if (blob.name == "bkd_nulls") {
             nulls = &blob;
         }
@@ -261,6 +275,12 @@ TEST_F(SniiBkdAdapterTest, NumericColumnLandsInTheContainerAsAQueryableBkd) {
 
     OpenedIndex opened;
     ASSERT_NO_FATAL_FAILURE(open_index(path, &opened));
+
+    // The leaf checksums follow bkd_index, so that one read opens the index.
+    const NamedBlobFileRef index = opened.sub_file("bkd_index");
+    const NamedBlobFileRef leaf_crcs = opened.sub_file("bkd_leaf_crc");
+    EXPECT_GT(leaf_crcs.length, 0U);
+    EXPECT_EQ(leaf_crcs.offset, index.offset + index.length);
 
     // doc_count counts rows that own a point, so the NULL rows must NOT be in it.
     EXPECT_EQ(opened.reader->point_count(), rows.size() - null_rows(rows).cardinality());
@@ -473,9 +493,10 @@ TEST_F(SniiBkdAdapterTest, EncodesThroughTheIndexFieldTypeNotTheWidestOne) {
 // reader and cannot pass or fail because of another test's cache entry.
 class QueryContextFixture {
 public:
-    QueryContextFixture() {
+    explicit QueryContextFixture(bool enable_query_cache = true) {
         TQueryOptions query_options;
         query_options.enable_inverted_index_searcher_cache = false;
+        query_options.enable_inverted_index_query_cache = enable_query_cache;
         _runtime_state.set_query_options(query_options);
         _context->io_ctx = &_io_ctx;
         _context->stats = &_stats;
@@ -549,6 +570,43 @@ TEST_F(SniiBkdAdapterTest, ReaderAnswersComparisonPredicates) {
         }
         EXPECT_TRUE(*bitmap == expected);
     }
+}
+
+// Damage to a leaf often still decodes, as other values or other rows, so only the leaf's own
+// checksum tells it from an answer.
+TEST_F(SniiBkdAdapterTest, EveryDamagedLeafByteIsReported) {
+    const std::string path = test_path("damaged_leaf");
+    write_segment(path, _meta, sample_rows(300, 50));
+    OpenedIndex opened;
+    ASSERT_NO_FATAL_FAILURE(open_index(path, &opened));
+    ASSERT_GT(opened.reader->leaf_count(), 2U) << "the range must also read a whole leaf";
+    const NamedBlobFileRef data = opened.sub_file("bkd_data");
+
+    std::fstream file(InvertedIndexDescriptor::get_index_file_path_v2(path),
+                      std::ios::in | std::ios::out | std::ios::binary);
+    const auto flip = [&file](uint64_t offset) {
+        char byte = 0;
+        file.seekg(static_cast<std::streamoff>(offset)).get(byte);
+        file.seekp(static_cast<std::streamoff>(offset)).put(static_cast<char>(byte ^ 1)).flush();
+        ASSERT_TRUE(file.good());
+    };
+    // The whole column, so that every leaf is read, and never an answer cached before the damage.
+    const auto query = [&] {
+        QueryContextFixture fixture(/*enable_query_cache=*/false);
+        auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+        auto bitmap = std::make_shared<roaring::Roaring>();
+        return reader->query(fixture.context(), "c1", int64_field(-50),
+                             InvertedIndexQueryType::GREATER_EQUAL_QUERY, bitmap);
+    };
+    assert_ok(query());
+    for (uint64_t i = 0; i < data.length; ++i) {
+        ASSERT_NO_FATAL_FAILURE(flip(data.offset + i));
+        const Status status = query();
+        EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << "byte " << i << ": " << status;
+        ASSERT_NO_FATAL_FAILURE(flip(data.offset + i));
+    }
+    assert_ok(query());
 }
 
 // A query shape the BKD cannot answer must be REFUSED, not approximated: the

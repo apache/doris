@@ -103,7 +103,8 @@ public:
     }
 
     // Builds the index, stages the two sub-files, registers them as one blob
-    // logical index and seals the container.
+    // logical index and seals the container. It leaves bkd_leaf_crc out, as every
+    // file written before that sub-file existed does.
     Status build(const std::vector<Point>& points, uint32_t points_per_leaf) {
         path_ = writer::resolve_temp_dir() + "/snii_bkd_container_" + std::to_string(::getpid()) +
                 ".idx";
@@ -124,7 +125,8 @@ public:
         // staged to a file rather than held in RAM; bkd_index is the small hot one.
         RETURN_IF_ERROR(StagedBlobFile::create("bkd_data", &data_));
         ByteSink index_sink;
-        RETURN_IF_ERROR(builder->finish(data_.get(), &index_sink, &stats_));
+        ByteSink leaf_crc_sink;
+        RETURN_IF_ERROR(builder->finish(data_.get(), &index_sink, &leaf_crc_sink, &stats_));
         RETURN_IF_ERROR(data_->finalize());
         index_bytes_ = index_sink.take();
 

@@ -52,6 +52,9 @@ namespace doris::snii::bkd {
 void encode_bkd_index_block(const BkdIndexHeader& header, Slice min_value, Slice max_value,
                             Slice split_values, std::span<const LeafRef> leaves, ByteSink* sink);
 
+// Appends a framed bkd_leaf_crc section to sink: a fixed32 crc32c per leaf, in leaf order.
+void encode_bkd_leaf_crcs(std::span<const LeafRef> leaves, ByteSink* sink);
+
 // Owns a validated, immutable bkd_index for concurrent queries. open() reports malformed disk bytes through Status.
 class BkdIndexBlockReader {
 public:
@@ -71,6 +74,11 @@ public:
     // counts not summing to point_count, trailing bytes, crc mismatch,
     // truncation) -> INVERTED_INDEX_FILE_CORRUPTED.
     static Status open(Slice framed, uint64_t data_length, BkdIndexBlockReader* out);
+
+    // Fills in the crc32c of every leaf of an opened index from its framed bkd_leaf_crc section.
+    // Damage, or a section for another number of leaves, is INVERTED_INDEX_FILE_CORRUPTED.
+    Status read_leaf_crcs(Slice framed);
+    bool has_leaf_crcs() const { return has_leaf_crcs_; }
 
     const BkdIndexHeader& header() const { return header_; }
     uint32_t leaf_count() const { return header_.leaf_count; }
@@ -122,6 +130,7 @@ private:
     // global bounds, fixed width.
     std::vector<uint8_t> split_values_;
     std::vector<LeafRef> leaves_;
+    bool has_leaf_crcs_ = false;
 };
 
 } // namespace doris::snii::bkd

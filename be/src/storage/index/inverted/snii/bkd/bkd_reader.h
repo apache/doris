@@ -66,7 +66,7 @@ struct BkdQueryScratch {
 // Holds a validated, immutable bkd_index and a borrowed FileReader for bkd_data. The file must outlive this reader; queries use caller-owned scratch for concurrent access.
 class BkdReader {
 public:
-    // Validates section extents and the full bkd_index before publishing the reader. Unsupported versions return INVERTED_INDEX_NOT_SUPPORTED; malformed data returns INVERTED_INDEX_FILE_CORRUPTED, leaving out unchanged.
+    // Validates section extents, the full bkd_index and bkd_leaf_crc before publishing the reader. Unsupported versions return INVERTED_INDEX_NOT_SUPPORTED; malformed data returns INVERTED_INDEX_FILE_CORRUPTED, leaving out unchanged.
     static Status open(io::FileReader* file, const BkdSections& sections,
                        std::unique_ptr<BkdReader>* out);
 
@@ -118,7 +118,8 @@ private:
     BkdReader(io::FileReader* file, const BkdSections& sections);
 
     // Reads the extents of leaves [first, end), which lie next to each other in bkd_data, as
-    // established by the validated directory.
+    // established by the validated directory, and checks each leaf against its crc32c when the index
+    // has them.
     Status read_leaves(uint32_t first, uint32_t end, std::vector<uint8_t>* buffer) const;
     // Decodes the whole-leaf hits between two boundary leaves into `hits`.
     Status add_whole_leaves(uint32_t first, uint32_t end, roaring::Roaring* hits,

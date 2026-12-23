@@ -247,7 +247,8 @@ public:
         }
         MemoryFileWriter data;
         ByteSink index;
-        RETURN_IF_ERROR(builder->finish(&data, &index, &stats_));
+        ByteSink leaf_crcs;
+        RETURN_IF_ERROR(builder->finish(&data, &index, &leaf_crcs, &stats_));
 
         index_bytes_ = index.take();
         data_bytes_ = data.bytes();
@@ -261,6 +262,9 @@ public:
         sections.index_offset = image.size();
         sections.index_length = index_bytes_.size();
         image.insert(image.end(), index_bytes_.begin(), index_bytes_.end());
+        sections.leaf_crc_offset = image.size();
+        sections.leaf_crc_length = leaf_crcs.size();
+        image.insert(image.end(), leaf_crcs.buffer().begin(), leaf_crcs.buffer().end());
         image.insert(image.end(), kTrailingPad, 0xC3);
 
         file_ = std::make_unique<MemoryFileReader>(std::move(image));

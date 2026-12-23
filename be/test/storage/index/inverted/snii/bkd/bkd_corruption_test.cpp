@@ -31,6 +31,7 @@
 #include "common/status.h"
 #include "storage/index/inverted/snii/bkd/bkd_builder.h"
 #include "storage/index/inverted/snii/bkd/bkd_format.h"
+#include "storage/index/inverted/snii/bkd/bkd_index_block.h"
 #include "storage/index/inverted/snii/bkd/bkd_reader.h"
 #include "storage/index/inverted/snii/bkd/bkd_types.h"
 #include "storage/index/inverted/snii/common/slice.h"
@@ -128,6 +129,8 @@ struct Image {
     size_t data_size = 0;
     size_t index_begin = 0;
     size_t index_size = 0;
+    // Not part of `bytes` until with_leaf_crcs() adds it.
+    std::vector<uint8_t> leaf_crc_bytes;
 
     std::vector<uint8_t> index_bytes() const {
         return std::vector<uint8_t>(bytes.begin() + static_cast<long>(index_begin),
@@ -170,10 +173,21 @@ Status build_image(const std::vector<Point>& points, uint32_t points_per_leaf, I
     }
     MemoryFileWriter data;
     ByteSink index;
+    ByteSink leaf_crcs;
     BkdStats stats;
-    RETURN_IF_ERROR(builder->finish(&data, &index, &stats));
+    RETURN_IF_ERROR(builder->finish(&data, &index, &leaf_crcs, &stats));
     *out = assemble(index.take(), data.bytes());
+    out->leaf_crc_bytes = leaf_crcs.take();
     return Status::OK();
+}
+
+// Adds a bkd_leaf_crc sub-file. The sweeps over bkd_data run without one, as a file written before it
+// existed does, so that the damage reaches the leaf decoder.
+Image with_leaf_crcs(Image image, const std::vector<uint8_t>& leaf_crc_bytes) {
+    image.sections.leaf_crc_offset = image.bytes.size();
+    image.sections.leaf_crc_length = leaf_crc_bytes.size();
+    image.bytes.insert(image.bytes.end(), leaf_crc_bytes.begin(), leaf_crc_bytes.end());
+    return image;
 }
 
 // The point set every sweep runs over: 200 distinct values in 13 leaves, so the
@@ -428,6 +442,88 @@ TEST(BkdCorruptionTest, EveryByteFlipInBkdDataIsAStatusNeverACrash) {
                                            << std::hex << static_cast<int>(mask);
         }
     }
+}
+
+// Every path that reads a leaf rejects one that does not match its checksum, and a query that does
+// not need the damaged leaf is still answered.
+TEST(BkdCorruptionTest, EveryByteFlipInBkdDataIsCaughtByTheLeafChecksum) {
+    constexpr uint32_t kPointsPerLeaf = 16;
+    Image original;
+    ASSERT_TRUE(build_image(sweep_points(), kPointsPerLeaf, &original).ok());
+    original = with_leaf_crcs(original, original.leaf_crc_bytes);
+    BkdIndexBlockReader index;
+    ASSERT_TRUE(BkdIndexBlockReader::open(Slice(original.index_bytes()), original.data_size, &index)
+                        .ok());
+
+    const auto range = [](const BkdReader& reader, int64_t low, int64_t high,
+                          roaring::Roaring* hits) {
+        return reader.range(Slice(sortable_bigint(low)), true, Slice(sortable_bigint(high)), true,
+                            hits);
+    };
+    for (uint32_t leaf = 0; leaf < index.leaf_count(); ++leaf) {
+        // Point i has value i, so these two values lie inside this leaf and the next one.
+        const int64_t inside = leaf * kPointsPerLeaf + 3;
+        const int64_t elsewhere = ((leaf + 1) % index.leaf_count()) * kPointsPerLeaf + 3;
+        const size_t end =
+                leaf + 1 < index.leaf_count() ? index.leaf(leaf + 1).offset : original.data_size;
+        for (size_t offset = index.leaf(leaf).offset; offset < end; ++offset) {
+            for (const uint8_t mask : {uint8_t {0x01}, uint8_t {0x40}, uint8_t {0xFF}}) {
+                SCOPED_TRACE("byte " + std::to_string(offset) + " of leaf " + std::to_string(leaf));
+                Image damaged = original;
+                damaged.bytes[damaged.data_begin + offset] ^= mask;
+                MemoryFileReader file(damaged.bytes);
+                std::unique_ptr<BkdReader> reader;
+                ASSERT_TRUE(BkdReader::open(&file, damaged.sections, &reader).ok());
+
+                roaring::Roaring hits;
+                EXPECT_TRUE(is_rejected(range(*reader, inside, inside, &hits), "one leaf"));
+                EXPECT_TRUE(is_rejected(range(*reader, 0, 199, &hits), "every leaf"));
+                const std::vector<uint8_t> probe_value = sortable_bigint(inside);
+                EXPECT_TRUE(
+                        is_rejected(reader->lookup_many({Slice(probe_value)}, &hits), "lookup"));
+
+                ASSERT_TRUE(range(*reader, elsewhere, elsewhere, &hits).ok());
+                EXPECT_EQ(hits, roaring::Roaring::bitmapOf(1, static_cast<uint32_t>(elsewhere)));
+            }
+        }
+    }
+}
+
+TEST(BkdCorruptionTest, DamagedBkdLeafCrcIsRejectedAtOpen) {
+    Image original;
+    ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
+    const std::vector<uint8_t> intact = original.leaf_crc_bytes;
+    const auto open_status = [&original](const std::vector<uint8_t>& leaf_crc_bytes) {
+        return probe(with_leaf_crcs(original, leaf_crc_bytes)).open_status;
+    };
+    ASSERT_TRUE(open_status(intact).ok());
+
+    for (size_t offset = 0; offset < intact.size(); ++offset) {
+        std::vector<uint8_t> damaged = intact;
+        damaged[offset] ^= 0x01;
+        EXPECT_TRUE(is_rejected(open_status(damaged), "flip at byte " + std::to_string(offset)));
+    }
+    // A zero-length sub-file is an index written without checksums, so the truncations start at 1.
+    for (size_t length = 1; length < intact.size(); ++length) {
+        const std::vector<uint8_t> truncated(intact.begin(),
+                                             intact.begin() + static_cast<long>(length));
+        EXPECT_TRUE(is_rejected(open_status(truncated), "truncated to " + std::to_string(length)));
+    }
+    std::vector<uint8_t> trailing = intact;
+    trailing.push_back(0);
+    EXPECT_TRUE(is_rejected(open_status(trailing), "a trailing byte"));
+
+    // Well framed, but not the checksums of this index's 13 leaves.
+    const auto frame = [](uint8_t type, size_t payload_bytes) {
+        ByteSink sink;
+        SectionFramer::write(sink, type, Slice(std::vector<uint8_t>(payload_bytes)));
+        return sink.take();
+    };
+    for (const size_t payload_bytes : {0, 48, 51, 53, 56}) {
+        EXPECT_TRUE(is_rejected(open_status(frame(kBkdLeafCrcSectionType, payload_bytes)),
+                                std::to_string(payload_bytes) + " payload bytes"));
+    }
+    EXPECT_TRUE(is_rejected(open_status(frame(kBkdIndexSectionType, 52)), "another section type"));
 }
 
 TEST(BkdCorruptionTest, EveryReframedPayloadFlipIsAStatusNeverACrash) {
@@ -908,10 +1004,12 @@ TEST(BkdCorruptionTest, TheUndamagedImageAnswersEveryQueryInTheBattery) {
     ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
     // Without this the sweeps above could all be passing because the harness
     // never produces a readable index in the first place.
-    const Outcome outcome = probe(original);
-    EXPECT_TRUE(outcome.open_status.ok()) << outcome.open_status;
-    EXPECT_TRUE(outcome.query_status.ok()) << outcome.query_status;
-    EXPECT_TRUE(outcome.opened);
+    for (const Image& image : {original, with_leaf_crcs(original, original.leaf_crc_bytes)}) {
+        const Outcome outcome = probe(image);
+        EXPECT_TRUE(outcome.open_status.ok()) << outcome.open_status;
+        EXPECT_TRUE(outcome.query_status.ok()) << outcome.query_status;
+        EXPECT_TRUE(outcome.opened);
+    }
 }
 
 } // namespace

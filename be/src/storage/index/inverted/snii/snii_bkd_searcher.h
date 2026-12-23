@@ -25,7 +25,7 @@
 // What one opened SNII BKD logical index amounts to, and therefore what the
 // searcher cache holds on to.
 //
-// The BkdReader alone is not enough: the null bitmap is a THIRD sub-file of the
+// The BkdReader alone is not enough: the null bitmap is another sub-file of the
 // same blob entry, and re-resolving the container directory to find it on every
 // read_null_bitmap would undo the point of caching. Its extent is 16 bytes of
 // metadata, so it rides along.

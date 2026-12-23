@@ -66,6 +66,8 @@ inline constexpr uint32_t kSupportedVersion = 1;
 // Framing the payload is what gives bkd_index its checksum; no section here
 // hand-rolls a crc.
 inline constexpr uint8_t kBkdIndexSectionType = 0x30;
+// The bkd_leaf_crc payload, framed the same way.
+inline constexpr uint8_t kBkdLeafCrcSectionType = 0x31;
 
 // ---- Leaf block value encoding (bkd_data, one byte per leaf) ----
 // A closed, disjoint, exhaustive 3-value enum, replacing the old
@@ -97,12 +99,15 @@ inline constexpr uint32_t kBuiltWithSpill = 1U << 0;
 } // namespace index_flags
 
 // ---- Blob sub-file names in the SNII named-file table ----
-// Two files, not the old implementation's three: bkd_meta is folded into the
+// There is no bkd_meta as in the old implementation: it is folded into the
 // bkd_index header, where it gains a magic, a version and a framer checksum.
 // bkd_index is HOT (read in full at open and kept resident); bkd_data is COLD
 // (positioned reads of the touched leaves, a run of whole-leaf hits in one read).
 inline constexpr std::string_view kBkdIndexFileName = "bkd_index";
 inline constexpr std::string_view kBkdDataFileName = "bkd_data";
+// bkd_leaf_crc is HOT: the crc32c of every leaf block, in leaf order. Readers look sub-files up by
+// name, so one that does not know this file ignores it, and an index without it is read unchecked.
+inline constexpr std::string_view kBkdLeafCrcFileName = "bkd_leaf_crc";
 
 // ---- Build-time parameters (NOT format semantics) ----
 // A reader derives everything it needs from the header, so these may be retuned
