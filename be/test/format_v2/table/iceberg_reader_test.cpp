@@ -5820,6 +5820,34 @@ TEST(IcebergV2ReaderTest, IcebergMissingNestedPlaceholderKeyParsesTextDefaultInT
     }
 }
 
+TEST(IcebergV2ReaderTest, IcebergUncertainTimestampKeyRequiresExactPhysicalPair) {
+    const auto keys = [](arrow::TimeUnit::type unit,
+                         const std::vector<std::optional<int64_t>>& ticks) {
+        arrow::TimestampBuilder builder(arrow::timestamp(unit, "UTC"),
+                                        arrow::default_memory_pool());
+        return build_nullable_array(&builder, ticks);
+    };
+    // An expired parent and conflicting tags leave only the key identity in the scan schema.
+    for (auto data_unit : {arrow::TimeUnit::MICRO, arrow::TimeUnit::NANO}) {
+        for (auto delete_unit : {arrow::TimeUnit::MICRO, arrow::TimeUnit::NANO}) {
+            std::vector<std::vector<int32_t>> ids;
+            const auto status = read_ids_after_key_equality_delete(
+                    "doris_iceberg_uncertain_timestamp_key",
+                    {{.ids = {1, 2}, .keys = keys(data_unit, {0, 100})}}, keys(delete_unit, {0}),
+                    external_schema_field("k", 1, {}, std::nullopt,
+                                          external_primitive_type(TPrimitiveType::STRING), false,
+                                          true),
+                    &ids, 1, true);
+            if (data_unit == arrow::TimeUnit::MICRO && delete_unit == arrow::TimeUnit::MICRO) {
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_EQ(ids, (std::vector<std::vector<int32_t>> {{2}}));
+            } else {
+                EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+            }
+        }
+    }
+}
+
 TEST(IcebergV2ReaderTest, IcebergPresentTimestampTzNsKeyRejectsLossyComparison) {
     const auto keys = [](const std::vector<std::optional<int64_t>>& nanos) {
         arrow::TimestampBuilder builder(arrow::timestamp(arrow::TimeUnit::NANO, "UTC"),

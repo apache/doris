@@ -1275,15 +1275,16 @@ static Status equality_delete_default_leaf_is_null(
 static Status equality_delete_comparison_type(int field_id, const DataTypePtr& delete_type,
                                               const DataTypePtr& data_type,
                                               const DataTypePtr& table_type,
+                                              bool exact_timestamp_pair,
                                               const std::string& data_file_path,
                                               DataTypePtr* comparison_type) {
     DORIS_CHECK(delete_type != nullptr);
     DORIS_CHECK(data_type != nullptr);
     DORIS_CHECK(table_type != nullptr);
     DORIS_CHECK(comparison_type != nullptr);
-    // A hidden timestamptz_ns uses the STRING placeholder. Equal decoded types do not
-    // imply equal instants: 0 ns and 100 ns both become TIMESTAMPTZ(6) at the epoch.
-    if (remove_nullable(table_type)->get_primitive_type() == TYPE_STRING &&
+    // STRING can mean conflicting history or a hidden timestamptz_ns. Require proof
+    // from both files: 0 ns and 100 ns decode to the same TIMESTAMPTZ(6) value.
+    if (!exact_timestamp_pair && remove_nullable(table_type)->get_primitive_type() == TYPE_STRING &&
         (remove_nullable(delete_type)->get_primitive_type() == TYPE_TIMESTAMPTZ ||
          remove_nullable(data_type)->get_primitive_type() == TYPE_TIMESTAMPTZ)) {
         return Status::NotSupported(
@@ -2005,7 +2006,7 @@ Status IcebergTableReader::_build_missing_equality_delete_key_expr(
     } else {
         RETURN_IF_ERROR(equality_delete_comparison_type(
                 filter.field_ids[key_idx], filter.delete_key_types[key_idx], table_leaf->type,
-                table_leaf->type, _data_file_path(), comparison_type));
+                table_leaf->type, false, _data_file_path(), comparison_type));
     }
     default_expr = cast_equality_delete_key(std::move(default_expr), *comparison_type);
     if (data_path.empty()) {
@@ -2034,6 +2035,7 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
     for (const auto& filter : _equality_delete_filters) {
         DCHECK_EQ(filter.field_ids.size(), filter.key_types.size());
         DCHECK_EQ(filter.field_ids.size(), filter.delete_key_types.size());
+        DCHECK_EQ(filter.field_ids.size(), filter.exact_timestamp_tz_keys.size());
         // A delete file without rows deletes nothing, but EqualityDeletePredicate evaluates its
         // keys before it looks at the delete set, so the strict comparison casts would still run:
         // a DATE key 1000-01-01 compared with an empty TIMESTAMP_NS delete file fails the scan
@@ -2070,7 +2072,10 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
                         build_equality_delete_key_expr(data_path, block_position, &key_expr));
                 RETURN_IF_ERROR(equality_delete_comparison_type(
                         filter.field_ids[idx], filter.delete_key_types[idx], key_expr->data_type(),
-                        filter.key_types[idx], _data_file_path(), &comparison_type));
+                        filter.key_types[idx],
+                        filter.exact_timestamp_tz_keys[idx] &&
+                                data_path.back()->is_exact_timestamp_tz,
+                        _data_file_path(), &comparison_type));
                 key_expr = cast_equality_delete_key(std::move(key_expr), comparison_type);
             }
             key_exprs.push_back(std::move(key_expr));
@@ -2354,6 +2359,7 @@ Status IcebergTableReader::_resolve_equality_delete_fields(
         result->field_names.push_back(field->name);
         result->key_types.push_back(key_type);
         result->delete_key_types.push_back(delete_file_type);
+        result->exact_timestamp_tz_keys.push_back(field->is_exact_timestamp_tz);
     }
     return Status::OK();
 }

@@ -948,6 +948,16 @@ public class IcebergScanNode extends FileQueryScanNode {
             }
         }
 
+        private boolean mayHaveRequiredKey(int id) {
+            if (complete || lineage.containsKey(id)) {
+                return false;
+            }
+            // After expiration an unused optional schema can precede the actual required
+            // definition. Neither an unreferenced schema nor a retained tag proves ancestry.
+            return intermediate.getOrDefault(id, Collections.emptyList()).stream().anyMatch(NestedField::isRequired)
+                    || other.getOrDefault(id, Collections.emptyList()).stream().anyMatch(NestedField::isRequired);
+        }
+
         // Split planning can discover new keys. Project just those paths so a single dropped
         // leaf does not retain every sibling in every schema version for the life of the scan.
         private void indexKeys(Set<Integer> ids) {
@@ -1091,7 +1101,8 @@ public class IcebergScanNode extends FileQueryScanNode {
             }
             // An old identity partition can be the only copy of a dropped required key.
             // Relaxing it without a default would silently turn a missing value into NULL.
-            if (field.isRequired() && field.initialDefaultLiteral() == null) {
+            if (field.initialDefaultLiteral() == null
+                    && (field.isRequired() || history.mayHaveRequiredKey(field.fieldId()))) {
                 optional = false;
             }
             if (type.isPrimitiveType()) {

@@ -252,6 +252,9 @@ struct ColumnDefinition {
     // Distinguishes no table-level mapping from an explicit empty field mapping. The latter must
     // not fall back to the current name when matching fields in legacy files.
     bool has_name_mapping = false;
+    // File-local guarantee: the source stores instants with at most microsecond precision.
+    // A decoded TIMESTAMPTZ(6) alone cannot distinguish micros from truncated nanos.
+    bool is_exact_timestamp_tz = false;
     DataTypePtr type;
     // Whether decoding can yield NULL (from the file or a failed conversion), independently
     // of the Nullable wrapper the reader uses to transport the decoded column.

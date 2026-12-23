@@ -2855,13 +2855,18 @@ public class IcebergScanNodeTest {
         for (org.apache.iceberg.types.Type type : ImmutableList.of(Types.StringType.get(),
                 Types.TimestampType.withZone(), Types.TimestampType.withoutZone())) {
             Schema tag = new Schema(2, ImmutableList.of(id, Types.NestedField.optional(7, "k", type)));
-            TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(unknown, tag, ints, target),
-                    ImmutableList.of(mockSnapshot(100L, tag, null), mockSnapshot(101L, ints, null),
-                            mockSnapshot(103L, target, 102L)));
-            for (TField key : droppedKeyCarriers(node, target)) {
-                Assert.assertTrue(key.isIsOptional());
-                Assert.assertFalse(key.isSetInitialDefaultValue());
-                Assert.assertEquals(TPrimitiveType.STRING, key.getType().getType());
+            for (boolean reverse : ImmutableList.of(false, true)) {
+                Schema first = reverse ? new Schema(2, ints.columns()) : tag;
+                Schema second = reverse ? new Schema(3, tag.columns()) : ints;
+                TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(unknown, first, second, target),
+                        ImmutableList.of(mockSnapshot(100L, first, null), mockSnapshot(101L, second, null),
+                                mockSnapshot(103L, target, 102L)));
+                for (TField key : droppedKeyCarriers(node, target)) {
+                    Assert.assertTrue(key.isIsOptional());
+                    Assert.assertFalse(key.isSetInitialDefaultValue());
+                    Assert.assertEquals(TPrimitiveType.STRING, key.getType().getType());
+                    Assert.assertFalse(key.isTimestampIsAdjustedToUtc());
+                }
             }
         }
     }
@@ -2894,6 +2899,23 @@ public class IcebergScanNodeTest {
         for (TField key : droppedKeyCarriers(node, target)) {
             Assert.assertFalse(key.isIsOptional());
             Assert.assertFalse(key.isSetInitialDefaultValue());
+        }
+    }
+
+    @Test
+    public void expiredParentCannotHideRequiredPartitionKey() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Types.NestedField key = Types.NestedField.required(7, "k", Types.IntegerType.get());
+        Schema required = new Schema(1, ImmutableList.of(id, key));
+        Schema unused = new Schema(2, ImmutableList.of(id, key.asOptional()));
+        Schema restored = new Schema(3, ImmutableList.of(id, key,
+                Types.NestedField.optional(8, "extra", Types.IntegerType.get())));
+        Schema target = new Schema(4, ImmutableList.of(id));
+        TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(required, unused, restored, target),
+                ImmutableList.of(mockSnapshot(100L, required, null), mockSnapshot(103L, target, 102L)));
+        for (TField field : droppedKeyCarriers(node, target)) {
+            Assert.assertFalse(field.isIsOptional());
+            Assert.assertFalse(field.isSetInitialDefaultValue());
         }
     }
 

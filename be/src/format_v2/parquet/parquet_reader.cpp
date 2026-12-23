@@ -694,6 +694,10 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
             column_schema.type != nullptr
                     ? std::optional<bool>(parquet_decoding_can_yield_null(column_schema))
                     : std::nullopt;
+    const auto unit = column_schema.type_descriptor.time_unit;
+    field->is_exact_timestamp_tz =
+            should_map_to_timestamp_tz(column_schema) &&
+            (unit == ParquetTimeUnit::MILLIS || unit == ParquetTimeUnit::MICROS);
     field->type = column_schema.type != nullptr && !column_schema.type->is_nullable()
                           ? make_nullable(column_schema.type)
                           : column_schema.type;

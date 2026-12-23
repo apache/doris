@@ -250,6 +250,8 @@ private:
         std::vector<DataTypePtr> key_types;
         // Types of the delete block columns: the delete file's own key types.
         std::vector<DataTypePtr> delete_key_types;
+        // Keep source precision with cached tombstones, independently of each data file.
+        std::vector<bool> exact_timestamp_tz_keys;
         Block delete_block;
         // Split-cache key of this filter, extended by key ordinal and destination type for conversions.
         std::string cache_key;
