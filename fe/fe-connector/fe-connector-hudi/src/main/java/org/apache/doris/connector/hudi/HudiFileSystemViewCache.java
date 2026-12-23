@@ -24,24 +24,38 @@ import org.apache.doris.connector.cache.MetaCacheDefinition;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimate;
 import org.apache.doris.connector.cache.ScopePath;
 
-import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
+import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
-import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.util.List;
 import java.util.Objects;
 
 /** Doris owns view lifetime. Hudi owns partition listings and incremental timeline sync. */
 final class HudiFileSystemViewCache {
+    private static final Logger LOG = LogManager.getLogger(HudiFileSystemViewCache.class);
+
+    // sync() refreshes the timeline but keeps the client's original file filters.
     private record Key(String db, String table, String path, boolean metadataEnabled,
-            int layoutVersion, String timelinePath) {
+            int layoutVersion, String timelinePath, HoodieTableVersion tableVersion,
+            HoodieFileFormat baseFormat, HoodieFileFormat logFormat, boolean multipleBaseFormats) {
+        static Key of(HudiTableHandle handle, HoodieTableMetaClient client, boolean metadataEnabled) {
+            HoodieTableConfig table = client.getTableConfig();
+            return new Key(handle.getDbName(), handle.getTableName(), handle.getBasePath(), metadataEnabled,
+                    client.getTimelineLayoutVersion().getVersion(), client.getTimelinePath().toString(),
+                    table.getTableVersion(), table.getBaseFileFormat(), table.getLogFileFormat(),
+                    table.isMultipleBaseFileFormatsEnabled());
+        }
     }
 
     private final MetaCache<Key, Entry> views;
@@ -70,18 +84,9 @@ final class HudiFileSystemViewCache {
         // A live view grows after admission. A load-time estimate cannot enforce a byte budget.
         if (cache != null && cache.views != null && !cache.views.isWeightBounded()
                 && handle.getQueryInstant() == null && handle.getBeginInstant() == null) {
-            Key key = new Key(handle.getDbName(), handle.getTableName(), handle.getBasePath(), metadataEnabled,
-                    client.getTimelineLayoutVersion().getVersion(), client.getTimelinePath().toString());
-            Entry entry = cache.views.get(key, k -> cache.create(client, metadataEnabled));
-            try {
-                Lease lease = entry.acquire(client);
-                if (lease != null) {
-                    return lease;
-                }
-            } catch (RuntimeException | Error e) {
-                // Never evict a replacement installed by a concurrent refresh.
-                cache.views.observe(key, entry).ifPresent(o -> o.invalidateIfCurrent(() -> true));
-                throw e;
+            Lease lease = cache.tryAcquire(Key.of(handle, client, metadataEnabled), client);
+            if (lease != null) {
+                return lease;
             }
         }
         // An incompatible or busy view must not advance the statement's timeline.
@@ -91,15 +96,38 @@ final class HudiFileSystemViewCache {
         return new Lease(local, local::close);
     }
 
+    private Lease tryAcquire(Key key, HoodieTableMetaClient client) {
+        Entry entry;
+        try {
+            entry = views.get(key, k -> create(client, k.metadataEnabled()));
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            // ALTER may retire the cache after statement resolution. A concurrent layout upgrade
+            // can also make Hudi reject reload() with the statement's frozen layout version.
+            LOG.debug("Cannot acquire cached Hudi view, using the statement client", e);
+            return null;
+        }
+        try {
+            return entry.acquire(client);
+        } catch (RuntimeException | Error e) {
+            // Never evict a replacement installed by a concurrent refresh.
+            views.observe(key, entry).ifPresent(o -> o.invalidateIfCurrent(() -> true));
+            throw e;
+        }
+    }
+
     private Entry create(HoodieTableMetaClient source, boolean metadataEnabled) {
         // sync() reloads the active timeline. Never mutate the statement's schema/scan client.
         HoodieTableMetaClient client = HoodieTableMetaClient.reload(source);
+        // The table may have changed between key construction and this cache miss.
+        if (!source.getTableConfig().getProps().equals(client.getTableConfig().getProps())) {
+            throw new IllegalStateException("Hudi table properties changed during view creation");
+        }
         HoodieMetadataConfig metadata = HoodieMetadataConfig.newBuilder().enable(metadataEnabled).build();
         HoodieLocalEngineContext ctx = new HoodieLocalEngineContext(client.getStorageConf());
-        FileSystemViewManager manager = FileSystemViewManager.createViewManager(ctx, metadata, config,
-                HoodieCommonConfig.newBuilder().build(),
-                c -> HoodieTableMetadata.create(ctx, c.getStorage(), metadata, c.getBasePath().toString()));
-        return new Entry(client, (HoodieTableFileSystemView) manager.getFileSystemView(client));
+        HoodieTableFileSystemView view = config.isIncrementalTimelineSyncEnabled()
+                ? HudiIncrementalFileSystemView.create(ctx, client, metadata)
+                : FileSystemViewManager.createInMemoryFileSystemView(ctx, client, metadata);
+        return new Entry(client, view);
     }
 
     // Eviction prevents new leases immediately. Existing scans keep the view open until their last close.
