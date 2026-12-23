@@ -1357,7 +1357,7 @@ DEFINE_Validator(file_cache_io_adaptor_skip_read_factor,
                  [](double v) { return std::isfinite(v) && v > 0; });
 
 // async file cache write
-DEFINE_mBool(enable_async_file_cache_write, "false");
+DEFINE_mBool(enable_async_file_cache_write, "true");
 DEFINE_mInt32(async_file_cache_write_workers_per_disk, "16");
 // A positive value is the BE-wide queued+active task ownership limit. The successfully initialized
 // cache instances receive equal shares. -1 selects max(1 GiB, 1% of the BE memory limit) before
