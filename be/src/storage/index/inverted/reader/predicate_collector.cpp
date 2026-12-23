@@ -238,7 +238,7 @@ ScoringIndexCandidates resolve_text_scoring_index_candidates(const TabletSchemaS
     candidates.field_type = FieldType::OLAP_FIELD_TYPE_STRING;
     const auto parent_indexes = tablet_schema->inverted_indexs(column.parent_unique_id());
     for (const auto* index : parent_indexes) {
-        if (!index->field_pattern().empty()) {
+        if (index->is_variant_values_index() || !index->field_pattern().empty()) {
             continue;
         }
         auto owned_index = std::make_shared<TabletIndex>(*index);
