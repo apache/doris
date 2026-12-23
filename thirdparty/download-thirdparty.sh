@@ -760,12 +760,21 @@ fi
 
 # patch azure
 if [[ " ${TP_ARCHIVES[*]} " =~ " AZURE " ]]; then
-    cd "${TP_SOURCE_DIR}/${AZURE_SOURCE}"
-    if [[ ! -f "${PATCHED_MARK}" ]]; then
-        patch -p1 <"${TP_PATCH_DIR}/azure-sdk-for-cpp-azure-core_1.16.0.patch"
-        touch "${PATCHED_MARK}"
+    azure_patch="${TP_PATCH_DIR}/azure-sdk-for-cpp-azure-core_1.16.0.patch"
+    azure_patch_checksum="$(cksum < "${azure_patch}")"
+    azure_source_dir="${TP_SOURCE_DIR}/${AZURE_SOURCE}"
+    azure_patch_marker="${azure_source_dir}/${PATCHED_MARK}"
+    # An empty legacy marker cannot identify the applied patch. Reapply the
+    # cumulative patch only to pristine sources, never over the old hunks.
+    if [[ -f "${azure_patch_marker}" ]] &&
+        [[ "$(cat "${azure_patch_marker}")" != "${azure_patch_checksum}" ]]; then
+        rm -rf "${TP_SOURCE_DIR:?}/${AZURE_SOURCE:?}"
+        "${TAR_CMD}" xzf "${TP_SOURCE_DIR}/${AZURE_NAME}" -C "${TP_SOURCE_DIR}/"
     fi
-    cd -
+    if [[ ! -f "${azure_patch_marker}" ]]; then
+        patch -d "${azure_source_dir}" -p1 <"${azure_patch}"
+        printf '%s\n' "${azure_patch_checksum}" > "${azure_patch_marker}"
+    fi
     echo "Finished patching ${AZURE_SOURCE}"
 fi
 
