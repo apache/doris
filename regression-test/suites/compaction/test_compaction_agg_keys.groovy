@@ -63,7 +63,7 @@ suite("test_compaction_agg_keys") {
                 `min_dwell_time` INT MIN DEFAULT "99999" COMMENT "用户最小停留时间",
                 `hll_col` HLL HLL_UNION NOT NULL COMMENT "HLL列",
                 `bitmap_col` Bitmap BITMAP_UNION NOT NULL COMMENT "bitmap列" )
-            AGGREGATE KEY(`user_id`, `date`, `datev2`, `datetimev2_1`, `datetimev2_2`, `city`, `age`, `sex`) DISTRIBUTED BY HASH(`user_id`)
+            AGGREGATE KEY(`user_id`, `date`, `datev2`, `datetimev2_1`, `datetimev2_2`, `city`, `age`, `sex`) DISTRIBUTED BY HASH(`user_id`) BUCKETS 1
             PROPERTIES ( "replication_num" = "1", "disable_auto_compaction" = "true" );
         """
 
@@ -104,12 +104,14 @@ suite("test_compaction_agg_keys") {
         //TabletId,ReplicaId,BackendId,SchemaHash,Version,LstSuccessVersion,LstFailedVersion,LstFailedTime,LocalDataSize,RemoteDataSize,RowCount,State,LstConsistencyCheckTime,CheckVersion,QueryHits,VersionCount,PathHash,MetaUrl,CompactionStatus
         def tablets = sql_return_maparray """ show tablets from ${tableName}; """
 
-        // trigger compactions for all tablets in ${tableName}
-        trigger_and_wait_compaction(tableName, "cumulative")
+        // The BE can report all segments before it learns their visible versions.
+        // Retry E-2000 on this single populated tablet so the check observes a real merge.
+        trigger_and_wait_compaction(tableName, "cumulative", 300, [] as String[], [],
+                ["e-2000"] as String[])
 
         def replicaNum = get_table_replica_num(tableName)
         logger.info("get table replica num: " + replicaNum)
-        int rowCount = 0
+        int segmentCount = 0
         for (def tablet in tablets) {
             String tablet_id = tablet.TabletId
 
@@ -120,10 +122,10 @@ suite("test_compaction_agg_keys") {
             def tabletJson = parseJson(out.trim())
             assert tabletJson.rowsets instanceof List
             for (String rowset in (List<String>) tabletJson.rowsets) {
-                rowCount += Integer.parseInt(rowset.split(" ")[1])
+                segmentCount += Integer.parseInt(rowset.split(" ")[1])
             }
         }
-        assert (rowCount < 8 * replicaNum)
+        assert (segmentCount < 8 * replicaNum)
         qt_select_default2 """ SELECT * FROM ${tableName} t ORDER BY user_id; """
     } finally {
         try_sql("DROP TABLE IF EXISTS ${tableName}")
