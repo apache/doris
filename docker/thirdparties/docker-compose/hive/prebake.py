@@ -55,9 +55,13 @@ def lines(path):
             if line.strip() and not line.lstrip().startswith("#")]
 
 
+ARCHIVE_PREFIX = "regression/datalake/pipeline_data/"
+
+
 def archive_target(obj):
-    require(obj.endswith(".tar.gz") and "/pipeline_data/" in obj, f"unexpected Hive archive path: {obj}")
-    rel = obj.split("/pipeline_data/", 1)[1][:-7]
+    require(obj.startswith(ARCHIVE_PREFIX) and obj.endswith(".tar.gz"),
+            f"unexpected Hive archive path: {obj}")
+    rel = obj[len(ARCHIVE_PREFIX):-7]
     for candidate in (rel, f"data/{rel}", f"data/tvf/{rel}",
                       "data/tvf/test_tvf/tvf" if rel == "test_tvf/data" else None):
         if candidate in OSS_TARGETS:

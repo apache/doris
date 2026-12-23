@@ -76,26 +76,38 @@ require_rootless_host_network() {
 # Run a short-lived container with --cidfile cleanup so a failed start or signal
 # never leaves a created/orphaned container behind when Docker's --rm misses it.
 docker_run_ephemeral() (
-    local cid_dir="" cid_file="" cid="" status=""
+    local cid_dir="" cid_file="" cid="" status="" run_pid="" rc=0
     local docker_bin=(docker)
     if declare -F docker_cli >/dev/null 2>&1; then
         docker_bin=(docker_cli)
     fi
     cid_dir=$(mktemp -d)
     cid_file="$cid_dir/cid"
-    cleanup_ephemeral() {
-        local trap_rc=$?
-        trap - EXIT INT TERM HUP
+    remove_ephemeral_cid() {
+        local log_state=$1
         if [[ -s "$cid_file" ]]; then
             read -r cid <"$cid_file" || true
             if [[ -n "$cid" ]]; then
-                if (( trap_rc != 0 )); then
+                if (( log_state )); then
                     status=$("${docker_bin[@]}" inspect --format '{{.State.Status}}|{{.State.Error}}' "$cid" 2>/dev/null || true)
                     if [[ -n "$status" && "$status" != "exited|" && "$status" != "removing|" ]]; then
                         echo "Removing leftover ephemeral container ${cid:0:12} (${status})" >&2
                     fi
                 fi
                 "${docker_bin[@]}" rm -fv "$cid" >/dev/null 2>&1 || true
+            fi
+        fi
+    }
+    cleanup_ephemeral() {
+        local trap_rc=$?
+        trap - EXIT
+        trap '' INT TERM HUP
+        remove_ephemeral_cid $(( trap_rc != 0 ))
+        if [[ -n "$run_pid" ]]; then
+            kill -TERM "$run_pid" 2>/dev/null || true
+            wait "$run_pid" 2>/dev/null || true
+            if [[ -z "$cid" ]]; then
+                remove_ephemeral_cid 0
             fi
         fi
         rm -rf -- "$cid_dir"
@@ -105,7 +117,11 @@ docker_run_ephemeral() (
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    "${docker_bin[@]}" run --rm --cidfile "$cid_file" "$@"
+    "${docker_bin[@]}" run --rm --cidfile "$cid_file" "$@" <&0 &
+    run_pid=$!
+    wait "$run_pid" || rc=$?
+    run_pid=""
+    exit "$rc"
 )
 
 rootless_fixture_cmd() {

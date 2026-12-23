@@ -321,6 +321,49 @@ finally:
 assert any(cmd[:3] == ["docker", "inspect", "--format"] and cmd[-1] == "abcdef1234567890" for cmd in ephemeral_calls)
 assert ["docker", "rm", "-fv", "abcdef1234567890"] in ephemeral_calls
 
+# Sending SIGTERM directly to verify_fixture.py must also unwind and force-remove the container.
+import signal as sig
+import subprocess as sp
+import sys as _sys
+import time
+sig_dir = image.parent / "py-sig"
+sig_dir.mkdir()
+sig_log = sig_dir / "docker.log"
+sig_ready = sig_dir / "ready"
+sig_docker = sig_dir / "docker"
+sig_docker.write_text(f"""#!/usr/bin/env bash
+set -eu
+echo "$*" >>"{sig_log}"
+if [[ $1 == run ]]; then
+    cidfile="" prev=""
+    for arg in "$@"; do
+        if [[ $prev == --cidfile ]]; then cidfile=$arg; break; fi
+        prev=$arg
+    done
+    printf '%s\\n' deadbeef99887766 >"$cidfile"
+    : >"{sig_ready}"
+    exec sleep 30
+fi
+if [[ $1 == inspect ]]; then
+    echo 'running|'
+fi
+""")
+sig_docker.chmod(0o755)
+env_sig = dict(os.environ, PATH=f"{sig_dir}:{os.environ['PATH']}")
+proc = sp.Popen([_sys.executable, "-c",
+                 "from scripts import verify_fixture as v; v.docker_run_ephemeral('--network', 'none', 'alpine:3.20', 'true')"],
+                env=env_sig, stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+for _ in range(100):
+    if sig_ready.exists():
+        break
+    time.sleep(0.05)
+assert sig_ready.exists()
+proc.send_signal(sig.SIGTERM)
+_, sig_err = proc.communicate(timeout=10)
+assert proc.returncode == 143, proc.returncode
+assert "rm -fv deadbeef99887766" in sig_log.read_text()
+assert "Removing leftover ephemeral container deadbeef9988 (running|)" in sig_err
+
 parquet_bytes = b"PAR1samplePAR1"
 minio_entries = [
     {"type": "file", "key": f"fluss_test.db/{name}/snapshot/snapshot-{sid}", "size": 12, "etag": "e1"}

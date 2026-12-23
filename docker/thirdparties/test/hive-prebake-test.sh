@@ -175,6 +175,16 @@ try:
     assert len(p.inputs("hive2")[1]) == expected_h2_archives - 1
     assert len(p.inputs("hive3")[1]) == expected_h3_archives
     h3_list.write_text(saved_h3_list)
+    # Wrong object prefix must fail even if the basename matches OSS_TARGETS.
+    path.write_text(saved.replace("regression/datalake/pipeline_data/tpch1.db.tar.gz",
+                                  "review-fixture/pipeline_data/tpch1.db.tar.gz"))
+    for version in ("hive2", "hive3"):
+        try:
+            p.inputs(version)
+        except ValueError as e:
+            assert "unexpected Hive archive path" in str(e)
+        else:
+            raise AssertionError(f"accepted wrong archive prefix for {version}")
     # Unknown target outside OSS_TARGETS must fail until registered in OSS_TARGETS.
     path.write_text(saved + extra_entry)
     for version in ("hive2", "hive3"):

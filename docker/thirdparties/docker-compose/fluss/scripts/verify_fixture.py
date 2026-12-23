@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -77,34 +78,45 @@ def docker(*args, stdin=None, timeout=30):
 
 
 def docker_run_ephemeral(*args, timeout=30):
-    with tempfile.TemporaryDirectory() as cid_dir:
-        cid_file = Path(cid_dir) / "cid"
-        failed = False
-        try:
-            return docker("run", "--rm", "--cidfile", str(cid_file), *args, timeout=timeout)
-        except BaseException:
-            failed = True
-            raise
-        finally:
-            if cid_file.is_file():
-                cid = cid_file.read_text().strip()
-                if cid:
-                    if failed:
+    def handle_signal(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signals = [s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]
+    previous = {sig: signal.signal(sig, handle_signal) for sig in signals}
+    try:
+        with tempfile.TemporaryDirectory() as cid_dir:
+            cid_file = Path(cid_dir) / "cid"
+            failed = False
+            try:
+                return docker("run", "--rm", "--cidfile", str(cid_file), *args, timeout=timeout)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                for sig in signals:
+                    signal.signal(sig, signal.SIG_IGN)
+                if cid_file.is_file():
+                    cid = cid_file.read_text().strip()
+                    if cid:
+                        if failed:
+                            try:
+                                info = subprocess.run(
+                                    ["docker", "inspect", "--format", "{{.State.Status}}|{{.State.Error}}", cid],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=15)
+                                status = info.stdout.strip()
+                                if info.returncode == 0 and status and status not in ("exited|", "removing|"):
+                                    print(f"Removing leftover ephemeral container {cid[:12]} ({status})",
+                                          file=sys.stderr)
+                            except (OSError, subprocess.TimeoutExpired):
+                                pass
                         try:
-                            info = subprocess.run(
-                                ["docker", "inspect", "--format", "{{.State.Status}}|{{.State.Error}}", cid],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=15)
-                            status = info.stdout.strip()
-                            if info.returncode == 0 and status and status not in ("exited|", "removing|"):
-                                print(f"Removing leftover ephemeral container {cid[:12]} ({status})",
-                                      file=sys.stderr)
+                            subprocess.run(["docker", "rm", "-fv", cid],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
                         except (OSError, subprocess.TimeoutExpired):
                             pass
-                    try:
-                        subprocess.run(["docker", "rm", "-fv", cid],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def service(name):
