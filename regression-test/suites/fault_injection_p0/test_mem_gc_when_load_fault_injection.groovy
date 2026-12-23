@@ -67,24 +67,17 @@ suite("mem_gc_when_load", "nonConcurrent") {
         file "baseall.txt"
     }
 
-    try {
-        // let the gc cancel the load
-        GetDebugPoint().enableDebugPointForAllBEs("VNodeChannel.try_send_and_fetch_status_full_gc")
-        sql "insert into test select * from baseall where k1 <= 3"
-    } catch(Exception e) {
-        assertTrue(e.getMessage().contains("less than low water mark"))  // the msg should contain the root cause
-    } finally {
-        GetDebugPoint().disableDebugPointForAllBEs("VNodeChannel.try_send_and_fetch_status_full_gc")
-    }
-
-    try {
-        // let the gc cancel the load when load is close_wait
-        GetDebugPoint().enableDebugPointForAllBEs("VNodeChannel.close_wait_full_gc")
-        sql "insert into test select * from baseall where k1 <= 3"
-    } catch(Exception e) {
-        assertTrue(e.getMessage().contains("less than low water mark"))  // the msg should contain the root cause
-    } finally {
-        GetDebugPoint().disableDebugPointForAllBEs("VNodeChannel.close_wait_full_gc")
+    // Both GC injection points are in the V1 writer's VNodeChannel.
+    sql "set enable_memtable_on_sink_node = false"
+    for (def point in ["VNodeChannel.try_send_and_fetch_status_full_gc", "VNodeChannel.close_wait_full_gc"]) {
+        try {
+            GetDebugPoint().enableDebugPointForAllBEs(point)
+            test {
+                sql "insert into test select * from baseall where k1 <= 3"
+                exception "injection_full_gc_fn"
+            }
+        } finally {
+            GetDebugPoint().disableDebugPointForAllBEs(point)
+        }
     }
 }
-
