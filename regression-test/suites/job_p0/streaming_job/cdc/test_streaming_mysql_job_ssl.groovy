@@ -16,7 +16,14 @@
 // under the License.
 
 
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpHandler
+import com.sun.net.httpserver.HttpServer
 import org.awaitility.Awaitility
+
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.URI
 
 import static java.util.concurrent.TimeUnit.SECONDS
 
@@ -57,16 +64,47 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
             // ignore
         }
 
-        String qaBuildBucket = getConfigOrDefault("qaBuildBucket", "qa-build")
-        String qaBuildEndpoint = getConfigOrDefault("qaBuildEndpoint", getS3Endpoint())
-        sql """CREATE FILE "mysql_ca.pem"
-            IN ${currentDb}
-            PROPERTIES
-            (
-                "url" = "http://${qaBuildBucket}.${qaBuildEndpoint}/jianxu/root.crt",
-                "catalog" = "streaming_job"
-            )
-        """
+        byte[] caBytes = new File(context.dataPath, "root.crt").bytes
+        String certificateHost = context.config.otherConfigs.get("httpTvfHost")?.trim()
+        if (!certificateHost) {
+            certificateHost = InetAddress.getLocalHost().getHostAddress()
+        }
+        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
+        server.createContext("/root.crt", { HttpExchange exchange ->
+            try {
+                if (exchange.requestURI.path != "/root.crt") {
+                    exchange.sendResponseHeaders(404, -1)
+                    return
+                }
+                if (exchange.requestMethod != "HEAD" && exchange.requestMethod != "GET") {
+                    exchange.sendResponseHeaders(405, -1)
+                    return
+                }
+                exchange.responseHeaders.set("Content-Length", Integer.toString(caBytes.length))
+                boolean head = exchange.requestMethod == "HEAD"
+                exchange.sendResponseHeaders(200, head ? -1 : caBytes.length)
+                if (!head) {
+                    exchange.responseBody.withCloseable { output -> output.write(caBytes) }
+                }
+            } finally {
+                exchange.close()
+            }
+        } as HttpHandler)
+        String certificateUrl = new URI("http", null, certificateHost, server.address.port,
+                "/root.crt", null, null).toString()
+        server.start()
+        try {
+            sql """CREATE FILE "mysql_ca.pem"
+                IN ${currentDb}
+                PROPERTIES
+                (
+                    "url" = "${certificateUrl}",
+                    "catalog" = "streaming_job"
+                )
+            """
+        } finally {
+            server.stop(0)
+        }
 
         sql """CREATE JOB ${jobName}
                 ON STREAMING
@@ -92,17 +130,11 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
         def showTables = sql """ show tables from ${currentDb} like '${table1}'; """
         assert showTables.size() == 1
 
-        // check job running
+        // An idle source may not finish a second task until the first incremental write.
         try {
-            Awaitility.await().atMost(300, SECONDS)
-                    .pollInterval(1, SECONDS).until(
-                    {
-                        def jobSuccendCount = sql """ select SucceedTaskCount from jobs("type"="insert") where Name = '${jobName}' and ExecuteType='STREAMING' """
-                        log.info("jobSuccendCount: " + jobSuccendCount)
-                        // check job status and succeed task count larger than 2
-                        jobSuccendCount.size() == 1 && jobSuccendCount.get(0).get(0).toString().toLong() >= 2L
-                    }
-            )
+            Awaitility.await().atMost(300, SECONDS).pollInterval(1, SECONDS).until({
+                (sql "SELECT COUNT(*) FROM ${table1}")[0][0] == 2
+            })
         } catch (Exception ex){
             def showjob = sql """select * from jobs("type"="insert") where Name='${jobName}'"""
             def showtask = sql """select * from tasks("type"="insert") where JobName='${jobName}'"""
