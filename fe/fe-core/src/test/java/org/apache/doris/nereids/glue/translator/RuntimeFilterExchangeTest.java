@@ -19,6 +19,7 @@ package org.apache.doris.nereids.glue.translator;
 
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.nereids.datasets.ssb.SSBTestBase;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.processor.post.PlanPostProcessor;
 import org.apache.doris.nereids.processor.post.PlanPostProcessors;
 import org.apache.doris.nereids.processor.post.RuntimeFilterContext;
@@ -39,6 +40,7 @@ import org.apache.doris.planner.ExchangeNode;
 import org.apache.doris.planner.HashJoinNode;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanNode;
+import org.apache.doris.planner.RecursiveCteNode;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.planner.UnionNode;
 import org.apache.doris.qe.SessionVariable;
@@ -284,6 +286,32 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
     }
 
     @Test
+    void testRecursiveTermKeepsOnlyScanTarget() {
+        String sql = "with recursive walk as (select lo_custkey as k from lineorder"
+                + " join [shuffle] customer on lo_custkey = c_custkey"
+                + " union all select e.lo_custkey from lineorder e join [shuffle] walk w on e.lo_partkey = w.k"
+                + " where w.k < 4) select k from walk";
+        // The plan overload resets the CTE context after table collection, before binding the work table.
+        PlanChecker checker = PlanChecker.from(connectContext).analyze(new NereidsParser().parseSingle(sql))
+                .rewrite().optimize();
+        PhysicalPlan physical = new PlanPostProcessors(checker.getCascadesContext()).process(checker.getBestPlanTree());
+        TranslatedPlan plan = translate(checker, physical);
+        PlanNode union = plan.nodes.values().stream().filter(RecursiveCteNode.class::isInstance)
+                .findFirst().orElseThrow();
+        List<PlanNode> recursiveNodes = new ArrayList<>();
+        union.getChild(1).collectAll(node -> true, recursiveNodes);
+        Assertions.assertTrue(recursiveNodes.stream().anyMatch(ExchangeNode.class::isInstance));
+        List<ExchangeTarget> targets = plan.exchangeTargets();
+        Assertions.assertFalse(targets.isEmpty(), "the anchor join should still filter at its receiver");
+        Assertions.assertTrue(targets.stream().noneMatch(target -> recursiveNodes.contains(target.exchange)));
+        PlanNode scan = recursiveNodes.stream().filter(ScanNode.class::isInstance).findFirst().orElseThrow();
+        Assertions.assertTrue(plan.filters.getLegacyFilters().stream()
+                .anyMatch(filter -> recursiveNodes.contains(filter.getBuilderNode())
+                        && filter.toThrift().planId_to_target_expr.containsKey(scan.getId().asInt())));
+        plan.checkExchangeBindings();
+    }
+
+    @Test
     void testEquivalentReceiverTargetsKeepFirstPredicate() {
         TranslatedPlan plan = translate(SHUFFLE_JOIN, UnaryOperator.identity(), filters -> {
             RuntimeFilter filter = filters.getNereidsRuntimeFilter().get(0);
@@ -418,6 +446,10 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
             physical = (PhysicalPlan) processor.processRoot(physical, checker.getCascadesContext());
         }
         beforeTranslation.accept(checker.getCascadesContext().getRuntimeFilterContext());
+        return translate(checker, physical);
+    }
+
+    private TranslatedPlan translate(PlanChecker checker, PhysicalPlan physical) {
         PlanTranslatorContext context = new PlanTranslatorContext(checker.getCascadesContext());
         PlanFragment root = new PhysicalPlanTranslator(context).translatePlan(physical);
         return new TranslatedPlan(context, root, checker.getCascadesContext().getRuntimeFilterContext());

@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <thread>
 
@@ -95,6 +96,10 @@ class RuntimeFilterConsumerHelperTest : public RuntimeFilterTest {
         RuntimeFilterTest::TearDown();
     }
 
+protected:
+    void publish_scan_filter(uint32_t stage, VExprContextSPtrs& conjuncts);
+
+private:
     OperatorPtr _op;
     DataSinkOperatorPtr _sink;
     PipelinePtr _pipeline;
@@ -273,7 +278,8 @@ TEST_F(RuntimeFilterConsumerHelperTest, FilterPublishedBeforeTimerCreation) {
     EXPECT_FALSE(startup->ready());
 }
 
-TEST_F(RuntimeFilterConsumerHelperTest, ScanConsumerFiltersUnmarkedBlocksAndSkipsMarkedBlocks) {
+void RuntimeFilterConsumerHelperTest::publish_scan_filter(uint32_t stage,
+                                                          VExprContextSPtrs& conjuncts) {
     auto desc = TRuntimeFilterDescBuilder()
                         .set_type(TRuntimeFilterType::IN)
                         .set_mode(false)
@@ -283,28 +289,53 @@ TEST_F(RuntimeFilterConsumerHelperTest, ScanConsumerFiltersUnmarkedBlocksAndSkip
     RuntimeFilterConsumerHelper helper({desc});
     ASSERT_TRUE(helper.register_consumers(state, false, 0).ok());
 
-    SlotDescriptor slot_desc;
-    slot_desc._type = std::make_shared<DataTypeInt32>();
-    TupleDescriptor tuple_desc;
-    tuple_desc.add_slot(&slot_desc);
-    RowDescriptor row_desc;
-    _tbl._slot_desc_map[0] = &slot_desc;
-    const_cast<std::vector<TupleDescriptor*>&>(row_desc._tuple_desc_map).push_back(&tuple_desc);
+    ASSERT_EQ(helper._consumers.size(), 1);
+    helper._consumers.front()->set_stage(stage);
+    auto* slot_desc = _pool.add(new SlotDescriptor());
+    slot_desc->_type = std::make_shared<DataTypeInt32>();
+    auto* tuple_desc = _pool.add(new TupleDescriptor());
+    tuple_desc->add_slot(slot_desc);
+    _tbl._slot_desc_map[0] = slot_desc;
+    _tbl._tuple_desc_map[0] = tuple_desc;
+    RowDescriptor row_desc(_tbl, {0});
 
     std::shared_ptr<RuntimeFilterProducer> producer;
     ASSERT_TRUE(RuntimeFilterProducer::create(_query_ctx.get(), &desc, &producer).ok());
+    producer->set_stage(stage);
     ASSERT_TRUE(producer->init(1).ok());
     ASSERT_TRUE(producer->insert(ColumnHelper::create_column<DataTypeInt32>({2}), 0).ok());
     producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
     ASSERT_TRUE(producer->_send_to_local_targets(state, producer.get(), true).ok());
 
-    VExprContextSPtrs conjuncts;
     ASSERT_TRUE(helper.acquire_runtime_filter(state, conjuncts, row_desc).ok());
+    ASSERT_EQ(conjuncts.size(), 1);
+    ASSERT_TRUE(helper._consumers.front()->is_applied());
+}
+
+TEST_F(RuntimeFilterConsumerHelperTest, RecursiveStageIgnoresStaleBitsAndDoesNotMarkBlocks) {
+    VExprContextSPtrs conjuncts;
+    ASSERT_NO_FATAL_FAILURE(publish_scan_filter(3, conjuncts));
+    // RF0 may have accepted 1 in an earlier round. This round accepts only 2.
+    for (uint64_t mask : {1, 0}) {
+        auto block = ColumnHelper::create_block<DataTypeInt32>({1, 2});
+        block.set_applied_runtime_filters({mask});
+        ASSERT_TRUE(VExprContext::filter_block(conjuncts, &block, 1).ok());
+        ASSERT_EQ(block.rows(), 1);
+        EXPECT_EQ(block.get_by_position(0).column->get_int(0), 2);
+        if (mask == 0) {
+            EXPECT_FALSE(block.applied_runtime_filters().test(0));
+        }
+    }
+}
+
+TEST_F(RuntimeFilterConsumerHelperTest, ScanConsumerFiltersUnmarkedBlocksAndSkipsMarkedBlocks) {
+    VExprContextSPtrs conjuncts;
+    ASSERT_NO_FATAL_FAILURE(publish_scan_filter(0, conjuncts));
     auto block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3});
     ASSERT_TRUE(VExprContext::filter_block(conjuncts, &block, 1).ok());
     ASSERT_EQ(block.rows(), 1);
     EXPECT_EQ(block.get_by_position(0).column->get_int(0), 2);
-    ASSERT_TRUE(block.applied_runtime_filters().test(desc.filter_id));
+    ASSERT_TRUE(block.applied_runtime_filters().test(0));
 
     // Use rows that would be rejected by the predicate to distinguish a skip from evaluation.
     auto next_block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3});
