@@ -19,11 +19,14 @@ package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.mtmv.ivm.agg.IvmAggMeta;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +48,7 @@ public class IvmRewriteResult {
     private boolean normalizeRewritten;
     private boolean incrRefreshRewritten;
     private List<Slot> identityKeySlots;
+    private Map<ExprId, Slot> identityKeyOrigins = Collections.emptyMap();
     // The key type -- and with it the table model, DUP or UNIQUE + merge-on-write -- the MV this
     // statement builds is created with. Fixed while the MV is created and read back from its own
     // key model on every later statement, which is why it is carried per statement: CREATE has no
@@ -128,6 +132,25 @@ public class IvmRewriteResult {
 
     public void setIdentityKeySlots(List<Slot> identityKeySlots) {
         this.identityKeySlots = identityKeySlots;
+    }
+
+    /**
+     * Records the mapping from a projected/aliased identity key slot's {@link ExprId} back to its
+     * originating key slot (for example, the original grouping key slot before user aliases or
+     * BindSink storage casts assigned a fresh ExprId).
+     */
+    public void setIdentityKeyOrigins(Map<ExprId, Slot> identityKeyOrigins) {
+        this.identityKeyOrigins = identityKeyOrigins == null
+                ? Collections.emptyMap()
+                : ImmutableMap.copyOf(identityKeyOrigins);
+    }
+
+    /**
+     * Returns the originating key slot for a published identity key, or {@code identityKey} itself
+     * if it was never re-aliased.
+     */
+    public Slot getIdentityKeySourceSlot(Slot identityKey) {
+        return identityKeyOrigins.getOrDefault(identityKey.getExprId(), identityKey);
     }
 
     public KeysType getKeysType() {

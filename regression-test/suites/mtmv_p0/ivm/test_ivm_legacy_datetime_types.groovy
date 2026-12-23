@@ -33,7 +33,9 @@ suite("test_ivm_legacy_datetime_types") {
     sql """drop materialized view if exists mv_ivm_legacy_full_keys"""
     sql """drop materialized view if exists mv_ivm_legacy_agg_funcs"""
     sql """drop materialized view if exists mv_ivm_legacy_hidden_agg"""
+    sql """drop materialized view if exists mv_ivm_legacy_swapped_keys"""
     sql """drop table if exists t_ivm_legacy_dt"""
+    sql """drop table if exists t_ivm_legacy_swapped_keys"""
 
     sql """
         CREATE TABLE t_ivm_legacy_dt (
@@ -54,8 +56,10 @@ suite("test_ivm_legacy_datetime_types") {
     sql """
         INSERT INTO t_ivm_legacy_dt VALUES
             (1, 1, 10, '2026-01-01 10:00:00'),
-            (2, 1, 20, '2026-01-01 10:00:00'),
-            (3, 2, 30, '2026-01-02 10:00:00')
+            (2, 1, 20, '2026-01-02 10:00:00'),
+            (3, 1, 25, '2026-01-03 10:00:00'),
+            (4, 1, 28, '2026-01-05 10:00:00'),
+            (5, 2, 30, '2026-01-02 10:00:00')
     """
 
     // 1. Detail MV with DATETIMEV1 column
@@ -94,34 +98,45 @@ suite("test_ivm_legacy_datetime_types") {
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_full_keys")
     order_qt_full_keys_complete """SELECT dtv1, grp, s FROM mv_ivm_legacy_full_keys"""
 
-    // 4. Aggregate functions over DATETIMEV1 (MIN, MAX, COLLECT_LIST)
+    // 4. Aggregate functions over DATETIMEV1 (MIN, MAX with non-NULL top-K bound, COLLECT_LIST)
     sql """
         CREATE MATERIALIZED VIEW mv_ivm_legacy_agg_funcs
         BUILD IMMEDIATE REFRESH INCREMENTAL ON MANUAL
         DISTRIBUTED BY HASH(grp) BUCKETS 1
-        PROPERTIES ('replication_num' = '1')
+        PROPERTIES (
+            'replication_num' = '1',
+            'ivm_minmax_top_k' = '2'
+        )
         AS SELECT grp, MIN(dtv1) AS min_dt, MAX(dtv1) AS max_dt, COLLECT_LIST(dtv1) AS dt_list
         FROM t_ivm_legacy_dt GROUP BY grp
     """
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_agg_funcs")
     order_qt_agg_funcs_complete """SELECT grp, min_dt, max_dt, array_sort(dt_list) FROM mv_ivm_legacy_agg_funcs"""
+    ivm_hidden_qt("order_agg_funcs_bound_complete", """
+        SELECT grp, min_dt, max_dt,
+               __DORIS_IVM_AGG_0_MIN_TOPK_COL__, __DORIS_IVM_AGG_0_MIN_TOPK_BOUND_COL__,
+               __DORIS_IVM_AGG_1_MAX_TOPK_COL__, __DORIS_IVM_AGG_1_MAX_TOPK_BOUND_COL__
+        FROM mv_ivm_legacy_agg_funcs
+        WHERE __DORIS_DELETE_SIGN__ = 0
+    """)
 
-    // 5. Hidden aggregate state carrier over DATETIMEV1 (COLLECT_LIST consumed by cardinality)
+    // 5. Hidden aggregate state carrier over DATETIMEV1 (COLLECT_LIST behind array_sort)
     sql """
         CREATE MATERIALIZED VIEW mv_ivm_legacy_hidden_agg
         BUILD IMMEDIATE REFRESH INCREMENTAL ON MANUAL
         DISTRIBUTED BY HASH(grp) BUCKETS 1
         PROPERTIES ('replication_num' = '1')
-        AS SELECT grp, cardinality(COLLECT_LIST(dtv1)) AS dt_cnt
+        AS SELECT grp, array_sort(COLLECT_LIST(dtv1)) AS sorted_dt_list
         FROM t_ivm_legacy_dt GROUP BY grp
     """
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_hidden_agg")
-    order_qt_hidden_agg_complete """SELECT grp, dt_cnt FROM mv_ivm_legacy_hidden_agg"""
+    order_qt_hidden_agg_complete """SELECT grp, sorted_dt_list FROM mv_ivm_legacy_hidden_agg"""
 
-    // Apply DML (UPDATE + INSERT + DELETE) and run INCREMENTAL refresh on all five MVs
-    sql """UPDATE t_ivm_legacy_dt SET dtv1 = '2026-01-03 10:00:00', v = 15 WHERE id = 1"""
-    sql """INSERT INTO t_ivm_legacy_dt VALUES (4, 1, 40, '2026-01-04 10:00:00')"""
-    sql """DELETE FROM t_ivm_legacy_dt WHERE id = 3"""
+    // Apply DML (UPDATE + INSERT + DELETE, retracting both min and max extremes in grp=1)
+    // and run INCREMENTAL refresh on all five MVs
+    sql """UPDATE t_ivm_legacy_dt SET dtv1 = '2026-01-04 10:00:00', v = 15 WHERE id = 1"""
+    sql """DELETE FROM t_ivm_legacy_dt WHERE id IN (4, 5)"""
+    sql """INSERT INTO t_ivm_legacy_dt VALUES (6, 1, 40, '2026-01-06 10:00:00')"""
 
     sql """REFRESH MATERIALIZED VIEW mv_ivm_legacy_det INCREMENTAL"""
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_det")
@@ -142,9 +157,58 @@ suite("test_ivm_legacy_datetime_types") {
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_agg_funcs")
     assertLastRefreshMethod("mv_ivm_legacy_agg_funcs", "INCREMENTAL")
     order_qt_agg_funcs_incr """SELECT grp, min_dt, max_dt, array_sort(dt_list) FROM mv_ivm_legacy_agg_funcs"""
+    ivm_hidden_qt("order_agg_funcs_bound_incr", """
+        SELECT grp, min_dt, max_dt,
+               __DORIS_IVM_AGG_0_MIN_TOPK_COL__, __DORIS_IVM_AGG_0_MIN_TOPK_BOUND_COL__,
+               __DORIS_IVM_AGG_1_MAX_TOPK_COL__, __DORIS_IVM_AGG_1_MAX_TOPK_BOUND_COL__
+        FROM mv_ivm_legacy_agg_funcs
+        WHERE __DORIS_DELETE_SIGN__ = 0
+    """)
 
     sql """REFRESH MATERIALIZED VIEW mv_ivm_legacy_hidden_agg INCREMENTAL"""
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_hidden_agg")
     assertLastRefreshMethod("mv_ivm_legacy_hidden_agg", "INCREMENTAL")
-    order_qt_hidden_agg_incr """SELECT grp, dt_cnt FROM mv_ivm_legacy_hidden_agg"""
+    order_qt_hidden_agg_incr """SELECT grp, sorted_dt_list FROM mv_ivm_legacy_hidden_agg"""
+
+    // 6. Swapped legacy DATETIMEV1 group key aliases with ivm_use_full_keys
+    sql """
+        CREATE TABLE t_ivm_legacy_swapped_keys (
+            id INT NOT NULL,
+            a DATETIMEV1,
+            b DATETIMEV1
+        ) UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            'replication_num' = '1',
+            'enable_unique_key_merge_on_write' = 'true',
+            'changelog.enable' = 'true',
+            'changelog.need_historical_value' = 'true'
+        )
+    """
+    sql """
+        INSERT INTO t_ivm_legacy_swapped_keys VALUES
+            (1, '2026-01-01 10:00:00', '2026-02-02 10:00:00')
+    """
+    sql """
+        CREATE MATERIALIZED VIEW mv_ivm_legacy_swapped_keys
+        BUILD IMMEDIATE REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY HASH(b) BUCKETS 1
+        PROPERTIES (
+            'replication_num' = '1',
+            'ivm_use_full_keys' = 'true'
+        )
+        AS SELECT a AS b, b AS a, COUNT(*) AS n
+        FROM t_ivm_legacy_swapped_keys GROUP BY a, b
+    """
+    waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_swapped_keys")
+    order_qt_swapped_keys_complete """SELECT b, a, n FROM mv_ivm_legacy_swapped_keys"""
+
+    sql """
+        INSERT INTO t_ivm_legacy_swapped_keys VALUES
+            (2, '2026-01-01 10:00:00', '2026-02-02 10:00:00')
+    """
+    sql """REFRESH MATERIALIZED VIEW mv_ivm_legacy_swapped_keys INCREMENTAL"""
+    waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_swapped_keys")
+    assertLastRefreshMethod("mv_ivm_legacy_swapped_keys", "INCREMENTAL")
+    order_qt_swapped_keys_incr """SELECT b, a, n FROM mv_ivm_legacy_swapped_keys"""
 }

@@ -433,7 +433,8 @@ class IvmAggDeltaHandler {
                 if (mvKey == null) {
                     continue;
                 }
-                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey);
+                Slot sourceKey = rewriteResult.getIdentityKeySourceSlot(identityKey);
+                Slot deltaKey = findDeltaKeyByIdentity(delta, sourceKey);
                 if (deltaKey == null) {
                     continue;
                 }
