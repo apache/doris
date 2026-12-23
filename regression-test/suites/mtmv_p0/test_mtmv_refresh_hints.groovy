@@ -214,6 +214,7 @@ suite("test_mtmv_refresh_hints") {
     assertEquals("SUCCESS", completeOverridden.status)
     assertTrue(completeOverridden.taskCtx.contains('"allow_modify_materialized_view_data":"1"'),
             "Expected TaskContext to record manual override: ${completeOverridden.taskCtx}")
+    order_qt_complete_after_manual_override "SELECT k1, v1 FROM test_mtmv_refresh_hints_mv_complete"
 
     sql """
         ALTER MATERIALIZED VIEW test_mtmv_refresh_hints_mv_complete

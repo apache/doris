@@ -273,6 +273,12 @@ class MTMVPropertyUtilTest {
                 SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, () -> NereidsParser.parseRefreshHints(escapedHint));
         Assertions.assertEquals(ImmutableMap.of("query_timeout", "61"), defaultModeParsed);
         Assertions.assertEquals(defaultModeParsed, noBackslashModeParsed);
+
+        // Supplementary Unicode characters (surrogate pairs) must match code-point terminator offset.
+        String emojiHint = "SET_VAR(session_context='trace_id:😀')";
+        Assertions.assertEquals(ImmutableMap.of("session_context", "trace_id:😀"),
+                NereidsParser.parseRefreshHints(emojiHint));
+        MTMVPropertyUtil.analyzeProperty(key, emojiHint);
     }
 
     @Test

@@ -514,8 +514,9 @@ public class NereidsParser {
             hintParser.removeErrorListeners();
             hintParser.addErrorListener(errorRecorder);
             SelectHintContext selectHintContext = hintParser.selectHint();
+            int expectedHintEndStart = rawHints.codePointCount(0, rawHints.length()) + 1;
             if (hasSyntaxError[0] || selectHintContext.HINT_END() == null
-                    || selectHintContext.HINT_END().getSymbol().getStartIndex() != rawHints.length() + 1
+                    || selectHintContext.HINT_END().getSymbol().getStartIndex() != expectedHintEndStart
                     || hintTokenStream.LA(1) != Token.EOF) {
                 throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
             }
