@@ -97,7 +97,7 @@ public class QueueToken implements Comparable<QueueToken> {
         } catch (CancellationException e) {
             throw new UserException("query is cancelled");
         } catch (Throwable t) {
-            String errMsg = String.format("error happens when query {} queue", queryId);
+            String errMsg = String.format("error happens when query %s queue", queryId);
             LOG.error(errMsg, t);
             throw new RuntimeException(errMsg, t);
         }
