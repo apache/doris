@@ -974,6 +974,10 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
                 auto target_type = remove_nullable(cast_expr->get_target_type());
                 auto origin_primitive_type = storage_type->get_primitive_type();
                 auto target_primitive_type = target_type->get_primitive_type();
+                // Skipping a VARIANT cast would let multi_match return only the other columns' hits.
+                if (origin_primitive_type == TYPE_VARIANT && function->get_name() == "multi_match") {
+                    return Status::InvalidArgument("multi_match does not support VARIANT columns");
+                }
                 if (is_complex_type(storage_type->get_primitive_type())) {
                     if (storage_type->get_primitive_type() == TYPE_ARRAY &&
                         target_type->get_primitive_type() == TYPE_ARRAY) {
