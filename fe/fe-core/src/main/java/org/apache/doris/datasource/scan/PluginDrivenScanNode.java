@@ -90,6 +90,7 @@ import org.apache.doris.datasource.split.SplitTaskCleanup;
 import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.PlanNodeId;
@@ -2899,15 +2900,21 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         ScanNodePropertiesResult properties = getOrLoadPropertiesResult();
         Set<Integer> residuals = new HashSet<>();
-        partitionFilterInputs = new HashSet<>();
+        Set<SlotId> inputs = new HashSet<>();
         for (int i = 0; i < count; i++) {
             if (common.contains(i)) {
                 int original = filteredToOriginalIndex == null ? i : filteredToOriginalIndex.get(i);
-                Expr.extractSlots(conjuncts.get(original), partitionFilterInputs);
+                Expr.extractSlots(conjuncts.get(original), inputs);
             } else if (!properties.hasConjunctTracking() || properties.getNotPushedConjunctIndices().contains(i)) {
                 residuals.add(i);
             }
         }
+        // FE sized the splits with filters present. Removing the last filter now would force
+        // BE to use one scanner for a small LIMIT, even when every file is needed.
+        if (residuals.isEmpty() && filteredToOriginalIndex == null && hasSmallLimitForSerialRead()) {
+            return;
+        }
+        partitionFilterInputs = inputs;
         cachedPropertiesResult = ScanNodePropertiesResult.withPushdownTracking(properties.getProperties(), residuals);
     }
 
@@ -2932,10 +2939,16 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             Set<SlotId> referenced = new HashSet<>();
             remaining.forEach(expr -> Expr.extractSlots(expr, referenced));
             unused.removeAll(referenced);
-            // Keep a physical driver for constant projections. updateRequiredSlots follows immediately.
-            if (desc.getSlots().stream().anyMatch(slot -> !unused.contains(slot.getId()))) {
-                desc.getSlots().removeIf(slot -> unused.contains(slot.getId()));
+            // Constant projections still need one input to drive the scan.
+            if (desc.getSlots().stream().allMatch(slot -> unused.contains(slot.getId()))) {
+                SlotDescriptor driver = PhysicalPlanTranslator.getSmallestSlot(desc.getSlots());
+                if (driver == null) {
+                    unused.clear();
+                } else {
+                    unused.remove(driver.getId());
+                }
             }
+            desc.getSlots().removeIf(slot -> unused.contains(slot.getId()));
         }
         conjuncts.clear();
         conjuncts.addAll(remaining);

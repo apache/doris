@@ -3451,6 +3451,13 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertTrue(applicableProps.containsKey(
                 ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS),
                 "the partition whose task carries the equality delete must retain the rolling-upgrade fence");
+
+        List<ConnectorScanRange> ranges = provider.planScan(null, ConnectorScanRequest.builder(
+                new IcebergTableHandle("db1", "partition_pruned_eqdel"), columns)
+                .filter(Optional.of(eqInt("p", 2))).build());
+        Assertions.assertEquals(1, ranges.size());
+        Assertions.assertEquals(1, deleteCount(ranges.get(0)));
+        Assertions.assertTrue(ranges.get(0).getPartitionEnforcedConjuncts().isEmpty());
     }
 
     @Test

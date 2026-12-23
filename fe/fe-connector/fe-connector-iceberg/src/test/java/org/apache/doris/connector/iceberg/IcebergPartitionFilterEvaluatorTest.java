@@ -295,6 +295,34 @@ class IcebergPartitionFilterEvaluatorTest {
     }
 
     @Test
+    void datePartitionMustBeRepresentableEvenForIsNotNull() {
+        Schema schema = new Schema(Types.NestedField.optional(1, "d", Types.DateType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("d").build();
+        PartitionData partition = new PartitionData(spec.partitionType());
+        IcebergPartitionFilterEvaluator evaluator = new IcebergPartitionFilterEvaluator(schema, ZoneOffset.UTC,
+                new ConnectorIsNull(new ConnectorColumnRef("d", ConnectorType.of("DATEV2")), true));
+        partition.set(0, Math.toIntExact(LocalDate.of(2026, 10, 12).toEpochDay()));
+        Assertions.assertEquals(Set.of(0), evaluator.enforced(spec, partition));
+        partition.set(0, Math.toIntExact(LocalDate.of(12000, 1, 1).toEpochDay()));
+        Assertions.assertTrue(evaluator.enforced(spec, partition).isEmpty());
+    }
+
+    @Test
+    void timestampSetCannotCoverAnEntireDay() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).day("ts").build();
+        PartitionData partition = new PartitionData(spec.partitionType());
+        partition.set(0, Math.toIntExact(LocalDate.of(2026, 10, 12).toEpochDay()));
+        ConnectorType type = ConnectorType.of("DATETIMEV2", 27, 6);
+        ConnectorIn filter = new ConnectorIn(new ConnectorColumnRef("ts", type), List.of(
+                new ConnectorLiteral(type, LocalDateTime.parse("2026-10-12T01:00:00")),
+                new ConnectorLiteral(type, LocalDateTime.parse("2026-10-13T01:00:00"))), false);
+        IcebergPartitionFilterEvaluator evaluator = new IcebergPartitionFilterEvaluator(SCHEMA, ZoneOffset.UTC, filter);
+        Set<Integer> empty = evaluator.enforced(spec, partition);
+        Assertions.assertTrue(empty.isEmpty());
+        Assertions.assertSame(empty, evaluator.enforced(spec, partition));
+    }
+
+    @Test
     void unrepresentableTimestampPartitionCannotHideColumnMaterialization() {
         PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).day("ts").build();
         PartitionData partition = new PartitionData(spec.partitionType());
