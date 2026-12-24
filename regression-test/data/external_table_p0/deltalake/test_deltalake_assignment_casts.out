@@ -39,6 +39,18 @@
 4	-2147483648	update_postimage	5
 4	7	update_preimage	5
 
+-- !dv_numeric_lit_trunc_rows --
+1	1	4000000001	10.01	bad
+2	-1	45	20.02	22
+3	\N	\N	\N	\N
+4	2	\N	\N	\N
+
+-- !dv_numeric_col_trunc_rows --
+1	10	4000000001	10.01	bad
+2	20	45	20.02	22
+3	\N	\N	\N	\N
+4	2	\N	\N	\N
+
 -- !cow_unchanged --
 1
 
@@ -78,4 +90,16 @@
 3	30	update_preimage	4
 4	-2147483648	update_postimage	5
 4	7	update_preimage	5
+
+-- !cow_numeric_lit_trunc_rows --
+1	1	4000000001	10.01	bad
+2	-1	45	20.02	22
+3	\N	\N	\N	\N
+4	2	\N	\N	\N
+
+-- !cow_numeric_col_trunc_rows --
+1	10	4000000001	10.01	bad
+2	20	45	20.02	22
+3	\N	\N	\N	\N
+4	2	\N	\N	\N
 

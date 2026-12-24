@@ -56,6 +56,23 @@ suite("test_deltalake_assignment_casts", "p0,external,deltalake,external_docker"
                     exception "can't cast to INT in strict mode"
                 }
             }
+            // Numeric fractional types still fail when the integral part overflows INT.
+            test {
+                sql "update ${table} set n=cast(4000000001.5 as decimal(12,1)) where id=1"
+                exception "can't cast to INT, overflow"
+            }
+            test {
+                sql "update ${table} set n=cast(4000000001.5 as double) where id=1"
+                exception "can't cast to INT, overflow"
+            }
+            test {
+                sql "update ${table} set n=cast(wide as decimal(12,2))+0.5 where id=1"
+                exception "overflow"
+            }
+            test {
+                sql "update ${table} set n=cast(wide as double)+0.5 where id=1"
+                exception "out of range for type int"
+            }
             test {
                 sql """merge into ${table} t using ${source} s on t.id=s.id
                         when matched then update set n=s.n
@@ -97,6 +114,37 @@ suite("test_deltalake_assignment_casts", "p0,external,deltalake,external_docker"
             quickTest("${mode}_changes", events)
             assertSparkDorisResultEquals(reference("""select ${cols}
                     from table_changes_by_path('${path}',2,5) ${order}"""), sql(events))
+
+            // Numeric-to-integral assignments truncate fractional digits toward zero, matching Spark ANSI.
+            String sparkRefTable = "${table}_spark_ref"
+            String sparkRef = "delta.`${support.warehouse}/m5_casts/${sparkRefTable}`"
+            sql "drop table if exists ${sparkRefTable}"
+            sql """create table ${sparkRefTable} (id int, n int, wide bigint, amount decimal(4,2), label string)
+                    properties ('delta.enableDeletionVectors'='${mode == "dv"}',
+                        'delta.enableChangeDataFeed'='true','delta.enableTypeWidening'='false')"""
+            sql "insert into ${sparkRefTable} select * from ${table}"
+            List<String> literalTruncUpdates = [
+                    "set n=1.98 where id=1",
+                    "set n=-1.98 where id=2",
+                    "set n=cast(2.99 as double) where id=4"
+            ]
+            for (String clause in literalTruncUpdates) {
+                sql "update ${table} ${clause}"
+                reference("update ${sparkRef} ${clause}")
+            }
+            quickTest("${mode}_numeric_lit_trunc_rows", rows)
+            assertSparkDorisResultEquals(reference("select * from ${sparkRef} order by id"), sql(rows))
+            List<String> columnTruncUpdates = [
+                    "set n=amount where id=1",
+                    "set n=cast(amount as double)+0.97 where id=2"
+            ]
+            for (String clause in columnTruncUpdates) {
+                sql "update ${table} ${clause}"
+                reference("update ${sparkRef} ${clause}")
+            }
+            quickTest("${mode}_numeric_col_trunc_rows", rows)
+            assertSparkDorisResultEquals(reference("select * from ${target} order by id"), sql(rows))
+            assertSparkDorisResultEquals(reference("select * from ${sparkRef} order by id"), sql(rows))
         }
     }
 }
