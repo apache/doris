@@ -117,6 +117,17 @@ TEST(HashTableMethodTest, FixedKeysPreserveSharedPayload) {
     EXPECT_EQ(probe->get_int(0), 55);
 }
 
+static void check_decoded_key_columns(const MutableColumns& output, const ColumnRawPtrs& columns,
+                                      const std::vector<size_t>& order, uint32_t rows) {
+    for (size_t j = 0; j < columns.size(); ++j) {
+        ASSERT_EQ(output[j]->size(), rows + 1);
+        EXPECT_EQ(output[j]->compare_at(0, 1, *columns[j], 1), 0);
+        for (size_t i = 0; i < rows; ++i) {
+            EXPECT_EQ(output[j]->compare_at(i + 1, order[i % order.size()], *columns[j], 1), 0);
+        }
+    }
+}
+
 TEST(HashTableMethodTest, DeserializeKeyChunksPreserveRowsAndCursors) {
     auto ids = ColumnHelper::create_column<DataTypeInt64>({10, 20, 30, 40, 50, 60});
     auto minutes = ColumnHelper::create_column<DataTypeInt8>({0, 1, 2, 3, 4, 5});
@@ -147,13 +158,7 @@ TEST(HashTableMethodTest, DeserializeKeyChunksPreserveRowsAndCursors) {
         }
         keys.push_back(encoded[0]); // Unused slot in the last output batch.
         method.insert_keys_into_columns(keys, output, rows);
-        for (size_t j = 0; j < columns.size(); ++j) {
-            ASSERT_EQ(output[j]->size(), rows + 1);
-            EXPECT_EQ(output[j]->compare_at(0, 1, *columns[j], 1), 0);
-            for (size_t i = 0; i < rows; ++i) {
-                EXPECT_EQ(output[j]->compare_at(i + 1, order[i % order.size()], *columns[j], 1), 0);
-            }
-        }
+        check_decoded_key_columns(output, columns, order, rows);
         for (size_t i = 0; i < rows; ++i) {
             const auto& key = encoded[order[i % order.size()]];
             EXPECT_EQ(keys[i].data, key.data + key.size);
