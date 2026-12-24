@@ -2580,6 +2580,35 @@ TEST(LanceTableReaderFilterTest, PushesRuntimeInFilterIntoLanceScanner) {
     EXPECT_TRUE(reader.close().ok());
 }
 
+TEST(LanceTableReaderFilterTest, LambdaKeepsRuntimeInFilterOnScanner) {
+    const std::filesystem::path uri = "./be/test/format_v2/table/lance/data/all_types.lance";
+    LanceFixtureInfo fixture;
+    ASSERT_TRUE(get_fixture_info(uri, &fixture).ok());
+    const Columns columns {projected_column("row_id", TYPE_BIGINT, false)};
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("lance_lambda_residual");
+    TFileScanRangeParams scan_params;
+    auto residual = std::make_shared<FailingResidualPredicate>();
+    residual->set_node_type(TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR);
+    const VExprContextSPtrs filters {create_int64_runtime_in_conjunct("row_id", {2, 4}, 41),
+                                     VExprContext::create_shared(residual)};
+    LanceTableReader reader;
+    ASSERT_TRUE(init_reader(&reader, columns, &state, &profile, &scan_params, filters).ok());
+    ASSERT_TRUE(prepare_fixture(&reader, uri, fixture, fixture.fragment_ids).ok());
+    Block block;
+    add_output_columns(&block, columns);
+    size_t rows = 0;
+    bool eos = false;
+    while (!eos) {
+        ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+        if (!eos) {
+            rows += block.rows();
+        }
+    }
+    EXPECT_EQ(rows, 4);
+    EXPECT_TRUE(reader.close().ok());
+}
+
 TEST(LanceTableReaderFilterTest, SkipsNullAwareRuntimeRangeBeforeLanceScanner) {
     const std::filesystem::path dataset_uri =
             "./be/test/format_v2/table/lance/data/all_types.lance";

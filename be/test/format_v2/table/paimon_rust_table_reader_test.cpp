@@ -45,6 +45,7 @@
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/field.h"
+#include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "format_v2/column_data.h"
@@ -833,6 +834,33 @@ TEST_F(PaimonRustTableReaderTest, TableLevelCountDisabledByConjuncts) {
     EXPECT_NE(get_block_status.to_string().find("paimon-rust reader is not initialized"),
               std::string::npos)
             << get_block_status;
+}
+
+TEST_F(PaimonRustTableReaderTest, LambdaDisablesPredicatePushdownButStillBlocksMetadataCount) {
+    PaimonRustTableReader reader;
+    ASSERT_TRUE(init_reader_with_count(&reader, std::vector<GlobalIndex> {}).ok());
+    const auto type = std::make_shared<DataTypeUInt8>();
+    auto first = VExprContext::create_shared(
+            VLiteral::create_shared(type, Field::create_field<TYPE_BOOLEAN>(true)));
+    ASSERT_TRUE(reader.refresh_conjuncts({first}).ok());
+    EXPECT_TRUE(reader._can_filter_rows());
+
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR);
+    node.__set_type(type->to_thrift());
+    VExprSPtr lambda;
+    ASSERT_TRUE(VExpr::create_expr(node, lambda).ok());
+    SplitReadOptions options;
+    options.current_range = make_rust_range();
+    options.current_split_format = FileFormat::JNI;
+    options.all_runtime_filters_applied = true;
+    options.current_range.table_format_params.__set_table_level_row_count(5);
+    options.conjuncts = VExprContextSPtrs {first, VExprContext::create_shared(lambda)};
+    // The dummy split must reach physical open, as in TableLevelCountDisabledByConjuncts.
+    EXPECT_FALSE(reader.prepare_split(options).ok());
+    EXPECT_FALSE(reader._can_filter_rows());
+    EXPECT_FALSE(reader.TEST_conjuncts_empty());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 }
 
 TEST_F(PaimonRustTableReaderTest, FailedSplitOpenIsIncludedInRustTotalTime) {

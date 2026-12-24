@@ -1186,7 +1186,7 @@ void PaimonRustTableReader::_close_table() {
 }
 
 Status PaimonRustTableReader::_apply_predicate() {
-    if (_conjuncts.empty() || !_handles || !_handles->table || !_handles->read_builder) {
+    if (!_can_filter_rows() || !_handles || !_handles->table || !_handles->read_builder) {
         return Status::OK();
     }
     if (_scanner_profile != nullptr) {

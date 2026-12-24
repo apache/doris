@@ -18,7 +18,6 @@
 #include "format_v2/jni/fluss_jni_reader.h"
 
 #include "core/block/block.h"
-#include "exprs/vexpr_context.h"
 #include "format_v2/column_mapper.h"
 
 namespace doris::format::fluss {
@@ -115,12 +114,7 @@ Status FlussJniReader::finalize_jni_block(Block* jni_block, Block* output_block,
         output_block->replace_by_position(i, value->convert_to_full_column_if_const());
     }
     DORIS_CHECK(output_block->rows() == original_rows);
-    if (!_conjuncts.empty()) {
-        RETURN_IF_ERROR(
-                VExprContext::filter_block(_conjuncts, output_block, output_block->columns()));
-    }
-    *rows = output_block->rows();
-    return Status::OK();
+    return _filter_jni_block(output_block, rows);
 }
 
 } // namespace doris::format::fluss

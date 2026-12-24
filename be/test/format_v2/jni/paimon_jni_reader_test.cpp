@@ -101,7 +101,7 @@ TEST(PaimonJniReaderTest, BindsEachBatchBeforeReorderingAndRetainsPreviousSplitI
     RowDescriptor row_desc;
     ASSERT_TRUE(conjunct->prepare(nullptr, row_desc).ok());
     ASSERT_TRUE(conjunct->open(nullptr).ok());
-    reader._conjuncts = {conjunct};
+    ASSERT_TRUE(reader.refresh_conjuncts({conjunct}).ok());
     reader._jni_columns = {
             {.java_name = "image", .output_index = 1, .output_type = type, .transfer_type = type},
             {.java_name = "keep", .output_index = 0, .output_type = flag, .transfer_type = flag}};
