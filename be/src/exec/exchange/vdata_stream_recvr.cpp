@@ -472,10 +472,6 @@ Status VDataStreamRecvr::add_block(std::unique_ptr<PBlock> pblock, int sender_id
                                    const int64_t wait_for_worker,
                                    const uint64_t time_to_find_recvr) {
     SCOPED_ATTACH_TASK(_resource_ctx);
-    if (_query_context->low_memory_mode()) {
-        set_low_memory_mode();
-    }
-
     int use_sender_id = _is_merging ? sender_id : 0;
     return _sender_queues[use_sender_id]->add_block(std::move(pblock), be_number, packet_seq, done,
                                                     wait_for_worker, time_to_find_recvr);
@@ -486,18 +482,12 @@ Status VDataStreamRecvr::add_blocks(const PTransmitDataParams* request,
                                     const int64_t wait_for_worker,
                                     const uint64_t time_to_find_recvr) {
     SCOPED_ATTACH_TASK(_resource_ctx);
-    if (_query_context->low_memory_mode()) {
-        set_low_memory_mode();
-    }
     int use_sender_id = _is_merging ? request->sender_id() : 0;
     return _sender_queues[use_sender_id]->add_blocks(request, done, wait_for_worker,
                                                      time_to_find_recvr);
 }
 
 void VDataStreamRecvr::add_block(Block* block, int sender_id, bool use_move) {
-    if (_query_context->low_memory_mode()) {
-        set_low_memory_mode();
-    }
     int use_sender_id = _is_merging ? sender_id : 0;
     _sender_queues[use_sender_id]->add_block(block, use_move);
 }
@@ -566,15 +556,28 @@ void VDataStreamRecvr::SenderQueue::sub_blocks_memory_usage(int64_t size) {
 
 bool VDataStreamRecvr::SenderQueue::exceeds_limit() {
     const size_t queue_byte_size = _queue_mem_tracker->consumption();
-    return _recvr->queue_exceeds_limit(queue_byte_size);
+    return _recvr->queue_exceeds_limit(queue_byte_size, _block_queue.size());
 }
 
 bool VDataStreamRecvr::exceeds_limit(size_t block_byte_size) {
     return _mem_tracker->consumption() + block_byte_size > config::exchg_node_buffer_size_bytes;
 }
 
-bool VDataStreamRecvr::queue_exceeds_limit(size_t queue_byte_size) const {
-    return queue_byte_size >= _sender_queue_mem_limit;
+bool VDataStreamRecvr::queue_exceeds_limit(size_t queue_bytes, size_t block_count) const {
+    constexpr size_t LOW_MEMORY_LIMIT = 1012 * 1024;
+    constexpr size_t MIN_BLOCKS = 16;
+    constexpr size_t MAX_ADAPTIVE_BYTES = 128 * 1024 * 1024;
+
+    // Check on both enqueue and dequeue so a mode change also affects the next wakeup.
+    if (_query_context->low_memory_mode()) {
+        return queue_bytes >= std::min(_sender_queue_mem_limit, LOW_MEMORY_LIMIT);
+    }
+
+    // Two 10 MiB blocks can stall every local sender at the default byte limit.
+    // Allow a deeper queue for wide blocks, but never multiply this allowance across
+    // the per-sender queues of a merging receiver. Keep larger configured limits.
+    return queue_bytes >= _sender_queue_mem_limit &&
+           (_is_merging || block_count >= MIN_BLOCKS || queue_bytes >= MAX_ADAPTIVE_BYTES);
 }
 
 void VDataStreamRecvr::close() {

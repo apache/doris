@@ -31,6 +31,7 @@
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/operator/multi_cast_data_streamer.h"
 #include "exec/pipeline/dependency.h"
+#include "runtime/query_context.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
 
@@ -38,9 +39,10 @@ namespace doris {
 
 struct MockVDataStreamRecvr : public VDataStreamRecvr {
     MockVDataStreamRecvr(RuntimeState* state, RuntimeProfile::HighWaterMarkCounter* counter,
-                         RuntimeProfile* profile, int num_senders, bool is_merging)
+                         RuntimeProfile* profile, int num_senders, bool is_merging,
+                         size_t queue_capacity)
             : VDataStreamRecvr(nullptr, counter, state, TUniqueId(), 0, num_senders, is_merging,
-                               profile, 1) {};
+                               profile, queue_capacity) {};
 
     bool exceeds_limit(size_t block_byte_size) override {
         if (always_exceeds_limit) {
@@ -57,14 +59,14 @@ public:
     ~DataStreamRecvrTest() override = default;
     void SetUp() override {}
 
-    void create_recvr(int num_senders, bool is_merging) {
+    void create_recvr(int num_senders, bool is_merging, size_t queue_capacity = 1) {
         _mock_counter =
                 std::make_unique<RuntimeProfile::HighWaterMarkCounter>(TUnit::UNIT, 0, "test");
         _mock_state = std::make_unique<MockRuntimeState>();
         _mock_profile = std::make_unique<RuntimeProfile>("test");
         recvr = std::make_shared<MockVDataStreamRecvr>(_mock_state.get(), _mock_counter.get(),
-                                                       _mock_profile.get(), num_senders,
-                                                       is_merging);
+                                                       _mock_profile.get(), num_senders, is_merging,
+                                                       queue_capacity);
     }
 
     std::shared_ptr<MockVDataStreamRecvr> recvr;
@@ -126,15 +128,16 @@ TEST_F(DataStreamRecvrTest, TestSender) {
     EXPECT_EQ(sender->_num_remaining_senders, 3);
     EXPECT_EQ(sender->_block_queue.size(), 0);
 
-    {
+    // The mock's one-byte threshold is crossed by the first block.
+    for (int i = 0; i < 16; ++i) {
+        ASSERT_TRUE(sink_dep->ready());
         auto block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});
         sender->add_block(&block, false);
     }
+    EXPECT_FALSE(sink_dep->ready());
 
-    EXPECT_EQ(sink_dep->ready(), false);
-
-    {
-        EXPECT_EQ(sender->_block_queue.size(), 1);
+    for (size_t remaining = 16; remaining > 0; --remaining) {
+        ASSERT_EQ(sender->_block_queue.size(), remaining);
         Block block;
         bool eos = false;
         auto st = sender->get_batch(&block, &eos);
@@ -142,6 +145,7 @@ TEST_F(DataStreamRecvrTest, TestSender) {
         EXPECT_TRUE(ColumnHelper::block_equal(
                 block, ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5})));
         EXPECT_FALSE(eos);
+        EXPECT_TRUE(sink_dep->ready());
     }
 
     {
@@ -168,6 +172,59 @@ TEST_F(DataStreamRecvrTest, TestSender) {
     }
 
     sender->close();
+}
+
+TEST_F(DataStreamRecvrTest, LocalQueueByteAndBlockLimits) {
+    constexpr size_t MB = 1024 * 1024;
+    create_recvr(3, false, 20 * MB);
+    EXPECT_FALSE(recvr->queue_exceeds_limit(20 * MB - 1, 32));
+    EXPECT_FALSE(recvr->queue_exceeds_limit(20 * MB, 15));
+    EXPECT_TRUE(recvr->queue_exceeds_limit(20 * MB, 16));
+    EXPECT_FALSE(recvr->queue_exceeds_limit(128 * MB - 1, 8));
+    EXPECT_TRUE(recvr->queue_exceeds_limit(128 * MB, 8));
+
+    _mock_state->get_query_ctx()->set_low_memory_mode();
+    EXPECT_FALSE(recvr->queue_exceeds_limit(1012 * 1024 - 1, 16));
+    EXPECT_TRUE(recvr->queue_exceeds_limit(1012 * 1024, 1));
+}
+
+TEST_F(DataStreamRecvrTest, LocalQueueRespectsLargerConfiguredLimit) {
+    constexpr size_t MB = 1024 * 1024;
+    create_recvr(3, false, 160 * MB);
+    EXPECT_FALSE(recvr->queue_exceeds_limit(160 * MB - 1, 32));
+    EXPECT_TRUE(recvr->queue_exceeds_limit(160 * MB, 1));
+}
+
+TEST_F(DataStreamRecvrTest, LowMemoryModeWhileLocalSenderIsBlocked) {
+    create_recvr(3, false);
+    auto* queue = recvr->sender_queues().front();
+    auto dep = recvr->get_local_channel_dependency(0);
+    auto block = ColumnHelper::create_block<DataTypeInt32>({1});
+    for (int i = 0; i < 16; ++i) {
+        recvr->add_block(&block, 0, false);
+    }
+    ASSERT_FALSE(dep->ready());
+
+    // No further enqueue can update the limit while all senders are blocked.
+    _mock_state->get_query_ctx()->set_low_memory_mode();
+    for (int i = 0; i < 16; ++i) {
+        Block out;
+        bool eos = false;
+        ASSERT_TRUE(queue->get_batch(&out, &eos).ok());
+        EXPECT_EQ(dep->ready(), i == 15);
+    }
+}
+
+TEST_F(DataStreamRecvrTest, MergingQueuesKeepPerSenderLimit) {
+    create_recvr(3, true);
+    auto block = ColumnHelper::create_block<DataTypeInt32>({1});
+    recvr->add_block(&block, 0, false);
+    EXPECT_FALSE(recvr->get_local_channel_dependency(0)->ready());
+    EXPECT_TRUE(recvr->get_local_channel_dependency(1)->ready());
+    Block out;
+    bool eos = false;
+    ASSERT_TRUE(recvr->sender_queues().front()->get_batch(&out, &eos).ok());
+    EXPECT_TRUE(recvr->get_local_channel_dependency(0)->ready());
 }
 
 TEST_F(DataStreamRecvrTest, TestSenderClose) {
@@ -516,6 +573,8 @@ TEST_F(DataStreamRecvrTest, TestRemoteMemLimitSender) {
         google::protobuf::Closure* done = &closure;
         auto st = sender->add_block(std::move(pblock), 1, 1, &done, 0, 0);
         EXPECT_EQ(done, nullptr);
+        // RPC completion still uses the receiver-wide byte limit.
+        EXPECT_TRUE(sink_dep->ready());
         flag = true;
 
         {

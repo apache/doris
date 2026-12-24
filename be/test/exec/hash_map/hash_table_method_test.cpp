@@ -20,6 +20,8 @@
 #include <new>
 #include <set>
 
+#include "core/column/column_string.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/common/agg_utils.h"
 #include "exec/common/columns_hashing.h"
@@ -117,6 +119,58 @@ TEST(HashTableMethodTest, FixedKeysPreserveSharedPayload) {
     EXPECT_EQ(probe->get_int(0), 55);
 }
 
+static void check_decoded_key_columns(const MutableColumns& output, const ColumnRawPtrs& columns,
+                                      const std::vector<size_t>& order, uint32_t rows) {
+    for (size_t j = 0; j < columns.size(); ++j) {
+        ASSERT_EQ(output[j]->size(), rows + 1);
+        EXPECT_EQ(output[j]->compare_at(0, 1, *columns[j], 1), 0);
+        for (size_t i = 0; i < rows; ++i) {
+            EXPECT_EQ(output[j]->compare_at(i + 1, order[i % order.size()], *columns[j], 1), 0);
+        }
+    }
+}
+
+TEST(HashTableMethodTest, DeserializeKeyChunksPreserveRowsAndCursors) {
+    auto ids = ColumnHelper::create_column<DataTypeInt64>({10, 20, 30, 40, 50, 60});
+    auto minutes = ColumnHelper::create_column<DataTypeInt8>({0, 1, 2, 3, 4, 5});
+    auto phrases = ColumnHelper::create_column<DataTypeString>(
+            {"", "x", std::string("a\0b", 3), "end", std::string(2025, 'q'), ""});
+    const ColumnRawPtrs columns {ids.get(), minutes.get(), phrases.get()};
+    MethodSerialized<AggregatedDataWithStringKey> method;
+    Arena arena;
+    std::vector<StringRef> encoded;
+    for (size_t i = 0; i < ids->size(); ++i) {
+        encoded.push_back(
+                method.serialize_keys_to_pool_contiguous(i, columns.size(), columns, arena));
+    }
+
+    // Hash table iteration can return keys in a different order from their arena allocation.
+    const std::vector<size_t> order {3, 0, 4, 1, 5, 2};
+    // Check both sides of the 1024-row boundary and a partial third chunk.
+    for (uint32_t rows : {0U, 1U, 1023U, 1024U, 1025U, 2049U}) {
+        SCOPED_TRACE(rows);
+        MutableColumns output;
+        for (const auto* column : columns) {
+            output.push_back(column->clone_empty());
+            output.back()->insert_from(*column, 1);
+        }
+        std::vector<StringRef> keys;
+        for (size_t i = 0; i < rows; ++i) {
+            keys.push_back(encoded[order[i % order.size()]]);
+        }
+        keys.push_back(encoded[0]); // Unused slot in the last output batch.
+        method.insert_keys_into_columns(keys, output, rows);
+        check_decoded_key_columns(output, columns, order, rows);
+        for (size_t i = 0; i < rows; ++i) {
+            const auto& key = encoded[order[i % order.size()]];
+            EXPECT_EQ(keys[i].data, key.data + key.size);
+            EXPECT_EQ(keys[i].size, 0);
+        }
+        EXPECT_EQ(keys[rows].data, encoded[0].data);
+        EXPECT_EQ(keys[rows].size, encoded[0].size);
+    }
+}
+
 TEST(HashTableMethodTest, testMethodSerialized) {
     MethodSerialized<StringHashMap<IColumn::ColumnIndex>> method;
 
@@ -132,6 +186,75 @@ TEST(HashTableMethodTest, testMethodSerialized) {
               {ColumnHelper::create_column<DataTypeInt32>({1, 2, 7, 4, 6, 5}),
                ColumnHelper::create_column<DataTypeString>({"1", "2", "7", "4", "6", "5"})},
               {0, 1, -1, 3, -1, 4});
+}
+
+template <typename StringColumn>
+void check_compact_serialized_string() {
+    auto ids = ColumnInt64::create();
+    auto phrases = StringColumn::create();
+    auto minutes = ColumnInt8::create();
+    const std::vector<std::string> values {"", std::string("a\0b", 3), "z", std::string(2025, 'q'),
+                                           ""};
+    for (size_t i = 0; i < values.size(); ++i) {
+        ids->insert_value(static_cast<Int64>(i));
+        phrases->insert_data(values[i].data(), values[i].size());
+        minutes->insert_value(static_cast<Int8>(i));
+    }
+    // Put a fixed column after the string to check the write cursor as well as row boundaries.
+    const ColumnRawPtrs columns {ids.get(), phrases.get(), minutes.get()};
+    MethodSerialized<AggregatedDataWithStringKey> method;
+    Arena expected_arena;
+    Arena arena;
+    std::vector<StringRef> keys(values.size());
+    std::vector<StringRef> expected;
+    size_t bytes = 0;
+    for (size_t i = 0; i < values.size(); ++i) {
+        expected.push_back(method.serialize_keys_to_pool_contiguous(i, columns.size(), columns,
+                                                                    expected_arena));
+        bytes += expected.back().size;
+    }
+    const auto rows = static_cast<uint32_t>(values.size());
+    EXPECT_TRUE(try_batch_serialize_keys(columns, 0, nullptr, arena, 0));
+    EXPECT_FALSE(try_batch_serialize_keys(columns, rows, keys.data(), arena, 0));
+    EXPECT_FALSE(try_batch_serialize_keys(columns, rows, keys.data(), arena, bytes - 1));
+    ASSERT_TRUE(try_batch_serialize_keys(columns, rows, keys.data(), arena, bytes));
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_EQ(keys[i].to_string(), expected[i].to_string());
+        if (i > 0) {
+            EXPECT_EQ(keys[i].data, keys[i - 1].data + keys[i - 1].size);
+        }
+    }
+
+    // Reuse the input arena on a shorter prefix. The unused long tail must not count.
+    arena.clear();
+    ASSERT_TRUE(try_batch_serialize_keys(columns, 2, keys.data(), arena,
+                                         expected[0].size + expected[1].size));
+    EXPECT_EQ(keys[0].to_string(), expected[0].to_string());
+    EXPECT_EQ(keys[1].to_string(), expected[1].to_string());
+}
+
+TEST(HashTableMethodTest, CompactSerializedStringOffsets) {
+    check_compact_serialized_string<ColumnString>();
+    check_compact_serialized_string<ColumnString64>();
+}
+
+TEST(HashTableMethodTest, SerializedKeyUnsupportedShapesKeepStride) {
+    auto strings = ColumnHelper::create_column<DataTypeString>({"", "xyz"});
+    auto nullable = ColumnHelper::create_nullable_column<DataTypeString>({"ignored", "xy"}, {1, 0});
+    auto ids = ColumnHelper::create_column<DataTypeInt64>({7, 8});
+    const ColumnRawPtrs two_strings {strings.get(), strings.get()};
+    const ColumnRawPtrs nullable_string {ids.get(), nullable.get()};
+    auto nullable_ids = ColumnHelper::create_nullable_column<DataTypeInt64>({7, 8}, {1, 0});
+    const ColumnRawPtrs nullable_int {strings.get(), nullable_ids.get()};
+    for (const auto& columns : {two_strings, nullable_string, nullable_int}) {
+        const size_t stride =
+                columns[0]->get_max_row_byte_size() + columns[1]->get_max_row_byte_size();
+        Arena arena;
+        StringRef keys[2];
+        EXPECT_FALSE(try_batch_serialize_keys(columns, 2, keys, arena, 2 * stride - 1));
+        ASSERT_TRUE(try_batch_serialize_keys(columns, 2, keys, arena, 2 * stride));
+        EXPECT_EQ(keys[1].data, keys[0].data + stride);
+    }
 }
 
 TEST(HashTableMethodTest, testMethodStringNoCache) {
