@@ -19,7 +19,6 @@ package org.apache.doris.mtmv;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
-import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
@@ -117,14 +116,6 @@ public class MTMVService implements EventListener {
         LOG.info("refreshMTMV, RefreshMTMVInfo: {}", info);
         for (MTMVHookService mtmvHookService : hooks.values()) {
             mtmvHookService.refreshMTMV(info);
-        }
-    }
-
-    public void dropTable(Table table) {
-        Objects.requireNonNull(table, "table can not be null");
-        LOG.info("dropTable, tableName: {}", table.getName());
-        for (MTMVHookService mtmvHookService : hooks.values()) {
-            mtmvHookService.dropTable(table);
         }
     }
 

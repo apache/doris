@@ -384,13 +384,8 @@ public class MTMVRelationManager implements MTMVHookService {
     /**
      * update mtmv status to `SCHEMA_CHANGE`
      *
-     * @param table
+     * @param baseTableInfo
      */
-    @Override
-    public void dropTable(Table table) {
-        dropTable(new BaseTableInfo(table));
-    }
-
     @Override
     public void dropTable(BaseTableInfo baseTableInfo) {
         // The message below names the table and what became of it, which is what an MV that reads it has to

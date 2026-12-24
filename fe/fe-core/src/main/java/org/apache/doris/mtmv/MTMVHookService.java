@@ -18,7 +18,6 @@
 package org.apache.doris.mtmv;
 
 import org.apache.doris.catalog.MTMV;
-import org.apache.doris.catalog.Table;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.job.exception.JobException;
@@ -80,18 +79,9 @@ public interface MTMVHookService {
     /**
      * Triggered when baseTable is dropped
      *
-     * @param table
+     * @param baseTableInfo info of the dropped base table
      */
-    void dropTable(Table table);
-
-    /**
-     * Triggered when baseTable is dropped using a pre-captured table descriptor (for example,
-     * after the parent database has already been removed from the catalog during DROP DATABASE).
-     *
-     * @param baseTableInfo pre-captured table descriptor
-     */
-    default void dropTable(BaseTableInfo baseTableInfo) {
-    }
+    void dropTable(BaseTableInfo baseTableInfo);
 
     /**
      * Triggered when baseTable is altered

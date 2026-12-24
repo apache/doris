@@ -21,7 +21,6 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
-import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.DdlException;
@@ -167,7 +166,7 @@ public class MTMVJobManager implements MTMVHookService {
     }
 
     @Override
-    public void dropTable(Table table) {
+    public void dropTable(BaseTableInfo baseTableInfo) {
 
     }
 

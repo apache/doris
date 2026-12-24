@@ -1028,7 +1028,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             table.writeUnlock();
         }
         if (table instanceof OlapTable) {
-            Env.getCurrentEnv().getMtmvService().dropTable(table);
+            Env.getCurrentEnv().getMtmvService().dropTable(new BaseTableInfo(table));
         }
         if (Config.isCloudMode()) {
             ((CloudGlobalTransactionMgr) Env.getCurrentGlobalTransactionMgr()).afterDropTable(db.getId(),
