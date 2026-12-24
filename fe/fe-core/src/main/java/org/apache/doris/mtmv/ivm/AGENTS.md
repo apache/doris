@@ -101,15 +101,15 @@ can pick up the first one's stream, whose base table is gone: `getIvmStream` the
 
 Stream-based changelog capture is implemented for IVM incremental refresh:
 
-- Delta scans use `LogicalOlapTableStreamScan` with `isIncrementalScan=true`.
+- Delta scans use `LogicalOlapTableStreamScan` with `readMode == StreamReadMode.INCREMENTAL` (`isIncremental()`).
 - `IvmDeltaRewriteHelper.isIncrementalDeltaScan()` identifies delta scans.
-- Consumption positions are managed by `OlapTableStream` per-partition offsets (`partitionOffset`).
+- Consumption positions are managed by `OlapTableStream` per-partition states (`partitionStates`, `Map<Long, PartitionStreamState>`).
 - On `CREATE MTMV ... REFRESH INCREMENTAL`, an internal stream
-  `__doris_ivm_{mvId}_{baseTableName}` is auto-created for each base table.
+  `__doris_ivm_stream_{mvId}_{base36(sha256(catalog,db,table)[0..15])}` is auto-created for each base table (via `IvmUtil.streamName`).
 - `IvmDeltaRewriter` recursively builds one merged delta relation. `IvmDeltaRewriteState`
   owns `Map<OlapTable, OlapTableStream>` and creates `LogicalOlapTableStreamScan` only when
   a leaf scan contributes delta rows.
-- `dml_factor` is derived from `__DORIS_STREAM_CHANGE_TYPE__`:
+- `dml_factor` is derived from `__DORIS_STREAM_CHANGE_TYPE_COL__`:
   `APPEND/UPDATE_AFTER → +1, DELETE/UPDATE_BEFORE → -1`.
 
 Snapshot rewrite now uses two explicit logical forms:
@@ -236,12 +236,13 @@ MV. The column order matches the sink output shape produced by `makeDeleteSignPr
 mtmv.getInsertedColumnNames()  +  __DORIS_SEQUENCE_COL__  +  __DORIS_DELETE_SIGN__
 ```
 
-where `getInsertedColumnNames()` includes business columns plus all IVM internal columns:
+where `getInsertedColumnNames()` includes business columns plus all persisted IVM internal columns:
 
-- `__DORIS_IVM_ROW_ID_COL__` — deterministic row-id (murmur hash for grouped agg, literal for scalar)
-- `__DORIS_IVM_DML_FACTOR_COL__` — +1 (append/update) or −1 (delete)
+- `__DORIS_IVM_ROW_ID_COL__` — deterministic row-id (direct key for a single eligible key, `murmur_hash3_128` for multi-key / non-eligible keys, literal `0` for scalar agg)
 - `__DORIS_IVM_AGG_COUNT_COL__` — group-level aggregation count
 - Aggregation state columns (`__DORIS_IVM_AGG_{ordinal}_{stateType}_COL__`)
+
+(`__DORIS_IVM_DML_FACTOR_COL__` is an internal delta-plan column consumed by `makeDeleteSignProject` to derive `__DORIS_DELETE_SIGN__`, not a persisted MV column.)
 
 The trailing sequence column and delete sign are the **unique-key model's**, which is the model that
 retracts and updates rows through them: `getInsertedColumnNames()` yields no IVM internal column for
@@ -249,12 +250,12 @@ an append-only detail MV, and `makeDeleteSignProject` adds the two trailing colu
 sink output alone. A detail MV's dry run therefore returns the MV's own columns and nothing else —
 its delta plan has no place to carry a sign, which is what `IvmDupDeltaRewriter` builds.
 
-For an aggregate MV defined as `SELECT k1, COUNT(*) AS cnt, SUM(v1) FROM t GROUP BY k1`,
+For an aggregate MV defined as `SELECT k1, COUNT(*) AS cnt, SUM(v1) AS sum_v1 FROM t GROUP BY k1` (with `k1 INT`),
 a dry-run result row looks like:
 
 ```
-__DORIS_IVM_ROW_ID_COL__ | k1 | cnt | sum_v1 | __DORIS_IVM_DML_FACTOR_COL__ | __DORIS_IVM_AGG_COUNT_COL__ | __DORIS_SEQUENCE_COL__ | __DORIS_DELETE_SIGN__
-   hash_of_group_key     |  1 |  1  |   15   |             1               |             1              |        4097          |          0
+__DORIS_IVM_ROW_ID_COL__ | k1 | cnt | sum_v1 | __DORIS_IVM_AGG_COUNT_COL__ | __DORIS_IVM_AGG_2_COUNT_COL__ | __DORIS_SEQUENCE_COL__ | __DORIS_DELETE_SIGN__
+           1             |  1 |  1  |   15   |              1              |               1               |          4097          |          0
 ```
 
 ### Semantics
@@ -271,25 +272,27 @@ __DORIS_IVM_ROW_ID_COL__ | k1 | cnt | sum_v1 | __DORIS_IVM_DML_FACTOR_COL__ | __
 - **Pending streams only.** Only streams with unconsumed data contribute delta rows
   (same as a real `INCREMENTAL` refresh).
 
-## DML Factor from `__DORIS_STREAM_CHANGE_TYPE__`
+## DML Factor from `__DORIS_STREAM_CHANGE_TYPE_COL__`
 
 The `dml_factor` column (+1 for inserts/updates, −1 for deletes) drives all delta computations.
 It is derived in `IvmLinearDeltaHandler.buildDmlFactorExpr()`:
 
-- Reads `__DORIS_STREAM_CHANGE_TYPE__` from the incremental stream scan:
+- Reads `__DORIS_STREAM_CHANGE_TYPE_COL__` (`Column.STREAM_CHANGE_TYPE_COL`) from the incremental stream scan:
   - `APPEND` or `UPDATE_AFTER` → `dml_factor = +1`
   - `DELETE` or `UPDATE_BEFORE` → `dml_factor = -1`
-- Expression: `IF(change_type IN ('APPEND', 'UPDATE_AFTER'), 1, -1)`
-- The `__DORIS_STREAM_CHANGE_TYPE__` virtual column is output by
-  `LogicalOlapTableStreamScan.computeOutput()` when `isIncrementalScan=true`.
+- Expression: `IF(change_type = 'APPEND' OR change_type = 'UPDATE_AFTER', 1, -1)`
+- The `__DORIS_STREAM_CHANGE_TYPE_COL__` virtual column (`Column.STREAM_CHANGE_TYPE_VIRTUAL_COLUMN`) is output by
+  `LogicalOlapTableStreamScan.computeOutput()` when `isIncremental()` is true.
 
 ## Row ID Generation
 
 The `__DORIS_IVM_ROW_ID_COL__` column uniquely identifies each row/group in the MV. It is used as the join key when merging deltas into the MV's current state.
 
-- **Simple (non-aggregate) MV**: row_id is injected during normalize (`IvmNormalizeUniqKeysMTMV`) as a hidden column. It is typically a monotonically increasing sequence or hash depending on the scan source.
-- **Aggregate MV (grouped)**: row_id is a **null-safe** hash: `CAST(murmur_hash3_64(ifnull(cast(k1 AS VARCHAR),''), cast(isnull(k1) AS VARCHAR), ...) AS LARGEINT)`. Each group key produces two hash arguments — the coalesced value and an isnull flag — so that NULL keys never propagate NULL into the hash and groups differing only in NULL positions (e.g. `(NULL,'x')` vs `('x',NULL)`) produce distinct row_ids. VARCHAR keys skip the inner `CAST`.
-- **Aggregate MV (scalar, no GROUP BY)**: row_id is the literal `0` (only one output row).
+- **Simple (non-aggregate) MV**: row_id is injected during normalize (`IvmNormalizeUniqKeysMTMV`) as a hidden column. It is typically a base-table key, `__DORIS_ROW_LSN_COL__`, or hash depending on the scan source.
+- **Aggregate MV (grouped)**:
+  - A **single key** of an eligible MOW key type (`ColumnDefinition.isEligibleKeyType(...)`) becomes the row_id directly without hashing (collision-free, and NULL iff the key is NULL).
+  - **Multiple keys** or a non-eligible key type use a **null-safe 128-bit hash**: `murmur_hash3_128(ifnull(cast(k1 AS VARCHAR),''), cast(isnull(k1) AS VARCHAR), ...)` (returning `LARGEINT`). Each group key produces two hash arguments — the coalesced value and an isnull flag — so that NULL keys never propagate NULL into the hash and groups differing only in NULL positions (e.g. `(NULL,'x')` vs `('x',NULL)`) produce distinct row_ids. `CharacterType` keys (`CHAR`/`VARCHAR`/`STRING`) skip the inner `CAST`.
+- **Aggregate MV (scalar, no GROUP BY)**: row_id is the `TINYINT` literal `0` (only one output row).
 
 The same `IvmUtil.buildRowIdHash()` function is used by both the normalize phase and the delta rewrite phase to ensure identical row_id derivation.
 
