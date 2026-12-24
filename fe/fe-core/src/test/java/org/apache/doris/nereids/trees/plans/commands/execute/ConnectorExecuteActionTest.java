@@ -476,7 +476,7 @@ public class ConnectorExecuteActionTest {
         final ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
         final ConnectorProcedureOps procedureOps = Mockito.mock(ConnectorProcedureOps.class);
         final Connector connector = Mockito.mock(Connector.class);
-        final ExternalDatabase<PluginDrivenExternalTable> db;
+        final ExternalDatabase db;
         final PluginDrivenExternalTable table;
 
         @SuppressWarnings("unchecked")
@@ -505,7 +505,7 @@ public class ConnectorExecuteActionTest {
     /** A plugin table with one resolvable column {@code a INT}, so the rewrite WHERE lowering can resolve it. */
     private static final class SchemaPluginTable extends PluginDrivenExternalTable {
         SchemaPluginTable(long id, String name, String remoteName, PluginDrivenExternalCatalog catalog,
-                ExternalDatabase<PluginDrivenExternalTable> db) {
+                ExternalDatabase db) {
             super(id, name, remoteName, catalog, db);
         }
 

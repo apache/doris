@@ -22,7 +22,6 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
-import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.log.InitCatalogLog;
 
 import com.google.common.collect.ImmutableList;
@@ -97,11 +96,11 @@ public class PluginDrivenExternalCatalogEventFilterTest {
         }
 
         @Override
-        protected ExternalDatabase<? extends ExternalTable> buildDbForInit(
+        protected ExternalDatabase buildDbForInit(
                 String remoteDbName, String localDbName, long dbId,
                 InitCatalogLog.Type logType, boolean checkExists) {
             builtDatabases.add(localDbName);
-            ExternalDatabase<? extends ExternalTable> db = Mockito.mock(ExternalDatabase.class);
+            ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
             Mockito.when(db.getId()).thenReturn(dbId);
             Mockito.when(db.getRemoteName()).thenReturn(remoteDbName);
             Mockito.when(db.getFullName()).thenReturn(localDbName);

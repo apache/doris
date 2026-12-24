@@ -98,7 +98,7 @@ public class PluginDrivenExternalViewHandleTest {
             Mockito.when(connector.getCapabilities()).thenReturn(Set.of(ConnectorCapability.SUPPORTS_VIEW));
             PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
             Mockito.when(catalog.getConnector()).thenReturn(connector);
-            ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+            ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
             Mockito.when(database.getRemoteName()).thenReturn("remote_db");
             Mockito.when(database.observeTableLookup(Mockito.eq(table), Mockito.any()))
                     .thenReturn(Optional.of(invalidate));

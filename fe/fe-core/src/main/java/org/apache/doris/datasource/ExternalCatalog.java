@@ -92,7 +92,7 @@ import java.util.stream.Collectors;
  * The abstract class for all types of external catalogs.
  */
 public abstract class ExternalCatalog
-        implements CatalogIf<ExternalDatabase<? extends ExternalTable>>, GsonPostProcessable {
+        implements CatalogIf<ExternalDatabase>, GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(ExternalCatalog.class);
 
     public static final String ENABLE_AUTO_ANALYZE = "enable.auto.analyze";
@@ -174,7 +174,7 @@ public abstract class ExternalCatalog
     private transient boolean closed;
     protected TransactionManager transactionManager;
     protected FeMetaCacheEntry<String, NameCacheValue> databaseNames;
-    protected FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> databases;
+    protected FeMetaCacheEntry<String, ExternalDatabase> databases;
     protected transient IdNameIndex dbIdNameIndex = new IdNameIndex("external database");
     // Guarded by this catalog. The interval must outlive replacement database/table objects.
     private transient volatile long tableLookupRefreshGeneration;
@@ -704,9 +704,9 @@ public abstract class ExternalCatalog
 
     public final Optional<SchemaCacheValue> getSchema(SchemaCacheKey key) {
         makeSureInitialized();
-        Optional<ExternalDatabase<? extends ExternalTable>> db = getDb(key.getNameMapping().getLocalDbName());
+        Optional<ExternalDatabase> db = getDb(key.getNameMapping().getLocalDbName());
         if (db.isPresent()) {
-            Optional<? extends ExternalTable> table = db.get().getTable(key.getNameMapping().getLocalTblName());
+            Optional<ExternalTable> table = db.get().getTable(key.getNameMapping().getLocalTblName());
             if (table.isPresent()) {
                 return table.get().initSchemaAndUpdateTime(key);
             }
@@ -789,7 +789,7 @@ public abstract class ExternalCatalog
 
     @Nullable
     @Override
-    public ExternalDatabase<? extends ExternalTable> getDbNullable(String dbName) {
+    public ExternalDatabase getDbNullable(String dbName) {
         if (StringUtils.isEmpty(dbName)) {
             return null;
         }
@@ -830,7 +830,7 @@ public abstract class ExternalCatalog
      * populating the shared caches) and builds the {@link ExternalDatabase} object directly. Mirrors
      * {@code ExternalDatabase.getTableNullableWithoutCache} one level up.
      */
-    private ExternalDatabase<? extends ExternalTable> getDbNullableWithoutCache(String dbName) {
+    private ExternalDatabase getDbNullableWithoutCache(String dbName) {
         // Normalize the case-insensitive system db names, mirroring the cached getDbNullable path.
         String requestedDbName = dbName;
         if (dbName.equalsIgnoreCase(InfoSchemaDb.DATABASE_NAME)) {
@@ -870,7 +870,7 @@ public abstract class ExternalCatalog
 
     @Nullable
     @Override
-    public ExternalDatabase<? extends ExternalTable> getDbNullable(long dbId) {
+    public ExternalDatabase getDbNullable(long dbId) {
         try {
             makeSureInitialized();
         } catch (Exception e) {
@@ -1053,7 +1053,7 @@ public abstract class ExternalCatalog
      * @param dbId
      * @return
      */
-    public Optional<ExternalDatabase<? extends ExternalTable>> getDbForReplay(long dbId) {
+    public Optional<ExternalDatabase> getDbForReplay(long dbId) {
         if (!isInitialized()) {
             return Optional.empty();
         }
@@ -1085,7 +1085,7 @@ public abstract class ExternalCatalog
      * @param dbName
      * @return
      */
-    public Optional<ExternalDatabase<? extends ExternalTable>> getDbForReplay(String dbName) {
+    public Optional<ExternalDatabase> getDbForReplay(String dbName) {
         if (LOG.isDebugEnabled()) {
             LOG.debug("getDbForReplay from metacache, db: {}.{}, catalog id: {}, is catalog init: {}",
                     this.name, dbName, this.id, isInitialized());
@@ -1094,7 +1094,7 @@ public abstract class ExternalCatalog
             return Optional.empty();
         }
 
-        ExternalDatabase<? extends ExternalTable> exact = databases.getIfPresent(dbName);
+        ExternalDatabase exact = databases.getIfPresent(dbName);
         if (exact != null) {
             return Optional.of(exact);
         }
@@ -1103,7 +1103,7 @@ public abstract class ExternalCatalog
             // Replay must remain cache-only. When the names snapshot is cold in mode 2, fall back to
             // a case-insensitive scan over the current hot object-cache keys instead of reloading names.
             if (getLowerCaseDatabaseNames() == 2 && getDatabaseNamesValue(false) == null) {
-                ExternalDatabase<? extends ExternalTable> fallback =
+                ExternalDatabase fallback =
                         databases.findIfPresent(key -> key.equalsIgnoreCase(dbName));
                 if (fallback != null) {
                     return Optional.of(fallback);
@@ -1124,7 +1124,7 @@ public abstract class ExternalCatalog
      * @param checkExists
      * @return
      */
-    protected ExternalDatabase<? extends ExternalTable> buildDbForInit(String remoteDbName, String localDbName,
+    protected ExternalDatabase buildDbForInit(String remoteDbName, String localDbName,
             long dbId, InitCatalogLog.Type logType, boolean checkExists) {
         // Step 1: Map local database name if not already provided
         if (localDbName == null && remoteDbName != null) {
@@ -1263,14 +1263,14 @@ public abstract class ExternalCatalog
     }
 
     /** Cache-only identity fence for a read through a retained database instance. */
-    public Optional<FeMetaCacheEntry.Observation> observeDatabase(ExternalDatabase<?> database) {
+    public Optional<FeMetaCacheEntry.Observation> observeDatabase(ExternalDatabase database) {
         if (!initialized || databases == null) {
             return Optional.empty();
         }
         return databases.observe(database.getFullName(), database);
     }
 
-    public void addDatabaseForTest(ExternalDatabase<? extends ExternalTable> db) {
+    public void addDatabaseForTest(ExternalDatabase db) {
         buildMetaCache();
         // Test helpers only seed object/id state and keep names cache cold unless the test fills it explicitly.
         dbIdNameIndex.checkCanPut(db.getId(), db.getFullName());
@@ -1349,7 +1349,7 @@ public abstract class ExternalCatalog
     protected final void invalidateCreatedTable(String dbName, String tableName) {
         ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
         try {
-            Optional<ExternalDatabase<? extends ExternalTable>> db = getDbForReplay(dbName);
+            Optional<ExternalDatabase> db = getDbForReplay(dbName);
             if (db.isPresent() && db.get().isInitialized()) {
                 db.get().invalidateTableForCreate(tableName);
             }
@@ -1360,7 +1360,7 @@ public abstract class ExternalCatalog
     }
 
     protected final void invalidateDroppedTable(String dbName, String tableName) {
-        Optional<ExternalDatabase<? extends ExternalTable>> db = getDbForReplay(dbName);
+        Optional<ExternalDatabase> db = getDbForReplay(dbName);
         if (db.isPresent() && db.get().isInitialized()) {
             db.get().unregisterTable(tableName);
             return;
@@ -1615,7 +1615,7 @@ public abstract class ExternalCatalog
         if (localDbName != null) {
             return localDbName;
         }
-        ExternalDatabase<? extends ExternalTable> cachedDb =
+        ExternalDatabase cachedDb =
                 databases.findIfPresent(key -> key.equalsIgnoreCase(dbName));
         if (cachedDb != null) {
             return cachedDb.getFullName();
@@ -1632,12 +1632,12 @@ public abstract class ExternalCatalog
     }
 
     protected final void updateDatabaseCache(String remoteDbName, String localDbName,
-            ExternalDatabase<? extends ExternalTable> db) {
+            ExternalDatabase db) {
         updateDatabaseCache(remoteDbName, localDbName, db, false);
     }
 
     private void updateDatabaseCache(String remoteDbName, String localDbName,
-            ExternalDatabase<? extends ExternalTable> db, boolean forceUpdateCacheState) {
+            ExternalDatabase db, boolean forceUpdateCacheState) {
         buildMetaCache();
         long dbId = db.getId();
         // Reject a pre-existing identity conflict before names/object caches can publish partial new state.
@@ -1715,7 +1715,7 @@ public abstract class ExternalCatalog
         Set<DatabaseIf<? extends TableIf>> dbs = Sets.newHashSet();
         List<String> dbNames = getDbNames();
         for (String dbName : dbNames) {
-            ExternalDatabase<? extends ExternalTable> db = getDbNullable(dbName);
+            ExternalDatabase db = getDbNullable(dbName);
             if (db != null) {
                 dbs.add(db);
             }

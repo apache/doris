@@ -23,7 +23,6 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalDatabase;
-import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.test.TestExternalDatabase;
 
 import com.google.common.collect.Lists;
@@ -98,11 +97,11 @@ public class ExternalDatabaseSessionContextTest {
         SessionContext ctxB = ctxFor("token_b");
         try (MockedStatic<SessionContext> sc = Mockito.mockStatic(SessionContext.class)) {
             sc.when(SessionContext::current).thenReturn(ctxA);
-            ExternalDatabase<? extends ExternalTable> firstA = catalog.getDbNullable("db_a");
+            ExternalDatabase firstA = catalog.getDbNullable("db_a");
             sc.when(SessionContext::current).thenReturn(ctxB);
-            ExternalDatabase<? extends ExternalTable> leakedA = catalog.getDbNullable("db_a");
+            ExternalDatabase leakedA = catalog.getDbNullable("db_a");
             sc.when(SessionContext::current).thenReturn(ctxA);
-            ExternalDatabase<? extends ExternalTable> secondA = catalog.getDbNullable("db_a");
+            ExternalDatabase secondA = catalog.getDbNullable("db_a");
 
             Assertions.assertNotNull(firstA);
             Assertions.assertEquals("db_a", firstA.getFullName());
@@ -126,11 +125,11 @@ public class ExternalDatabaseSessionContextTest {
         try (MockedStatic<SessionContext> sc = Mockito.mockStatic(SessionContext.class)) {
             sc.when(SessionContext::current).thenReturn(ctxA);
             Set<String> tableNames = db.getTableNamesWithLock();
-            PluginDrivenExternalTable firstA = db.getTableNullable("table_a");
+            ExternalTable firstA = db.getTableNullable("table_a");
             sc.when(SessionContext::current).thenReturn(ctxB);
-            PluginDrivenExternalTable leakedA = db.getTableNullable("table_a");
+            ExternalTable leakedA = db.getTableNullable("table_a");
             sc.when(SessionContext::current).thenReturn(ctxA);
-            PluginDrivenExternalTable secondA = db.getTableNullable("table_a");
+            ExternalTable secondA = db.getTableNullable("table_a");
 
             Assertions.assertEquals(1, tableNames.size());
             Assertions.assertTrue(tableNames.contains("table_a"));
@@ -148,7 +147,7 @@ public class ExternalDatabaseSessionContextTest {
         SessionAwareCatalog mixedCatalog = new SessionAwareCatalog(2);
         SessionAwareDatabase mixedDb = new SessionAwareDatabase(mixedCatalog, 6L, "db1", "db1");
         withSession("token_mixed", () -> {
-            PluginDrivenExternalTable table = mixedDb.getTableNullable("table_a");
+            ExternalTable table = mixedDb.getTableNullable("table_a");
             Assertions.assertNotNull(table);
             Assertions.assertEquals("Table_A", table.getName());
             Assertions.assertEquals("Table_A", table.getRemoteName());
@@ -199,7 +198,7 @@ public class ExternalDatabaseSessionContextTest {
     }
 
     private static void assertSharedTableCacheStaysCold(
-            SessionAwareDatabase db, PluginDrivenExternalTable table) {
+            SessionAwareDatabase db, ExternalTable table) {
         Assertions.assertNull(db.getCachedTableNamesForTest());
         Assertions.assertNull(db.getCachedTableForTest(table.getName()));
         Assertions.assertNull(db.getCachedTableNameByIdForTest(table.getId()));

@@ -265,7 +265,7 @@ public class RefreshManagerTest {
     @Test
     public void testExplicitRefreshReloadsTableNamesAndObject() throws Exception {
         useMutableCatalog();
-        TestExternalTable oldTable = database.getTableNullable(TABLE_NAME);
+        ExternalTable oldTable = database.getTableNullable(TABLE_NAME);
         Assertions.assertNotNull(oldTable);
 
         MutableCatalogProvider.putTable("new_column");
@@ -273,7 +273,7 @@ public class RefreshManagerTest {
 
         Assertions.assertNull(database.getCachedTableNamesForTest());
         Assertions.assertNull(database.getCachedTableForTest(TABLE_NAME));
-        TestExternalTable refreshed = database.getTableNullable(TABLE_NAME);
+        ExternalTable refreshed = database.getTableNullable(TABLE_NAME);
         Assertions.assertNotSame(oldTable, refreshed);
         ArgumentCaptor<ExternalObjectLog> log = ArgumentCaptor.forClass(ExternalObjectLog.class);
         Mockito.verify(editLog).logRefreshExternalTable(log.capture());
@@ -286,7 +286,7 @@ public class RefreshManagerTest {
         useMutableCatalog(mode);
         TestExternalCatalog followerCatalog = catalog;
         CountingDatabase followerDatabase = database;
-        TestExternalTable staleTable = followerDatabase.getTableNullable(TABLE_NAME);
+        ExternalTable staleTable = followerDatabase.getTableNullable(TABLE_NAME);
         Assertions.assertNotNull(staleTable);
         Assertions.assertNotNull(followerDatabase.getCachedTableNamesForTest());
 
@@ -321,7 +321,7 @@ public class RefreshManagerTest {
 
         MutableCatalogProvider.putTable("replacement_column");
         followerDatabase.invalidateTableLookup(TABLE_NAME);
-        TestExternalTable replacement = followerDatabase.getTableNullable(TABLE_NAME);
+        ExternalTable replacement = followerDatabase.getTableNullable(TABLE_NAME);
         Assertions.assertNotNull(replacement);
         Assertions.assertNotSame(staleTable, replacement);
     }
@@ -379,7 +379,7 @@ public class RefreshManagerTest {
         MutableCatalogProvider.putTable(remoteName, "old_column");
         TestExternalCatalog followerCatalog = catalog;
         CountingDatabase followerDatabase = database;
-        TestExternalTable staleTable = followerDatabase.getTableNullable("MIXED_TABLE");
+        ExternalTable staleTable = followerDatabase.getTableNullable("MIXED_TABLE");
         Assertions.assertNotNull(staleTable);
         String localName = staleTable.getName();
 
@@ -405,7 +405,7 @@ public class RefreshManagerTest {
 
         MutableCatalogProvider.putTable(remoteName, "replacement_column");
         followerDatabase.invalidateTableLookup("MIXED_TABLE");
-        TestExternalTable replacement = followerDatabase.getTableNullable("MIXED_TABLE");
+        ExternalTable replacement = followerDatabase.getTableNullable("MIXED_TABLE");
         Assertions.assertNotNull(replacement);
         Assertions.assertNotSame(staleTable, replacement);
         Assertions.assertEquals(localName, replacement.getName());
@@ -414,14 +414,14 @@ public class RefreshManagerTest {
     @Test
     public void testExplicitRefreshReplayRetainsReplacementUpdateTimeBeforeSchemaLoad() {
         useMutableCatalog();
-        TestExternalTable oldTable = database.getTableNullable(TABLE_NAME);
+        ExternalTable oldTable = database.getTableNullable(TABLE_NAME);
         Assertions.assertNotNull(oldTable);
         long refreshTime = System.currentTimeMillis();
 
         new RefreshManager().replayRefreshTable(ExternalObjectLog.createForExplicitRefreshTable(
                 CATALOG_ID, DATABASE_NAME, TABLE_NAME, refreshTime));
 
-        TestExternalTable replacement = database.getTableNullable(TABLE_NAME);
+        ExternalTable replacement = database.getTableNullable(TABLE_NAME);
         Assertions.assertNotSame(oldTable, replacement);
         Assertions.assertTrue(replacement.getUpdateTime() >= refreshTime);
     }
@@ -429,7 +429,7 @@ public class RefreshManagerTest {
     @Test
     public void testContentRefreshRetainsTableNamesAndObject() {
         useMutableCatalog();
-        TestExternalTable table = database.getTableNullable(TABLE_NAME);
+        ExternalTable table = database.getTableNullable(TABLE_NAME);
         Assertions.assertNotNull(table);
 
         new RefreshManager().refreshTableAfterExternalMutation(table);
@@ -444,7 +444,7 @@ public class RefreshManagerTest {
     @Test
     public void testExplicitRefreshReplayClearsNamesWhenTableObjectIsCold() {
         useMutableCatalog();
-        TestExternalTable table = database.getTableNullable(TABLE_NAME);
+        ExternalTable table = database.getTableNullable(TABLE_NAME);
         Assertions.assertNotNull(table);
         database.evictTableObjectForTest(TABLE_NAME);
         MutableCatalogProvider.removeTable();
@@ -710,8 +710,8 @@ public class RefreshManagerTest {
     }
 
     private void disableDatabaseObjectCacheWithTtlZero(
-            ExternalCatalog targetCatalog, ExternalDatabase<? extends ExternalTable> targetDatabase) {
-        FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> disabledDatabases = new FeMetaCacheEntry<>(
+            ExternalCatalog targetCatalog, ExternalDatabase targetDatabase) {
+        FeMetaCacheEntry<String, ExternalDatabase> disabledDatabases = new FeMetaCacheEntry<>(
                 "ttl_zero_databases",
                 ignored -> {
                     databaseObjectLoadCalls.incrementAndGet();
@@ -854,7 +854,7 @@ public class RefreshManagerTest {
         }
     }
 
-    private static class PluginDatabase extends ExternalDatabase<ExternalTable> {
+    private static class PluginDatabase extends ExternalDatabase {
         private final AtomicInteger buildTableCalls = new AtomicInteger();
 
         PluginDatabase(ExternalCatalog catalog, long id, String name, String remoteName) {

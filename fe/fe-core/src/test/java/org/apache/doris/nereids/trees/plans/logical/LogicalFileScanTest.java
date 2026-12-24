@@ -107,7 +107,7 @@ public class LogicalFileScanTest {
                 new Column("c2", Type.INT, true));
 
         PluginDrivenMvccExternalTable table = Mockito.mock(PluginDrivenMvccExternalTable.class);
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         CatalogIf<?> catalog = Mockito.mock(CatalogIf.class);
         Mockito.when(table.getName()).thenReturn("tag_branch_table");
         Mockito.when(table.getDatabase()).thenReturn((ExternalDatabase) database);

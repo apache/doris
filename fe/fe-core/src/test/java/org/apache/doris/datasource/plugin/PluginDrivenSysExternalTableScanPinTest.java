@@ -59,7 +59,7 @@ public class PluginDrivenSysExternalTableScanPinTest {
         // ExternalTable's ctor dereferences both (db.getFullName(), catalog.getId()) to build the
         // NameMapping, so they must be present even though this test never exercises either.
         ExternalCatalog catalog = Mockito.mock(ExternalCatalog.class);
-        ExternalDatabase<?> db = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         Mockito.when(db.getFullName()).thenReturn("db");
         Mockito.when(db.getRemoteName()).thenReturn("db");
         Mockito.when(source.getCatalog()).thenReturn(catalog);

@@ -723,7 +723,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
         long dbId = Util.genIdByName(getName(), localDbName);
         try {
-            ExternalDatabase<? extends ExternalTable> db =
+            ExternalDatabase db =
                     buildDbForInit(remoteDbName, localDbName, dbId, logType, false);
             if (isInitialized()) {
                 updateDatabaseCache(db.getRemoteName(), db.getFullName(), db);
@@ -764,7 +764,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
         makeSureInitialized();
         // The database already has a remote identity; the new table name is itself the remote target.
-        ExternalDatabase<? extends ExternalTable> db = getDbNullable(createTableInfo.getDbName());
+        ExternalDatabase db = getDbNullable(createTableInfo.getDbName());
         if (db == null) {
             throw new DdlException("Failed to get database: '" + createTableInfo.getDbName()
                     + "' in catalog: " + getName());
@@ -836,7 +836,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     public void createDb(String dbName, boolean ifNotExists, Map<String, String> properties) throws DdlException {
         makeSureInitialized();
         if (ifNotExists) {
-            ExternalDatabase<? extends ExternalTable> existingDb = getDbNullable(dbName);
+            ExternalDatabase existingDb = getDbNullable(dbName);
             if (existingDb != null) {
                 invalidateCreatedDatabaseCaches(existingDb.getRemoteName(), existingDb.getFullName());
                 return;
@@ -886,7 +886,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         // the sibling dropTable / legacy IcebergMetadataOps.performDropDb (dorisDb.getRemoteName()).
         // Name-mapped catalogs (lower_case_meta_names / meta_names_mapping, where the local display
         // name differs from the remote name) would otherwise address the wrong remote namespace.
-        ExternalDatabase<? extends ExternalTable> db = getDbNullable(dbName);
+        ExternalDatabase db = getDbNullable(dbName);
         if (db == null) {
             if (ifExists) {
                 return;
@@ -927,7 +927,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         // getRemoteName(). Without this, name-mapped catalogs would locate the wrong remote table
         // (IF EXISTS silently no-ops / non-IF-EXISTS wrongly reports "not found"). Matching base:
         // a missing db ALWAYS throws (even with IF EXISTS); a missing table honors IF EXISTS.
-        ExternalDatabase<? extends ExternalTable> db = getDbNullable(dbName);
+        ExternalDatabase db = getDbNullable(dbName);
         if (db == null) {
             throw new DdlException("Failed to get database: '" + dbName + "' in catalog: " + getName());
         }
@@ -1028,7 +1028,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     @Override
     public void renameTable(String dbName, String oldTableName, String newTableName) throws DdlException {
         makeSureInitialized();
-        ExternalDatabase<? extends ExternalTable> db = getDbNullable(dbName);
+        ExternalDatabase db = getDbNullable(dbName);
         if (db == null) {
             throw new DdlException("Failed to get database: '" + dbName + "' in catalog: " + getName());
         }
@@ -1064,7 +1064,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     public void truncateTable(String dbName, String tableName, PartitionNamesInfo partitionNamesInfo,
                               boolean forceDrop, String rawTruncateSql) throws DdlException {
         makeSureInitialized();
-        ExternalDatabase<? extends ExternalTable> db = getDbNullable(dbName);
+        ExternalDatabase db = getDbNullable(dbName);
         if (db == null) {
             throw new DdlException("Failed to get database: '" + dbName + "' in catalog: " + getName());
         }
@@ -1095,8 +1095,8 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      */
     @Override
     public void replayTruncateTable(TruncateTableInfo info) {
-        Optional<ExternalDatabase<? extends ExternalTable>> db = getDbForReplay(info.getDb());
-        Optional<? extends ExternalTable> table = db.flatMap(database -> database.getTableForReplay(info.getTable()));
+        Optional<ExternalDatabase> db = getDbForReplay(info.getDb());
+        Optional<ExternalTable> table = db.flatMap(database -> database.getTableForReplay(info.getTable()));
         if (table.isPresent()) {
             Env.getCurrentEnv().getRefreshManager()
                     .refreshTableInternal(db.get(), table.get(), info.getUpdateTime());
@@ -1164,7 +1164,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     private void invalidateDatabaseConnectorCacheForReplay(String localDbName) {
         Connector replayConnector = connector;
         if (isInitialized() && replayConnector != null) {
-            Optional<ExternalDatabase<? extends ExternalTable>> db = getDbForReplay(localDbName);
+            Optional<ExternalDatabase> db = getDbForReplay(localDbName);
             if (db.isPresent()) {
                 replayConnector.invalidateDb(db.get().getRemoteName());
             } else {
@@ -1178,12 +1178,12 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         if (!isInitialized() || replayConnector == null) {
             return;
         }
-        Optional<ExternalDatabase<? extends ExternalTable>> db = getDbForReplay(localDbName);
+        Optional<ExternalDatabase> db = getDbForReplay(localDbName);
         if (!db.isPresent()) {
             replayConnector.invalidateAll();
             return;
         }
-        Optional<? extends ExternalTable> table = db.get().getTableForReplay(localTableName);
+        Optional<ExternalTable> table = db.get().getTableForReplay(localTableName);
         if (table.isPresent()) {
             replayConnector.invalidateTable(db.get().getRemoteName(), table.get().getRemoteName());
         } else {
@@ -1595,7 +1595,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                 ExternalObjectLog.createForRefreshTable(
                         getId(), externalTable.getDbName(), externalTable.getName(), updateTime));
         ExternalTable refreshTarget = getDbForReplay(externalTable.getDbName())
-                .<ExternalTable>flatMap(db -> db.getTableForReplay(externalTable.getName()))
+                .flatMap(db -> db.getTableForReplay(externalTable.getName()))
                 .orElse(externalTable);
         Env.getCurrentEnv().getRefreshManager()
                 .refreshTableInternal(refreshTarget.getDb(), refreshTarget, updateTime);
@@ -1609,7 +1609,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
     }
 
-    private void invalidateCreatedTableCaches(ExternalDatabase<? extends ExternalTable> db,
+    private void invalidateCreatedTableCaches(ExternalDatabase db,
             String remoteTableName, String localTableName) {
         try {
             connector.invalidateTable(db.getRemoteName(), remoteTableName);
@@ -1618,7 +1618,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
     }
 
-    private void finishDropTable(ExternalDatabase<? extends ExternalTable> db, ExternalTable table) {
+    private void finishDropTable(ExternalDatabase db, ExternalTable table) {
         Env.getCurrentEnv().getEditLog().logDropTable(
                 new DropInfo(getName(), db.getFullName(), table.getName()));
         try {
@@ -1628,7 +1628,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
     }
 
-    protected void afterExternalRename(ExternalDatabase<? extends ExternalTable> db,
+    protected void afterExternalRename(ExternalDatabase db,
             ExternalTable table, String remoteNewTableName, String localNewTableName) {
         String dbName = db.getFullName();
         String oldTableName = table.getName();
@@ -1790,7 +1790,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     }
 
     @Override
-    protected ExternalDatabase<? extends ExternalTable> buildDbForInit(String remoteDbName, String localDbName,
+    protected ExternalDatabase buildDbForInit(String remoteDbName, String localDbName,
             long dbId, InitCatalogLog.Type logType, boolean checkExists) {
         // Always use PLUGIN logType regardless of what was serialized (e.g., ES from migration).
         return super.buildDbForInit(remoteDbName, localDbName, dbId, InitCatalogLog.Type.PLUGIN, checkExists);

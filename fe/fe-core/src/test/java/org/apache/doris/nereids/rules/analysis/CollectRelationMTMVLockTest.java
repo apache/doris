@@ -74,7 +74,7 @@ class CollectRelationMTMVLockTest {
         Env env = Mockito.mock(Env.class, Mockito.CALLS_REAL_METHODS);
         CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
         LookupCatalog catalog = new LookupCatalog();
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         ExternalTable base = Mockito.mock(ExternalTable.class);
         Mockito.doReturn(database).when(base).getDatabase();
         Mockito.when(base.getName()).thenReturn("base");
@@ -221,7 +221,7 @@ class CollectRelationMTMVLockTest {
         Mockito.when(env.getMtmvService().getRelationManager().getCandidateMTMVs(Mockito.anyList()))
                 .thenReturn(ImmutableSet.of(mv));
         ExternalTable base = Mockito.mock(ExternalTable.class);
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         Mockito.doReturn(database).when(base).getDatabase();
         Mockito.doReturn(Mockito.mock(ExternalCatalog.class)).when(database).getCatalog();
         try (MockedStatic<Env> ignored = localEnv(env, Mockito.mock(InternalCatalog.class))) {
@@ -265,7 +265,7 @@ class CollectRelationMTMVLockTest {
     }
 
     private static class LookupCatalog extends ExternalCatalog {
-        private ExternalDatabase<?> database;
+        private ExternalDatabase database;
         private volatile boolean pauseLookup;
         private final CountDownLatch lookupStarted = new CountDownLatch(1);
         private final CountDownLatch retirementFinished = new CountDownLatch(1);
@@ -277,7 +277,7 @@ class CollectRelationMTMVLockTest {
         }
 
         @Override
-        public ExternalDatabase<? extends ExternalTable> getDbNullable(String name) {
+        public ExternalDatabase getDbNullable(String name) {
             if (pauseLookup) {
                 lookupStarted.countDown();
                 try {

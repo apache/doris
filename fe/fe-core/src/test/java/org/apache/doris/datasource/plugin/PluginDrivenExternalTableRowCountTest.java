@@ -232,8 +232,7 @@ public class PluginDrivenExternalTableRowCountTest {
         Mockito.when(metadata.estimateDataSizeByListingFiles(session, handle)).thenReturn(estimateBytes);
         TestablePluginCatalog catalog = new TestablePluginCatalog(metadata, session);
 
-        @SuppressWarnings("unchecked")
-        ExternalDatabase<PluginDrivenExternalTable> db = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         Mockito.when(db.getRemoteName()).thenReturn("REMOTE_DB");
 
         List<Column> partitionColumns = new java.util.ArrayList<>();
@@ -278,8 +277,7 @@ public class PluginDrivenExternalTableRowCountTest {
         }
         TestablePluginCatalog catalog = new TestablePluginCatalog(metadata, session);
 
-        @SuppressWarnings("unchecked")
-        ExternalDatabase<PluginDrivenExternalTable> db = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         Mockito.when(db.getRemoteName()).thenReturn("REMOTE_DB");
 
         PluginDrivenSchemaCacheValue cacheValue = new PluginDrivenSchemaCacheValue(

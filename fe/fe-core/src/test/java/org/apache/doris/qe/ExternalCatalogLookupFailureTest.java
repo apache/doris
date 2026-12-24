@@ -23,7 +23,6 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.ExternalDatabase;
-import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.test.TestExternalCatalog;
 import org.apache.doris.httpv2.entity.ResponseBody;
 import org.apache.doris.httpv2.exception.UnauthorizedException;
@@ -85,8 +84,8 @@ public class ExternalCatalogLookupFailureTest extends TestWithFeService {
         catalog = new TestExternalCatalog(Env.getCurrentEnv().getNextId(), CATALOG, "",
                 new HashMap<>(Map.of("catalog_provider.class", FailingProvider.class.getName())), "") {
             @Override
-            public ExternalDatabase<? extends ExternalTable> getDbNullable(String dbName) {
-                ExternalDatabase<? extends ExternalTable> db = super.getDbNullable(dbName);
+            public ExternalDatabase getDbNullable(String dbName) {
+                ExternalDatabase db = super.getDbNullable(dbName);
                 if (failAfterLookup) {
                     // Invalidate after the first successful probe, before forwarding can publish its default database.
                     failAfterLookup = false;

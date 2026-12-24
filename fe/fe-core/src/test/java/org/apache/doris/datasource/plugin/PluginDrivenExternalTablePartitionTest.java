@@ -160,7 +160,7 @@ public class PluginDrivenExternalTablePartitionTest {
         Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
         ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
         TestablePluginCatalog catalog = new TestablePluginCatalog("max_compute", metadata, session);
-        ExternalDatabase<PluginDrivenExternalTable> db = mockDb("REMOTE_DB");
+        ExternalDatabase db = mockDb("REMOTE_DB");
         Mockito.when(metadata.getTableHandle(session, "REMOTE_DB", "REMOTE_TBL"))
                 .thenReturn(Optional.of(handle));
         Mockito.when(metadata.listPartitions(Mockito.eq(session), Mockito.eq(handle), Mockito.any()))
@@ -204,7 +204,7 @@ public class PluginDrivenExternalTablePartitionTest {
         Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
         ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
         TestablePluginCatalog catalog = new TestablePluginCatalog("max_compute", metadata, session);
-        ExternalDatabase<PluginDrivenExternalTable> db = mockDb("REMOTE_DB");
+        ExternalDatabase db = mockDb("REMOTE_DB");
 
         Mockito.when(metadata.getTableHandle(session, "REMOTE_DB", "REMOTE_TBL"))
                 .thenReturn(Optional.of(handle));
@@ -355,7 +355,7 @@ public class PluginDrivenExternalTablePartitionTest {
     }
 
     private static PluginDrivenExternalTable tableWithCacheValue(SchemaCacheValue cacheValue,
-            PluginDrivenExternalCatalog catalog, ExternalDatabase<PluginDrivenExternalTable> db, String remoteName) {
+            PluginDrivenExternalCatalog catalog, ExternalDatabase db, String remoteName) {
         return new PluginDrivenExternalTable(1L, "tbl", remoteName, catalog, db) {
             @Override
             protected synchronized void makeSureInitialized() {
@@ -371,7 +371,7 @@ public class PluginDrivenExternalTablePartitionTest {
 
     /** Table that drives the real initSchema(); does not stub the schema cache. */
     private static PluginDrivenExternalTable bareTable(PluginDrivenExternalCatalog catalog,
-            ExternalDatabase<PluginDrivenExternalTable> db, String remoteName) {
+            ExternalDatabase db, String remoteName) {
         return new PluginDrivenExternalTable(1L, "tbl", remoteName, catalog, db) {
             @Override
             protected synchronized void makeSureInitialized() {
@@ -380,9 +380,8 @@ public class PluginDrivenExternalTablePartitionTest {
         };
     }
 
-    @SuppressWarnings("unchecked")
-    private static ExternalDatabase<PluginDrivenExternalTable> mockDb(String remoteName) {
-        ExternalDatabase<PluginDrivenExternalTable> db = Mockito.mock(ExternalDatabase.class);
+    private static ExternalDatabase mockDb(String remoteName) {
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         Mockito.when(db.getRemoteName()).thenReturn(remoteName);
         return db;
     }

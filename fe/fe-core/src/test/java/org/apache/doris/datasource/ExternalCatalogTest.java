@@ -661,7 +661,7 @@ public class ExternalCatalogTest extends TestWithFeService {
             NameMissCatalog catalog = new NameMissCatalog();
             catalog.setInitializedForTest(true);
 
-            ExternalDatabase<? extends ExternalTable> db = catalog.getDbNullable("mixeddb");
+            ExternalDatabase db = catalog.getDbNullable("mixeddb");
             Assertions.assertNotNull(db);
             Assertions.assertTrue(catalog.getCachedDatabaseNamesForTest().containsLocalName("MixedDb"));
             Assertions.assertSame(db, catalog.getCachedDatabaseForTest("MixedDb"));
@@ -686,7 +686,7 @@ public class ExternalCatalogTest extends TestWithFeService {
             catalog.setInitializedForTest(true);
 
             // Load the lower-case local key first so unregister must clean names/object/id through that key.
-            ExternalDatabase<? extends ExternalTable> db = catalog.getDbNullable("mixeddb");
+            ExternalDatabase db = catalog.getDbNullable("mixeddb");
             Assertions.assertNotNull(db);
             Assertions.assertTrue(catalog.getCachedDatabaseNamesForTest().containsLocalName("mixeddb"));
             Assertions.assertSame(db, catalog.getCachedDatabaseForTest("mixeddb"));
@@ -781,11 +781,11 @@ public class ExternalCatalogTest extends TestWithFeService {
         try {
             IncrementalUpdateCatalog catalog = new IncrementalUpdateCatalog();
             catalog.setInitializedForTest(true);
-            ExternalDatabase<? extends ExternalTable> db = catalog.getDbNullable("db_by_id");
+            ExternalDatabase db = catalog.getDbNullable("db_by_id");
             Assertions.assertNotNull(db);
 
-            FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> objectEntry =
-                    new FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>>(
+            FeMetaCacheEntry<String, ExternalDatabase> objectEntry =
+                    new FeMetaCacheEntry<String, ExternalDatabase>(
                             "database_hot_lookup_race",
                             ignored -> db,
                             CacheSpec.of(true, CacheSpec.CACHE_NO_TTL, 10L),
@@ -793,7 +793,7 @@ public class ExternalCatalogTest extends TestWithFeService {
                             false) {
                         @Override
                         protected void beforeCurrentValueActionForTest(
-                                String key, ExternalDatabase<? extends ExternalTable> value) {
+                                String key, ExternalDatabase value) {
                             valueObserved.countDown();
                             awaitLatch(releaseAction);
                         }
@@ -802,7 +802,7 @@ public class ExternalCatalogTest extends TestWithFeService {
             catalog.setDatabasesEntryForTest(objectEntry);
             catalog.clearDatabaseIdNamesForTest();
 
-            Future<ExternalDatabase<? extends ExternalTable>> lookup =
+            Future<ExternalDatabase> lookup =
                     queryExecutor.submit(() -> catalog.getDbNullable(db.getFullName()));
             Assertions.assertTrue(valueObserved.await(3L, TimeUnit.SECONDS));
             catalog.unregisterDatabase(db.getFullName());
@@ -825,11 +825,11 @@ public class ExternalCatalogTest extends TestWithFeService {
         try {
             IncrementalUpdateCatalog catalog = new IncrementalUpdateCatalog();
             catalog.setInitializedForTest(true);
-            ExternalDatabase<? extends ExternalTable> db = catalog.getDbNullable("db_by_id");
+            ExternalDatabase db = catalog.getDbNullable("db_by_id");
             Assertions.assertNotNull(db);
 
-            FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> objectEntry =
-                    new FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>>(
+            FeMetaCacheEntry<String, ExternalDatabase> objectEntry =
+                    new FeMetaCacheEntry<String, ExternalDatabase>(
                             "database_skip_lock_when_mapped",
                             ignored -> db,
                             CacheSpec.of(true, CacheSpec.CACHE_NO_TTL, 10L),
@@ -837,7 +837,7 @@ public class ExternalCatalogTest extends TestWithFeService {
                             false) {
                         @Override
                         protected void beforeCurrentValueActionForTest(
-                                String key, ExternalDatabase<? extends ExternalTable> value) {
+                                String key, ExternalDatabase value) {
                             actionInvocations.incrementAndGet();
                         }
                     };
@@ -846,13 +846,13 @@ public class ExternalCatalogTest extends TestWithFeService {
             catalog.clearDatabaseIdNamesForTest();
 
             // First lookup: id->name is empty, so the action runs (takes the publication lock) and writes the mapping.
-            ExternalDatabase<? extends ExternalTable> first = catalog.getDbNullable(db.getFullName());
+            ExternalDatabase first = catalog.getDbNullable(db.getFullName());
             Assertions.assertSame(db, first);
             Assertions.assertEquals(1, actionInvocations.get());
             Assertions.assertEquals(db.getFullName(), catalog.getCachedDatabaseNameByIdForTest(db.getId()));
 
             // Second lookup: id->name is already consistent, so the action is skipped (no publication lock).
-            ExternalDatabase<? extends ExternalTable> second = catalog.getDbNullable(db.getFullName());
+            ExternalDatabase second = catalog.getDbNullable(db.getFullName());
             Assertions.assertSame(db, second);
             Assertions.assertEquals(1, actionInvocations.get());
             Assertions.assertEquals(db.getFullName(), catalog.getCachedDatabaseNameByIdForTest(db.getId()));
@@ -870,10 +870,10 @@ public class ExternalCatalogTest extends TestWithFeService {
         try {
             IncrementalUpdateCatalog catalog = new IncrementalUpdateCatalog();
             catalog.setInitializedForTest(true);
-            ExternalDatabase<? extends ExternalTable> db = catalog.getDbNullable("db_by_id");
+            ExternalDatabase db = catalog.getDbNullable("db_by_id");
             Assertions.assertNotNull(db);
 
-            FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> objectEntry = new FeMetaCacheEntry<>(
+            FeMetaCacheEntry<String, ExternalDatabase> objectEntry = new FeMetaCacheEntry<>(
                     "database_miss_load_race",
                     ignored -> {
                         loaderStarted.countDown();
@@ -886,7 +886,7 @@ public class ExternalCatalogTest extends TestWithFeService {
             catalog.setDatabasesEntryForTest(objectEntry);
             catalog.clearDatabaseIdNamesForTest();
 
-            Future<ExternalDatabase<? extends ExternalTable>> lookup =
+            Future<ExternalDatabase> lookup =
                     queryExecutor.submit(() -> catalog.getDbNullable(db.getFullName()));
             Assertions.assertTrue(loaderStarted.await(3L, TimeUnit.SECONDS));
             catalog.unregisterDatabase(db.getFullName());
@@ -914,11 +914,11 @@ public class ExternalCatalogTest extends TestWithFeService {
         try {
             IncrementalUpdateCatalog catalog = new IncrementalUpdateCatalog();
             catalog.setInitializedForTest(true);
-            ExternalDatabase<? extends ExternalTable> db = catalog.getDbNullable("db_by_id");
+            ExternalDatabase db = catalog.getDbNullable("db_by_id");
             Assertions.assertNotNull(db);
 
-            FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> objectEntry =
-                    new FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>>(
+            FeMetaCacheEntry<String, ExternalDatabase> objectEntry =
+                    new FeMetaCacheEntry<String, ExternalDatabase>(
                             "database_cold_publication",
                             ignored -> {
                                 loaderStarted.countDown();
@@ -931,17 +931,17 @@ public class ExternalCatalogTest extends TestWithFeService {
                             FeMetaCacheEntry.singleKeyStripeCount()) {
                         @Override
                         protected void beforeCurrentValueActionForTest(
-                                String key, ExternalDatabase<? extends ExternalTable> value) {
+                                String key, ExternalDatabase value) {
                             publicationReady.countDown();
                         }
                     };
             catalog.setDatabasesEntryForTest(objectEntry);
             catalog.clearDatabaseIdNamesForTest();
 
-            Future<ExternalDatabase<? extends ExternalTable>> lookup =
+            Future<ExternalDatabase> lookup =
                     workers.submit(() -> catalog.getDbNullable(db.getFullName()));
             Assertions.assertTrue(loaderStarted.await(3L, TimeUnit.SECONDS));
-            Future<ExternalDatabase<? extends ExternalTable>> blocker =
+            Future<ExternalDatabase> blocker =
                     workers.submit(() -> objectEntry.compute("blocker", (key, value) -> {
                         stripeHeld.countDown();
                         awaitLatch(releaseStripe);
@@ -975,10 +975,10 @@ public class ExternalCatalogTest extends TestWithFeService {
         try {
             IncrementalUpdateCatalog catalog = new IncrementalUpdateCatalog();
             catalog.setInitializedForTest(true);
-            ExternalDatabase<? extends ExternalTable> db = catalog.getDbNullable("db_by_id");
+            ExternalDatabase db = catalog.getDbNullable("db_by_id");
             Assertions.assertNotNull(db);
 
-            FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> objectEntry = new FeMetaCacheEntry<>(
+            FeMetaCacheEntry<String, ExternalDatabase> objectEntry = new FeMetaCacheEntry<>(
                     "database_unrelated_invalidation_race",
                     ignored -> {
                         loaderStarted.countDown();
@@ -992,7 +992,7 @@ public class ExternalCatalogTest extends TestWithFeService {
             catalog.setDatabasesEntryForTest(objectEntry);
             catalog.clearDatabaseIdNamesForTest();
 
-            Future<ExternalDatabase<? extends ExternalTable>> lookup =
+            Future<ExternalDatabase> lookup =
                     queryExecutor.submit(() -> catalog.getDbNullable(db.getFullName()));
             Assertions.assertTrue(loaderStarted.await(3L, TimeUnit.SECONDS));
             objectEntry.invalidateKey("unrelated_database");
@@ -1023,7 +1023,7 @@ public class ExternalCatalogTest extends TestWithFeService {
 
         Assertions.assertNull(catalog.getCachedDatabaseForTest("db_by_id"));
 
-        ExternalDatabase<? extends ExternalTable> loadedDb = catalog.getDbNullable(dbId);
+        ExternalDatabase loadedDb = catalog.getDbNullable(dbId);
 
         Assertions.assertNotNull(loadedDb);
         Assertions.assertEquals(dbId, loadedDb.getId());
@@ -1038,7 +1038,7 @@ public class ExternalCatalogTest extends TestWithFeService {
             IncrementalUpdateCatalog catalog = new IncrementalUpdateCatalog();
             catalog.setInitializedForTest(true);
 
-            ExternalDatabase<? extends ExternalTable> db = catalog.getDbNullable("db_by_id");
+            ExternalDatabase db = catalog.getDbNullable("db_by_id");
 
             Assertions.assertNotNull(db);
             Assertions.assertNull(catalog.getCachedDatabaseForTest("db_by_id"));
@@ -1061,10 +1061,10 @@ public class ExternalCatalogTest extends TestWithFeService {
             Config.external_cache_expire_time_seconds_after_access = 0L;
             IncrementalUpdateCatalog catalog = new IncrementalUpdateCatalog();
             catalog.setInitializedForTest(true);
-            ExternalDatabase<? extends ExternalTable> db = catalog.getDbNullable("db_by_id");
+            ExternalDatabase db = catalog.getDbNullable("db_by_id");
             Assertions.assertNotNull(db);
 
-            FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> disabledEntry = new FeMetaCacheEntry<>(
+            FeMetaCacheEntry<String, ExternalDatabase> disabledEntry = new FeMetaCacheEntry<>(
                     "database_disabled_lookup_race",
                     ignored -> {
                         loaderStarted.countDown();
@@ -1077,7 +1077,7 @@ public class ExternalCatalogTest extends TestWithFeService {
             catalog.setDatabasesEntryForTest(disabledEntry);
             catalog.clearDatabaseIdNamesForTest();
 
-            Future<ExternalDatabase<? extends ExternalTable>> lookup =
+            Future<ExternalDatabase> lookup =
                     queryExecutor.submit(() -> catalog.getDbNullable(db.getFullName()));
             Assertions.assertTrue(loaderStarted.await(3L, TimeUnit.SECONDS));
             catalog.unregisterDatabase(db.getFullName());
@@ -1131,7 +1131,7 @@ public class ExternalCatalogTest extends TestWithFeService {
     public void testIncrementalDatabaseRegisterRejectsConflictingIdMapping() {
         IncrementalUpdateCatalog catalog = new IncrementalUpdateCatalog();
         catalog.setInitializedForTest(true);
-        ExternalDatabase<? extends ExternalTable> existingDb = catalog.getDbNullable("db_by_id");
+        ExternalDatabase existingDb = catalog.getDbNullable("db_by_id");
         Assertions.assertNotNull(existingDb);
         NameCacheValue namesBefore = catalog.getCachedDatabaseNamesForTest();
         Assertions.assertNotNull(namesBefore);
@@ -1190,7 +1190,7 @@ public class ExternalCatalogTest extends TestWithFeService {
         restored.setInitializedForTest(true);
 
         Assertions.assertTrue(restored.getDbNameForReplay(legacyId).isEmpty());
-        ExternalDatabase<? extends ExternalTable> loadedDb = restored.getDbNullable("db_by_id");
+        ExternalDatabase loadedDb = restored.getDbNullable("db_by_id");
         long canonicalId = Util.genIdByName(restored.getName(), "db_by_id");
         Assertions.assertNotNull(loadedDb);
         Assertions.assertEquals(canonicalId, loadedDb.getId());
@@ -1274,7 +1274,7 @@ public class ExternalCatalogTest extends TestWithFeService {
         db.setInitializedForTest(true);
 
         long tableId = Util.genIdByName(catalog.getName(), db.getFullName(), "tbl1");
-        TestExternalTable oldTable = db.buildTableForInit("tbl1", "tbl1", tableId, catalog, db, false);
+        ExternalTable oldTable = db.buildTableForInit("tbl1", "tbl1", tableId, catalog, db, false);
         oldTable.setUpdateTime(1L);
         db.addTableForTest(oldTable);
 
@@ -1301,7 +1301,7 @@ public class ExternalCatalogTest extends TestWithFeService {
                         rowCountCache.getCachedRowCountIfPresent(catalog.getId(), db.getId(), tableId));
             }
 
-            TestExternalTable eventTable = db.getCachedTableForTest("tbl1");
+            ExternalTable eventTable = db.getCachedTableForTest("tbl1");
             Assertions.assertNotNull(eventTable);
             Assertions.assertNotSame(oldTable, eventTable);
             Assertions.assertEquals(123L, eventTable.getUpdateTime());
@@ -1630,7 +1630,7 @@ public class ExternalCatalogTest extends TestWithFeService {
             NameMissCatalog catalog = new NameMissCatalog(1);
             catalog.setInitializedForTest(true);
 
-            ExternalDatabase<? extends ExternalTable> db = catalog.getDbNullable("mixeddb");
+            ExternalDatabase db = catalog.getDbNullable("mixeddb");
 
             Assertions.assertNotNull(db);
             Assertions.assertEquals("mixeddb", db.getFullName());
@@ -1864,7 +1864,7 @@ public class ExternalCatalogTest extends TestWithFeService {
         }
 
         void setDatabasesEntryForTest(
-                FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> databasesEntry) {
+                FeMetaCacheEntry<String, ExternalDatabase> databasesEntry) {
             databases = databasesEntry;
         }
 
@@ -1876,7 +1876,7 @@ public class ExternalCatalogTest extends TestWithFeService {
             return databaseNames == null ? null : databaseNames.getIfPresent("");
         }
 
-        ExternalDatabase<? extends ExternalTable> getCachedDatabaseForTest(String localDbName) {
+        ExternalDatabase getCachedDatabaseForTest(String localDbName) {
             return databases == null ? null : databases.getIfPresent(localDbName);
         }
 
@@ -1885,7 +1885,7 @@ public class ExternalCatalogTest extends TestWithFeService {
         }
 
         @Override
-        protected ExternalDatabase<? extends ExternalTable> buildDbForInit(String remoteDbName, String localDbName,
+        protected ExternalDatabase buildDbForInit(String remoteDbName, String localDbName,
                 long dbId, InitCatalogLog.Type logType, boolean checkExists) {
             buildDatabaseCallCount.incrementAndGet();
             return super.buildDbForInit(remoteDbName, localDbName, dbId, logType, checkExists);
@@ -1923,7 +1923,7 @@ public class ExternalCatalogTest extends TestWithFeService {
         }
 
         @Override
-        public ExternalDatabase<? extends ExternalTable> getDbNullable(String dbName) {
+        public ExternalDatabase getDbNullable(String dbName) {
             return database != null && database.getFullName().equalsIgnoreCase(dbName) ? database : null;
         }
 
@@ -2030,7 +2030,7 @@ public class ExternalCatalogTest extends TestWithFeService {
             return databaseNames == null ? null : databaseNames.getIfPresent("");
         }
 
-        ExternalDatabase<? extends ExternalTable> getCachedDatabaseForTest(String localDbName) {
+        ExternalDatabase getCachedDatabaseForTest(String localDbName) {
             return databases == null ? null : databases.getIfPresent(localDbName);
         }
 

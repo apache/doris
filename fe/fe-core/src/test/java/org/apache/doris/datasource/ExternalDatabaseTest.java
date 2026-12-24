@@ -73,7 +73,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
             NameMissTableCatalog catalog = new NameMissTableCatalog(0);
             InspectableDatabase db = new InspectableDatabase(catalog, 200L, "db1", "db1");
             db.setInitializedForTest(true);
-            TestExternalTable oldTable = db.getTableNullable("Foo");
+            ExternalTable oldTable = db.getTableNullable("Foo");
             Assertions.assertNotNull(oldTable);
 
             NameMissTableCatalogProvider.MOCKED_META.get("db1").remove("Foo");
@@ -95,7 +95,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
             CaseInsensitiveCatalog catalog = new CaseInsensitiveCatalog();
             InspectableDatabase db = new InspectableDatabase(catalog, 210L, "db_ci", "db_ci");
             db.setInitializedForTest(true);
-            TestExternalTable oldTable = db.getTableNullable("Dest");
+            ExternalTable oldTable = db.getTableNullable("Dest");
             Assertions.assertNotNull(oldTable);
 
             NameMissTableCatalogProvider.MOCKED_META.get("db_ci").remove("Dest");
@@ -162,7 +162,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
             InspectableDatabase db = new InspectableDatabase(catalog, 220L, "db_ci", "db_ci");
             db.setInitializedForTest(true);
 
-            TestExternalTable table = db.getTableNullable("foo");
+            ExternalTable table = db.getTableNullable("foo");
             Assertions.assertNotNull(table);
             Assertions.assertTrue(db.getCachedTableNamesForTest().containsLocalName("Foo"));
             Assertions.assertSame(table, db.getCachedTableForTest("Foo"));
@@ -187,7 +187,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
             InspectableDatabase db = new InspectableDatabase(catalog, 225L, "db1", "db1");
             db.setInitializedForTest(true);
 
-            TestExternalTable table = db.getTableNullable("MIXEDTBL");
+            ExternalTable table = db.getTableNullable("MIXEDTBL");
             Assertions.assertNotNull(table);
             Assertions.assertEquals("mixedtbl", table.getName());
             Assertions.assertEquals("MixedTbl", table.getRemoteName());
@@ -276,18 +276,18 @@ public class ExternalDatabaseTest extends TestWithFeService {
             InspectableCatalog catalog = new InspectableCatalog();
             InspectableDatabase db = new InspectableDatabase(catalog, 240L, "db1", "db1");
             db.setInitializedForTest(true);
-            TestExternalTable table = db.getTableNullable("tbl_base");
+            ExternalTable table = db.getTableNullable("tbl_base");
             Assertions.assertNotNull(table);
 
-            FeMetaCacheEntry<String, TestExternalTable> objectEntry =
-                    new FeMetaCacheEntry<String, TestExternalTable>(
+            FeMetaCacheEntry<String, ExternalTable> objectEntry =
+                    new FeMetaCacheEntry<String, ExternalTable>(
                             "table_hot_lookup_race",
                             ignored -> table,
                             CacheSpec.of(true, CacheSpec.CACHE_NO_TTL, 10L),
                             refreshExecutor,
                             false) {
                         @Override
-                        protected void beforeCurrentValueActionForTest(String key, TestExternalTable value) {
+                        protected void beforeCurrentValueActionForTest(String key, ExternalTable value) {
                             valueObserved.countDown();
                             awaitLatch(releaseAction);
                         }
@@ -296,7 +296,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
             setTablesEntryForTest(db, objectEntry);
             extractTableIdNameIndex(db).clear();
 
-            Future<TestExternalTable> lookup = queryExecutor.submit(() -> db.getTableNullable(table.getName()));
+            Future<ExternalTable> lookup = queryExecutor.submit(() -> db.getTableNullable(table.getName()));
             Assertions.assertTrue(valueObserved.await(3L, TimeUnit.SECONDS));
             db.unregisterTable(table.getName());
             releaseAction.countDown();
@@ -321,11 +321,11 @@ public class ExternalDatabaseTest extends TestWithFeService {
             InspectableCatalog catalog = new InspectableCatalog();
             InspectableDatabase db = new InspectableDatabase(catalog, 245L, "db1", "db1");
             db.setInitializedForTest(true);
-            TestExternalTable oldTable = db.getTableNullable("tbl_base");
+            ExternalTable oldTable = db.getTableNullable("tbl_base");
             Assertions.assertNotNull(oldTable);
 
-            FeMetaCacheEntry<String, TestExternalTable> objectEntry =
-                    new FeMetaCacheEntry<String, TestExternalTable>(
+            FeMetaCacheEntry<String, ExternalTable> objectEntry =
+                    new FeMetaCacheEntry<String, ExternalTable>(
                             "numeric_lookup_refresh_race",
                             ignored -> new TestExternalTable(oldTable.getId(), oldTable.getName(),
                                     oldTable.getRemoteName(), catalog, db),
@@ -333,16 +333,16 @@ public class ExternalDatabaseTest extends TestWithFeService {
                             refreshExecutor,
                             false) {
                         @Override
-                        public TestExternalTable get(String key) {
+                        public ExternalTable get(String key) {
                             nameCaptured.countDown();
                             awaitLatch(releaseLookup);
                             return super.get(key);
                         }
 
                         @Override
-                        public TestExternalTable getAndRunIfCurrent(String key,
-                                BiPredicate<String, TestExternalTable> actionRequired,
-                                BiConsumer<String, TestExternalTable> currentValueAction) {
+                        public ExternalTable getAndRunIfCurrent(String key,
+                                BiPredicate<String, ExternalTable> actionRequired,
+                                BiConsumer<String, ExternalTable> currentValueAction) {
                             nameCaptured.countDown();
                             awaitLatch(releaseLookup);
                             return super.getAndRunIfCurrent(key, actionRequired, currentValueAction);
@@ -350,12 +350,12 @@ public class ExternalDatabaseTest extends TestWithFeService {
                     };
             setTablesEntryForTest(db, objectEntry);
 
-            Future<TestExternalTable> lookup = queryExecutor.submit(() -> db.getTableNullable(oldTable.getId()));
+            Future<ExternalTable> lookup = queryExecutor.submit(() -> db.getTableNullable(oldTable.getId()));
             Assertions.assertTrue(nameCaptured.await(3L, TimeUnit.SECONDS));
             db.invalidateTableLookup(oldTable.getName());
             releaseLookup.countDown();
 
-            TestExternalTable replacement = lookup.get(3L, TimeUnit.SECONDS);
+            ExternalTable replacement = lookup.get(3L, TimeUnit.SECONDS);
             Assertions.assertNotNull(replacement);
             Assertions.assertNotSame(oldTable, replacement);
             Assertions.assertSame(replacement, objectEntry.getIfPresent(oldTable.getName()));
@@ -375,18 +375,18 @@ public class ExternalDatabaseTest extends TestWithFeService {
             InspectableCatalog catalog = new InspectableCatalog();
             InspectableDatabase db = new InspectableDatabase(catalog, 242L, "db1", "db1");
             db.setInitializedForTest(true);
-            TestExternalTable table = db.getTableNullable("tbl_base");
+            ExternalTable table = db.getTableNullable("tbl_base");
             Assertions.assertNotNull(table);
 
-            FeMetaCacheEntry<String, TestExternalTable> objectEntry =
-                    new FeMetaCacheEntry<String, TestExternalTable>(
+            FeMetaCacheEntry<String, ExternalTable> objectEntry =
+                    new FeMetaCacheEntry<String, ExternalTable>(
                             "table_skip_lock_when_mapped",
                             ignored -> table,
                             CacheSpec.of(true, CacheSpec.CACHE_NO_TTL, 10L),
                             refreshExecutor,
                             false) {
                         @Override
-                        protected void beforeCurrentValueActionForTest(String key, TestExternalTable value) {
+                        protected void beforeCurrentValueActionForTest(String key, ExternalTable value) {
                             actionInvocations.incrementAndGet();
                         }
                     };
@@ -395,13 +395,13 @@ public class ExternalDatabaseTest extends TestWithFeService {
             extractTableIdNameIndex(db).clear();
 
             // First lookup: id->name is empty, so the action runs (takes the publication lock) and writes the mapping.
-            TestExternalTable first = db.getTableNullable(table.getName());
+            ExternalTable first = db.getTableNullable(table.getName());
             Assertions.assertSame(table, first);
             Assertions.assertEquals(1, actionInvocations.get());
             Assertions.assertEquals(table.getName(), db.getCachedTableNameByIdForTest(table.getId()));
 
             // Second lookup: id->name is already consistent, so the action is skipped (no publication lock).
-            TestExternalTable second = db.getTableNullable(table.getName());
+            ExternalTable second = db.getTableNullable(table.getName());
             Assertions.assertSame(table, second);
             Assertions.assertEquals(1, actionInvocations.get());
             Assertions.assertEquals(table.getName(), db.getCachedTableNameByIdForTest(table.getId()));
@@ -420,10 +420,10 @@ public class ExternalDatabaseTest extends TestWithFeService {
             InspectableCatalog catalog = new InspectableCatalog();
             InspectableDatabase db = new InspectableDatabase(catalog, 241L, "db1", "db1");
             db.setInitializedForTest(true);
-            TestExternalTable table = db.getTableNullable("tbl_base");
+            ExternalTable table = db.getTableNullable("tbl_base");
             Assertions.assertNotNull(table);
 
-            FeMetaCacheEntry<String, TestExternalTable> objectEntry = new FeMetaCacheEntry<>(
+            FeMetaCacheEntry<String, ExternalTable> objectEntry = new FeMetaCacheEntry<>(
                     "table_miss_load_race",
                     ignored -> {
                         loaderStarted.countDown();
@@ -436,7 +436,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
             setTablesEntryForTest(db, objectEntry);
             extractTableIdNameIndex(db).clear();
 
-            Future<TestExternalTable> lookup = queryExecutor.submit(() -> db.getTableNullable(table.getName()));
+            Future<ExternalTable> lookup = queryExecutor.submit(() -> db.getTableNullable(table.getName()));
             Assertions.assertTrue(loaderStarted.await(3L, TimeUnit.SECONDS));
             db.unregisterTable(table.getName());
             releaseLoader.countDown();
@@ -464,11 +464,11 @@ public class ExternalDatabaseTest extends TestWithFeService {
             InspectableCatalog catalog = new InspectableCatalog();
             InspectableDatabase db = new InspectableDatabase(catalog, 244L, "db1", "db1");
             db.setInitializedForTest(true);
-            TestExternalTable table = db.getTableNullable("tbl_base");
+            ExternalTable table = db.getTableNullable("tbl_base");
             Assertions.assertNotNull(table);
 
-            FeMetaCacheEntry<String, TestExternalTable> objectEntry =
-                    new FeMetaCacheEntry<String, TestExternalTable>(
+            FeMetaCacheEntry<String, ExternalTable> objectEntry =
+                    new FeMetaCacheEntry<String, ExternalTable>(
                             "table_cold_publication",
                             ignored -> {
                                 loaderStarted.countDown();
@@ -480,16 +480,16 @@ public class ExternalDatabaseTest extends TestWithFeService {
                             false,
                             FeMetaCacheEntry.singleKeyStripeCount()) {
                         @Override
-                        protected void beforeCurrentValueActionForTest(String key, TestExternalTable value) {
+                        protected void beforeCurrentValueActionForTest(String key, ExternalTable value) {
                             publicationReady.countDown();
                         }
                     };
             setTablesEntryForTest(db, objectEntry);
             extractTableIdNameIndex(db).clear();
 
-            Future<TestExternalTable> lookup = workers.submit(() -> db.getTableNullable(table.getName()));
+            Future<ExternalTable> lookup = workers.submit(() -> db.getTableNullable(table.getName()));
             Assertions.assertTrue(loaderStarted.await(3L, TimeUnit.SECONDS));
-            Future<TestExternalTable> blocker = workers.submit(() -> objectEntry.compute("blocker", (key, value) -> {
+            Future<ExternalTable> blocker = workers.submit(() -> objectEntry.compute("blocker", (key, value) -> {
                 stripeHeld.countDown();
                 awaitLatch(releaseStripe);
                 return table;
@@ -523,10 +523,10 @@ public class ExternalDatabaseTest extends TestWithFeService {
             InspectableCatalog catalog = new InspectableCatalog();
             InspectableDatabase db = new InspectableDatabase(catalog, 243L, "db1", "db1");
             db.setInitializedForTest(true);
-            TestExternalTable table = db.getTableNullable("tbl_base");
+            ExternalTable table = db.getTableNullable("tbl_base");
             Assertions.assertNotNull(table);
 
-            FeMetaCacheEntry<String, TestExternalTable> objectEntry = new FeMetaCacheEntry<>(
+            FeMetaCacheEntry<String, ExternalTable> objectEntry = new FeMetaCacheEntry<>(
                     "table_unrelated_invalidation_race",
                     ignored -> {
                         loaderStarted.countDown();
@@ -540,7 +540,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
             setTablesEntryForTest(db, objectEntry);
             extractTableIdNameIndex(db).clear();
 
-            Future<TestExternalTable> lookup = queryExecutor.submit(() -> db.getTableNullable(table.getName()));
+            Future<ExternalTable> lookup = queryExecutor.submit(() -> db.getTableNullable(table.getName()));
             Assertions.assertTrue(loaderStarted.await(3L, TimeUnit.SECONDS));
             objectEntry.invalidateKey("unrelated_table");
             releaseLoader.countDown();
@@ -563,7 +563,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
         db.setInitializedForTest(true);
 
         // Loading through the normal object path should backfill the ID map with the actual table id.
-        TestExternalTable table = db.getTableNullable("tbl_base");
+        ExternalTable table = db.getTableNullable("tbl_base");
 
         Assertions.assertNotNull(table);
         Assertions.assertEquals("tbl_base", db.getCachedTableNameByIdForTest(table.getId()));
@@ -578,7 +578,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
             InspectableDatabase db = new InspectableDatabase(catalog, 310L, "db1", "db1");
             db.setInitializedForTest(true);
 
-            TestExternalTable table = db.getTableNullable("tbl_base");
+            ExternalTable table = db.getTableNullable("tbl_base");
 
             Assertions.assertNotNull(table);
             Assertions.assertNull(db.getCachedTableForTest("tbl_base"));
@@ -602,10 +602,10 @@ public class ExternalDatabaseTest extends TestWithFeService {
             InspectableCatalog catalog = new InspectableCatalog();
             InspectableDatabase db = new InspectableDatabase(catalog, 311L, "db1", "db1");
             db.setInitializedForTest(true);
-            TestExternalTable table = db.getTableNullable("tbl_base");
+            ExternalTable table = db.getTableNullable("tbl_base");
             Assertions.assertNotNull(table);
 
-            FeMetaCacheEntry<String, TestExternalTable> disabledEntry = new FeMetaCacheEntry<>(
+            FeMetaCacheEntry<String, ExternalTable> disabledEntry = new FeMetaCacheEntry<>(
                     "table_disabled_lookup_race",
                     ignored -> {
                         loaderStarted.countDown();
@@ -618,7 +618,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
             setTablesEntryForTest(db, disabledEntry);
             extractTableIdNameIndex(db).clear();
 
-            Future<TestExternalTable> lookup = queryExecutor.submit(() -> db.getTableNullable(table.getName()));
+            Future<ExternalTable> lookup = queryExecutor.submit(() -> db.getTableNullable(table.getName()));
             Assertions.assertTrue(loaderStarted.await(3L, TimeUnit.SECONDS));
             db.unregisterTable(table.getName());
             releaseLoader.countDown();
@@ -649,7 +649,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
 
         Assertions.assertNull(db.getCachedTableForTest("tbl_base"));
 
-        TestExternalTable table = db.getTableNullable(tableId);
+        ExternalTable table = db.getTableNullable(tableId);
 
         Assertions.assertNotNull(table);
         Assertions.assertEquals(tableId, table.getId());
@@ -677,7 +677,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
         restored.setInitializedForTest(true);
 
         Assertions.assertTrue(restored.getTableNameForReplay(legacyId).isEmpty());
-        TestExternalTable loadedTable = restored.getTableNullable("tbl_base");
+        ExternalTable loadedTable = restored.getTableNullable("tbl_base");
         long canonicalId = Util.genIdByName(catalog.getName(), restored.getFullName(), "tbl_base");
         Assertions.assertNotNull(loadedTable);
         Assertions.assertEquals(canonicalId, loadedTable.getId());
@@ -820,8 +820,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
             InspectableDatabase db = new InspectableDatabase(catalog, 550L, "db1", "db1");
             db.setInitializedForTest(true);
 
-            String localTableName = ((ExternalDatabase<?>) db)
-                    .canonicalLocalTableNameFromRemote("RemoteTable");
+            String localTableName = db.canonicalLocalTableNameFromRemote("RemoteTable");
             Assertions.assertEquals("local_RemoteTable", localTableName);
             Assertions.assertTrue(db.getTableNamesWithLock().contains(localTableName));
 
@@ -1134,14 +1133,14 @@ public class ExternalDatabaseTest extends TestWithFeService {
         }
     }
 
-    private FeMetaCacheEntry<String, TestExternalTable> extractTablesEntry(InspectableDatabase db) throws Exception {
+    private FeMetaCacheEntry<String, ExternalTable> extractTablesEntry(InspectableDatabase db) throws Exception {
         Field tablesField = ExternalDatabase.class.getDeclaredField("tables");
         tablesField.setAccessible(true);
-        return (FeMetaCacheEntry<String, TestExternalTable>) tablesField.get(db);
+        return (FeMetaCacheEntry<String, ExternalTable>) tablesField.get(db);
     }
 
     private void setTablesEntryForTest(InspectableDatabase db,
-            FeMetaCacheEntry<String, TestExternalTable> tablesEntry) throws Exception {
+            FeMetaCacheEntry<String, ExternalTable> tablesEntry) throws Exception {
         Field tablesField = ExternalDatabase.class.getDeclaredField("tables");
         tablesField.setAccessible(true);
         tablesField.set(db, tablesEntry);
@@ -1299,7 +1298,7 @@ public class ExternalDatabaseTest extends TestWithFeService {
         }
 
         // Expose the protected migration helper so the test can assert the names/object/id publication contract.
-        void forceUpdateTableCache(TestExternalTable table) {
+        void forceUpdateTableCache(ExternalTable table) {
             updateTableCache(table, table.getRemoteName(), table.getName(), true);
         }
 

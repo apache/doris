@@ -89,7 +89,7 @@ public class PluginMetadataTableValuedFunctionTest {
     private ConnectorSession session;
     /** The scope of each session the master FE built to read rows, in order. */
     private final List<ConnectorStatementScopeImpl> rowScopes = new ArrayList<>();
-    private ExternalDatabase<?> database;
+    private ExternalDatabase database;
     private PluginDrivenExternalTable table;
     private ConnectorTableHandle tableHandle;
 
@@ -274,7 +274,7 @@ public class PluginMetadataTableValuedFunctionTest {
         assertSystemTableRejected(Mockito.mock(ExternalMysqlDatabase.class), "mysql", "user");
     }
 
-    private void assertSystemTableRejected(ExternalDatabase<?> systemDb, String dbName, String tableName)
+    private void assertSystemTableRejected(ExternalDatabase systemDb, String dbName, String tableName)
             throws AnalysisException {
         UserIdentity reader = UserIdentity.createAnalyzedUserIdentWithIp("reader", "%");
         Mockito.when(accessManager.checkTblPriv(ConnectContext.get(), "ctl", dbName, tableName, PrivPredicate.SHOW))

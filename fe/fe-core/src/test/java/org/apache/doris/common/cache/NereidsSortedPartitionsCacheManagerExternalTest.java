@@ -249,7 +249,7 @@ public class NereidsSortedPartitionsCacheManagerExternalTest {
         // have, and several of these real bodies dereference fields this field-less mock never set.
         PluginDrivenMvccExternalTable table =
                 Mockito.mock(PluginDrivenMvccExternalTable.class, Mockito.CALLS_REAL_METHODS);
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         CatalogIf<?> catalog = Mockito.mock(CatalogIf.class);
         Mockito.doReturn(TBL).when(table).getName();
         Mockito.doReturn(database).when(table).getDatabase();
@@ -315,7 +315,7 @@ public class NereidsSortedPartitionsCacheManagerExternalTest {
     private static PluginDrivenMvccExternalTable newRealWiringTable() {
         PluginDrivenMvccExternalTable table =
                 Mockito.mock(PluginDrivenMvccExternalTable.class, Mockito.CALLS_REAL_METHODS);
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         CatalogIf<?> catalog = Mockito.mock(CatalogIf.class);
         Mockito.doReturn(TBL).when(table).getName();
         Mockito.doReturn(database).when(table).getDatabase();

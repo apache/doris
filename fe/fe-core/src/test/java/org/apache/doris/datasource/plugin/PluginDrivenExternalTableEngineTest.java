@@ -250,7 +250,7 @@ public class PluginDrivenExternalTableEngineTest {
         TestablePluginCatalog catalog = new TestablePluginCatalog("max_compute", meta);
 
         // Local names differ from remote names, so a regression that passes local names is caught.
-        ExternalDatabase<PluginDrivenExternalTable> db = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         Mockito.when(db.getFullName()).thenReturn("mydb");
         Mockito.when(db.getRemoteName()).thenReturn("REMOTE_DB");
 
@@ -332,7 +332,7 @@ public class PluginDrivenExternalTableEngineTest {
 
     private PluginDrivenExternalTable createTableWithCatalogType(String catalogType, Connector connector) {
         TestablePluginCatalog catalog = new TestablePluginCatalog(catalogType, connector);
-        ExternalDatabase<PluginDrivenExternalTable> db = mockExternalDatabase();
+        ExternalDatabase db = mockExternalDatabase();
         Mockito.when(db.getFullName()).thenReturn("test_db");
         Mockito.when(db.getRemoteName()).thenReturn("test_db");
 
@@ -372,8 +372,7 @@ public class PluginDrivenExternalTableEngineTest {
         return connector;
     }
 
-    @SuppressWarnings("unchecked")
-    private ExternalDatabase<PluginDrivenExternalTable> mockExternalDatabase() {
+    private ExternalDatabase mockExternalDatabase() {
         return Mockito.mock(ExternalDatabase.class);
     }
 

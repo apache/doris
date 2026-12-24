@@ -70,7 +70,7 @@ public class ShowPartitionsCommandPluginDrivenTest {
         ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
 
         PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
-        ExternalDatabase<?> db = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
 
         // Resolution chain: catalog.getDbOrAnalysisException(db).getTableOrAnalysisException(t) -> table.
@@ -119,7 +119,7 @@ public class ShowPartitionsCommandPluginDrivenTest {
         ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
 
         PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
-        ExternalDatabase<?> db = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         // The typed table supplies both the guarded read and the partition columns for the rich result.
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.getPartitionColumns()).thenReturn(Arrays.asList(

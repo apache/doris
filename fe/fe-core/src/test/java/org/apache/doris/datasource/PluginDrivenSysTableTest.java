@@ -69,7 +69,7 @@ public class PluginDrivenSysTableTest {
         Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
         ConnectorTableHandle baseHandle = Mockito.mock(ConnectorTableHandle.class);
         TestablePluginCatalog catalog = new TestablePluginCatalog("paimon", metadata, session);
-        ExternalDatabase<PluginDrivenExternalTable> db = mockDb("REMOTE_DB");
+        ExternalDatabase db = mockDb("REMOTE_DB");
         Mockito.when(metadata.getTableHandle(session, "REMOTE_DB", "REMOTE_TBL"))
                 .thenReturn(Optional.of(baseHandle));
         Mockito.when(metadata.listSupportedSysTables(session, baseHandle))
@@ -218,7 +218,7 @@ public class PluginDrivenSysTableTest {
         ConnectorTableHandle baseHandle = Mockito.mock(ConnectorTableHandle.class);
         ConnectorTableHandle sysHandle = Mockito.mock(ConnectorTableHandle.class);
         TestablePluginCatalog catalog = new TestablePluginCatalog("paimon", metadata, session);
-        ExternalDatabase<PluginDrivenExternalTable> db = mockDb("REMOTE_DB");
+        ExternalDatabase db = mockDb("REMOTE_DB");
 
         // Base handle resolved from the SOURCE remote name (not the "$"-suffixed sys remote name).
         Mockito.when(metadata.getTableHandle(session, "REMOTE_DB", "REMOTE_TBL"))
@@ -394,7 +394,7 @@ public class PluginDrivenSysTableTest {
 
     /** Table that drives the real getSupportedSysTables()/initSchema(); does not stub the schema cache. */
     private static PluginDrivenExternalTable bareTable(PluginDrivenExternalCatalog catalog,
-            ExternalDatabase<PluginDrivenExternalTable> db, String remoteName) {
+            ExternalDatabase db, String remoteName) {
         return new PluginDrivenExternalTable(1L, "tbl", remoteName, catalog, db) {
             @Override
             protected synchronized void makeSureInitialized() {
@@ -403,9 +403,8 @@ public class PluginDrivenSysTableTest {
         };
     }
 
-    @SuppressWarnings("unchecked")
-    private static ExternalDatabase<PluginDrivenExternalTable> mockDb(String remoteName) {
-        ExternalDatabase<PluginDrivenExternalTable> db = Mockito.mock(ExternalDatabase.class);
+    private static ExternalDatabase mockDb(String remoteName) {
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         Mockito.when(db.getRemoteName()).thenReturn(remoteName);
         return db;
     }

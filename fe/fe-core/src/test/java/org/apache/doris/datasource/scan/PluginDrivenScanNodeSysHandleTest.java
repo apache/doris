@@ -79,7 +79,7 @@ public class PluginDrivenScanNodeSysHandleTest {
         ConnectorTableHandle sysHandle = Mockito.mock(ConnectorTableHandle.class);
 
         TestablePluginCatalog catalog = new TestablePluginCatalog("paimon", metadata, session);
-        ExternalDatabase<PluginDrivenExternalTable> db = mockDb("local_db", "REMOTE_DB");
+        ExternalDatabase db = mockDb("local_db", "REMOTE_DB");
 
         // Base handle resolved from the SOURCE remote name (not the "$"-suffixed sys remote name);
         // the connector then maps base handle + "binlog" -> the sys handle. NOTE: there is no stub
@@ -128,7 +128,7 @@ public class PluginDrivenScanNodeSysHandleTest {
         ConnectorTableHandle baseHandle = Mockito.mock(ConnectorTableHandle.class);
 
         TestablePluginCatalog catalog = new TestablePluginCatalog("paimon", metadata, session);
-        ExternalDatabase<PluginDrivenExternalTable> db = mockDb("local_db", "REMOTE_DB");
+        ExternalDatabase db = mockDb("local_db", "REMOTE_DB");
         Mockito.when(metadata.getTableHandle(session, "REMOTE_DB", "REMOTE_TBL"))
                 .thenReturn(Optional.of(baseHandle));
 
@@ -155,7 +155,7 @@ public class PluginDrivenScanNodeSysHandleTest {
         ConnectorSession session = Mockito.mock(ConnectorSession.class);
         Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
         TestablePluginCatalog catalog = new TestablePluginCatalog("hms", metadata, session);
-        ExternalDatabase<PluginDrivenExternalTable> db = mockDb("local_db", "REMOTE_DB");
+        ExternalDatabase db = mockDb("local_db", "REMOTE_DB");
         Mockito.when(metadata.getTableHandle(session, "REMOTE_DB", "dropped_table"))
                 .thenReturn(Optional.empty());
         PluginDrivenExternalTable table = bareTable(catalog, db, "dropped_table");
@@ -174,7 +174,7 @@ public class PluginDrivenScanNodeSysHandleTest {
         Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
         ConnectorTableHandle baseHandle = Mockito.mock(ConnectorTableHandle.class);
         TestablePluginCatalog catalog = new TestablePluginCatalog("hms", metadata, session);
-        ExternalDatabase<PluginDrivenExternalTable> db = mockDb("local_db", "REMOTE_DB");
+        ExternalDatabase db = mockDb("local_db", "REMOTE_DB");
         Mockito.when(metadata.getTableHandle(session, "REMOTE_DB", "REMOTE_TBL"))
                 .thenReturn(Optional.of(baseHandle));
         Mockito.when(metadata.getSysTableHandle(session, baseHandle, "files"))
@@ -197,7 +197,7 @@ public class PluginDrivenScanNodeSysHandleTest {
     // ==================== helpers (mirror PluginDrivenSysTableTest) ====================
 
     private static PluginDrivenExternalTable bareTable(PluginDrivenExternalCatalog catalog,
-            ExternalDatabase<PluginDrivenExternalTable> db, String remoteName) {
+            ExternalDatabase db, String remoteName) {
         return new PluginDrivenExternalTable(1L, "tbl", remoteName, catalog, db) {
             @Override
             protected synchronized void makeSureInitialized() {
@@ -206,9 +206,8 @@ public class PluginDrivenScanNodeSysHandleTest {
         };
     }
 
-    @SuppressWarnings("unchecked")
-    private static ExternalDatabase<PluginDrivenExternalTable> mockDb(String localName, String remoteName) {
-        ExternalDatabase<PluginDrivenExternalTable> db = Mockito.mock(ExternalDatabase.class);
+    private static ExternalDatabase mockDb(String localName, String remoteName) {
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         Mockito.when(db.getFullName()).thenReturn(localName);
         Mockito.when(db.getRemoteName()).thenReturn(remoteName);
         return db;
