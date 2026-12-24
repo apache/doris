@@ -739,7 +739,10 @@ stop_system_resource_monitor() {
 
 _redact_creds() {
     local expr="" v escaped
-    for v in "${hwYunAk:-}" "${hwYunSk:-}" "${s3SourceAk:-}" "${s3SourceSk:-}" "${txYunAk:-}" "${txYunSk:-}"; do
+    for v in "${s3SourceAk:-}" "${s3SourceSk:-}" "${ossAccessKey:-}" "${ossSecretKey:-}" \
+            "${cosAccessKey:-}" "${cosSecretKey:-}" "${obsAccessKey:-}" "${obsSecretKey:-}" \
+            "${awsAccessKey:-}" "${awsSecretKey:-}" "${gcsAccessKey:-}" "${gcsSecretKey:-}" \
+            "${azureAccountKey:-}"; do
         if [[ -n "${v}" ]]; then
             escaped=$(printf '%s' "${v}" | sed 's/[]\/$*.^[]/\\&/g')
             expr+="s/${escaped}//g;"

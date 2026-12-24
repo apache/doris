@@ -105,7 +105,7 @@ protected:
             record.reader_type = io_ctx->reader_type;
             record.query_id = io_ctx->query_id;
             record.file_cache_stats = io_ctx->file_cache_stats;
-            record.remote_scan_cache_write_limiter = io_ctx->remote_scan_cache_write_limiter;
+            record.remote_scan_cache_write_limiter = io_ctx->remote_scan_cache_write_limiter.get();
             record.is_index_data = io_ctx->is_index_data;
         }
         _records.push_back(record);
@@ -516,7 +516,7 @@ protected:
         recording_fr = std::make_shared<RecordingFileReader>(fr);
         io_ctx.reader_type = ReaderType::READER_QUERY;
         io_ctx.query_id = &query_id;
-        io_ctx.remote_scan_cache_write_limiter = &limiter;
+        io_ctx.remote_scan_cache_write_limiter = limiter;
 
         TabletColumn root_col;
         root_col.set_name("v1");
@@ -551,7 +551,7 @@ protected:
             EXPECT_EQ(record.reader_type, ReaderType::READER_QUERY) << label;
             EXPECT_EQ(record.query_id, &query_id) << label;
             EXPECT_EQ(record.file_cache_stats, &reader_stats.file_cache_stats) << label;
-            EXPECT_EQ(record.remote_scan_cache_write_limiter, &limiter) << label;
+            EXPECT_EQ(record.remote_scan_cache_write_limiter, limiter.get()) << label;
             EXPECT_TRUE(record.is_index_data) << label;
         }
         recording_fr->clear_records();
@@ -575,7 +575,8 @@ protected:
     test::ScopedTempDirectory dir {"variant_ext_meta"};
     SegmentFooterPB footer;
     TUniqueId query_id {};
-    io::RemoteScanCacheWriteLimiter limiter {query_id, 1024};
+    std::shared_ptr<io::RemoteScanCacheWriteLimiter> limiter =
+            std::make_shared<io::RemoteScanCacheWriteLimiter>(query_id, 1024);
     OlapReaderStatistics reader_stats;
     io::IOContext io_ctx;
     StorageReadOptions read_opts {reader_stats};

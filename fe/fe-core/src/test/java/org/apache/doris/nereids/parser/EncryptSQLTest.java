@@ -808,6 +808,29 @@ public class EncryptSQLTest extends ParserTestBase {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"CREATE VIEW", "CREATE OR REPLACE VIEW", "ALTER VIEW"})
+    public void testViewQueryMaskingPreservesFormatting(String command) {
+        String sql = "/* 😀 view */\n" + command + " sample_db.mask_view AS\n"
+                + "WITH src AS (SELECT * FROM S3(\n"
+                + " 'uri' = 's3://fixture/data.csv', -- keep layout\n"
+                + " 'format' = 'csv', 's3.secret_key' = 'fixture-view-secret-😀'))\n"
+                + "SELECT * FROM src";
+        Assertions.assertEquals(sql.replace("fixture-view-secret-😀", "*XXX"),
+                NeedAuditEncryption.maskSql(sql, true));
+        String normalized = NeedAuditEncryption.maskSql(sql, false);
+        Assertions.assertFalse(normalized.contains("fixture-view-secret-😀"));
+        Assertions.assertTrue(normalized.contains("*XXX"));
+    }
+
+    @Test
+    public void testViewWithoutCredentialsKeepsItsSql() {
+        for (String sql : List.of("CREATE VIEW sample_db.v AS SELECT 1",
+                "ALTER VIEW sample_db.v AS SELECT 2", "ALTER VIEW sample_db.v MODIFY COMMENT 'plain comment'")) {
+            Assertions.assertEquals(sql, NeedAuditEncryption.maskSql(sql, true));
+        }
+    }
+
     private void assertLogMasking(String sql, String expected) {
         Assertions.assertEquals(expected, NeedAuditEncryption.maskSql(sql, true));
     }

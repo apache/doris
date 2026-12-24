@@ -379,10 +379,10 @@ protected:
 };
 
 TEST_F(HashJoinProbeOperatorTest, ClassifiesPreparedResidualAndMarkPredicates) {
-    DummySinkOperatorX sink(0, 0, 0);
     auto* state = _helper.runtime_state.get();
-    state->emplace_sink_local_state(0, DummySinkLocalState::create_unique(&sink, state));
-    ASSERT_FALSE(state->get_sink_local_state()->is_blockable());
+    DummyOperator source;
+    state->emplace_local_state(0, DummyOperatorLocalState::create_unique(state, &source));
+    ASSERT_FALSE(state->get_local_state(0)->is_blockable());
     for (bool residual_blocks : {false, true}) {
         for (bool mark_blocks : {false, true}) {
             SCOPED_TRACE(testing::Message()
@@ -392,18 +392,27 @@ TEST_F(HashJoinProbeOperatorTest, ClassifiesPreparedResidualAndMarkPredicates) {
                                                   {false}, {false}, true, 1, false, true);
             auto [probe, build] = _helper.create_operators(node);
             ASSERT_TRUE(probe->init(node, state).ok());
-            PartitionedHashJoinProbeOperatorX partitioned_probe(_helper.obj_pool.get(), node, 0,
+            PartitionedHashJoinProbeOperatorX partitioned_probe(_helper.obj_pool.get(), node, -1,
                                                                 *_helper.desc_tbl);
             partitioned_probe.set_inner_operators(build, probe);
+            // Production assigns ID 0 to the inner probe in a separate runtime state.
+            // The outer task must be schedulable while its slot 0 is empty.
+            MockRuntimeState outer_state;
+            outer_state.resize_op_id_to_local_state(-2);
+            outer_state.emplace_local_state(
+                    partitioned_probe.operator_id(),
+                    DummyOperatorLocalState::create_unique(&outer_state, &partitioned_probe));
+            ASSERT_EQ(probe->operator_id(), 0);
+            ASSERT_EQ(outer_state.get_local_state(0), nullptr);
             probe->_other_join_conjuncts = {VExprContext::create_shared(
                     std::make_shared<PreparedBlockableHashJoinExpr>(residual_blocks))};
             probe->_mark_join_conjuncts = {VExprContext::create_shared(
                     std::make_shared<PreparedBlockableHashJoinExpr>(mark_blocks))};
             ASSERT_FALSE(probe->is_blockable(state));
-            ASSERT_FALSE(partitioned_probe.is_blockable(state));
+            ASSERT_FALSE(partitioned_probe.is_blockable(&outer_state));
             ASSERT_TRUE(probe->prepare(state).ok());
             EXPECT_EQ(residual_blocks || mark_blocks, probe->is_blockable(state));
-            EXPECT_EQ(residual_blocks || mark_blocks, partitioned_probe.is_blockable(state));
+            EXPECT_EQ(residual_blocks || mark_blocks, partitioned_probe.is_blockable(&outer_state));
         }
     }
 }

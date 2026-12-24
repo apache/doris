@@ -274,10 +274,16 @@ node_alive() {
         $column["Host"] == host && $column[port_column] == port { print $column["Alive"]; exit }' <<< "$output"
 }
 
-# Check BE status: wait until an FE, any of FE_HOSTS, lists this BE as alive
+# check_be_status <pid of init_be.sh>: wait until an FE, any of FE_HOSTS, lists this BE as alive;
+# fail as soon as init_be.sh, which registers and runs the BE, has ended. In FQDN mode the wait
+# can take over two minutes: the FEs of Doris 4.1.6 and 4.2.0 send heartbeats to an address from
+# their own DNS cache, which they refresh 120 s after they start and then once a minute.
 check_be_status() {
-    local retry_count=0 fe
-    while [ $retry_count -lt $MAX_RETRY_TIMES ]; do
+    local retry_count=0 max_retry_times=$MAX_RETRY_TIMES fe
+    if [ "$ADDRESS_MODE" = "fqdn" ]; then
+        max_retry_times=$((MAX_RETRY_TIMES * 3))
+    fi
+    while [ $retry_count -lt $max_retry_times ] && kill -0 "$1" 2>/dev/null; do
         for fe in $FE_HOSTS; do
             if [ "$(node_alive "$fe" backends "$CURRENT_BE_IP" "$CURRENT_BE_PORT")" = "true" ]; then
                 log_info "BE node is ready"
@@ -287,7 +293,7 @@ check_be_status() {
         
         retry_count=$((retry_count + 1))
         if [ $((retry_count % 20)) -eq 1 ]; then
-            log_info "Waiting for BE node... ($retry_count/$MAX_RETRY_TIMES)"
+            log_info "Waiting for BE node... ($retry_count/$max_retry_times)"
         fi
         sleep "$RETRY_INTERVAL"
     done
@@ -348,7 +354,7 @@ main() {
     } &
 
     # Waiting for BE node to be ready
-    if ! check_be_status; then
+    if ! check_be_status "$!"; then
         log_error "BE node failed to start"
     fi
 

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.Http
+import org.apache.doris.regression.util.WarmupMetricsUtils
 import org.apache.doris.regression.suite.ClusterOptions
 import groovy.json.JsonSlurper
 
@@ -50,28 +52,8 @@ suite('test_load_cache', 'docker') {
     options.cloudMode = true
     options.beNum = 1
 
-    def clearFileCache = {ip, port ->
-        def url = "http://${ip}:${port}/api/file_cache?op=clear&sync=true"
-        def response = new URL(url).text
-        def json = new JsonSlurper().parseText(response)
-
-        // Check the status
-        if (json.status != "OK") {
-            throw new RuntimeException("Clear cache on ${ip}:${port} failed: ${json.status}")
-        }
-    }
-
     def clearFileCacheOnAllBackends = {
-        def backends = sql """SHOW BACKENDS"""
-
-        for (be in backends) {
-            def ip = be[1]
-            def port = be[4]
-            clearFileCache(ip, port)
-        }
-
-        // clear file cache is async, wait it done
-        sleep(5000)
+        WarmupMetricsUtils.clearFileCacheOnAllBackends({ q -> sql(q) }, 5000)
     }
 
     def getBrpcMetrics = {ip, port, name ->
@@ -103,7 +85,7 @@ suite('test_load_cache', 'docker') {
     def getCacheFileList = {ip, port ->
         try {
             def url = "http://${ip}:${port}/api/file_cache?op=list"
-            def response = new URL(url).text
+            def response = Http.opsGet(url, false, false, '')
             return response
         } catch (Exception e) {
             logger.warn("Failed to get cache file list: ${e.message}")

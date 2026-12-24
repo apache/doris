@@ -295,9 +295,10 @@ private:
 };
 
 TEST_F(TableFunctionOperatorTest, classifies_blockable_expressions_before_scheduling) {
-    DummySinkOperatorX sink(0, 0, 0);
-    state->emplace_sink_local_state(0, DummySinkLocalState::create_unique(&sink, state.get()));
-    ASSERT_FALSE(state->get_sink_local_state()->is_blockable());
+    state->resize_op_id_to_local_state(-2);
+    state->emplace_local_state(op->operator_id(),
+                               DummyOperatorLocalState::create_unique(state.get(), op.get()));
+    ASSERT_FALSE(state->get_local_state(op->operator_id())->is_blockable());
 
     for (bool blockable_argument : {false, true}) {
         for (bool blockable_expand_conjunct : {false, true}) {
@@ -333,10 +334,12 @@ TEST_F(TableFunctionOperatorTest, classifies_blockable_expressions_before_schedu
 }
 
 TEST(OperatorProjectionBlockableTest, checks_each_intermediate_layer_before_scheduling) {
+    MockTableFunctionChildOperator source;
     OperatorContext ctx;
-    DummySinkOperatorX sink(0, 0, 0);
-    ctx.state.emplace_sink_local_state(0, DummySinkLocalState::create_unique(&sink, &ctx.state));
-    ASSERT_FALSE(ctx.state.get_sink_local_state()->is_blockable());
+    ctx.state.resize_op_id_to_local_state(-2);
+    ctx.state.emplace_local_state(source.operator_id(),
+                                  DummyOperatorLocalState::create_unique(&ctx.state, &source));
+    ASSERT_FALSE(ctx.state.get_local_state(source.operator_id())->is_blockable());
     const DataTypes types {std::make_shared<DataTypeInt32>()};
     for (bool first_layer_blocks : {false, true}) {
         for (bool second_layer_blocks : {false, true}) {

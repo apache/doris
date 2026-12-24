@@ -82,9 +82,9 @@ TEST_F(NLJPredicateBlockableTest, ClassifiesPreparedJoinAndMarkPredicates) {
             DescriptorTbl::create(helper.obj_pool.get(), descriptors.desc_tbl(), &desc_tbl).ok());
     auto* state = helper.runtime_state.get();
     state->set_desc_tbl(desc_tbl);
-    DummySinkOperatorX sink(0, 0, 0);
-    state->emplace_sink_local_state(0, DummySinkLocalState::create_unique(&sink, state));
-    ASSERT_FALSE(state->get_sink_local_state()->is_blockable());
+    DummyOperator source;
+    state->emplace_local_state(0, DummyOperatorLocalState::create_unique(state, &source));
+    ASSERT_FALSE(state->get_local_state(0)->is_blockable());
     for (bool join_blocks : {false, true}) {
         for (bool mark_blocks : {false, true}) {
             SCOPED_TRACE(testing::Message() << "join=" << join_blocks << ", mark=" << mark_blocks);

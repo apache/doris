@@ -190,17 +190,21 @@ public class MTMVPlanUtil {
 
     /**
      * Create an internal MTMV context for refresh execution, dry run, or EXPLAIN REFRESH.
-     * Explicit REFRESH SET_VAR hints are applied on top of MTMV defaults so they take
-     * precedence over both MTMV defaults and MV query SQL SET_VAR hints. Materialized view
-     * rewrite remains forcibly disabled to prevent self-rewrite during refresh and keep
-     * REFRESH, DRY RUN, and EXPLAIN REFRESH behavior consistent.
+     * Session variable overrides are applied in precedence order:
+     * {@code explicit REFRESH SET_VAR hint > MV property refresh_hints > MV query SQL SET_VAR hint
+     * > MV defaults}. Materialized view rewrite remains forcibly disabled to prevent self-rewrite
+     * during refresh and keep REFRESH, DRY RUN, and EXPLAIN REFRESH behavior consistent.
      */
     public static ConnectContext createMTMVRefreshContext(MTMV mtmv, List<RuleType> disableRules,
             @Nullable Map<String, String> refreshSessionVariables) {
         ConnectContext previousContext = ConnectContext.get();
         ConnectContext ctx = createMTMVContext(mtmv, disableRules);
         try {
-            applyRefreshSessionVariables(ctx, null, refreshSessionVariables);
+            MTMVRefreshHints mvRefreshHints = mtmv.getRefreshHints();
+            Map<String, String> effectiveSessionVariables = mergeRefreshSessionVariables(
+                    mvRefreshHints != null ? mvRefreshHints.getSessionVariables() : null,
+                    refreshSessionVariables);
+            applyRefreshSessionVariables(ctx, null, effectiveSessionVariables);
             ctx.getSessionVariable().setEnableMaterializedViewRewrite(false);
             ctx.getSessionVariable().setEnableDmlMaterializedViewRewrite(false);
             ctx.addOverriddenSessionVars(ImmutableSet.of(
@@ -215,6 +219,42 @@ public class MTMVPlanUtil {
             }
             throw e;
         }
+    }
+
+    /**
+     * Merge MV-level {@code refresh_hints} and explicit {@code REFRESH} session variables by
+     * canonical name so an explicit override shadows the stored value before setters run, while
+     * preserving relative order for distinct or coupled settings.
+     */
+    @Nullable
+    private static Map<String, String> mergeRefreshSessionVariables(
+            @Nullable Map<String, String> mvRefreshHints,
+            @Nullable Map<String, String> explicitRefreshSessionVariables) {
+        if (mvRefreshHints == null || mvRefreshHints.isEmpty()) {
+            return explicitRefreshSessionVariables;
+        }
+        if (explicitRefreshSessionVariables == null || explicitRefreshSessionVariables.isEmpty()) {
+            return mvRefreshHints;
+        }
+        Map<String, String> merged = Maps.newLinkedHashMap();
+        Map<String, String> keyByCanonical = Maps.newHashMap();
+        for (Map.Entry<String, String> entry : mvRefreshHints.entrySet()) {
+            String canonical = VariableMgr.getCanonicalVarName(entry.getKey()).toLowerCase(Locale.ROOT);
+            String prevKey = keyByCanonical.put(canonical, entry.getKey());
+            if (prevKey != null) {
+                merged.remove(prevKey);
+            }
+            merged.put(entry.getKey(), entry.getValue());
+        }
+        for (Map.Entry<String, String> entry : explicitRefreshSessionVariables.entrySet()) {
+            String canonical = VariableMgr.getCanonicalVarName(entry.getKey()).toLowerCase(Locale.ROOT);
+            String prevKey = keyByCanonical.put(canonical, entry.getKey());
+            if (prevKey != null) {
+                merged.remove(prevKey);
+            }
+            merged.put(entry.getKey(), entry.getValue());
+        }
+        return merged;
     }
 
     /**
