@@ -87,7 +87,9 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregat
 import org.apache.doris.nereids.trees.expressions.functions.agg.SupportMultiDistinct;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
@@ -469,6 +471,33 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         ExpressionAnalyzer lambdaAnalyzer = new ExpressionAnalyzer(currentPlan, new Scope(Optional.of(getScope()),
                 boundedSlots), context == null ? null : context.cascadesContext,
                 true, true) {
+            // Check each call before its parent can simplify it away, e.g. FALSE AND sum(x) > 0.
+            @Override
+            public Expression visitUnboundFunction(UnboundFunction function, ExpressionRewriteContext context) {
+                Expression bound = super.visitUnboundFunction(function, context);
+                if (bound instanceof BoundFunction) {
+                    checkScalarFunction((BoundFunction) bound);
+                }
+                return bound;
+            }
+
+            @Override
+            public Expression visitBoundFunction(BoundFunction function, ExpressionRewriteContext context) {
+                // The parser already binds some calls, such as count(*).
+                checkScalarFunction(function);
+                return super.visitBoundFunction(function, context);
+            }
+
+            private void checkScalarFunction(BoundFunction function) {
+                if (function instanceof AggregateFunction) {
+                    throw new AnalysisException("Aggregate functions are not supported in lambda expressions");
+                }
+                if (!(function instanceof ScalarFunction) || function instanceof GroupingScalarFunction) {
+                    throw new AnalysisException("Function " + function.getName()
+                            + " is not supported in lambda expressions");
+                }
+            }
+
             @Override
             public Expression visitUnboundSlot(UnboundSlot unboundSlot, ExpressionRewriteContext context) {
                 // The lambda arguments are the nearest lexical scope. Every other name is resolved by the
@@ -488,6 +517,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 return false;
             }
         };
+        if (lambdaFunction.containsType(WindowExpression.class)) {
+            throw new AnalysisException("Window functions are not supported in lambda expressions");
+        }
         return lambdaAnalyzer.analyze(lambdaFunction, context);
     }
 
