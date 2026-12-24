@@ -51,8 +51,12 @@ Suite.metaClass.withFlussEndpoint = { String prefix, String servers, File client
 
     new GroovyClassLoader(getClass().classLoader).withCloseable { loader ->
         loader.addURL(client.toURI().toURL())
-        def writer = loader.parseClass(new File(home,
-                "regression-test/script/external_table_p0/fluss/FlussWriter.groovy"))
+        def source = new File(home, "regression-test/script/external_table_p0/fluss/FlussWriter.groovy")
+        // A prebuilt case package may omit the source tree. Keep local edits usable on developer builds.
+        def writer = source.isFile() ? loader.parseClass(source) :
+                Suite.class.getResourceAsStream("/fluss-fixture/FlussWriter.groovy").withCloseable {
+                    loader.parseClass(it.getText("UTF-8"), source.name)
+                }
         String catalog = prefix + "_" + UUID.randomUUID().toString().replace("-", "")
         // Guard CREATE as well, since the server can commit it before a JDBC timeout.
         suite.assertTrue(suite.sql("show catalogs like '${catalog}'").isEmpty())

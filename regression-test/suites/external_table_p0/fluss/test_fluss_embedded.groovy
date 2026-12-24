@@ -16,6 +16,8 @@
 // under the License.
 
 
+import org.apache.doris.regression.suite.Suite
+
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 
@@ -24,13 +26,8 @@ suite("test_fluss_embedded", "p0") {
         return
     }
 
-    def scripts = new File(System.getProperty("DORIS_HOME"), "regression-test/script/external_table_p0/fluss")
     File dir = Files.createTempDirectory("fluss-regression-").toFile()
     File output = new File(dir, "cluster.log")
-    def launch = { List args ->
-        new ProcessBuilder(args.collect { it.toString() }).directory(dir).redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.appendTo(output)).start()
-    }
     def stop = { Process process ->
         if (process.isAlive()) {
             process.destroyForcibly()
@@ -39,15 +36,22 @@ suite("test_fluss_embedded", "p0") {
     }
 
     try {
-        File cp = new File(dir, "classpath")
-        def mvn = launch([System.getenv("MVN_CMD") ?: "mvn", "-B", "-ntp", "-f", new File(scripts, "pom.xml"),
-                          "dependency:build-classpath", "-Dmdep.outputFile=${cp}"])
-        try {
-            assertTrue(mvn.waitFor(240, TimeUnit.SECONDS), "Fluss dependency resolution timed out")
-            assertEquals(0, mvn.exitValue())
-        } finally {
-            stop(mvn)
+        // Resolve from the case artifact, even when the runner has no Maven or build workspace.
+        def resource = { String name ->
+            def stream = Suite.class.getResourceAsStream("/fluss-fixture/${name}")
+            assertNotNull(stream, "Missing Fluss fixture ${name}. Rebuild with ./run-regression-test.sh --clean --compile")
+            stream
         }
+        def files = resource("files.txt").withCloseable { it.readLines("UTF-8") }
+        files.each { name ->
+            assertTrue(name ==~ /[\w.+$-]+\.(jar|class)/, "Invalid Fluss fixture entry ${name}")
+            resource(name).withCloseable { Files.copy(it, new File(dir, name).toPath()) }
+        }
+        def clients = files.findAll { it ==~ /fluss-client-[0-9].*\.jar/ }
+        assertEquals(1, clients.size(), "Expected one Fluss client in the regression JAR")
+        def client = new File(dir, clients.first())
+        // Preserve the packaged dependency order even on filesystems with different directory order.
+        def classpath = (["."] + files.findAll { it.endsWith(".jar") }).join(File.pathSeparator)
 
         // Advertise the interface that reaches FE, including when CI runs BE in a sibling container.
         def endpoint = new URI(flussJdbcUrl().substring("jdbc:".length()))
@@ -55,12 +59,10 @@ suite("test_fluss_embedded", "p0") {
             socket.connect(new InetSocketAddress(endpoint.host, endpoint.port), 10000)
             socket.localAddress.hostAddress
         }
-        def client = cp.text.trim().split(File.pathSeparator).collect { new File(it) }.find {
-            it.name ==~ /fluss-client-[0-9].*\.jar/
-        }
-        def child = launch([new File(System.getProperty("java.home"), "bin/java"),
-                            "-XX:ActiveProcessorCount=2", "-Xmx768m", "--add-opens=java.base/java.nio=ALL-UNNAMED",
-                            "-Djava.io.tmpdir=${dir}", "-cp", cp.text.trim(), new File(scripts, "FlussCluster.java"), host])
+        def child = new ProcessBuilder(new File(System.getProperty("java.home"), "bin/java").path,
+                "-XX:ActiveProcessorCount=2", "-Xmx768m", "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                "-Djava.io.tmpdir=${dir}", "-cp", classpath, "FlussCluster", host)
+                .directory(dir).redirectErrorStream(true).redirectOutput(output).start()
         try {
             def waitFor = { String signal ->
                 awaitUntil(150, 0.2) { !child.isAlive() || new File(dir, signal).exists() }
@@ -96,7 +98,9 @@ suite("test_fluss_embedded", "p0") {
                     waitFor("missing")
                     test {
                         sql read
-                        exception "FileNotFoundException"
+                        // A parallel download can report registry closure before the missing file.
+                        // Both failures must abort snapshot initialization instead of returning rows.
+                        exception "Failed to initialize snapshot files reader"
                     }
                     input.write("restore\n")
                     input.flush()

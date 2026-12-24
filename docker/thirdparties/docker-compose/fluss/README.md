@@ -75,10 +75,14 @@ enableFlussTest=true
 
 The ordinary P0 CI profile enables `enableFlussEmbeddedTest`. It runs
 `test_fluss_embedded` against a temporary Fluss cluster with two tablet
-servers. The runner needs a JDK, Maven and an interface reachable from FE
-and BE. The suite resolves the Fluss version from the FE parent POM. It
-fails if the cluster cannot start. To reproduce locally, set the same flag
-and run `./run-regression-test.sh --run -s test_fluss_embedded`.
+servers. During `./run-regression-test.sh --clean --compile`, Maven resolves
+the Fluss version from the FE parent POM. The build packages the cluster
+and its dependencies as isolated resources in the regression JAR. The suite
+starts a child JVM without resolving dependencies on the worker. FE and BE
+must be able to reach the runner. A missing fixture or a startup failure
+fails the test. To reproduce locally, rebuild the regression JAR with the
+command above, set the flag and run
+`./run-regression-test.sh --run -s test_fluss_embedded`.
 
 Both P0 profiles compare Doris results against Fluss lookups and a seeded
 sequence of changes. They check merge engines, partial updates, partitioned
