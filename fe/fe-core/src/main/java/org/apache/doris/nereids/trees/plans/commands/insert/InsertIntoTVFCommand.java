@@ -186,7 +186,9 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
         StorageAdapter storageAdapter = StorageAdapter.ofTvfSink(tvfName, fsCopyProps, props.get("file_path"));
         // Concrete filesystems only accept their native schemes; normalize legacy compatibility
         // schemes (e.g. cos:// with s3.* properties) before crossing the plugin boundary.
-        String filePath = storageAdapter.validateAndNormalizeUri(props.get("file_path"));
+        String filePath = "hdfs".equalsIgnoreCase(tvfName)
+                ? storageAdapter.normalizeSinkPath(props.get("file_path"), storageAdapter.getBackendConfigProperties())
+                : storageAdapter.validateAndNormalizeUri(props.get("file_path"));
         // Extract parent directory from prefix path: s3://bucket/path/to/prefix_ -> s3://bucket/path/to/
         String parentDir = FileSystemUtil.extractParentDirectory(filePath);
         LOG.info("TVF sink: deleting existing files in directory: {}", parentDir);

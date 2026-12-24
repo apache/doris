@@ -196,6 +196,33 @@ suite("test_hdfs_property_validation", "p0") {
         CREATE TABLE test_hdfs_property_validation_tbl (id INT)
         DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")
     """
+    // A regular user may still set ordinary client options. All typed aliases remain checked.
+    def user = "test_hdfs_property_reader"
+    def password = "Hdfs_Test_72265"
+    def db = (sql "SELECT DATABASE()")[0][0]
+    try_sql "DROP USER '${user}'"
+    sql """CREATE USER '${user}' IDENTIFIED BY '${password}'"""
+    try {
+        sql """GRANT SELECT_PRIV ON ${db}.* TO '${user}'"""
+        if (isCloudMode()) {
+            def cluster = (sql "SHOW CLUSTERS")[0][0]
+            sql """GRANT USAGE_PRIV ON CLUSTER `${cluster}` TO '${user}'"""
+        }
+        connect(user, password, getCurDbConnectUrl()) {
+            sql """EXPLAIN SELECT id FROM test_hdfs_property_validation_tbl
+                   INTO OUTFILE 'hdfs://nn/data/out_' FORMAT AS CSV PROPERTIES (
+                       'Fs.DefaultFS'='hdfs://nn', 'HADOOP.USERNAME'='doris', 'dfs.replication'='2')"""
+            test {
+                sql """EXPLAIN SELECT 1 INTO OUTFILE 'hdfs://nn/data/out_' FORMAT AS CSV PROPERTIES (
+                           'FS.DEFAULTFS'='hdfs://nn', 'hdfs.authentication.type'='simple',
+                           'HADOOP.SECURITY.AUTHENTICATION'='unsupported')"""
+                exception "Unsupported Hadoop property: hadoop.security.authentication"
+            }
+        }
+    } finally {
+        sql """DROP USER '${user}'"""
+    }
+
     test {
         sql """
             EXPORT TABLE test_hdfs_property_validation_tbl

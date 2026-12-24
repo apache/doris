@@ -41,7 +41,9 @@ public class JfsFileSystemProvider implements FileSystemProvider<JfsProperties> 
 
     private static boolean matchesUri(String uri, Map<String, String> properties) {
         // Match the typed binder's normalization before choosing between JFS and plain HDFS.
-        String candidate = uri == null ? StringUtils.trim(properties.get("fs.defaultFS")) : uri;
+        String candidate = uri == null
+                ? StringUtils.trim(JfsProperties.normalizeKeys(JfsProperties.class, properties).get("fs.defaultFS"))
+                : uri;
         return StringUtils.startsWithIgnoreCase(candidate, "jfs://");
     }
 

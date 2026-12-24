@@ -46,8 +46,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.Set;
-import java.util.SortedMap;
-import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -340,9 +338,7 @@ public class FileSystemPluginManager {
                 && target != StorageRegistry.Provider.OSS_HDFS) {
             return properties;
         }
-        // Preserve typed alias lookup on case-insensitive maps. All other providers see the original input.
-        Map<String, String> inputs = properties instanceof SortedMap
-                ? new TreeMap<>((SortedMap<String, String>) properties) : new HashMap<>(properties);
+        Map<String, String> inputs = new HashMap<>(properties);
         inputs.entrySet().removeIf(e -> isExternalRoutingFlag(e.getKey(), e.getValue()));
         if (matches.contains(StorageRegistry.Provider.GCS)) {
             // Keep substitutions visible to the Hadoop policy so it rejects them as usual.
@@ -350,15 +346,20 @@ public class FileSystemPluginManager {
         }
         if (matches.contains(StorageRegistry.Provider.OSS_HDFS) && hasHdfsFamily(matches)) {
             // Keep the generic default visible to its owner even when both aliases are present.
-            boolean ossDefault = properties.getOrDefault("fs.defaultFS", "").trim()
-                    .regionMatches(true, 0, "oss://", 0, "oss://".length());
-            if (target == StorageRegistry.Provider.OSS_HDFS) {
-                if (!ossDefault && !properties.getOrDefault("oss.hdfs.fs.defaultFS", "").isBlank()) {
-                    inputs.remove("fs.defaultFS");
+            boolean dedicated = properties.entrySet().stream().anyMatch(entry ->
+                    "oss.hdfs.fs.defaultFS".equalsIgnoreCase(entry.getKey()) && !entry.getValue().isBlank());
+            inputs.entrySet().removeIf(entry -> {
+                // OSS-HDFS validates its own native aliases, including their declared case variants.
+                if (target != StorageRegistry.Provider.OSS_HDFS
+                        && entry.getKey().regionMatches(true, 0, "fs.oss.", 0, "fs.oss.".length())) {
+                    return true;
                 }
-            } else if (ossDefault) {
-                inputs.remove("fs.defaultFS");
-            }
+                if (!"fs.defaultFS".equalsIgnoreCase(entry.getKey())) {
+                    return false;
+                }
+                boolean ossDefault = entry.getValue().trim().regionMatches(true, 0, "oss://", 0, "oss://".length());
+                return target == StorageRegistry.Provider.OSS_HDFS ? dedicated && !ossDefault : ossDefault;
+            });
         }
         return inputs;
     }

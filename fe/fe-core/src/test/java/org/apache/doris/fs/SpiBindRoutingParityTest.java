@@ -385,4 +385,21 @@ public class SpiBindRoutingParityTest {
             return m;
         }
     }
+
+    @Test
+    public void testTypedKeysRouteBeforeBinding() {
+        Assertions.assertEquals("HDFS", manager.bindPrimary(Map.of("Hadoop.User.Name", "reader")).providerName());
+        Assertions.assertEquals("JFS", manager.bindPrimary(Map.of("FS.DEFAULTFS", "jfs://volume")).providerName());
+        Map<String, String> props = Map.of("FS.OSS.ENDPOINT", "cn-hangzhou.oss-dls.aliyuncs.com",
+                "FS.OSS.ACCESSKEYID", "ak", "oss.secret_key", "sk", "FS.DEFAULTFS", "viewfs://mounts",
+                "OSS.HDFS.FS.DEFAULTFS", "oss://bucket");
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals("viewfs://mounts",
+                bindings.get(0).toBackendProperties().orElseThrow().toMap().get("fs.defaultFS"));
+        Assertions.assertEquals("oss://bucket",
+                bindings.get(1).toBackendProperties().orElseThrow().toMap().get("fs.defaultFS"));
+        Map<String, String> invalid = new HashMap<>(props);
+        invalid.put("fs.oss.unlisted", "unused");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(invalid));
+    }
 }

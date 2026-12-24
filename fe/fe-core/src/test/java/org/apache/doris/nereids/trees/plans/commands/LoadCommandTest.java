@@ -289,4 +289,13 @@ public class LoadCommandTest extends TestWithFeService {
         Assertions.assertEquals("|", csvFileFormatProperties.getColumnSeparator());
         Assertions.assertEquals("\n", csvFileFormatProperties.getLineDelimiter());
     }
+
+    @Test
+    public void testLoadDoesNotInheritHadoopExportSchemes() {
+        String sql = "load label hadoop_load (data infile ('s3a://exports/in') into table customer) "
+                + "with hdfs ('FS.DEFAULTFS'='s3a://exports')";
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new NereidsParser().parseSingle(sql));
+        Assertions.assertTrue(error.getMessage().contains("fs.defaultFS"), error::getMessage);
+    }
 }

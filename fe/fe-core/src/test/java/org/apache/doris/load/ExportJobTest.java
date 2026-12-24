@@ -215,4 +215,60 @@ public class ExportJobTest {
         Assertions.assertEquals("false", outfileProperties.get(
                 ParquetFileFormatProperties.ENABLE_INT96_TIMESTAMPS));
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"viewfs:///", "viewfs://cluster", "hdfs://[2001:db8::10]:8020"})
+    public void testOutfileAndExportWriterRoot(String root) throws Exception {
+        String path = root + (root.endsWith("/") ? "" : "/") + "data/out_";
+        Map<String, String> inputs = Map.of("hadoop.username", "etl");
+        assertWriterRoot(path, inputs, root);
+        ExportJob job = new ExportJob(1);
+        job.setFormat("parquet");
+        job.setMaxFileSize("");
+        BrokerDesc desc = new BrokerDesc("HDFS", StorageType.HDFS, inputs, path);
+        job.setBrokerDesc(desc);
+        job.setExportPath(desc.getFileLocationForExport(path));
+        assertWriterRoot(job.getExportPath(), Deencapsulation.invoke(job, "convertOutfileProperties"), root);
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    public void testUnqualifiedOutfileRespectsXmlDefault(@TempDir Path dir) throws Exception {
+        Files.writeString(dir.resolve("site.xml"), "<configuration><property><name>fs.defaultFS</name>"
+                + "<value>viewfs://warehouse</value></property></configuration>");
+        String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
+        try {
+            assertWriterRoot("viewfs:///data/out_", Map.of("hadoop.config.resources", "site.xml"),
+                    "viewfs://warehouse");
+        } finally {
+            if (previous == null) {
+                System.clearProperty("doris.hadoop.config.dir");
+            } else {
+                System.setProperty("doris.hadoop.config.dir", previous);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fs.defaultFS", "FS.DEFAULTFS", "Fs.DefaultFS"})
+    public void testOutfileTypedKeys(String name) throws Exception {
+        assertWriterRoot("hdfs://ns/data/out_", Map.of(name, "hdfs://ns"), "hdfs://ns");
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new BrokerDesc(null, Map.of(name, "file:///"), "hdfs://ns/data/out_"));
+    }
+
+    @Test
+    public void testOutfileUsesOriginalHadoopInputs() throws Exception {
+        assertWriterRoot("hdfs://ns/data/out_", Map.of("Hadoop.User.Name", "reader"), "hdfs://ns");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> assertWriterRoot("hdfs://ns/data/out_",
+                Map.of("fs.defaultFS", "hdfs://ns", "FS.DEFAULTFS", "hdfs://other"), "hdfs://ns"));
+    }
+
+    private static void assertWriterRoot(String path, Map<String, String> inputs, String expected) throws Exception {
+        OutFileClause clause = new OutFileClause(path, "parquet", inputs);
+        clause.analyze(List.of(new SlotRef(Type.INT, true)), List.of("id"));
+        Assertions.assertEquals(expected, clause.toSinkOptions().getBrokerProperties().get("fs.defaultFS"));
+        String prefix = expected.endsWith("/") ? expected : expected + "/";
+        Assertions.assertEquals(prefix + "data/out_", clause.toSinkOptions().getFilePath());
+    }
 }

@@ -96,10 +96,16 @@ public class HdfsProperties extends HdfsCompatibleProperties {
 
     @Override
     protected void doInitNormalizeAndCheckProps() {
+        Map<String, String> props = loadHadoopConfig(hadoopConfigResources, exportPath);
         if (StringUtils.isBlank(fsDefaultFS)) {
             this.fsDefaultFS = HdfsPropertiesUtils.extractDefaultFsFromUri(origProps, SUPPORT_SCHEMA);
+            // A named site default takes precedence over an unnamed mount. Hadoop's built-in
+            // file:/// default is not a ViewFS configuration.
+            if ("viewfs:///".equalsIgnoreCase(fsDefaultFS)
+                    && StringUtils.startsWithIgnoreCase(props.get(HDFS_DEFAULT_FS_NAME), "viewfs:")) {
+                this.fsDefaultFS = props.get(HDFS_DEFAULT_FS_NAME);
+            }
         }
-        Map<String, String> props = loadHadoopConfig(hadoopConfigResources, exportPath);
         if (StringUtils.isNotBlank(fsDefaultFS)) {
             props.put(HDFS_DEFAULT_FS_NAME, fsDefaultFS);
         }

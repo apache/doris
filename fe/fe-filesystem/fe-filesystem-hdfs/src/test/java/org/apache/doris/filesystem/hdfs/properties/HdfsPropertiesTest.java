@@ -19,6 +19,7 @@ package org.apache.doris.filesystem.hdfs.properties;
 
 import org.apache.doris.filesystem.hdfs.HdfsConfigBuilder;
 
+import org.apache.hadoop.fs.viewfs.ViewFileSystem;
 import org.apache.hadoop.hdfs.client.impl.DfsClientConf;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -30,10 +31,13 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class HdfsPropertiesTest {
@@ -431,5 +435,46 @@ class HdfsPropertiesTest {
         Assertions.assertEquals("doris/host@REALM", twice.get("hadoop.kerberos.principal"));
         Assertions.assertEquals("/etc/security/doris.keytab", twice.get("hadoop.kerberos.keytab"));
         Assertions.assertTrue(HdfsConfigBuilder.isKerberosEnabled(twice));
+    }
+
+    @Test
+    void declaredAliasesDoNotDependOnMapType() {
+        Map<String, String> raw = Map.of("FS.DEFAULTFS", "hdfs://ns", "HADOOP.USERNAME", "preferred",
+                "Hadoop.User.Name", "other", "HADOOP.SECURITY.AUTHENTICATION", "simple");
+        Map<String, String> insensitive = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        insensitive.putAll(raw);
+        for (Map<String, String> input : List.of(new HashMap<>(raw), new TreeMap<>(raw), insensitive)) {
+            Map<String, String> result = resolve(input);
+            Assertions.assertEquals("hdfs://ns", result.get("fs.defaultFS"));
+            Assertions.assertEquals("preferred", result.get("hadoop.username"));
+            Assertions.assertEquals("simple", result.get("hdfs.security.authentication"));
+        }
+        Map<String, String> auth = resolve(Map.of(
+                "Hdfs.Authentication.Type", "simple", "HADOOP.SECURITY.AUTHENTICATION", "kerberos"));
+        Assertions.assertEquals("simple", auth.get("hdfs.security.authentication"));
+        Assertions.assertEquals("simple", auth.get("hadoop.security.authentication"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(Map.of(
+                "hdfs.authentication.type", "simple", "HADOOP.SECURITY.AUTHENTICATION", "unsupported")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(Map.of(
+                "FS.DEFAULTFS", "hdfs://other", "fs.defaultFS", "hdfs://ns")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"viewfs:///, default", "viewfs://team.reporting, team.reporting"})
+    void operatorXmlSelectsNativeViewFsMount(String root, String table) throws Exception {
+        String mount = "fs.viewfs.mounttable." + table + ".link./warehouse";
+        String target = "hdfs://nn/reports";
+        Files.writeString(tmp.resolve("mount.xml"), "<configuration><property><name>" + mount + "</name>"
+                + "<value>" + target + "</value></property></configuration>");
+        String path = root + (root.endsWith("/") ? "" : "/") + "warehouse/file";
+        Map<String, String> props = resolve(Map.of("uri", path, "hadoop.config.resources", "mount.xml"));
+        Assertions.assertEquals(root, props.get("fs.defaultFS"));
+        try (ViewFileSystem fs = new ViewFileSystem()) {
+            fs.initialize(URI.create(root), HdfsConfigBuilder.build(props));
+            ViewFileSystem.MountPoint[] points = fs.getMountPoints();
+            Assertions.assertEquals(1, points.length);
+            Assertions.assertEquals("/warehouse", points[0].getMountedOnPath().toString());
+            Assertions.assertArrayEquals(new URI[] {URI.create(target)}, points[0].getTargetFileSystemURIs());
+        }
     }
 }

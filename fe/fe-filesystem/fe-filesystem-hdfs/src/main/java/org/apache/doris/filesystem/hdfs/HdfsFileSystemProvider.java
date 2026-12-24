@@ -44,6 +44,7 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
 
     @Override
     public boolean supports(Map<String, String> properties) {
+        properties = HdfsProperties.normalizeKeys(HdfsProperties.class, properties);
         String storageType = properties.get("_STORAGE_TYPE_");
         // OSS-HDFS (oss://, JindoFS) belongs to OssHdfsFileSystemProvider.
         if ("OSS_HDFS".equals(storageType)) {
@@ -88,10 +89,9 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
         return new DFSFileSystem(properties.getBackendConfigProperties());
     }
 
-    private static final Set<String> GUESS_HINT_KEYS = Set.of("hdfs.authentication.type",
-            "hadoop.security.authentication", "hadoop.username", "fs.defaultFS",
-            "hdfs.authentication.kerberos.principal", "hadoop.kerberos.principal",
-            "dfs.nameservices", "hdfs.config.resources", "hadoop.config.resources");
+    private static final Set<String> GUESS_HINT_KEYS = HdfsProperties.withAliases(HdfsProperties.class, Set.of(
+            "hdfs.authentication.type", "hadoop.username", "fs.defaultFS", "hdfs.authentication.kerberos.principal",
+            "dfs.nameservices", "hdfs.config.resources", "hadoop.config.resources"));
 
     @Override
     public boolean supportsExplicit(Map<String, String> properties) {
@@ -125,7 +125,8 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
                 }
             }
         }
-        return GUESS_HINT_KEYS.stream().anyMatch(properties::containsKey);
+        Map<String, String> inputs = HdfsProperties.normalizeKeys(HdfsProperties.class, properties);
+        return GUESS_HINT_KEYS.stream().anyMatch(inputs::containsKey);
     }
 
     private static String rawUserUri(Map<String, String> properties) {

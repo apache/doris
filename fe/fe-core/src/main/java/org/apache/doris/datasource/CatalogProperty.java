@@ -45,6 +45,7 @@ public class CatalogProperty {
     // Retained for metadata replay; external instant types always map to TIMESTAMPTZ.
     @Deprecated
     public static final String ENABLE_MAPPING_TIMESTAMP_TZ = "enable.mapping.timestamp_tz";
+    private static final String HA_NODES = "dfs.ha.namenodes.";
 
     @Deprecated
     @SerializedName(value = "resource")
@@ -147,7 +148,9 @@ public class CatalogProperty {
         synchronized (this) {
             // Preserve replayed values until the master journals their migration. Normalizing
             // only this copy would hide pending upgrades from followers and rollback images.
-            if (props.containsKey("dfs.nameservices") && "hms".equalsIgnoreCase(properties.get("type"))) {
+            if ("hms".equalsIgnoreCase(properties.get("type"))
+                    && (props.containsKey("dfs.nameservices") || props.keySet().stream()
+                            .anyMatch(key -> key.startsWith(HA_NODES)))) {
                 properties = mergeHmsTopology(properties, props);
             } else {
                 properties.putAll(props);
@@ -156,24 +159,31 @@ public class CatalogProperty {
         }
     }
 
-    // CREATE rejects undeclared HA keys. On ALTER, discard only keys inherited from removed services,
-    // then overlay every submitted key so an explicitly supplied stale key still fails validation.
+    // Remove only inherited entries. Overlay the submitted keys last so explicitly stale addresses
+    // are still visible to validation. Replay applies the same delta without loading site XML.
     private static Map<String, String> mergeHmsTopology(Map<String, String> current, Map<String, String> updates) {
         Map<String, String> merged = new HashMap<>(current);
         Splitter names = Splitter.on(',').trimResults().omitEmptyStrings();
-        List<String> active = names.splitToList(updates.get("dfs.nameservices"));
-        for (String service : names.split(current.getOrDefault("dfs.nameservices", ""))) {
-            if (active.contains(service)) {
-                continue;
-            }
-            String nodes = merged.remove("dfs.ha.namenodes." + service);
-            merged.remove("dfs.client.failover.proxy.provider." + service);
-            if (nodes != null) {
-                for (String node : names.split(nodes)) {
-                    merged.remove("dfs.namenode.rpc-address." + service + "." + node);
+        if (updates.containsKey("dfs.nameservices")) {
+            List<String> active = names.splitToList(updates.get("dfs.nameservices"));
+            for (String service : names.split(current.getOrDefault("dfs.nameservices", ""))) {
+                if (!active.contains(service)) {
+                    merged.remove(HA_NODES + service);
+                    merged.remove("dfs.client.failover.proxy.provider." + service);
                 }
             }
         }
+        current.forEach((key, nodes) -> {
+            if (key.startsWith(HA_NODES) && (!merged.containsKey(key) || updates.containsKey(key))) {
+                String service = key.substring(HA_NODES.length());
+                List<String> active = names.splitToList(updates.getOrDefault(key, ""));
+                for (String node : names.split(nodes)) {
+                    if (!active.contains(node)) {
+                        merged.remove("dfs.namenode.rpc-address." + service + "." + node);
+                    }
+                }
+            }
+        });
         merged.putAll(updates);
         return merged;
     }

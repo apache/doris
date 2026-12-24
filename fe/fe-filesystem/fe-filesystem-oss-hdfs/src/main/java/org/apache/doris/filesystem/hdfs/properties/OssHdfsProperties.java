@@ -63,8 +63,8 @@ public class OssHdfsProperties extends HdfsCompatibleProperties {
             "^([^.]+)\\.(?:[a-z0-9-]+\\.oss-dls|oss-[a-z0-9-]+)\\.aliyuncs\\.com$",
             Pattern.CASE_INSENSITIVE);
 
-    private static final Set<String> OSS_ENDPOINT_KEY_NAME = ImmutableSet.of("oss.hdfs.endpoint",
-            "oss.endpoint", "dlf.endpoint", "dlf.catalog.endpoint");
+    private static final Set<String> OSS_ENDPOINT_KEY_NAME =
+            withAliases(OssHdfsProperties.class, Set.of("oss.hdfs.endpoint"));
 
     private static final Pattern DLF_ENDPOINT_PATTERN =
             Pattern.compile("^(?:https?://)?dlf(?:-vpc)?\\.([a-z0-9-]+)\\.aliyuncs\\.com(?:/.*)?$");
@@ -188,8 +188,9 @@ public class OssHdfsProperties extends HdfsCompatibleProperties {
         if (enable) {
             return true;
         }
+        Map<String, String> inputs = normalizeKeys(OssHdfsProperties.class, props);
         return OSS_ENDPOINT_KEY_NAME.stream()
-                .map(props::get)
+                .map(inputs::get)
                 .anyMatch(ep -> StringUtils.isNotBlank(ep) && ep.endsWith(OSS_HDFS_ENDPOINT_SUFFIX));
     }
 

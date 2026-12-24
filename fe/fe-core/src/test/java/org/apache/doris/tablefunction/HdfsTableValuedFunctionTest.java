@@ -17,6 +17,7 @@
 
 package org.apache.doris.tablefunction;
 
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.storage.StorageAdapter;
 
@@ -26,6 +27,14 @@ import org.junit.jupiter.api.Test;
 import java.util.Map;
 
 class HdfsTableValuedFunctionTest {
+    @Test
+    void rejectsConflictingSpellingsBeforeListing() {
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> new HdfsTableValuedFunction(Map.of("uri", "hdfs://ns/data/file.parquet", "format", "parquet",
+                        "fs.defaultFS", "hdfs://ns", "FS.DEFAULTFS", "hdfs://other")));
+        Assertions.assertTrue(error.getMessage().contains("Conflicting Hadoop property: fs.defaultFS"));
+    }
+
     @Test
     void listingReusesTheValidatedBindingForMixedCaseProperties() throws Exception {
         boolean previous = FeConstants.runningUnitTest;

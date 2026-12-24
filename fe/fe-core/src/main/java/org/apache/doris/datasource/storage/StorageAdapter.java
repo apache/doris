@@ -19,6 +19,8 @@ package org.apache.doris.datasource.storage;
 
 import org.apache.doris.common.Config;
 import org.apache.doris.datasource.property.common.AwsCredentialsProviderMode;
+import org.apache.doris.filesystem.FileSystemUtil;
+import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.auth.NativeObjectStorageCredential;
 import org.apache.doris.filesystem.auth.ObjectStorageAuthentication;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
@@ -44,7 +46,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeMap;
 
 /**
  * fe-core facade over the fe-filesystem SPI typed properties (Phase B3 of the
@@ -238,16 +239,61 @@ public final class StorageAdapter {
         if (!"hdfs".equalsIgnoreCase(tvfName)) {
             return of(properties);
         }
-        // Preserve the sink's case-insensitive property lookup for both planning and deletion.
-        Map<String, String> sinkProps = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        sinkProps.putAll(properties);
-        int schemeEnd = filePath.indexOf("://");
-        if (schemeEnd >= 0 && !sinkProps.containsKey("uri")) {
-            // Only the filesystem root is a routing hint. The writer accepts unescaped file names.
-            int pathStart = filePath.indexOf('/', schemeEnd + 3);
-            sinkProps.put("uri", pathStart < 0 ? filePath : filePath.substring(0, pathStart + 1));
+        Map<String, String> sinkProps = new HashMap<>(properties);
+        String root = FileSystemUtil.fileSystemRoot(filePath);
+        if (root != null && properties.keySet().stream().noneMatch("uri"::equalsIgnoreCase)) {
+            sinkProps.put("uri", root);
         }
         return ofHdfs(sinkProps);
+    }
+
+    // File format parsing consumes options case-insensitively. Recover the original spellings
+    // of the remaining keys so distinct HA identifiers and duplicate typed inputs reach the provider.
+    public static Map<String, String> remainingHdfsProperties(Map<String, String> original,
+            Map<String, String> remaining) {
+        Map<String, String> result = new HashMap<>(original);
+        result.keySet().retainAll(remaining.keySet());
+        return result;
+    }
+
+    /** Supply the authority from a matching site default before the BE strips the filesystem root. */
+    public static String qualifyHadoopPath(String path, String defaultFs) {
+        String root = FileSystemUtil.fileSystemRoot(path);
+        if (root != null && !root.endsWith(":///")) {
+            return path;
+        }
+        String configured = StringUtils.isBlank(defaultFs) ? null : FileSystemUtil.fileSystemRoot(defaultFs);
+        if (root != null) {
+            int colon = path.indexOf(':');
+            if (!StringUtils.startsWithIgnoreCase(configured, path.substring(0, colon + 1))
+                    || configured.endsWith(":///")) {
+                return path;
+            }
+            path = path.substring(colon + 1);
+        } else if (configured == null) {
+            throw new IllegalArgumentException("Unqualified HDFS file_path requires fs.defaultFS");
+        }
+        return Location.of(configured).resolve(StringUtils.stripStart(path, "/")).uri();
+    }
+
+    /** Resolve the Hadoop writer prefix and its cleanup directory from the same filesystem root. */
+    public String normalizeSinkPath(String path, Map<String, String> backend) {
+        String qualifiedPath = qualifyHadoopPath(path, backend.get("fs.defaultFS"));
+        String root = FileSystemUtil.fileSystemRoot(qualifiedPath);
+        if (!qualifiedPath.equals(path) || root.endsWith(":///")) {
+            backend.put("fs.defaultFS", root);
+        }
+        String scheme = Location.of(root).scheme();
+        if (!spi.getSupportedSchemes().contains(scheme.toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException("Unsupported HDFS file_path scheme: " + scheme);
+        }
+        if (type == StorageTypeId.OSS_HDFS) {
+            // Jindo expects a qualified bucket. Leave literal spaces and percent signs in the filename alone.
+            String qualified = validateAndNormalizeUri(root);
+            backend.put("fs.defaultFS", qualified);
+            return qualified + qualifiedPath.substring(root.length());
+        }
+        return qualifiedPath;
     }
 
     /**
