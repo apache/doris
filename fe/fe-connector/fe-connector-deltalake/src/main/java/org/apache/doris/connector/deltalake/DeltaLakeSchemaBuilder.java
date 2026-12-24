@@ -104,20 +104,28 @@ final class DeltaLakeSchemaBuilder {
     }
 
     static List<ConnectorColumn> columns(Snapshot snapshot, boolean mapTimestampTz, boolean mapVarbinary) {
-        return columns(snapshot, mapTimestampTz, mapVarbinary, false);
+        return columns(snapshot.getSchema(), mapTimestampTz, mapVarbinary, false);
     }
 
     static List<ConnectorColumn> writeColumns(Snapshot snapshot) {
         // Nereids rejects a cast from a nullable struct child to a required child even when
         // each written value is non-null. Allow it in the expression type and enforce the actual
         // constraints per row in the BE using writeSchema().
-        return columns(snapshot, true, true, true);
+        return columns(snapshot.getSchema(), true, true, true);
     }
 
-    private static List<ConnectorColumn> columns(Snapshot snapshot, boolean mapTimestampTz, boolean mapVarbinary,
+    static List<ConnectorColumn> mergeColumns(StructType schema) {
+        // The MERGE projection asks for the write default of each omitted INSERT column.
+        // Delta tables with column defaults are gated separately. Required fields stay required.
+        return columns(schema, true, true, true).stream()
+                .map(column -> column.isNullable() ? column.withDefaultValueSql("NULL") : column)
+                .toList();
+    }
+
+    private static List<ConnectorColumn> columns(StructType schema, boolean mapTimestampTz, boolean mapVarbinary,
             boolean nullableStructFields) {
         List<ConnectorColumn> columns = new ArrayList<>();
-        for (StructField field : snapshot.getSchema().fields()) {
+        for (StructField field : schema.fields()) {
             String comment = field.getMetadata().contains("comment") ? field.getMetadata().getString("comment") : "";
             // Root names stay remote names, matching partition keys and column handles. The engine
             // owns root-name mapping; only nested field names are normalized by the type mapper.

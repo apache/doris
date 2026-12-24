@@ -1053,6 +1053,7 @@ import org.apache.doris.nereids.trees.plans.commands.load.PauseRoutineLoadComman
 import org.apache.doris.nereids.trees.plans.commands.load.ResumeRoutineLoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.load.ShowCreateRoutineLoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.load.StopRoutineLoadCommand;
+import org.apache.doris.nereids.trees.plans.commands.merge.MergeClauses;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeIntoCommand;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeMatchedClause;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeNotMatchedClause;
@@ -1559,7 +1560,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     ctx.identifier() != null ? ctx.identifier().getText() : null);
             LogicalPlan source = plan(ctx.relationPrimary());
             Expression onClause = typedVisit(ctx.expression());
-            List<MergeMatchedClause> matchedClauses = visit(ctx.mergeMatchedClause(), MergeMatchedClause.class);
+            List<MergeMatchedClause> matchedClauses = new ArrayList<>();
+            List<MergeMatchedClause> bySource = new ArrayList<>();
+            for (MergeMatchedClauseContext clause : ctx.mergeMatchedClause()) {
+                List<MergeMatchedClause> actions = clause.SOURCE() == null ? matchedClauses : bySource;
+                actions.add(visitMergeMatchedClause(clause));
+            }
             List<MergeNotMatchedClause> notMatchedClauses = visit(ctx.mergeNotMatchedClause(),
                     MergeNotMatchedClause.class);
             Optional<LogicalPlan> cte = Optional.empty();
@@ -1567,7 +1573,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 cte = Optional.ofNullable(withCte(source, ctx.cteContext));
             }
             return withExplain(new MergeIntoCommand(targetNameParts, targetAlias, cte,
-                    source, onClause, matchedClauses, notMatchedClauses), ctx.explainContext);
+                    source, onClause, new MergeClauses(matchedClauses, notMatchedClauses, bySource,
+                            ctx.EVOLUTION() != null)),
+                    ctx.explainContext);
         });
     }
 
@@ -1577,6 +1585,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             Optional<Expression> casePredicate = Optional.ofNullable(
                     ctx.casePredicate != null ? typedVisit(ctx.casePredicate) : null);
             boolean isDelete = ctx.DELETE() != null;
+            if (ctx.ASTERISK() != null) {
+                if (ctx.SOURCE() != null) {
+                    throw new ParseException("UPDATE SET * requires a matching source row", ctx);
+                }
+                return MergeMatchedClause.updateAll(casePredicate);
+            }
             List<EqualTo> updateAssignments = isDelete ? ImmutableList.of() :
                     visitUpdateAssignmentSeq(ctx.updateAssignmentSeq());
             return new MergeMatchedClause(casePredicate, updateAssignments, isDelete);
@@ -1588,6 +1602,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         return ParserUtils.withOrigin(ctx, () -> {
             Optional<Expression> casePredicate = Optional.ofNullable(
                     ctx.casePredicate != null ? typedVisit(ctx.casePredicate) : null);
+            if (ctx.ASTERISK() != null) {
+                return MergeNotMatchedClause.insertAll(casePredicate);
+            }
             List<String> cols = ctx.cols != null ? visitIdentifierList(ctx.cols) : ImmutableList.of();
             List<NamedExpression> row = visitRowConstructor(ctx.rowConstructor());
             return new MergeNotMatchedClause(casePredicate, cols, row);

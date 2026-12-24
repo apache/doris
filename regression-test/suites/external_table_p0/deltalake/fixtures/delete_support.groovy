@@ -22,13 +22,19 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import org.apache.doris.regression.suite.Suite
 import org.apache.doris.regression.util.JdbcUtils
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider
+import software.amazon.awssdk.regions.Region
+import software.amazon.awssdk.services.s3.S3Client
 
 import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.nio.file.Path
 import java.sql.DriverManager
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
-// Explicitly loaded by DELETE suites. No global Suite methods or shared catalog state.
+// Explicitly loaded by Delta row-level DML suites. No global Suite methods or shared catalog state.
 class DeltaDeleteSupport {
     final Suite suite
     final Map cfg
@@ -41,6 +47,10 @@ class DeltaDeleteSupport {
     }
 
     private String storage(String root) {
+        if (root.startsWith("hdfs:")) {
+            return """, 'fs.defaultFS'='hdfs://${URI.create(root).authority}',
+                    'hadoop.username'='${System.getProperty("user.name")}'"""
+        }
         if (!root.startsWith("s3")) {
             return ""
         }
@@ -57,9 +67,11 @@ class DeltaDeleteSupport {
 
     void withSpark(String db, Closure verify) {
         String host = cfg.get("externalEnvIp")
+        // The local HDFS test warehouse is owned by the regression user on both writers.
+        String user = warehouse.startsWith("hdfs:") ? System.getProperty("user.name") : "hadoop"
         Class.forName("org.apache.hive.jdbc.HiveDriver")
         DriverManager.getConnection("jdbc:hive2://${host}:${cfg.get('deltalakeSparkPort')}/default",
-                "hadoop", "hadoop").withCloseable { spark ->
+                user, "hadoop").withCloseable { spark ->
             def reference = { String statement -> JdbcUtils.executeToList(spark, statement)[0] }
             def actions = { String table, long version ->
                 String file = "${warehouse}/${db}/${table}/_delta_log/" + String.format("%020d.json", version)
@@ -70,9 +82,59 @@ class DeltaDeleteSupport {
         }
     }
 
+    // A publication barrier needs the physical outputs, including files invisible in the snapshot.
+    void withInventory(Closure verify) {
+        String endpoint = "http://${cfg.get('externalEnvIp')}:${cfg.get('deltalakeMinioPort')}"
+        S3Client s3 = warehouse.startsWith("s3") ? S3Client.builder().endpointOverride(URI.create(endpoint))
+                .region(Region.US_EAST_1).forcePathStyle(true)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("admin", "password")))
+                .build() : null
+        def hdfs = warehouse.startsWith("hdfs:") ? org.apache.hadoop.fs.FileSystem.newInstance(
+                URI.create(warehouse), new org.apache.hadoop.conf.Configuration()) : null
+        def inventory = { String location, boolean closedOnly = false ->
+            URI uri = URI.create(location)
+            def paths
+            if (s3) {
+                String prefix = uri.path.substring(1) + "/"
+                paths = s3.listObjectsV2Paginator { request -> request.bucket(uri.host).prefix(prefix) }
+                        .contents().collect { it.key().substring(prefix.length()) }
+            } else if (hdfs) {
+                def files = hdfs.listFiles(new org.apache.hadoop.fs.Path(uri), true)
+                paths = []
+                while (files.hasNext()) {
+                    def file = files.next()
+                    // HDFS publishes an under-construction path before the writer has closed it.
+                    if (!closedOnly || (file.len > 0 && hdfs.isFileClosed(file.path))) {
+                        paths.add(file.path.toUri().path.substring(uri.path.length() + 1))
+                    }
+                }
+            } else {
+                Path root = Path.of(uri)
+                paths = Files.walk(root).withCloseable { stream ->
+                    stream.filter { Files.isRegularFile(it) && (!closedOnly || Files.size(it) > 0) }
+                            .map { root.relativize(it).toString() }.toList()
+                }
+            }
+            paths.findAll { !it.startsWith("_delta_log/") && (it.endsWith(".parquet") || it.endsWith(".bin")) }.toSet()
+        }
+        try {
+            verify(inventory)
+        } finally {
+            s3?.close()
+            hdfs?.close()
+        }
+    }
+
     // Register existing Delta roots through a read-only, signed Glue endpoint. The callback can
     // pause GetTable at a physical write boundary without introducing a production test hook.
     void withGlue(String catalog, String db, String root, List<String> names, Closure verify) {
+        withGlueUpdates(catalog, db, root, names, null, verify)
+    }
+
+    // Only the schema-evolution test accepts a conditional UpdateTable. The other fixtures
+    // keep rejecting and counting unexpected changes to the Glue registration.
+    void withGlueUpdates(String catalog, String db, String root, List<String> names,
+                         Closure onUpdate, Closure verify) {
         String account = "123456789012"
         String access = "DELTA_DELETE_TEST"
         String token = UUID.randomUUID().toString()
@@ -113,6 +175,20 @@ class DeltaDeleteSupport {
                             response.Table = new LinkedHashMap(tables[request.Name])
                             callback.get()?.call(response.Table)
                             break
+                        case "AWSGlue.UpdateTable":
+                            String table = request.TableInput.Name
+                            if (onUpdate == null) {
+                                mutations.incrementAndGet()
+                                error = "AccessDeniedException"
+                            } else if (request.DatabaseName != db || tables[table]?.VersionId != request.VersionId) {
+                                error = "ConcurrentModificationException"
+                            } else if (!onUpdate.call(request)) {
+                                error = "AccessDeniedException"
+                            } else {
+                                tables[table] = request.TableInput + [DatabaseName: db,
+                                        VersionId: (request.VersionId.toInteger() + 1).toString()]
+                            }
+                            break
                         default:
                             mutations.incrementAndGet()
                             error = "AccessDeniedException"
@@ -140,7 +216,7 @@ class DeltaDeleteSupport {
                         'glue.secret_key'='${UUID.randomUUID()}', 'glue.session_token'='${token}'${storage(root)})""")
             }
             verify(callback)
-            suite.assertEquals(0, mutations.get(), "DELETE must not change the Glue registration")
+            suite.assertEquals(0, mutations.get(), "Unexpected Glue registration mutation")
         } finally {
             server.stop(0)
         }

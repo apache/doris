@@ -17,21 +17,29 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.insert.BaseExternalTableInsertExecutor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelDeleteSink;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
@@ -43,6 +51,7 @@ import com.google.common.base.Throwables;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicReference;
@@ -83,12 +92,20 @@ public class RowLevelDmlCommand {
      */
     public void run(ConnectContext ctx, StmtExecutor stmtExecutor) throws Exception {
         TableIf table = args.getTable();
+        // This command drives its own executor. Authorize the target just as InsertIntoTableCommand
+        // does, before obtaining a connector write handle or trying a metadata-only operation.
+        requirePrivilege(ctx, table, PrivPredicate.LOAD, "LOAD");
         transform.checkMode(table, op);
-        pinWriteSchema(ctx, table);
+        List<Column> original = pinWriteSchema(ctx, table);
         long previousTargetTableId = ctx.getSyntheticWriteColTargetTableId();
         ctx.setSyntheticWriteColTargetTableId(table.getId());
         try {
             LogicalPlan plan = transform.synthesize(ctx, args, op);
+            boolean changesSchema = op == RowLevelDmlOp.MERGE && args.getMergeClauses().isSchemaEvolution()
+                    && MergeWriteSchema.changesTable(original, ((LogicalExternalRowLevelMergeSink<?>) plan).getCols());
+            if (changesSchema) {
+                requirePrivilege(ctx, table, PrivPredicate.ALTER, "ALTER");
+            }
             Callable<Void> execute = () -> {
                 LogicalPlanAdapter logicalPlanAdapter = new LogicalPlanAdapter(plan, ctx.getStatementContext());
                 NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
@@ -133,7 +150,8 @@ public class RowLevelDmlCommand {
                 BaseExternalTableInsertExecutor insertExecutor =
                         transform.newExecutor(ctx, table, label, planner, emptyInsert, op);
 
-                if (insertExecutor.isEmptyInsert()) {
+                // The executor can skip BE dispatch while still committing a metadata-only MERGE.
+                if (insertExecutor.isEmptyInsert() && !changesSchema) {
                     return null;
                 }
 
@@ -149,6 +167,17 @@ public class RowLevelDmlCommand {
             }
         } finally {
             ctx.setSyntheticWriteColTargetTableId(previousTargetTableId);
+        }
+    }
+
+    private static void requirePrivilege(ConnectContext ctx, TableIf table, PrivPredicate privilege,
+            String operation) throws UserException {
+        DatabaseIf<?> db = table.getDatabase();
+        if (!ctx.getEnv().getAccessManager().checkTblPriv(ctx, db.getCatalog().getName(), db.getFullName(),
+                table.getName(), privilege)) {
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, operation,
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
+                    db.getFullName() + "." + Util.getTempTableDisplayName(table.getName()));
         }
     }
 
@@ -170,11 +199,12 @@ public class RowLevelDmlCommand {
      * Pin the target's writer schema for the statement. A DELETE needs it for its delete sink but writes no row
      * values, so its target is also marked: DEFAULT(column) there gets no write-only default from the schema.
      */
-    private void pinWriteSchema(ConnectContext ctx, TableIf table) {
-        ConnectorWriteSchemaUtils.pinAndGet(ctx, (ExternalTable) table);
+    private List<Column> pinWriteSchema(ConnectContext ctx, TableIf table) {
+        List<Column> schema = ConnectorWriteSchemaUtils.pinAndGet(ctx, (ExternalTable) table);
         if (op == RowLevelDmlOp.DELETE) {
             ctx.getStatementContext().addConnectorDeleteTarget(table.getId());
         }
+        return schema;
     }
 
     /**
@@ -232,9 +262,10 @@ public class RowLevelDmlCommand {
             return false;
         }
         Plan input = sink.child(0);
-        // DELETE WHERE false and LIMIT 0 can retain a required file-path shuffle above the
+        // WHERE false and LIMIT 0 can retain a required file-path shuffle above the
         // empty input. No scan ran in that case, so there is no target-file set to bind.
-        if (sink instanceof PhysicalExternalRowLevelDeleteSink && input instanceof PhysicalDistribute) {
+        if ((sink instanceof PhysicalExternalRowLevelDeleteSink || sink instanceof PhysicalExternalRowLevelMergeSink)
+                && input instanceof PhysicalDistribute) {
             input = input.child(0);
         }
         return input instanceof PhysicalEmptyRelation;

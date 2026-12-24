@@ -292,6 +292,27 @@ class DeltaLakeWriteSchemaTest {
     }
 
     @Test
+    void onlySurvivorsOfWidenedDatePartitionsAcceptDateText() {
+        var widened = new StructField("p", TimestampNTZType.TIMESTAMP_NTZ, true)
+                .withTypeChanges(List.of(DeltaLakeFeatureCheck.DATE_TO_TIMESTAMP_NTZ));
+        var schema = new DeltaLakeWriteSchema(new StructType().add(widened), NONE, List.of("p"), false, Map.of());
+        var nativeNtz = new DeltaLakeWriteSchema(new StructType().add("p", TimestampNTZType.TIMESTAMP_NTZ),
+                NONE, List.of("p"), false, Map.of());
+        var file = new TDeltaLakeCommitData().setPartitionValues(List.of("1969-12-31"))
+                .setPartitionNullMask(List.of(false));
+        Assertions.assertEquals(Literal.ofTimestampNtz(-86_400_000_000L), schema.partitionValues(file, true).get("p"));
+        Assertions.assertEquals(List.of("1969-12-31"), file.getPartitionValues());
+        Assertions.assertThrows(DorisConnectorException.class, () -> schema.partitionValues(file));
+        Assertions.assertThrows(DorisConnectorException.class, () -> nativeNtz.partitionValues(file, true));
+        file.setPartitionValues(List.of("2023-02-29"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> schema.partitionValues(file, true));
+        file.setPartitionValues(List.of("1970-01-01 00:00:00.000001"));
+        Assertions.assertEquals(Literal.ofTimestampNtz(1), schema.partitionValues(file, true).get("p"));
+        file.setPartitionValues(List.of("")).setPartitionNullMask(List.of(true));
+        Assertions.assertNull(schema.partitionValues(file, true).get("p").getValue());
+    }
+
+    @Test
     void partitionLiteralsUseLogicalNamesExactMicrosecondsAndTheReportedNullMask() {
         var logical = new StructType().add("P", StringType.STRING).add("raw", BinaryType.BINARY)
                 .add("wall", TimestampNTZType.TIMESTAMP_NTZ).add("instant", TimestampType.TIMESTAMP)

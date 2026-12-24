@@ -73,7 +73,39 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
 
     @Override
     public Set<WriteOperation> supportedOperations() {
-        return EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.DELETE);
+        return EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE,
+                WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE);
+    }
+
+    static boolean isRowChange(WriteOperation operation) {
+        return operation == WriteOperation.DELETE || operation == WriteOperation.UPDATE
+                || operation == WriteOperation.MERGE;
+    }
+
+    @Override
+    public boolean requiresMergeMatchTracking() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsMergeNotMatchedBySource() {
+        return true;
+    }
+
+    @Override
+    public boolean requiresStrictRowLevelAssignments() {
+        return true;
+    }
+
+    @Override
+    public boolean matchesRowLevelStructFieldsByName() {
+        return true;
+    }
+
+    @Override
+    public boolean requiresRowLevelWriteDistribution() {
+        // Every original file must have exactly one writer assembling its vector or replacement.
+        return true;
     }
 
     @Override
@@ -88,7 +120,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle;
         DeltaLakeDeleteScan scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
-        return scan != null && scan.owns(session, table) ? List.of(DeltaLakeDeleteScan.COLUMN) : List.of();
+        return scan != null && scan.owns(session, table) ? List.of(scan.locatorColumn()) : List.of();
     }
 
     @Override
@@ -169,9 +201,31 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     public Optional<List<ConnectorColumn>> getWriteColumns(ConnectorSession session, ConnectorTableHandle handle,
             Optional<String> branchName) {
         rejectBranch(branchName);
-        Snapshot snapshot = pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime, cache);
+        var table = (DeltaLakeTableHandle) handle;
+        Snapshot snapshot = pinnedSnapshot(session, table, runtime, cache);
         DeltaKernelCompat.validateAppend(snapshot, runtime.properties.getCatalogType());
+        var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        if (scan != null && scan.operation() == WriteOperation.MERGE && scan.owns(session, table)) {
+            return Optional.of(DeltaLakeSchemaBuilder.mergeColumns(snapshot.getSchema()));
+        }
         return Optional.of(DeltaLakeSchemaBuilder.writeColumns(snapshot));
+    }
+
+    @Override
+    public Optional<List<ConnectorColumn>> getEvolvedMergeColumns(ConnectorSession session,
+            ConnectorTableHandle handle, List<ConnectorColumn> sourceColumns) {
+        var table = (DeltaLakeTableHandle) handle;
+        var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        if (scan == null || scan.operation() != WriteOperation.MERGE) {
+            throw new DorisConnectorException("Missing Delta MERGE target for schema evolution");
+        }
+        Snapshot base = pinnedSnapshot(session, table, runtime, cache);
+        scan.verify(session, table, base.getVersion());
+        var evolution = scan.bindEvolution(sourceColumns, () -> runtime.execute(() ->
+                DeltaKernelCompat.planMergeEvolution(runtime.engine(table.reference()), base,
+                        runtime.properties.getCatalogType(), sourceColumns)));
+        return Optional.of(DeltaLakeSchemaBuilder.mergeColumns(evolution.map(DeltaKernelCompat.MergeEvolution::schema)
+                .orElseGet(base::getSchema)));
     }
 
     @Override
@@ -210,8 +264,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     public ConnectorSinkPlan planWrite(ConnectorSession session, ConnectorWriteHandle handle) {
         rejectBranch(handle.getBranchName());
         WriteOperation operation = handle.getWriteOperation();
-        if (operation == WriteOperation.DELETE) {
-            return planDelete(session, handle);
+        if (isRowChange(operation)) {
+            return planRowChange(session, handle);
         }
         if (operation != WriteOperation.INSERT && operation != WriteOperation.OVERWRITE) {
             throw new DorisConnectorException("Unsupported Delta Lake write operation: " + handle.getWriteOperation());
@@ -241,7 +295,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
 
         TDeltaLakeTableSink sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable());
-        DeltaLakeWriteSchema binding = configureFiles(base, sink);
+        DeltaLakeWriteSchema binding = configureFiles(base, sink, null);
         staticPartitions(handle, base, sink);
         DeltaLakeOverwrite scope = overwrite ? DeltaLakeOverwrite.from(session, base, sink) : null;
         String location = base.getPath();
@@ -255,8 +309,9 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
     }
 
-    private static DeltaLakeWriteSchema configureFiles(Snapshot base, TDeltaLakeTableSink sink) {
-        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base);
+    private static DeltaLakeWriteSchema configureFiles(Snapshot base, TDeltaLakeTableSink sink,
+            DeltaKernelCompat.MergeEvolution evolution) {
+        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base, evolution);
         binding.configure(sink);
         sink.setEnableVariantShredding(base.getTableProperties().entrySet().stream()
                 .anyMatch(entry -> "delta.enableVariantShredding".equalsIgnoreCase(entry.getKey())
@@ -266,34 +321,47 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         return binding;
     }
 
-    private ConnectorSinkPlan planDelete(ConnectorSession session, ConnectorWriteHandle handle) {
-        // Each DV or CoW writer needs all matching positions for a source file. The planner
-        // can omit the file-path exchange when strict DML consistency is disabled.
-        if (!"true".equalsIgnoreCase(session.getSessionProperties().get("enable_strict_consistency_dml"))) {
+    private static TDeltaLakeWriteMode rowMode(WriteOperation operation, boolean vectors) {
+        if (operation == WriteOperation.DELETE) {
+            return vectors ? TDeltaLakeWriteMode.DELETE_DV : TDeltaLakeWriteMode.DELETE_COW;
+        }
+        return vectors ? TDeltaLakeWriteMode.MERGE_DV : TDeltaLakeWriteMode.MERGE_COW;
+    }
+
+    private ConnectorSinkPlan planRowChange(ConnectorSession session, ConnectorWriteHandle handle) {
+        WriteOperation operation = handle.getWriteOperation();
+        // UPDATE and MERGE require file distribution in the planner even in relaxed mode.
+        // Keep the DELETE check for the original position-delete contract.
+        if (operation == WriteOperation.DELETE
+                && !"true".equalsIgnoreCase(session.getSessionProperties().get("enable_strict_consistency_dml"))) {
             throw new DorisConnectorException("Delta Lake row-level DELETE requires enable_strict_consistency_dml=true"
                     + " to route all matching rows of each file to one writer");
         }
         var table = (DeltaLakeTableHandle) handle.getTableHandle();
         var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
-        if (scan == null || handle.isOverwrite() || !handle.getStaticPartitionSpec().isEmpty()
+        if (scan == null || scan.operation() != operation || handle.isOverwrite()
+                || !handle.getStaticPartitionSpec().isEmpty()
                 || !handle.getStaticPartitionNullKeys().isEmpty()) {
-            throw new DorisConnectorException("Missing or invalid Delta DELETE target binding");
+            throw new DorisConnectorException("Missing or invalid Delta " + operation + " target binding");
         }
         Snapshot base = pinnedSnapshot(session, table, runtime, cache);
         scan.verify(session, table, base.getVersion());
         if (runtime.resolver instanceof DeltaLakeGlueCatalog glue) {
             scan.checkRegistration(runtime.execute(() -> glue.registrationForDelete(table)));
         }
-        DeltaKernelCompat.validateDelete(base, runtime.properties.getCatalogType());
+        DeltaKernelCompat.validateRowChange(base, runtime.properties.getCatalogType(), operation);
         verifyBinding(table, base, handle.getBoundWriteMetadataIdentity());
-        var targets = scan.candidates();
+        var targets = scan.candidates(handle.isWritesDataFiles());
+        boolean vectors = DeltaKernelCompat.writesDeletionVectors(base);
+        boolean images = operation != WriteOperation.DELETE;
         var sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable())
-                .setDeleteTargetFiles(targets);
+                .setDeleteTargetFiles(targets).setWriteMode(rowMode(operation, vectors));
         DeltaLakeWriteSchema rewrite = null;
-        if (DeltaKernelCompat.writesDeletionVectors(base)) {
-            sink.setWriteMode(TDeltaLakeWriteMode.DELETE_DV).setTargetFileSizeBytes(targetFileSize(base))
+        if (vectors) {
+            sink.setTargetFileSizeBytes(targetFileSize(base))
                     .setDvRandomPrefixLength(DeltaKernelCompat.vectorPrefixLength(base));
-        } else {
+        }
+        if (!vectors || images) {
             boolean cdf = DeltaKernelCompat.changeDataFeedEnabled(base);
             boolean tracking = DeltaKernelCompat.rowTrackingEnabled(base);
             if (tracking) {
@@ -306,26 +374,31 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                     }
                 }
             }
-            rewrite = configureFiles(base, sink);
+            var evolution = scan.evolution().orElse(null);
+            if (evolution != null) {
+                DeltaLakeMergeSchema.verifyOutput(evolution.schema(), handle.getBoundTargetColumns());
+            }
+            rewrite = configureFiles(base, sink, evolution);
             // Leave the append schema unset so an append writer rejects the row locator.
             sink.setCowWriteSchema(sink.getWriteSchema());
             sink.unsetWriteSchema();
             var params = new TFileScanRangeParams();
             if (DeltaKernelCompat.hasColumnMapping(base)) {
                 params.setCurrentSchemaId(DeltaLakeSchemaBuilder.TABLE_SCHEMA_ID);
-                params.setHistorySchemaInfo(List.of(DeltaLakeSchemaBuilder.mappingSchema(base.getSchema(), false),
-                        DeltaLakeSchemaBuilder.mappingSchema(base.getSchema(), true)));
+                params.setHistorySchemaInfo(List.of(
+                        DeltaLakeSchemaBuilder.mappingSchema(rewrite.logicalSchema(), false),
+                        DeltaLakeSchemaBuilder.mappingSchema(rewrite.logicalSchema(), true)));
             }
-            sink.setWriteMode(TDeltaLakeWriteMode.DELETE_COW).setCowScanParams(params)
-                    .setChangeDataFeedEnabled(cdf);
+            sink.setCowScanParams(params).setChangeDataFeedEnabled(cdf);
         }
         var storage = runtime.execute(() -> runtime.writeStorage(table.reference()));
         configureStorage(sink, base.getPath(), runtime.storageContext.getStorageContext(), storage.backendProperties());
         var txn = (DeltaLakeConnectorTransaction) session.getCurrentTransaction()
-                .orElseThrow(() -> new DorisConnectorException("Delta Lake DELETE requires a bound transaction"));
-        txn.beginRowDelete(base, table, storage, scan, DeltaLakeStatementScope.readFence(session, table, runtime),
-                new DeltaLakeDeleteReports(base.getPath(), session.getQueryId(), targets,
-                        sink.getDvRandomPrefixLength(), rewrite, sink.isChangeDataFeedEnabled()),
+                .orElseThrow(() -> new DorisConnectorException("Delta Lake " + operation
+                        + " requires a bound transaction"));
+        txn.beginRowChange(base, table, storage, scan, DeltaLakeStatementScope.readFence(session, table, runtime),
+                new DeltaLakeRowChangeReports(base.getPath(), session.getQueryId(), targets,
+                        sink.getDvRandomPrefixLength(), rewrite, sink.isChangeDataFeedEnabled(), operation, vectors),
                 () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK)
                 .setDeltalakeTableSink(sink));
@@ -439,8 +512,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             ConnectorWriteHandle handle) {
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
         Snapshot snapshot = pinnedSnapshot(session, table, runtime, cache);
-        boolean delete = handle.getWriteOperation() == WriteOperation.DELETE;
-        String operation = delete ? "DELETE" : "INSERT";
+        String operation = handle.getWriteOperation().name();
         if (isOverwrite(handle)) {
             boolean explicit = !handle.getStaticPartitionSpec().isEmpty()
                     || !handle.getStaticPartitionNullKeys().isEmpty();
@@ -449,10 +521,10 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         output.append(prefix).append("  DELTA LAKE ").append(operation).append(": ")
                 .append(table.getDatabase()).append('.')
                 .append(table.getTable());
-        if (delete) {
+        if (isRowChange(handle.getWriteOperation())) {
             // Whole-file proof runs only at execution. EXPLAIN describes the planned row path.
-            output.append(", rowMode=").append(DeltaKernelCompat.writesDeletionVectors(snapshot)
-                    ? TDeltaLakeWriteMode.DELETE_DV : TDeltaLakeWriteMode.DELETE_COW);
+            output.append(", rowMode=").append(rowMode(handle.getWriteOperation(),
+                    DeltaKernelCompat.writesDeletionVectors(snapshot)));
         } else {
             output.append(", compression=").append(compression(snapshot));
         }

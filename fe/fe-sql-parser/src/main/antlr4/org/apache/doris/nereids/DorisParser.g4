@@ -400,7 +400,7 @@ dmlStatementBody[ExplainContext explainContext, CteContext cteContext]
         (USING relations)?
         whereClause?
         organization=queryOrganization?                                #delete
-    | MERGE INTO targetTable=multipartIdentifier
+    | MERGE (WITH SCHEMA EVOLUTION)? INTO targetTable=multipartIdentifier
         (AS? identifier)? USING srcRelation=relationPrimary
         ON expression
         (mergeMatchedClause | mergeNotMatchedClause)+                   #mergeInto
@@ -426,13 +426,13 @@ nonExplainableDmlStatement
     ;
 
 mergeMatchedClause
-    : WHEN MATCHED (AND casePredicate=expression)? THEN
-        (UPDATE SET updateAssignmentSeq | DELETE)
+    : WHEN (MATCHED | NOT MATCHED BY SOURCE) (AND casePredicate=expression)? THEN
+        (UPDATE SET (updateAssignmentSeq | ASTERISK) | DELETE)
     ;
 
 mergeNotMatchedClause
     : WHEN NOT MATCHED (AND casePredicate=expression)? THEN
-        INSERT cols=identifierList? VALUES rowConstructor
+        INSERT (ASTERISK | cols=identifierList? VALUES rowConstructor)
     ;
 
 createStatement
@@ -2445,6 +2445,7 @@ nonReserved
     | ESCAPE
     | EVENTS
     | EVERY
+    | EVOLUTION
     | EXCLUDE
     | EXPIRED
     | EXTERNAL
@@ -2653,6 +2654,7 @@ nonReserved
     | SNAPSHOT
     | SNAPSHOTS
     | SONAME
+    | SOURCE
     | SPLIT
     | SQL
     | STAGE

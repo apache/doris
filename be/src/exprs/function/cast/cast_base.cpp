@@ -78,25 +78,48 @@ ChildNullMask build_child_null_mask(const NullMap::value_type* parent_null_map,
             .mask_holder = nullptr};
 }
 
-// Remove the duplicated keys of every map in the column, also the maps inside arrays, structs
-// and map values. The last value of a key wins, as in map().
-static Status deduplicate_map_keys(IColumn& column) {
+Status normalize_cast_map(ColumnMap& map, bool reject_duplicates,
+                          const NullMap::value_type* parent_null_map) {
+    if (!reject_duplicates) {
+        return map.deduplicate_keys();
+    }
+
+    // Converting "01" and "1" to INT can silently discard an entry. Reuse the
+    // normal deduplication pass and only inspect row lengths when it removed keys.
+    const auto offsets = map.get_offsets_ptr();
+    const auto entries = map.get_keys_ptr()->size();
+    RETURN_IF_ERROR(map.deduplicate_keys());
+    if (map.get_keys_ptr()->size() != entries) {
+        const auto& original = offsets->get_data();
+        for (size_t i = 0; i < map.size(); ++i) {
+            // A NULL parent can hide arbitrary payload, including colliding keys.
+            if ((!parent_null_map || !parent_null_map[i]) &&
+                map.size_at(i) != original[i] - original[i - 1]) {
+                return Status::InvalidArgument("Duplicate MAP key after assignment conversion");
+            }
+        }
+    }
+    return Status::OK();
+}
+
+// A text conversion can contain maps inside arrays, structs and other maps.
+static Status deduplicate_map_keys(IColumn& column, bool reject_duplicates) {
     if (auto* nullable = check_and_get_column<ColumnNullable>(column)) {
-        return deduplicate_map_keys(nullable->get_nested_column());
+        return deduplicate_map_keys(nullable->get_nested_column(), reject_duplicates);
     }
     if (auto* array = check_and_get_column<ColumnArray>(column)) {
-        return deduplicate_map_keys(array->get_data());
+        return deduplicate_map_keys(array->get_data(), reject_duplicates);
     }
     if (auto* st = check_and_get_column<ColumnStruct>(column)) {
         for (size_t i = 0; i < st->tuple_size(); ++i) {
-            RETURN_IF_ERROR(deduplicate_map_keys(st->get_column(i)));
+            RETURN_IF_ERROR(deduplicate_map_keys(st->get_column(i), reject_duplicates));
         }
         return Status::OK();
     }
     if (auto* map = check_and_get_column<ColumnMap>(column)) {
         // Values last: the ones dropped with a duplicated key are not visited.
-        RETURN_IF_ERROR(map->deduplicate_keys());
-        return deduplicate_map_keys(map->get_values());
+        RETURN_IF_ERROR(normalize_cast_map(*map, reject_duplicates));
+        return deduplicate_map_keys(map->get_values(), reject_duplicates);
     }
     return Status::OK();
 }
@@ -301,13 +324,12 @@ FunctionContextWrapperType bind_cast_executor(FunctionContext* context,
     };
 }
 
-/// the only difference between these two functions is throw error or not when parsing fail.
-/// the return columns are both nullable columns.
-Status cast_from_string_to_complex_type(RuntimeState* state,
-                                        const ColumnWithTypeAndName& source_column,
-                                        ColumnWithTypeAndName& target_column,
-                                        size_t input_rows_count,
-                                        const NullMap::value_type* null_map) {
+template <bool strict, bool reject_duplicates>
+static Status cast_from_string_to_complex_type(RuntimeState* state,
+                                               const ColumnWithTypeAndName& source_column,
+                                               ColumnWithTypeAndName& target_column,
+                                               size_t input_rows_count,
+                                               const NullMap::value_type* null_map) {
     const auto* col_from =
             assert_cast<const DataTypeString::ColumnType*>(source_column.column.get());
 
@@ -329,54 +351,27 @@ Status cast_from_string_to_complex_type(RuntimeState* state,
             nullable_col_to.insert_default();
         } else {
             auto str = col_from->get_data_at(i);
-            Status st = to_serde->from_string(str, nested_column, options);
-            if (st.ok()) {
-                nullable_col_to.get_null_map_data().push_back(0);
-            } else {
-                nullable_col_to.insert_default(); // fill null if fail
+            if constexpr (strict) {
+                RETURN_IF_ERROR(to_serde->from_string_strict_mode(str, nested_column, options));
+            } else if (!to_serde->from_string(str, nested_column, options).ok()) {
+                nullable_col_to.insert_default();
+                continue;
             }
+            nullable_col_to.get_null_map_data().push_back(0);
         }
     }
 
-    RETURN_IF_ERROR(deduplicate_map_keys(nested_column));
+    RETURN_IF_ERROR(deduplicate_map_keys(nested_column, reject_duplicates));
     target_column.column = std::move(to_column);
     return Status::OK();
 }
 
-Status cast_from_string_to_complex_type_strict_mode(RuntimeState* state,
-                                                    const ColumnWithTypeAndName& source_column,
-                                                    ColumnWithTypeAndName& target_column,
-                                                    size_t input_rows_count,
-                                                    const NullMap::value_type* null_map) {
-    const auto* col_from =
-            assert_cast<const DataTypeString::ColumnType*>(source_column.column.get());
-
-    auto to_type = target_column.type;
-    auto to_serde = remove_nullable(to_type)->get_serde();
-
-    // string to complex type is always nullable
-    MutableColumnPtr to_column = make_nullable(to_type)->create_column();
-    auto& nullable_col_to = assert_cast<ColumnNullable&>(*to_column);
-    auto& nested_column = nullable_col_to.get_nested_column();
-
-    DataTypeSerDe::FormatOptions options;
-    options.converted_from_string = true;
-    options.escape_char = '\\';
-    options.timezone = &state->timezone_obj();
-
-    for (size_t i = 0; i < input_rows_count; ++i) {
-        if (null_map && null_map[i]) {
-            to_column->insert_default();
-        } else {
-            auto str = col_from->get_data_at(i);
-            RETURN_IF_ERROR(to_serde->from_string_strict_mode(str, nested_column, options));
-            // fill not null if success
-            nullable_col_to.get_null_map_data().push_back(0);
-        }
+WrapperType create_string_to_complex_wrapper(const CastOptions& options) {
+    if (!options.strict_mode) {
+        return cast_from_string_to_complex_type<false, false>;
     }
-    RETURN_IF_ERROR(deduplicate_map_keys(nested_column));
-    target_column.column = std::move(to_column);
-    return Status::OK();
+    return options.reject_duplicate_map_keys ? cast_from_string_to_complex_type<true, true>
+                                             : cast_from_string_to_complex_type<true, false>;
 }
 
 } // namespace doris::CastWrapper

@@ -134,7 +134,7 @@ Status MergePartitioner::do_partitioning(RuntimeState* state, Block* block) cons
         if (is_insert_op(op)) {
             has_insert = true;
         }
-        if (is_delete_op(op)) {
+        if (routes_by_row_id(op)) {
             has_delete = true;
         }
         if (op == kUpdateOperation) {
@@ -189,10 +189,10 @@ Status MergePartitioner::do_partitioning(RuntimeState* state, Block* block) cons
         }
         if (is_insert_op(op)) {
             _channel_ids[i] = _insert_random ? _next_rr_channel() : insert_hashes[i];
-        } else if (is_delete_op(op)) {
+        } else if (routes_by_row_id(op)) {
             _channel_ids[i] = delete_hashes[i];
         } else {
-            return Status::InternalError("Unknown Iceberg merge operation {}", op);
+            return Status::InternalError("Unknown merge operation {}", op);
         }
     }
 

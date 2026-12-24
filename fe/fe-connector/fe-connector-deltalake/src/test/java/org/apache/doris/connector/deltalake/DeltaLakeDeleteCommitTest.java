@@ -34,6 +34,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.commit.CommitFailedException;
 import io.delta.kernel.internal.actions.DeletionVectorDescriptor;
+import io.delta.kernel.internal.checksum.CRCInfo;
 import io.delta.kernel.internal.deletionvectors.Base85Codec;
 import io.delta.kernel.internal.deletionvectors.DeletionVectorStoredBitmap;
 import io.delta.kernel.transaction.DataLayoutSpec;
@@ -139,13 +140,13 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
                 .setDvSizeInBytes(size).setDvCardinality(total);
     }
 
-    private DeltaLakeDeleteReports reports() {
-        return new DeltaLakeDeleteReports(base.getPath(), QUERY, targets, 3);
+    private DeltaLakeRowChangeReports reports() {
+        return new DeltaLakeRowChangeReports(base.getPath(), QUERY, targets, 3);
     }
 
     private DeltaLakeConnectorTransaction transaction(Snapshot snapshot) throws Exception {
         var txn = new DeltaLakeConnectorTransaction(1, runtime, QUERY);
-        txn.beginRowDelete(snapshot, null, new DeltaLakeUnityCatalog.WriteStorage(
+        txn.beginRowChange(snapshot, null, new DeltaLakeUnityCatalog.WriteStorage(
                         runtime.engine, runtime.fileIO(), Map.of()), null,
                 DeltaLakeStatementScope.ReadFence.NONE, reports(), invalidations::incrementAndGet);
         return txn;
@@ -213,6 +214,94 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(2, crc.get("numFiles").asLong());
         Assertions.assertEquals(84, crc.get("tableSizeBytes").asLong());
         Assertions.assertTrue(crc.path("domainMetadata").toString().contains("99"));
+        Assertions.assertEquals(2, crc.path("allFiles").size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 20, 21})
+    void preserveKernelFileListPolicyForOrdinaryFiles(int count) throws Exception {
+        create();
+        Object[] adds = new Object[count];
+        for (int i = 0; i < count; i++) {
+            adds[i] = Map.of("add", Map.of("path", name(QUERY, i), "size", 42, "partitionValues", Map.of(),
+                    "dataChange", true, "modificationTime", 7, "stats", STATS));
+        }
+        log(1, adds);
+        DeltaKernelCompat.recoveredCommitHooks(runtime.engine, latest(), 1);
+        var crc = JSON.readTree(Files.readString(version(1).resolveSibling("00000000000000000001.crc")));
+        Assertions.assertEquals(count, crc.get("numFiles").asLong());
+        Assertions.assertEquals(42L * count, crc.get("tableSizeBytes").asLong());
+        if (count <= CRCInfo.DEFAULT_ALL_FILES_IN_CRC_THRESHOLD) {
+            Assertions.assertEquals(count, crc.path("allFiles").size());
+        } else {
+            Assertions.assertFalse(crc.hasNonNull("allFiles"));
+        }
+    }
+
+    @Test
+    void recoverChecksumForFilesWithAndWithoutVectors() throws Exception {
+        fixture();
+        DeltaKernelCompat.recoveredCommitHooks(runtime.engine, base, 1);
+        Path path = version(1).resolveSibling("00000000000000000001.crc");
+        String original = Files.readString(path);
+        var crc = JSON.readTree(original);
+        Assertions.assertEquals(2, crc.get("numFiles").asLong());
+        Assertions.assertEquals(84, crc.get("tableSizeBytes").asLong());
+        Assertions.assertEquals(1, crc.get("numDeletionVectorsOpt").asLong());
+        Assertions.assertEquals(1, crc.get("numDeletedRecordsOpt").asLong());
+        Assertions.assertTrue(crc.path("domainMetadata").toString().contains("99"));
+        Assertions.assertFalse(crc.hasNonNull("allFiles"));
+        DeltaKernelCompat.recoveredCommitHooks(runtime.engine, base, 1);
+        Assertions.assertEquals(original, Files.readString(path));
+    }
+
+    @Test
+    void mergeCommitsSharedVectorsAlongsideNewDataAndCompleteChanges() throws Exception {
+        fixture();
+        targets.values().forEach(target -> target.setPartitionValues(List.of()).setPartitionNullMask(List.of()));
+        var transaction = new DeltaLakeConnectorTransaction(1, runtime, QUERY);
+        var reports = new DeltaLakeRowChangeReports(base.getPath(), QUERY, targets, 3,
+                DeltaLakeWriteSchema.from(base), true, WriteOperation.MERGE, true);
+        transaction.beginRowChange(base, null, new DeltaLakeUnityCatalog.WriteStorage(
+                runtime.engine, runtime.fileIO(), Map.of()), null, DeltaLakeStatementScope.ReadFence.NONE,
+                reports, invalidations::incrementAndGet);
+        // A updates one row, B deletes three, a new source row is inserted.
+        for (int i = 0; i < 6; i++) {
+            String relative = "_change_data/" + name(QUERY, i).replace("part-", "cdc-");
+            var cdc = data(relative, List.of()).setFilePath(base.getPath() + "/" + relative)
+                    .setEntryType(TDeltaLakeCommitEntryType.ADD_CDC_FILE).setUpdatedRows(i == 0 || i == 4 ? 1 : 0);
+            if (i < 4) {
+                cdc.setReferencedDataFilePath(i == 0 ? A : B);
+            }
+            transaction.addCommitData(serialize(cdc));
+        }
+        transaction.addCommitData(serialize(first.setUpdatedRows(1)));
+        transaction.addCommitData(serialize(second.setUpdatedRows(0)));
+        for (int i = 0; i < 2; i++) {
+            var image = data(name(QUERY, i), List.of()).setFilePath(base.getPath() + "/" + name(QUERY, i))
+                    .setEntryType(TDeltaLakeCommitEntryType.ADD_DATA_FILE).setUpdatedRows(i);
+            transaction.addCommitData(serialize(image));
+        }
+        transaction.addCommitData(serialize(first));
+        Assertions.assertEquals(5, transaction.getUpdateCnt());
+        transaction.commit();
+        Assertions.assertEquals(2, latest().getVersion());
+        Assertions.assertEquals(2, actions(2, "remove").size());
+        Assertions.assertEquals(4, actions(2, "add").size());
+        Assertions.assertEquals(6, actions(2, "cdc").size());
+        var metrics = actions(2, "commitInfo").get(0).get("operationMetrics");
+        Assertions.assertEquals("1", metrics.get("numTargetRowsUpdated").asText());
+        Assertions.assertEquals("3", metrics.get("numTargetRowsDeleted").asText());
+        Assertions.assertEquals("1", metrics.get("numTargetRowsInserted").asText());
+        Assertions.assertTrue(actions(2, "domainMetadata").get(0).get("configuration").asText().contains("101"));
+        var crc = JSON.readTree(Files.readString(version(2).resolveSibling("00000000000000000002.crc")));
+        Assertions.assertEquals(4, crc.get("numFiles").asLong());
+        Assertions.assertEquals(2, crc.get("numDeletionVectorsOpt").asLong());
+        Assertions.assertEquals(5, crc.get("numDeletedRecordsOpt").asLong());
+        Assertions.assertEquals(actions(2, "add").stream().mapToLong(a -> a.get("size").asLong()).sum(),
+                crc.get("tableSizeBytes").asLong());
+        Assertions.assertTrue(crc.path("domainMetadata").toString().contains("101"));
+        Assertions.assertFalse(crc.hasNonNull("allFiles"));
     }
 
     @Test
@@ -234,7 +323,7 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
                 second.deepCopy().setEntryType(TDeltaLakeCommitEntryType.ADD_DATA_FILE))) {
             Assertions.assertThrows(DorisConnectorException.class, () -> accepted.add(bad), bad.toString());
         }
-        var wrongOwner = new DeltaLakeDeleteReports(base.getPath(), "e-f", targets, 3);
+        var wrongOwner = new DeltaLakeRowChangeReports(base.getPath(), "e-f", targets, 3);
         Assertions.assertThrows(DorisConnectorException.class, () -> wrongOwner.add(first));
         accepted.add(second);
         accepted.validateComplete();
@@ -279,7 +368,7 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
         var accepted = reports();
         accepted.add(first);
         accepted.add(second);
-        var changes = DeltaKernelCompat.rowDelete(runtime.engine, base, accepted, Map.of(), Map.of(),
+        var changes = DeltaKernelCompat.rowChanges(runtime.engine, base, accepted, Map.of(), Map.of(),
                 path -> path, () -> false);
         var receipt = new DeltaLakeCommitReceipt(DeltaKernelCompat.filesystemCommitSource(base.getPath()),
                 DeltaKernelCompat.commitProbe(null, changes, Set.of()));
@@ -489,23 +578,23 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
     @Test
     void onlyTightAllNullCountsBecomeThePhysicalCount() throws Exception {
         String tight = "{\"tightBounds\":true,\"numRecords\":50,\"nullCount\":{\"s\":{\"n\":48,\"m\":1},\"k\":0}}";
-        var stats = JSON.readTree(DeltaLakeDeleteReports.widenStats(tight, 50, 2));
+        var stats = JSON.readTree(DeltaLakeRowChangeReports.widenStats(tight, 50, 2));
         Assertions.assertEquals(50, stats.at("/nullCount/s/n").asInt());
         Assertions.assertEquals(1, stats.at("/nullCount/s/m").asInt());
         Assertions.assertEquals(0, stats.at("/nullCount/k").asInt());
         Assertions.assertFalse(stats.get("tightBounds").asBoolean());
-        var wide = JSON.readTree(DeltaLakeDeleteReports.widenStats(tight.replace("true", "false"), 50, 2));
+        var wide = JSON.readTree(DeltaLakeRowChangeReports.widenStats(tight.replace("true", "false"), 50, 2));
         Assertions.assertEquals(48, wide.at("/nullCount/s/n").asInt());
         // A second DV update must not reinterpret a wide count as an exact live count.
-        var again = JSON.readTree(DeltaLakeDeleteReports.widenStats(stats.toString(), 50, 49));
+        var again = JSON.readTree(DeltaLakeRowChangeReports.widenStats(stats.toString(), 50, 49));
         Assertions.assertEquals(stats, again);
-        var absent = JSON.readTree(DeltaLakeDeleteReports.widenStats(
+        var absent = JSON.readTree(DeltaLakeRowChangeReports.widenStats(
                 tight.replace("\"tightBounds\":true,", ""), 50, 2));
         Assertions.assertEquals(wide, absent);
         Assertions.assertThrows(DorisConnectorException.class,
-                () -> DeltaLakeDeleteReports.widenStats(tight.replace("48", "49"), 50, 2));
+                () -> DeltaLakeRowChangeReports.widenStats(tight.replace("48", "49"), 50, 2));
         Assertions.assertEquals(JSON.readTree("{\"numRecords\":50,\"tightBounds\":false}"),
-                JSON.readTree(DeltaLakeDeleteReports.widenStats(null, 50, 2)));
+                JSON.readTree(DeltaLakeRowChangeReports.widenStats(null, 50, 2)));
     }
 
     record Request(ConnectorTableHandle getTableHandle, String getBoundWriteMetadataIdentity)

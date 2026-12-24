@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.literal;
 
 import org.apache.doris.nereids.exceptions.CastException;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DateType;
 import org.apache.doris.nereids.types.DateV2Type;
@@ -34,6 +35,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+
+import java.util.List;
 
 public class StringLikeLiteralTest {
     @Test
@@ -248,6 +251,26 @@ public class StringLikeLiteralTest {
         StringLiteral finalS2 = s;
         Assertions.assertThrows(CastException.class, () -> finalS2.uncheckedCastTo(DecimalV3Type.createDecimalV3Type(6, 2)));
 
+    }
+
+    @Test
+    void testCheckedStringCastUsesCallerStrictness() {
+        try (MockedStatic<SessionVariable> session = Mockito.mockStatic(SessionVariable.class)) {
+            session.when(SessionVariable::enableStrictCast).thenReturn(false);
+            StringLiteral fraction = new StringLiteral("1.98");
+            Assertions.assertEquals(new IntegerLiteral(1), fraction.checkedCastTo(IntegerType.INSTANCE));
+            Assertions.assertThrows(CastException.class, () -> fraction.checkedCastTo(IntegerType.INSTANCE, true));
+            Assertions.assertThrows(CastException.class, () -> new ArrayLiteral(List.of(fraction))
+                    .checkedCastTo(ArrayType.of(IntegerType.INSTANCE), true));
+            Assertions.assertThrows(CastException.class, () -> new StringLiteral("2020-02-01 00-00-00")
+                    .checkedCastTo(TimeStampTzType.SYSTEM_DEFAULT, true));
+            Assertions.assertEquals(new IntegerLiteral(7),
+                    new StringLiteral(" +7 ").checkedCastTo(IntegerType.INSTANCE, true));
+
+            session.when(SessionVariable::enableStrictCast).thenReturn(true);
+            Assertions.assertThrows(CastException.class, () -> fraction.checkedCastTo(IntegerType.INSTANCE));
+            Assertions.assertEquals(new IntegerLiteral(1), fraction.checkedCastTo(IntegerType.INSTANCE, false));
+        }
     }
 
     @Test

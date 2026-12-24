@@ -29,11 +29,7 @@ WrapperType create_struct_wrapper(const CastOptions& options, const DataTypePtr&
                                   const DataTypeStruct& to_type) {
     // support CAST AS Struct from string
     if (is_string_type(from_type->get_primitive_type())) {
-        if (options.strict_mode) {
-            return cast_from_string_to_complex_type_strict_mode;
-        } else {
-            return cast_from_string_to_complex_type;
-        }
+        return create_string_to_complex_wrapper(options);
     }
 
     // only support CAST AS Struct from struct or string types

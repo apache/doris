@@ -88,6 +88,7 @@ final class DeltaLakeWriteSchema {
     }
 
     private final StructType logicalSchema;
+    private final DeltaKernelCompat.MergeEvolution evolution;
     private final TDeltaLakeColumnMappingMode mode;
     private final TSchema fileSchema;
     private final List<String> partitions;
@@ -99,14 +100,33 @@ final class DeltaLakeWriteSchema {
     private final Map<String, Leaf> indexed;
 
     static DeltaLakeWriteSchema from(Snapshot snapshot) {
-        return new DeltaLakeWriteSchema(snapshot.getSchema(), DeltaLakeSchemaBuilder.columnMappingMode(snapshot),
+        return from(snapshot, null);
+    }
+
+    static DeltaLakeWriteSchema from(Snapshot snapshot, DeltaKernelCompat.MergeEvolution evolution) {
+        return new DeltaLakeWriteSchema(evolution == null ? snapshot.getSchema() : evolution.schema(),
+                DeltaLakeSchemaBuilder.columnMappingMode(snapshot),
                 snapshot.getPartitionColumnNames(), DeltaKernelCompat.materializesPartitionColumns(snapshot),
-                snapshot.getTableProperties());
+                snapshot.getTableProperties(), evolution);
+    }
+
+    DeltaKernelCompat.MergeEvolution evolution() {
+        return evolution;
+    }
+
+    StructType logicalSchema() {
+        return logicalSchema;
     }
 
     DeltaLakeWriteSchema(StructType logicalSchema, TDeltaLakeColumnMappingMode mode, List<String> partitions,
             boolean materialized, Map<String, String> properties) {
+        this(logicalSchema, mode, partitions, materialized, properties, null);
+    }
+
+    private DeltaLakeWriteSchema(StructType logicalSchema, TDeltaLakeColumnMappingMode mode, List<String> partitions,
+            boolean materialized, Map<String, String> properties, DeltaKernelCompat.MergeEvolution evolution) {
         this.logicalSchema = logicalSchema;
+        this.evolution = evolution;
         this.mode = mode;
         this.fileSchema = DeltaLakeSchemaBuilder.writeSchema(logicalSchema, mode);
         this.partitions = DeltaLakePartitionValues.fields(logicalSchema, partitions).stream()
@@ -276,6 +296,11 @@ final class DeltaLakeWriteSchema {
             boolean isNull = nulls.get(i) || empty;
             if (isNull && !partition.isNullable()) {
                 throw new DorisConnectorException("NULL for NOT NULL Delta partition column " + partition.getName());
+            }
+            if (rewrite && !isNull && type instanceof TimestampNTZType) {
+                // Only the Kernel write context needs the widened literal. The add action
+                // inherits the old physical partition map without changing the source report.
+                text = DeltaLakePartitionValues.widenDatePartition(partition, text);
             }
             result.put(partition.getName(), isNull ? Literal.ofNull(type) : literal(type, text));
         }

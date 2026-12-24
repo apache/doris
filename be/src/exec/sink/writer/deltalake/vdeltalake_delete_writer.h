@@ -25,25 +25,42 @@
 
 namespace doris {
 class TDeltaLakeTableSink;
+class TDeltaLakeCommitData;
+class VDeltaLakeTableWriter;
 
 Status calculate_delta_deletion_vector_frame_size(size_t bitmap_size, size_t* bytes);
 
+// Retire the original file positions for DELETE, UPDATE and MERGE. Row changes
+// also stream their after-images through a partitioned table writer.
 class VDeltaLakeDeleteWriter final : public VDeltaLakeWriter {
 public:
     VDeltaLakeDeleteWriter(std::shared_ptr<const TDeltaLakeTableSink> sink,
-                           const VExprContextSPtrs& exprs)
-            : VDeltaLakeWriter(exprs), _sink(std::move(sink)) {}
+                           const VExprContextSPtrs& exprs);
+    ~VDeltaLakeDeleteWriter() override;
 
 private:
     Status _open(RuntimeProfile* profile) override;
     Status _write(Block block) override;
+    Status _write_changes(Block& block);
+    Status _record_positions(const Block& block);
     Status _finish_writes() override;
-    void _reset() override { _positions.clear(); }
+    void _reset() override;
 
     const std::shared_ptr<const TDeltaLakeTableSink> _sink;
-    DorisMap<std::string, DeletionVector, std::less<>> _positions;
+    struct Positions {
+        DeletionVector hits;
+        DeletionVector preimages;
+        // Allocate only for conditional MERGE matches without an action.
+        std::unique_ptr<DeletionVector> matched_only;
+        int64_t updates = 0;
+    };
+    DorisMap<std::string, Positions, std::less<>> _positions;
+    DorisVector<TDeltaLakeCommitData> _reports;
+    std::unique_ptr<VDeltaLakeTableWriter> _images;
     RuntimeProfile* _profile = nullptr;
     RuntimeProfile::Counter* _rows = nullptr;
+    RuntimeProfile::Counter* _updated = nullptr;
+    RuntimeProfile::Counter* _inserted = nullptr;
     RuntimeProfile::Counter* _files = nullptr;
     RuntimeProfile::Counter* _bytes = nullptr;
     RuntimeProfile::Counter* _bitmap_bytes = nullptr;

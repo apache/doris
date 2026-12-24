@@ -34,6 +34,9 @@ public final class MergeOperation {
     public static final byte UPDATE_OPERATION_NUMBER = 3;
     public static final byte UPDATE_INSERT_OPERATION_NUMBER = 4;
     public static final byte UPDATE_DELETE_OPERATION_NUMBER = 5;
+    // A connector that checks ON matches also sees matched rows without a selected action.
+    public static final byte MATCH_ONLY_OPERATION_NUMBER = 6;
+    public static final byte DELETE_ONCE_OPERATION_NUMBER = 7;
 
     private MergeOperation() {}
 }

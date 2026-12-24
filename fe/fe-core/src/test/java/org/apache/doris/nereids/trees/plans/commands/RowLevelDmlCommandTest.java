@@ -17,10 +17,12 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.PlannerHook;
@@ -30,6 +32,7 @@ import org.apache.doris.nereids.trees.plans.commands.insert.BaseExternalTableIns
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelDeleteSink;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
@@ -66,19 +69,39 @@ public class RowLevelDmlCommandTest {
     private final PhysicalSink<?> physicalSink = Mockito.mock(PhysicalSink.class);
 
     @Test
-    public void emptyTargetBehindTheRequiredExchangeSkipsOnlyPositionDeletes() {
+    public void writeAuthorizationPrecedesConnectorAccess() {
+        ConnectContext ctx = Mockito.mock(ConnectContext.class, Mockito.RETURNS_DEEP_STUBS);
+        DatabaseIf<?> db = Mockito.mock(DatabaseIf.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(db.getCatalog().getName()).thenReturn("lake");
+        Mockito.when(db.getFullName()).thenReturn("db");
+        Mockito.doReturn(db).when(table).getDatabase();
+        Mockito.when(table.getName()).thenReturn("dest");
+        RowLevelDmlArgs args = RowLevelDmlArgs.forUpdate(table, ImmutableList.of("dest"), null,
+                ImmutableList.of(), null);
+        RowLevelDmlCommand command = new RowLevelDmlCommand(transform, args, RowLevelDmlOp.UPDATE);
+        UserException error = Assertions.assertThrows(UserException.class, () -> command.run(ctx, stmtExecutor));
+        Assertions.assertTrue(error.getMessage().contains("LOAD"), error::getMessage);
+        Mockito.verify(ctx.getEnv().getAccessManager()).checkTblPriv(ctx, "lake", "db", "dest", PrivPredicate.LOAD);
+        Mockito.verifyNoInteractions(transform);
+    }
+
+    @Test
+    public void emptyTargetBehindTheRequiredExchangeSkipsOnlyPositionBasedDml() {
         PhysicalExternalRowLevelDeleteSink<?> delete = Mockito.mock(PhysicalExternalRowLevelDeleteSink.class);
+        PhysicalExternalRowLevelMergeSink<?> merge = Mockito.mock(PhysicalExternalRowLevelMergeSink.class);
         PhysicalDistribute<?> exchange = Mockito.mock(PhysicalDistribute.class);
         PhysicalEmptyRelation empty = Mockito.mock(PhysicalEmptyRelation.class);
-        for (PhysicalSink<?> sink : ImmutableList.<PhysicalSink<?>>of(delete, physicalSink)) {
+        for (PhysicalSink<?> sink : ImmutableList.<PhysicalSink<?>>of(delete, merge, physicalSink)) {
             Mockito.doReturn(ImmutableList.of(exchange)).when(sink).children();
             Mockito.doReturn(exchange).when(sink).child(0);
         }
         Mockito.doReturn(empty).when(exchange).child(0);
         Assertions.assertTrue(RowLevelDmlCommand.childIsEmptyRelation(delete));
+        Assertions.assertTrue(RowLevelDmlCommand.childIsEmptyRelation(merge));
         Assertions.assertFalse(RowLevelDmlCommand.childIsEmptyRelation(physicalSink));
         Mockito.doReturn(analyzedPlan).when(exchange).child(0);
         Assertions.assertFalse(RowLevelDmlCommand.childIsEmptyRelation(delete));
+        Assertions.assertFalse(RowLevelDmlCommand.childIsEmptyRelation(merge));
     }
 
     private void invoke() {

@@ -60,6 +60,13 @@ class QueryOrDmlCommonPrefixTest {
                 Arguments.of("CTE merge",
                         "WITH c AS (SELECT 1 AS id) MERGE INTO t USING c ON t.id = c.id "
                                 + "WHEN MATCHED THEN UPDATE SET v = 1"),
+                Arguments.of("explain CTE merge by source",
+                        "EXPLAIN WITH source AS (SELECT 1 AS id) MERGE INTO t USING source ON t.id = source.id "
+                                + "WHEN NOT MATCHED BY SOURCE AND id = 2 THEN UPDATE SET v = 1 "
+                                + "WHEN NOT MATCHED BY SOURCE THEN DELETE"),
+                Arguments.of("CTE merge with schema evolution",
+                        "WITH evolution AS (SELECT 1 AS id) MERGE WITH SCHEMA EVOLUTION INTO t USING evolution s "
+                                + "ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"),
                 Arguments.of("job DML prefix",
                         "CREATE JOB db.job ON SCHEDULE AT '2026-01-01 00:00:00' DO "
                                 + "EXPLAIN WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c"),

@@ -35,6 +35,7 @@
 #include "core/field.h"
 #include "exprs/function/cast/cast_base.h"
 #include "exprs/function/cast/cast_test.h"
+#include "runtime/runtime_state.h"
 #include "testutil/column_helper.h"
 
 namespace doris {
@@ -282,8 +283,35 @@ TEST_F(FunctionCastTest, test_cast_map_unchanged_key_with_null_row) {
     EXPECT_EQ(to_type->to_string(*block.get_by_position(1).column, 1), "{1:2}");
 }
 
-// A duplicated key keeps its last value in every map of the result, also in the maps inside
-// arrays, structs and map values, as it does in the top level map.
+TEST_F(FunctionCastTest, CheckedMapKeysRejectOnlyVisibleCollisions) {
+    ColumnMapBuilder<DataTypeString, DataTypeInt32> builder;
+    builder.add({{"01", 10}, {"1", 20}});
+    builder.add({{"1", 30}, {"2", 40}});
+    auto target = make_nullable(
+            std::make_shared<DataTypeMap>(make_nullable(std::make_shared<DataTypeInt32>()),
+                                          make_nullable(std::make_shared<DataTypeInt32>())));
+    RuntimeState state;
+    auto cast = [&](bool checked, ColumnWithTypeAndName& output) {
+        auto source = builder.build();
+        auto fn = CastWrapper::bind_cast_executor(
+                CastOptions {.strict_mode = true, .reject_duplicate_map_keys = checked},
+                source.type, target);
+        return fn(&state, source, output, 2, nullptr);
+    };
+    ColumnWithTypeAndName result {nullptr, target, "to"};
+    ASSERT_TRUE(cast(false, result).ok());
+    EXPECT_EQ("{1:20}", target->to_string(*result.column, 0));
+    auto status = cast(true, result);
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    // A masked row may retain both keys. Its hidden payload must not affect row 1.
+    builder.null_map[0] = 1;
+    ASSERT_TRUE(cast(true, result).ok());
+    EXPECT_TRUE(result.column->is_null_at(0));
+    EXPECT_EQ("{1:30, 2:40}", target->to_string(*result.column, 1));
+}
+
+// Ordinary CAST keeps the last value even in nested maps. A checked conversion
+// must reject the same collision at every nesting level.
 TEST_F(FunctionCastTest, test_from_string_deduplicates_nested_map_keys) {
     auto map_type = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeMap>(
             std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>()),
@@ -311,6 +339,19 @@ TEST_F(FunctionCastTest, test_from_string_deduplicates_nested_map_keys) {
              R"({"outer":[{"a":1,"a":2}],"outer":[{"b":1,"b":2}]})", R"({"outer":[{"b":2}]})"},
     };
 
+    RuntimeState state;
+    for (const auto& c : cases) {
+        auto source = std::make_shared<DataTypeString>();
+        auto fn = CastWrapper::bind_cast_executor(
+                CastOptions {.strict_mode = true, .reject_duplicate_map_keys = true}, source,
+                c.to_type);
+        ColumnWithTypeAndName output {nullptr, c.to_type, "to"};
+        auto status =
+                fn(&state, {ColumnHelper::create_column<DataTypeString>({c.from}), source, "from"},
+                   output, 1, nullptr);
+        EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << c.from << ": " << status;
+        EXPECT_NE(std::string::npos, status.to_string().find("Duplicate MAP key"));
+    }
     for (bool is_strict_mode : {false, true}) {
         for (const auto& c : cases) {
             auto ctx = create_context(is_strict_mode);

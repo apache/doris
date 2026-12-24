@@ -718,6 +718,9 @@ enum TDeltaLakeWriteMode {
     APPEND = 0,
     DELETE_DV = 1,
     DELETE_COW = 2,
+    // UPDATE and MERGE write new rows and retire old positions in the same commit.
+    MERGE_DV = 3,
+    MERGE_COW = 4,
 }
 
 enum TDeltaLakeCommitEntryType {
@@ -761,6 +764,9 @@ struct TDeltaLakeCommitData {
     // Count new deletions once per source, even when several DV frames share file_path.
     14: optional i64 affected_rows
     15: optional i64 source_num_records
+    // Updated positions in a removal/DV, or update images in a new data/CDC file.
+    // The two halves of an update can be reported by different workers.
+    16: optional i64 updated_rows
 }
 
 struct TDeltaLakeTableSink {
@@ -794,7 +800,7 @@ struct TDeltaLakeTableSink {
     28: optional bool change_data_feed_enabled
     29: optional string materialized_row_id_column_name
     30: optional string materialized_row_commit_version_column_name
-    // DELETE leaves write_schema unset so even a stale, append-only writer rejects the sink.
+    // Row-level writes leave write_schema unset so a stale append-only writer rejects the sink.
     31: optional ExternalTableSchema.TSchema cow_write_schema
 }
 

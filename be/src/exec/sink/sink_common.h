@@ -26,12 +26,20 @@ constexpr int8_t kDeleteOperation = 2;
 constexpr int8_t kUpdateOperation = 3;
 constexpr int8_t kUpdateInsertOperation = 4;
 constexpr int8_t kUpdateDeleteOperation = 5;
+// Opt-in MERGE semantics. Both travel with the original file position. Only
+// a single unconditional matched DELETE can coalesce duplicate source matches.
+constexpr int8_t kMatchOnlyOperation = 6;
+constexpr int8_t kDeleteOnceOperation = 7;
 
 // The standard operation column name for merge sinks
 constexpr const char* kOperationColumnName = "operation";
 
 inline bool is_delete_op(int8_t op) {
     return op == kDeleteOperation || op == kUpdateDeleteOperation || op == kUpdateOperation;
+}
+
+inline bool routes_by_row_id(int8_t op) {
+    return is_delete_op(op) || op == kMatchOnlyOperation || op == kDeleteOnceOperation;
 }
 
 inline bool is_insert_op(int8_t op) {

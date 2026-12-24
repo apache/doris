@@ -38,6 +38,7 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/types.h"
+#include "exec/sink/sink_common.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
@@ -326,6 +327,12 @@ TEST_F(MergePartitionerTest, PositionDeleteRoutesSplitAndRepeatedRowsToOneWriter
         for (auto channel : partitioner.get_channel_ids()) {
             EXPECT_EQ(writer, channel);
         }
+        Block markers = _build_block({kMatchOnlyOperation, kDeleteOnceOperation}, {file, file},
+                                     {6, 44}, {0, 0}, {"", ""});
+        ASSERT_TRUE(partitioner.do_partitioning(&_state, &markers).ok());
+        ASSERT_EQ(2, partitioner.get_channel_ids().size());
+        EXPECT_EQ(writer, partitioner.get_channel_ids()[0]);
+        EXPECT_EQ(writer, partitioner.get_channel_ids()[1]);
         ASSERT_TRUE(partitioner.close(&_state).ok());
     }
 }

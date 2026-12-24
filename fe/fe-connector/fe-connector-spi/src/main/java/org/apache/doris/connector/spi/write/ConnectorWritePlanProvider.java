@@ -222,6 +222,59 @@ public interface ConnectorWritePlanProvider {
     }
 
     /**
+     * Whether the row-level sink distribution is required for correctness even with optional
+     * DML consistency disabled. A writer that replaces a file or its deletion vector needs all
+     * positions from that file on one worker, including for an unpartitioned table.
+     */
+    default boolean requiresRowLevelWriteDistribution() {
+        return false;
+    }
+
+    /**
+     * Whether a position-based MERGE counts ON matches before selecting a WHEN clause.
+     * Such a sink consumes matches without an action for cardinality checking and coalesces
+     * duplicate hits for a single unconditional matched DELETE. Other sinks only receive actions.
+     */
+    default boolean requiresMergeMatchTracking() {
+        return false;
+    }
+
+    /** Whether a MERGE can change target rows for which there is no matching source row. */
+    default boolean supportsMergeNotMatchedBySource() {
+        return false;
+    }
+
+    /**
+     * Fail a selected UPDATE or MERGE assignment when its value cannot be converted to the
+     * target type, even when the session allows a failed cast to produce NULL. This applies
+     * to the assignment boundary, not to explicit casts inside the user's expression.
+     */
+    default boolean requiresStrictRowLevelAssignments() {
+        return false;
+    }
+
+    /**
+     * Match struct fields by logical name when assigning a value in UPDATE or MERGE.
+     * A positional cast could otherwise exchange two fields that happen to have the same type.
+     * This does not authorize adding or dropping fields.
+     */
+    default boolean matchesRowLevelStructFieldsByName() {
+        return false;
+    }
+
+    /**
+     * Bind a MERGE that needs the source schema against the statement's pinned target. The source
+     * columns describe same-name assignments eligible for explicit evolution, in source order.
+     * A plain star action supplies an empty list and must leave the schema unchanged. Return the
+     * complete output schema in write order and retain any changes for the same data transaction.
+     * Planning, including EXPLAIN, must not publish metadata. An empty result means unsupported.
+     */
+    default Optional<List<ConnectorColumn>> getEvolvedMergeColumns(ConnectorSession session,
+            ConnectorTableHandle tableHandle, List<ConnectorColumn> sourceColumns) {
+        return Optional.empty();
+    }
+
+    /**
      * Returns the connector-owned operation-column encoding for {@link ConnectorRowChangeStyle#CHANGELOG}.
      * A provider declaring another row-change style keeps the empty default.
      */

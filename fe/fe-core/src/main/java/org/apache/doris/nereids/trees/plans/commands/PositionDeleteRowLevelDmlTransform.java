@@ -47,6 +47,7 @@ import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.qe.ConnectContext;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -130,15 +131,17 @@ public class PositionDeleteRowLevelDmlTransform implements RowLevelDmlTransform 
     @Override
     public LogicalPlan synthesize(ConnectContext ctx, RowLevelDmlArgs args, RowLevelDmlOp op) {
         ExternalTable externalTable = (ExternalTable) args.getTable();
+        // RelationUtil can return the base table for its system table. An actual data
+        // table named e.g. "orders$files" resolves under its own name.
+        List<String> target = op == RowLevelDmlOp.MERGE ? args.getTargetNameParts() : args.getNameParts();
+        String name = target.get(target.size() - 1);
+        Pair<String, String> parts = SysTable.getTableNameWithSysTableName(name);
+        if (!parts.second.isEmpty() && parts.first.equalsIgnoreCase(externalTable.getName())) {
+            String action = op == RowLevelDmlOp.DELETE ? "DELETE from" : op.name();
+            throw new AnalysisException("Cannot " + action + " a system table: " + name);
+        }
         switch (op) {
             case DELETE:
-                // RelationUtil returns the base table when a requested name resolves to its system
-                // table. An actual data table named e.g. "orders$files" resolves under its own name.
-                String name = args.getNameParts().get(args.getNameParts().size() - 1);
-                Pair<String, String> parts = SysTable.getTableNameWithSysTableName(name);
-                if (!parts.second.isEmpty() && parts.first.equalsIgnoreCase(externalTable.getName())) {
-                    throw new AnalysisException("Cannot DELETE from a system table: " + name);
-                }
                 // A partition name list is not a filter on an external scan. Dropping it here would
                 // turn DELETE FROM t PARTITION(p) into an unqualified whole-table delete.
                 if (args.isTempPart() || !args.getPartitions().isEmpty()) {
@@ -150,14 +153,14 @@ public class PositionDeleteRowLevelDmlTransform implements RowLevelDmlTransform 
                         args.getPartitions(), args.getLogicalQuery())
                         .completeQueryPlan(ctx, args.getLogicalQuery(), externalTable);
             case UPDATE:
+                LogicalPlan query = args.getCte().orElse(args.getLogicalQuery());
                 return new ExternalRowLevelUpdatePlanBuilder(
-                        args.getNameParts(), args.getTableAlias(), args.getAssignments(),
-                        args.getLogicalQuery())
-                        .buildMergePlan(ctx, args.getLogicalQuery(), args.getAssignments(), externalTable);
+                        args.getNameParts(), args.getTableAlias(), args.getAssignments(), query)
+                        .buildMergePlan(ctx, query, args.getAssignments(), externalTable);
             default:
                 return new ExternalRowLevelMergePlanBuilder(
                         args.getTargetNameParts(), args.getTargetAlias(), args.getCte(),
-                        args.getSource(), args.getOnClause(), args.getMatchedClauses(), args.getNotMatchedClauses())
+                        args.getSource(), args.getOnClause(), args.getMergeClauses())
                         .buildMergePlan(ctx, externalTable);
         }
     }

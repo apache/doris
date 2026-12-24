@@ -61,7 +61,15 @@ public class MergeUtils {
      */
     public static LogicalPlan buildMergeJoin(LogicalPlan targetPlan, LogicalPlan source,
             Expression onClause, boolean hasNotMatchedClauses) {
-        JoinType joinType = hasNotMatchedClauses ? JoinType.RIGHT_OUTER_JOIN : JoinType.INNER_JOIN;
+        return buildMergeJoin(targetPlan, source, onClause, hasNotMatchedClauses, false);
+    }
+
+    /** Preserve the target as well when a NOT MATCHED BY SOURCE action needs it. */
+    public static LogicalPlan buildMergeJoin(LogicalPlan targetPlan, LogicalPlan source,
+            Expression onClause, boolean preserveSource, boolean preserveTarget) {
+        JoinType joinType = preserveTarget
+                ? (preserveSource ? JoinType.FULL_OUTER_JOIN : JoinType.LEFT_OUTER_JOIN)
+                : (preserveSource ? JoinType.RIGHT_OUTER_JOIN : JoinType.INNER_JOIN);
         return new LogicalJoin<>(joinType,
                 ImmutableList.of(), ImmutableList.of(onClause),
                 targetPlan, source, JoinReorderContext.EMPTY);

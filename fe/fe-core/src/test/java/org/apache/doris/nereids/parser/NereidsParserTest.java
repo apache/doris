@@ -1874,6 +1874,39 @@ public class NereidsParserTest extends ParserTestBase {
     }
 
     @Test
+    public void testEvolvingMergeAndStarActions() {
+        NereidsParser parser = new NereidsParser();
+        String prefix = "MERGE WITH SCHEMA EVOLUTION INTO target t USING evolution s ON t.id=s.id ";
+        Assertions.assertInstanceOf(MergeIntoCommand.class, parser.parseSingle(prefix
+                + "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT * "
+                + "WHEN NOT MATCHED BY SOURCE THEN DELETE"));
+        Assertions.assertInstanceOf(MergeIntoCommand.class, parser.parseSingle(
+                "MERGE INTO t USING src ON t.id=src.id WHEN NOT MATCHED THEN INSERT *"));
+        Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(prefix
+                + "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET *"));
+        Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(prefix
+                + "WHEN MATCHED THEN UPDATE SET *,id=2"));
+        Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(prefix
+                + "WHEN NOT MATCHED THEN INSERT(id) *"));
+    }
+
+    @Test
+    public void testMergeBySourceGrammar() {
+        NereidsParser parser = new NereidsParser();
+        String prefix = "MERGE INTO target t USING source s ON t.id = s.id ";
+        Assertions.assertInstanceOf(MergeIntoCommand.class, parser.parseSingle(prefix
+                + "WHEN NOT MATCHED BY SOURCE AND t.source IS NULL THEN UPDATE SET source = 1 "
+                + "WHEN NOT MATCHED BY SOURCE THEN DELETE "
+                + "WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.source)"));
+        Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(prefix
+                + "WHEN NOT MATCHED BY SOURCE THEN INSERT VALUES(1)"));
+        Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(prefix
+                + "WHEN MATCHED BY SOURCE THEN DELETE"));
+        Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(prefix
+                + "WHEN NOT MATCHED BY THEN DELETE"));
+    }
+
+    @Test
     public void testMergeInto() throws Exception {
         NereidsParser parser = new NereidsParser();
         String sql;

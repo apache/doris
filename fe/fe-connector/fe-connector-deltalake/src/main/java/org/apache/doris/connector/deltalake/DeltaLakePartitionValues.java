@@ -165,6 +165,16 @@ final class DeltaLakePartitionValues {
                 || type instanceof TimestampType || type instanceof TimestampNTZType;
     }
 
+    // Old AddFiles keep their DATE text after widening. A survivor reported in the
+    // widening MERGE still uses that text too. Interpret it as midnight without a zone.
+    static String widenDatePartition(StructField field, String value) {
+        if (value.indexOf(':') < 0
+                && field.getTypeChanges().contains(DeltaLakeFeatureCheck.DATE_TO_TIMESTAMP_NTZ)) {
+            return value + "T00:00:00";
+        }
+        return value;
+    }
+
     static String normalizeValue(StructField field, String value, ZoneId zone,
             Consumer<String> requireNormalizedFilter) {
         DataType type = field.getDataType();
@@ -191,12 +201,8 @@ final class DeltaLakePartitionValues {
             return timestamp.withOffsetSameInstant(ZoneOffset.UTC).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
         }
         if (type instanceof TimestampNTZType) {
-            if (value.indexOf(':') < 0
-                    && field.getTypeChanges().contains(DeltaLakeFeatureCheck.DATE_TO_TIMESTAMP_NTZ)) {
-                // Old AddFiles keep their DATE partition string after widening. NTZ midnight has no time zone.
-                return LocalDate.parse(value).atStartOfDay().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
-            }
-            return LocalDateTime.parse(value.replace(' ', 'T'), DateTimeFormatter.ISO_LOCAL_DATE_TIME)
+            String timestamp = widenDatePartition(field, value);
+            return LocalDateTime.parse(timestamp.replace(' ', 'T'), DateTimeFormatter.ISO_LOCAL_DATE_TIME)
                     .format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
         }
         if (type instanceof DateType) {

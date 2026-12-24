@@ -457,6 +457,55 @@ doris::TExprNode create_literal(const U& value, int scale = 9) {
 }
 } // namespace doris
 
+TEST(TEST_VEXPR, CheckedConstantCastRunsOnlyOnSelectedBranch) {
+    using namespace doris;
+    TExprNode cast;
+    cast.__set_node_type(TExprNodeType::CAST_EXPR);
+    cast.__set_type(create_literal<TYPE_INT>(0).type);
+    cast.__set_is_strict_cast(true);
+    cast.__set_num_children(1);
+    auto value = create_literal<TYPE_BIGINT>(4000000001LL);
+
+    // A standalone checked cast has no conditional parent and must still fail during open.
+    {
+        TExpr expr;
+        expr.__set_nodes({cast, value});
+        RuntimeState state;
+        VExprContextSPtr context;
+        ASSERT_TRUE(VExpr::create_expr_tree(expr, context).ok());
+        ASSERT_TRUE(context->prepare(&state, RowDescriptor {}).ok());
+        auto status = context->open(&state);
+        EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    }
+
+    TExprNode branch;
+    branch.__set_node_type(TExprNodeType::FUNCTION_CALL);
+    branch.__set_type(cast.type);
+    branch.__set_num_children(3);
+    branch.__set_short_circuit_evaluation(true);
+    TFunction fn;
+    fn.name.function_name = "if";
+    branch.__set_fn(fn);
+    for (bool selected : {false, true}) {
+        TExpr expr;
+        expr.__set_nodes({branch, create_literal<TYPE_BOOLEAN>(selected), cast, value,
+                          create_literal<TYPE_INT>(42)});
+        RuntimeState state;
+        VExprContextSPtr context;
+        ASSERT_TRUE(VExpr::create_expr_tree(expr, context).ok());
+        ASSERT_TRUE(context->prepare(&state, RowDescriptor {}).ok());
+        auto status = context->open(&state);
+        if (selected) {
+            EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            ColumnWithTypeAndName result;
+            ASSERT_TRUE(context->execute_const_expr(result).ok());
+            EXPECT_EQ(42, (*result.column)[0].get<TYPE_INT>());
+        }
+    }
+}
+
 TEST(TEST_VEXPR, LITERALTEST) {
     using namespace doris;
     using namespace doris;

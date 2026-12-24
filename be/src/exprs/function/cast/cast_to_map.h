@@ -27,8 +27,7 @@ namespace doris::CastWrapper {
 WrapperType create_map_wrapper(const CastOptions& options, const DataTypePtr& from_type,
                                const DataTypeMap& to_type) {
     if (is_string_type(from_type->get_primitive_type())) {
-        return options.strict_mode ? cast_from_string_to_complex_type_strict_mode
-                                   : cast_from_string_to_complex_type;
+        return create_string_to_complex_wrapper(options);
     }
     const auto* from = check_and_get_data_type<DataTypeMap>(from_type.get());
     if (!from) {
@@ -51,7 +50,8 @@ WrapperType create_map_wrapper(const CastOptions& options, const DataTypePtr& fr
     /// nor a call into its (identity) wrapper.
     std::array<bool, 2> unchanged_kv = {from_kv_types[0]->equals(*to_kv_types[0]),
                                         from_kv_types[1]->equals(*to_kv_types[1])};
-    return [kv_wrappers, from_kv_types, to_kv_types, unchanged_kv](
+    return [kv_wrappers, from_kv_types, to_kv_types, unchanged_kv,
+            reject_duplicates = options.reject_duplicate_map_keys](
                    RuntimeState* state, const ColumnWithTypeAndName& source_column,
                    ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
                    const NullMap::value_type* parent_null_map = nullptr) -> Status {
@@ -90,7 +90,8 @@ WrapperType create_map_wrapper(const CastOptions& options, const DataTypePtr& fr
 
         auto map_column = ColumnMap::create(converted_columns[0], converted_columns[1],
                                             from_col_map->get_offsets_ptr());
-        static_cast<void>(map_column->deduplicate_keys());
+        RETURN_IF_ERROR(
+                normalize_cast_map(*map_column, reject_duplicates, effective_parent_null_map));
         target_column.column = std::move(map_column);
         return Status::OK();
     };

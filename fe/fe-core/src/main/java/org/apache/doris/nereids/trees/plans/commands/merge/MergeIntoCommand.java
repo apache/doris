@@ -23,6 +23,8 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
@@ -93,8 +95,7 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
     private final Optional<LogicalPlan> cte;
     private final LogicalPlan source;
     private final Expression onClause;
-    private final List<MergeMatchedClause> matchedClauses;
-    private final List<MergeNotMatchedClause> notMatchedClauses;
+    private final MergeClauses clauses;
 
     /**
      * constructor.
@@ -103,6 +104,13 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
             Optional<LogicalPlan> cte, LogicalPlan source,
             Expression onClause, List<MergeMatchedClause> matchedClauses,
             List<MergeNotMatchedClause> notMatchedClauses) {
+        this(targetNameParts, targetAlias, cte, source, onClause,
+                new MergeClauses(matchedClauses, notMatchedClauses, ImmutableList.of()));
+    }
+
+    /** Construct a MERGE command with independent actions for each join outcome. */
+    public MergeIntoCommand(List<String> targetNameParts, Optional<String> targetAlias,
+            Optional<LogicalPlan> cte, LogicalPlan source, Expression onClause, MergeClauses clauses) {
         super(PlanType.MERGE_INTO_COMMAND);
         this.targetNameParts = Utils.fastToImmutableList(
                 Objects.requireNonNull(targetNameParts, "targetNameParts should not be null"));
@@ -115,10 +123,7 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
         this.cte = Objects.requireNonNull(cte, "cte should not be null");
         this.source = Objects.requireNonNull(source, "source should not be null");
         this.onClause = Objects.requireNonNull(onClause, "onClause should not be null");
-        this.matchedClauses = Utils.fastToImmutableList(
-                Objects.requireNonNull(matchedClauses, "matchedClauses should not be null"));
-        this.notMatchedClauses = Utils.fastToImmutableList(
-                Objects.requireNonNull(notMatchedClauses, "notMatchedClauses should not be null"));
+        this.clauses = Objects.requireNonNull(clauses, "clauses should not be null");
     }
 
     /** Return every relation root retained across prepared executions. */
@@ -135,7 +140,7 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
         Optional<RowLevelDmlTransform> transform = RowLevelDmlRegistry.find(table);
         if (transform.isPresent()) {
             RowLevelDmlArgs args = RowLevelDmlArgs.forMerge(table, targetNameParts, targetAlias, cte,
-                    source, onClause, matchedClauses, notMatchedClauses);
+                    source, onClause, clauses);
             new RowLevelDmlCommand(transform.get(), args, RowLevelDmlOp.MERGE).run(ctx, executor);
             return;
         }
@@ -154,7 +159,7 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
         Optional<RowLevelDmlTransform> transform = RowLevelDmlRegistry.find(table);
         if (transform.isPresent()) {
             RowLevelDmlArgs args = RowLevelDmlArgs.forMerge(table, targetNameParts, targetAlias, cte,
-                    source, onClause, matchedClauses, notMatchedClauses);
+                    source, onClause, clauses);
             return new RowLevelDmlCommand(transform.get(), args, RowLevelDmlOp.MERGE).getExplainPlan(ctx);
         }
         return completeQueryPlan(ctx);
@@ -162,7 +167,21 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
 
     private TableIf getTargetTableIf(ConnectContext ctx) {
         List<String> qualifiedTableName = RelationUtil.getQualifierName(ctx, targetNameParts);
-        return RelationUtil.getTable(qualifiedTableName, ctx.getEnv(), Optional.empty());
+        TableIf table = RelationUtil.getTable(qualifiedTableName, ctx.getEnv(), Optional.empty());
+        // Reject unsupported syntax before the OLAP or changelog paths can drop the extra actions.
+        if (clauses.requiresSourceSchema() || !clauses.getNotMatchedBySource().isEmpty()) {
+            boolean positions = table instanceof PluginDrivenExternalTable
+                    && ((PluginDrivenExternalTable) table).getConnectorRowChangeStyle()
+                            == ConnectorRowChangeStyle.POSITION_DELETE;
+            if (!clauses.getNotMatchedBySource().isEmpty()
+                    && (!positions || !((PluginDrivenExternalTable) table).supportsMergeNotMatchedBySource())) {
+                throw new AnalysisException("Target does not support WHEN NOT MATCHED BY SOURCE");
+            }
+            if (!positions) {
+                throw new AnalysisException("Target does not support MERGE schema evolution or star actions");
+            }
+        }
+        return table;
     }
 
     @Override
@@ -196,13 +215,15 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
         if (targetAlias.isPresent()) {
             plan = new LogicalSubQueryAlias<>(targetAlias.get(), plan);
         }
-        return MergeUtils.buildMergeJoin(plan, source, onClause, !notMatchedClauses.isEmpty());
+        return MergeUtils.buildMergeJoin(plan, source, onClause, !clauses.getNotMatched().isEmpty());
     }
 
     /**
      * generate a branch number column to indicate this row matched witch branch
      */
     private NamedExpression generateBranchLabel(NamedExpression deleteSign) {
+        List<MergeMatchedClause> matchedClauses = clauses.getMatched();
+        List<MergeNotMatchedClause> notMatchedClauses = clauses.getNotMatched();
         Expression matchedLabel = new NullLiteral(IntegerType.INSTANCE);
         for (int i = matchedClauses.size() - 1; i >= 0; i--) {
             MergeMatchedClause clause = matchedClauses.get(i);
@@ -513,7 +534,7 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
         // compute final project by branch number and add delete sign
         List<List<Expression>> finalProjections = Lists.newArrayList();
         // matched
-        for (MergeMatchedClause clause : matchedClauses) {
+        for (MergeMatchedClause clause : clauses.getMatched()) {
             if (clause.isDelete()) {
                 finalProjections.add(generateDeleteProjection(columns));
             } else {
@@ -522,7 +543,7 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
         }
         // not matched
         long columnCount = columns.stream().filter(Column::isVisible).count();
-        for (MergeNotMatchedClause clause : notMatchedClauses) {
+        for (MergeNotMatchedClause clause : clauses.getNotMatched()) {
             if (clause.getColNames().isEmpty()) {
                 if (columnCount != clause.getRow().size()) {
                     throw new AnalysisException("Column count doesn't match value count");

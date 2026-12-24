@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <string_view>
 #include <type_traits>
 
 #include "common/config.h"
@@ -29,8 +30,10 @@
 #include "core/block/materialize_block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/value/timestamptz_value.h"
@@ -263,21 +266,53 @@ std::string_view codec_name(TFileCompressType::type compression) {
 }
 } // namespace
 
+struct VDeltaLakeTableWriter::Partition {
+    VDeltaLakePartitionWriter data;
+    std::unique_ptr<VDeltaLakePartitionWriter> cdc;
+    int64_t updates = 0;
+};
+
 VDeltaLakeTableWriter::VDeltaLakeTableWriter(const TDataSink& sink, const VExprContextSPtrs& exprs)
-        : VDeltaLakeWriter(exprs), _sink(sink.deltalake_table_sink) {}
+        : VDeltaLakeWriter(exprs),
+          _spec(std::make_shared<const TDeltaLakeTableSink>(sink.deltalake_table_sink)),
+          _sink(*_spec),
+          _input_schema(_sink.write_schema) {}
+
+VDeltaLakeTableWriter::VDeltaLakeTableWriter(std::shared_ptr<const TDeltaLakeTableSink> sink,
+                                             const VExprContextSPtrs& exprs, ImageOutput output)
+        : VDeltaLakeWriter(exprs),
+          _spec(std::move(sink)),
+          _sink(*_spec),
+          _input_schema(_sink.cow_write_schema),
+          _images(output) {}
 
 VDeltaLakeTableWriter::~VDeltaLakeTableWriter() = default;
+
+void VDeltaLakeTableWriter::append_hidden(schema::external::TSchema& schema,
+                                          const std::string& name, TPrimitiveType::type type) {
+    auto field = std::make_shared<TField>();
+    field->__set_name(name);
+    field->__set_is_optional(true);
+    // Hidden fields are addressed by physical name in all mapping modes. The
+    // Parquet writer uses -1 to omit the field ID.
+    field->__set_id(-1);
+    TColumnType column;
+    column.__set_type(type);
+    field->__set_type(column);
+    schema.root_field.fields.emplace_back().__set_field_ptr(field);
+}
 
 Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
     // A DELETE also has two output expressions. Matching the arity of a two-column
     // destination does not make the operation and row ID a valid append payload.
-    if (_sink.__isset.write_mode && _sink.write_mode != TDeltaLakeWriteMode::APPEND) {
+    if (!_images && _sink.__isset.write_mode && _sink.write_mode != TDeltaLakeWriteMode::APPEND) {
         return Status::InvalidArgument("Delta Lake append writer cannot handle write mode {}",
                                        static_cast<int>(_sink.write_mode));
     }
-    const auto& fields = _sink.write_schema.root_field.fields;
+    const auto& fields = _input_schema.root_field.fields;
     if (_sink.output_path.empty() || _sink.original_output_path.empty() ||
-        !_sink.__isset.file_type || fields.empty() || fields.size() != _exprs.size()) {
+        !_sink.__isset.file_type || fields.empty() ||
+        fields.size() + (_images ? 2 : 0) != _exprs.size()) {
         return Status::InvalidArgument(
                 "Invalid Delta Lake sink output path, file type or write schema");
     }
@@ -309,17 +344,31 @@ Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
             return Status::InvalidArgument("Unknown static NULL Delta partition column {}", name);
         }
     }
-    _file_schema = _sink.write_schema;
+    _file_schema = _input_schema;
     auto& projected = _file_schema.root_field.fields;
     projected.clear();
     for (size_t i = 0; i < fields.size(); ++i) {
         if (!_partition_indices.contains(i) || _sink.materialize_partition_columns) {
             projected.push_back(fields[i]);
-            _file_exprs.push_back(_exprs[i]);
+            if (!_images) {
+                _file_exprs.push_back(_exprs[i]);
+            }
         }
     }
     if (projected.empty()) {
         return Status::InvalidArgument("Delta Lake file schema must contain a data column");
+    }
+    if (_images) {
+        if (_sink.change_data_feed_enabled) {
+            _cdc_schema = _file_schema;
+            append_hidden(_cdc_schema, "_change_type", TPrimitiveType::STRING);
+        }
+        if (_sink.__isset.materialized_row_id_column_name) {
+            // The update gets the commit version ultimately assigned by Kernel, even on
+            // a disjoint retry. Only materialize its stable ID, never the old version.
+            append_hidden(_file_schema, _sink.materialized_row_id_column_name,
+                          TPrimitiveType::BIGINT);
+        }
     }
     _target_size = _sink.__isset.target_file_size_bytes ? _sink.target_file_size_bytes : 128L << 20;
     if (_target_size <= 0) {
@@ -336,11 +385,14 @@ Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
 
 Status VDeltaLakeTableWriter::_write(Block block) {
     materialize_block_inplace(block);
-    const auto& fields = _sink.write_schema.root_field.fields;
+    const auto& fields = _input_schema.root_field.fields;
     const auto& indices = _sink.partition_column_indices;
-    if (block.columns() != fields.size()) {
+    // A prepared after-image has user columns followed by the optional stable ID and
+    // a one-byte update flag. Both follow the same partition permutation as the data.
+    const size_t extra = _images ? 1 + _sink.__isset.materialized_row_id_column_name : 0;
+    if (block.columns() != fields.size() + extra) {
         return Status::InvalidArgument("Delta input has {} columns, expected {}", block.columns(),
-                                       fields.size());
+                                       fields.size() + extra);
     }
     bool all_static = true;
     for (size_t i = 0; i < indices.size(); ++i) {
@@ -355,7 +407,13 @@ Status VDeltaLakeTableWriter::_write(Block block) {
     }
     {
         SCOPED_TIMER(_validate_time);
-        RETURN_IF_ERROR(deltalake::validate_write_block(_sink.write_schema, block));
+        if (_images) {
+            Block values = block;
+            values.erase_tail(fields.size());
+            RETURN_IF_ERROR(deltalake::validate_write_block(_input_schema, values));
+        } else {
+            RETURN_IF_ERROR(deltalake::validate_write_block(_input_schema, block));
+        }
     }
     if (indices.empty()) {
         return _write_partition({}, block);
@@ -446,24 +504,65 @@ Status VDeltaLakeTableWriter::_write_partition(const Key& key, Block& block) {
                     _writers.size(), _writers.size() + 1,
                     config::table_sink_partition_write_max_partition_nums_per_writer);
         }
-    } else if (it->second->should_roll(_target_size)) {
-        RETURN_IF_ERROR(_finish(key, it->second.get()));
+    } else if (it->second->data.should_roll(_target_size) ||
+               (it->second->cdc && it->second->cdc->should_roll(_target_size))) {
+        RETURN_IF_ERROR(_finish(key, *it->second));
         _writers.erase(it);
         it = _writers.end();
     }
     if (it == _writers.end()) {
-        auto writer = std::make_unique<VDeltaLakePartitionWriter>();
-        RETURN_IF_ERROR(writer->open(_state, _sink, _file_schema, _file_exprs,
-                                     relative_path(_state, _sink, key)));
+        auto writer = std::make_unique<Partition>();
+        RETURN_IF_ERROR(writer->data.open(_state, _sink, _file_schema, _file_exprs,
+                                          relative_path(_state, _sink, key)));
+        if (_images && _sink.change_data_feed_enabled) {
+            writer->cdc = std::make_unique<VDeltaLakePartitionWriter>();
+            RETURN_IF_ERROR(writer->cdc->open(_state, _sink, _cdc_schema, _file_exprs,
+                                              relative_path(_state, _sink, key, true)));
+        }
         it = _writers.emplace(key, std::move(writer)).first;
     }
-    RETURN_IF_ERROR(it->second->write(block));
+    if (_images) {
+        RETURN_IF_ERROR(_write_images(*it->second, block));
+    } else {
+        RETURN_IF_ERROR(it->second->data.write(block));
+    }
     COUNTER_UPDATE(_rows, block.rows());
     return Status::OK();
 }
 
-Status VDeltaLakeTableWriter::_finish(const Key& key, VDeltaLakePartitionWriter* writer) {
+Status VDeltaLakeTableWriter::_write_images(Partition& partition, Block& block) {
+    auto flag = block.get_by_position(block.columns() - 1).column;
+    block.erase_tail(block.columns() - 1);
+    const auto& updates = assert_cast<const ColumnUInt8&>(*flag).get_data();
+    partition.updates += std::count(updates.begin(), updates.end(), 1);
+    RETURN_IF_ERROR(partition.data.write(block));
+    if (partition.cdc) {
+        if (_sink.__isset.materialized_row_id_column_name) {
+            block.erase_tail(block.columns() - 1);
+        }
+        auto changes = ColumnString::create();
+        changes->reserve(updates.size());
+        for (auto update : updates) {
+            std::string_view type = update ? "update_postimage" : "insert";
+            changes->insert_data(type.data(), type.size());
+        }
+        block.insert({std::move(changes), std::make_shared<DataTypeString>(), "_change_type"});
+        return partition.cdc->write(block);
+    }
+    return Status::OK();
+}
+
+Status VDeltaLakeTableWriter::_finish(const Key& key, Partition& partition) {
     SCOPED_TIMER(_close_time);
+    RETURN_IF_ERROR(_finish_file(key, partition.data, false, partition.updates));
+    if (partition.cdc) {
+        RETURN_IF_ERROR(_finish_file(key, *partition.cdc, true, partition.updates));
+    }
+    return Status::OK();
+}
+
+Status VDeltaLakeTableWriter::_finish_file(const Key& key, VDeltaLakePartitionWriter& writer,
+                                           bool cdc, int64_t updates) {
     TDeltaLakeCommitData data;
     std::vector<std::string> values;
     std::vector<bool> nulls;
@@ -474,11 +573,19 @@ Status VDeltaLakeTableWriter::_finish(const Key& key, VDeltaLakePartitionWriter*
     data.__set_partition_values(values);
     data.__set_partition_null_mask(nulls);
     int64_t stats_ns = 0;
-    RETURN_IF_ERROR(writer->finish(&data, _sink.collect_column_stats, &stats_ns));
+    RETURN_IF_ERROR(writer.finish(&data, !cdc && _sink.collect_column_stats, &stats_ns));
     COUNTER_UPDATE(_stats_time, stats_ns);
-    int64_t bytes = data.file_size;
-    RETURN_IF_ERROR(_state->add_deltalake_commit_datas(std::move(data)));
-    writer->transfer_cleanup(_closed_files);
+    const auto bytes = data.file_size;
+    if (_images) {
+        data.__set_entry_type(cdc ? TDeltaLakeCommitEntryType::ADD_CDC_FILE
+                                  : TDeltaLakeCommitEntryType::ADD_DATA_FILE);
+        data.__set_updated_rows(updates);
+        _images->reports.emplace_back(std::move(data));
+        writer.transfer_cleanup(_images->cleanups);
+    } else {
+        RETURN_IF_ERROR(_state->add_deltalake_commit_datas(std::move(data)));
+        writer.transfer_cleanup(_closed_files);
+    }
     COUNTER_UPDATE(_files, 1);
     COUNTER_UPDATE(_bytes, bytes);
     return Status::OK();
@@ -486,7 +593,7 @@ Status VDeltaLakeTableWriter::_finish(const Key& key, VDeltaLakePartitionWriter*
 
 Status VDeltaLakeTableWriter::_finish_writes() {
     for (auto& [key, writer] : _writers) {
-        RETURN_IF_ERROR(_finish(key, writer.get()));
+        RETURN_IF_ERROR(_finish(key, *writer));
     }
     return Status::OK();
 }

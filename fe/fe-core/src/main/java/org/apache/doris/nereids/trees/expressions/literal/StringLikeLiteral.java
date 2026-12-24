@@ -128,10 +128,14 @@ public abstract class StringLikeLiteral extends Literal implements ComparableLit
 
     @Override
     protected Expression uncheckedCastTo(DataType targetType) throws AnalysisException {
+        return uncheckedCastTo(targetType, SessionVariable.enableStrictCast());
+    }
+
+    @Override
+    protected Expression uncheckedCastTo(DataType targetType, boolean strictCast) throws AnalysisException {
         if (this.dataType.equals(targetType)) {
             return this;
         }
-        boolean strictCast = SessionVariable.enableStrictCast();
         if (targetType.isIntegralType()) {
             return castToIntegral(targetType, strictCast);
         }

@@ -735,8 +735,9 @@ TEST_F(VDeltaLakeTableWriterTest, ExcessPartitionAbortsRolledAndOpenFilesAcrossB
     }
 }
 
-TEST_F(VDeltaLakeTableWriterTest, AppendCannotConsumePositionDeleteInput) {
-    for (auto mode : {TDeltaLakeWriteMode::DELETE_DV, TDeltaLakeWriteMode::DELETE_COW}) {
+TEST_F(VDeltaLakeTableWriterTest, AppendCannotConsumeRowLevelInput) {
+    for (auto mode : {TDeltaLakeWriteMode::DELETE_DV, TDeltaLakeWriteMode::DELETE_COW,
+                      TDeltaLakeWriteMode::MERGE_DV, TDeltaLakeWriteMode::MERGE_COW}) {
         auto target = sink(false);
         target.deltalake_table_sink.__set_write_mode(mode);
         VDeltaLakeTableWriter writer(target, exprs);

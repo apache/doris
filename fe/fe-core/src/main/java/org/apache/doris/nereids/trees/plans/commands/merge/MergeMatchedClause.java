@@ -21,24 +21,40 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.util.Utils;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
 /**
- * matched clause for merge into.
+ * An UPDATE or DELETE action on an existing target row, with or without a matching source.
  */
 public class MergeMatchedClause {
 
     private final Optional<Expression> casePredicate;
     private final List<EqualTo> assignments;
     private final boolean isDelete;
+    private final boolean star;
 
     public MergeMatchedClause(Optional<Expression> casePredicate, List<EqualTo> assignments, boolean isDelete) {
+        this(casePredicate, assignments, isDelete, false);
+    }
+
+    private MergeMatchedClause(Optional<Expression> casePredicate, List<EqualTo> assignments,
+            boolean isDelete, boolean star) {
         this.casePredicate = Objects.requireNonNull(casePredicate, "casePredicate should not be null");
         this.assignments = Utils.fastToImmutableList(
                 Objects.requireNonNull(assignments, "assignments should not be null"));
         this.isDelete = isDelete;
+        this.star = star;
+    }
+
+    public static MergeMatchedClause updateAll(Optional<Expression> predicate) {
+        return new MergeMatchedClause(predicate, Collections.emptyList(), false, true);
+    }
+
+    public boolean isStar() {
+        return star;
     }
 
     public Optional<Expression> getCasePredicate() {

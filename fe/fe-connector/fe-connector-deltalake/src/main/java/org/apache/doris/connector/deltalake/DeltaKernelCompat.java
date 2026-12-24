@@ -18,8 +18,10 @@
 package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.cache.JvmSizeUtils;
+import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
 import org.apache.doris.thrift.TDeltaLakeDeleteTargetFile;
 import org.apache.doris.thrift.TDeltaLakeDeletionVectorDesc;
@@ -90,6 +92,7 @@ import io.delta.kernel.internal.rowtracking.MaterializedRowTrackingColumn;
 import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.tablefeatures.TableFeature;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
+import io.delta.kernel.internal.types.TypeWideningChecker;
 import io.delta.kernel.internal.util.ColumnMapping;
 import io.delta.kernel.internal.util.ColumnMapping.ColumnMappingMode;
 import io.delta.kernel.internal.util.FileNames;
@@ -139,6 +142,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -250,14 +254,105 @@ final class DeltaKernelCompat {
             if (ColumnMapping.getColumnMappingMode(snapshot.getTableProperties()) == ColumnMappingMode.NONE) {
                 return updateUnmappedSchema((SnapshotImpl) snapshot, updated);
             }
-            // Kernel otherwise uses the logical name as the physical name for additions to an existing table.
-            // After a rename or drop that name can still identify a different column in older Parquet files.
-            Metadata proposed = snapshot.getMetadata().withNewSchema(updated);
-            StructType mapped = ColumnMapping.updateColumnMappingMetadataIfNeeded(proposed, true)
-                    .orElse(proposed).getSchema();
+            StructType mapped = mapNewFields(snapshot, updated);
             return (TransactionImpl) snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
                     .withUpdatedSchema(mapped).withMaxRetries(0).build(target.engine());
         });
+    }
+
+    private static StructType mapNewFields(Snapshot snapshot, StructType updated) {
+        // Kernel otherwise uses the logical name as the physical name for additions to an existing table.
+        // After a rename or drop that name can still identify a different column in older Parquet files.
+        Metadata proposed = snapshot.getMetadata().withNewSchema(updated);
+        return ColumnMapping.updateColumnMappingMetadataIfNeeded(proposed, true).orElse(proposed).getSchema();
+    }
+
+    static boolean canWiden(Snapshot snapshot, DataType from, DataType to) {
+        if (!TableConfig.TYPE_WIDENING_ENABLED.fromMetadata(snapshot.getMetadata())) {
+            return false;
+        }
+        // The preview feature needs versioned type changes which Kernel 4.4.1 does not generate.
+        if (!snapshot.getProtocol().supportsFeature(TableFeatures.TYPE_WIDENING_RW_FEATURE)
+                || !TypeWideningChecker.isWideningSupported(from, to)) {
+            throw new DorisConnectorException("Delta MERGE requires a supported typeWidening transition: "
+                    + from + " -> " + to);
+        }
+        return true;
+    }
+
+    /** The single allocation of column IDs and physical names shared by the writer and publisher. */
+    static final class MergeEvolution {
+        private final long version;
+        private final String fingerprint;
+        private final StructType requested;
+        private final StructType schema;
+        private final String schemaString;
+        private final String maxColumnId;
+
+        private MergeEvolution(Snapshot base, StructType requested, Metadata metadata) {
+            this.version = base.getVersion();
+            this.fingerprint = writeFingerprint(base);
+            this.requested = requested;
+            this.schema = metadata.getSchema();
+            this.schemaString = metadata.getSchemaString();
+            this.maxColumnId = metadata.getConfiguration().get("delta.columnMapping.maxColumnId");
+        }
+
+        StructType schema() {
+            return schema;
+        }
+
+        String schemaString() {
+            return schemaString;
+        }
+
+        boolean matchesMetadata(String actualSchema, Map<String, String> configuration) {
+            return schemaString.equals(actualSchema) && java.util.Objects.equals(maxColumnId,
+                    configuration.get("delta.columnMapping.maxColumnId"));
+        }
+
+        Transaction transaction(Engine engine, Snapshot snapshot) {
+            if (snapshot.getVersion() != version || !fingerprint.equals(writeFingerprint(snapshot))) {
+                throw new DorisConnectorException("Delta MERGE evolution target changed after binding");
+            }
+            // The committing snapshot wraps the real committer with the receipt and CDF handlers.
+            // Rebuild against that snapshot without allocating a second set of physical names.
+            TransactionImpl transaction = evolvingTransaction(engine, snapshot, requested);
+            Metadata actual = preparedMetadata(transaction, null);
+            if (!schema.equals(actual.getSchema())
+                    || !matchesMetadata(actual.getSchemaString(), actual.getConfiguration())) {
+                throw new DorisConnectorException("Delta MERGE writer schema differs from commit metadata");
+            }
+            return transaction;
+        }
+    }
+
+    static Optional<MergeEvolution> planMergeEvolution(Engine engine, Snapshot snapshot,
+            DeltaLakeCatalogType catalog, List<ConnectorColumn> inputs) {
+        validateRowChange(snapshot, catalog, WriteOperation.MERGE);
+        StructType proposed = DeltaLakeMergeSchema.propose(snapshot, inputs);
+        if (proposed.equals(snapshot.getSchema())) {
+            return Optional.empty();
+        }
+        StructType requested = DeltaLakeSchemaBuilder.hasColumnMapping(snapshot)
+                ? mapNewFields(snapshot, proposed) : proposed;
+        TransactionImpl preview = evolvingTransaction(engine, snapshot, requested);
+        Metadata effective = preparedMetadata(preview, null);
+        validateDdl(snapshot.getPath(), preview.getProtocol(), effective, catalog);
+        return Optional.of(new MergeEvolution(snapshot, requested, effective));
+    }
+
+    private static TransactionImpl evolvingTransaction(Engine engine, Snapshot snapshot, StructType requested) {
+        // The unmapped request is produced exclusively by DeltaLakeMergeSchema: all original
+        // positions, names and nullability are preserved, with checked widening or nullable additions.
+        TransactionImpl transaction = DeltaLakeSchemaBuilder.hasColumnMapping(snapshot)
+                ? (TransactionImpl) snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE)
+                        .withUpdatedSchema(requested).withMaxRetries(0).build(engine)
+                : unmappedTransaction((SnapshotImpl) snapshot, requested, Operation.WRITE);
+        if (!transaction.getProtocol().equals(snapshot.getProtocol())) {
+            throw new DorisConnectorException("Delta MERGE requires enabling new table features before evolution");
+        }
+        return transaction;
     }
 
     static void updateProperties(Engine engine, String path, String id, Map<String, String> properties) {
@@ -384,6 +479,11 @@ final class DeltaKernelCompat {
         // Kernel's withUpdatedSchema requires field IDs. On an unmapped table we only allow insertion of
         // nullable fields or a top-level comment edit, which can be validated by exact logical identity.
         validateUnmappedChange(snapshot.getSchema(), updated);
+        return unmappedTransaction(snapshot, updated, Operation.MANUAL_UPDATE);
+    }
+
+    private static TransactionImpl unmappedTransaction(SnapshotImpl snapshot, StructType updated,
+            Operation operation) {
         Metadata metadata = snapshot.getMetadata().withNewSchema(updated);
         // Kernel matches whole flattened paths using dots that cannot span multiple line breaks.
         new SchemaIterable(updated).stream().map(element -> element.getField().getName())
@@ -397,7 +497,7 @@ final class DeltaKernelCompat {
         TableFeatures.validateKernelCanWriteToTable(upgrade.orElse(snapshot.getProtocol()), metadata,
                 snapshot.getPath());
         return new TransactionImpl(false, snapshot.getDataPath(), Optional.of(snapshot), ENGINE_INFO,
-                Operation.MANUAL_UPDATE, upgrade, Optional.of(metadata), snapshot.getCommitter(), Optional.empty(),
+                operation, upgrade, Optional.of(metadata), snapshot.getCommitter(), Optional.empty(),
                 Optional.empty(), Optional.of(0), 0, System::currentTimeMillis);
     }
 
@@ -557,17 +657,17 @@ final class DeltaKernelCompat {
         validateDdl(snapshot.getPath(), snapshot.getProtocol(), snapshot.getMetadata(), type);
     }
 
-    static void validateDelete(Snapshot snapshot, DeltaLakeCatalogType type) {
+    static void validateRowChange(Snapshot snapshot, DeltaLakeCatalogType type, WriteOperation operation) {
         checkAppendOnly(snapshot.getMetadata(), true);
         validateAppend(snapshot, type);
         String isolation = snapshot.getTableProperties().getOrDefault("delta.isolationLevel", "Serializable");
         if (!"Serializable".equalsIgnoreCase(isolation)) {
-            throw new DorisConnectorException("Unsupported Delta DELETE isolation level: " + isolation);
+            throw new DorisConnectorException("Unsupported Delta " + operation + " isolation level: " + isolation);
         }
         // Kernel 4.4.1 always assigns ranges when the protocol supports row tracking.
         // Spark can suspend range assignment while removing the feature.
         if (Boolean.parseBoolean(snapshot.getTableProperties().get("delta.rowTrackingSuspended"))) {
-            throw new DorisConnectorException("Cannot DELETE while Delta row tracking is suspended");
+            throw new DorisConnectorException("Cannot " + operation + " while Delta row tracking is suspended");
         }
         if (rowTrackingEnabled(snapshot)) {
             if (!supportsRowTracking(snapshot)) {
@@ -579,7 +679,7 @@ final class DeltaKernelCompat {
         }
         validateDeleteReadSchema(snapshot.getSchema());
         if (snapshot.getSchema().fieldNames().stream().anyMatch(DeltaLakeDeleteScan.ROW_ID::equalsIgnoreCase)) {
-            throw new DorisConnectorException("Delta DELETE row locator conflicts with an existing column: "
+            throw new DorisConnectorException("Delta " + operation + " row locator conflicts with an existing column: "
                     + DeltaLakeDeleteScan.ROW_ID);
         }
     }
@@ -610,14 +710,22 @@ final class DeltaKernelCompat {
         return TableConfig.ROW_TRACKING_ENABLED.fromMetadata(base.getMetadata());
     }
 
-    static void configureRowTracking(Snapshot base, TDeltaLakeTableSink sink) {
+    record RowTrackingColumns(String id, String version) {
+    }
+
+    static RowTrackingColumns rowTrackingColumns(Snapshot base) {
         Map<String, String> config = base.getMetadata().getConfiguration();
         String id = MaterializedRowTrackingColumn.MATERIALIZED_ROW_ID.getPhysicalColumnName(config);
         String version = MaterializedRowTrackingColumn.MATERIALIZED_ROW_COMMIT_VERSION.getPhysicalColumnName(config);
         if (id.isBlank() || version.isBlank() || id.equalsIgnoreCase(version)) {
             throw new DorisConnectorException("Invalid Delta materialized row tracking column names");
         }
-        sink.setMaterializedRowIdColumnName(id).setMaterializedRowCommitVersionColumnName(version);
+        return new RowTrackingColumns(id, version);
+    }
+
+    static void configureRowTracking(Snapshot base, TDeltaLakeTableSink sink) {
+        RowTrackingColumns columns = rowTrackingColumns(base);
+        sink.setMaterializedRowIdColumnName(columns.id()).setMaterializedRowCommitVersionColumnName(columns.version());
     }
 
     static int vectorPrefixLength(Snapshot base) {
@@ -883,7 +991,7 @@ final class DeltaKernelCompat {
         }
     }
 
-    static final class DeleteFiles extends FileRemovals {
+    static final class RowChanges extends FileRemovals {
         private static final StructType INFO = CommitInfo.FULL_SCHEMA
                 .add("readVersion", LongType.LONG)
                 .add("isolationLevel", StringType.STRING)
@@ -896,12 +1004,22 @@ final class DeltaKernelCompat {
         private final List<DeltaLakeCommitReceipt.ChangeFile> changes = new ArrayList<>();
         private final Set<URI> outputs = new HashSet<>();
         final String tablePath;
+        final WriteOperation operation;
+        final MergeEvolution evolution;
         private final long readVersion;
         private final boolean trackRows;
+        private Map<String, String> metrics;
         private long rows;
 
-        DeleteFiles(Snapshot base, BooleanSupplier cancelled) {
+        RowChanges(Snapshot base, BooleanSupplier cancelled, WriteOperation operation) {
+            this(base, cancelled, operation, null);
+        }
+
+        private RowChanges(Snapshot base, BooleanSupplier cancelled, WriteOperation operation,
+                MergeEvolution evolution) {
             this.cancelled = cancelled;
+            this.operation = operation;
+            this.evolution = evolution;
             tablePath = base.getPath();
             readVersion = base.getVersion();
             trackRows = rowTrackingEnabled(base);
@@ -948,7 +1066,7 @@ final class DeltaKernelCompat {
             var updated = new DeletionVectorDescriptor("u", file.getDvUuidEncoded(), Optional.of(file.getDvOffset()),
                     file.getDvSizeInBytes(), file.getDvCardinality());
             long old = source.getDeletionVector().map(DeletionVectorDescriptor::getCardinality).orElse(0L);
-            String stats = DeltaLakeDeleteReports.widenStats(source.getStatsJson().orElse(null),
+            String stats = DeltaLakeRowChangeReports.widenStats(source.getStatsJson().orElse(null),
                     file.getSourceNumRecords(), old);
             // Keep physical keys, tags, mtime, baseRowId and defaultRowCommitVersion unchanged.
             Row copy = copyFileStruct(source.toRow());
@@ -970,7 +1088,7 @@ final class DeltaKernelCompat {
 
         void checkCancelled() {
             if (cancelled.getAsBoolean()) {
-                throw new DorisConnectorException("Delta DELETE cancelled before publication");
+                throw new DorisConnectorException("Delta " + operation + " cancelled before publication");
             }
         }
 
@@ -979,15 +1097,14 @@ final class DeltaKernelCompat {
                 return action;
             }
             // Operation.WRITE is only the Kernel transaction builder's operation. Preserve the
-            // generated txnId and both timestamps when publishing this DELETE in the same commit.
+            // generated txnId and both timestamps when publishing the original SQL operation.
             Row original = action.getStruct(SingleAction.COMMIT_INFO_ORDINAL);
             Map<Integer, Object> fields = copyFields(original);
-            fields.put(INFO.indexOf("operation"), "DELETE");
+            fields.put(INFO.indexOf("operation"), operation.name());
             fields.put(INFO.indexOf("isBlindAppend"), false);
             fields.put(INFO.indexOf("readVersion"), readVersion);
             fields.put(INFO.indexOf("isolationLevel"), "Serializable");
-            fields.put(INFO.indexOf("operationMetrics"), VectorUtils.stringStringMapValue(
-                    Map.of("numDeletedRows", Long.toString(rows))));
+            fields.put(INFO.indexOf("operationMetrics"), VectorUtils.stringStringMapValue(metrics));
             if (trackRows) {
                 fields.put(INFO.indexOf("tags"), VectorUtils.stringStringMapValue(
                         Map.of("delta.rowTracking.preserved", "true")));
@@ -1033,9 +1150,9 @@ final class DeltaKernelCompat {
         }
     }
 
-    static Optional<DeleteFiles> metadataDelete(Engine engine, Snapshot base, DeltaLakeMetadataDelete predicate,
+    static Optional<RowChanges> metadataDelete(Engine engine, Snapshot base, DeltaLakeMetadataDelete predicate,
             BooleanSupplier cancelled) throws IOException {
-        DeleteFiles removed = new DeleteFiles(base, cancelled);
+        RowChanges removed = new RowChanges(base, cancelled, WriteOperation.DELETE);
         removed.checkCancelled();
         boolean complete = visitFiles(engine, base, add -> {
             removed.checkCancelled();
@@ -1054,28 +1171,36 @@ final class DeltaKernelCompat {
             }
             return true;
         });
+        removed.metrics = Map.of("numDeletedRows", Long.toString(removed.rows));
         return complete ? Optional.of(removed) : Optional.empty();
     }
 
-    static DeleteFiles rowDelete(Engine engine, Snapshot base, DeltaLakeDeleteReports reports,
+    static RowChanges rowChanges(Engine engine, Snapshot base, DeltaLakeRowChangeReports reports,
             Map<String, TDeltaLakeCommitData> files, Map<String, TDeltaLakeCommitData> changeFiles,
             Function<String, String> normalize, BooleanSupplier cancelled) throws IOException {
-        var result = new DeleteFiles(base, cancelled);
+        var result = new RowChanges(base, cancelled, reports.operation(),
+                reports.writeSchema() == null ? null : reports.writeSchema().evolution());
         result.checkCancelled();
+        result.rows = reports.affectedRows();
+        result.metrics = reports.operationMetrics();
+        if (result.evolution != null && files.isEmpty() && reports.changes().isEmpty()) {
+            // A metadata-only MERGE has no positions or output paths to verify against the data files.
+            return result;
+        }
         reports.vectors().keySet().forEach(path -> result.outputs.add(outputKey(new Path(path).toUri())));
         files.forEach((relative, file) -> {
             result.newData.add(appendPath(relative));
             result.outputs.add(outputKey(new Path(file.getFilePath()).toUri()));
         });
         changeFiles.values().forEach(file -> result.outputs.add(outputKey(new Path(file.getFilePath()).toUri())));
-        boolean validateRowIds = reports.rewriteSchema() == null ? supportsRowTracking(base) : rowTrackingEnabled(base);
+        boolean validateRowIds = reports.writesVectors() ? supportsRowTracking(base) : rowTrackingEnabled(base);
         long watermark = validateRowIds ? DeltaLakeDeleteConflictChecker.highWatermark(base) : -1;
         var pending = new HashSet<>(reports.changes().keySet());
         visitFiles(engine, base, add -> {
             result.checkCancelled();
             if (result.referencesOutput(add.toRow())) {
-                throw new DorisConnectorException("Delta DELETE output already belongs to a live file: "
-                        + add.getPath());
+                throw new DorisConnectorException("Delta " + result.operation
+                        + " output already belongs to a live file: " + add.getPath());
             }
             return reports.changes().containsKey(add.getPath());
         }, add -> {
@@ -1090,37 +1215,48 @@ final class DeltaKernelCompat {
             if (!pending.remove(path) || !java.util.Objects.equals(descriptor, target.getExistingDeletionVector())
                     || target.getFileSize() != add.getSize()
                     || add.getNumRecords().orElse(change.getSourceNumRecords()) != change.getSourceNumRecords()) {
-                throw new DorisConnectorException("Delta DELETE source differs from its scan: " + path);
+                throw new DorisConnectorException("Delta " + result.operation
+                        + " source differs from its scan: " + path);
             }
             // Both DV and CoW survivors can retain the last physical row ID, even with an old DV.
             long live = change.getSourceNumRecords() - (old == null ? 0 : old.getCardinality());
-            if (validateRowIds && change.getAffectedRows() < live) {
+            // An UPDATE retains the old ID even when no row survives in the original file.
+            if (validateRowIds && (change.getAffectedRows() < live || change.getUpdatedRows() > 0)) {
                 long first = add.getBaseRowId().orElse(-1L);
                 if (first < 0 || add.getDefaultRowCommitVersion().orElse(-1L) < 0
                         || change.getSourceNumRecords() - 1 > watermark - first) {
-                    throw new DorisConnectorException("Invalid Delta row identity for DELETE: " + path);
+                    throw new DorisConnectorException("Invalid Delta row identity for " + result.operation
+                            + ": " + path);
                 }
             }
             result.remove(add);
-            if (reports.rewriteSchema() != null) {
+            if (reports.writeSchema() != null) {
                 result.sourcePartitions.put(path, stringMap(add.getPartitionValues()));
             }
             if (change.isSetDvUuidEncoded()) {
                 try {
                     result.updateVector(add, change);
                 } catch (IOException e) {
-                    throw new DorisConnectorException("Invalid Delta DELETE source statistics: " + path, e);
+                    throw new DorisConnectorException("Invalid Delta source statistics: " + path, e);
                 }
             }
             return true;
         });
         if (!pending.isEmpty()) {
-            throw new DorisConnectorException("Inactive Delta DELETE target: " + pending.iterator().next());
+            throw new DorisConnectorException("Inactive Delta " + result.operation + " target: "
+                    + pending.iterator().next());
         }
-        changeFiles.forEach((relative, file) -> result.changes.add(new DeltaLakeCommitReceipt.ChangeFile(
-                appendPath(relative), file.getFileSize(),
-                result.sourcePartitions.get(file.getReferencedDataFilePath()))));
-        result.rows = reports.affectedRows();
+        changeFiles.forEach((relative, file) -> {
+            // A preimage retains the exact old log key. A postimage can move partitions:
+            // serialize the new value with the same physical names and codec as AddFile.
+            var partitions = file.isSetReferencedDataFilePath()
+                    ? result.sourcePartitions.get(file.getReferencedDataFilePath())
+                    : stringMap(PartitionUtils.serializePartitionMap(PartitionUtils.toPhysicalPartitionValues(
+                            reports.writeSchema().logicalSchema(), reports.writeSchema().partitionValues(file),
+                            ColumnMapping.getColumnMappingMode(base.getTableProperties()))));
+            result.changes.add(new DeltaLakeCommitReceipt.ChangeFile(appendPath(relative),
+                    file.getFileSize(), partitions));
+        });
         return result;
     }
 
@@ -1228,19 +1364,19 @@ final class DeltaKernelCompat {
     static WriteAttempt prepareWrite(Engine engine, Snapshot base, Committer committer,
             Collection<TDeltaLakeCommitData> files, FileRemovals removals,
             DeltaLakeUnityCatalog catalog, DeltaLakeTableHandle table) {
-        boolean hasAdd = !files.isEmpty() || removals instanceof DeleteFiles changes && !changes.replacements.isEmpty();
+        boolean hasAdd = !files.isEmpty() || removals instanceof RowChanges changes && !changes.replacements.isEmpty();
         boolean mixedCdf = removals != null && !removals.isEmpty() && hasAdd
                 && TableConfig.CHANGE_DATA_FEED_ENABLED.fromMetadata(base.getMetadata());
         Committer publisher = (e, actions, metadata) -> {
-            // Restore SingleAction rows before projecting DELETE's standalone commitInfo schema.
+            // Restore SingleAction rows before projecting the row change's standalone commitInfo schema.
             var outgoing = mixedCdf ? actions.map(CdfOverwriteRemoval::forPublication) : actions;
-            if (removals instanceof DeleteFiles delete) {
-                delete.checkCancelled();
-                outgoing = outgoing.map(delete::forPublication);
-                if (!delete.changes.isEmpty()) {
+            if (removals instanceof RowChanges change) {
+                change.checkCancelled();
+                outgoing = outgoing.map(change::forPublication);
+                if (!change.changes.isEmpty()) {
                     // Kernel 4.4.1's SingleAction has an empty cdc struct. Append standalone,
                     // complete CDC actions only after all SingleAction projections, before atomic publication.
-                    outgoing = outgoing.combine(Utils.toCloseableIterator(delete.changes.iterator())
+                    outgoing = outgoing.combine(Utils.toCloseableIterator(change.changes.iterator())
                             .map(file -> cdcAction(file.path(), file.partitions(), file.size())));
                 }
             }
@@ -1267,7 +1403,7 @@ final class DeltaKernelCompat {
             if (removals != null) {
                 checkAppendOnly(snapshot.getMetadata(), true);
             }
-            if (removals instanceof DeleteFiles && !files.isEmpty() && supportsRowTracking(snapshot)) {
+            if (removals instanceof RowChanges change && !files.isEmpty() && supportsRowTracking(snapshot)) {
                 // Kernel allocates a fresh default range for each CoW data file, even with materialized
                 // row IDs. A retry can start above a newer watermark than the original DELETE scan.
                 long watermark = DeltaLakeDeleteConflictChecker.highWatermark(snapshot);
@@ -1276,11 +1412,14 @@ final class DeltaKernelCompat {
                         watermark = Math.addExact(watermark, file.getRowCount());
                     }
                 } catch (ArithmeticException e) {
-                    throw new DorisConnectorException("Delta DELETE row ID allocation overflow", e);
+                    throw new DorisConnectorException("Delta " + change.operation
+                            + " row ID allocation overflow", e);
                 }
             }
-            Transaction txn = snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE)
-                    .withMaxRetries(removals == null && !managed && !selfRead ? 10 : 0).build(engine);
+            Transaction txn = removals instanceof RowChanges change && change.evolution != null
+                    ? change.evolution.transaction(engine, snapshot)
+                    : snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE)
+                            .withMaxRetries(removals == null && !managed && !selfRead ? 10 : 0).build(engine);
             Row state = txn.getTransactionState(engine);
             List<Row> actions = new ArrayList<>(files.size() + (removals == null ? 0 : removals.actions.size()));
             if (removals != null) {
@@ -1288,19 +1427,20 @@ final class DeltaKernelCompat {
                     actions.add(mixedCdf ? new CdfOverwriteRemoval(remove) : remove);
                 }
             }
-            if (removals instanceof DeleteFiles delete) {
-                actions.addAll(delete.replacements);
+            if (removals instanceof RowChanges change) {
+                actions.addAll(change.replacements);
             }
             for (TDeltaLakeCommitData file : files) {
                 DataFileStatus status = new DataFileStatus(file.getFilePath(), file.getFileSize(),
                         file.getModificationTime(), Optional.of(schema.statistics(file)));
+                boolean survivor = removals instanceof RowChanges && file.isSetReferencedDataFilePath();
                 DataWriteContext context = Transaction.getWriteContext(engine, state,
-                        schema.partitionValues(file, removals instanceof DeleteFiles));
+                        schema.partitionValues(file, survivor));
                 try (CloseableIterator<Row> rows = Transaction.generateAppendActions(engine, state,
                         Utils.singletonCloseableIterator(status), context)) {
                     Row generated = rows.next();
-                    actions.add(removals instanceof DeleteFiles delete
-                            ? delete.inheritPartition(generated, file.getReferencedDataFilePath()) : generated);
+                    actions.add(survivor ? ((RowChanges) removals).inheritPartition(generated,
+                            file.getReferencedDataFilePath()) : generated);
                 }
             }
             try (CloseableIterable<Row> pending = CloseableIterable.inMemoryIterable(
@@ -1311,9 +1451,11 @@ final class DeltaKernelCompat {
     }
 
     static DeltaLakeCommitReceipt.Probe commitProbe(String addPath, FileRemovals removals, Set<String> outputs) {
-        if (removals instanceof DeleteFiles delete && !delete.isEmpty()) {
-            return new DeltaLakeCommitReceipt.Probe(null, delete.probePath(), delete.timestamp, false,
-                    Set::of, delete);
+        if (removals instanceof RowChanges change) {
+            // A MERGE with only unmatched source rows still needs an exact receipt for
+            // every add and change file, even though there is no remove to probe.
+            return new DeltaLakeCommitReceipt.Probe(null, change.isEmpty() ? null : change.probePath(),
+                    change.timestamp, false, Set::of, change);
         }
         return addPath != null ? new DeltaLakeCommitReceipt.Probe(addPath, null, -1, false,
                 () -> outputs.stream().map(DeltaKernelCompat::appendPath).collect(Collectors.toUnmodifiableSet()))
@@ -1436,6 +1578,28 @@ final class DeltaKernelCompat {
                     version, snapshot.getPath(), e.getClass().getSimpleName());
         }
         return false;
+    }
+
+    static CloseableIterator<Row> jsonWriteRows(String path, CloseableIterator<Row> rows) {
+        return FileNames.isChecksumFile(path) ? rows.map(DeltaKernelCompat::checksumForJson) : rows;
+    }
+
+    private static Row checksumForJson(Row checksum) {
+        int files = CRCInfo.CRC_FILE_SCHEMA.indexOf("allFiles");
+        if (checksum.isNullAt(files)) {
+            return checksum;
+        }
+        // Kernel 4.4.1 expands a nested struct across the entire array in GenericColumnVector.getChild.
+        // A null DV on any sibling then breaks JSON serialization of a non-null DV. Omit the optional
+        // allFiles cache only for mixed arrays, retaining the full checksum including both DV metrics.
+        ColumnVector vectors = checksum.getArray(files).getElements()
+                .getChild(AddFile.FULL_SCHEMA.indexOf("deletionVector"));
+        for (int i = 1; i < vectors.getSize(); i++) {
+            if (vectors.isNullAt(i) != vectors.isNullAt(0)) {
+                return new DelegateRow(checksum, Collections.singletonMap(files, null));
+            }
+        }
+        return checksum;
     }
 
     static void recoveredCommitHooks(Engine engine, Snapshot base, long version) {
@@ -1730,7 +1894,7 @@ final class DeltaKernelCompat {
         long deleted = deletionCardinality(row);
         OptionalLong count = numRecords(row);
         if (deleted < 0 || count.isPresent() && deleted > count.getAsLong()) {
-            throw new DorisConnectorException("Invalid Delta DELETE file statistics: " + target.getOriginalFilePath());
+            throw new DorisConnectorException("Invalid Delta file statistics: " + target.getOriginalFilePath());
         }
         count.ifPresent(target::setNumRecords);
         InternalScanFileUtils.getBaseRowId(row).ifPresent(target::setBaseRowId);

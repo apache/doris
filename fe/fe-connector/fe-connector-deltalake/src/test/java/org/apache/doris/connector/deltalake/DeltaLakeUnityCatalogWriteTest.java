@@ -663,7 +663,8 @@ class DeltaLakeUnityCatalogWriteTest {
                     ConnectorTransaction transaction = metadata.beginTransaction(session)) {
                 var planner = connector.getWritePlanProvider();
                 var table = metadata.getTableHandle(session, "db", "t").orElseThrow();
-                Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.DELETE),
+                Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE,
+                        WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE),
                         planner.supportedOperations());
                 var handle = new WriteRequest(table, planner.getWriteColumns(session, table, Optional.empty())
                         .orElseThrow(), planner.getWriteMetadataIdentity(session, table));
