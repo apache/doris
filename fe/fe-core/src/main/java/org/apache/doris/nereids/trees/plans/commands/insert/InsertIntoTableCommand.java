@@ -344,7 +344,9 @@ public class InsertIntoTableCommand extends Command
                             requiredPriv)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR,
                         isInternalMvRefresh ? "CREATE" : "LOAD",
-                        currentCtx.getQualifiedUser(), currentCtx.getRemoteIP(),
+                        currentCtx.getQualifiedUser(),
+                        currentCtx.getRemoteIP() != null ? currentCtx.getRemoteIP()
+                                : currentCtx.getCurrentUserIdentity().getHost(),
                         targetDatabase.getFullName()
                                 + "." + Util.getTempTableDisplayName(targetTableIf.getName()));
             }
@@ -859,7 +861,9 @@ public class InsertIntoTableCommand extends Command
                         requiredPriv)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR,
                     isInternalMvRefresh ? "CREATE" : "LOAD",
-                    currentCtx.getQualifiedUser(), currentCtx.getRemoteIP(),
+                    currentCtx.getQualifiedUser(),
+                    currentCtx.getRemoteIP() != null ? currentCtx.getRemoteIP()
+                            : currentCtx.getCurrentUserIdentity().getHost(),
                     targetTableIf.getDatabase().getFullName() + "."
                             + Util.getTempTableDisplayName(targetTableIf.getName()));
         }

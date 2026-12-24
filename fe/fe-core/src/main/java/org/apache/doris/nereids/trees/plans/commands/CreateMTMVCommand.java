@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.analysis.StmtType;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
@@ -32,6 +33,7 @@ import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
+import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmUtil;
@@ -198,7 +200,21 @@ public class CreateMTMVCommand extends Command implements ForwardWithSync {
                     false /* ifNotExists */, false /* orReplace */,
                     streamTableName, baseTableName,
                     streamProps, "" /* comment */);
-            streamInfo.validate(ctx);
+            // Hidden internal IVM stream names (__doris_ivm_stream_...) are not directly granted
+            // to MV owners; validate under an internal ADMIN context once the caller's MV and
+            // base-table privileges have been verified, and restore the caller thread-local.
+            ConnectContext prevCtx = ConnectContext.get();
+            try {
+                ConnectContext internalStreamCtx = MTMVPlanUtil.createMTMVContext(
+                        mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, UserIdentity.ADMIN);
+                streamInfo.validate(internalStreamCtx);
+            } finally {
+                if (prevCtx != null) {
+                    prevCtx.setThreadLocalInfo();
+                } else {
+                    ConnectContext.remove();
+                }
+            }
             Env.getCurrentEnv().getInternalCatalog().createTableStream(
                     new CreateStreamCommand(streamInfo));
             if (createdStreamNames != null) {

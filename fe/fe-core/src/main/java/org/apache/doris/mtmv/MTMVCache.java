@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
@@ -122,13 +123,22 @@ public class MTMVCache {
             boolean needCost, boolean needLock,
             ConnectContext currentContext,
             boolean addSessionVarGuard) throws AnalysisException {
+        return from(defSql, createCacheContext, needCost, needLock, currentContext, addSessionVarGuard, null);
+    }
+
+    public static MTMVCache from(String defSql,
+            ConnectContext createCacheContext,
+            boolean needCost, boolean needLock,
+            ConnectContext currentContext,
+            boolean addSessionVarGuard,
+            UserIdentity mvOwnerIdentity) throws AnalysisException {
         StatementContext mvSqlStatementContext = new StatementContext(createCacheContext,
                 new OriginStatement(defSql, 0));
         if (!needLock) {
             mvSqlStatementContext.setNeedLockTables(false);
         }
-        if (createCacheContext.isSkipAuth()) {
-            mvSqlStatementContext.setPrivChecked(true);
+        if (mvOwnerIdentity != null) {
+            mvSqlStatementContext.setMvCacheOwnerIdentity(mvOwnerIdentity);
         }
         if (mvSqlStatementContext.getConnectContext().getStatementContext() == null) {
             mvSqlStatementContext.getConnectContext().setStatementContext(mvSqlStatementContext);

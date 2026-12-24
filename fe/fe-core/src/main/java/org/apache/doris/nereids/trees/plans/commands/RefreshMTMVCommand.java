@@ -140,16 +140,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         Integer previousTimeoutOverride = ctx.getStatementQueryTimeoutOverrideS();
         try {
             ConnectContext internalCtx = createDryRunConnectContext(mtmv);
-            String mvDbName = mtmv.getQualifiedDbName() != null
-                    ? mtmv.getQualifiedDbName() : refreshMTMVInfo.getMvName().getDb();
-            String mvTblName = mtmv.getName() != null
-                    ? mtmv.getName() : refreshMTMVInfo.getMvName().getTbl();
-            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(internalCtx,
-                    InternalCatalog.INTERNAL_CATALOG_NAME, mvDbName, mvTblName, PrivPredicate.CREATE)) {
-                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "CREATE",
-                        internalCtx.getQualifiedUser(), internalCtx.getRemoteIP(),
-                        mvDbName + "." + mvTblName);
-            }
+            checkOwnerCreatePrivilege(mtmv, internalCtx);
             if (internalCtx.isSessionVarOverridden(SessionVariable.QUERY_TIMEOUT)) {
                 ctx.setStatementQueryTimeoutOverrideS(internalCtx.getSessionVariable().getQueryTimeoutS());
             }
@@ -219,13 +210,30 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         return stmtCtx;
     }
 
+    private void checkOwnerCreatePrivilege(MTMV mtmv, ConnectContext internalCtx) throws AnalysisException {
+        String mvDbName = mtmv.getQualifiedDbName() != null
+                ? mtmv.getQualifiedDbName() : refreshMTMVInfo.getMvName().getDb();
+        String mvTblName = mtmv.getName() != null
+                ? mtmv.getName() : refreshMTMVInfo.getMvName().getTbl();
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(internalCtx,
+                InternalCatalog.INTERNAL_CATALOG_NAME, mvDbName, mvTblName, PrivPredicate.CREATE)) {
+            String host = internalCtx.getRemoteIP() != null
+                    ? internalCtx.getRemoteIP() : internalCtx.getCurrentUserIdentity().getHost();
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "CREATE",
+                    internalCtx.getQualifiedUser(), host,
+                    mvDbName + "." + mvTblName);
+        }
+    }
+
     @Override
     public ConnectContext getExplainConnectContext(ConnectContext ctx) throws Exception {
         refreshMTMVInfo.analyze(ctx);
         MTMV mtmv = getMtmv();
+        MTMVPlanUtil.checkOwnerExists(mtmv.getOwner());
         explainPlan = null;
         explainPlanner = Optional.empty();
         ConnectContext explainCtx = createExplainConnectContext(mtmv);
+        checkOwnerCreatePrivilege(mtmv, explainCtx);
         StatementContext statementContext = new StatementContext(explainCtx, null);
         explainCtx.setStatementContext(statementContext);
         statementContext.setConnectContext(explainCtx);

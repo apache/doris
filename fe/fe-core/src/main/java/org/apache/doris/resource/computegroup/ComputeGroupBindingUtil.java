@@ -68,8 +68,8 @@ public class ComputeGroupBindingUtil {
      * <p>An empty value means "not declared" and is treated as a no-op by the caller, which must
      * not write the key into the job's property map at all.
      *
-     * @param ctx the context of the user executing CREATE / ALTER; privileges are checked against
-     *            this user, matching how {@code workload_group} is validated today
+     * @param ctx the context of the user executing CREATE (or caller-validated operations);
+     *            privileges are checked against this user's identity
      * @param computeGroup the declared name
      */
     public static void validateDeclaredComputeGroup(ConnectContext ctx, String computeGroup) throws UserException {
