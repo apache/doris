@@ -93,6 +93,11 @@ public class IvmAggExpressionBuilder {
         return new Coalesce(slot, zeroOf(slot.getDataType()));
     }
 
+    /** Finds one MV slot from the indexed raw scan output and converts NULL to zero for state merge arithmetic. */
+    public Expression zeroIfNullMvSlot(IvmDeltaRewriteHelper.SlotNameIndex rawMvOutputByName, String slotName) {
+        return zeroIfNull(rawMvOutputByName.getOrThrow(slotName));
+    }
+
     /** Finds one MV slot from the raw scan and converts NULL to zero for state merge arithmetic. */
     public Expression zeroIfNullMvSlot(LogicalOlapScan rawMvScan, String slotName) {
         return zeroIfNull(findSlotByName(rawMvScan, slotName));

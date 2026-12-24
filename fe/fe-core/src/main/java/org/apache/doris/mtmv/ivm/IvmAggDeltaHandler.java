@@ -30,6 +30,7 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
@@ -57,6 +58,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -117,6 +119,8 @@ class IvmAggDeltaHandler {
          * a join) must be addressed by position/identity through this list, never by name.
          */
         private final List<Slot> deltaGroupKeySlots;
+        /** First-match ExprId-keyed view of {@link #deltaGroupKeySlots} for O(1) identity lookups. */
+        private final Map<ExprId, Slot> deltaGroupKeySlotsByExprId;
         /**
          * Name-keyed view of {@link #deltaGroupKeySlots}; with same-named group keys the map
          * keeps only the last slot, so it is only usable when all key names are distinct.
@@ -125,12 +129,13 @@ class IvmAggDeltaHandler {
 
         private DeltaPlanParts(LogicalProject<?> topDeltaProject, Slot rowIdSlot, Slot deltaGroupCountSlot,
                 Map<IvmAggDeltaSlotRef, Slot> applyDeltaSlots, List<Slot> deltaGroupKeySlots,
-                Map<String, Slot> groupKeySlotsByName) {
+                Map<ExprId, Slot> deltaGroupKeySlotsByExprId, Map<String, Slot> groupKeySlotsByName) {
             this.topDeltaProject = topDeltaProject;
             this.rowIdSlot = rowIdSlot;
             this.deltaGroupCountSlot = deltaGroupCountSlot;
             this.applyDeltaSlots = applyDeltaSlots;
             this.deltaGroupKeySlots = deltaGroupKeySlots;
+            this.deltaGroupKeySlotsByExprId = deltaGroupKeySlotsByExprId;
             this.groupKeySlotsByName = groupKeySlotsByName;
         }
     }
@@ -273,15 +278,21 @@ class IvmAggDeltaHandler {
         // Group keys are resolved by slot identity, not by name: same-named keys (e.g.
         // l.id / r.id after a join) collapse to the last matching slot under a name index.
         List<Slot> deltaOutputSlots = topDeltaProject.getOutput();
+        Map<ExprId, Slot> deltaOutputsByExprId = new HashMap<>(deltaOutputSlots.size());
+        for (Slot slot : deltaOutputSlots) {
+            deltaOutputsByExprId.putIfAbsent(slot.getExprId(), slot);
+        }
         List<Slot> deltaGroupKeySlots = new ArrayList<>(groupKeySize);
+        Map<ExprId, Slot> deltaGroupKeySlotsByExprId = new HashMap<>(groupKeySize);
         for (Slot groupKey : aggMeta.getGroupKeySlots()) {
-            Slot resolved = helper.findSlotByExprId(deltaOutputSlots, groupKey);
+            Slot resolved = deltaOutputsByExprId.get(groupKey.getExprId());
             if (resolved == null) {
                 throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                         "IVM agg delta rewrite failed to resolve delta group key slot: "
                         + groupKey);
             }
             deltaGroupKeySlots.add(resolved);
+            deltaGroupKeySlotsByExprId.putIfAbsent(resolved.getExprId(), resolved);
         }
         // Name-keyed view, kept only for lookups on distinct key names (see field comment).
         Map<String, Slot> groupKeySlotsByName = new LinkedHashMap<>();
@@ -290,7 +301,8 @@ class IvmAggDeltaHandler {
         }
 
         return new DeltaPlanParts(topDeltaProject, outputByName.get(Column.IVM_ROW_ID_COL),
-                deltaGroupCountSlot, applyDeltaSlots, deltaGroupKeySlots, groupKeySlotsByName);
+                deltaGroupCountSlot, applyDeltaSlots, deltaGroupKeySlots,
+                deltaGroupKeySlotsByExprId, groupKeySlotsByName);
     }
 
     /**
@@ -324,23 +336,24 @@ class IvmAggDeltaHandler {
         LogicalOlapScan rawMvScan = buildMvScan(ctx.getMtmv(), ctx);
         LogicalPlan mvPlan = BindRelation.checkAndAddDeleteSignFilter(
                 rawMvScan, ctx.getConnectContext(), ctx.getMtmv());
-        Slot mvRowId = helper.findSlotByName(rawMvScan.getOutput(), Column.IVM_ROW_ID_COL);
+        IvmDeltaRewriteHelper.SlotNameIndex rawMvOutputByName = helper.indexOutputsByName(rawMvScan.getOutput());
+        Slot mvRowId = rawMvOutputByName.getOrThrow(Column.IVM_ROW_ID_COL);
         // MV (large) on left as probe side, delta (small) on right as build side.
         // With ivm_use_full_keys, the join also matches on identity key columns (null-safe equality) so that
         // a row_id hash collision between distinct groups cannot conflate MV rows with delta rows.
         LogicalJoin<Plan, Plan> join = new LogicalJoin<>(JoinType.RIGHT_OUTER_JOIN,
-                buildApplyJoinConjuncts(ctx, rawMvScan, mvRowId, delta),
+                buildApplyJoinConjuncts(ctx, rawMvOutputByName, mvRowId, delta),
                 mvPlan, delta.topDeltaProject, JoinReorderContext.EMPTY);
         // The MV-side group count distinguishes "delta row matched no MV row" from "matched a
         // group whose row-id is NULL" (single-key row-ids may be NULL); COUNT(*) is never NULL
         // for a stored group, so a NULL mv group count means the delta row is unmatched.
-        Slot mvGroupCount = helper.findSlotByName(rawMvScan.getOutput(),
-                aggMeta.getGroupCountSlot().getName());
+        Slot mvGroupCount = rawMvOutputByName.getOrThrow(aggMeta.getGroupCountSlot().getName());
         Plan joinInput = aggMeta.isScalarAgg() ? join : buildNetZeroFilter(join, delta, mvGroupCount);
 
         Map<String, Expression> finalByColumnName = new LinkedHashMap<>();
         Expression newGroupCount = aggExpressionBuilder.assertNonNegative(
-                new Add(aggExpressionBuilder.zeroIfNullMvSlot(rawMvScan, aggMeta.getGroupCountSlot().getName()),
+                new Add(aggExpressionBuilder.zeroIfNullMvSlot(
+                        rawMvOutputByName, aggMeta.getGroupCountSlot().getName()),
                         deltaGroupCount(delta)),
                 "negative group count");
         finalByColumnName.put(Column.IVM_ROW_ID_COL, delta.rowIdSlot);
@@ -353,7 +366,7 @@ class IvmAggDeltaHandler {
             visibleColumnNames.add(target.getVisibleSlot().getName());
         }
         IvmAggApplyContext applyContext = new IvmAggApplyContext(
-                finalByColumnName, rawMvScan, delta.applyDeltaSlots, newGroupCount, aggExpressionBuilder,
+                finalByColumnName, rawMvOutputByName, delta.applyDeltaSlots, newGroupCount, aggExpressionBuilder,
                 visibleColumnNames);
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             // The same processor that declared the target's delta outputs now merges old MV state and resolved delta
@@ -415,7 +428,7 @@ class IvmAggDeltaHandler {
     }
 
     private ImmutableList<Expression> buildApplyJoinConjuncts(IvmIncrRefreshContext ctx,
-            LogicalOlapScan rawMvScan, Slot mvRowId, DeltaPlanParts delta) {
+            IvmDeltaRewriteHelper.SlotNameIndex rawMvOutputByName, Slot mvRowId, DeltaPlanParts delta) {
         ImmutableList.Builder<Expression> conjuncts = ImmutableList.builder();
         IvmRewriteResult rewriteResult = ctx.getRewriteResult();
         List<Slot> identityKeys = rewriteResult == null ? null : rewriteResult.getIdentityKeySlots();
@@ -426,9 +439,9 @@ class IvmAggDeltaHandler {
                 // output aliases, the alias differs from the key slot name and this lookup
                 // misses: the identity conjunct is skipped and the row-id conjunct still
                 // guards the join, so no wrong value is produced. The delta side below is
-                // always resolved by slot identity (findDeltaKeyByIdentity), so a matched
+                // always resolved by slot identity (findDeltaGroupKeyByExprId), so a matched
                 // identity key can never be paired with the wrong delta slot.
-                Slot mvKey = helper.findSlotByNameOrNull(rawMvScan.getOutput(), identityKey.getName());
+                Slot mvKey = rawMvOutputByName.get(identityKey.getName());
                 if (mvKey == null) {
                     continue;
                 }
@@ -467,12 +480,7 @@ class IvmAggDeltaHandler {
     }
 
     private Slot findDeltaGroupKeyByExprId(DeltaPlanParts delta, Slot target) {
-        for (Slot keySlot : delta.deltaGroupKeySlots) {
-            if (keySlot.getExprId().equals(target.getExprId())) {
-                return keySlot;
-            }
-        }
-        return null;
+        return delta.deltaGroupKeySlotsByExprId.get(target.getExprId());
     }
 
     private Slot findDeltaKeyByName(DeltaPlanParts delta, String name) {

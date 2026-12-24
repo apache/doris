@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv.ivm.agg;
 
+import org.apache.doris.mtmv.ivm.IvmDeltaRewriteHelper;
 import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.nereids.trees.expressions.Add;
@@ -35,7 +36,7 @@ import java.util.Set;
  */
 public class IvmAggApplyContext {
     private final Map<String, Expression> finalByColumnName;
-    private final LogicalOlapScan rawMvScan;
+    private final IvmDeltaRewriteHelper.SlotNameIndex rawMvOutputByName;
     private final Map<IvmAggDeltaSlotRef, Slot> applyDeltaSlots;
     private final Expression newGroupCount;
     private final IvmAggExpressionBuilder expressionBuilder;
@@ -45,8 +46,16 @@ public class IvmAggApplyContext {
             LogicalOlapScan rawMvScan, Map<IvmAggDeltaSlotRef, Slot> applyDeltaSlots,
             Expression newGroupCount, IvmAggExpressionBuilder expressionBuilder,
             Set<String> visibleColumnNames) {
+        this(finalByColumnName, IvmDeltaRewriteHelper.INSTANCE.indexOutputsByName(rawMvScan.getOutput()),
+                applyDeltaSlots, newGroupCount, expressionBuilder, visibleColumnNames);
+    }
+
+    public IvmAggApplyContext(Map<String, Expression> finalByColumnName,
+            IvmDeltaRewriteHelper.SlotNameIndex rawMvOutputByName, Map<IvmAggDeltaSlotRef, Slot> applyDeltaSlots,
+            Expression newGroupCount, IvmAggExpressionBuilder expressionBuilder,
+            Set<String> visibleColumnNames) {
         this.finalByColumnName = finalByColumnName;
-        this.rawMvScan = rawMvScan;
+        this.rawMvOutputByName = rawMvOutputByName;
         this.applyDeltaSlots = applyDeltaSlots;
         this.newGroupCount = newGroupCount;
         this.expressionBuilder = expressionBuilder;
@@ -102,12 +111,12 @@ public class IvmAggApplyContext {
 
     /** Returns an old MV state/value slot converted to zero for arithmetic state merge. */
     Expression oldMvSlotZeroIfNull(String slotName) {
-        return expressionBuilder.zeroIfNullMvSlot(rawMvScan, slotName);
+        return expressionBuilder.zeroIfNullMvSlot(rawMvOutputByName, slotName);
     }
 
     /** Returns an old MV slot without NULL normalization, used when NULL is meaningful. */
     Slot rawMvSlot(String slotName) {
-        return expressionBuilder.findSlotByName(rawMvScan, slotName);
+        return rawMvOutputByName.getOrThrow(slotName);
     }
 
     /** Builds the new hidden non-NULL row count for SUM/AVG/MIN/MAX targets. */

@@ -74,22 +74,14 @@ public class IvmDeltaRewriteHelper {
      * catalog column-name equivalence without Unicode length-expanding folds.
      */
     public static final class SlotNameIndex {
+        private final List<Slot> slots;
         private final Map<String, Slot> exactByName = new LinkedHashMap<>();
-        private final Map<String, Slot> caseInsensitiveByName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        private final Set<String> ambiguousNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        private Map<String, Slot> caseInsensitiveByName;
 
         private SlotNameIndex(List<Slot> slots) {
+            this.slots = slots;
             for (Slot slot : slots) {
-                String slotName = slot.getName();
-                exactByName.putIfAbsent(slotName, slot);
-                if (ambiguousNames.contains(slotName)) {
-                    continue;
-                }
-                Slot existing = caseInsensitiveByName.putIfAbsent(slotName, slot);
-                if (existing != null) {
-                    caseInsensitiveByName.remove(slotName);
-                    ambiguousNames.add(slotName);
-                }
+                exactByName.putIfAbsent(slot.getName(), slot);
             }
         }
 
@@ -98,7 +90,28 @@ public class IvmDeltaRewriteHelper {
             if (exact != null) {
                 return exact;
             }
-            return caseInsensitiveByName.get(name);
+            return getOrBuildCaseInsensitiveByName().get(name);
+        }
+
+        private Map<String, Slot> getOrBuildCaseInsensitiveByName() {
+            if (caseInsensitiveByName != null) {
+                return caseInsensitiveByName;
+            }
+            Map<String, Slot> folded = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            Set<String> ambiguousNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            for (Slot slot : slots) {
+                String slotName = slot.getName();
+                if (ambiguousNames.contains(slotName)) {
+                    continue;
+                }
+                Slot existing = folded.putIfAbsent(slotName, slot);
+                if (existing != null) {
+                    folded.remove(slotName);
+                    ambiguousNames.add(slotName);
+                }
+            }
+            caseInsensitiveByName = folded;
+            return caseInsensitiveByName;
         }
 
         public Slot getOrThrow(String name) {
