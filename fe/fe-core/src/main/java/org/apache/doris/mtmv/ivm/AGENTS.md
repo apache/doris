@@ -295,7 +295,7 @@ The same `IvmUtil.buildRowIdHash()` function is used by both the normalize phase
 
 ## Backward Compatibility
 
-IVM is not publicly available until January 2027. Before that date, there is no need to maintain backward compatibility with existing IVM materialized views, nor with the changelog/stream data they consume. Breaking changes to IVM metadata, DDL format, changelog format, or the internal storage layout are acceptable without migration support: a view created by an earlier build may be dropped and recreated instead of migrated, and a change that only affects such a view is not a correctness defect to be fixed here.
+IVM is scheduled for release in Doris 5.0 on February 28, 2027. Before that date, there is no need to maintain backward compatibility with existing data or metadata for stream, binlog, or IVM (including existing IVM materialized views and the stream/binlog/changelog data they consume). Breaking changes to IVM, stream, or binlog metadata, DDL format, changelog format, or internal storage layout are acceptable without migration support: objects created by an earlier build may be dropped and recreated instead of migrated, and a change that only affects such pre-release data is not a correctness defect to be fixed here.
 
 ## Regression Test Guide: Changelog Operations
 
