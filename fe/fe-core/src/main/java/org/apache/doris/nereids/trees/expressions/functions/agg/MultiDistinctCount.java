@@ -40,6 +40,10 @@ public class MultiDistinctCount extends NotNullableAggregateFunction
             FunctionSignature.ret(BigIntType.INSTANCE).varArgs(AnyDataType.GROUP_EQUALITY_WITHOUT_INDEX)
     );
 
+    private MultiDistinctCount(String name, Expression key) {
+        super(name, false, key);
+    }
+
     // MultiDistinctCount is created in AggregateStrategies phase
     // can't change getSignatures to use type coercion rule to add a cast expr
     // because AggregateStrategies phase is after type coercion
@@ -62,6 +66,11 @@ public class MultiDistinctCount extends NotNullableAggregateFunction
     /** constructor for withChildren and reuse signature */
     protected MultiDistinctCount(AggregateFunctionParams functionParams) {
         super(functionParams);
+    }
+
+    /** Internal aggregate for a non-streaming local set whose keys cannot occur on another instance. */
+    public static MultiDistinctCount forDistributeKey(Expression key) {
+        return new MultiDistinctCount("multi_distinct_count_distribute_key", key);
     }
 
     @Override

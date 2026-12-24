@@ -66,6 +66,7 @@ public class PlanPostProcessors {
         builder.add(new PrunePartitionPredicate());
         builder.add(new RewriteStoragePruningPredicates());
         builder.add(new RemoveUselessProjectPostProcessor());
+        builder.add(new DistributeKeyAggregation());
         builder.add(new ShuffleKeyPruner());
         builder.add(new RecomputeLogicalPropertiesProcessor());
         /*
