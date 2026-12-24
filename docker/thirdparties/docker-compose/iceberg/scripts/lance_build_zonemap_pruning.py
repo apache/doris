@@ -157,6 +157,8 @@ def check(output):
             for column in left:
                 a, b = left[column], right[column]
                 assert a == b or (column == "nan_value" and math.isnan(a) and math.isnan(b)), (name, column, a, b)
+                if column == "zero_value" and b == 0.0:
+                    assert math.copysign(1.0, a) == math.copysign(1.0, b), (name, column, a, b)
         fragments = dataset.get_fragments()
         assert len(fragments) == FRAGMENT_COUNT, name
         for number, fragment in enumerate(fragments):

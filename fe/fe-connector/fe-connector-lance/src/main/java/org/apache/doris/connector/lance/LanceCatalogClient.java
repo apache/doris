@@ -19,6 +19,7 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Stage;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
@@ -65,6 +66,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CancellationException;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -332,21 +334,39 @@ final class LanceCatalogClient implements AutoCloseable {
         readState.branchExists = true;
         return readTable(readState, metrics, (generation, readAllocator, timer) -> {
             try (Dataset dataset = openDataset(generation, readAllocator, readState.access, readState.version, timer)) {
-                try {
-                    return timer.measure(Stage.ZONEMAP_STATISTICS,
-                            () -> LanceZoneMapStatisticsReader.readZoneMapStatistics(dataset, metadata.getSchema(),
-                                    indexMetadata, pruningColumnNames, maxIndexReadBytes, predicates,
-                                    (name, loader) -> LanceStatementScope.sharedZoneMapStatistics(session, handle,
-                                            metadata, name, loader)));
-                } catch (Exception e) {
-                    LOG.warn("Failed to read Lance ZoneMap statistics for {} at version {}, "
-                                    + "skipping FE ZoneMap pruning: {}", readState.displayName(), metadata.getVersion(),
-                            LanceErrorMessages.sanitize(e, metadata.getDatasetUri(),
-                                    metadata.getLanceStorageOptions(), catalogSecrets));
-                    return ZoneMapStatistics.EMPTY;
-                }
+                return timer.measure(Stage.ZONEMAP_STATISTICS,
+                        () -> LanceZoneMapStatisticsReader.readZoneMapStatistics(dataset, metadata.getSchema(),
+                                indexMetadata, pruningColumnNames, maxIndexReadBytes, predicates,
+                                (name, loader) -> LanceStatementScope.sharedZoneMapStatistics(session, handle,
+                                        metadata, name, () -> loadZoneMapColumn(readState, metadata, loader))));
+            } catch (Exception e) {
+                handleZoneMapFailure(readState, metadata, e);
+                return ZoneMapStatistics.EMPTY;
             }
         });
+    }
+
+    private Optional<ColumnZoneMapStatistics> loadZoneMapColumn(ReadState state, LanceTableMetadata metadata,
+            Supplier<Optional<ColumnZoneMapStatistics>> loader) {
+        try {
+            return loader.get();
+        } catch (Exception e) {
+            // Cache the miss so node properties and scan ranges use the same statistics.
+            handleZoneMapFailure(state, metadata, e);
+            return Optional.empty();
+        }
+    }
+
+    private void handleZoneMapFailure(ReadState state, LanceTableMetadata metadata, Exception e) {
+        if (ExceptionUtils.indexOfType(e, InterruptedException.class) >= 0) {
+            Thread.currentThread().interrupt();
+        }
+        if (Thread.currentThread().isInterrupted() || ExceptionUtils.indexOfType(e, CancellationException.class) >= 0) {
+            throw new CancellationException("Lance ZoneMap statistics read cancelled");
+        }
+        LOG.warn("Failed to read Lance ZoneMap statistics for {} at version {}: {}", state.displayName(),
+                metadata.getVersion(), LanceErrorMessages.sanitize(e, metadata.getDatasetUri(),
+                        metadata.getLanceStorageOptions(), catalogSecrets));
     }
 
     /** The user indexes of the newest version of one table, as SHOW INDEX shows them. */

@@ -84,14 +84,11 @@ class LanceZoneMapPruningNativeTest {
     @TempDir
     Path warehouse;
 
-    @Test
-    void missingZoneMapPayloadKeepsAllFragmentsWithoutRetry() throws Exception {
+    private Path createIndexedTable() throws Exception {
         LanceNativeTestSupport.requireNativeLibraries();
         String uri = warehouse.resolve("failure.lance").toString();
-        long version;
-        Path payload;
         try (BufferAllocator allocator = new RootAllocator()) {
-            List<FragmentMetadata> fragments = writeIntegerFragments(uri, allocator, 10, 20, 30, 100, 20, 30);
+            List<FragmentMetadata> fragments = writeIntegerFragments(uri, allocator, null, null, null, 100L, 20L, 30L);
             new FragmentOperation.Overwrite(fragments, valueSchema())
                     .commit(allocator, uri, Optional.empty(), Collections.emptyMap()).close();
             try (Dataset indexed = Dataset.open(uri, allocator)) {
@@ -99,52 +96,94 @@ class LanceZoneMapPruningNativeTest {
                         Optional.of("value_zonemap"), IndexParams.builder()
                                 .setScalarIndexParams(ScalarIndexParams.create("zonemap", "{\"rows_per_zone\":3}"))
                                 .build(), true);
-                version = indexed.version();
-                payload = Paths.get(uri).resolve("_indices").resolve(indexed.getIndexes().get(0).uuid().toString())
+                return Paths.get(uri).resolve("_indices").resolve(indexed.getIndexes().get(0).uuid().toString())
                         .resolve("zonemap.lance");
             }
         }
+    }
+
+    private LanceCatalogClient newClient() {
         Map<String, String> properties = new HashMap<>();
         properties.put("type", "lance");
         properties.put("warehouse", warehouse.toString());
-        try (LanceCatalogClient client = new LanceCatalogClient(LanceCatalogProperties.of(properties),
+        return new LanceCatalogClient(LanceCatalogProperties.of(properties),
                 Collections::emptyList, () -> LanceConf.DEFAULT_ARROW_MEMORY_LIMIT_BYTES,
-                () -> LanceConf.DEFAULT_ZONEMAP_PRUNING_MAX_BYTES)) {
-            LanceTestSession session = new LanceTestSession();
+                () -> LanceConf.DEFAULT_ZONEMAP_PRUNING_MAX_BYTES);
+    }
+
+    private static LanceTestSession pruningSession() {
+        LanceTestSession session = new LanceTestSession();
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        return session;
+    }
+
+    private static ConnectorScanRequest nonNullRequest(LanceTableHandle handle) {
+        ConnectorIsNull predicate = new ConnectorIsNull(
+                new ConnectorColumnRef("value", ConnectorType.of("BIGINT")), true);
+        return ConnectorScanRequest.builder(handle, Collections.emptyList()).filter(Optional.of(predicate)).build();
+    }
+
+    @Test
+    void missingZoneMapPayloadKeepsAllFragmentsWithoutRetry() throws Exception {
+        Path payload = createIndexedTable();
+        LanceTableHandle handle = new LanceTableHandle("default", "failure");
+        ConnectorScanRequest request = nonNullRequest(handle);
+        // Use a separate SDK session so the healthy read cannot warm the missing payload.
+        try (LanceCatalogClient healthy = newClient()) {
+            LanceScanPlanProvider provider = new LanceScanPlanProvider(healthy, "filesystem", Collections::emptyMap);
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(pruningSession(), nonNullRequest(handle.withVersion(10_000))));
+            Assertions.assertEquals(Collections.singletonList(1), scanFragments(provider.planScan(pruningSession(),
+                    request)));
+        }
+        try (LanceCatalogClient client = newClient()) {
             LanceScanPlanProvider provider = new LanceScanPlanProvider(client, "filesystem", Collections::emptyMap);
-            LanceTableHandle handle = new LanceTableHandle("default", "failure").withVersion(version);
-            ConnectorIsNull predicate = new ConnectorIsNull(
-                    new ConnectorColumnRef("value", ConnectorType.of("BIGINT")), true);
-            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
-                    .filter(Optional.of(predicate)).build();
-            session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "false");
-            List<Integer> expected = scanFragments(provider.planScan(session, request));
-            Assertions.assertEquals(2, expected.size());
-            provider.collectScanProfiles(session);
-            Path hiddenPayload = warehouse.resolve("saved-zonemap.lance");
-            Files.move(payload, hiddenPayload);
+            LanceTestSession session = pruningSession();
+            Path hidden = Files.move(payload, warehouse.resolve("saved-zonemap.lance"));
             try {
-                session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
-                List<ConnectorScanRange> ranges = provider.planScan(session, request);
-                List<Integer> actual = scanFragments(ranges);
-                Assertions.assertEquals(expected, actual);
-                Assertions.assertEquals("1", provider.collectScanProfiles(session).get(0).getMetrics()
-                        .get("ZonemapStatisticsReadCalls"));
-                for (ConnectorScanRange range : ranges) {
-                    Assertions.assertTrue(((LanceScanRange) range).isScalarIndexDisabled());
+                Map<String, String> props = provider.getScanNodePropertiesResult(session, handle,
+                        Collections.emptyList(), request.getFilter()).getProperties();
+                Assertions.assertFalse(props.containsKey(LanceScanPlan.PROP_ZONEMAP_PRUNED_FRAGMENT_COUNT));
+                List<Integer> fragments = scanFragments(provider.planScan(session, request));
+                Assertions.assertEquals(Arrays.asList(0, 1), fragments);
+                try (Dataset readable = Dataset.open(warehouse.resolve("failure.lance").toString())) {
+                    Assertions.assertEquals(Collections.singletonList(100L), scanMatchingValues(readable, fragments));
                 }
-                try (Dataset readable = Dataset.open(uri)) {
-                    Assertions.assertEquals(Collections.singletonList(100L), scanMatchingValues(readable, actual));
-                }
-                LanceTestSession missingSession = new LanceTestSession();
-                missingSession.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
-                ConnectorScanRequest missingSnapshot = ConnectorScanRequest.builder(handle.withVersion(version + 10_000),
-                        Collections.emptyList()).filter(Optional.of(predicate)).build();
-                Assertions.assertThrows(DorisConnectorException.class,
-                        () -> provider.planScan(missingSession, missingSnapshot));
             } finally {
-                Files.move(hiddenPayload, payload);
+                Files.move(hidden, payload);
             }
+            // Retrying the restored payload in the same statement would drop the first fragment.
+            List<ConnectorScanRange> ranges = provider.planScan(session, request);
+            Assertions.assertEquals(Arrays.asList(0, 1), scanFragments(ranges));
+            for (ConnectorScanRange range : ranges) {
+                Assertions.assertTrue(((LanceScanRange) range).isScalarIndexDisabled());
+            }
+            Assertions.assertEquals(Collections.singletonList(1), scanFragments(provider.planScan(pruningSession(),
+                    request)));
+        }
+    }
+
+    @Test
+    void failedStatisticsReopenKeepsFragmentsButRequiredSnapshotStillFails() throws Exception {
+        createIndexedTable();
+        LanceTableHandle handle = new LanceTableHandle("default", "failure");
+        ConnectorScanRequest request = nonNullRequest(handle);
+        LanceTestSession session = pruningSession();
+        try (LanceCatalogClient client = newClient()) {
+            LanceScanPlanProvider provider = new LanceScanPlanProvider(client, "filesystem", Collections::emptyMap);
+            Map<String, String> props = provider.getScanNodePropertiesResult(session, handle,
+                    Collections.emptyList(), request.getFilter()).getProperties();
+            Assertions.assertEquals("1", props.get(LanceScanPlan.PROP_ZONEMAP_PRUNED_FRAGMENT_COUNT));
+        }
+        // Keep the statement's required metadata, but force a cold dataset open for the optional read.
+        Path table = warehouse.resolve("failure.lance");
+        Path hidden = Files.move(table, warehouse.resolve("hidden.lance"));
+        try (LanceCatalogClient client = newClient()) {
+            LanceScanPlanProvider provider = new LanceScanPlanProvider(client, "filesystem", Collections::emptyMap);
+            Assertions.assertEquals(Arrays.asList(0, 1), scanFragments(provider.planScan(session, request)));
+            Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(pruningSession(), request));
+        } finally {
+            Files.move(hidden, table);
         }
     }
 
@@ -236,7 +275,7 @@ class LanceZoneMapPruningNativeTest {
         String uri = warehouse.resolve("overlay.lance").toString();
         Schema schema = valueSchema();
         try (BufferAllocator allocator = new RootAllocator()) {
-            List<FragmentMetadata> fragments = writeIntegerFragments(uri, allocator, 10, 20, 30, 10, 20, 30);
+            List<FragmentMetadata> fragments = writeIntegerFragments(uri, allocator, 10L, 20L, 30L, 10L, 20L, 30L);
             try (Dataset created = new FragmentOperation.Overwrite(fragments, schema)
                     .commit(allocator, uri, Optional.empty(), Collections.emptyMap())) {
                 Assertions.assertEquals(2, created.getFragments().size());
@@ -248,7 +287,7 @@ class LanceZoneMapPruningNativeTest {
                                 .build(), true);
                 FragmentMetadata original = indexed.getFragments().get(0).metadata();
                 int controlFragmentId = indexed.getFragments().get(1).getId();
-                List<FragmentMetadata> patch = writeIntegerFragments(uri, allocator, 100);
+                List<FragmentMetadata> patch = writeIntegerFragments(uri, allocator, 100L);
                 // Portable RoaringBitmap containing physical row offset 1, in the SDK's coverage format.
                 byte[] offsetOne = {58, 48, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 0};
                 DataOverlay.DataOverlayFile overlay = DataOverlay.DataOverlayFile.forCommit(
@@ -329,7 +368,7 @@ class LanceZoneMapPruningNativeTest {
             while (rows.loadNextBatch()) {
                 BigIntVector column = (BigIntVector) rows.getVectorSchemaRoot().getVector("value");
                 for (int row = 0; row < rows.getVectorSchemaRoot().getRowCount(); row++) {
-                    if (column.get(row) == 100) {
+                    if (!column.isNull(row) && column.get(row) == 100) {
                         values.add(column.get(row));
                     }
                 }
@@ -342,12 +381,16 @@ class LanceZoneMapPruningNativeTest {
         return new Schema(Collections.singletonList(Field.nullable("value", new ArrowType.Int(64, true))));
     }
 
-    private static List<FragmentMetadata> writeIntegerFragments(String uri, BufferAllocator allocator, long... values) {
+    private static List<FragmentMetadata> writeIntegerFragments(String uri, BufferAllocator allocator, Long... values) {
         try (VectorSchemaRoot root = VectorSchemaRoot.create(valueSchema(), allocator)) {
             BigIntVector column = (BigIntVector) root.getVector("value");
             column.allocateNew(values.length);
             for (int row = 0; row < values.length; row++) {
-                column.set(row, values[row]);
+                if (values[row] == null) {
+                    column.setNull(row);
+                } else {
+                    column.set(row, values[row]);
+                }
             }
             root.setRowCount(values.length);
             return Fragment.create(uri, allocator, root, new WriteParams.Builder().withDataStorageVersion("2.0")
