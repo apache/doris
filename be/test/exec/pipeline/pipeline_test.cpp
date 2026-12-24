@@ -1055,7 +1055,7 @@ TEST_F(PipelineTest, PLAN_HASH_JOIN) {
                 EXPECT_EQ(_pipeline_tasks[_pipelines[i]->id()][j]->_wait_to_start(), true);
             }
         }
-        EXPECT_EQ(_query_ctx->get_execution_dependency()->_blocked_task.size(),
+        EXPECT_EQ(_query_ctx->get_execution_dependency()->_callbacks.size(),
                   _pipelines.size() * parallelism);
         _query_ctx->get_execution_dependency()->set_ready();
         for (size_t i = 0; i < _pipelines.size(); i++) {
@@ -1114,7 +1114,7 @@ TEST_F(PipelineTest, PLAN_HASH_JOIN) {
                 EXPECT_EQ(local_state.stream_recvr->_sender_queues[0]->_source_dependency->ready(),
                           false);
                 EXPECT_EQ(local_state.stream_recvr->_sender_queues[0]
-                                  ->_source_dependency->_blocked_task.size(),
+                                  ->_source_dependency->_callbacks.size(),
                           i == 1 ? 1 : 0);
                 local_state.stream_recvr->_sender_queues[0]->add_block(&block, true);
             }
