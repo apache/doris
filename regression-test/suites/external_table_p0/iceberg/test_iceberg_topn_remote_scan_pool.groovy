@@ -18,7 +18,7 @@
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 
-suite("test_iceberg_topn_remote_scan_pool", "p0,external,iceberg,external_docker,external_docker_iceberg") {
+suite("test_iceberg_topn_remote_scan_pool", "p0,external,iceberg,external_docker,external_docker_iceberg,nonConcurrent") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergTest")) || isCloudMode()) {
         return
     }
@@ -54,6 +54,20 @@ suite("test_iceberg_topn_remote_scan_pool", "p0,external,iceberg,external_docker
             from (select number + ${offset} as id from numbers("number" = "32")) batch
         """
     }
+
+    sql "drop table if exists iceberg_topn_remote_scan_pool.regression.orc_ranked_files"
+    sql """
+        create table iceberg_topn_remote_scan_pool.regression.orc_ranked_files (id int, score int, payload string)
+        properties ("write-format" = "orc")
+    """
+    sql """
+        insert into iceberg_topn_remote_scan_pool.regression.orc_ranked_files
+        select number, number * 37 % 101, concat('orc-', number) from numbers("number" = "32")
+    """
+    String orcTopn = """
+        select id, payload from iceberg_topn_remote_scan_pool.regression.orc_ranked_files
+        order by score desc, id limit 5
+    """
 
     String group = "iceberg_topn_remote_pool_" + UUID.randomUUID().toString().replace("-", "")
     def backends = sql_return_maparray("show backends").findAll {
@@ -91,6 +105,8 @@ suite("test_iceberg_topn_remote_scan_pool", "p0,external,iceberg,external_docker
     sql "set topn_lazy_materialization_threshold = 0"
     def eagerRows = sql topn
     assertEquals(32, eagerRows.size())
+    def eagerOrcRows = sql orcTopn
+    assertEquals(5, eagerOrcRows.size())
     sql "set topn_lazy_materialization_threshold = 1024"
     sql "set query_timeout = 20"
 
@@ -132,6 +148,20 @@ suite("test_iceberg_topn_remote_scan_pool", "p0,external,iceberg,external_docker
         sql "alter workload group ${group} properties ('max_remote_scan_thread_num' = '1')"
         awaitRemotePool(1)
         assertEquals(eagerRows, sql(topn))
+
+        assertTrue((sql "explain shape plan ${orcTopn}").toString().contains("PhysicalLazyMaterialize"))
+        def debugPoint = GetDebugPoint()
+        try {
+            debugPoint.enableDebugPointForAllBEs("OrcReader::rowid_seek.inject_error")
+            test {
+                sql orcTopn
+                exception "injected ORC RowID seek failure"
+            }
+        } finally {
+            debugPoint.disableDebugPointForAllBEs("OrcReader::rowid_seek.inject_error")
+        }
+        assertEquals(eagerOrcRows, sql(orcTopn))
+        awaitRemotePool(1, true)
     } catch (Throwable failure) {
         queryFailure = failure
         throw failure

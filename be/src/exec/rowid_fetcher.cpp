@@ -45,6 +45,7 @@
 #include "core/column/column.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "cpp/sync_point.h"
 #include "exec/scan/file_scanner_v2.h"
 #include "exec/scan/scanner_scheduler.h"
 #include "format_v2/table/lance_reader.h"
@@ -198,6 +199,151 @@ static void scatter_scan_blocks_to_result_block(
     }
 }
 
+namespace {
+
+struct RowIdScanBatch {
+    size_t count = 0;
+    size_t max_workers = 1;
+    std::function<Status(size_t)> read;
+};
+
+// A request always has one already admitted task available to make progress.
+// Parallel tasks may join that task using spare queue capacity. A task that runs
+// out of work retires, and the last task advances the request with its own admission.
+class RowIdScanRequest : public std::enable_shared_from_this<RowIdScanRequest> {
+public:
+    RowIdScanRequest(ScannerScheduler& scheduler, std::string id,
+                     std::function<Status(RowIdScanBatch&)> next_batch,
+                     std::function<void(Status)> done)
+            : _scheduler(scheduler),
+              _id(std::move(id)),
+              _next_batch(std::move(next_batch)),
+              _done(std::move(done)) {}
+
+    void start() {
+        bool at_capacity = false;
+        Status status = submit(&at_capacity);
+        if (!status.ok()) {
+            discard(std::move(status));
+        }
+    }
+
+private:
+    Status submit(bool* at_capacity) {
+        auto self = shared_from_this();
+        Status status;
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+                status = _scheduler.submit_resumable_scan(
+                        std::make_shared<ResumableTask>(
+                                [self] { return self->step(); },
+                                [self](Status error) { self->discard(std::move(error)); }),
+                        _id, at_capacity),
+                status);
+        return status;
+    }
+
+    bool step() {
+        std::unique_lock lock(_mutex);
+        if (_status.ok() && _next < _batch.count) {
+            const size_t index = _next++;
+            lock.unlock();
+            Status read_status;
+            ASSIGN_STATUS_IF_CATCH_EXCEPTION(read_status = _batch.read(index), read_status);
+            lock.lock();
+            remember_error(std::move(read_status));
+            if (_status.ok() && _next < _batch.count) {
+                return true;
+            }
+        }
+
+        // Other tasks may have claimed the remaining ranges. Retire this task
+        // without waiting. The last one sees all writes before assembling the block.
+        if (_lanes > 1) {
+            --_lanes;
+            return false;
+        }
+        if (!_status.ok()) {
+            finish(lock);
+            return false;
+        }
+
+        // Only this task can advance the RPC. In particular, a completed block and
+        // trailing empty blocks do not need a second queue admission.
+        lock.unlock();
+        RowIdScanBatch batch;
+        Status status;
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = _next_batch(batch), status);
+        lock.lock();
+        remember_error(std::move(status));
+        if (!_status.ok() || batch.count == 0) {
+            finish(lock);
+            return false;
+        }
+
+        _batch = std::move(batch);
+        _next = 0;
+        while (_status.ok() && _lanes < _batch.max_workers && _lanes < _batch.count - _next) {
+            // Reserve a lane before submitting because the scheduler can discard a
+            // newly accepted task synchronously when the last worker fails to start.
+            ++_lanes;
+            lock.unlock();
+            bool at_capacity = false;
+            status = submit(&at_capacity);
+            lock.lock();
+            if (!status.ok()) {
+                --_lanes;
+                // Only optional parallelism needs a fresh queue slot. If the
+                // single-slot queue fills, the admitted task still reads every range.
+                if (!at_capacity) {
+                    remember_error(std::move(status));
+                }
+                break;
+            }
+        }
+
+        // Each step reads at most one range, even when the current worker could
+        // claim another range before the scheduler applies a new concurrency limit.
+        return true;
+    }
+
+    void discard(Status status) {
+        std::unique_lock lock(_mutex);
+        remember_error(std::move(status));
+        DCHECK_GT(_lanes, 0);
+        if (_lanes == 1) {
+            finish(lock);
+        } else {
+            --_lanes;
+        }
+    }
+
+    void remember_error(Status status) {
+        // Later successes and shutdown errors must preserve the first failure.
+        if (_status.ok()) {
+            _status = std::move(status);
+        }
+    }
+
+    void finish(std::unique_lock<std::mutex>& lock) {
+        DCHECK_EQ(_lanes, 1);
+        _lanes = 0;
+        lock.unlock();
+        _done(std::move(_status));
+    }
+
+    ScannerScheduler& _scheduler;
+    const std::string _id;
+    const std::function<Status(RowIdScanBatch&)> _next_batch;
+    const std::function<void(Status)> _done;
+    std::mutex _mutex;
+    RowIdScanBatch _batch;
+    size_t _next = 0;
+    size_t _lanes = 1;
+    Status _status;
+};
+
+} // namespace
+
 class RowIdStorageReader::ExternalFetch {
 public:
     ExternalFetch(const PRequestBlockDesc& desc, const TUniqueId& query_id)
@@ -206,8 +352,7 @@ public:
     Status prepare(const PRequestBlockDesc& request_block_desc,
                    const std::shared_ptr<IdFileMap>& id_file_map,
                    const std::vector<SlotDescriptor>& slots, FileMapping& first_file_mapping);
-    void read(ScannerScheduler& scheduler, int max_file_scanners, const std::string& task_id,
-              std::function<void(Status)> done);
+    RowIdScanBatch make_batch(int max_file_scanners);
     Status assemble(PRuntimeProfileTree* pprofile, int64_t* init_reader_avg_ms,
                     int64_t* get_block_avg_ms, size_t* scan_range_cnt);
 
@@ -250,26 +395,17 @@ public:
 
     void schedule() {
         auto self = shared_from_this();
-        _scheduler.submit_scan_task_with_completion(
-                [self]() {
-                    SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->rowid_storage_reader_tracker());
-                    signal::set_signal_task_id(self->_request.query_id());
-                    return self->advance();
-                },
-                [self](Status status) {
-                    if (!status.ok()) {
-                        self->finish(status);
-                    }
-                },
-                _task_id);
+        auto scan = std::make_shared<RowIdScanRequest>(
+                _scheduler, _task_id,
+                [self](RowIdScanBatch& batch) { return self->advance(batch); },
+                [self](Status status) { self->finish(status); });
+        scan->start();
     }
 
 private:
-    Status advance();
-    void finish_success();
-    void complete_external(std::shared_ptr<ExternalFetch> fetch, PMultiGetBlockV2& pblock,
-                           Status status);
-    Status assemble_external(std::shared_ptr<ExternalFetch> fetch, PMultiGetBlockV2& pblock);
+    Status advance(RowIdScanBatch& batch);
+    void report_success();
+    Status assemble_external();
 
     Status serialize(const Block& block, PMultiGetBlockV2& pblock) const {
         size_t compressed_size = 0;
@@ -282,7 +418,18 @@ private:
     }
 
     void finish(const Status& status) {
-        status.to_protobuf(_response->mutable_status());
+        {
+            // A range error or queue discard can arrive on a thread with no row-ID
+            // task attached. Destroy the result and partial scan columns under the
+            // tracker that owns their allocations before releasing the RPC.
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(
+                    ExecEnv::GetInstance()->rowid_storage_reader_tracker());
+            _external.reset();
+            if (status.ok()) {
+                report_success();
+            }
+            status.to_protobuf(_response->mutable_status());
+        }
         auto done = std::move(_done);
         DORIS_CHECK(done);
         done();
@@ -296,6 +443,7 @@ private:
     const std::string _task_id;
     const io::FileCacheMissPolicy _file_cache_miss_policy;
     std::shared_ptr<IdFileMap> _id_file_map;
+    std::unique_ptr<ExternalFetch> _external;
     int _next_block = 0;
     OlapReaderStatistics _stats;
     int64_t _acquire_tablet_ms = 0;
@@ -316,9 +464,13 @@ void RowIdStorageReader::read_by_rowids_for_rpc(const PMultiGetRequestV2& reques
     fetch->schedule();
 }
 
-Status RowIdStorageReader::FetchRequest::advance() {
-    if (_request.request_block_descs_size() == 0) {
-        finish(Status::OK());
+Status RowIdStorageReader::FetchRequest::advance(RowIdScanBatch& batch) {
+    SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->rowid_storage_reader_tracker());
+    signal::set_signal_task_id(_request.query_id());
+    if (_external) {
+        RETURN_IF_ERROR(assemble_external());
+    }
+    if (_next_block == _request.request_block_descs_size()) {
         return Status::OK();
     }
     if (_next_block == 0) {
@@ -329,7 +481,6 @@ Status RowIdStorageReader::FetchRequest::advance() {
             for (int i = 0; i < _request.request_block_descs_size(); ++i) {
                 _response->add_blocks();
             }
-            finish(Status::OK());
             return Status::OK();
         }
     }
@@ -389,29 +540,20 @@ Status RowIdStorageReader::FetchRequest::advance() {
                         &_acquire_tablet_ms, &_acquire_rowsets_ms, &_acquire_segments_ms,
                         &_lookup_row_data_ms, _file_cache_miss_policy));
             } else {
-                auto fetch = std::make_shared<ExternalFetch>(request_block_desc, _query_id);
-                RETURN_IF_ERROR(fetch->prepare(request_block_desc, _id_file_map, slots,
-                                               *first_file_mapping));
-                auto self = shared_from_this();
-                fetch->read(_scheduler, _id_file_map->get_max_file_scanners(),
-                            fmt::format("{}-block-{}", _task_id, _next_block),
-                            [self, fetch, block = &pblock](Status status) mutable {
-                                self->complete_external(std::move(fetch), *block,
-                                                        std::move(status));
-                            });
-                // The completion now owns advancement of the request, even when admission
-                // failed inline. This worker must return to the WG scheduler.
+                _external = std::make_unique<ExternalFetch>(request_block_desc, _query_id);
+                RETURN_IF_ERROR(_external->prepare(request_block_desc, _id_file_map, slots,
+                                                   *first_file_mapping));
+                batch = _external->make_batch(_id_file_map->get_max_file_scanners());
                 return Status::OK();
             }
         }
         RETURN_IF_ERROR(serialize(result_block, pblock));
     }
 
-    finish_success();
     return Status::OK();
 }
 
-void RowIdStorageReader::FetchRequest::finish_success() {
+void RowIdStorageReader::FetchRequest::report_success() {
     // Build file type statistics string
     std::string file_type_stats;
     for (const auto& [type, count] : _file_type_counts) {
@@ -440,41 +582,15 @@ void RowIdStorageReader::FetchRequest::finish_success() {
     set_topn_lazy_materialization_file_cache_stats(
             _stats.file_cache_stats,
             _response->mutable_topn_lazy_materialization_file_cache_stats());
-    finish(Status::OK());
 }
 
-void RowIdStorageReader::FetchRequest::complete_external(std::shared_ptr<ExternalFetch> fetch,
-                                                         PMultiGetBlockV2& pblock, Status status) {
-    if (status.ok()) {
-        ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = assemble_external(std::move(fetch), pblock),
-                                         status);
-    }
-    if (!status.ok()) {
-        finish(status);
-    }
-}
-
-Status RowIdStorageReader::FetchRequest::assemble_external(std::shared_ptr<ExternalFetch> fetch,
-                                                           PMultiGetBlockV2& pblock) {
-    SCOPED_INIT_THREAD_CONTEXT();
-    std::optional<AttachTask> attachment;
-    if (!thread_context()->is_attach_task()) {
-        attachment.emplace(ExecEnv::GetInstance()->rowid_storage_reader_tracker());
-        signal::set_signal_task_id(_request.query_id());
-    }
-
-    // Free the batch under the row-ID tracker before moving on to another request block.
-    auto batch = std::move(fetch);
-    RETURN_IF_ERROR(batch->assemble(pblock.mutable_profile(), &_external_init_reader_avg_ms,
-                                    &_external_get_block_avg_ms, &_external_scan_range_cnt));
-    RETURN_IF_ERROR(serialize(batch->result_block, pblock));
-    batch.reset();
+Status RowIdStorageReader::FetchRequest::assemble_external() {
+    auto& pblock = *_response->mutable_blocks(_next_block);
+    RETURN_IF_ERROR(_external->assemble(pblock.mutable_profile(), &_external_init_reader_avg_ms,
+                                        &_external_get_block_avg_ms, &_external_scan_range_cnt));
+    RETURN_IF_ERROR(serialize(_external->result_block, pblock));
+    _external.reset();
     ++_next_block;
-    if (_next_block == _request.request_block_descs_size()) {
-        finish_success();
-    } else {
-        schedule();
-    }
     return Status::OK();
 }
 
@@ -487,6 +603,8 @@ Status RowIdStorageReader::read_batch_doris_format_row(
     if (result_block.is_empty_column()) [[likely]] {
         result_block = Block(slots, request_block_desc.row_id_size());
     }
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("RowIdStorageReader::native_read", Status::OK(),
+                                      &result_block);
     std::vector<TabletColumn> fetch_columns;
     fetch_columns.reserve(request_block_desc.column_descs_size());
     for (const ColumnPB& column_pb : request_block_desc.column_descs()) {
@@ -712,6 +830,8 @@ Status RowIdStorageReader::read_external_row_from_file_mapping(
     }
 
     scan_blocks[idx] = Block(scan_slots, read_ids.size());
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("RowIdStorageReader::external_read", Status::OK(),
+                                      &scan_blocks[idx]);
 
     auto& external_info = file_mapping->get_external_file_info();
     auto scan_range_desc = build_external_fetch_range(external_info.scan_range_desc);
@@ -814,89 +934,20 @@ std::string RowIdStorageReader::source_column_key(const SlotDescriptor& slot, ui
     return fmt::to_string(key);
 }
 
-namespace {
-
-// Only the dispatcher reserves new ranges. It drops the lock for submission because a
-// rejected task may report completion inline. Every completed range releases one slot.
-class ExternalScanBatch : public std::enable_shared_from_this<ExternalScanBatch> {
-public:
-    ExternalScanBatch(ScannerScheduler& scheduler, size_t max_workers, size_t count, std::string id,
-                      std::function<Status(size_t)> read_range, std::function<void(Status)> done)
-            : _scheduler(scheduler),
-              _max_workers(max_workers),
-              _count(count),
-              _id(std::move(id)),
-              _read_range(std::move(read_range)),
-              _done(std::move(done)) {}
-
-    void start() {
-        std::unique_lock lock(_mutex);
-        dispatch(lock);
-    }
-
-private:
-    void dispatch(std::unique_lock<std::mutex>& lock) {
-        if (_dispatching) {
-            return;
-        }
-        _dispatching = true;
-        while (_status.ok() && _next < _count && _in_flight < _max_workers) {
-            const size_t index = _next++;
-            ++_in_flight;
-            lock.unlock();
-            auto self = shared_from_this();
-            Status status;
-            ASSIGN_STATUS_IF_CATCH_EXCEPTION(
-                    _scheduler.submit_scan_task_with_completion(
-                            [self, index] { return self->_read_range(index); },
-                            [self](Status result) { self->range_finished(std::move(result)); },
-                            _id),
-                    status);
-            if (!status.ok()) {
-                range_finished(std::move(status));
-            }
-            lock.lock();
-        }
-        _dispatching = false;
-        if (_in_flight == 0 && (_next == _count || !_status.ok())) {
-            auto done = std::move(_done);
-            lock.unlock();
-            done(std::move(_status));
-        }
-    }
-
-    void range_finished(Status status) {
-        std::unique_lock lock(_mutex);
-        if (_status.ok()) {
-            _status = std::move(status);
-        }
-        --_in_flight;
-        dispatch(lock);
-    }
-
-    ScannerScheduler& _scheduler;
-    const size_t _max_workers;
-    const size_t _count;
-    const std::string _id;
-    std::function<Status(size_t)> _read_range;
-    std::function<void(Status)> _done;
-    std::mutex _mutex;
-    size_t _next = 0;
-    size_t _in_flight = 0;
-    bool _dispatching = false;
-    Status _status;
-};
-
-} // namespace
-
 void RowIdStorageReader::run_external_scan_tasks(ScannerScheduler& scheduler, int max_workers,
                                                  size_t task_count, const std::string& task_id,
                                                  std::function<Status(size_t)> read_range,
                                                  std::function<void(Status)> done) {
     DORIS_CHECK_GT(max_workers, 0);
-    auto batch = std::make_shared<ExternalScanBatch>(scheduler, max_workers, task_count, task_id,
-                                                     std::move(read_range), std::move(done));
-    batch->start();
+    auto scan = std::make_shared<RowIdScanRequest>(
+            scheduler, task_id,
+            [batch = RowIdScanBatch {task_count, static_cast<size_t>(max_workers),
+                                     std::move(read_range)}](RowIdScanBatch& next) mutable {
+                next = std::exchange(batch, {});
+                return Status::OK();
+            },
+            std::move(done));
+    scan->start();
 }
 
 TFileScanRangeParams RowIdStorageReader::build_external_scan_params(
@@ -1088,20 +1139,16 @@ Status RowIdStorageReader::ExternalFetch::prepare(const PRequestBlockDesc& reque
     return Status::OK();
 }
 
-void RowIdStorageReader::ExternalFetch::read(ScannerScheduler& scheduler, int max_file_scanners,
-                                             const std::string& task_id,
-                                             std::function<void(Status)> done) {
+RowIdScanBatch RowIdStorageReader::ExternalFetch::make_batch(int max_file_scanners) {
+    DORIS_CHECK_GT(max_file_scanners, 0);
     _read_watch.start();
-    run_external_scan_tasks(
-            scheduler, max_file_scanners, scan_info_list.size(), task_id,
-            [this](size_t idx) {
+    return {scan_info_list.size(), static_cast<size_t>(max_file_scanners), [this](size_t idx) {
                 const auto& [row_ids, file_mapping] = *scan_info_list[idx];
                 return read_external_row_from_file_mapping(
                         idx, row_ids, file_mapping, scan_slots, _query_id, runtime_state,
                         scan_blocks, row_id_block_idx, fetch_statistics, rpc_scan_params,
                         colname_to_slot_id, tuple_desc);
-            },
-            std::move(done));
+            }};
 }
 
 Status RowIdStorageReader::ExternalFetch::assemble(PRuntimeProfileTree* pprofile,

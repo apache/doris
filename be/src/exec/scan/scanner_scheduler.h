@@ -129,6 +129,9 @@ public:
                                           std::function<void(Status)> done,
                                           const std::string& task_id);
 
+    virtual Status submit_resumable_scan(std::shared_ptr<ResumableTask> task,
+                                         const std::string& task_id, bool* at_capacity) = 0;
+
     virtual void reset_thread_num(int new_max_thread_num, int new_min_thread_num,
                                   int min_active_scan_threads) = 0;
     int get_min_active_scan_threads() const { return _min_active_scan_threads; }
@@ -204,6 +207,11 @@ public:
     Status submit_scan_task(SimplifiedScanTask scan_task,
                             const std::string& task_id_string) override {
         return submit_scan_task(scan_task);
+    }
+
+    Status submit_resumable_scan(std::shared_ptr<ResumableTask> task, const std::string&,
+                                 bool* at_capacity) override {
+        return _scan_thread_pool->submit_resumable(std::move(task), at_capacity);
     }
 
     void reset_thread_num(int new_max_thread_num, int new_min_thread_num,
@@ -357,6 +365,12 @@ public:
         return executor->submit_one_shot(TaskId(task_id_string),
                                          std::make_shared<ScannerSplitRunner>(
                                                  "rowid_fetch", std::move(scan_task.scan_func)));
+    }
+
+    Status submit_resumable_scan(std::shared_ptr<ResumableTask> task, const std::string& task_id,
+                                 bool* at_capacity) override {
+        auto executor = std::static_pointer_cast<TimeSharingTaskExecutor>(_task_executor);
+        return executor->submit_resumable(TaskId(task_id), std::move(task), at_capacity);
     }
 
     void reset_thread_num(int new_max_thread_num, int new_min_thread_num,

@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <any>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -32,6 +33,8 @@
 
 #include "agent/cgroup_cpu_ctl.h"
 #include "common/exception.h"
+#include "core/column/column_nullable.h"
+#include "cpp/sync_point.h"
 #include "exec/scan/file_scanner_v2.h"
 #include "exec/scan/scanner_scheduler.h"
 #include "format_v2/column_mapper.h"
@@ -40,8 +43,10 @@
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
 #include "storage/id_manager.h"
 #include "storage/rowset_id.h"
 #include "util/countdown_latch.h"
@@ -361,6 +366,13 @@ public:
         scan_task.scan_func();
         return Status::OK();
     }
+    Status submit_resumable_scan(std::shared_ptr<ResumableTask> task, const std::string&,
+                                 bool*) override {
+        task->admit();
+        while (task->run_step()) {
+        }
+        return Status::OK();
+    }
     void reset_thread_num(int, int, int) override {}
     int get_queue_size() override { return 0; }
     int get_active_threads() override { return 0; }
@@ -398,16 +410,17 @@ protected:
     }
 
     static void check_requests_on_pool(bool time_sharing, int initial_limit, int final_limit,
-                                       int request_count) {
+                                       int request_count, int queue_size) {
         using namespace std::chrono_literals;
         CountDownLatch started(request_count);
+        CountDownLatch reading(request_count);
         CountDownLatch finished(request_count);
         std::vector<std::thread::id> wg_threads(request_count);
         std::vector<std::array<std::atomic<int>, kRangeCount>> reads(request_count);
         std::atomic<int> active_reads {0};
 
         auto scheduler = make_scheduler(time_sharing);
-        ASSERT_TRUE(scheduler->start(initial_limit, initial_limit, 16, 1).ok());
+        ASSERT_TRUE(scheduler->start(initial_limit, initial_limit, queue_size, 1).ok());
         Defer stop([&] { scheduler->stop(); });
         scheduler->reset_thread_num(final_limit, final_limit, 1);
         ASSERT_EQ(scheduler->thread_debug_info().back(), final_limit);
@@ -430,13 +443,18 @@ protected:
                                               wg_threads.end());
                                     EXPECT_LT(active_reads.fetch_add(1), final_limit);
                                     ++reads[request][idx];
+                                    if (idx == 0) {
+                                        reading.count_down();
+                                        EXPECT_TRUE(reading.wait_for(5s));
+                                    }
                                     --active_reads;
                                     return Status::OK();
                                 },
                                 [&](Status status) {
                                     EXPECT_TRUE(status.ok()) << status;
                                     finished.count_down();
-                                });
+                                },
+                                request_count > 1 ? 1 : kRangeCount);
                         return Status::OK();
                     },
                     [&](Status status) {
@@ -457,70 +475,75 @@ protected:
         }
     }
 
-    static void check_requests_bounded(int initial_limit, int final_limit, int request_count) {
+    static void check_requests_bounded(int initial_limit, int final_limit, int request_count,
+                                       int queue_size = 16) {
         GTEST_FLAG_SET(death_test_style, "threadsafe");
         ASSERT_EXIT(
                 {
                     // If a coordinator ever waits for the occupied pool again, joining
                     // its workers cannot hang the parent test process.
                     alarm(25);
-                    check_requests_on_pool(false, initial_limit, final_limit, request_count);
-                    check_requests_on_pool(true, initial_limit, final_limit, request_count);
+                    check_requests_on_pool(false, initial_limit, final_limit, request_count,
+                                           queue_size);
+                    check_requests_on_pool(true, initial_limit, final_limit, request_count,
+                                           queue_size);
                     _exit(HasFailure() ? 1 : 0);
                 },
                 testing::ExitedWithCode(0), "");
     }
 
-    static void check_running_resize(bool time_sharing) {
+    static void check_running_resize(bool time_sharing, int running) {
         using namespace std::chrono_literals;
-        CountDownLatch reading(2);
+        CountDownLatch reading(running);
         CountDownLatch release_first(1);
-        CountDownLatch release_second(1);
-        CountDownLatch third_read(1);
+        CountDownLatch release_remaining(1);
+        CountDownLatch next_read(1);
         CountDownLatch finished(1);
         auto scheduler = make_scheduler(time_sharing);
-        ASSERT_TRUE(scheduler->start(2, 2, 8, 1).ok());
+        ASSERT_TRUE(scheduler->start(running + (running > 2), running, 1, 1).ok());
         Defer stop([&] {
             release_first.count_down();
-            release_second.count_down();
+            release_remaining.count_down();
             scheduler->stop();
         });
-        run_tasks(
-                *scheduler,
+        RowIdStorageReader::run_external_scan_tasks(
+                *scheduler, running, running + 1, "rowid-resize",
                 [&](size_t idx) {
-                    if (idx < 2) {
+                    if (idx < static_cast<size_t>(running)) {
                         reading.count_down();
-                        auto& release = idx == 0 ? release_first : release_second;
+                        auto& release = idx == 0 ? release_first : release_remaining;
                         EXPECT_TRUE(release.wait_for(5s));
                     } else {
-                        third_read.count_down();
+                        next_read.count_down();
                     }
                     return Status::OK();
                 },
                 [&](Status status) {
                     EXPECT_TRUE(status.ok()) << status;
                     finished.count_down();
-                },
-                2);
+                });
 
         ASSERT_TRUE(reading.wait_for(5s));
-        scheduler->reset_thread_num(1, 1, 1);
+        const int new_limit = running - 1;
+        scheduler->reset_thread_num(new_limit, new_limit, 1);
         release_first.count_down();
         const auto deadline = std::chrono::steady_clock::now() + 3s;
-        while (scheduler->thread_debug_info().front() != 1 && third_read.count() != 0 &&
-               std::chrono::steady_clock::now() < deadline) {
+        while ((scheduler->thread_debug_info().front() != new_limit ||
+                scheduler->get_active_threads() != new_limit) &&
+               next_read.count() != 0 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(1ms);
         }
-        EXPECT_EQ(1, scheduler->thread_debug_info().front());
-        EXPECT_EQ(1, third_read.count());
-        release_second.count_down();
+        EXPECT_EQ(new_limit, scheduler->thread_debug_info().front());
+        EXPECT_EQ(new_limit, scheduler->get_active_threads());
+        EXPECT_EQ(1, next_read.count());
+        release_remaining.count_down();
         ASSERT_TRUE(finished.wait_for(5s));
-        EXPECT_EQ(0, third_read.count());
+        EXPECT_EQ(0, next_read.count());
     }
 };
 
 TEST_F(SubmitExternalScanTasksTest, FixedSingleRemoteWorker) {
-    check_requests_bounded(1, 1, 1);
+    check_requests_bounded(1, 1, 1, 1);
 }
 
 TEST_F(SubmitExternalScanTasksTest, RemotePoolShrunkToOneWorker) {
@@ -528,15 +551,19 @@ TEST_F(SubmitExternalScanTasksTest, RemotePoolShrunkToOneWorker) {
 }
 
 TEST_F(SubmitExternalScanTasksTest, RunningReadsYieldToShrink) {
-    check_running_resize(false);
-    check_running_resize(true);
+    for (bool time_sharing : {false, true}) {
+        for (int running : {2, 3}) {
+            SCOPED_TRACE(fmt::format("time_sharing={}, running={}", time_sharing, running));
+            ASSERT_NO_FATAL_FAILURE(check_running_resize(time_sharing, running));
+        }
+    }
 }
 
 TEST_F(SubmitExternalScanTasksTest, ConcurrentRequestsFillRemotePool) {
     check_requests_bounded(2, 2, 2);
 }
 
-TEST_F(SubmitExternalScanTasksTest, RejectsExcessRangesAndFinishesAcceptedRead) {
+TEST_F(SubmitExternalScanTasksTest, SingleSlotDrainsAllAcceptedRanges) {
     using namespace std::chrono_literals;
     for (bool time_sharing : {false, true}) {
         SCOPED_TRACE(time_sharing);
@@ -566,16 +593,26 @@ TEST_F(SubmitExternalScanTasksTest, RejectsExcessRangesAndFinishesAcceptedRead) 
                     return Status::OK();
                 },
                 [&](Status status) {
-                    EXPECT_FALSE(status.ok());
-                    EXPECT_NE(status.to_string().find("is at capacity"), std::string::npos)
-                            << status;
+                    EXPECT_TRUE(status.ok()) << status;
                     finished.count_down();
                 });
         EXPECT_EQ(1, scheduler->get_queue_size());
+        int rejected = 0;
+        run_tasks(
+                *scheduler,
+                [](size_t) {
+                    ADD_FAILURE() << "A request submitted to a full pool must not run";
+                    return Status::OK();
+                },
+                [&](Status status) {
+                    EXPECT_NE(status.to_string().find("is at capacity"), std::string::npos);
+                    ++rejected;
+                });
+        EXPECT_EQ(1, rejected);
         EXPECT_EQ(1, finished.count());
         release.count_down();
         ASSERT_TRUE(finished.wait_for(5s));
-        EXPECT_EQ(1, reads.load());
+        EXPECT_EQ(kRangeCount, reads.load());
         EXPECT_EQ(0, scheduler->get_queue_size());
         if (time_sharing) {
             auto& adapter = static_cast<TaskExecutorSimplifiedScanScheduler&>(*scheduler);
@@ -716,6 +753,285 @@ TEST_F(SubmitExternalScanTasksTest, ThrownExceptionReachesTheCaller) {
 }
 
 // multiget_data_v2 runs read_by_rowids() on the remote scan scheduler, which by default is a
+TEST_F(SubmitExternalScanTasksTest, WorkerStartupFailureCompletesAcceptedTasks) {
+    using namespace std::chrono_literals;
+    for (bool time_sharing : {false, true}) {
+        for (bool both_fail : {false, true}) {
+            SCOPED_TRACE(fmt::format("time_sharing={}, both_fail={}", time_sharing, both_fail));
+            std::array<CountDownLatch, 2> starting {CountDownLatch(1), CountDownLatch(1)};
+            std::array<CountDownLatch, 2> release {CountDownLatch(1), CountDownLatch(1)};
+            CountDownLatch first_submit_returned(1);
+            CountDownLatch finished(2);
+            CountDownLatch recovered(1);
+            std::array<std::atomic<int>, 2> completions {};
+            std::atomic<int> attempts {0};
+            auto scheduler = make_scheduler(time_sharing);
+            ASSERT_TRUE(scheduler->start(2, 0, 2, 1).ok());
+            Defer stop([&] { scheduler->stop(); });
+
+            auto* sync = SyncPoint::get_instance();
+            const bool was_enabled = sync->get_enable();
+            Defer restore([&] {
+                if (!was_enabled) {
+                    sync->disable_processing();
+                }
+            });
+            SyncPoint::CallbackGuard callback;
+            sync->set_call_back(
+                    time_sharing ? "TimeSharingTaskExecutor::_create_thread"
+                                 : "ThreadPool::create_thread",
+                    [&](std::vector<std::any>&& args) {
+                        const auto i = attempts.fetch_add(1);
+                        if (i < 2) {
+                            starting[i].count_down();
+                            EXPECT_TRUE(release[i].wait_for(5s));
+                            if (i == 0 || both_fail) {
+                                *try_any_cast_ret<Status>(args) = {
+                                        Status::RuntimeError("injected worker startup failure"),
+                                        true};
+                            }
+                        }
+                    },
+                    &callback);
+            sync->enable_processing();
+
+            auto submit = [&](int i) {
+                run_tasks(
+                        *scheduler,
+                        [both_fail](size_t) {
+                            EXPECT_FALSE(both_fail) << "stranded task must not run";
+                            return Status::OK();
+                        },
+                        [&, i](Status status) {
+                            EXPECT_EQ(0, completions[i].fetch_add(1));
+                            if (both_fail) {
+                                EXPECT_NE(
+                                        status.to_string().find("injected worker startup failure"),
+                                        std::string::npos);
+                            } else {
+                                EXPECT_TRUE(status.ok()) << status;
+                            }
+                            finished.count_down();
+                        },
+                        1);
+                if (i == 0) {
+                    first_submit_returned.count_down();
+                }
+            };
+
+            std::jthread first;
+            std::jthread second;
+            Defer unblock([&] {
+                release[0].count_down();
+                release[1].count_down();
+            });
+            first = std::jthread(submit, 0);
+            ASSERT_TRUE(starting[0].wait_for(5s));
+            second = std::jthread(submit, 1);
+            ASSERT_TRUE(starting[1].wait_for(5s));
+            release[0].count_down();
+            ASSERT_TRUE(first_submit_returned.wait_for(5s));
+            EXPECT_EQ(2, finished.count());
+            release[1].count_down();
+            ASSERT_TRUE(finished.wait_for(5s));
+            EXPECT_EQ(0, scheduler->get_queue_size());
+
+            run_tasks(
+                    *scheduler, [](size_t) { return Status::OK(); },
+                    [&](Status status) {
+                        EXPECT_TRUE(status.ok()) << status;
+                        recovered.count_down();
+                    },
+                    1);
+            ASSERT_TRUE(recovered.wait_for(5s));
+            scheduler->stop();
+            EXPECT_EQ(1, completions[0].load());
+            EXPECT_EQ(1, completions[1].load());
+        }
+    }
+}
+
+class ExternalRowIdFetchRpcTest : public SubmitExternalScanTasksTest {
+protected:
+    void SetUp() override {
+        _saved_id_manager = ExecEnv::GetInstance()->get_id_manager();
+        ExecEnv::GetInstance()->set_id_manager(&_id_manager);
+        TUniqueId id = UniqueId::gen_uid().to_thrift();
+        _request.mutable_query_id()->set_hi(id.hi);
+        _request.mutable_query_id()->set_lo(id.lo);
+        _id_file_map = _id_manager.add_id_file_map(_request.query_id(), 1024);
+        _id_file_map->_file_scan_range_params_map.try_emplace(1);
+    }
+
+    void TearDown() override { ExecEnv::GetInstance()->set_id_manager(_saved_id_manager); }
+
+    void add_block(const std::shared_ptr<FileMapping>& file) {
+        auto* block = _request.add_request_block_descs();
+        make_slot({}).to_protobuf(block->add_slots());
+        block->add_column_idxs(0);
+        block->add_file_id(_id_file_map->get_file_mapping_id(file));
+        block->add_row_id(0);
+    }
+
+    void add_external_block(const std::string& path) {
+        TFileRangeDesc range;
+        range.__set_path(path);
+        range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+        range.__set_start_offset(0);
+        add_block(std::make_shared<FileMapping>(1, range, false));
+    }
+
+    static void supply_row(std::vector<std::any>& args, int32_t value) {
+        auto* block = std::any_cast<Block*>(args[0]);
+        auto column = block->mutate_column_scoped(0);
+        column.mutable_column()->insert_data(reinterpret_cast<const char*>(&value), sizeof(value));
+        *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+    }
+
+    IdManager _id_manager;
+    IdManager* _saved_id_manager = nullptr;
+    PMultiGetRequestV2 _request;
+    std::shared_ptr<IdFileMap> _id_file_map;
+};
+
+TEST_F(ExternalRowIdFetchRpcTest, FailureFreesTrackedColumnsBeforeReply) {
+    using namespace std::chrono_literals;
+    add_external_block("rowid-error.parquet");
+    auto* sync = SyncPoint::get_instance();
+    const bool was_enabled = sync->get_enable();
+    Defer restore([&] {
+        if (!was_enabled) {
+            sync->disable_processing();
+        }
+    });
+    bool fail = true;
+    SyncPoint::CallbackGuard callback;
+    sync->set_call_back(
+            "RowIdStorageReader::external_read",
+            [&](std::vector<std::any>&& args) {
+                supply_row(args, 12);
+                if (fail) {
+                    *try_any_cast_ret<Status>(args) = {
+                            Status::IOError("injected row-ID read error"), true};
+                }
+            },
+            &callback);
+    sync->enable_processing();
+    auto tracker = ExecEnv::GetInstance()->rowid_storage_reader_tracker();
+    for (bool time_sharing : {false, true}) {
+        auto scheduler = make_scheduler(time_sharing);
+        ASSERT_TRUE(scheduler->start(1, 1, 1, 1).ok());
+        // The callback runs on the last scan worker. Join it before inspecting the
+        // tracker delta or running the second request with the hook set to success.
+        Defer stop([&] { scheduler->stop(); });
+        const auto baseline = tracker->consumption();
+        for (bool inject : {true, false}) {
+            fail = inject;
+            CountDownLatch done(1);
+            PMultiGetResponseV2 response;
+            Defer protect_rpc([&] {
+                if (done.count() != 0) {
+                    scheduler->stop();
+                }
+            });
+            RowIdStorageReader::read_by_rowids_for_rpc(_request, &response, *scheduler,
+                                                       [&] { done.count_down(); });
+            ASSERT_TRUE(done.wait_for(5s));
+            const auto status = Status::create(response.status());
+            if (inject) {
+                EXPECT_NE(status.to_string().find("injected row-ID read error"), std::string::npos);
+                EXPECT_EQ(baseline, tracker->consumption());
+            } else {
+                EXPECT_TRUE(status.ok()) << status;
+            }
+        }
+    }
+}
+
+TEST_F(ExternalRowIdFetchRpcTest, ContinuesMixedBlocksWhenQueueIsFull) {
+    using namespace std::chrono_literals;
+    add_external_block("rowid-first.parquet");
+    _request.add_request_block_descs();
+    add_block(std::make_shared<FileMapping>(/*tablet_id=*/1, RowsetId(), /*segment_id=*/0));
+    add_external_block("rowid-last.parquet");
+
+    auto* sync = SyncPoint::get_instance();
+    const bool was_enabled = sync->get_enable();
+    Defer restore([&] {
+        if (!was_enabled) {
+            sync->disable_processing();
+        }
+    });
+    sync->enable_processing();
+    SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->rowid_storage_reader_tracker());
+
+    for (bool time_sharing : {false, true}) {
+        SCOPED_TRACE(time_sharing);
+        CountDownLatch first_range(1);
+        CountDownLatch release(1);
+        CountDownLatch ordinary_scan(1);
+        CountDownLatch done(1);
+        int ranges = 0; // The single WG worker owns this counter until the RPC completes.
+        PMultiGetResponseV2 response;
+        SyncPoint::CallbackGuard external_read;
+        SyncPoint::CallbackGuard native_read;
+        sync->set_call_back(
+                "RowIdStorageReader::external_read",
+                [&](std::vector<std::any>&& args) {
+                    if (++ranges == 1) {
+                        first_range.count_down();
+                        EXPECT_TRUE(release.wait_for(5s));
+                    }
+                    supply_row(args, ranges);
+                },
+                &external_read);
+        sync->set_call_back(
+                "RowIdStorageReader::native_read",
+                [](std::vector<std::any>&& args) { supply_row(args, 9); }, &native_read);
+
+        auto scheduler = make_scheduler(time_sharing);
+        ASSERT_TRUE(scheduler->start(1, 1, 1, 1).ok());
+        Defer stop([&] {
+            release.count_down();
+            scheduler->stop();
+        });
+        RowIdStorageReader::read_by_rowids_for_rpc(_request, &response, *scheduler,
+                                                   [&] { done.count_down(); });
+        ASSERT_TRUE(first_range.wait_for(5s));
+        scheduler->submit_scan_task_with_completion([] { return Status::OK(); },
+                                                    [&](Status status) {
+                                                        EXPECT_TRUE(status.ok()) << status;
+                                                        ordinary_scan.count_down();
+                                                    },
+                                                    "ordinary-file-scan");
+        EXPECT_EQ(1, scheduler->get_queue_size());
+        release.count_down();
+        ASSERT_TRUE(done.wait_for(5s));
+        ASSERT_TRUE(ordinary_scan.wait_for(5s));
+        auto status = Status::create(response.status());
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(4, response.blocks_size());
+        EXPECT_EQ(2, ranges);
+        std::vector<int64_t> values;
+        for (const auto& pblock : response.blocks()) {
+            Block block;
+            size_t uncompressed_size = 0;
+            int64_t decompress_time = 0;
+            ASSERT_TRUE(
+                    block.deserialize(pblock.block(), &uncompressed_size, &decompress_time).ok());
+            if (block.rows() != 0) {
+                ASSERT_EQ(1, block.rows());
+                const auto* column =
+                        check_and_get_column<ColumnNullable>(block.get_by_position(0).column.get());
+                ASSERT_NE(nullptr, column);
+                ASSERT_FALSE(column->is_null_at(0));
+                values.push_back(column->get_nested_column().get_int(0));
+            }
+        }
+        EXPECT_EQ((std::vector<int64_t> {1, 9, 2}), values);
+    }
+}
+
 // ThreadPool whose worker has no exception boundary. A request whose file mapping exists but
 // whose slot carries a PTypeNode this BE cannot decode makes SlotDescriptor's constructor throw;
 // the RPC helper must turn that into an error status on the response instead of letting the
