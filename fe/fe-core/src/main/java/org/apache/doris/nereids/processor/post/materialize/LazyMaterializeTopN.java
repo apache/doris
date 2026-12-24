@@ -312,10 +312,10 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
             PhysicalFileScan scan = (PhysicalFileScan) plan;
             PluginDrivenExternalTable table = (PluginDrivenExternalTable) scan.getTable();
             if (table.supportsTopNLazyMaterialize()) {
-                Optional<Set<String>> keys = table.getKnownPathPartitionKeys(
+                Optional<Set<String>> earlyColumns = table.getTopnEarlyReadColumns(
                         MvccUtil.getSnapshotFromContext(table, scan.getTableSnapshot(), scan.getScanParams()));
-                if (keys.isPresent()) {
-                    collectPathSlots(scan, keys.get(), requiredMaterializedSlots);
+                if (earlyColumns.isPresent()) {
+                    collectEarlySlots(scan, earlyColumns.get(), requiredMaterializedSlots);
                 } else {
                     // A provider that only names keys during scan translation cannot yet prove a safe fetch.
                     requiredMaterializedSlots.addAll(scan.getOutput());
@@ -325,7 +325,7 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
             TableValuedFunctionIf function = ((PhysicalTVFRelation) plan).getFunction().getCatalogFunction();
             if (function instanceof ExternalFileTableValuedFunction) {
                 List<String> keys = ((ExternalFileTableValuedFunction) function).getPathPartitionKeys();
-                collectPathSlots(plan, new HashSet<>(keys), requiredMaterializedSlots);
+                collectEarlySlots(plan, new HashSet<>(keys), requiredMaterializedSlots);
             }
         } else if (plan instanceof PhysicalCatalogRelation) {
             PhysicalCatalogRelation relation = (PhysicalCatalogRelation) plan;
@@ -358,11 +358,11 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         }
     }
 
-    private static void collectPathSlots(Plan scan, Set<String> pathKeys, Set<Slot> requiredMaterializedSlots) {
+    private static void collectEarlySlots(Plan scan, Set<String> earlyColumns, Set<Slot> requiredMaterializedSlots) {
         // Different splits can share a file and row ID but supply different partition values.
         for (Slot slot : scan.getOutput()) {
             Optional<Column> column = ((SlotReference) slot).getOriginalColumn();
-            if (column.isPresent() && pathKeys.contains(column.get().getName())) {
+            if (column.isPresent() && earlyColumns.contains(column.get().getName())) {
                 requiredMaterializedSlots.add(slot);
             }
         }

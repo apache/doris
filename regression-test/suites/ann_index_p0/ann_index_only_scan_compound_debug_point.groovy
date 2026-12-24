@@ -51,7 +51,7 @@ suite("ann_index_only_scan_compound_debug_point", "nonConcurrent") {
         (3, [72.26747, 46.42257, 32.368374, 80.50209, 5.777631, 98.803314, 7.0915947, 68.62693], 'delta', 103),
         (4, [22.098177, 74.10027, 63.634556, 4.710955, 12.405106, 79.39356, 63.014366, 68.67834], 'epsilon', 104),
         (5, [27.53003, 72.1106, 50.891026, 38.459953, 68.30715, 20.610682, 94.806274, 45.181377], 'zeta people', 105),
-        (6, [77.73215, 64.42907, 71.50025, 43.85641, 94.42648, 50.04773, 65.12575, 68.58207], 'eta', 106),
+        (6, [26, 7, 32, 86, 59, 27, 99, 80], 'eta', 106),
         (7, [2.1537063, 82.667885, 16.171143, 71.126656, 5.335274, 40.286068, 11.943586, 3.69409], 'theta', 107),
         (8, [54.435013, 56.800594, 59.335514, 55.829235, 85.46627, 33.388138, 11.076194, 20.480877], 'iota', 108),
         (9, [76.197945, 60.623528, 84.229805, 31.652937, 71.82595, 48.04684, 71.29212, 30.282396], 'kappa', 109);
@@ -123,7 +123,7 @@ suite("ann_index_only_scan_compound_debug_point", "nonConcurrent") {
         GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
     }
 
-    // With three MATCH hits, LIMIT 2 lets ANN prune one. Neither column should be read by the scan.
+    // ID 6 is nearest overall but does not match. Among the three MATCH hits, ANN should return 0 and 5.
     try {
         GetDebugPoint().enableDebugPointForAllBEs(
                 "segment_iterator._read_columns_by_index", [column_name: "embedding,comment"])
