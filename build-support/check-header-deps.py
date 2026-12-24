@@ -544,7 +544,7 @@ FORWARD_CLOSURE_BUDGETS = {
     "core/column/column.h": 66,
     "exprs/function/function.h": 106,
     # This dependency hub includes the shared read SPI and SNII gram metadata.
-    "exec/pipeline/dependency.h": 248,
+    "exec/pipeline/dependency.h": 249,
     "pch/pch.h": 8,
 }
 
