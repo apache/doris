@@ -19,6 +19,7 @@
 
 #include <cctz/time_zone.h>
 #include <errno.h>
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -82,6 +83,7 @@
 #include "format_v2/file_reader.h"
 #include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_profile.h"
+#include "format_v2/schema_projection.h"
 #include "format_v2/schema_reader.h"
 #include "gen_cpp/Types_types.h"
 #include "io/fs/buffered_reader.h"
@@ -184,12 +186,8 @@ public:
         return std::make_shared<TableLiteral>(std::forward<Args>(args)...);
     }
 
-    TableLiteral(const DataTypePtr& type, const Field& field) : VLiteral(type) {
-        _node_type = node_type_for_field(field);
-        _data_type = type;
-        _column_ptr = _data_type->create_column_const(1, field);
-        _expr_name = _data_type->get_name();
-    }
+    TableLiteral(const DataTypePtr& type, const Field& field)
+            : VLiteral(type, field, node_type_for_field(field)) {}
 
 private:
     static TExprNodeType::type node_type_for_field(const Field& field) {
@@ -324,10 +322,9 @@ TExprNode make_filter_in_node(TExprNodeType::type node_type) {
 class NullableInt32GreaterThanExpr final : public VExpr {
 public:
     NullableInt32GreaterThanExpr(int column_id, int32_t value, const char* column_name = "id")
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int_type = std::make_shared<DataTypeInt32>();
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(int_type),
@@ -362,7 +359,7 @@ private:
 
 class FailingRowFilterExpr final : public VExpr {
 public:
-    FailingRowFilterExpr() : VExpr(std::make_shared<DataTypeUInt8>(), false) {}
+    FailingRowFilterExpr() : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE) {}
 
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
                                ColumnPtr&) const override {
@@ -378,10 +375,9 @@ private:
 class NullableInt32LessThanExpr final : public VExpr {
 public:
     NullableInt32LessThanExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::LT;
         const auto int_type = std::make_shared<DataTypeInt32>();
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(int_type),
@@ -417,7 +413,7 @@ private:
 class NullableInt32EqualsExpr final : public VExpr {
 public:
     NullableInt32EqualsExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _value(value) {}
 
@@ -449,8 +445,8 @@ private:
 class NullableInt32NullSafeEqualsNullExpr final : public VExpr {
 public:
     NullableInt32NullSafeEqualsNullExpr(int column_id, bool literal_on_left)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
+              _column_id(column_id) {
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         auto slot = TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(int32_type),
@@ -491,10 +487,9 @@ private:
 class NullableInt32NullSafeEqualsLiteralExpr final : public VExpr {
 public:
     NullableInt32NullSafeEqualsLiteralExpr(int column_id, int32_t value, bool literal_on_left)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         auto slot = TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(int32_type),
@@ -538,10 +533,9 @@ private:
 class NullableInt32NullSafeEqualsSlotExpr final : public VExpr {
 public:
     NullableInt32NullSafeEqualsSlotExpr(int left_column_id, int right_column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _left_column_id(left_column_id),
               _right_column_id(right_column_id) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         add_child(TableSlotRef::create_shared(left_column_id, left_column_id, -1,
@@ -584,8 +578,8 @@ private:
 class NullableInt32IsNullExpr final : public VExpr {
 public:
     explicit NullableInt32IsNullExpr(int column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
+              _column_id(column_id) {
         _opcode = TExprOpcode::INVALID_OPCODE;
         TFunctionName fn_name;
         fn_name.__set_function_name("is_null_pred");
@@ -620,8 +614,8 @@ private:
 class CompoundPredicateExpr final : public VExpr {
 public:
     CompoundPredicateExpr(TExprOpcode::type opcode, VExprSPtrs children)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _expr_name("CompoundPredicateExpr") {
-        _node_type = TExprNodeType::COMPOUND_PRED;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::COMPOUND_PRED),
+              _expr_name("CompoundPredicateExpr") {
         _opcode = opcode;
         set_children(std::move(children));
     }
@@ -691,11 +685,9 @@ private:
 class RuntimeFilterWrapperExpr final : public VExpr {
 public:
     explicit RuntimeFilterWrapperExpr(VExprSPtr impl)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), CHECK_NOTNULL(impl.get())->node_type()),
               _impl(std::move(impl)),
               _expr_name("RuntimeFilterWrapperExpr") {
-        DORIS_CHECK(_impl != nullptr);
-        _node_type = _impl->node_type();
         _opcode = _impl->op();
     }
 
@@ -734,10 +726,9 @@ private:
 class NullableInt32CastToInt64GreaterThanExpr final : public VExpr {
 public:
     NullableInt32CastToInt64GreaterThanExpr(int column_id, int64_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto int64_type = std::make_shared<DataTypeInt64>();
@@ -776,8 +767,8 @@ private:
 class NullableInt32CastToInt64NullSafeEqualsNullExpr final : public VExpr {
 public:
     explicit NullableInt32CastToInt64NullSafeEqualsNullExpr(int column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
+              _column_id(column_id) {
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto int64_type = std::make_shared<DataTypeInt64>();
@@ -816,10 +807,9 @@ class NullableInt32CastToInt64NullSafeEqualsLiteralExpr final : public VExpr {
 public:
     NullableInt32CastToInt64NullSafeEqualsLiteralExpr(int column_id, int64_t value,
                                                       bool literal_on_left)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto int64_type = std::make_shared<DataTypeInt64>();
@@ -865,10 +855,9 @@ private:
 class NullableInt32CastToDoubleGreaterThanExpr final : public VExpr {
 public:
     NullableInt32CastToDoubleGreaterThanExpr(int column_id, double value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -908,10 +897,9 @@ private:
 class NullableInt32CastToFloatGreaterThanExpr final : public VExpr {
 public:
     NullableInt32CastToFloatGreaterThanExpr(int column_id, float value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto float_type = std::make_shared<DataTypeFloat32>();
@@ -950,10 +938,9 @@ private:
 class NullableInt64CastToDoubleGreaterThanExpr final : public VExpr {
 public:
     NullableInt64CastToDoubleGreaterThanExpr(int column_id, double value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int64_type = std::make_shared<DataTypeInt64>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -993,10 +980,9 @@ private:
 class NullableInt32CastToDoubleLessThanExpr final : public VExpr {
 public:
     NullableInt32CastToDoubleLessThanExpr(int column_id, double value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::LT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -1036,10 +1022,9 @@ private:
 class NullableInt32CastToDoubleInExpr final : public VExpr {
 public:
     NullableInt32CastToDoubleInExpr(int column_id, std::vector<double> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _values(std::move(values)) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = TExprOpcode::FILTER_IN;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -1090,10 +1075,9 @@ private:
 class NullableInt32CastToFloatInExpr final : public VExpr {
 public:
     NullableInt32CastToFloatInExpr(int column_id, std::vector<float> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _values(std::move(values)) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = TExprOpcode::FILTER_IN;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto float_type = std::make_shared<DataTypeFloat32>();
@@ -1144,10 +1128,9 @@ private:
 class NullableInt64CastToDoubleInExpr final : public VExpr {
 public:
     NullableInt64CastToDoubleInExpr(int column_id, std::vector<double> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _values(std::move(values)) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = TExprOpcode::FILTER_IN;
         const auto int64_type = std::make_shared<DataTypeInt64>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -1198,10 +1181,9 @@ private:
 class NullableInt64CastToInt32GreaterThanExpr final : public VExpr {
 public:
     NullableInt64CastToInt32GreaterThanExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int64_type = std::make_shared<DataTypeInt64>();
         const auto int32_type = std::make_shared<DataTypeInt32>();
@@ -1240,10 +1222,9 @@ private:
 class NullableInt64CastToDoubleNullSafeEqualsLiteralExpr final : public VExpr {
 public:
     NullableInt64CastToDoubleNullSafeEqualsLiteralExpr(int column_id, double value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int64_type = std::make_shared<DataTypeInt64>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -1283,10 +1264,9 @@ private:
 class NullableInt16CastToFloatGreaterThanExpr final : public VExpr {
 public:
     NullableInt16CastToFloatGreaterThanExpr(int column_id, float value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int16_type = std::make_shared<DataTypeInt16>();
         const auto float_type = std::make_shared<DataTypeFloat32>();
@@ -1325,10 +1305,9 @@ private:
 class NullableFloatCastToDoubleGreaterThanExpr final : public VExpr {
 public:
     NullableFloatCastToDoubleGreaterThanExpr(int column_id, double value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto float_type = std::make_shared<DataTypeFloat32>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -1369,10 +1348,9 @@ class NullableDateV2CastToDateGreaterThanExpr final : public VExpr {
 public:
     NullableDateV2CastToDateGreaterThanExpr(int column_id, DateV2Value<DateV2ValueType> file_value,
                                             const VecDateTimeValue& literal)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_value(file_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto date_v2_type = std::make_shared<DataTypeDateV2>();
         const auto date_type = std::make_shared<DataTypeDate>();
@@ -1413,10 +1391,9 @@ public:
     NullableDateV2CastToDateTimeV2GreaterThanExpr(int column_id,
                                                   DateV2Value<DateV2ValueType> file_value,
                                                   DateV2Value<DateTimeV2ValueType> literal)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_value(file_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto date_v2_type = std::make_shared<DataTypeDateV2>();
         const auto datetime_v2_type = std::make_shared<DataTypeDateTimeV2>();
@@ -1457,10 +1434,9 @@ class NullableDateV2CastToDateTimeV2ComparisonExpr final : public VExpr {
 public:
     NullableDateV2CastToDateTimeV2ComparisonExpr(int column_id, TExprOpcode::type opcode,
                                                  DateV2Value<DateTimeV2ValueType> literal)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _literal(literal) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = opcode;
         const auto date_v2_type = std::make_shared<DataTypeDateV2>();
         const auto datetime_v2_type = std::make_shared<DataTypeDateTimeV2>();
@@ -1521,10 +1497,9 @@ class NullableDateV2CastToDateTimeV2InExpr final : public VExpr {
 public:
     NullableDateV2CastToDateTimeV2InExpr(int column_id,
                                          std::vector<DateV2Value<DateTimeV2ValueType>> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _values(std::move(values)) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = TExprOpcode::FILTER_IN;
         const auto date_v2_type = std::make_shared<DataTypeDateV2>();
         const auto datetime_v2_type = std::make_shared<DataTypeDateTimeV2>();
@@ -1582,10 +1557,9 @@ public:
     NullableDateV2CastToDateTimeGreaterThanExpr(int column_id,
                                                 DateV2Value<DateV2ValueType> file_value,
                                                 const VecDateTimeValue& literal)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_value(file_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto date_v2_type = std::make_shared<DataTypeDateV2>();
         const auto datetime_type = std::make_shared<DataTypeDateTime>();
@@ -1626,10 +1600,9 @@ class NullableStringCastToStringGreaterThanExpr final : public VExpr {
 public:
     NullableStringCastToStringGreaterThanExpr(int column_id, DataTypePtr source_type,
                                               std::string value, std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(std::move(value)) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto string_type = std::make_shared<DataTypeString>();
         auto cast_expr = format::Cast::create_shared(string_type);
@@ -1671,12 +1644,11 @@ public:
     NullableStringEqualsExpr(int column_id, DataTypePtr source_type, std::string value,
                              std::string column_name, bool null_literal = false,
                              size_t* materialized_bytes = nullptr)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(std::move(value)),
               _null_literal(null_literal),
               _materialized_bytes(materialized_bytes) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = null_literal ? TExprOpcode::EQ_FOR_NULL : TExprOpcode::EQ;
         // ORC BINARY now has its own physical column; residual checks must use the
         // inferred type as well, otherwise a BINARY scan is cast to ColumnString.
@@ -1732,8 +1704,8 @@ class SargOnlyStringEqualsVarbinaryLiteralExpr final : public VExpr {
 public:
     SargOnlyStringEqualsVarbinaryLiteralExpr(int column_id, DataTypePtr source_type,
                                              std::string value, std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _value(std::move(value)) {
-        _node_type = TExprNodeType::BINARY_PRED;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
+              _value(std::move(value)) {
         _opcode = TExprOpcode::EQ;
         add_child(TableSlotRef::create_shared(column_id, column_id, -1,
                                               make_nullable(std::move(source_type)),
@@ -1766,8 +1738,8 @@ class SargOnlyStringCastToStringEqualsExpr final : public VExpr {
 public:
     SargOnlyStringCastToStringEqualsExpr(int column_id, DataTypePtr source_type, std::string value,
                                          std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _value(std::move(value)) {
-        _node_type = TExprNodeType::BINARY_PRED;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
+              _value(std::move(value)) {
         _opcode = TExprOpcode::EQ;
         const auto string_type = std::make_shared<DataTypeString>();
         auto cast_expr = format::Cast::create_shared(string_type);
@@ -1802,10 +1774,9 @@ class NullableDateV2CastToStringGreaterThanExpr final : public VExpr {
 public:
     NullableDateV2CastToStringGreaterThanExpr(int column_id, std::string value,
                                               DateV2Value<DateV2ValueType> file_value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_value(file_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto date_type = std::make_shared<DataTypeDateV2>();
         const auto string_type = std::make_shared<DataTypeString>();
@@ -1846,10 +1817,9 @@ class NullableDateTimeV2LowerPrecisionCastGreaterThanExpr final : public VExpr {
 public:
     NullableDateTimeV2LowerPrecisionCastGreaterThanExpr(int column_id, DataTypePtr source_type,
                                                         DateV2Value<DateTimeV2ValueType> literal)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _literal(literal) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto lower_precision_type = std::make_shared<DataTypeDateTimeV2>(0);
         auto cast_expr = format::Cast::create_shared(make_nullable(lower_precision_type));
@@ -1890,10 +1860,9 @@ class NullableStructChildInt32GreaterThanExpr final : public VExpr {
 public:
     NullableStructChildInt32GreaterThanExpr(int column_id, DataTypePtr struct_type,
                                             std::string child_name, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int_type = std::make_shared<DataTypeInt32>();
         auto child_expr = function_expr("struct_element", make_nullable(int_type),
@@ -1941,10 +1910,9 @@ class NullableStructChildInt32CastToInt64GreaterThanExpr final : public VExpr {
 public:
     NullableStructChildInt32CastToInt64GreaterThanExpr(int column_id, DataTypePtr struct_type,
                                                        std::string child_name, int64_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int_type = std::make_shared<DataTypeInt32>();
         const auto int64_type = std::make_shared<DataTypeInt64>();
@@ -1995,10 +1963,9 @@ class NullableStructChildInt32NullSafeEqualsLiteralExpr final : public VExpr {
 public:
     NullableStructChildInt32NullSafeEqualsLiteralExpr(int column_id, DataTypePtr struct_type,
                                                       std::string child_name, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int_type = std::make_shared<DataTypeInt32>();
         auto child_expr = function_expr("struct_element", make_nullable(int_type),
@@ -2047,10 +2014,9 @@ public:
     NullableStructChildArrayNullSafeEqualsLiteralExpr(int column_id, DataTypePtr struct_type,
                                                       DataTypePtr array_type,
                                                       std::string child_name, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto string_type = std::make_shared<DataTypeString>();
         auto child_expr = function_expr("struct_element", array_type, {struct_type, string_type});
@@ -2110,10 +2076,9 @@ public:
                                                   DataTypePtr nested_struct_type,
                                                   std::string nested_child_name,
                                                   std::string child_name, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int_type = std::make_shared<DataTypeInt32>();
         const auto string_type = std::make_shared<DataTypeString>();
@@ -2171,10 +2136,9 @@ private:
 class NullableArrayContainsInt32Expr final : public VExpr {
 public:
     NullableArrayContainsInt32Expr(int column_id, DataTypePtr array_type, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, std::move(array_type),
                                               "array_col"));
@@ -2223,10 +2187,9 @@ private:
 class NullableMapContainsKeyExpr final : public VExpr {
 public:
     NullableMapContainsKeyExpr(int column_id, DataTypePtr map_type, std::string key)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
               _column_id(column_id),
               _key(std::move(key)) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
         const auto string_type = std::make_shared<DataTypeString>();
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, std::move(map_type),
                                               "map_col"));
@@ -2276,11 +2239,10 @@ class NullableMapElementInt32GreaterThanExpr final : public VExpr {
 public:
     NullableMapElementInt32GreaterThanExpr(int column_id, DataTypePtr map_type, std::string key,
                                            int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _key(std::move(key)),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto string_type = std::make_shared<DataTypeString>();
@@ -2340,10 +2302,9 @@ private:
 class NullableMapKeysInExpr final : public VExpr {
 public:
     NullableMapKeysInExpr(int column_id, DataTypePtr map_type, std::string key)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _key(std::move(key)) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = TExprOpcode::FILTER_IN;
         const auto string_type = std::make_shared<DataTypeString>();
         auto keys_expr = function_expr("map_keys",
@@ -2397,10 +2358,9 @@ private:
 class NullableArraySizeGreaterThanExpr final : public VExpr {
 public:
     NullableArraySizeGreaterThanExpr(int column_id, DataTypePtr array_type, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         auto size_expr = function_expr("size", int32_type, {array_type});
@@ -2444,10 +2404,9 @@ public:
     NullableArrayStructChildInt32GreaterThanExpr(int column_id, DataTypePtr array_type,
                                                  DataTypePtr struct_type, std::string child_name,
                                                  int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto string_type = std::make_shared<DataTypeString>();
@@ -2513,12 +2472,11 @@ public:
     NullableGreaterThanExpr(int column_id, DataTypePtr type, const Field& value,
                             std::string column_name, bool literal_on_left = false,
                             TExprOpcode::type comparison_op = TExprOpcode::GT)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value.get<Primitive>()),
               _comparison_op(comparison_op),
               _expr_name("NullableGreaterThanExpr") {
-        _node_type = TExprNodeType::BINARY_PRED;
         if (literal_on_left) {
             DORIS_CHECK(comparison_op == TExprOpcode::GT);
             _opcode = TExprOpcode::LT;
@@ -2586,11 +2544,10 @@ public:
     using ValueType = typename PrimitiveTypeTraits<Primitive>::CppType;
 
     NullableEqualsExpr(int column_id, DataTypePtr type, const Field& value, std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value.get<Primitive>()),
               _expr_name("NullableEqualsExpr") {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::EQ;
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(type),
                                               std::move(column_name)));
@@ -2630,10 +2587,9 @@ public:
 
     NullableInExpr(int column_id, DataTypePtr type, std::vector<Field> values,
                    std::string column_name, bool not_in = false)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _not_in(not_in) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = not_in ? TExprOpcode::FILTER_NOT_IN : TExprOpcode::FILTER_IN;
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(type),
                                               column_name));
@@ -2680,11 +2636,10 @@ public:
     NullableDecimalCastToStringGreaterThanExpr(int column_id, DataTypePtr slot_type,
                                                std::string value, std::string column_name,
                                                uint32_t scale)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(std::move(value)),
               _scale(scale) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto string_type = std::make_shared<DataTypeString>();
         auto cast_expr = format::Cast::create_shared(string_type);
@@ -2728,10 +2683,9 @@ public:
     NullableDecimalGreaterThanExpr(int column_id, DataTypePtr slot_type, DataTypePtr literal_type,
                                    const Field& literal, Decimal128V3 file_scale_value,
                                    std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_scale_value(file_scale_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(slot_type),
                                               column_name));
@@ -2769,10 +2723,9 @@ public:
     NullableDecimalCastGreaterThanExpr(int column_id, DataTypePtr slot_type, DataTypePtr cast_type,
                                        const Field& literal, Decimal128V3 file_scale_value,
                                        std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_scale_value(file_scale_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         auto cast_expr = format::Cast::create_shared(make_nullable(cast_type));
         cast_expr->add_child(TableSlotRef::create_shared(column_id, column_id, -1,
@@ -4762,9 +4715,8 @@ const ColumnInt64& int64_data_column(const IColumn& column) {
 }
 
 format::LocalColumnIndex field_projection(int32_t field_id, bool project_all_children = true) {
-    auto projection = format::LocalColumnIndex::top_level(format::LocalColumnId(field_id));
-    projection.project_all_children = project_all_children;
-    return projection;
+    return project_all_children ? format::LocalColumnIndex::local(field_id)
+                                : format::LocalColumnIndex::partial_local(field_id);
 }
 
 format::LocalColumnIndex make_projection(const format::ColumnDefinition& field,
@@ -12898,6 +12850,93 @@ TEST_F(NewOrcReaderTest, ReadsProjectedColumnIntoRequestedBlockPosition) {
     EXPECT_EQ(values.get_data_at(4).to_string(), "five");
 }
 
+TEST_F(NewOrcReaderTest, CountPlaceholderFollowsLazyPredicateSelection) {
+    auto reader = create_reader();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    format::FileScanRequestBuilder builder(request.get());
+    ASSERT_TRUE(builder.add_non_predicate_column(field_projection(0)).ok());
+    ASSERT_TRUE(builder.add_non_predicate_column(field_projection(1)).ok());
+    request->mark_count_star_placeholders();
+    ASSERT_TRUE(builder.add_predicate_column(field_projection(0)).ok());
+    request->conjuncts.push_back(
+            VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 2)));
+    ASSERT_TRUE(reader->open(request).ok());
+    Block block;
+    block.insert({schema[0].type, schema[0].name});
+    block.insert({std::make_shared<DataTypeUInt8>(), "placeholder"});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 3);
+    EXPECT_EQ(block.get_by_position(0).get_nullable_column().get_nested_column().get_int(0), 3);
+    EXPECT_EQ(block.get_by_position(1).column->size(), rows);
+    EXPECT_EQ(reader->reader_statistics().lazy_read_filtered_rows, 2);
+}
+
+TEST_F(NewOrcReaderTest, ReadsIntoSparseBlockPositions) {
+    auto reader = create_reader();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(0), field_projection(1)};
+    request->local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+    request->local_positions.emplace(format::LocalColumnId(1), format::LocalIndex(2));
+    const auto status = reader->open(request);
+    ASSERT_TRUE(status.ok()) << status;
+
+    Block block;
+    block.insert({schema[0].type, schema[0].name});
+    block.insert({schema[0].type, "reserved"});
+    block.insert({schema[1].type, schema[1].name});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, ROW_COUNT);
+    EXPECT_EQ(block.get_by_position(0).get_nullable_column().get_nested_column().get_int(0), 1);
+    EXPECT_EQ(block.get_by_position(1).column->size(), 0);
+    EXPECT_EQ(block.get_by_position(2)
+                      .get_nullable_column()
+                      .get_nested_column()
+                      .get_data_at(4)
+                      .to_string(),
+              "five");
+}
+
+TEST_F(NewOrcReaderTest, ChildlessPartialReadsWholeFieldsAndListElements) {
+    const auto path = (_test_dir / "whole_fields.orc").string();
+    write_complex_orc_file(path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto reader = create_reader_for_path(path);
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    for (const auto& field : schema) {
+        request->non_predicate_columns.push_back(make_projection(field, false));
+    }
+    request->non_predicate_columns[3].children.push_back(
+            make_projection(schema[3].children[0], false));
+    const auto status = reader->open(request);
+    ASSERT_TRUE(status.ok()) << status;
+    auto block = build_file_block(schema);
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, COMPLEX_ROW_COUNT);
+    EXPECT_TRUE(block.check_type_and_column().ok());
+    const auto& list = assert_cast<const ColumnArray&>(
+            block.get_by_position(3).get_nullable_column().get_nested_column());
+    const auto& elements = assert_cast<const ColumnNullable&>(list.get_data());
+    EXPECT_EQ(assert_cast<const ColumnStruct&>(elements.get_nested_column()).tuple_size(), 2);
+    EXPECT_EQ(elements.size(), 3);
+}
+
 TEST_F(NewOrcReaderTest, ReadComplexTypes) {
     const auto complex_file_path = (_test_dir / "complex.orc").string();
     write_complex_orc_file(complex_file_path);
@@ -13279,6 +13318,148 @@ TEST_F(NewOrcReaderTest, ReadProjectedListElementStructChildren) {
     EXPECT_EQ(element_a.get_element(0), 1);
     EXPECT_EQ(element_a.get_element(1), 2);
     EXPECT_EQ(element_a.get_element(2), 3);
+}
+
+void check_list_presence(const Block& block) {
+    const auto& array_column = assert_cast<const ColumnArray&>(
+            assert_cast<const ColumnNullable&>(*block.get_by_position(0).column)
+                    .get_nested_column());
+    ASSERT_EQ(array_column.get_offsets().size(), COMPLEX_ROW_COUNT);
+    EXPECT_EQ(array_column.get_offsets()[0], 1);
+    EXPECT_EQ(array_column.get_offsets()[1], 3);
+    EXPECT_EQ(array_column.get_offsets()[2], 3);
+
+    const auto& element_nullable = assert_cast<const ColumnNullable&>(array_column.get_data());
+    ASSERT_EQ(element_nullable.size(), 3);
+    EXPECT_NE(check_and_get_column<ColumnUInt8>(element_nullable.get_nested_column()), nullptr);
+    for (size_t i = 0; i < element_nullable.size(); ++i) {
+        EXPECT_FALSE(element_nullable.is_null_at(i));
+    }
+}
+
+TEST_F(NewOrcReaderTest, PhysicalEmptyStructRequiresExplicitPresenceProjection) {
+    auto type = ::orc::createStructType();
+    type->addStructField("empty", ::orc::createStructType());
+    type->addStructField("id", ::orc::createPrimitiveType(::orc::INT));
+    MemoryOutputStream stream(1024 * 1024);
+    ::orc::WriterOptions options;
+    auto writer = ::orc::createWriter(*type, &stream, options);
+    auto batch = writer->createRowBatch(2);
+    auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+    root.numElements = 2;
+    auto& empty = *root.fields[0];
+    empty.numElements = 2;
+    empty.hasNulls = true;
+    empty.notNull[0] = 1;
+    empty.notNull[1] = 0;
+    auto& ids = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[1]);
+    ids.numElements = 2;
+    ids.data[0] = 1;
+    ids.data[1] = 2;
+    writer->add(*batch);
+    writer->close();
+    const auto path = (_test_dir / "empty_struct.orc").string();
+    std::ofstream(path, std::ios::binary)
+            .write(stream.getData(), static_cast<std::streamsize>(stream.getLength()));
+
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto reader = create_reader_for_path(path);
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 2);
+    EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), TYPE_STRUCT);
+    EXPECT_TRUE(schema[0].children.empty());
+    auto full = std::make_shared<format::FileScanRequest>();
+    full->non_predicate_columns = {field_projection(0)};
+    EXPECT_TRUE(reader->open(full).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+
+    auto count_only = std::make_shared<format::FileScanRequest>();
+    count_only->non_predicate_columns = {field_projection(0)};
+    count_only->mark_count_star_placeholders();
+    ASSERT_TRUE(reader->open(count_only).ok());
+    format::FileAggregateRequest count;
+    count.agg_type = TPushAggOp::type::COUNT;
+    format::FileAggregateResult result;
+    ASSERT_TRUE(reader->get_aggregate_result(count, &result).ok());
+    EXPECT_EQ(result.count, 2);
+
+    auto presence = std::make_shared<format::FileScanRequest>();
+    presence->non_predicate_columns = {format::LocalColumnIndex::nullability_only(0)};
+    ASSERT_TRUE(reader->open(presence).ok());
+    Block block;
+    block.insert({make_nullable(std::make_shared<DataTypeUInt8>()), "empty"});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 2);
+    EXPECT_FALSE(block.get_by_position(0).column->is_null_at(0));
+    EXPECT_TRUE(block.get_by_position(0).column->is_null_at(1));
+}
+
+TEST_F(NewOrcReaderTest, ReadListElementStructPresence) {
+    const auto complex_file_path = (_test_dir / "list_presence.orc").string();
+    ASSERT_NO_FATAL_FAILURE(write_complex_orc_file(complex_file_path));
+    auto reader = create_reader_for_path(complex_file_path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    ASSERT_GT(schema.size(), 3);
+
+    auto projection = format::LocalColumnIndex::partial_local(3);
+    projection.children.push_back(format::LocalColumnIndex::nullability_only(0));
+    format::ColumnDefinition projected;
+    ASSERT_TRUE(format::project_column_definition(schema[3], projection, &projected).ok());
+    Block block;
+    block.insert({projected.type, projected.name});
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {projection};
+    request->local_positions.emplace(format::LocalColumnId(3), format::LocalIndex(0));
+    ASSERT_TRUE(reader->open(request).ok());
+
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    EXPECT_FALSE(eof);
+    ASSERT_EQ(rows, COMPLEX_ROW_COUNT);
+
+    ASSERT_NO_FATAL_FAILURE(check_list_presence(block));
+}
+
+TEST_F(NewOrcReaderTest, ValuePresenceProjectionIncludesImplicitMapKeys) {
+    const auto path = (_test_dir / "map_presence.orc").string();
+    write_complex_orc_file(path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto reader = create_reader_for_path(path);
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    auto projection = format::LocalColumnIndex::partial_local(4);
+    projection.children.push_back(format::LocalColumnIndex::nullability_only(1));
+    ASSERT_TRUE(format::FileScanRequestBuilder(request.get())
+                        .add_non_predicate_column(projection)
+                        .ok());
+    const auto status = reader->open(request);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto type = make_nullable(std::make_shared<DataTypeMap>(
+            schema[4].children[0].type, make_nullable(std::make_shared<DataTypeUInt8>())));
+    Block block;
+    block.insert({type, schema[4].name});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, COMPLEX_ROW_COUNT);
+    const auto& map = assert_cast<const ColumnMap&>(
+            block.get_by_position(0).get_nullable_column().get_nested_column());
+    ASSERT_EQ(map.get_values().size(), 2);
+    EXPECT_FALSE(map.get_values().is_null_at(0));
+    EXPECT_EQ(map.get_offsets()[1], 1);
+    const auto& keys = assert_cast<const ColumnNullable&>(map.get_keys()).get_nested_column();
+    EXPECT_EQ(keys.get_data_at(0).to_string(), "first");
+    EXPECT_EQ(keys.get_data_at(1).to_string(), "second");
 }
 
 TEST_F(NewOrcReaderTest, ReadProjectedMapValueStructChildren) {

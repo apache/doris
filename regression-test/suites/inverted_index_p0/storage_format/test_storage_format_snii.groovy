@@ -571,20 +571,30 @@ suite("test_storage_format_snii", "p0, nonConcurrent") {
     """
     sql "sync"
 
-    // The nearest neighbour of a probe sitting on row 1's vector is row 1, and
-    // the ordering out from it follows the grid the rows were laid on.
-    order_qt_ann_topn_near_one """
-        SELECT id FROM test_storage_format_snii_ann
-        ORDER BY l2_distance_approximate(embedding, [1.0, 1.0, 1.0, 1.0])
-        LIMIT 3
-    """
-    // A probe at the far corner must pick the far rows instead, so the answer is
-    // driven by the query vector rather than by row order.
-    order_qt_ann_topn_near_nine """
-        SELECT id FROM test_storage_format_snii_ann
-        ORDER BY l2_distance_approximate(embedding, [9.0, 9.0, 9.0, 9.0])
-        LIMIT 2
-    """
+    sql "SET ann_index_max_distance_computations = 0"
+    sql "SET enable_segment_limit_pushdown = true"
+    sql "SET enable_no_need_read_data_opt = true"
+    try {
+        // Reading embedding would let both probes pass without searching the SNII ANN blob.
+        GetDebugPoint().enableDebugPointForAllBEs(
+                "segment_iterator._read_columns_by_index", [column_name: "embedding"])
+        // The nearest neighbour of a probe sitting on row 1's vector is row 1, and
+        // the ordering out from it follows the grid the rows were laid on.
+        order_qt_ann_topn_near_one """
+            SELECT id FROM test_storage_format_snii_ann
+            ORDER BY l2_distance_approximate(embedding, [1.0, 1.0, 1.0, 1.0])
+            LIMIT 3
+        """
+        // A probe at the far corner must pick the far rows instead, so the answer is
+        // driven by the query vector rather than by row order.
+        order_qt_ann_topn_near_nine """
+            SELECT id FROM test_storage_format_snii_ann
+            ORDER BY l2_distance_approximate(embedding, [9.0, 9.0, 9.0, 9.0])
+            LIMIT 2
+        """
+    } finally {
+        GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
+    }
     // The text and BKD indexes in the SAME container must still answer: sealing
     // an ANN blob alongside them must not disturb the metadata groups.
     order_qt_ann_container_text """

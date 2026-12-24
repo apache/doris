@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.Http
 import groovy.json.JsonSlurper
 
 def getProfileList = {
@@ -30,13 +31,8 @@ def getProfileList = {
 
 def getProfile = { id ->
     def dst = "http://" + context.config.feHttpAddress
-    def conn = new URL(dst + "/api/profile/text/?query_id=$id").openConnection()
-    conn.setRequestMethod("GET")
-    def encoding = Base64.getEncoder().encodeToString((context.config.feHttpUser + ":" +
-            (context.config.feHttpPassword == null ? "" : context.config.feHttpPassword))
-            .getBytes("UTF-8"))
-    conn.setRequestProperty("Authorization", "Basic ${encoding}")
-    return conn.getInputStream().getText()
+    return Http.opsGet(dst + "/api/profile/text/?query_id=$id", false, false,
+                context.config.feHttpUser, context.config.feHttpPassword)
 }
 
 def extractCounterValue = { String profileText, String counterName ->
@@ -74,6 +70,7 @@ suite("ann_range_search_pushdown_regression", "nonConcurrent") {
     }
 
     sql "unset variable all;"
+    sql "set ann_index_max_distance_computations = 0;"
     sql "set enable_segment_limit_pushdown=true;"
     sql "set experimental_enable_virtual_slot_for_cse=true;"
     sql "set enable_no_need_read_data_opt=true;"

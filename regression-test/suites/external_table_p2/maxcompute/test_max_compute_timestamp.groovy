@@ -88,13 +88,11 @@ suite("test_max_compute_timestamp", "p2,external") {
 
     String enabled = context.config.otherConfigs.get("enableMaxComputeTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String endpoint = context.config.otherConfigs.get("mcEndpoint")
-        assertTrue(endpoint != null && !endpoint.trim().isEmpty(),
-                "Configure mcEndpoint before enabling MaxCompute suites")
+        String endpoint = requireConf("mcEndpoint")
         sql """ set time_zone = 'Asia/Shanghai' """
-        String ak = context.config.otherConfigs.get("ak")
-        String sk = context.config.otherConfigs.get("sk");
-        String mc_db = context.config.otherConfigs.get("mcDefaultProject") ?: "mc_datalake"
+        String ak = requireConf("mcAccessKey")
+        String sk = requireConf("mcSecretKey");
+        String mc_db = requireConf("mcDefaultProject")
         String mc_catalog_name = "test_max_compute_timestamp"
 
         sql """drop catalog if exists ${mc_catalog_name};"""
@@ -105,6 +103,7 @@ suite("test_max_compute_timestamp", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}",
                 "mc.datetime_predicate_push_down" = "false"
             );
         """
@@ -182,6 +181,7 @@ suite("test_max_compute_timestamp", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}",
                 "mc.datetime_predicate_push_down" = "true"
             );
         """

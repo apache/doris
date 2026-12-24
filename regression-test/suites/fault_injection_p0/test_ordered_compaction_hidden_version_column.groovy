@@ -55,7 +55,7 @@ suite("test_ordered_compaction_hidden_version_column", "nonConcurrent") {
         def tabletInfo = sql_return_maparray(
                 "SHOW TABLETS FROM test_ordered_compaction_hidden_version_column").get(0)
         def tabletId = tabletInfo.TabletId
-        def (inputCode, inputBody, inputError) = curl("GET", tabletInfo.MetaUrl)
+        def (inputCode, inputBody, inputError) = opsGet(tabletInfo.MetaUrl)
         assert inputCode == 0 : inputError
         def inputRowsets = parseJson(inputBody.trim()).rs_metas
         for (def version : [v1, v2]) {
@@ -78,7 +78,7 @@ suite("test_ordered_compaction_hidden_version_column", "nonConcurrent") {
 
         def metaUrl = sql_return_maparray(
                 "SHOW TABLETS FROM test_ordered_compaction_hidden_version_column").get(0).MetaUrl
-        def (code, body, error) = curl("GET", metaUrl)
+        def (code, body, error) = opsGet(metaUrl)
         assert code == 0 : error
         def rowsets = parseJson(body.trim()).rs_metas
         assert rowsets.count {
@@ -133,7 +133,7 @@ suite("test_ordered_compaction_hidden_version_column", "nonConcurrent") {
 
             def tsoTabletInfo = sql_return_maparray(
                     "SHOW TABLETS FROM test_ordered_compaction_hidden_tso_column").get(0)
-            def (tsoInputCode, tsoInputBody, tsoInputError) = curl("GET", tsoTabletInfo.MetaUrl)
+            def (tsoInputCode, tsoInputBody, tsoInputError) = opsGet(tsoTabletInfo.MetaUrl)
             assert tsoInputCode == 0 : tsoInputError
             def tsoInputRowsets = parseJson(tsoInputBody.trim()).rs_metas.findAll {
                 it.start_version.toString().toLong() == it.end_version.toString().toLong() &&
@@ -157,7 +157,7 @@ suite("test_ordered_compaction_hidden_version_column", "nonConcurrent") {
 
             def tsoMetaUrl = sql_return_maparray(
                     "SHOW TABLETS FROM test_ordered_compaction_hidden_tso_column").get(0).MetaUrl
-            def (tsoCode, tsoBody, tsoError) = curl("GET", tsoMetaUrl)
+            def (tsoCode, tsoBody, tsoError) = opsGet(tsoMetaUrl)
             assert tsoCode == 0 : tsoError
             assert parseJson(tsoBody.trim()).rs_metas.count {
                 it.start_version.toString().toLong() == firstVersion &&

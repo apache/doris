@@ -434,6 +434,7 @@ protected:
     // Latest immutable request queued to the physical reader. The file-block layout remains fixed
     // for the split even while predicates are refreshed at a reader-defined granule boundary.
     std::shared_ptr<FileScanRequest> _file_scan_request;
+    bool _count_star_projection = false;
     std::unique_ptr<ScanTask> _current_task;
     std::optional<TFileEncryptionInfo> _current_file_encryption;
     ShardedKVCache* _encrypted_file_cache = nullptr;

@@ -102,7 +102,8 @@ protected:
 
 class MockAsofBuildExpr : public VExpr {
 public:
-    explicit MockAsofBuildExpr(DataTypePtr type) : VExpr(std::move(type), false) {}
+    explicit MockAsofBuildExpr(DataTypePtr type)
+            : VExpr(std::move(type), TExprNodeType::FUNCTION_CALL) {}
 
     const std::string& expr_name() const override { return _name; }
 

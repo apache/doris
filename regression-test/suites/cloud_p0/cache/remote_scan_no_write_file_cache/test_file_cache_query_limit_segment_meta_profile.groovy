@@ -57,14 +57,12 @@ suite("test_file_cache_query_limit_segment_meta_profile", "docker") {
         def chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
         def clearFileCache = {
-            def result = Http.GET("http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true", true)
+            def result = Http.opsGet("http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true", true)
             logger.info("clear file cache result: ${result}")
         }
 
         def getBeParam = { String paramName ->
-            def (code, out, err) = curl(
-                    "GET", String.format("http://%s:%s/api/show_config?conf_item=%s",
-                    beHost, beHttpPort, paramName))
+            def (code, out, err) = show_be_config(beHost, beHttpPort, paramName)
             assert code == 0 : "show_config ${paramName} failed, out=${out}, err=${err}"
             assert out.contains(paramName) : "show_config ${paramName} missing item, out=${out}"
             def resultList = parseJson(out)[0]
@@ -76,9 +74,7 @@ suite("test_file_cache_query_limit_segment_meta_profile", "docker") {
 
         def setBeParam = { String paramName, String paramValue ->
             logger.info("set BE config ${paramName}=${paramValue}")
-            def (code, out, err) = curl(
-                    "POST", String.format("http://%s:%s/api/update_config?%s=%s",
-                    beHost, beHttpPort, paramName, paramValue))
+            def (code, out, err) = update_be_config(beHost, beHttpPort, paramName, paramValue)
             assert code == 0 && out.contains("OK") :
                     "update_config ${paramName}=${paramValue} failed, out=${out}, err=${err}"
         }

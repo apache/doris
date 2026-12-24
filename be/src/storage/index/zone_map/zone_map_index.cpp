@@ -101,11 +101,12 @@ Status ZoneMap::from_proto(const ZoneMapPB& zone_map, const DataTypePtr& data_ty
             parse_bound(zone_map.max(), zone_map_info.max_value);
         }
 
-        // A max of all 0xff carries past its first byte and ends up all zero, which stands above
-        // nothing. Give up the range instead of ruling out rows with it.
+        // A cut string max that ends in 0x00 may be lower than a row it covers: a writer before the
+        // carry fix wrapped a last 0xff to 0x00, and the current writer carries a max of all 0xff
+        // into all zero. A sound carried raise also ends in 0x00 and cannot be told apart, so give
+        // up the range.
         if (!zone_map_info.pass_all && is_string_type(field_type) &&
-            zone_map.max().size() == MAX_ZONE_MAP_INDEX_SIZE &&
-            zone_map.max().find_first_not_of('\0') == std::string::npos) {
+            zone_map.max().size() == MAX_ZONE_MAP_INDEX_SIZE && zone_map.max().back() == '\0') {
             zone_map_info.pass_all = true;
         }
 

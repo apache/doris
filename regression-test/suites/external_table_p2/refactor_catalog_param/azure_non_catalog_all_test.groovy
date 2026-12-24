@@ -106,27 +106,29 @@ suite("azure_non_catalog_all_test", "p2,external") {
     createDBAndTbl("azure_blob_test", "azure_blob_tbl")
     String export_table_name = "azure_blob_tbl"
     String export_db_name = "azure_blob_test"
-    String abfsAzureAccountName = context.config.otherConfigs.get("abfsAccountName")
-    String abfsAzureAccountKey = context.config.otherConfigs.get("abfsAccountKey")
-    String abfsContainer = context.config.otherConfigs.get("abfsContainer")
-    String abfsEndpoint = context.config.otherConfigs.get("abfsEndpoint")
+    String abfsAzureAccountName = requireConf("azureAccountName")
+    String abfsAzureAccountKey = requireConf("azureAccountKey")
+    String azureContainer = requireConf("azureContainer")
+    String azureBlobEndpoint = requireConf("azureBlobEndpoint")
+    String azureDfsEndpoint = requireConf("azureDfsEndpoint")
 
     def abfs_azure_config_props = """
         "provider" = "azure",
-        "azure.endpoint"="${abfsEndpoint}",
+        "azure.endpoint"="${azureBlobEndpoint}",
         "azure.account_name" = "${abfsAzureAccountName}",
         "azure.account_key" = "${abfsAzureAccountKey}" 
     """
 
     def old_abfs_azure_config_props = """
         "provider" = "azure",
-        "s3.endpoint"="${abfsEndpoint}",
+        "s3.endpoint"="${azureBlobEndpoint}",
         "s3.access_key" = "${abfsAzureAccountName}",
         "s3.secret_key" = "${abfsAzureAccountKey}" 
     """
     //outfile s3 only support s3://
-    def location_prefix = "s3://${abfsContainer}"
-    def full_export_path = "${location_prefix}/regression/azure/outfile/"
+    def location_prefix = "s3://${azureContainer}"
+    String runId = UUID.randomUUID().toString()
+    def full_export_path = "${location_prefix}/ci/azure-outfile/${runId}/"
     def res = sql """
             SELECT * FROM ${export_table_name}
             INTO OUTFILE "${full_export_path}"
@@ -156,11 +158,11 @@ suite("azure_non_catalog_all_test", "p2,external") {
             )
         """
     assert res.size() == 1
-    s3Load(outfile_url,export_db_name, export_table_name, abfsContainer, abfs_azure_config_props)
-    s3Load(outfile_url, export_db_name,export_table_name, abfsContainer, old_abfs_azure_config_props)
+    s3Load(outfile_url,export_db_name, export_table_name, azureContainer, abfs_azure_config_props)
+    s3Load(outfile_url, export_db_name,export_table_name, azureContainer, old_abfs_azure_config_props)
     // The slash after the container is a URI separator, not part of the Azure blob key.
     def blob_path = outfile_url.substring(location_prefix.length() + 1)
-    def s3_tvf_abfs_uri = "abfs://${abfsContainer}@${abfsAzureAccountName}.dfs.core.windows.net/"+blob_path;
+    def s3_tvf_abfs_uri = "abfs://${azureContainer}@${azureDfsEndpoint}/"+blob_path;
     res = sql """
             SELECT * FROM S3 (
                 "uri" = "${s3_tvf_abfs_uri}",
@@ -179,9 +181,9 @@ suite("azure_non_catalog_all_test", "p2,external") {
             )
         """
     assert res.size() == 1
-    s3Load(s3_tvf_abfs_uri,export_db_name, export_table_name, abfsContainer, abfs_azure_config_props)
-    s3Load(s3_tvf_abfs_uri, export_db_name,export_table_name, abfsContainer, old_abfs_azure_config_props)
-    def se_tvf_abfss_uri = "abfss://${abfsContainer}@${abfsAzureAccountName}.dfs.core.windows.net/"+blob_path;
+    s3Load(s3_tvf_abfs_uri,export_db_name, export_table_name, azureContainer, abfs_azure_config_props)
+    s3Load(s3_tvf_abfs_uri, export_db_name,export_table_name, azureContainer, old_abfs_azure_config_props)
+    def se_tvf_abfss_uri = "abfss://${azureContainer}@${azureDfsEndpoint}/"+blob_path;
     res = sql """
             SELECT * FROM S3 (
                 "uri" = "${se_tvf_abfss_uri}",
@@ -200,8 +202,8 @@ suite("azure_non_catalog_all_test", "p2,external") {
             )
         """
     assert res.size() == 1
-    s3Load(se_tvf_abfss_uri, export_db_name,export_table_name, abfsContainer, abfs_azure_config_props)
-    s3Load(se_tvf_abfss_uri, export_db_name,export_table_name, abfsContainer, old_abfs_azure_config_props)
+    s3Load(se_tvf_abfss_uri, export_db_name,export_table_name, azureContainer, abfs_azure_config_props)
+    s3Load(se_tvf_abfss_uri, export_db_name,export_table_name, azureContainer, old_abfs_azure_config_props)
    
   
 }

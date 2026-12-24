@@ -102,6 +102,38 @@ public class IcebergPluginTest {
         return found.get(0);
     }
 
+    @Test
+    public void reconstructsConfiguredS3ClientsWithoutFeGlueClasses() throws Exception {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("s3.client-factory-impl", "org.apache.doris.connector.iceberg.DorisS3FileIOAwsClientFactory");
+        properties.put("client.factory", "org.apache.doris.connector.iceberg.glue.GlueAwsClientFactory");
+        properties.put("s3.access-key-id", "storage-test-ak");
+        properties.put("s3.secret-access-key", "storage-test-sk");
+        properties.put("s3.session-token", "storage-test-token");
+        properties.put("client.region", "us-west-2");
+        properties.put("http-client.type", "urlconnection");
+        properties.put("s3.crt.enabled", "false");
+        // This module has no FE connector dependency, including the catalog's metadata factory.
+        Assertions.assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("org.apache.doris.connector.iceberg.glue.GlueAwsClientFactory"));
+        try (S3FileIO original = new S3FileIO()) {
+            original.initialize(properties);
+            try (S3FileIO restored = IcebergSerializationCompat.deserializeFromBase64(
+                    SerializationUtil.serializeToBase64(original))) {
+                var sync = restored.client().serviceClientConfiguration().credentialsProvider()
+                        .resolveIdentity().join();
+                var async = restored.asyncClient().serviceClientConfiguration().credentialsProvider()
+                        .resolveIdentity().join();
+                Assertions.assertEquals("storage-test-ak", sync.accessKeyId());
+                Assertions.assertEquals("storage-test-ak", async.accessKeyId());
+                Assertions.assertEquals("storage-test-token",
+                        ((software.amazon.awssdk.identity.spi.AwsSessionCredentialsIdentity) sync).sessionToken());
+                Assertions.assertEquals("storage-test-token",
+                        ((software.amazon.awssdk.identity.spi.AwsSessionCredentialsIdentity) async).sessionToken());
+            }
+        }
+    }
+
     /** The path the plugin registry takes: services file, plugin class, factory list. */
     @Test
     public void reconstructsNativeGcpFileIoAfterSerialization() throws Exception {

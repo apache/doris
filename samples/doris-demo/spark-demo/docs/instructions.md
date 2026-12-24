@@ -19,6 +19,27 @@ under the License.
 
 # Instructions for use
 
+> **Doris versions before 5.0 only.** The connector DataFrame, Spark SQL and RDD
+> examples use Spark Doris Connector 1.0.1, which reads through the BE Thrift
+> scanner removed in Doris 5.0. The JDBC reads are independent of this connector.
+
+For Doris 5.0 and later, use a compatible Spark runtime and connector.
+For example, with Spark 3.2.x (Scala 2.12) and
+`org.apache.doris:spark-doris-connector-spark-3.2:26.1.0`, set
+`doris.read.mode=arrow` and `doris.read.arrow-flight-sql.port=8070`.
+Replace `8070` with the FE's configured `arrow_flight_sql_port`. If you omit
+the port and discovery fails, this version falls back to Thrift.
+
+Spark executors submit queries to the FE and fetch rows from the BE
+endpoints listed in `FlightInfo`. Make sure they can reach each BE's
+`arrow_flight_sql_port` (default `8050`) or the
+[configured Flight SQL proxy](https://doris.apache.org/docs/dev/connection-integration/arrow-flight-sql/#multiple-bes-sharing-the-same-external-access-ip).
+
+Before upgrading the first BE to Doris 5.0, read a table and check the
+connector logs to verify that the job uses Flight SQL without falling back
+to Thrift. During a rolling upgrade, upgraded BEs reject legacy
+`open_scanner` calls with `UNKNOWN_METHOD`.
+
 This series of sample codes mainly shows how to use spark and spark doris connector to read data from doris table.
 here give some code examples using java and scala language.
 
@@ -27,7 +48,8 @@ org.apache.doris.demo.spark.DorisSparkConnectionExampleJava
 org.apache.doris.demo.spark.DorisSparkConnectionExampleScala
 ```
 
-**Note:** Because the Spark doris connector jar file is not in the Maven central repository, you need to compile it separately and add to the classpath of your project. Refer to the compilation and use of Spark doris connector: 
+To build the legacy sample with connector 1.0.1, compile the connector
+separately and add the JAR to your classpath.
 
 [Spark doris connector](https://doris.apache.org/master/zh-CN/extending-doris/spark-doris-connector.html)
 

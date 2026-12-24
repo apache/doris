@@ -337,7 +337,7 @@ void ColumnDecimal<T>::permutation(bool reverse, size_t limit, HybridSorter& sor
     for (U i = 0; i < s; ++i) res[i] = i;
 
     auto sort_end = res.end();
-    if (limit && static_cast<double>(limit) < static_cast<double>(s) / 8.0) {
+    if (can_use_partial_sort(limit)) {
         sort_end = res.begin() + limit;
         if (reverse)
             std::partial_sort(res.begin(), sort_end, res.end(),

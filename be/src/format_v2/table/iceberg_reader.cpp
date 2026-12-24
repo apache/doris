@@ -486,11 +486,9 @@ class NestedStructFieldExpr final : public VExpr {
 public:
     NestedStructFieldExpr(DataTypePtr data_type, std::vector<size_t> child_indexes,
                           std::string expr_name)
-            : VExpr(std::move(data_type), false),
+            : VExpr(std::move(data_type), TExprNodeType::FUNCTION_CALL),
               _child_indexes(std::move(child_indexes)),
-              _expr_name(std::move(expr_name)) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
-    }
+              _expr_name(std::move(expr_name)) {}
 
     Status prepare(RuntimeState* state, const RowDescriptor& row_desc,
                    VExprContext* context) override {
@@ -585,9 +583,8 @@ private:
 class AncestorNullDefaultExpr final : public VExpr {
 public:
     AncestorNullDefaultExpr(DataTypePtr data_type, std::string expr_name)
-            : VExpr(std::move(data_type), false), _expr_name(std::move(expr_name)) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
-    }
+            : VExpr(std::move(data_type), TExprNodeType::FUNCTION_CALL),
+              _expr_name(std::move(expr_name)) {}
 
     Status prepare(RuntimeState* state, const RowDescriptor& row_desc,
                    VExprContext* context) override {
@@ -680,8 +677,8 @@ private:
 class IcebergTimeMicrosExpr final : public VExpr {
 public:
     IcebergTimeMicrosExpr(DataTypePtr data_type, std::string expr_name)
-            : VExpr(std::move(data_type), false), _expr_name(std::move(expr_name)) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
+            : VExpr(std::move(data_type), TExprNodeType::FUNCTION_CALL),
+              _expr_name(std::move(expr_name)) {
         DORIS_CHECK(remove_nullable(_data_type)->get_primitive_type() == TYPE_TIMEV2);
     }
 
@@ -820,15 +817,6 @@ static Status build_equality_delete_key_expr(
 // `payload` for its NULLs, and a bare top-level projection makes Parquet read
 // STRUCT<existing, DATETIMEV2(6)> into a STRUCT<existing, TIMESTAMPTZ(6)> file block, which fails
 // the scan.
-static format::LocalColumnIndex equality_delete_root_projection(
-        const format::ColumnDefinition& root) {
-    auto projection =
-            format::LocalColumnIndex::top_level(format::LocalColumnId(root.file_local_id()));
-    format::attach_timestamp_semantics(root.timestamp_is_adjusted_to_utc, root.children,
-                                       &projection);
-    return projection;
-}
-
 static format::LocalColumnIndex equality_delete_key_projection(
         const std::vector<const format::ColumnDefinition*>& path, bool null_only = false) {
     DORIS_CHECK(!path.empty());
@@ -1786,11 +1774,7 @@ Status IcebergTableReader::_resolve_equality_delete_key(format::FileScanRequest*
         }
     }
     // A missing leaf with a non-NULL default only needs its ancestors' null maps.
-    // Readers without this projection must materialize the parent to detect NULL.
-    const bool null_only = !complete && _data_reader.column_mapper->nested_projection() ==
-                                                format::NestedProjection::CHILDREN_OR_NULL_MAP;
-    auto projection = complete || null_only ? equality_delete_key_projection(path, null_only)
-                                            : equality_delete_root_projection(*path.front());
+    auto projection = equality_delete_key_projection(path, !complete);
     return format::FileScanRequestBuilder(request).add_predicate_column(std::move(projection));
 }
 

@@ -25,6 +25,7 @@ import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Strings;
 
+import java.util.HashMap;
 import java.util.Map;
 
 /**
@@ -63,10 +64,11 @@ public class ReplaceTableOp extends AlterTableOp {
             throw new AnalysisException("No table specified");
         }
 
-        this.swapTable = PropertyAnalyzer.analyzeBooleanProp(properties, PropertyAnalyzer.PROPERTIES_SWAP_TABLE, true);
+        Map<String, String> remaining = properties == null ? null : new HashMap<>(properties);
+        this.swapTable = PropertyAnalyzer.analyzeBooleanProp(remaining, PropertyAnalyzer.PROPERTIES_SWAP_TABLE, true);
 
-        if (properties != null && !properties.isEmpty()) {
-            throw new AnalysisException("Unknown properties: " + properties.keySet());
+        if (remaining != null && !remaining.isEmpty()) {
+            throw new AnalysisException("Unknown properties: " + remaining.keySet());
         }
     }
 

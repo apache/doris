@@ -32,6 +32,7 @@ public:
     DictSinkLocalState(DataSinkOperatorXBase* parent, RuntimeState* state) : Base(parent, state) {}
 
     Status init(RuntimeState* state, LocalSinkStateInfo& info) override;
+    Status close(RuntimeState* state, Status exec_status) override;
 
 private:
     Status load_dict(RuntimeState* state);

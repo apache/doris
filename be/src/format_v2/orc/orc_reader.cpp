@@ -78,7 +78,6 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
-#include "format_v2/column_mapper.h"
 #include "format_v2/orc/orc_file_input_stream.h"
 #include "format_v2/orc/orc_search_argument.h"
 #include "format_v2/timestamp_statistics.h"
@@ -267,37 +266,26 @@ Status collect_projected_type_ids(const ::orc::Type& type,
 
 Status collect_projected_map_type_ids(const ::orc::Type& type,
                                       const format::LocalColumnIndex& projection,
-                                      std::set<uint64_t>* const type_ids);
-
-Status collect_projected_map_type_ids(const ::orc::Type& type,
-                                      const format::LocalColumnIndex& projection,
                                       std::set<uint64_t>* const type_ids) {
     DORIS_CHECK(type.getKind() == ::orc::TypeKind::MAP);
     DORIS_CHECK(type.getSubtypeCount() == 2);
-    type_ids->insert(type.getColumnId());
-    if (projection.project_all_children) {
-        collect_type_and_descendant_ids(type, type_ids);
-        return Status::OK();
-    }
-    if (projection.children.empty()) {
-        return Status::NotSupported("ORC MAP projection for column {} contains no children",
-                                    projection.local_id());
-    }
-
-    bool selected_key = false;
+    // Value-only projections still materialize the complete key to preserve entry offsets.
+    collect_type_and_descendant_ids(*type.getSubtype(0), type_ids);
     bool selected_value = false;
     for (const auto& key_value_projection : projection.children) {
         int32_t key_value_idx = 0;
         RETURN_IF_ERROR(
                 get_projection_child_index(key_value_projection, 2, "orc_map", &key_value_idx));
+        if (key_value_idx == 0) {
+            continue;
+        }
         const auto* child_type = type.getSubtype(static_cast<uint64_t>(key_value_idx));
         DORIS_CHECK(child_type != nullptr);
         RETURN_IF_ERROR(collect_projected_type_ids(*child_type, key_value_projection, type_ids));
-        selected_key = selected_key || key_value_idx == 0;
-        selected_value = selected_value || key_value_idx == 1;
+        selected_value = true;
     }
-    if (!selected_key || !selected_value) {
-        return Status::NotSupported("ORC MAP projection must include both key and value");
+    if (!selected_value) {
+        return Status::NotSupported("ORC MAP projection must include a value");
     }
     return Status::OK();
 }
@@ -307,12 +295,15 @@ Status collect_projected_type_ids(const ::orc::Type& type,
                                   std::set<uint64_t>* const type_ids) {
     DORIS_CHECK(type_ids != nullptr);
     type_ids->insert(type.getColumnId());
-    if (projection.project_all_children) {
+    if (projection.is_full()) {
         collect_type_and_descendant_ids(type, type_ids);
         return Status::OK();
     }
-    if (projection.children.empty()) {
-        return Status::NotSupported("ORC projection contains no children");
+    if (projection.is_null_only()) {
+        // Selecting the STRUCT id alone keeps its PRESENT stream and skips every child.
+        return type.getKind() == ::orc::TypeKind::STRUCT
+                       ? Status::OK()
+                       : Status::InvalidArgument("ORC nullability projection requires a STRUCT");
     }
     if (type.getKind() == ::orc::TypeKind::MAP) {
         return collect_projected_map_type_ids(type, projection, type_ids);
@@ -372,8 +363,8 @@ bool local_column_ids_are_unique(const std::vector<format::LocalColumnIndex>& pr
     return true;
 }
 
-void prepare_read_columns(format::FileScanRequest& request,
-                          std::vector<format::LocalColumnId>& read_columns) {
+Status prepare_read_columns(format::FileScanRequest& request,
+                            std::vector<format::LocalColumnId>& read_columns) {
     const bool assign_positions = request.local_positions.empty();
     read_columns.clear();
     read_columns.reserve(request.predicate_columns.size() + request.non_predicate_columns.size());
@@ -386,11 +377,20 @@ void prepare_read_columns(format::FileScanRequest& request,
                 request.local_positions.try_emplace(
                         id, format::LocalIndex(request.local_positions.size()));
             }
-            read_columns.push_back(id);
+            if (!request.local_positions.contains(id)) {
+                return Status::InvalidArgument("Missing ORC block position for column {}",
+                                               id.value());
+            }
+            // COUNT(*) may retain a slot whose type has no value decoder (e.g. STRUCT<>).
+            // Keep its block position but omit the stream unless a predicate needs it.
+            if (!request.is_unused_count_star_placeholder(id)) {
+                read_columns.push_back(id);
+            }
         }
     }
     std::ranges::sort(read_columns, {}, &format::LocalColumnId::value);
     read_columns.erase(std::ranges::unique(read_columns).begin(), read_columns.end());
+    return Status::OK();
 }
 
 const format::LocalColumnIndex* find_request_projection(const format::FileScanRequest& request,
@@ -400,10 +400,6 @@ const format::LocalColumnIndex* find_request_projection(const format::FileScanRe
         return projection;
     }
     return find_projection(request.non_predicate_columns, file_column_id);
-}
-
-bool has_pruned_projection(const format::LocalColumnIndex& projection) {
-    return !projection.project_all_children;
 }
 
 Status collect_lazy_filter_type_ids(const ::orc::Type& root_type,
@@ -417,10 +413,6 @@ Status collect_lazy_filter_type_ids(const ::orc::Type& root_type,
         }
         const auto* type = root_type.getSubtype(static_cast<uint64_t>(file_column_id.value()));
         DORIS_CHECK(type != nullptr);
-        if (!has_pruned_projection(projection)) {
-            collect_type_and_descendant_ids(*type, type_ids);
-            continue;
-        }
         RETURN_IF_ERROR(collect_projected_type_ids(*type, projection, type_ids));
     }
     return Status::OK();
@@ -741,7 +733,7 @@ Status find_projected_minmax_leaf_in_type(const ::orc::Type& type,
                                           const format::LocalColumnIndex& projection,
                                           const ::orc::Type** leaf_type) {
     DORIS_CHECK(leaf_type != nullptr);
-    if (projection.project_all_children || projection.children.empty()) {
+    if (projection.is_full() || projection.children.empty()) {
         if (type.getSubtypeCount() > 0) {
             return Status::NotSupported(
                     "ORC aggregate pushdown only supports primitive column kind {}",
@@ -918,6 +910,7 @@ struct OrcReaderScanState {
     std::unique_ptr<::orc::ColumnVectorBatch> batch;
 
     std::vector<format::LocalColumnId> read_columns;
+    DataTypes read_types;
     std::map<format::LocalColumnId, size_t> column_to_selected_batch_index;
 
     uint64_t current_batch_first_row = 0;
@@ -1148,8 +1141,7 @@ private:
                 }
             }
             Block block;
-            for (size_t position = 0; position < _reader->_request->local_positions.size();
-                 ++position) {
+            for (size_t position = 0; position < _reader->_state->read_types.size(); ++position) {
                 block.insert({column.type->create_column_const_with_default_value(rows),
                               column.type, ""});
             }
@@ -1566,7 +1558,21 @@ int64_t OrcReader::get_total_rows() const {
     return 0;
 }
 
-DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type) const {
+DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type,
+                                              const format::LocalColumnIndex* projection) const {
+    switch (type.getKind()) {
+    case ::orc::TypeKind::LIST:
+        return make_nullable(_convert_list_to_doris_type(type, projection));
+    case ::orc::TypeKind::MAP:
+        return make_nullable(_convert_map_to_doris_type(type, projection));
+    case ::orc::TypeKind::STRUCT:
+        return make_nullable(_convert_struct_to_doris_type(type, projection));
+    default:
+        return make_nullable(_convert_primitive_to_doris_type(type));
+    }
+}
+
+DataTypePtr OrcReader::_convert_primitive_to_doris_type(const ::orc::Type& type) const {
     DataTypePtr data_type;
     switch (type.getKind()) {
     case ::orc::TypeKind::BOOLEAN:
@@ -1639,44 +1645,57 @@ DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type) const {
                 type.getPrecision() == 0 ? DECIMAL_SCALE_FOR_HIVE11
                                          : cast_set<int>(type.getScale()));
         break;
-    case ::orc::TypeKind::LIST:
-        data_type = _convert_list_to_doris_type(type);
-        break;
-    case ::orc::TypeKind::MAP:
-        data_type = _convert_map_to_doris_type(type);
-        break;
-    case ::orc::TypeKind::STRUCT:
-        data_type = _convert_struct_to_doris_type(type);
-        break;
     default:
         throw doris::Exception(
                 Status::NotSupported("ORC type {} is not supported by new ORC reader",
                                      static_cast<int>(type.getKind())));
     }
-    return make_nullable(data_type);
+    return data_type;
 }
 
-DataTypePtr OrcReader::_convert_list_to_doris_type(const ::orc::Type& type) const {
+// A null projection means schema inference. A full read also requests every
+// descendant, including children without an explicit entry in the request.
+static const format::LocalColumnIndex* orc_child_projection(
+        const format::LocalColumnIndex* projection, int32_t index) {
+    return is_full_projection(projection) ? projection : find_child_projection(projection, index);
+}
+
+DataTypePtr OrcReader::_convert_list_to_doris_type(
+        const ::orc::Type& type, const format::LocalColumnIndex* projection) const {
     DORIS_CHECK(type.getKind() == ::orc::TypeKind::LIST);
     DORIS_CHECK(type.getSubtypeCount() == 1);
     const auto* element_type = type.getSubtype(0);
     DORIS_CHECK(element_type != nullptr);
-    return std::make_shared<DataTypeArray>(_convert_to_doris_type(*element_type));
+    return std::make_shared<DataTypeArray>(
+            _convert_to_doris_type(*element_type, orc_child_projection(projection, 0)));
 }
 
-DataTypePtr OrcReader::_convert_map_to_doris_type(const ::orc::Type& type) const {
+DataTypePtr OrcReader::_convert_map_to_doris_type(
+        const ::orc::Type& type, const format::LocalColumnIndex* projection) const {
     DORIS_CHECK(type.getKind() == ::orc::TypeKind::MAP);
     DORIS_CHECK(type.getSubtypeCount() == 2);
     const auto* key_type = type.getSubtype(0);
     const auto* value_type = type.getSubtype(1);
     DORIS_CHECK(key_type != nullptr);
     DORIS_CHECK(value_type != nullptr);
-    return std::make_shared<DataTypeMap>(_convert_to_doris_type(*key_type),
-                                         _convert_to_doris_type(*value_type));
+    const auto full_key = format::LocalColumnIndex::local(0);
+    return std::make_shared<DataTypeMap>(
+            _convert_to_doris_type(*key_type, projection ? &full_key : nullptr),
+            _convert_to_doris_type(*value_type, orc_child_projection(projection, 1)));
 }
 
-DataTypePtr OrcReader::_convert_struct_to_doris_type(const ::orc::Type& type) const {
+DataTypePtr OrcReader::_convert_struct_to_doris_type(
+        const ::orc::Type& type, const format::LocalColumnIndex* projection) const {
     DORIS_CHECK(type.getKind() == ::orc::TypeKind::STRUCT);
+    // A footer can contain a real STRUCT<>. Only an explicit presence request
+    // uses UInt8, and ColumnStruct needs a first child to represent row counts.
+    if (projection != nullptr && projection->is_null_only()) {
+        return std::make_shared<DataTypeUInt8>();
+    }
+    if (projection != nullptr && type.getSubtypeCount() == 0) {
+        throw doris::Exception(Status::NotSupported(
+                "Cannot materialize empty ORC STRUCT at column id {}", type.getColumnId()));
+    }
     DataTypes child_types;
     Strings child_names;
     child_types.reserve(type.getSubtypeCount());
@@ -1684,7 +1703,11 @@ DataTypePtr OrcReader::_convert_struct_to_doris_type(const ::orc::Type& type) co
     for (uint64_t child_idx = 0; child_idx < type.getSubtypeCount(); ++child_idx) {
         const auto* child_type = type.getSubtype(child_idx);
         DORIS_CHECK(child_type != nullptr);
-        child_types.push_back(_convert_to_doris_type(*child_type));
+        const auto* child = orc_child_projection(projection, cast_set<int32_t>(child_idx));
+        if (projection != nullptr && child == nullptr) {
+            continue;
+        }
+        child_types.push_back(_convert_to_doris_type(*child_type, child));
         child_names.push_back(type.getFieldName(child_idx));
     }
     return std::make_shared<DataTypeStruct>(child_types, child_names);
@@ -1833,11 +1856,6 @@ Status OrcReader::_apply_output_bindings(
     return Status::OK();
 }
 
-std::unique_ptr<format::TableColumnMapper> OrcReader::create_column_mapper(
-        format::TableColumnMapperOptions options) const {
-    return std::make_unique<format::TableColumnMapper>(std::move(options));
-}
-
 Status OrcReader::open(std::shared_ptr<format::FileScanRequest> request) {
     SCOPED_TIMER(_orc_profile.total_time);
     if (_state == nullptr || _state->reader == nullptr || _state->root_type == nullptr) {
@@ -1847,12 +1865,7 @@ Status OrcReader::open(std::shared_ptr<format::FileScanRequest> request) {
     RETURN_IF_ERROR(_apply_output_bindings(*_state->root_type, _request->output_bindings));
     _state->next_row_id = 0;
 
-    prepare_read_columns(*_request, _state->read_columns);
-    _state->orc_lazy_predicate_block.clear();
-    _string_dict_filter = std::make_unique<StringDictFilterImpl>(this);
-    _state->orc_lazy_read_enabled = _can_apply_orc_lazy_callback();
-
-    RETURN_IF_ERROR(_configure_row_reader_projection());
+    RETURN_IF_ERROR(_prepare_read_plan());
     RETURN_IF_ERROR(set_orc_reader_timezone(_state->timezone, &_state->row_reader_options));
     _state->row_reader_options.setEnableLazyDecoding(_state->orc_lazy_read_enabled ||
                                                      !_string_dict_filter->empty());
@@ -1899,8 +1912,39 @@ Status OrcReader::open(std::shared_ptr<format::FileScanRequest> request) {
     return Status::OK();
 }
 
+Status OrcReader::_prepare_read_plan() {
+    RETURN_IF_ERROR(prepare_read_columns(*_request, _state->read_columns));
+    _state->orc_lazy_predicate_block.clear();
+    _string_dict_filter = std::make_unique<StringDictFilterImpl>(this);
+    _state->orc_lazy_read_enabled = _can_apply_orc_lazy_callback();
+
+    RETURN_IF_ERROR(_configure_row_reader_projection());
+    // Direct callers may reserve unused slots. Decode and dictionary buffers are indexed
+    // by block position, so their width can exceed the number of requested columns.
+    _state->read_types.assign(_request->block_column_count(), nullptr);
+    for (const auto id : _state->read_columns) {
+        if (is_virtual_column(id)) {
+            continue;
+        }
+        const auto position = _request->local_positions.at(id).value();
+        if (position >= _state->read_types.size()) {
+            return Status::InvalidArgument("ORC scan local position {} is out of range {}",
+                                           position, _state->read_types.size());
+        }
+        const auto* type = _state->root_type->getSubtype(id.value());
+        RETURN_IF_CATCH_EXCEPTION(_state->read_types[position] = _convert_to_doris_type(
+                                          *type, find_request_projection(*_request, id)));
+    }
+    return Status::OK();
+}
+
 bool OrcReader::_can_apply_orc_lazy_callback() const {
     if (!_state->enable_lazy_materialization) {
+        return false;
+    }
+    // The lazy callback constructs a dense predicate block. Preserve caller-owned gaps
+    // by decoding directly into the supplied block for sparse requests.
+    if (_request->block_column_count() != _request->local_positions.size()) {
         return false;
     }
     if (!_filter_has_row_level_predicates() || _request->predicate_columns.empty() ||
@@ -1935,19 +1979,50 @@ bool OrcReader::_can_apply_orc_lazy_callback() const {
     return _can_filter_with_decoded_columns(decoded_columns);
 }
 
+static void configure_whole_orc_columns(const ::orc::Type& root,
+                                        const std::vector<format::LocalColumnId>& columns,
+                                        const std::vector<format::LocalColumnIndex>& filters,
+                                        bool lazy, ::orc::RowReaderOptions* options) {
+    std::list<uint64_t> include_columns;
+    for (const auto file_column_id : columns) {
+        if (is_virtual_column(file_column_id)) {
+            continue;
+        }
+        include_columns.push_back(static_cast<uint64_t>(file_column_id.value()));
+    }
+    options->include(include_columns);
+    if (lazy) {
+        std::list<std::string> filter_columns;
+        for (const auto& projection : filters) {
+            if (is_row_position_column(projection.column_id())) {
+                continue;
+            }
+            DORIS_CHECK(!is_virtual_column(projection.column_id()));
+            // ORC RowReader lazy filter uses column names (or type ids) to mark leaders.
+            // Passing field indexes does not activate the callback in this ORC build.
+            filter_columns.push_back(root.getFieldName(projection.column_id().value()));
+        }
+        if (filter_columns.empty()) {
+            DORIS_CHECK(!include_columns.empty());
+            filter_columns.push_back(root.getFieldName(include_columns.front()));
+        }
+        options->filter(filter_columns);
+    }
+}
+
 Status OrcReader::_configure_row_reader_projection() {
     const auto num_fields = static_cast<int32_t>(_state->root_type->getSubtypeCount());
     bool has_complex_projection = false;
     for (const auto file_column_id : _state->read_columns) {
         if (is_virtual_column(file_column_id)) {
-            DORIS_CHECK(_request->local_positions.contains(file_column_id));
             continue;
         }
-        DORIS_CHECK(file_column_id.is_valid() && file_column_id.value() < num_fields);
-        DORIS_CHECK(_request->local_positions.contains(file_column_id));
+        if (!file_column_id.is_valid() || file_column_id.value() >= num_fields) {
+            return Status::InvalidArgument("Invalid ORC column {}", file_column_id.value());
+        }
         const auto* projection = find_request_projection(*_request, file_column_id);
         DORIS_CHECK(projection != nullptr);
-        has_complex_projection = has_complex_projection || has_pruned_projection(*projection);
+        has_complex_projection = has_complex_projection || !projection->is_full();
     }
     _state->timestamp_plan.configure(*_state->root_type, _state->read_columns,
                                      _state->timezone_obj);
@@ -1965,32 +2040,8 @@ Status OrcReader::_configure_row_reader_projection() {
         }
     }
     if (!has_complex_projection) {
-        std::list<uint64_t> include_columns;
-        for (const auto file_column_id : _state->read_columns) {
-            if (is_virtual_column(file_column_id)) {
-                continue;
-            }
-            include_columns.push_back(static_cast<uint64_t>(file_column_id.value()));
-        }
-        _state->row_reader_options.include(include_columns);
-        if (_state->orc_lazy_read_enabled) {
-            std::list<std::string> filter_columns;
-            for (const auto& projection : filter_projections) {
-                if (is_row_position_column(projection.column_id())) {
-                    continue;
-                }
-                DORIS_CHECK(!is_virtual_column(projection.column_id()));
-                // ORC RowReader lazy filter uses column names (or type ids) to mark leaders.
-                // Passing field indexes does not activate the callback in this ORC build.
-                filter_columns.push_back(
-                        _state->root_type->getFieldName(projection.column_id().value()));
-            }
-            if (filter_columns.empty()) {
-                DORIS_CHECK(!include_columns.empty());
-                filter_columns.push_back(_state->root_type->getFieldName(include_columns.front()));
-            }
-            _state->row_reader_options.filter(filter_columns);
-        }
+        configure_whole_orc_columns(*_state->root_type, _state->read_columns, filter_projections,
+                                    _state->orc_lazy_read_enabled, &_state->row_reader_options);
         return Status::OK();
     }
 
@@ -2005,10 +2056,6 @@ Status OrcReader::_configure_row_reader_projection() {
         DORIS_CHECK(type != nullptr);
         const auto* projection = find_request_projection(*_request, file_column_id);
         DORIS_CHECK(projection != nullptr);
-        if (!has_pruned_projection(*projection)) {
-            collect_type_and_descendant_ids(*type, &include_type_ids);
-            continue;
-        }
         RETURN_IF_ERROR(collect_projected_type_ids(*type, *projection, &include_type_ids));
     }
     std::list<uint64_t> include_type_id_list(include_type_ids.begin(), include_type_ids.end());
@@ -2053,7 +2100,7 @@ Status OrcReader::_init_search_argument_from_local_filters() {
             const auto* projection = find_request_projection(*_request, column_id);
             DORIS_CHECK(projection != nullptr);
             std::set<uint64_t> projected_ids;
-            const bool partial = has_pruned_projection(*projection);
+            const bool partial = !projection->is_full();
             if (partial) {
                 // Match includeTypes exactly: an unread DATE sibling cannot raise a conversion
                 // error and must not disable pruning for the projected columns.
@@ -2692,6 +2739,10 @@ Status OrcReader::_init_lazy_predicate_block() {
                                            position);
         }
         const auto file_column_id = *position_to_column[position];
+        if (_request->is_unused_count_star_placeholder(file_column_id)) {
+            filter_block.insert({std::make_shared<DataTypeUInt8>(), ""});
+            continue;
+        }
         if (is_row_position_column(file_column_id)) {
             auto field = row_position_column_definition();
             filter_block.insert({field.type->create_column(), field.type, field.name});
@@ -2702,15 +2753,7 @@ Status OrcReader::_init_lazy_predicate_block() {
             filter_block.insert({field.type->create_column(), field.type, field.name});
             continue;
         }
-        const auto batch_index_it = _state->column_to_selected_batch_index.find(file_column_id);
-        DORIS_CHECK(batch_index_it != _state->column_to_selected_batch_index.end());
-        const auto* selected_type = _state->selected_type->getSubtype(batch_index_it->second);
-        DORIS_CHECK(selected_type != nullptr);
-        auto column_type = _convert_to_doris_type(*selected_type);
-        if (column_type == nullptr) {
-            return Status::NotSupported("ORC type {} is not supported by new ORC reader",
-                                        static_cast<int>(selected_type->getKind()));
-        }
+        const auto& column_type = _state->read_types[position];
         filter_block.insert({column_type->create_column(), column_type,
                              _state->root_type->getFieldName(file_column_id.value())});
     }
@@ -2808,12 +2851,12 @@ Status OrcReader::_materialize_dictionary_selection(const ::orc::StructVectorBat
 }
 
 Status OrcReader::_decode_column(const ::orc::Type& file_type, const ::orc::Type& selected_type,
-                                 const ::orc::ColumnVectorBatch& batch, MutableColumnPtr& column,
+                                 const ::orc::ColumnVectorBatch& batch,
+                                 const DataTypePtr& column_type, MutableColumnPtr& column,
                                  size_t rows, const std::vector<size_t>* selected_rows) const {
     DBUG_EXECUTE_IF("OrcReader::_decode_column", DBUG_RUN_CALLBACK());
     DORIS_CHECK(file_type.getKind() == selected_type.getKind());
     DORIS_CHECK(column->is_nullable());
-    const auto column_type = _convert_to_doris_type(selected_type);
     OrcDecodedColumnView view;
     view.file_type = &file_type;
     view.selected_type = &selected_type;
@@ -2822,7 +2865,7 @@ Status OrcReader::_decode_column(const ::orc::Type& file_type, const ::orc::Type
     view.selected_rows = selected_rows;
     view.timestamp_context = &_state->timestamp_plan.decode_context();
     view.enable_mapping_timestamp_tz = _enable_mapping_timestamp_tz;
-    return column_type->get_serde()->read_column_from_orc(*column, view);
+    return orc_serde_utils::read_orc_column(column_type->get_serde(), column, view);
 }
 
 Status OrcReader::get_block(Block* file_block, size_t* rows, bool* eof) {
@@ -3043,7 +3086,7 @@ Status OrcReader::get_aggregate_result(const format::FileAggregateRequest& reque
             return Status::NotSupported("ORC COUNT pushdown only supports one count column");
         }
         const auto& count_projection = request.columns[0].projection;
-        if (!count_projection.project_all_children || !count_projection.children.empty()) {
+        if (!count_projection.is_full() || !count_projection.children.empty()) {
             return Status::NotSupported(
                     "ORC COUNT pushdown only supports top-level column projection");
         }
@@ -3241,8 +3284,9 @@ Status OrcReader::_decode_column_into_block(const ::orc::StructVectorBatch& stru
     const auto* selected_type = _state->selected_type->getSubtype(selected_batch_idx);
     DORIS_CHECK(selected_type != nullptr);
     auto column = file_block->get_by_position(block_position.value()).column->assert_mutable();
-    auto status = _decode_column(*type, *selected_type, *struct_batch.fields[selected_batch_idx],
-                                 column, rows, selected_rows);
+    auto status =
+            _decode_column(*type, *selected_type, *struct_batch.fields[selected_batch_idx],
+                           _state->read_types[block_position.value()], column, rows, selected_rows);
     if (!status.ok()) {
         // The decoders work on a bare value buffer and cannot name the column themselves; without
         // this the user only learns that some DATE/TIMESTAMP in some file is unrepresentable.
@@ -3265,7 +3309,11 @@ Status OrcReader::_decode_columns(const ::orc::StructVectorBatch& struct_batch,
         if (!decoded_columns->insert(file_column_id).second) {
             continue;
         }
-        if (is_row_position_column(file_column_id)) {
+        if (_request->is_unused_count_star_placeholder(file_column_id)) {
+            const auto position = _request->local_positions.at(file_column_id).value();
+            file_block->get_by_position(position).column->assert_mutable()->insert_many_defaults(
+                    selected_rows == nullptr ? rows : selected_rows->size());
+        } else if (is_row_position_column(file_column_id)) {
             _fill_row_position_column(file_block, rows, selected_rows);
         } else if (is_global_rowid_column(file_column_id)) {
             RETURN_IF_ERROR(_fill_global_rowid_column(file_block, rows, selected_rows));

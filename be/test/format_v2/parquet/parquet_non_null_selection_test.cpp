@@ -68,6 +68,7 @@ TEST(ParquetNonNullSelectionTest, PreservesRangesAcrossBitmapBoundaries) {
             {.first = 95, .count = 4},
     };
     ColumnSelectVector selection;
+    ParquetSelection result;
     for (const auto& expected :
          {sparse, std::vector<ParquetSelectionRange> {{.first = 0, .count = rows}},
           std::vector<ParquetSelectionRange> {}}) {
@@ -91,7 +92,7 @@ TEST(ParquetNonNullSelectionTest, PreservesRangesAcrossBitmapBoundaries) {
             FilterMap filter;
             ASSERT_TRUE(filter.init(filter_bytes.data(), filter_bytes.size(), false).ok());
             ASSERT_TRUE(selection.init(runs, rows, nullptr, &filter, 2, skipped_indices).ok());
-            const auto result = selection.consume_filtered_non_null_selection();
+            selection.consume_filtered_non_null_selection(result);
             EXPECT_EQ(result.total_values, rows);
             EXPECT_EQ(result.selected_values, expected_count);
             ASSERT_EQ(result.ranges.size(), expected.size());
@@ -107,6 +108,8 @@ TEST(ParquetNonNullSelectionTest, PreservesRangesAcrossBitmapBoundaries) {
 
 TEST(ParquetNonNullSelectionTest, MatchesScalarReferenceForPartialBlocks) {
     constexpr uint16_t batch_sizes[] = {0, 1, 31, 32, 33, 63, 64, 65, 257};
+    // Exercise the helper with the same output across empty, dense and fragmented batches.
+    ParquetSelection actual;
     for (const uint16_t rows : batch_sizes) {
         for (size_t phase = 0; phase < 32; ++phase) {
             SCOPED_TRACE(::testing::Message() << "rows=" << rows << " phase=" << phase);
@@ -124,7 +127,7 @@ TEST(ParquetNonNullSelectionTest, MatchesScalarReferenceForPartialBlocks) {
             const std::vector<uint16_t> runs {rows};
             ColumnSelectVector selection;
             ASSERT_TRUE(selection.init(runs, rows, nullptr, &filter, 2).ok());
-            const auto actual = selection.consume_filtered_non_null_selection();
+            selection.consume_filtered_non_null_selection(actual);
             EXPECT_EQ(actual.total_values, rows);
             EXPECT_EQ(actual.selected_values, expected.size());
             std::vector<size_t> selected;
