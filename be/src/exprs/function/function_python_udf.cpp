@@ -32,7 +32,6 @@
 #include "format/arrow/arrow_block_convertor.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
-#include "runtime/user_function_cache.h"
 #include "udf/python/python_server.h"
 #include "udf/python/python_udf_client.h"
 #include "udf/python/python_udf_meta.h"
@@ -46,61 +45,28 @@ PythonFunctionCall::PythonFunctionCall(const TFunction& fn, const DataTypes& arg
 
 Status PythonFunctionCall::open(FunctionContext* context,
                                 FunctionContext::FunctionStateScope scope) {
-    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
-        LOG(INFO) << "Open python UDF fragment local";
+    // Global prepare also calls THREAD_LOCAL open; create the client on first execution
+    // so package installation cannot stall fragment preparation.
+    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL ||
+        !_fn.python_packages.empty()) {
         return Status::OK();
     }
+    return _create_python_udf_client(context);
+}
 
+Status PythonFunctionCall::_create_python_udf_client(FunctionContext* context) const {
     PythonVersion version;
     PythonUDFMeta func_meta;
-    func_meta.id = _fn.id;
-    func_meta.pool_size = _fn.__isset.pool_size ? _fn.pool_size : 3;
-    func_meta.auto_suspend = _fn.__isset.auto_suspend ? _fn.auto_suspend
-                                                      : PythonUDFMeta::DEFAULT_AUTO_SUSPEND_SECONDS;
-    func_meta.name = _fn.name.function_name;
-    func_meta.symbol = _fn.scalar_fn.symbol;
-    if (!_fn.function_code.empty()) {
-        func_meta.type = PythonUDFLoadType::INLINE;
-        func_meta.location = "inline";
-        func_meta.inline_code = _fn.function_code;
-    } else if (!_fn.hdfs_location.empty()) {
-        func_meta.type = PythonUDFLoadType::MODULE;
-        func_meta.location = _fn.hdfs_location;
-        func_meta.checksum = _fn.checksum;
-    } else {
-        func_meta.type = PythonUDFLoadType::UNKNOWN;
-        func_meta.location = "unknown";
-    }
-
-    func_meta.input_types = _argument_types;
-    func_meta.return_type = _return_type;
-    func_meta.client_type = PythonClientType::UDF;
-    func_meta.datetime_naive = PythonUDFMeta::uses_naive_datetime(_fn);
-    func_meta.timezone = context->state()->timezone();
-
-    if (_fn.__isset.runtime_version && !_fn.runtime_version.empty()) {
-        RETURN_IF_ERROR(
-                PythonVersionManager::instance().get_version(_fn.runtime_version, &version));
-    } else {
-        return Status::InvalidArgument("Python UDF runtime version is not set");
-    }
-
-    func_meta.runtime_version = version.full_version;
-    RETURN_IF_ERROR(func_meta.check());
-    func_meta.always_nullable = _return_type->is_nullable();
+    RETURN_IF_ERROR(PythonUDFMeta::from_thrift(_fn, PythonClientType::UDF, _argument_types,
+                                               _return_type, context->state()->timezone(),
+                                               &func_meta, &version));
     LOG(INFO) << fmt::format("runtime_version: {}, func_meta: {}", version.to_string(),
                              func_meta.to_string());
 
-    std::shared_ptr<UserFunctionCacheEntry> package_cache_entry;
-    if (func_meta.type == PythonUDFLoadType::MODULE) {
-        RETURN_IF_ERROR(UserFunctionCache::instance()->get_pypath(
-                func_meta.id, func_meta.location, func_meta.checksum, &func_meta.location,
-                &package_cache_entry));
-    }
-
     PythonUDFClientPtr client = nullptr;
-    RETURN_IF_ERROR(PythonServerManager::instance().get_client(func_meta, version, &client, nullptr,
-                                                               std::move(package_cache_entry)));
+    RETURN_IF_ERROR(PythonServerManager::instance().get_client(
+            func_meta, version, &client, nullptr, nullptr,
+            [context] { return context->state()->is_cancelled(); }));
 
     if (!client) {
         return Status::InternalError("Python UDF client is null");
@@ -118,8 +84,9 @@ Status PythonFunctionCall::execute_impl(FunctionContext* context, Block& block,
     auto client = reinterpret_cast<PythonUDFClient*>(
             context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
     if (!client) {
-        LOG(WARNING) << "Python UDF client is null";
-        return Status::InternalError("Python UDF client is null");
+        RETURN_IF_ERROR(_create_python_udf_client(context));
+        client = reinterpret_cast<PythonUDFClient*>(
+                context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
     }
 
     int64_t input_rows = num_rows;
@@ -180,14 +147,17 @@ Status PythonFunctionCall::execute_impl(FunctionContext* context, Block& block,
 
 Status PythonFunctionCall::close(FunctionContext* context,
                                  FunctionContext::FunctionStateScope scope) {
-    auto client = reinterpret_cast<PythonUDFClient*>(
-            context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
-    if (!client) {
-        LOG(WARNING) << "Python UDF client is null";
-        return Status::InternalError("Python UDF client is null");
+    if (scope != FunctionContext::FunctionStateScope::THREAD_LOCAL) {
+        return Status::OK();
     }
-    RETURN_IF_ERROR(client->close());
-    return Status::OK();
+    auto client = reinterpret_cast<PythonUDFClient*>(context->get_function_state(scope));
+    // Empty inputs and preparation-only contexts may never have executed the function.
+    if (!client) {
+        return Status::OK();
+    }
+    Status st = client->close();
+    context->set_function_state(scope, nullptr);
+    return st;
 }
 
 } // namespace doris

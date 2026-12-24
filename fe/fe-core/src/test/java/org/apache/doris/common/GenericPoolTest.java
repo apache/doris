@@ -28,6 +28,8 @@ import org.apache.doris.thrift.TDictionaryStatusList;
 import org.apache.doris.thrift.TDiskTrashInfo;
 import org.apache.doris.thrift.TGetRealtimeExecStatusRequest;
 import org.apache.doris.thrift.TGetRealtimeExecStatusResponse;
+import org.apache.doris.thrift.TGetSpecificPythonPackageVersionsRequest;
+import org.apache.doris.thrift.TGetSpecificPythonPackageVersionsResponse;
 import org.apache.doris.thrift.TGetTopNHotPartitionsRequest;
 import org.apache.doris.thrift.TGetTopNHotPartitionsResponse;
 import org.apache.doris.thrift.TIngestBinlogRequest;
@@ -232,6 +234,12 @@ public class GenericPoolTest {
         @Override
         public List<TPythonEnvInfo> getPythonEnvs() throws TException {
             return null;
+        }
+
+        @Override
+        public TGetSpecificPythonPackageVersionsResponse getSpecificPythonPackageVersions(
+                TGetSpecificPythonPackageVersionsRequest request) throws TException {
+            throw new TException("Python package resolution is not configured for this mock backend");
         }
 
         @Override

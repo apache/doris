@@ -231,6 +231,55 @@ TEST_F(PythonEnvTest, ScanFromVenvRootPathCreatesAndValidatesEnvironment) {
 // PythonEnvScanner tests
 // ============================================================================
 
+TEST(PythonRuntimeVersionTest, ExactDuplicateKeepsFirstMatch) {
+    CondaEnvScanner scanner("");
+    scanner._envs.emplace_back("first", PythonVersion("3.11.17", "/first", "/first/python"));
+    scanner._envs.emplace_back("second", PythonVersion("3.11.17", "/second", "/second/python"));
+    PythonVersion version;
+    ASSERT_TRUE(scanner.get_version("3.11.17", &version).ok());
+    EXPECT_EQ(version.base_path, "/first");
+    EXPECT_FALSE(scanner.get_version("3.11", &version).ok());
+}
+
+TEST(PythonRuntimeVersionTest, UniqueMinorVersion) {
+    CondaEnvScanner scanner("");
+    scanner._envs.emplace_back("python3.11.17", PythonVersion("3.11.17", "/opt/python3.11.17",
+                                                              "/opt/python3.11.17/bin/python"));
+    scanner._envs.emplace_back("python3.12.11", PythonVersion("3.12.11", "/opt/python3.12.11",
+                                                              "/opt/python3.12.11/bin/python"));
+
+    PythonVersion version;
+    ASSERT_TRUE(scanner.get_version("3.11", &version).ok());
+    EXPECT_EQ(version.full_version, "3.11.17");
+    EXPECT_EQ(version.executable_path, "/opt/python3.11.17/bin/python");
+    ASSERT_TRUE(scanner.get_version(" 3.12 ", &version).ok());
+    EXPECT_EQ(version.full_version, "3.12.11");
+    EXPECT_FALSE(scanner.get_version("3.1", &version).ok());
+    EXPECT_FALSE(scanner.get_version("3", &version).ok());
+    EXPECT_FALSE(scanner.get_version("3.11.10", &version).ok());
+}
+
+TEST(PythonRuntimeVersionTest, AmbiguousMinorVersion) {
+    CondaEnvScanner scanner("");
+    scanner._envs.emplace_back("python3.11.10", PythonVersion("3.11.10", "/opt/python3.11.10",
+                                                              "/opt/python3.11.10/bin/python"));
+    scanner._envs.emplace_back("python3.11.17", PythonVersion("3.11.17", "/opt/python3.11.17",
+                                                              "/opt/python3.11.17/bin/python"));
+
+    PythonVersion version;
+    const auto status = scanner.get_version("3.11", &version);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("Ambiguous Python runtime version"), std::string::npos);
+    EXPECT_NE(status.to_string().find("3.11.10"), std::string::npos);
+    EXPECT_NE(status.to_string().find("3.11.17"), std::string::npos);
+    EXPECT_TRUE(version.full_version.empty());
+
+    ASSERT_TRUE(scanner.get_version("3.11.10", &version).ok());
+    EXPECT_EQ(version.executable_path, "/opt/python3.11.10/bin/python");
+    ASSERT_TRUE(scanner.get_version("3.11.17", &version).ok());
+    EXPECT_EQ(version.executable_path, "/opt/python3.11.17/bin/python");
+}
+
 TEST_F(PythonEnvTest, PythonEnvScannerGetVersionsEmpty) {
     CondaEnvScanner scanner(test_dir_);
     std::vector<PythonVersion> versions;
@@ -585,7 +634,9 @@ TEST_F(PythonEnvTest, PythonVersionManagerInitCondaSuccess) {
 
 TEST_F(PythonEnvTest, ListInstalledPackagesKeepsPathLiteral) {
     const auto version = create_fake_python_version_for_pip_list(
-            test_dir_ + "/python 'path' $(printf injected)", "printf '[]'\n", "3.11.9");
+            test_dir_ + "/python 'path' $(printf injected)",
+            "case \"$*\" in *--disable-pip-version-check*) printf '[]' ;; *) exit 1 ;; esac\n",
+            "3.11.9");
     std::vector<std::pair<std::string, std::string>> packages;
     const auto status = list_installed_packages(version, &packages);
     ASSERT_TRUE(status.ok()) << status;

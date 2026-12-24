@@ -294,6 +294,9 @@ public class ShowFunctionsCommand extends ShowCommand {
             properties.put("RUNTIME_VERSION", function.getRuntimeVersion());
         }
         if (function.getBinaryType() == Function.BinaryType.PYTHON_UDF) {
+            if (!function.getPythonPackages().isEmpty()) {
+                properties.put("PACKAGE", function.formatPythonPackagesJson());
+            }
             properties.put("POOL_SIZE", String.valueOf(function.getPoolSize()));
             properties.put("AUTO_SUSPEND", String.valueOf(function.getAutoSuspend()));
         }

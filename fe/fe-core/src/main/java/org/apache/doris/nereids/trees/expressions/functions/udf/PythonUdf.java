@@ -62,6 +62,7 @@ public class PythonUdf extends ScalarFunction implements ExplicitlyCastableSigna
     private final long expirationTime;
     private final int poolSize;
     private final long autoSuspend;
+    private final List<String> resolvedPythonPackages;
     private final String runtimeVersion;
     private final String functionCode;
 
@@ -73,7 +74,8 @@ public class PythonUdf extends ScalarFunction implements ExplicitlyCastableSigna
                      NullableMode nullableMode, FunctionVolatility volatility, VolatileIdentity volatileIdentity,
                      String objectFile, String symbol, String prepareFn, String closeFn,
                      String checkSum, boolean isStaticLoad, long expirationTime,
-                     String runtimeVersion, String functionCode, int poolSize, long autoSuspend, Expression... args) {
+                     String runtimeVersion, String functionCode, int poolSize, long autoSuspend,
+                     List<String> resolvedPythonPackages, Expression... args) {
         super(name, args);
         this.dbName = dbName;
         this.functionId = functionId;
@@ -91,6 +93,7 @@ public class PythonUdf extends ScalarFunction implements ExplicitlyCastableSigna
         this.expirationTime = expirationTime;
         this.poolSize = poolSize;
         this.autoSuspend = autoSuspend;
+        this.resolvedPythonPackages = ImmutableList.copyOf(resolvedPythonPackages);
         this.runtimeVersion = runtimeVersion;
         this.functionCode = functionCode;
     }
@@ -134,7 +137,8 @@ public class PythonUdf extends ScalarFunction implements ExplicitlyCastableSigna
         return new PythonUdf(getName(), functionId, dbName, binaryType, signature, nullableMode,
             volatility, volatileIdentity,
             objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad, expirationTime,
-            runtimeVersion, functionCode, poolSize, autoSuspend, children.toArray(new Expression[0]));
+            runtimeVersion, functionCode, poolSize, autoSuspend, resolvedPythonPackages,
+            children.toArray(new Expression[0]));
     }
 
     @Override
@@ -148,7 +152,8 @@ public class PythonUdf extends ScalarFunction implements ExplicitlyCastableSigna
         return new PythonUdf(getName(), functionId, dbName, binaryType, signature, nullableMode,
             volatility, volatileIdentity.withIgnoreUniqueId(ignoreUniqueId),
             objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad, expirationTime,
-            runtimeVersion, functionCode, poolSize, autoSuspend, children.toArray(new Expression[0]));
+            runtimeVersion, functionCode, poolSize, autoSuspend, resolvedPythonPackages,
+            children.toArray(new Expression[0]));
     }
 
     /** Return a copy with a new per-call identity when this UDF is VOLATILE. */
@@ -160,7 +165,8 @@ public class PythonUdf extends ScalarFunction implements ExplicitlyCastableSigna
         return new PythonUdf(getName(), functionId, dbName, binaryType, signature, nullableMode,
             volatility, VolatileIdentity.newVolatileIdentity(),
             objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad, expirationTime,
-            runtimeVersion, functionCode, poolSize, autoSuspend, children.toArray(new Expression[0]));
+            runtimeVersion, functionCode, poolSize, autoSuspend, resolvedPythonPackages,
+            children.toArray(new Expression[0]));
     }
 
     @Override
@@ -205,7 +211,7 @@ public class PythonUdf extends ScalarFunction implements ExplicitlyCastableSigna
                 scalar.getChecksum(), scalar.isStaticLoad(), scalar.getExpirationTime(),
                 scalar.getRuntimeVersion(),
                 scalar.getFunctionCode(), scalar.getPoolSize(), scalar.getAutoSuspend(),
-                arguments);
+                scalar.getResolvedPythonPackages(), arguments);
 
         PythonUdfBuilder builder = new PythonUdfBuilder(udf);
         Env.getCurrentEnv().getFunctionRegistry().addUdf(dbName, fnName, builder);
@@ -238,12 +244,17 @@ public class PythonUdf extends ScalarFunction implements ExplicitlyCastableSigna
             expr.setRuntimeVersion(runtimeVersion);
             expr.setPoolSize(poolSize);
             expr.setAutoSuspend(autoSuspend);
+            expr.setResolvedPythonPackages(resolvedPythonPackages);
             expr.setFunctionCode(functionCode);
             expr.setVolatility(volatility);
             return expr;
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e.getCause());
         }
+    }
+
+    public boolean hasPackages() {
+        return !resolvedPythonPackages.isEmpty();
     }
 
     @Override

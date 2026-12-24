@@ -30,7 +30,7 @@ namespace doris {
 class PythonFunctionRuntime;
 
 class RuntimeState;
-struct UserFunctionCacheEntry;
+class QueryContext;
 
 /**
  * Aggregate state data for Python UDAF
@@ -180,6 +180,7 @@ private:
     PythonUDFMeta _func_meta;
     PythonVersion _python_version;
     cctz::time_zone _timezone_obj;
+    QueryContext* _query_ctx = nullptr;
     std::shared_ptr<PythonFunctionRuntime> _runtime;
     // Arrow Flight schema: [argument_types..., places: int64, binary_data: binary]
     // Used for all UDAF RPC operations

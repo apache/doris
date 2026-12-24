@@ -68,6 +68,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
     private final long expirationTime;
     private final int poolSize;
     private final long autoSuspend;
+    private final List<String> resolvedPythonPackages;
     private final String runtimeVersion;
     private final String functionCode;
 
@@ -82,7 +83,8 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
                       String initFn, String updateFn, String mergeFn,
                       String serializeFn, String finalizeFn, String getValueFn, String removeFn,
                       boolean isDistinct, String checkSum, boolean isStaticLoad, long expirationTime,
-                      String runtimeVersion, String functionCode, int poolSize, long autoSuspend, Expression... args) {
+                      String runtimeVersion, String functionCode, int poolSize, long autoSuspend,
+                      List<String> resolvedPythonPackages, Expression... args) {
         super(name, isDistinct, args);
         this.dbName = dbName;
         this.functionId = functionId;
@@ -106,6 +108,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
         this.expirationTime = expirationTime;
         this.poolSize = poolSize;
         this.autoSuspend = autoSuspend;
+        this.resolvedPythonPackages = ImmutableList.copyOf(resolvedPythonPackages);
         this.runtimeVersion = runtimeVersion;
         this.functionCode = functionCode;
     }
@@ -150,7 +153,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
                 volatility, volatileIdentity, objectFile, symbol, initFn, updateFn, mergeFn, serializeFn, finalizeFn,
                 getValueFn, removeFn,
                 isDistinct, checkSum, isStaticLoad, expirationTime, runtimeVersion, functionCode, poolSize, autoSuspend,
-                children.toArray(new Expression[0]));
+                resolvedPythonPackages, children.toArray(new Expression[0]));
     }
 
     @Override
@@ -165,7 +168,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
                 volatility, volatileIdentity.withIgnoreUniqueId(ignoreUniqueId),
                 objectFile, symbol, initFn, updateFn, mergeFn, serializeFn, finalizeFn, getValueFn, removeFn,
                 distinct, checkSum, isStaticLoad, expirationTime, runtimeVersion, functionCode, poolSize, autoSuspend,
-                children.toArray(new Expression[0]));
+                resolvedPythonPackages, children.toArray(new Expression[0]));
     }
 
     @Override
@@ -177,7 +180,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
                 volatility, VolatileIdentity.newVolatileIdentity(),
                 objectFile, symbol, initFn, updateFn, mergeFn, serializeFn, finalizeFn, getValueFn, removeFn,
                 distinct, checkSum, isStaticLoad, expirationTime, runtimeVersion, functionCode, poolSize, autoSuspend,
-                children.toArray(new Expression[0]));
+                resolvedPythonPackages, children.toArray(new Expression[0]));
     }
 
     @Override
@@ -238,7 +241,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
                 aggregate.getExpirationTime(),
                 aggregate.getRuntimeVersion(),
                 aggregate.getFunctionCode(), aggregate.getPoolSize(), aggregate.getAutoSuspend(),
-                arguments);
+                aggregate.getResolvedPythonPackages(), arguments);
 
         PythonUdafBuilder builder = new PythonUdafBuilder(udaf);
         Env.getCurrentEnv().getFunctionRegistry().addUdf(dbName, fnName, builder);
@@ -277,6 +280,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
             expr.setRuntimeVersion(runtimeVersion);
             expr.setPoolSize(poolSize);
             expr.setAutoSuspend(autoSuspend);
+            expr.setResolvedPythonPackages(resolvedPythonPackages);
             expr.setFunctionCode(functionCode);
             expr.setVolatility(volatility);
             return expr;

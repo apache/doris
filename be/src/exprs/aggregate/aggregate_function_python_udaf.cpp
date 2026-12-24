@@ -34,8 +34,8 @@
 #include "format/arrow/arrow_block_convertor.h"
 #include "format/arrow/arrow_row_batch.h"
 #include "runtime/exec_env.h"
+#include "runtime/query_context.h"
 #include "runtime/runtime_state.h"
-#include "runtime/user_function_cache.h"
 #include "udf/python/python_env.h"
 #include "udf/python/python_server.h"
 #include "util/timezone_utils.h"
@@ -183,67 +183,17 @@ Status AggregatePythonUDAFData::get(IColumn& to, const DataTypePtr& result_type,
 }
 
 Status AggregatePythonUDAF::open(RuntimeState* state) {
-    // Build function metadata from TFunction
-    _func_meta.id = _fn.id;
-    _func_meta.pool_size = _fn.__isset.pool_size ? _fn.pool_size : 3;
-    _func_meta.auto_suspend = _fn.__isset.auto_suspend
-                                      ? _fn.auto_suspend
-                                      : PythonUDFMeta::DEFAULT_AUTO_SUSPEND_SECONDS;
-    _func_meta.name = _fn.name.function_name;
-
-    // For UDAF, symbol is in aggregate_fn
-    if (_fn.__isset.aggregate_fn && _fn.aggregate_fn.__isset.symbol) {
-        _func_meta.symbol = _fn.aggregate_fn.symbol;
-    } else {
-        return Status::InvalidArgument("Python UDAF symbol is not set");
-    }
-
-    // Determine load type (inline code or module)
-    if (!_fn.function_code.empty()) {
-        _func_meta.type = PythonUDFLoadType::INLINE;
-        _func_meta.location = "inline";
-        _func_meta.inline_code = _fn.function_code;
-    } else if (!_fn.hdfs_location.empty()) {
-        _func_meta.type = PythonUDFLoadType::MODULE;
-        _func_meta.location = _fn.hdfs_location;
-        _func_meta.checksum = _fn.checksum;
-    } else {
-        _func_meta.type = PythonUDFLoadType::UNKNOWN;
-        _func_meta.location = "unknown";
-    }
-
-    _func_meta.input_types = argument_types;
-    _func_meta.return_type = _return_type;
-    _func_meta.client_type = PythonClientType::UDAF;
-    _func_meta.datetime_naive = PythonUDFMeta::uses_naive_datetime(_fn);
-    _func_meta.timezone = state->timezone();
     _timezone_obj = state->timezone_obj();
-
-    // Get Python version
-    if (_fn.__isset.runtime_version && !_fn.runtime_version.empty()) {
-        RETURN_IF_ERROR(PythonVersionManager::instance().get_version(_fn.runtime_version,
-                                                                     &_python_version));
-    } else {
-        return Status::InvalidArgument("Python UDAF runtime version is not set");
-    }
-
-    _func_meta.runtime_version = _python_version.full_version;
-    RETURN_IF_ERROR(_func_meta.check());
-    _func_meta.always_nullable = _return_type->is_nullable();
+    RETURN_IF_ERROR(PythonUDFMeta::from_thrift(_fn, PythonClientType::UDAF, argument_types,
+                                               _return_type, state->timezone(), &_func_meta,
+                                               &_python_version));
 
     LOG(INFO) << fmt::format("Creating Python UDAF: {}, runtime_version: {}, func_meta: {}",
                              _fn.name.function_name, _python_version.to_string(),
                              _func_meta.to_string());
 
-    std::shared_ptr<UserFunctionCacheEntry> package_cache_entry;
-    if (_func_meta.type == PythonUDFLoadType::MODULE) {
-        RETURN_IF_ERROR(UserFunctionCache::instance()->get_pypath(
-                _func_meta.id, _func_meta.location, _func_meta.checksum, &_func_meta.location,
-                &package_cache_entry));
-    }
-
-    _runtime = DORIS_TRY(PythonServerManager::instance().get_runtime(
-            _func_meta, _python_version, std::move(package_cache_entry)));
+    _query_ctx = state->get_query_ctx();
+    _runtime = DORIS_TRY(PythonServerManager::instance().get_runtime(_func_meta, _python_version));
 
     return Status::OK();
 }
@@ -279,12 +229,12 @@ void AggregatePythonUDAF::create(AggregateDataPtr __restrict place) const {
     new (place) Data();
     DCHECK(reinterpret_cast<Data*>(place)) << "Place must not be null";
 
-    if (Status st = PythonServerManager::instance().get_client(_runtime, _func_meta,
-                                                               &data(place).client, _schema);
+    if (Status st = PythonServerManager::instance().get_client(
+                _runtime, _func_meta, &data(place).client, _schema,
+                [this] { return _query_ctx && _query_ctx->is_cancelled(); });
         UNLIKELY(!st.ok())) {
         this->data(place).~Data();
-        throw doris::Exception(ErrorCode::INTERNAL_ERROR, "Failed to get Python UDAF client: {}",
-                               st.to_string());
+        throw doris::Exception(st.prepend("Failed to get Python UDAF client: "));
     }
 
     // Initialize UDAF state in Python server

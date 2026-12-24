@@ -155,6 +155,8 @@ public class ShowFunctionsCommandTest extends TestWithFeService {
                 Type.INT, false, null, "evaluate", null, null);
         fn.setUDTFunction(true);
         fn.setRuntimeVersion("3.10.2");
+        fn.setPythonPackages(List.of("six>=1"));
+        fn.setResolvedPythonPackages(List.of("six==1.17.0"));
         fn.setPoolSize(2);
         fn.setAutoSuspend(60);
         fn.setVolatility(FunctionVolatility.VOLATILE);
@@ -162,6 +164,8 @@ public class ShowFunctionsCommandTest extends TestWithFeService {
         String properties = sf.buildPropertiesForTest(fn);
 
         Assertions.assertTrue(properties.contains("RUNTIME_VERSION=3.10.2"));
+        Assertions.assertTrue(properties.contains("PACKAGE=[\"six>=1\"]"));
+        Assertions.assertFalse(properties.contains("six=="));
         Assertions.assertTrue(properties.contains("POOL_SIZE=2"));
         Assertions.assertTrue(properties.contains("AUTO_SUSPEND=60"));
         Assertions.assertTrue(properties.contains("SYMBOL=evaluate"));

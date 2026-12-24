@@ -24,11 +24,11 @@
 #include <filesystem>
 #include <memory>
 #include <regex>
+#include <sstream>
 #include <vector>
 
 #include "agent/utils.h"
 #include "common/status.h"
-#include "udf/python/python_server.h"
 #include "util/string_util.h"
 
 namespace doris {
@@ -232,11 +232,30 @@ Status PythonEnvScanner::get_version(const std::string& runtime_version,
     }
     std::string_view runtime_version_view(runtime_version);
     runtime_version_view = trim(runtime_version_view);
+    const PythonVersion* matched_version = nullptr;
     for (const auto& env : _envs) {
         if (env.python_version.full_version == runtime_version_view) {
             *version = env.python_version;
             return Status::OK();
         }
+
+        // A minor version such as 3.11 must select exactly one installed environment.
+        const std::string_view full_version(env.python_version.full_version);
+        const auto dot = full_version.rfind('.');
+        if (dot != std::string_view::npos && full_version.substr(0, dot) == runtime_version_view) {
+            if (matched_version != nullptr) {
+                return Status::InvalidArgument(
+                        "Ambiguous Python runtime version '{}': matched versions [{}, {}]. "
+                        "Specify a full version.",
+                        runtime_version, matched_version->full_version, full_version);
+            }
+            matched_version = &env.python_version;
+        }
+    }
+
+    if (matched_version != nullptr) {
+        *version = *matched_version;
+        return Status::OK();
     }
     return Status::NotFound("not found runtime version: {}", runtime_version);
 }
@@ -342,10 +361,10 @@ Status list_installed_packages(const PythonVersion& version,
         return Status::InvalidArgument("Invalid python version: {}", version.to_string());
     }
 
-    // Run pip list --format=json to get installed packages
-    // Use the same path quoting as version discovery and environment creation.
-    std::string cmd = fmt::format("{} -m pip list --format=json 2>/dev/null",
-                                  AgentUtils::shell_quote(version.executable_path));
+    // Disable the pip upgrade check to keep the package listing independent of the index.
+    std::string cmd =
+            fmt::format("{} -m pip list --format=json --disable-pip-version-check 2>/dev/null",
+                        AgentUtils::shell_quote(version.executable_path));
     FILE* pipe = popen(cmd.c_str(), "r");
     if (!pipe) {
         return Status::InternalError("Failed to run pip list for python version: {}",

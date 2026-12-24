@@ -62,6 +62,7 @@ public class PythonUdtf extends TableGeneratingFunction implements ExplicitlyCas
     private final long expirationTime;
     private final int poolSize;
     private final long autoSuspend;
+    private final List<String> resolvedPythonPackages;
     private final String runtimeVersion;
     private final String functionCode;
 
@@ -74,7 +75,8 @@ public class PythonUdtf extends TableGeneratingFunction implements ExplicitlyCas
             String objectFile, String symbol,
             String prepareFn, String closeFn,
             String checkSum, boolean isStaticLoad, long expirationTime,
-            String runtimeVersion, String functionCode, int poolSize, long autoSuspend, Expression... args) {
+            String runtimeVersion, String functionCode, int poolSize, long autoSuspend,
+            List<String> resolvedPythonPackages, Expression... args) {
         super(name, args);
         this.dbName = dbName;
         this.functionId = functionId;
@@ -92,6 +94,7 @@ public class PythonUdtf extends TableGeneratingFunction implements ExplicitlyCas
         this.expirationTime = expirationTime;
         this.poolSize = poolSize;
         this.autoSuspend = autoSuspend;
+        this.resolvedPythonPackages = ImmutableList.copyOf(resolvedPythonPackages);
         this.runtimeVersion = runtimeVersion;
         this.functionCode = functionCode;
     }
@@ -105,7 +108,8 @@ public class PythonUdtf extends TableGeneratingFunction implements ExplicitlyCas
         return new PythonUdtf(getName(), functionId, dbName, binaryType, signature, nullableMode,
                 volatility, volatileIdentity, objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad,
                 expirationTime,
-                runtimeVersion, functionCode, poolSize, autoSuspend, children.toArray(new Expression[0]));
+                runtimeVersion, functionCode, poolSize, autoSuspend, resolvedPythonPackages,
+                children.toArray(new Expression[0]));
     }
 
     @Override
@@ -119,7 +123,8 @@ public class PythonUdtf extends TableGeneratingFunction implements ExplicitlyCas
         return new PythonUdtf(getName(), functionId, dbName, binaryType, signature, nullableMode,
                 volatility, volatileIdentity.withIgnoreUniqueId(ignoreUniqueId),
                 objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad, expirationTime,
-                runtimeVersion, functionCode, poolSize, autoSuspend, children.toArray(new Expression[0]));
+                runtimeVersion, functionCode, poolSize, autoSuspend, resolvedPythonPackages,
+                children.toArray(new Expression[0]));
     }
 
     @Override
@@ -130,7 +135,8 @@ public class PythonUdtf extends TableGeneratingFunction implements ExplicitlyCas
         return new PythonUdtf(getName(), functionId, dbName, binaryType, signature, nullableMode,
                 volatility, VolatileIdentity.newVolatileIdentity(),
                 objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad, expirationTime,
-                runtimeVersion, functionCode, poolSize, autoSuspend, children.toArray(new Expression[0]));
+                runtimeVersion, functionCode, poolSize, autoSuspend, resolvedPythonPackages,
+                children.toArray(new Expression[0]));
     }
 
     @Override
@@ -195,6 +201,7 @@ public class PythonUdtf extends TableGeneratingFunction implements ExplicitlyCas
             expr.setRuntimeVersion(runtimeVersion);
             expr.setPoolSize(poolSize);
             expr.setAutoSuspend(autoSuspend);
+            expr.setResolvedPythonPackages(resolvedPythonPackages);
             expr.setFunctionCode(functionCode);
             expr.setVolatility(volatility);
             return expr;
@@ -235,7 +242,7 @@ public class PythonUdtf extends TableGeneratingFunction implements ExplicitlyCas
                 scalar.getExpirationTime(),
                 scalar.getRuntimeVersion(),
                 scalar.getFunctionCode(), scalar.getPoolSize(), scalar.getAutoSuspend(),
-                arguments);
+                scalar.getResolvedPythonPackages(), arguments);
 
         PythonUdtfBuilder builder = new PythonUdtfBuilder(udtf);
         Env.getCurrentEnv().getFunctionRegistry().addUdf(dbName, fnName, builder);

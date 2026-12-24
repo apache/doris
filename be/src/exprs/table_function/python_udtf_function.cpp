@@ -41,7 +41,6 @@
 #include "format/arrow/arrow_utils.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
-#include "runtime/user_function_cache.h"
 #include "udf/python/python_env.h"
 #include "udf/python/python_server.h"
 #include "udf/python/python_udf_meta.h"
@@ -61,61 +60,20 @@ Status PythonUDTFFunction::open(RuntimeState* state) {
     _timezone = state->timezone();
     _timezone_obj = state->timezone_obj();
 
-    PythonUDFMeta python_udf_meta;
-    python_udf_meta.id = _t_fn.id;
-    python_udf_meta.pool_size = _t_fn.__isset.pool_size ? _t_fn.pool_size : 3;
-    python_udf_meta.auto_suspend = _t_fn.__isset.auto_suspend
-                                           ? _t_fn.auto_suspend
-                                           : PythonUDFMeta::DEFAULT_AUTO_SUSPEND_SECONDS;
-    python_udf_meta.name = _t_fn.name.function_name;
-    python_udf_meta.symbol = _t_fn.scalar_fn.symbol;
-
-    if (!_t_fn.function_code.empty()) {
-        python_udf_meta.type = PythonUDFLoadType::INLINE;
-        python_udf_meta.location = "inline";
-        python_udf_meta.inline_code = _t_fn.function_code;
-    } else if (!_t_fn.hdfs_location.empty()) {
-        python_udf_meta.type = PythonUDFLoadType::MODULE;
-        python_udf_meta.location = _t_fn.hdfs_location;
-        python_udf_meta.checksum = _t_fn.checksum;
-    } else {
-        python_udf_meta.type = PythonUDFLoadType::UNKNOWN;
-        python_udf_meta.location = "unknown";
-    }
-
-    python_udf_meta.client_type = PythonClientType::UDTF;
-    python_udf_meta.datetime_naive = PythonUDFMeta::uses_naive_datetime(_t_fn);
-    python_udf_meta.timezone = _timezone;
-
-    std::shared_ptr<UserFunctionCacheEntry> package_cache_entry;
-    if (python_udf_meta.type == PythonUDFLoadType::MODULE) {
-        RETURN_IF_ERROR(UserFunctionCache::instance()->get_pypath(
-                python_udf_meta.id, python_udf_meta.location, python_udf_meta.checksum,
-                &python_udf_meta.location, &package_cache_entry));
-    }
-
-    PythonVersion version;
-    if (_t_fn.__isset.runtime_version && !_t_fn.runtime_version.empty()) {
-        RETURN_IF_ERROR(
-                PythonVersionManager::instance().get_version(_t_fn.runtime_version, &version));
-        python_udf_meta.runtime_version = version.full_version;
-    } else {
-        return Status::InvalidArgument("Python UDTF runtime version is not set");
-    }
-
+    DataTypes input_types;
+    input_types.reserve(_t_fn.arg_types.size());
     for (const auto& arg_type : _t_fn.arg_types) {
-        DataTypePtr doris_type = DataTypeFactory::instance().create_data_type(arg_type);
-        python_udf_meta.input_types.push_back(doris_type);
+        input_types.push_back(DataTypeFactory::instance().create_data_type(arg_type));
     }
-
-    // For Python UDTF, FE passes the element type T (like Java UDTF)
-    // Use it directly as the UDF's return type for Python metadata
-    python_udf_meta.return_type = DataTypeFactory::instance().create_data_type(_t_fn.ret_type);
-    python_udf_meta.always_nullable = python_udf_meta.return_type->is_nullable();
-    RETURN_IF_ERROR(python_udf_meta.check());
+    DataTypePtr return_type = DataTypeFactory::instance().create_data_type(_t_fn.ret_type);
+    PythonVersion version;
+    PythonUDFMeta python_udf_meta;
+    RETURN_IF_ERROR(PythonUDFMeta::from_thrift(_t_fn, PythonClientType::UDTF, input_types,
+                                               return_type, _timezone, &python_udf_meta, &version));
 
     RETURN_IF_ERROR(PythonServerManager::instance().get_client(
-            python_udf_meta, version, &_udtf_client, nullptr, std::move(package_cache_entry)));
+            python_udf_meta, version, &_udtf_client, nullptr, nullptr,
+            [state] { return state->is_cancelled(); }));
 
     if (!_udtf_client) {
         return Status::InternalError("Failed to create Python UDTF client");

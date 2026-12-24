@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -34,6 +35,7 @@
 
 namespace doris {
 struct UserFunctionCacheEntry;
+class UserFunctionCache;
 class PythonUDFClient;
 class PythonUDAFClient;
 class PythonUDTFClient;
@@ -60,12 +62,18 @@ public:
     PythonFunctionRuntime(const PythonUDFMeta& meta, PythonVersion version,
                           std::shared_ptr<UserFunctionCacheEntry> package_cache_entry,
                           std::shared_ptr<ProcessQuota> quota);
+    ~PythonFunctionRuntime();
 
     int64_t function_id() const { return _function_id; }
     int32_t pool_size() const { return _pool_size; }
     int64_t auto_suspend() const { return _auto_suspend; }
+    bool has_packages() const { return _has_packages; }
     bool is_stopped() const;
+    bool is_active() const;
     bool is_empty() const;
+
+    // Load MODULE .zip code on demand after passing the manager's drop gate.
+    Status load_module_if_unloaded(const PythonUDFMeta& meta, UserFunctionCache* cache);
 
     // Acquire a usable worker: reuse idle, expand by 1 O(1) if quota available, or cold-start.
     Status acquire_process(ProcessPtr* process,
@@ -78,7 +86,8 @@ public:
     template <typename ClientType>
     Status create_client(const PythonUDFMeta& func_meta, std::shared_ptr<ClientType>* client,
                          const std::shared_ptr<arrow::Schema>& data_schema,
-                         const ColdStartSlotAcquirer& acquire_cold_start_slot);
+                         const ColdStartSlotAcquirer& acquire_cold_start_slot,
+                         const std::function<bool()>& cancel_checker = {});
 
     // Return idle summary for cross-pool LRU eviction without exposing ProcessPtr.
     EvictionCandidate get_eviction_info();
@@ -106,6 +115,9 @@ public:
     void stop_and_detach_for_shutdown();
 
 private:
+    Status _check_bindable_locked(bool already_bound) const;
+    Status _prepare_pip_packages(const PythonUDFMeta& meta,
+                                 const std::function<bool()>& cancel_checker);
     void _suspend_expired_processes_at(std::chrono::steady_clock::time_point now);
     void _shutdown_detached_process(ProcessPtr detached);
     void _shutdown_detached_processes(std::vector<ProcessPtr> detached);
@@ -122,14 +134,19 @@ private:
     const int64_t _function_id = 0;
     const int32_t _pool_size = 3;
     const int64_t _auto_suspend = PythonUDFMeta::DEFAULT_AUTO_SUSPEND_SECONDS;
+    const bool _has_packages = false;
 
-    std::shared_ptr<UserFunctionCacheEntry> _package_cache_entry;
     std::shared_ptr<ProcessQuota> _quota;
 
     mutable std::mutex _mutex;
     std::condition_variable _cv;
     std::vector<ProcessSlot> _processes;
     State _state = State::ACTIVE;
+    bool _dropped = false;
+    std::shared_ptr<UserFunctionCacheEntry> _package_cache_entry;
+    std::string _resolved_location;
+    bool _packages_ready = false;
+    std::string _package_dir;
     bool _is_creating = false;
     uint64_t _create_epoch = 0;
     Status _last_create_status;
@@ -138,7 +155,7 @@ private:
 
 class PythonServerManager {
 public:
-    PythonServerManager() : _quota(ProcessQuota::create()) {}
+    PythonServerManager();
 
     ~PythonServerManager() { shutdown(); }
 
@@ -152,17 +169,19 @@ public:
     Status get_client(const PythonUDFMeta& func_meta, const PythonVersion& version,
                       std::shared_ptr<T>* client,
                       const std::shared_ptr<arrow::Schema>& data_schema = nullptr,
-                      std::shared_ptr<UserFunctionCacheEntry> package_cache_entry = nullptr);
+                      std::shared_ptr<UserFunctionCacheEntry> package_cache_entry = nullptr,
+                      const std::function<bool()>& cancel_checker = {});
 
     template <typename T>
     Status get_client(const std::shared_ptr<PythonFunctionRuntime>& runtime,
                       const PythonUDFMeta& func_meta, std::shared_ptr<T>* client,
-                      const std::shared_ptr<arrow::Schema>& data_schema = nullptr);
+                      const std::shared_ptr<arrow::Schema>& data_schema = nullptr,
+                      const std::function<bool()>& cancel_checker = {});
 
-    // Look up or register a function's runtime after validating meta and pending-deletion status.
+    // Look up or register a function's runtime after validating meta and drop state.
     Result<std::shared_ptr<PythonFunctionRuntime>> get_runtime(
             const PythonUDFMeta& meta, const PythonVersion& version,
-            std::shared_ptr<UserFunctionCacheEntry> package_cache_entry);
+            std::shared_ptr<UserFunctionCacheEntry> package_cache_entry = nullptr);
 
     // Retire the function's pool. Existing queries retain their runtime until they close.
     void drop_function(int64_t function_id);
@@ -192,9 +211,13 @@ private:
     Result<ProcessPermit> _acquire_slot_for_cold_start(
             const PythonFunctionRuntime* requester, std::chrono::steady_clock::time_point deadline);
 
-    // function_id -> process_pool, plus weak references to dropped pools still serving active queries.
+    static constexpr size_t MAX_DROPPED_FUNCTIONS = 4096;
+
+    // function_id -> ACTIVE pool, and function_id -> DROPPED weak_ptr (blocking resurrection while
+    // retaining a weak reference for RSS accounting and shutdown draining).
     std::unordered_map<int64_t, std::shared_ptr<PythonFunctionRuntime>> _process_pools;
-    std::vector<std::weak_ptr<PythonFunctionRuntime>> _dropped_pools;
+    std::unordered_map<int64_t, std::weak_ptr<PythonFunctionRuntime>> _dropped_functions;
+    std::deque<int64_t> _dropped_order;
     std::shared_ptr<ProcessQuota> _quota;
     std::mutex _pools_mutex;
 
@@ -209,31 +232,40 @@ private:
 
 extern template Status PythonFunctionRuntime::create_client<PythonUDFClient>(
         const PythonUDFMeta&, std::shared_ptr<PythonUDFClient>*,
-        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&);
+        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&,
+        const std::function<bool()>&);
 extern template Status PythonFunctionRuntime::create_client<PythonUDAFClient>(
         const PythonUDFMeta&, std::shared_ptr<PythonUDAFClient>*,
-        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&);
+        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&,
+        const std::function<bool()>&);
 extern template Status PythonFunctionRuntime::create_client<PythonUDTFClient>(
         const PythonUDFMeta&, std::shared_ptr<PythonUDTFClient>*,
-        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&);
+        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&,
+        const std::function<bool()>&);
 
 extern template Status PythonServerManager::get_client<PythonUDFClient>(
         const PythonUDFMeta&, const PythonVersion&, std::shared_ptr<PythonUDFClient>*,
-        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>);
+        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>,
+        const std::function<bool()>&);
 extern template Status PythonServerManager::get_client<PythonUDAFClient>(
         const PythonUDFMeta&, const PythonVersion&, std::shared_ptr<PythonUDAFClient>*,
-        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>);
+        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>,
+        const std::function<bool()>&);
 extern template Status PythonServerManager::get_client<PythonUDTFClient>(
         const PythonUDFMeta&, const PythonVersion&, std::shared_ptr<PythonUDTFClient>*,
-        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>);
+        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>,
+        const std::function<bool()>&);
 extern template Status PythonServerManager::get_client<PythonUDFClient>(
         const std::shared_ptr<PythonFunctionRuntime>&, const PythonUDFMeta&,
-        std::shared_ptr<PythonUDFClient>*, const std::shared_ptr<arrow::Schema>&);
+        std::shared_ptr<PythonUDFClient>*, const std::shared_ptr<arrow::Schema>&,
+        const std::function<bool()>&);
 extern template Status PythonServerManager::get_client<PythonUDAFClient>(
         const std::shared_ptr<PythonFunctionRuntime>&, const PythonUDFMeta&,
-        std::shared_ptr<PythonUDAFClient>*, const std::shared_ptr<arrow::Schema>&);
+        std::shared_ptr<PythonUDAFClient>*, const std::shared_ptr<arrow::Schema>&,
+        const std::function<bool()>&);
 extern template Status PythonServerManager::get_client<PythonUDTFClient>(
         const std::shared_ptr<PythonFunctionRuntime>&, const PythonUDFMeta&,
-        std::shared_ptr<PythonUDTFClient>*, const std::shared_ptr<arrow::Schema>&);
+        std::shared_ptr<PythonUDTFClient>*, const std::shared_ptr<arrow::Schema>&,
+        const std::function<bool()>&);
 
 } // namespace doris
