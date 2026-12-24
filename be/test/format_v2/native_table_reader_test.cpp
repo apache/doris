@@ -1505,6 +1505,42 @@ VExprContextSPtr prepared_conjunct(RuntimeState* state, const VExprSPtr& expr) {
     return ctx;
 }
 
+TEST(CloneTableExprTreeTest, ThreadLocalOpenReusesInArgumentClassification) {
+    class CountingOption final : public VLiteral {
+    public:
+        CountingOption()
+                : VLiteral(std::make_shared<DataTypeInt32>(), Field::create_field<TYPE_INT>(1)) {}
+        bool is_constant() const override {
+            ++checks;
+            return true;
+        }
+        mutable int checks = 0;
+    };
+
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::IN_PRED);
+    node.__set_type(make_nullable(std::make_shared<DataTypeUInt8>())->to_thrift());
+    node.__set_is_nullable(true);
+    node.__set_num_children(4);
+    TInPredicate in;
+    in.__set_is_not_in(false);
+    node.__set_in_predicate(in);
+    auto expr = create_expr_from_node(node);
+    auto option = std::make_shared<CountingOption>();
+    expr->add_child(table_int32_slot_ref(0, 0, "id"));
+    expr->add_child(option);
+    expr->add_child(table_int32_literal(3));
+    expr->add_child(table_int32_literal(7));
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto ctx = prepared_conjunct(&state, expr);
+    const int fragment_checks = option->checks;
+    ASSERT_GT(fragment_checks, 0);
+    VExprContextSPtr worker;
+    ASSERT_TRUE(ctx->clone(&state, worker).ok());
+    EXPECT_EQ(worker->root(), expr);
+    EXPECT_EQ(option->checks, fragment_checks);
+}
+
 TEST(CloneTableExprTreeTest, ReusesFragmentConstantAfterReopen) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     auto int_type = std::make_shared<DataTypeInt32>();
