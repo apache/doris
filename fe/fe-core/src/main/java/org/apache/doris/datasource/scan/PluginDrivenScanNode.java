@@ -2797,9 +2797,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     @Override
     protected void prepareScanRangeParams(Map<String, String> locationProperties) throws UserException {
         TFileFormatType format = getFileFormatType();
+        // A protected scan can read an HDFS delete file for an S3 data range. Publish both
+        // transports before any range is emitted, even if no data range uses HDFS.
         if (format == TFileFormatType.FORMAT_PARQUET || format == TFileFormatType.FORMAT_ORC
                 || format == TFileFormatType.FORMAT_AVRO || format == TFileFormatType.FORMAT_TEXT
-                || format == TFileFormatType.FORMAT_JSON || Util.isCsvFormat(format)) {
+                || format == TFileFormatType.FORMAT_JSON || Util.isCsvFormat(format)
+                || FileScanEncryption.isProtectedFormat(format)) {
             prepareNativeFileSystemParams(locationProperties);
         }
         ConnectorScanPlanProvider scanProvider = resolveScanProvider();

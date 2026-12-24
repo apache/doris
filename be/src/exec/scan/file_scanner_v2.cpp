@@ -605,6 +605,8 @@ Status FileScannerV2::_init_table_reader(const TFileRangeDesc& range) {
                                           ? _local_state->get_push_down_agg_type()
                                           : TPushAggOp::type::NONE,
             .push_down_count_columns = std::move(push_down_count_columns),
+            .count_star_projection_only = native_encryption && _local_state != nullptr &&
+                                          _local_state->is_count_star_pushdown(),
             .condition_cache_digest =
                     _local_state != nullptr ? _local_state->get_condition_cache_digest() : 0,
             .predicate_snapshot = _predicate_snapshot,
