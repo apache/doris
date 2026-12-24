@@ -266,7 +266,7 @@ suite("test_checker") {
             def bePort = backendId_to_backendHttpPort.get(id)
 
             // Get original value
-            def (code, out, err) = curl("GET", String.format("http://%s:%s/api/show_config?conf_item=%s", beIp, bePort, "enable_packed_file"))
+            def (code, out, err) = show_be_config(beIp, bePort, "enable_packed_file")
             logger.info("Get enable_packed_file from BE ${id}: code=${code}, out=${out}")
             assertTrue(code == 0)
             assertTrue(out.contains("enable_packed_file"))
@@ -278,7 +278,7 @@ suite("test_checker") {
             logger.info("BE ${id} original enable_packed_file value: ${originalValue}")
 
             // Set to false
-            def (code2, out2, err2) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, "enable_packed_file", "false"))
+            def (code2, out2, err2) = update_be_config(beIp, bePort, "enable_packed_file", "false")
             logger.info("Set enable_packed_file to false for BE ${id}: code=${code2}, out=${out2}")
             assertTrue(out2.contains("OK"))
         }
@@ -293,7 +293,7 @@ suite("test_checker") {
             def originalValue = backendId_to_originalPackedFile.get(id)
 
             if (originalValue != null) {
-                def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, "enable_packed_file", originalValue))
+                def (code, out, err) = update_be_config(beIp, bePort, "enable_packed_file", originalValue)
                 logger.info("Restore enable_packed_file to ${originalValue} for BE ${id}: code=${code}, out=${out}")
             }
         }

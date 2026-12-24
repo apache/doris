@@ -64,18 +64,15 @@ public:
     void set_batch_size(size_t batch_size) override;
 
     Status get_schema(std::vector<format::ColumnDefinition>* file_schema) const override;
-    Status apply_uuid_types(format::ColumnDefinition* file_column) override;
 
-    std::unique_ptr<format::TableColumnMapper> create_column_mapper(
-            format::TableColumnMapperOptions options) const override;
     bool supports_rowid_fetch() const override { return true; }
+    FileProjectionCapabilities projection_capabilities() const override {
+        return {.independent_predicate_projection = true, .variant_leaf_projection = true};
+    }
 
     Status open(std::shared_ptr<format::FileScanRequest> request) override;
 
-    bool supports_scan_request_refresh() const override { return true; }
-    bool uses_predicate_snapshot_digest() const override { return true; }
-
-    Status queue_scan_request(std::shared_ptr<format::FileScanRequest> request) override;
+    RuntimeFilterUpdater runtime_filter_updater() override;
 
     Status get_block(Block* file_block, size_t* rows, bool* eof) override;
 

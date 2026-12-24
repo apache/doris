@@ -58,17 +58,21 @@
 #include "io/fs/read_ahead_metrics.h"
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
+#include "storage/olap_define.h"
+#include "storage/predicate/comparison_predicate.h"
 #include "storage/segment/column_read_ahead_controller.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/column_writer.h"
 #include "storage/segment/mock/mock_segment.h"
 #include "storage/segment/read_ahead_file_column_iterator.h"
+#include "storage/segment/rle_page.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
+#include "util/faststring.h"
 #include "util/json/path_in_data.h"
 #include "util/threadpool.h"
 
@@ -1569,6 +1573,129 @@ TEST_F(ColumnReaderTest, StructLazyMapReadAllowsDifferentChildOrdinals) {
         EXPECT_EQ(skipped_ptr->get_current_ordinal(), 0);
         EXPECT_EQ(active_ptr->get_current_ordinal(), 6);
         EXPECT_TRUE(active_ptr->read_ahead_batches.empty());
+    }
+}
+
+TEST_F(ColumnReaderTest, NullableBooleanRowIdsKeepCapacityAcrossRuns) {
+    constexpr size_t num_rows = 2048;
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    // The first one-value append should already leave room for the remaining runs.
+    class CheckingDecoder final : public RlePageDecoder<type> {
+    public:
+        using RlePageDecoder::RlePageDecoder;
+
+        Status read_by_rowids(const rowid_t* ids, ordinal_t first, size_t* n,
+                              MutableColumnPtr& dst) override {
+            EXPECT_EQ(1U, *n);
+            RETURN_IF_ERROR(RlePageDecoder::read_by_rowids(ids, first, n, dst));
+            const auto& data = assert_cast<const ColumnUInt8&>(*dst).get_data();
+            EXPECT_GE(data.capacity(), size_t {num_rows});
+            return Status::OK();
+        }
+    };
+
+    faststring bitmap;
+    RleEncoder<bool> encoder(&bitmap, 1);
+    std::vector<rowid_t> rowids(num_rows);
+    for (rowid_t i = 0; i < num_rows; ++i) {
+        rowids[i] = i;
+        encoder.Put(i % 2 != 0);
+    }
+    encoder.Flush();
+    // 1024 non-NULL values, all true, in a single repeated run.
+    const uint8_t bytes[] = {0, 4, 0, 0, 0x80, 0x10, 1};
+    TrackingFileColumnIterator iterator(create_test_reader(true, num_rows, type));
+    auto* page = iterator.get_current_page();
+    page->num_rows = num_rows;
+    page->has_null = true;
+    page->null_decoder = RleDecoder<bool>(bitmap.data(), encoder.len(), 1);
+    page->data_decoder =
+            std::make_unique<CheckingDecoder>(Slice(bytes, sizeof(bytes)), PageDecoderOptions {});
+    ASSERT_TRUE(page->data_decoder->init().ok());
+    MutableColumnPtr dst = ColumnNullable::create(ColumnUInt8::create(), ColumnUInt8::create());
+    ASSERT_TRUE(iterator.FileColumnIterator::read_by_rowids(rowids.data(), num_rows, dst).ok());
+    const auto& result = assert_cast<const ColumnNullable&>(*dst);
+    const auto& values = assert_cast<const ColumnUInt8&>(result.get_nested_column()).get_data();
+    ASSERT_EQ(num_rows, result.size());
+    ASSERT_EQ(num_rows, values.size());
+    for (size_t i = 0; i < num_rows; ++i) {
+        EXPECT_EQ(i % 2, result.get_null_map_data()[i]);
+        EXPECT_EQ(1 - i % 2, values[i]);
+    }
+}
+
+TEST_F(ColumnReaderTest, BooleanRowIdsAcrossSegments) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    constexpr size_t rows_per_segment = 32;
+    constexpr size_t num_segments = 64;
+    std::array<rowid_t, rows_per_segment> rowids {};
+    for (rowid_t i = 0; i < rows_per_segment; ++i) {
+        rowids[i] = i;
+    }
+
+    // A partial update opens a new iterator per segment and appends into the same value column.
+    for (bool nullable : {false, true}) {
+        SCOPED_TRACE(nullable);
+        MutableColumnPtr dst = ColumnUInt8::create();
+        if (nullable) {
+            dst = ColumnNullable::create(std::move(dst), ColumnUInt8::create());
+        }
+        const auto& column =
+                nullable ? assert_cast<const ColumnNullable&>(*dst).get_nested_column() : *dst;
+        const auto& values = assert_cast<const ColumnUInt8&>(column).get_data();
+        // The nullable page alternates TRUE and NULL, starting with TRUE.
+        const uint8_t bitmap[] = {9, 0xAA, 0xAA, 0xAA, 0xAA};
+        const uint8_t count = nullable ? 16 : 32;
+        const uint8_t bytes[] = {count, 0, 0, 0, static_cast<uint8_t>(count * 2), 1};
+        size_t growths = 0;
+        for (size_t segment = 0; segment < num_segments; ++segment) {
+            TrackingFileColumnIterator iterator(
+                    create_test_reader(nullable, rows_per_segment, type));
+            auto* page = iterator.get_current_page();
+            page->num_rows = rows_per_segment;
+            page->has_null = nullable;
+            if (nullable) {
+                page->null_decoder = RleDecoder<bool>(bitmap, sizeof(bitmap), 1);
+            }
+            page->data_decoder = std::make_unique<RlePageDecoder<type>>(Slice(bytes, sizeof(bytes)),
+                                                                        PageDecoderOptions {});
+            ASSERT_TRUE(page->data_decoder->init().ok());
+            const auto capacity = values.capacity();
+            ASSERT_TRUE(
+                    iterator.FileColumnIterator::read_by_rowids(rowids.data(), rowids.size(), dst)
+                            .ok());
+            growths += values.capacity() != capacity;
+        }
+        EXPECT_EQ(1U, growths);
+        ASSERT_EQ(num_segments * rows_per_segment, dst->size());
+        ASSERT_EQ(dst->size(), values.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            const bool is_null = nullable && i % 2 != 0;
+            EXPECT_EQ(is_null, dst->is_null_at(i));
+            EXPECT_EQ(!is_null, values[i]);
+        }
+    }
+}
+
+TEST_F(ColumnReaderTest, FailedBooleanSeekPreservesNullBitmapPosition) {
+    // Only row 0 is NULL. The data run has eight of the fifteen declared values.
+    const uint8_t bitmap[] = {5, 1, 0};
+    const uint8_t data[] = {15, 0, 0, 0, 5, 0x55};
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    for (int bitmap_size : {2, 3}) {
+        FileColumnIterator iterator(create_test_reader(true, 16, type));
+        auto* page = iterator.get_current_page();
+        page->has_null = true;
+        page->null_decoder = RleDecoder<bool>(bitmap, bitmap_size, 1);
+        page->data_decoder = std::make_unique<RlePageDecoder<type>>(Slice(data, sizeof(data)),
+                                                                    PageDecoderOptions {});
+        ASSERT_TRUE(page->data_decoder->init().ok());
+
+        // The shorter bitmap fails first. With the full bitmap the data seek fails.
+        EXPECT_TRUE(iterator._seek_to_pos_in_page(page, 10).is<ErrorCode::CORRUPTION>());
+        EXPECT_EQ(0, page->offset_in_page);
+        ASSERT_TRUE(iterator._seek_to_pos_in_page(page, 1).ok());
+        EXPECT_EQ(0, page->data_decoder->current_index());
     }
 }
 
@@ -5613,6 +5740,86 @@ TEST_F(ColumnReaderTest, RleReadByRowidsCursorSyncAndPageTailRepeat) {
             }
         }
     }
+}
+
+TEST_F(ColumnReaderTest, DefaultAndTypedConstructorsInitializeMembers) {
+    ColumnReader default_reader;
+    EXPECT_EQ(0, default_reader._meta_length);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_NONE, default_reader._meta_type);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_NONE, default_reader._meta_children_column_type);
+    EXPECT_FALSE(default_reader.is_nullable());
+    EXPECT_FALSE(default_reader._use_index_page_cache);
+    EXPECT_EQ(NO_COMPRESSION, default_reader.get_compression());
+    EXPECT_EQ(0, default_reader._num_rows);
+    EXPECT_EQ(ColumnReader::DictEncodingType::UNKNOWN_DICT_ENCODING,
+              default_reader._dict_encoding_type);
+
+    ColumnReader typed_reader(FieldType::OLAP_FIELD_TYPE_ARRAY, FieldType::OLAP_FIELD_TYPE_INT);
+    EXPECT_EQ(0, typed_reader._meta_length);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_ARRAY, typed_reader._meta_type);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_INT, typed_reader._meta_children_column_type);
+    EXPECT_FALSE(typed_reader.is_nullable());
+    EXPECT_FALSE(typed_reader._use_index_page_cache);
+    EXPECT_EQ(NO_COMPRESSION, typed_reader.get_compression());
+    EXPECT_EQ(0, typed_reader._num_rows);
+    EXPECT_EQ(ColumnReader::DictEncodingType::UNKNOWN_DICT_ENCODING,
+              typed_reader._dict_encoding_type);
+}
+
+// A writer before the carry fix raised a cut max p + "\xff" (p being 511 bytes) to p + "\x00",
+// below the rows it covers. A segment zone map with such a max must not prove a predicate always
+// true, or those rows come back unfiltered. Exact bounds still prove it.
+TEST_F(ColumnReaderTest, ZoneMapProvesNothingWithAWrappedCutMax) {
+    auto prune = [](const std::string& min, const std::string& max,
+                    std::shared_ptr<ColumnPredicate> predicate, bool* pruned) {
+        ColumnMetaPB meta;
+        meta.set_column_id(0);
+        meta.set_unique_id(0);
+        meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_STRING));
+        meta.set_encoding(DICT_ENCODING);
+        meta.set_compression(segment_v2::CompressionTypePB::LZ4F);
+        meta.set_is_nullable(false);
+        auto* index = meta.add_indexes();
+        index->set_type(ZONE_MAP_INDEX);
+        auto* zone_map = index->mutable_zone_map_index()->mutable_segment_zone_map();
+        zone_map->set_min(min);
+        zone_map->set_max(max);
+        zone_map->set_has_null(false);
+        zone_map->set_has_not_null(true);
+        zone_map->set_pass_all(false);
+
+        // Pruning reads only the column metadata, so the reader needs no file.
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, 0, nullptr, &reader).ok());
+        std::vector<std::shared_ptr<ColumnPredicate>> predicates {std::move(predicate)};
+        ASSERT_TRUE(reader->prune_predicates_by_zone_map(predicates, 0, pruned).ok());
+        EXPECT_EQ(*pruned, predicates.empty());
+    };
+    auto equals = [](const std::string& value) {
+        return std::make_shared<ComparisonPredicateBase<TYPE_STRING, PredicateType::EQ>>(
+                0, "s", Field::create_field<TYPE_STRING>(value));
+    };
+    auto less_than = [](const std::string& value) {
+        return std::make_shared<ComparisonPredicateBase<TYPE_STRING, PredicateType::LT>>(
+                0, "s", Field::create_field<TYPE_STRING>(value));
+    };
+
+    bool pruned = false;
+    ASSERT_NO_FATAL_FAILURE(prune("abc", "abc", equals("abc"), &pruned));
+    EXPECT_TRUE(pruned);
+    ASSERT_NO_FATAL_FAILURE(prune("a", "abc", less_than("b"), &pruned));
+    EXPECT_TRUE(pruned);
+
+    const std::string p(MAX_ZONE_MAP_INDEX_SIZE - 1, 'b');
+    const std::string wrapped = p + '\0';
+
+    // Rows p + "\x00" and p + "\xff" stored min = max = p + "\x00".
+    ASSERT_NO_FATAL_FAILURE(prune(wrapped, wrapped, equals(wrapped), &pruned));
+    EXPECT_FALSE(pruned);
+
+    // Rows "a" and p + "\xff" stored max p + "\x00", and p + "\xff" is not below p + "\x01".
+    ASSERT_NO_FATAL_FAILURE(prune("a", wrapped, less_than(p + "\x01"), &pruned));
+    EXPECT_FALSE(pruned);
 }
 
 } // namespace doris::segment_v2

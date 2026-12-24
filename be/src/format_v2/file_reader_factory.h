@@ -31,13 +31,16 @@ class ParquetProfileCache;
 }
 // Schema dialect is mutually exclusive; representations remain independent choices.
 enum class SchemaInterpretation { STANDARD, HIVE, ICEBERG };
-enum class UuidRepresentation { NATIVE, BINARY };
+// FROM_TABLE also decodes unannotated binary leaves when the table declares a UUID.
+// Text UUIDs still use the normal string cast.
+enum class UuidRepresentation { NATIVE, BINARY, FROM_TABLE };
 enum class SpatialRepresentation { BINARY, NATIVE };
 struct FileReadSemantics {
     SchemaInterpretation schema = SchemaInterpretation::STANDARD;
     UuidRepresentation uuid = UuidRepresentation::NATIVE;
     SpatialRepresentation spatial = SpatialRepresentation::BINARY;
     static FileReadSemantics hive() { return {.schema = SchemaInterpretation::HIVE}; }
+    static FileReadSemantics hudi() { return {.uuid = UuidRepresentation::FROM_TABLE}; }
     static FileReadSemantics iceberg() {
         return {.schema = SchemaInterpretation::ICEBERG,
                 .uuid = UuidRepresentation::BINARY,

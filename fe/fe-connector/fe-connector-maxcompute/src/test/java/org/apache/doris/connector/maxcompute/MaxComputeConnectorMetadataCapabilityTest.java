@@ -17,6 +17,14 @@
 
 package org.apache.doris.connector.maxcompute;
 
+import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
+import org.apache.doris.connector.spi.ddl.ConnectorPartitionField;
+import org.apache.doris.connector.spi.ddl.ConnectorPartitionSpec;
+
+import com.aliyun.odps.Odps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -52,5 +60,31 @@ public class MaxComputeConnectorMetadataCapabilityTest {
                 "MaxCompute must disable CAST-predicate pushdown (F9): the converter unwraps CAST "
                         + "shells, and pushing the stripped predicate to ODPS under-matches at the "
                         + "source and silently drops rows BE re-eval cannot recover");
+    }
+
+    @Test
+    public void rejectsExplicitPartitionDefinitions() {
+        McStructureHelper helper = new McStructureHelper.ProjectSchemaTableHelper("project") {
+            @Override
+            public boolean tableExist(Odps client, String database, String table) {
+                return false;
+            }
+        };
+        MaxComputeConnectorMetadata metadata = new MaxComputeConnectorMetadata(
+                null, helper, "project", "endpoint", "quota", Collections.emptyMap(), null);
+        for (ConnectorPartitionSpec.Style style : new ConnectorPartitionSpec.Style[] {
+                ConnectorPartitionSpec.Style.LIST, ConnectorPartitionSpec.Style.RANGE}) {
+            ConnectorPartitionSpec spec = new ConnectorPartitionSpec(style, Collections.singletonList(
+                    new ConnectorPartitionField("id", "identity", Collections.emptyList())), true);
+            ConnectorCreateTableRequest request = ConnectorCreateTableRequest.builder()
+                    .dbName("db").tableName("t").partitionSpec(spec)
+                    .columns(java.util.Arrays.asList(
+                            new ConnectorColumn("v", ConnectorType.of("INT"), null, true, null),
+                            new ConnectorColumn("id", ConnectorType.of("INT"), null, false, null)))
+                    .build();
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> metadata.createTable(null, request));
+            Assertions.assertTrue(failure.getMessage().contains("explicit partition definitions"));
+        }
     }
 }

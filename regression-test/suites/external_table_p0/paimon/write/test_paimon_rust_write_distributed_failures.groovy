@@ -81,7 +81,7 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
         }
     }
     def hasPaimonTask = { backend ->
-        Http.GET("http://${hosts[backend]}:${ports[backend]}/api/running_pipeline_tasks", false, false)
+        Http.opsGet("http://${hosts[backend]}:${ports[backend]}/api/running_pipeline_tasks", false, false)
                 .toString().toLowerCase().contains("paimon")
     }
     def master = sql_return_maparray("SHOW FRONTENDS").find { it.IsMaster.toString().equalsIgnoreCase("true") }

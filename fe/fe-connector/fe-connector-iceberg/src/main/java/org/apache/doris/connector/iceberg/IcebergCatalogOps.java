@@ -49,6 +49,7 @@ import org.apache.iceberg.catalog.ViewCatalog;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Term;
+import org.apache.iceberg.hadoop.ConfigProperties;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.iceberg.jdbc.JdbcCatalog;
@@ -144,6 +145,14 @@ public interface IcebergCatalogOps {
 
     /** HMS only: the names of a database's Iceberg tables and of its {@link #hmsViewNames views}. */
     default List<String> hmsRelationNames(String dbName) {
+        throw new UnsupportedOperationException("Not an HMS catalog");
+    }
+
+    /**
+     * HMS only: whether Iceberg takes the metastore lock when it commits a view through this catalog, which it does
+     * unless the catalog's Hadoop configuration sets {@code iceberg.engine.hive.lock-enabled=false}.
+     */
+    default boolean hmsLockEnabled() {
         throw new UnsupportedOperationException("Not an HMS catalog");
     }
 
@@ -996,6 +1005,13 @@ public interface IcebergCatalogOps {
         @Override
         public boolean supportsHmsRelations() {
             return catalog instanceof HiveCatalog;
+        }
+
+        @Override
+        public boolean hmsLockEnabled() {
+            // The configuration HiveCatalog hands to each view's operations, which read the switch from it with the
+            // same default (HiveViewOperations.hiveLockEnabled).
+            return ((HiveCatalog) catalog).getConf().getBoolean(ConfigProperties.LOCK_HIVE_ENABLED, true);
         }
 
         @Override

@@ -45,6 +45,7 @@ final class LanceTypeMapping {
     private static final String ARROW_EXTENSION_NAME = "ARROW:extension:name";
     private static final String ARROW_UUID_EXTENSION = "arrow.uuid";
     private static final String ARROW_JSON_EXTENSION = "arrow.json";
+    private static final String LANCE_BLOB_EXTENSION = "lance.blob.v2";
     private static final String LANCE_JSON_EXTENSION = "lance.json";
     private static final String LANCE_BFLOAT16_EXTENSION = "lance.bfloat16";
     private static final String COMMENT_METADATA_KEY = "comment";
@@ -58,7 +59,7 @@ final class LanceTypeMapping {
     static List<ConnectorColumn> toColumns(Schema schema) {
         List<ConnectorColumn> columns = new ArrayList<>(schema.getFields().size());
         for (Field field : schema.getFields()) {
-            columns.add(new ConnectorColumn(field.getName(), toConnectorType(field), commentOf(field),
+            columns.add(new ConnectorColumn(field.getName(), toConnectorType(field, true), commentOf(field),
                     field.isNullable(), null));
         }
         return columns;
@@ -66,7 +67,7 @@ final class LanceTypeMapping {
 
     /**
      * Whether reading this field needs the BE Lance materialization that came with these types (Arrow Null
-     * and Duration, the JSON, UUID and bfloat16 extensions), anywhere in the field's children. A BE from before
+     * and Duration, the JSON, UUID, bfloat16 and BLOB extensions), anywhere in the field's children. A BE from before
      * them cannot read the column, which is what the scan's smooth-upgrade fence is for.
      */
     static boolean requiresCurrentBeReader(Field field) {
@@ -76,10 +77,12 @@ final class LanceTypeMapping {
             return true;
         }
         String extensionName = extensionNameOf(field);
+        // A BLOB struct has ordinary children, but an older reader rejects its extension metadata.
         if (ARROW_JSON_EXTENSION.equals(extensionName)
                 || LANCE_JSON_EXTENSION.equals(extensionName)
                 || LANCE_BFLOAT16_EXTENSION.equals(extensionName)
-                || ARROW_UUID_EXTENSION.equals(extensionName)) {
+                || ARROW_UUID_EXTENSION.equals(extensionName)
+                || LANCE_BLOB_EXTENSION.equals(extensionName)) {
             return true;
         }
         for (Field child : field.getChildren()) {
@@ -90,8 +93,20 @@ final class LanceTypeMapping {
         return false;
     }
 
+    static boolean isBlob(Field field) {
+        return LANCE_BLOB_EXTENSION.equals(extensionNameOf(field));
+    }
+
     /** Converts one Arrow field, including Null leaves in complex types. */
     static ConnectorType toConnectorType(Field field) {
+        return toConnectorType(field, true);
+    }
+
+    private static ConnectorType toConnectorType(Field field, boolean topLevel) {
+        if (isBlob(field)) {
+            return topLevel && field.getType().getTypeID() == ArrowType.ArrowTypeID.Struct
+                    ? ConnectorType.of("FILE") : UNSUPPORTED;
+        }
         // TODO(lance): Dataset.getSchema() currently erases the Dictionary marker, while
         // Dataset.getLanceSchema() fails to convert a schema containing Dictionary in the
         // Lance Java SDK. Reject physical Dictionary columns after that SDK
@@ -155,7 +170,7 @@ final class LanceTypeMapping {
             case LargeList:
             case FixedSizeList:
                 requireChildren(field, 1);
-                ConnectorType itemType = toConnectorType(field.getChildren().get(0));
+                ConnectorType itemType = toConnectorType(field.getChildren().get(0), false);
                 return isUnsupported(itemType) ? UNSUPPORTED : ConnectorType.arrayOf(itemType);
             case Map:
                 requireChildren(field, 1);
@@ -163,8 +178,8 @@ final class LanceTypeMapping {
                 requireChildren(entries, 2);
                 Field key = entries.getChildren().get(0);
                 Field value = entries.getChildren().get(1);
-                ConnectorType keyType = toConnectorType(key);
-                ConnectorType valueType = toConnectorType(value);
+                ConnectorType keyType = toConnectorType(key, false);
+                ConnectorType valueType = toConnectorType(value, false);
                 if (isUnsupported(keyType) || isUnsupported(valueType)) {
                     return UNSUPPORTED;
                 }
@@ -189,7 +204,7 @@ final class LanceTypeMapping {
         List<Boolean> nullable = new ArrayList<>(children.size());
         List<String> comments = new ArrayList<>(children.size());
         for (Field child : children) {
-            ConnectorType childType = toConnectorType(child);
+            ConnectorType childType = toConnectorType(child, false);
             if (isUnsupported(childType)) {
                 return UNSUPPORTED;
             }

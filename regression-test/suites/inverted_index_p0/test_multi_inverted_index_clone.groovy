@@ -92,7 +92,7 @@ suite("test_multi_inverted_index_clone", "p0,nonConcurrent") {
     """
 
     def getRowsetVersions = { String metaUrl ->
-        def (code, out, err) = curl("GET", metaUrl)
+        def (code, out, err) = opsGet(metaUrl)
         assertEquals(0, code)
         return parseJson(out.trim()).rs_metas.collect { [it.start_version as long, it.end_version as long] }
     }
@@ -171,7 +171,7 @@ suite("test_multi_inverted_index_clone", "p0,nonConcurrent") {
     assertNotNull(repairedReplica)
     // The original replica was repaired in place by incremental clone, not dropped and recreated.
     assertEquals(targetReplicaId, repairedReplica.ReplicaId.toString())
-    def (code, out, err) = curl("GET", repairedReplica.MetaUrl)
+    def (code, out, err) = opsGet(repairedReplica.MetaUrl)
     assertEquals(0, code)
     def jsonMeta = parseJson(out.trim())
     def topIndexIds = jsonMeta.schema.index.collect { it.index_id as long } as Set

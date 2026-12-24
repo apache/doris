@@ -65,7 +65,7 @@ suite('test_peer_cache_http_api', 'docker') {
         def result = null
         httpTest {
             endpoint ""
-            uri "${beHost}:${beHttpPort}/api/peer_cache?${params}"
+            opsUri "${beHost}:${beHttpPort}/api/peer_cache?${params}"
             op "get"
             check { respCode, body ->
                 logger.info("GET /api/peer_cache?${params} => ${respCode}: ${body}")
@@ -80,7 +80,7 @@ suite('test_peer_cache_http_api', 'docker') {
         def result = null
         httpTest {
             endpoint ""
-            uri "${beHost}:${beHttpPort}/api/peer_cache?${params}"
+            opsUri "${beHost}:${beHttpPort}/api/peer_cache?${params}"
             body jsonBody
             check { respCode, body ->
                 logger.info("POST /api/peer_cache?${params} => ${respCode}: ${body}")

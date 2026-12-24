@@ -160,12 +160,10 @@
 suite("test_max_compute_complex_type", "p2,external") {
     String enabled = context.config.otherConfigs.get("enableMaxComputeTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String endpoint = context.config.otherConfigs.get("mcEndpoint")
-        assertTrue(endpoint != null && !endpoint.trim().isEmpty(),
-                "Configure mcEndpoint before enabling MaxCompute suites")
-        String ak = context.config.otherConfigs.get("ak")
-        String sk = context.config.otherConfigs.get("sk")
-        String defaultProject = context.config.otherConfigs.get("mcDefaultProject") ?: "mc_datalake"
+        String endpoint = requireConf("mcEndpoint")
+        String ak = requireConf("mcAccessKey")
+        String sk = requireConf("mcSecretKey")
+        String defaultProject = requireConf("mcDefaultProject")
         String mc_catalog_name = "test_max_compute_complex_type"
         sql """drop catalog if exists ${mc_catalog_name} """
         sql """
@@ -174,7 +172,8 @@ suite("test_max_compute_complex_type", "p2,external") {
                 "mc.default.project" = "${defaultProject}",
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
-                "mc.endpoint" = "${endpoint}"
+                "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}"
         );
         """
 

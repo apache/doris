@@ -1,0 +1,4 @@
+{"id":1,"payload":null}
+{"id":2,"payload":{"unused":100,"kept":22}}
+{"id":3,"payload":{"unused":22,"kept":100}}
+{"id":4,"payload":{"unused":null,"kept":null}}

@@ -84,6 +84,7 @@ class MySqlTypeConsistencyITCase {
     @Container
     static final MySQLContainer<?> MYSQL =
             new MySQLContainer<>(DockerImageName.parse("mysql:8.0"))
+                    .withCommand("--binlog-row-metadata=FULL")
                     .withConfigurationOverride("docker/server-allow-ancient-date-time")
                     .withDatabaseName("cdc_test")
                     .withUsername("cdc")
@@ -111,8 +112,9 @@ class MySqlTypeConsistencyITCase {
                             + "c_float FLOAT,"
                             + "c_double DOUBLE,"
                             + "c_bool TINYINT(1),"
-                            + "c_enum ENUM('a','b','c'),"
-                            + "c_set SET('x','y','z'),"
+                            // Different collations make MySQL emit ENUM_AND_SET_COLUMN_CHARSET.
+                            + "c_enum ENUM('a','b','c') CHARACTER SET latin1,"
+                            + "c_set SET('x','y','z') CHARACTER SET utf8mb4,"
                             + "c_bit BIT(8),"
                             + "c_json JSON,"
                             + "c_datetime DATETIME(6),"

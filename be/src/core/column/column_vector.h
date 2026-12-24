@@ -251,6 +251,10 @@ public:
                 data[n], assert_cast<const Self&, TypeCheckOnRelease::DISABLE>(rhs_).data[m]);
     }
 
+    bool can_use_partial_sort(size_t limit) const override {
+        return limit != 0 && static_cast<double>(limit) <= static_cast<double>(size()) / 8.0;
+    }
+
     void get_permutation(bool reverse, size_t limit, int nan_direction_hint, HybridSorter& sorter,
                          IColumn::Permutation& res) const override;
 

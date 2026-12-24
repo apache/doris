@@ -19,16 +19,16 @@ import org.codehaus.groovy.runtime.IOGroovyMethods
 
 suite("test_calc_crc", "nonConcurrent") {
     def calc_file_crc_on_tablet = { ip, port, tablet ->
-        return curl("GET", String.format("http://%s:%s/api/calc_crc?tablet_id=%s", ip, port, tablet))
+        return opsGet(String.format("http://%s:%s/api/calc_crc?tablet_id=%s", ip, port, tablet))
     }
     def calc_file_crc_on_tablet_with_start = { ip, port, tablet, start->
-        return curl("GET", String.format("http://%s:%s/api/calc_crc?tablet_id=%s&start_version=%s", ip, port, tablet, start))
+        return opsGet(String.format("http://%s:%s/api/calc_crc?tablet_id=%s&start_version=%s", ip, port, tablet, start))
     }
     def calc_file_crc_on_tablet_with_end = { ip, port, tablet, end->
-        return curl("GET", String.format("http://%s:%s/api/calc_crc?tablet_id=%s&end_version=%s", ip, port, tablet, end))
+        return opsGet(String.format("http://%s:%s/api/calc_crc?tablet_id=%s&end_version=%s", ip, port, tablet, end))
     }
     def calc_file_crc_on_tablet_with_start_end = { ip, port, tablet, start, end->
-        return curl("GET", String.format("http://%s:%s/api/calc_crc?tablet_id=%s&start_version=%s&end_version=%s", ip, port, tablet, start, end))
+        return opsGet(String.format("http://%s:%s/api/calc_crc?tablet_id=%s&start_version=%s&end_version=%s", ip, port, tablet, start, end))
     }
     def backendId_to_backendIP = [:]
     def backendId_to_backendHttpPort = [:]

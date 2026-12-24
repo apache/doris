@@ -22,16 +22,24 @@ import org.apache.doris.cloud.CacheHotspotManager;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
+import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.resource.Tag;
+import org.apache.doris.system.Backend;
+import org.apache.doris.system.Frontend;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Method;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -70,6 +78,75 @@ class CloudClusterCheckerTest {
     void tearDown() {
         mockedEnv.close();
         Config.cloud_unique_id = originalCloudUniqueId;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false, NODE_STATUS_RUNNING", "true, false, NODE_STATUS_RUNNING",
+            "false, true, NODE_STATUS_RUNNING", "false, false,", "false, false, NODE_STATUS_SHUTDOWN"})
+    void testRetiringBackendDoesNotAdoptReplacementId(boolean withPeer, boolean completed,
+            Cloud.NodeStatusPB status) throws Exception {
+        Cloud.ClusterPB.Builder group = physical("cg", "group", "127.0.0.1").toBuilder();
+        if (withPeer) {
+            group.addNodes(physical("peer", "group", "127.0.0.2").getNodes(0));
+        }
+        syncPhysical(group.build());
+        Backend old = service.getBackendWithHeartbeatPort("127.0.0.1", 9050);
+        old.setDecommissioning(!completed);
+        old.setDecommissioned(completed);
+
+        // Only the ID must stay unchanged. Endpoint updates still apply to the existing backend.
+        Cloud.NodeInfoPB.Builder replacement = group.getNodesBuilder(0)
+                .setCloudUniqueId("replacement").setPublicEndpoint("new-endpoint");
+        if (status == null) {
+            replacement.clearStatus(); // ADD_CLUSTER can leave the optional node status unset.
+        } else {
+            replacement.setStatus(status);
+        }
+        syncPhysical(group.build());
+        Assertions.assertSame(old, service.getBackend(old.getId()));
+        Assertions.assertEquals("cg", old.getCloudUniqueId());
+        Assertions.assertEquals("new-endpoint", old.getTagMap().get(Tag.PUBLIC_ENDPOINT));
+        syncPhysical(group.build());
+        Assertions.assertEquals("cg", old.getCloudUniqueId());
+        Mockito.verify(env.getEditLog(), Mockito.times(1)).logModifyBackend(old);
+        Mockito.verify(env.getEditLog(), Mockito.never()).logDropBackend(old);
+    }
+
+    @Test
+    void testRotationPreservesDecommissionInProgress() throws Exception {
+        Cloud.ClusterPB.Builder group = physical("cg", "group", "127.0.0.1").toBuilder();
+        syncPhysical(group.build());
+        Backend be = service.getBackendsByClusterId("cg").get(0);
+        be.setDecommissioning(true);
+        group.getNodesBuilder(0).setStatus(Cloud.NodeStatusPB.NODE_STATUS_DECOMMISSIONING)
+                .setCloudUniqueId("rotated");
+
+        syncPhysical(group.build());
+        Assertions.assertSame(be, service.getBackend(be.getId()));
+        Assertions.assertTrue(be.isDecommissioning());
+        Assertions.assertEquals("rotated", be.getCloudUniqueId());
+        Mockito.verify(env.getEditLog(), Mockito.never()).logDropBackend(be);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testObserverDoesNotAdoptReplacementFollowerId(boolean fqdn) {
+        boolean previous = Config.enable_fqdn_mode;
+        Config.enable_fqdn_mode = fqdn;
+        try {
+            Cloud.NodeInfoPB follower = Cloud.NodeInfoPB.newBuilder().setNodeType(Cloud.NodeInfoPB.NodeType.FE_FOLLOWER)
+                    .setIp("127.0.0.1").setHost("fe-1.internal").setEditLogPort(9010).setCloudUniqueId("new").build();
+            Frontend observer = new Frontend(FrontendNodeType.OBSERVER, "observer",
+                    fqdn ? follower.getHost() : follower.getIp(), follower.getEditLogPort());
+            observer.setCloudUniqueId("old");
+
+            CloudClusterChecker.syncFrontendCloudUniqueIds(
+                    Collections.singletonList(observer), Collections.singletonList(follower));
+            Assertions.assertEquals("old", observer.getCloudUniqueId());
+            Mockito.verify(env.getEditLog(), Mockito.never()).logModifyFrontend(Mockito.any());
+        } finally {
+            Config.enable_fqdn_mode = previous;
+        }
     }
 
     @Test
