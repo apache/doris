@@ -54,6 +54,7 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
     int authDepth;
     boolean failAuth;
     int failAuthOnInvocation = -1;
+    RuntimeException authFailure = new RuntimeException("auth failed");
 
     // ---- sibling-connector seam hook (proves the decorator delegates createSiblingConnector) ----
     /** The type the wrapper forwarded to {@link #createSiblingConnector}. */
@@ -133,7 +134,7 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
         authCount++;
         if (failAuth || authCount == failAuthOnInvocation) {
             // Deliberately do NOT call task -> the wrapped seam call must not run.
-            throw new RuntimeException("auth failed");
+            throw authFailure;
         }
         authDepth++;
         try {

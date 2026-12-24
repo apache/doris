@@ -26,6 +26,18 @@
 30
 50
 
+-- !zero --
+2
+
+-- !zero_in --
+2
+
+-- !zero_disabled --
+2
+
+-- !zero_in_disabled --
+2
+
 -- !bitmap_disabled --
 50
 
