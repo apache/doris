@@ -3915,39 +3915,16 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
             }
             currentIndexMeta.setMaxColUniqueId(maxColUniqueId);
-            if (indexId == baseIndexId) {
-                currentIndexMeta.setIndexes(indexes);
-            } else if (!currentIndexMeta.isChangelogIndex()) {
-                currentIndexMeta.setIndexes(filterIndexesForSchema(indexes, indexSchema));
-            }
+            currentIndexMeta.setIndexes(getIndexesForIndexMeta(indexId, baseIndexId, indexes));
         }
         olapTable.setIndexes(indexes);
         olapTable.rebuildFullSchema();
         olapTable.rebuildDistributionInfo();
     }
 
-    private List<Index> filterIndexesForSchema(List<Index> indexes, List<Column> indexSchema) {
-        if (indexes == null || indexes.isEmpty()) {
-            return indexes;
-        }
-        Set<String> schemaColNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
-        for (Column column : indexSchema) {
-            schemaColNames.add(column.getName());
-        }
-        List<Index> filtered = new ArrayList<>();
-        for (Index index : indexes) {
-            boolean allColsPresent = true;
-            for (String indexCol : index.getColumns()) {
-                if (!schemaColNames.contains(indexCol)) {
-                    allColsPresent = false;
-                    break;
-                }
-            }
-            if (allColsPresent) {
-                filtered.add(index);
-            }
-        }
-        return filtered;
+    static List<Index> getIndexesForIndexMeta(long indexId, long baseIndexId, List<Index> indexes) {
+        // Secondary indexes are built only for base tablets, not rollup or changelog tablets.
+        return indexId == baseIndexId ? indexes : Lists.newArrayList();
     }
 
     public void replayModifyTableAddOrDropInvertedIndices(TableAddOrDropInvertedIndicesInfo info)

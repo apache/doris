@@ -268,4 +268,48 @@ suite("test_changelog_rollup_schema_change", "nonConcurrent") {
         FROM changelog("table" = "test_changelog_rollup_idx_case")
         ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
     """
+
+    // 5. A heavy schema change on a rollup must preserve base indexes and clear rollup-only stale index metadata.
+    sql "DROP TABLE IF EXISTS test_heavy_rollup_idx FORCE"
+    sql """
+        CREATE TABLE test_heavy_rollup_idx (
+            k1 INT,
+            k2 INT,
+            v1 INT,
+            INDEX idx_k2 (k2) USING INVERTED
+        )
+        DUPLICATE KEY(k1, k2)
+        DISTRIBUTED BY HASH(k1) BUCKETS 1
+        ROLLUP (
+            r1(k2, k1, v1)
+        )
+        PROPERTIES (
+            "replication_num" = "1",
+            "disable_auto_compaction" = "true"
+        )
+    """
+    sql "INSERT INTO test_heavy_rollup_idx VALUES (1, 10, 100), (2, 20, 200)"
+    sql "ALTER TABLE test_heavy_rollup_idx ADD COLUMN v2 INT TO r1"
+    sql "ALTER TABLE test_heavy_rollup_idx DROP COLUMN k2 FROM r1"
+    Awaitility.await().atMost(120, TimeUnit.SECONDS).pollDelay(200, TimeUnit.MILLISECONDS).until({
+        def res = sql """
+            SHOW ALTER TABLE COLUMN
+            WHERE TableName = 'test_heavy_rollup_idx'
+            ORDER BY CreateTime DESC
+            LIMIT 1
+        """
+        return res.size() > 0 && res[0][9] == "FINISHED"
+    })
+
+    sql "INSERT INTO test_heavy_rollup_idx VALUES (3, 30, 300, 33)"
+    order_qt_heavy_rollup_base_data """
+        SELECT k1, k2, v1, v2 FROM test_heavy_rollup_idx ORDER BY k1
+    """
+    order_qt_heavy_rollup_base_index """
+        SELECT COUNT(*)
+        FROM information_schema.statistics
+        WHERE table_schema = DATABASE()
+          AND table_name = 'test_heavy_rollup_idx'
+          AND index_name = 'idx_k2'
+    """
 }
