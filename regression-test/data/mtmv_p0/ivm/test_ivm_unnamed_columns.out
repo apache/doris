@@ -76,3 +76,9 @@
 -- !full_keys_join_agg --
 2
 
+-- !swap_keys --
+10	20	2
+
+-- !cast_group_sum --
+10	40	4
+

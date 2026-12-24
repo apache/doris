@@ -133,9 +133,11 @@ public class IvmRewriteResult {
         this.identityKeySlots = identityKeySlots;
     }
 
-    /** Records that a materialized hidden identity-key alias originated from {@code originalKeyExprId}. */
+    /** Records that a materialized or forwarding identity-key alias originated from {@code originalKeyExprId}. */
     public void recordIdentityKeyOrigin(ExprId hiddenKeyExprId, ExprId originalKeyExprId) {
-        identityKeyOriginByExprId.put(hiddenKeyExprId, originalKeyExprId);
+        if (!hiddenKeyExprId.equals(originalKeyExprId)) {
+            identityKeyOriginByExprId.put(hiddenKeyExprId, originalKeyExprId);
+        }
     }
 
     /** Resolves a possibly materialized identity-key ExprId back to its original grouping/key slot ExprId. */

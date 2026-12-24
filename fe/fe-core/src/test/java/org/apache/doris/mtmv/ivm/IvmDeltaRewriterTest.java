@@ -577,6 +577,10 @@ class IvmDeltaRewriterTest extends IvmDeltaTestBase {
                 .collect(Collectors.toMap(NamedExpression::getName, expr -> expr));
         Slot src1 = (Slot) ((Alias) finalByName.get("__add_2")).child();
         Slot src2 = (Slot) ((Alias) finalByName.get("__add_3")).child();
+        Assertions.assertEquals(expr1Slot.getExprId(), src1.getExprId(),
+                "__add_2 must bind to the first unnamed expression slot");
+        Assertions.assertEquals(expr2Slot.getExprId(), src2.getExprId(),
+                "__add_3 must bind to the second unnamed expression slot");
         Assertions.assertNotEquals(src1.getExprId(), src2.getExprId(),
                 "duplicate unnamed expressions must map to distinct delta slots");
     }

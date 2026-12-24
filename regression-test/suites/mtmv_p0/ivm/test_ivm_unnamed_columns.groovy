@@ -257,13 +257,15 @@ suite("test_ivm_unnamed_columns") {
         def (rows, rsmd) = org.apache.doris.regression.util.JdbcUtils.executeToList(context.getConnection(), querySql)
         def labels = []
         def names = []
+        def tables = []
         def types = []
         for (int i = 1; i <= rsmd.getColumnCount(); i++) {
             labels.add(rsmd.getColumnLabel(i))
             names.add(rsmd.getColumnName(i))
+            tables.add(rsmd.getTableName(i))
             types.add(rsmd.getColumnTypeName(i))
         }
-        return [rows: rows, labels: labels, names: names, types: types]
+        return [rows: rows, labels: labels, names: names, tables: tables, types: types]
     }
     def emptyDryRun = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_expr INCREMENTAL WITH DRY RUN""")
     assertEquals(0, emptyDryRun.rows.size())
@@ -528,4 +530,113 @@ suite("test_ivm_unnamed_columns") {
     assertEquals(aliasMetaPopulated.labels, aliasMetaEmpty.labels)
     assertEquals(aliasMetaPopulated.names, aliasMetaEmpty.names)
     assertEquals(aliasMetaPopulated.types, aliasMetaEmpty.types)
+
+    // 18. ivm_use_full_keys=true with swapped visible key aliases (a AS b, b AS a) and unnamed COUNT(*).
+    sql """DROP TABLE IF EXISTS ivm_unnamed_swap_keys_base"""
+    sql """
+        CREATE TABLE ivm_unnamed_swap_keys_base (
+            id INT,
+            a INT,
+            b INT
+        ) UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "true",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "true"
+        );
+    """
+    sql """INSERT INTO ivm_unnamed_swap_keys_base VALUES (1, 10, 20)"""
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_swap_keys"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_swap_keys
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "ivm_use_full_keys" = "true"
+        )
+        AS SELECT a AS b, b AS a, COUNT(*) FROM ivm_unnamed_swap_keys_base GROUP BY a, b;
+    """
+    refreshComplete("mv_unnamed_swap_keys")
+    sql """INSERT INTO ivm_unnamed_swap_keys_base VALUES (2, 10, 20)"""
+    def dryRunSwapKeys = sql_return_maparray """REFRESH MATERIALIZED VIEW mv_unnamed_swap_keys INCREMENTAL WITH DRY RUN"""
+    assertEquals(1, dryRunSwapKeys.size())
+    assertEquals(2L, (dryRunSwapKeys[0].__count_2 as Number).longValue())
+    refreshIncremental("mv_unnamed_swap_keys")
+    order_qt_swap_keys """SELECT b, a, __count_2 FROM mv_unnamed_swap_keys"""
+
+    // 19. Unnamed SUM over grouped CAST expression alongside colliding COUNT(*) AS 'sum(x)':
+    // intermediate project rename must be carried to BindSink so SUM reads __sum_1, not COUNT(*).
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_cast_group_sum"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_cast_group_sum
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT CAST(g AS BIGINT) AS x, SUM(CAST(g AS BIGINT)), COUNT(*) AS 'sum(x)'
+           FROM ivm_unnamed_agg_collide_base GROUP BY CAST(g AS BIGINT);
+    """
+    refreshComplete("mv_unnamed_cast_group_sum")
+    sql """INSERT INTO ivm_unnamed_agg_collide_base VALUES (4, 10)"""
+    def dryRunCastGroupSum = sql_return_maparray """REFRESH MATERIALIZED VIEW mv_unnamed_cast_group_sum INCREMENTAL WITH DRY RUN"""
+    assertEquals(1, dryRunCastGroupSum.size())
+    assertEquals(40L, (dryRunCastGroupSum[0].__sum_1 as Number).longValue())
+    assertEquals(4L, (dryRunCastGroupSum[0].'sum(x)' as Number).longValue())
+    refreshIncremental("mv_unnamed_cast_group_sum")
+    order_qt_cast_group_sum """SELECT x, __sum_1, `sum(x)` FROM mv_unnamed_cast_group_sum"""
+
+    // 20. Two-sided join delta (UnionAll) must preserve original MySQL org_name/org_table across consumption.
+    sql """DROP TABLE IF EXISTS ivm_unnamed_join_meta_l"""
+    sql """DROP TABLE IF EXISTS ivm_unnamed_join_meta_r"""
+    sql """
+        CREATE TABLE ivm_unnamed_join_meta_l (
+            id INT,
+            j INT
+        ) UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "true",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "true"
+        );
+    """
+    sql """
+        CREATE TABLE ivm_unnamed_join_meta_r (
+            id INT,
+            j INT,
+            v INT
+        ) UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "true",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "true"
+        );
+    """
+    sql """INSERT INTO ivm_unnamed_join_meta_l VALUES (1, 5)"""
+    sql """INSERT INTO ivm_unnamed_join_meta_r VALUES (10, 5, 10)"""
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_join_meta"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_join_meta
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT l.id AS key_id, r.v + 1 FROM ivm_unnamed_join_meta_l l JOIN ivm_unnamed_join_meta_r r ON l.j = r.j;
+    """
+    refreshComplete("mv_unnamed_join_meta")
+    sql """INSERT INTO ivm_unnamed_join_meta_l VALUES (2, 5)"""
+    sql """INSERT INTO ivm_unnamed_join_meta_r VALUES (11, 5, 20)"""
+    def joinMetaPopulated = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_join_meta INCREMENTAL WITH DRY RUN""")
+    assertTrue(joinMetaPopulated.rows.size() > 0)
+    refreshIncremental("mv_unnamed_join_meta")
+    def joinMetaEmpty = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_join_meta INCREMENTAL WITH DRY RUN""")
+    assertEquals(0, joinMetaEmpty.rows.size())
+    assertEquals(joinMetaPopulated.labels, joinMetaEmpty.labels)
+    assertEquals(joinMetaPopulated.names, joinMetaEmpty.names)
+    assertEquals(joinMetaPopulated.tables, joinMetaEmpty.tables)
+    assertEquals(joinMetaPopulated.types, joinMetaEmpty.types)
 }

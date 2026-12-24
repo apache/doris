@@ -311,11 +311,25 @@ public class IvmDeltaRewriteHelper {
             if (targetColumn != null) {
                 valueExpr = coerceToSinkColumnType(valueExpr, DataType.fromCatalogType(targetColumn.getType()));
             }
+            if (valueExpr instanceof SlotReference && sourceExpr instanceof SlotReference) {
+                valueExpr = preserveSlotOrigin((SlotReference) valueExpr, (SlotReference) sourceExpr);
+            }
         }
         if (valueExpr instanceof Slot && colName.equals(((Slot) valueExpr).getName())) {
             return (Slot) valueExpr;
         }
         return new Alias(valueExpr, colName);
+    }
+
+    private SlotReference preserveSlotOrigin(SlotReference deltaSlot, SlotReference sourceSlot) {
+        if (deltaSlot.getOneLevelColumn().isPresent()
+                || !sourceSlot.getOneLevelColumn().isPresent()
+                || !deltaSlot.getDataType().equals(sourceSlot.getDataType())) {
+            return deltaSlot;
+        }
+        return sourceSlot.withExprId(deltaSlot.getExprId())
+                .withName(deltaSlot.getName())
+                .withNullable(deltaSlot.nullable());
     }
 
     /**

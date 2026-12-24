@@ -472,6 +472,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             for (Slot keySlot : childKeys) {
                 NamedExpression projected = findProjectedKey(baseOutputs, keySlot);
                 if (projected != null) {
+                    if (!projected.getExprId().equals(keySlot.getExprId())) {
+                        rewriteResult.recordIdentityKeyOrigin(projected.getExprId(), keySlot.getExprId());
+                    }
                     survivingKeys.add(projected.toSlot());
                 } else if (IvmUtil.isIvmHiddenColumn(keySlot.getName())) {
                     // Already materialized by a lower layer: keep the hidden key slot as is.
@@ -1074,18 +1077,18 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                 String keyName = keySlot.getName();
                 if (IvmUtil.isIvmHiddenColumn(keyName)) {
                     sinkKeys.add(keySlot);
-                } else if (findProjectedKey(finalOutputs, keySlot) != null) {
-                    // The key is already materialized by an output that directly emits the
-                    // key slot (bare slot or alias over it). Matching by slot identity -
-                    // as the project layer does - instead of by name is required: a
-                    // same-named key from another table (e.g. r.id next to an output l.id)
-                    // must still be materialized under its own hidden column, or the
-                    // full-keys identity set silently loses one dimension.
-                    sinkKeys.add(keySlot);
                 } else {
-                    Alias hiddenAlias = materializeHiddenKey(keySlot);
-                    finalOutputs.add(hiddenAlias);
-                    sinkKeys.add(hiddenAlias.toSlot());
+                    NamedExpression projected = findProjectedKey(finalOutputs, keySlot);
+                    if (projected != null) {
+                        if (!projected.getExprId().equals(keySlot.getExprId())) {
+                            rewriteResult.recordIdentityKeyOrigin(projected.getExprId(), keySlot.getExprId());
+                        }
+                        sinkKeys.add(projected.toSlot());
+                    } else {
+                        Alias hiddenAlias = materializeHiddenKey(keySlot);
+                        finalOutputs.add(hiddenAlias);
+                        sinkKeys.add(hiddenAlias.toSlot());
+                    }
                 }
             }
         }
@@ -1304,8 +1307,10 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         if (projected == null) {
             projected = findProjectedStateThroughCast(outputs, stateSlot);
         }
-        return projected != null && mtmv.getColumn(projected.getName()) != null
-                ? projected.toSlot() : null;
+        if (projected != null) {
+            return projected.toSlot();
+        }
+        return target.getValueStateSlot();
     }
 
     private NamedExpression findProjectedStateThroughCast(List<NamedExpression> outputs, Slot stateSlot) {
@@ -1412,8 +1417,10 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             }
             requiredStateSlots.addAll(target.getHiddenStateSlots().values());
         }
+        MTMV mtmv = ivmRewriteContext.getMtmv();
         for (Slot stateSlot : requiredStateSlots) {
-            if (!persistedColumns.contains(stateSlot.getName())) {
+            if (!persistedColumns.contains(stateSlot.getName())
+                    || (mtmv != null && mtmv.getColumn(stateSlot.getName()) == null)) {
                 throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                         "IVM normalization error: aggregate state column '" + stateSlot.getName()
                                 + "' is missing from the normalized MV output, so incremental refresh"
