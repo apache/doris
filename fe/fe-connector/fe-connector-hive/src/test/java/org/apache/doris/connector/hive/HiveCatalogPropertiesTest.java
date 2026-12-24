@@ -49,6 +49,20 @@ class HiveCatalogPropertiesTest {
     }
 
     @Test
+    void parentQuotaChangeIgnoresOnlyMalformedLegacyHudiWeight() {
+        HiveConnectorProvider provider = new HiveConnectorProvider();
+        String child = "meta.cache.hudi.fs_view.max-weight";
+        String parent = "meta.cache.max-weight";
+        Map<String, String> stored = HiveTestProperties.mapWith(child, "bad");
+        provider.validatePropertiesForUpdate(stored, Map.of(parent, "1MB"));
+        provider.validatePropertiesForUpdate(HiveTestProperties.mapWith(child, "1MB"), Map.of(parent, "2MB"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validatePropertiesForUpdate(
+                HiveTestProperties.mapWith(child, "2MB"), Map.of(parent, "1MB")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validatePropertiesForUpdate(
+                stored, Map.of(parent, "1MB", child, "bad")));
+    }
+
+    @Test
     void bindsEveryKeyAndDefaults() {
         Map<String, String> m = HiveTestProperties.mapWith(
                 HiveCatalogProperties.HMS_CLIENT_POOL_SIZE, "16",

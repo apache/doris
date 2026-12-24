@@ -290,6 +290,12 @@ public class HudiConnector implements Connector {
         metaCache.invalidateTable(dbName, tableName);
     }
 
+    @Override
+    public void invalidatePartition(String dbName, String tableName, List<String> partitionNames) {
+        // An HMS partition refresh need not advance Hudi's timeline. The view is scoped to the table.
+        invalidateTable(dbName, tableName);
+    }
+
     /**
      * REFRESH DATABASE hook: invalidate every cached table in this database.
      */

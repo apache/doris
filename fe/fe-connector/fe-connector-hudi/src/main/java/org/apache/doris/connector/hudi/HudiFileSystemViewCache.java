@@ -34,12 +34,18 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
+import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
+import java.nio.channels.ClosedByInterruptException;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 
 /** Doris owns view lifetime. Hudi owns partition listings and incremental timeline sync. */
 final class HudiFileSystemViewCache {
@@ -71,6 +77,13 @@ final class HudiFileSystemViewCache {
             views = null;
             return;
         }
+        // The view grows after admission. A load-time estimate cannot enforce a byte budget.
+        // Don't advertise an enabled cache in catalog_meta_cache_statistics if every lookup bypasses it.
+        if (spec.isWeightBounded() || owner.hasEnclosingWeightLimit()) {
+            LOG.info("Skipping Hudi filesystem view cache because a byte limit applies");
+            views = null;
+            return;
+        }
         views = owner.create(MetaCacheDefinition.<Key, Entry>builder("hudi-fs-view", spec,
                 k -> ScopePath.table(k.db(), k.table()))
                 .removalListener((k, entry, reason) -> entry.retire())
@@ -81,8 +94,7 @@ final class HudiFileSystemViewCache {
 
     static Lease acquire(HudiFileSystemViewCache cache, HudiTableHandle handle, HoodieTableMetaClient client) {
         boolean metadataEnabled = HoodieTableMetadataUtil.isFilesPartitionAvailable(client);
-        // A live view grows after admission. A load-time estimate cannot enforce a byte budget.
-        if (cache != null && cache.views != null && !cache.views.isWeightBounded()
+        if (cache != null && cache.views != null
                 && handle.getQueryInstant() == null && handle.getBeginInstant() == null) {
             Lease lease = cache.tryAcquire(Key.of(handle, client, metadataEnabled), client);
             if (lease != null) {
@@ -106,13 +118,25 @@ final class HudiFileSystemViewCache {
             LOG.debug("Cannot acquire cached Hudi view, using the statement client", e);
             return null;
         }
-        try {
-            return entry.acquire(client);
-        } catch (RuntimeException | Error e) {
-            // Never evict a replacement installed by a concurrent refresh.
-            views.observe(key, entry).ifPresent(o -> o.invalidateIfCurrent(() -> true));
-            throw e;
+        // Never evict a replacement installed by a concurrent refresh.
+        return entry.acquire(client, () -> views.observe(key, entry)
+                .ifPresent(o -> o.invalidateIfCurrent(() -> true)));
+    }
+
+    private static boolean recoverableRefreshFailure(Throwable failure) {
+        if (Thread.currentThread().isInterrupted()) {
+            return false;
         }
+        boolean ioFailure = false;
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof InterruptedException || cause instanceof CancellationException
+                    || cause instanceof ClosedByInterruptException || cause instanceof Error
+                    || (cause instanceof InterruptedIOException && !(cause instanceof SocketTimeoutException))) {
+                return false;
+            }
+            ioFailure |= cause instanceof IOException || cause instanceof HoodieIOException;
+        }
+        return ioFailure;
     }
 
     private Entry create(HoodieTableMetaClient source, boolean metadataEnabled) {
@@ -143,7 +167,7 @@ final class HudiFileSystemViewCache {
             this.view = view;
         }
 
-        Lease acquire(HoodieTableMetaClient statement) {
+        Lease acquire(HoodieTableMetaClient statement, Runnable invalidate) {
             boolean refresh;
             synchronized (this) {
                 if (retired || syncing) {
@@ -158,7 +182,18 @@ final class HudiFileSystemViewCache {
             boolean acquired = false;
             try {
                 if (refresh) {
-                    view.sync();
+                    try {
+                        view.sync();
+                    } catch (RuntimeException | Error e) {
+                        invalidate.run();
+                        if (!recoverableRefreshFailure(e)) {
+                            throw e;
+                        }
+                        // Only the cached client's extra refresh failed. Let the frozen statement
+                        // list its own files. Errors from that read must reach the caller.
+                        LOG.warn("Failed to sync cached Hudi view, using the statement client", e);
+                        return null;
+                    }
                     synchronized (this) {
                         syncing = false;
                     }

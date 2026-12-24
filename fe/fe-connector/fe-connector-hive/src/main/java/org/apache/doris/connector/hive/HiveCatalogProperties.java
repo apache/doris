@@ -227,9 +227,12 @@ public final class HiveCatalogProperties {
         // values persisted before validation was added one ALTER at a time.
         String sync = "hoodie.filesystem.view.incr.timeline.sync.enable";
         CacheSpec.checkBooleanProperty(submittedProperties.get(sync), sync);
-        if (submittedProperties.keySet().stream().anyMatch(k -> k.startsWith("meta.cache.hudi.")
-                && k.endsWith(".max-weight"))
-                || submittedProperties.containsKey("meta.cache.max-weight")) {
+        // A parent-only ALTER must compare the new limit with effective child weights. Runtime
+        // ignores a malformed persisted weight, but any newly submitted weight is always strict.
+        boolean submittedWeight = submittedProperties.keySet().stream()
+                .anyMatch(k -> k.startsWith("meta.cache.hudi.") && k.endsWith(".max-weight"));
+        if (submittedWeight || (submittedProperties.containsKey("meta.cache.max-weight")
+                && CacheSpec.fromProperties(raw, "hudi", "fs_view", CacheSpec.of(false, 0, 0)).isWeightBounded())) {
             CacheSpec.checkWeightProperties(raw, submittedProperties, "hudi", "fs_view");
         } else {
             CacheSpec.checkSubmittedEngineProperties(submittedProperties, "hudi");
