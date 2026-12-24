@@ -773,6 +773,7 @@ class Config {
     }
 
     static void fillDefaultConfig(Config config) {
+        StorageConfig.normalizeCosEndpoint(config.otherConfigs)
         String fixtureSource = StorageConfig.selectFixtureProvider(config.otherConfigs)
         if (fixtureSource != null) {
             config.s3Source = fixtureSource

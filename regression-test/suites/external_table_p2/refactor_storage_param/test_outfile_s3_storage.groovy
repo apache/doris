@@ -24,11 +24,12 @@ suite("test_outfile_s3_storage", "p2,external") {
     }
     def export_table_name = "test_outfile_s3_storage"
 
-    def s3_tvf = {bucket, s3_endpoint, region, ak, sk, path ->
-        String base = StorageConfig.fixtureUrl("S3", bucket, s3_endpoint, "http")
+    def s3_tvf = {bucket, s3_endpoint, region, ak, sk, path, boolean pathStyle = false ->
+        String base = StorageConfig.fixtureUrl("S3", bucket, s3_endpoint, "http", pathStyle)
         order_qt_s3_tvf_1_http """ SELECT * FROM S3 (
             "uri" = "${base}${path}0.parquet",
             "s3.endpoint" = "${s3_endpoint}",
+            "use_path_style" = "${pathStyle}",
             "s3.access_key"= "${ak}",
             "s3.secret_key" = "${sk}",
             "format" = "parquet",
@@ -78,6 +79,8 @@ suite("test_outfile_s3_storage", "p2,external") {
         s3_endpoint = requireConf("awsEndpoint")
         region = requireConf("awsRegion")
         bucket = requireConf("awsBucket")
+        // The virtual-host parser treats only the first DNS label as the bucket.
+        boolean pathStyle = bucket.contains(".")
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -93,7 +96,7 @@ suite("test_outfile_s3_storage", "p2,external") {
             );
         """
         def outfile_url = res[0][3];
-        s3_tvf(bucket, s3_endpoint, region, ak, sk, outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1));
+        s3_tvf(bucket, s3_endpoint, region, ak, sk, outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1), pathStyle)
 
         // 2. test AWS_ENDPOINT
         outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -109,7 +112,7 @@ suite("test_outfile_s3_storage", "p2,external") {
             );
         """
         outfile_url = res[0][3];
-        s3_tvf(bucket, s3_endpoint, region, ak, sk, outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1));
+        s3_tvf(bucket, s3_endpoint, region, ak, sk, outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1), pathStyle)
 
     } finally {
     }

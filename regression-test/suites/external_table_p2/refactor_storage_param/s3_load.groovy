@@ -110,7 +110,9 @@ suite("refactor_storage_param_s3_load", "p2,external") {
                 "timeout" = "3600"
             );
         """
-        Awaitility.await().atMost(60, SECONDS).pollInterval(5, SECONDS).until({
+        // Cloud Broker Load delays each of its two retries by 60 seconds.
+        long waitSeconds = expectedError != null && isCloudMode() ? 180L : 60L
+        Awaitility.await().atMost(waitSeconds, SECONDS).pollInterval(5, SECONDS).until({
             def loadResult = sql """
            show load where label = '${label}'
            """
@@ -134,9 +136,15 @@ suite("refactor_storage_param_s3_load", "p2,external") {
     s3Load("s3://${bucket}${filePath}", bucket, "s3.endpoint", endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "false")
     s3Load("s3://${bucket}${filePath}", bucket, "s3.endpoint", endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "")
     s3Load("s3://${bucket}${filePath}", bucket, "s3.endpoint", endpoint, "s3.region", region, "AWS_ACCESS_KEY", ak, "AWS_SECRET_KEY", sk, "")
-    s3Load("http://${bucket}.${authority}${filePath}", bucket, "s3.endpoint", endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "false")
-    s3Load("http://${bucket}.${authority}${filePath}", bucket, "s3.endpoint", endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "")
-    s3Load("https://${bucket}${filePath}", bucket, "s3.endpoint", endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "false")
+    boolean awsPathStyle = bucket.contains(".")
+    String httpPath = StorageConfig.fixtureUrl("S3", bucket, authority, "http", awsPathStyle)
+    String httpsPath = awsPathStyle ? "https://${authority}/${bucket}" : "https://${bucket}"
+    s3Load(httpPath + filePath, bucket, "s3.endpoint", endpoint, "s3.region", region,
+            "s3.access_key", ak, "s3.secret_key", sk, awsPathStyle.toString())
+    s3Load(httpPath + filePath, bucket, "s3.endpoint", endpoint, "s3.region", region,
+            "s3.access_key", ak, "s3.secret_key", sk, awsPathStyle ? "true" : "")
+    s3Load(httpsPath + filePath, bucket, "s3.endpoint", endpoint, "s3.region", region,
+            "s3.access_key", ak, "s3.secret_key", sk, awsPathStyle.toString())
 
     shouldFail {
         s3Load("https://${bucket}${filePath}", bucket, "", endpoint, "s3.region", region, "s3.access_key", "", "s3.secret_key", sk, "false")

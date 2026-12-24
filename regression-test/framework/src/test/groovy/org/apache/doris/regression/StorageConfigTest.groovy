@@ -65,6 +65,36 @@ class StorageConfigTest {
     }
 
     @Test
+    void awsTvfPreservesEndpointAndDottedBucket() {
+        assertEquals("", StorageConfig.awsTvfEndpointKey("s3.us-east-1.amazonaws.com", "us-east-1"))
+        assertEquals("s3.endpoint", StorageConfig.awsTvfEndpointKey("https://s3.cn-north-1.amazonaws.com.cn", "cn-north-1"))
+        assertEquals("s3.endpoint", StorageConfig.awsTvfEndpointKey("https://s3.ap-east-1.amazonaws.com:443", "ap-east-1"))
+        assertEquals("https://s3.us-east-1.amazonaws.com/logs.prod",
+                StorageConfig.fixtureUrl("S3", "logs.prod", "https://s3.us-east-1.amazonaws.com", "http", true))
+    }
+
+    @Test
+    void cosEndpointIsNormalizedBeforeFixtureSelection() {
+        File conf = new File(configDirectory, "regression-conf.groovy")
+        conf.text = """
+            fixtureStorageProvider = "cos"
+            cosRegion = "ap-beijing"
+            cosEndpoint = "https://cos.ap-beijing.myqcloud.com:443/"
+            cosBucket = "fixtures-1234567890"
+            cosAccessKey = "test-access"
+            cosSecretKey = "test-secret"
+            awsEndpoint = "https://s3.ap-east-1.amazonaws.com:443"
+        """
+        def settings = Config.parseCommandLine(ConfigOptions.initCommands(["-cf", conf.path] as String[])).otherConfigs
+        assertEquals("https://cos.ap-beijing.myqcloud.com", settings.cosEndpoint)
+        assertEquals(settings.cosEndpoint, settings.s3Endpoint)
+        assertEquals("https://s3.ap-east-1.amazonaws.com:443", settings.awsEndpoint)
+        settings.cosEndpoint = "http://cos.example.test:9000/"
+        StorageConfig.normalizeCosEndpoint(settings)
+        assertEquals("http://cos.example.test:9000", settings.cosEndpoint)
+    }
+
+    @Test
     void legacyAzureProfileMigratesToTheAccountEndpoint() {
         File conf = new File(configDirectory, "regression-conf.groovy")
         conf.text = """

@@ -61,19 +61,21 @@ suite("test_paimon_gcs", "p2,external") {
             for (boolean withRegion : [false, true]) {
                 String tag = propertyPrefix + (withRegion ? "_with_region" : "_without_region")
                 String catalog = "paimon_gcs_${tag}_${runId}"
-                createCatalog(catalog, propertyPrefix, withRegion)
-                onCleanup "DROP CATALOG ${catalog}"
-                "order_qt_${tag}" "SELECT id, label FROM ${catalog}.gcs_db.gcs_fixture"
-                "order_qt_${tag}_snapshot_1" """
-                    SELECT id, label FROM ${catalog}.gcs_db.gcs_fixture FOR VERSION AS OF 1
-                """
-                "order_qt_${tag}_increment" """
-                    SELECT id, label FROM ${catalog}.gcs_db.gcs_fixture
-                    @incr('startSnapshotId'='1', 'endSnapshotId'='2', 'incrementalBetweenScanMode'='delta')
-                """
-                "order_qt_${tag}_snapshots" """
-                    SELECT snapshot_id, total_record_count FROM ${catalog}.gcs_db.gcs_fixture\$snapshots
-                """
+                withPaimonFixtures { onReaderCleanup ->
+                    createCatalog(catalog, propertyPrefix, withRegion)
+                    onReaderCleanup "DROP CATALOG ${catalog}"
+                    "order_qt_${tag}" "SELECT id, label FROM ${catalog}.gcs_db.gcs_fixture"
+                    "order_qt_${tag}_snapshot_1" """
+                        SELECT id, label FROM ${catalog}.gcs_db.gcs_fixture FOR VERSION AS OF 1
+                    """
+                    "order_qt_${tag}_increment" """
+                        SELECT id, label FROM ${catalog}.gcs_db.gcs_fixture
+                        @incr('startSnapshotId'='1', 'endSnapshotId'='2', 'incrementalBetweenScanMode'='delta')
+                    """
+                    "order_qt_${tag}_snapshots" """
+                        SELECT snapshot_id, total_record_count FROM ${catalog}.gcs_db.gcs_fixture\$snapshots
+                    """
+                }
             }
         }
     }

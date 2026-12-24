@@ -101,16 +101,19 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
         String authority = StorageConfig.endpointAuthority(s3_endpoint)
         region = requireConf("awsRegion")
         bucket = requireConf("awsBucket")
+        String awsEndpointKey = StorageConfig.awsTvfEndpointKey(s3_endpoint, region)
+        boolean awsPathStyle = bucket.contains(".")
+        String awsUrl = StorageConfig.fixtureUrl("S3", bucket, authority, "http", awsPathStyle)
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
-        s3_tvf("http://${bucket}.${authority}", "", "s3.access_key", "s3.secret_key", "region", "false");
-        s3_tvf("http://${bucket}.${authority}", "", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "region", "false");
-        s3_tvf("http://${bucket}.${authority}", "", "s3.access_key", "s3.secret_key", "s3.region", "false");
+        s3_tvf(awsUrl, awsEndpointKey, "s3.access_key", "s3.secret_key", "region", awsPathStyle);
+        s3_tvf(awsUrl, awsEndpointKey, "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "region", awsPathStyle);
+        s3_tvf(awsUrl, awsEndpointKey, "s3.access_key", "s3.secret_key", "s3.region", awsPathStyle);
 
         //s3_tvf("http://${bucket}.${authority}", "", "s3.access_key" , "s3.secret_key", "region", "true");
-        s3_tvf("http://${bucket}.${authority}", "s3.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
-        s3_tvf("http://${authority}/${bucket}", "", "s3.access_key", "s3.secret_key", "region", "true");
+        s3_tvf(awsUrl, "s3.endpoint", "s3.access_key", "s3.secret_key", "region", awsPathStyle);
+        s3_tvf("http://${authority}/${bucket}", awsEndpointKey, "s3.access_key", "s3.secret_key", "region", "true");
         //s3_tvf("http://${authority}/${bucket}", "", "s3.access_key" , "s3.secret_key", "region", "false");
         // s3_tvf("s3://${s3_endpoint}/${bucket}", "", "s3.access_key" , "s3.secret_key", "region", "false");
         s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
