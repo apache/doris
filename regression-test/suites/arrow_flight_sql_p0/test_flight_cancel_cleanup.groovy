@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.Http
 import org.apache.arrow.driver.jdbc.shaded.com.google.protobuf.Any
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.flight.FlightClient
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.flight.Location
@@ -114,7 +115,7 @@ suite("test_flight_cancel_cleanup", "arrow_flight_sql") {
                 remaining = []
                 backends.each { backend ->
                     ids.each { id ->
-                        def body = new URL("http://${backend.Host}:${backend.HttpPort}/api/query_pipeline_tasks/${id}")
+                        def body = new URL(Http.opsRequest("http://${backend.Host}:${backend.HttpPort}/api/query_pipeline_tasks/${id}").url)
                                 .getText(connectTimeout: 3000, readTimeout: 3000)
                         if (!body.contains("not found")) {
                             remaining.add("${id}: ${body}")

@@ -476,7 +476,7 @@ Status validate_materialized_schema(const ::avro::NodePtr& input) {
 
 const LocalColumnIndex* find_avro_child_projection(const LocalColumnIndex* projection,
                                                    int32_t local_id) {
-    if (projection == nullptr || projection->project_all_children || projection->children.empty()) {
+    if (projection == nullptr || projection->is_full() || projection->children.empty()) {
         return nullptr;
     }
     const auto found = std::ranges::find_if(
@@ -486,7 +486,7 @@ const LocalColumnIndex* find_avro_child_projection(const LocalColumnIndex* proje
 }
 
 void normalize_avro_map_projection(const ::avro::NodePtr& input, LocalColumnIndex* projection) {
-    if (projection->project_all_children || projection->children.empty()) {
+    if (projection->is_full() || projection->children.empty()) {
         return;
     }
     const auto source = resolved_node(input);
@@ -508,7 +508,7 @@ void normalize_avro_map_projection(const ::avro::NodePtr& input, LocalColumnInde
         if (key == projection->children.end()) {
             projection->children.insert(projection->children.begin(), LocalColumnIndex::local(0));
         } else {
-            key->project_all_children = true;
+            key->mode = ProjectionMode::FULL;
         }
     }
     if (logical_map) {
@@ -567,8 +567,7 @@ void clone_projected_children(const ::avro::NodePtr& source, const ::avro::NodeP
 ::avro::NodePtr clone_projected_schema(const ::avro::NodePtr& input, AvroProjectionContext* context,
                                        const LocalColumnIndex* projection, bool root) {
     const auto source = resolved_node(input);
-    if (!root && (projection == nullptr || projection->project_all_children ||
-                  (projection->children.empty() && !projection->read_null_only))) {
+    if (!root && is_full_projection(projection)) {
         projection = nullptr;
     }
     auto& copies = context->copies[source.get()];
@@ -1297,10 +1296,7 @@ Status AvroReader::get_schema(std::vector<ColumnDefinition>* file_schema) const 
 
 std::unique_ptr<TableColumnMapper> AvroReader::create_column_mapper(
         TableColumnMapperOptions options) const {
-    // Avro reads eagerly, but its decoder can skip unselected nested values independently.
-    // A missing defaulted field needs only its parent STRUCT's null map.
-    return std::make_unique<MaterializedColumnMapper>(options,
-                                                      NestedProjection::CHILDREN_OR_NULL_MAP);
+    return std::make_unique<MaterializedColumnMapper>(options);
 }
 
 // Range ownership and initialization update the same absolute row-position state.

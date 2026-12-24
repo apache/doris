@@ -45,6 +45,7 @@
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
 #include "io/fs/obj_storage_file_system.h"
+#include "io/io_common.h"
 #include "load/load_path_mgr.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
@@ -58,6 +59,20 @@
 #include "util/uid_util.h"
 
 namespace doris {
+
+void RuntimeState::init_file_read_io_context(io::IOContext* io_ctx) const {
+    io_ctx->query_id = &query_id();
+    if (query_options().query_type == TQueryType::SELECT) {
+        io_ctx->reader_type = ReaderType::READER_QUERY;
+        // Missing options from an older FE must not enable a new remote-read policy.
+        io_ctx->enable_file_cache_io_adaptor =
+                query_options().__isset.enable_file_cache_io_adaptor &&
+                query_options().enable_file_cache_io_adaptor;
+        if (auto* query_ctx = get_query_ctx(); query_ctx != nullptr) {
+            io_ctx->remote_scan_cache_write_limiter = query_ctx->remote_scan_cache_write_limiter();
+        }
+    }
+}
 
 segment_v2::CompressionTypePB RuntimeState::fragement_transmission_compression_type() const {
     if (_query_options.__isset.fragment_transmission_compression_codec) {
@@ -227,15 +242,7 @@ RuntimeState::RuntimeState(const TPlanFragmentExecParams& fragment_exec_params,
         : _profile("Fragment " + print_id(fragment_exec_params.fragment_instance_id)),
           _load_channel_profile("<unnamed>"),
           _obj_pool(new ObjectPool()),
-          _unreported_error_idx(0),
           _query_id(fragment_exec_params.query_id),
-          _per_fragment_instance_idx(0),
-          _num_rows_load_total(0),
-          _num_rows_load_filtered(0),
-          _num_rows_load_unselected(0),
-          _num_print_error_rows(0),
-          _num_bytes_load_total(0),
-          _num_finished_scan_range(0),
           _query_ctx(ctx) {
     Status status =
             init(fragment_exec_params.fragment_instance_id, query_options, query_globals, exec_env);
@@ -250,17 +257,8 @@ RuntimeState::RuntimeState(const TUniqueId& instance_id, const TUniqueId& query_
         : _profile("Fragment " + print_id(instance_id)),
           _load_channel_profile("<unnamed>"),
           _obj_pool(new ObjectPool()),
-          _unreported_error_idx(0),
           _query_id(query_id),
           _fragment_id(fragment_id),
-          _per_fragment_instance_idx(0),
-          _num_rows_load_total(0),
-          _num_rows_load_filtered(0),
-          _num_rows_load_unselected(0),
-          _num_rows_filtered_in_strict_mode_partial_update(0),
-          _num_print_error_rows(0),
-          _num_bytes_load_total(0),
-          _num_finished_scan_range(0),
           _query_ctx(ctx) {
     Status status = init(instance_id, query_options, query_globals, exec_env);
     DORIS_CHECK(status.ok()) << status;
@@ -273,17 +271,8 @@ RuntimeState::RuntimeState(const TUniqueId& query_id, int32_t fragment_id,
         : _profile(fmt::format("PipelineX(fragment_id={})", fragment_id)),
           _load_channel_profile("<unnamed>"),
           _obj_pool(new ObjectPool()),
-          _unreported_error_idx(0),
           _query_id(query_id),
           _fragment_id(fragment_id),
-          _per_fragment_instance_idx(0),
-          _num_rows_load_total(0),
-          _num_rows_load_filtered(0),
-          _num_rows_load_unselected(0),
-          _num_rows_filtered_in_strict_mode_partial_update(0),
-          _num_print_error_rows(0),
-          _num_bytes_load_total(0),
-          _num_finished_scan_range(0),
           _query_ctx(ctx) {
     // TODO: do we really need instance id?
     Status status = init(TUniqueId(), query_options, query_globals, exec_env);
@@ -298,17 +287,8 @@ RuntimeState::RuntimeState(const TUniqueId& query_id, int32_t fragment_id,
         : _profile(fmt::format("PipelineX(fragment_id={})", fragment_id)),
           _load_channel_profile("<unnamed>"),
           _obj_pool(new ObjectPool()),
-          _unreported_error_idx(0),
           _query_id(query_id),
-          _fragment_id(fragment_id),
-          _per_fragment_instance_idx(0),
-          _num_rows_load_total(0),
-          _num_rows_load_filtered(0),
-          _num_rows_load_unselected(0),
-          _num_rows_filtered_in_strict_mode_partial_update(0),
-          _num_print_error_rows(0),
-          _num_bytes_load_total(0),
-          _num_finished_scan_range(0) {
+          _fragment_id(fragment_id) {
     Status status = init(TUniqueId(), query_options, query_globals, exec_env);
     DORIS_CHECK(status.ok()) << status;
     _query_mem_tracker = query_mem_tracker;
@@ -316,11 +296,7 @@ RuntimeState::RuntimeState(const TUniqueId& query_id, int32_t fragment_id,
 }
 
 RuntimeState::RuntimeState(const TQueryOptions& query_options, const TQueryGlobals& query_globals)
-        : _profile("<unnamed>"),
-          _load_channel_profile("<unnamed>"),
-          _obj_pool(new ObjectPool()),
-          _unreported_error_idx(0),
-          _per_fragment_instance_idx(0) {
+        : _profile("<unnamed>"), _load_channel_profile("<unnamed>"), _obj_pool(new ObjectPool()) {
     Status status = init(TUniqueId(), query_options, query_globals, nullptr);
     _exec_env = ExecEnv::GetInstance();
     init_mem_trackers("<unnamed>");
@@ -328,16 +304,10 @@ RuntimeState::RuntimeState(const TQueryOptions& query_options, const TQueryGloba
 }
 
 RuntimeState::RuntimeState()
-        : _profile("<unnamed>"),
-          _load_channel_profile("<unnamed>"),
-          _obj_pool(new ObjectPool()),
-          _unreported_error_idx(0),
-          _per_fragment_instance_idx(0) {
+        : _profile("<unnamed>"), _load_channel_profile("<unnamed>"), _obj_pool(new ObjectPool()) {
     _query_options.batch_size = DEFAULT_BATCH_SIZE;
     _query_options.be_exec_version = BeExecVersionManager::get_newest_version();
     _timezone = TimezoneUtils::default_time_zone;
-    _timestamp_ms = 0;
-    _nano_seconds = 0;
     DORIS_CHECK(TimezoneUtils::find_cctz_time_zone(_timezone, _timezone_obj));
     _exec_env = ExecEnv::GetInstance();
     init_mem_trackers("<unnamed>");
@@ -712,20 +682,15 @@ Status RuntimeState::register_consumer_runtime_filter(
     bool need_merge = desc.has_remote_targets || need_local_merge ||
                       (desc.__isset.force_local_merge && desc.force_local_merge);
     RuntimeFilterMgr* mgr = need_merge ? global_runtime_filter_mgr() : local_runtime_filter_mgr();
-    RETURN_IF_ERROR(mgr->register_consumer_filter(this, desc, node_id, consumer_filter));
-    // Stamp the consumer with the current recursive CTE stage so that incoming publish RPCs
-    // from old rounds are detected and discarded.
-    // PFC must still be alive: this runs inside a pipeline task, so the execution context
-    // cannot have expired yet.
-    // In unit-test scenarios the task execution context is never set (no PipelineFragmentContext
-    // exists), so skip the stage stamping — the default stage (0) is correct.
+    // A late RPC must never see a newly registered recursive consumer at stage zero.
+    uint32_t stage = 0;
     if (task_execution_context_inited()) {
         auto pfc = std::static_pointer_cast<PipelineFragmentContext>(
                 get_task_execution_context().lock());
         DORIS_CHECK(pfc);
-        (*consumer_filter)->set_stage(pfc->rec_cte_stage());
+        stage = pfc->rec_cte_stage();
     }
-    return Status::OK();
+    return mgr->register_consumer_filter(this, desc, node_id, consumer_filter, stage);
 }
 
 bool RuntimeState::is_nereids() const {

@@ -2193,6 +2193,37 @@ TEST_F(VectorSearchTest, NprobeClampedToNlist) {
             << "nprobe = 0 should succeed after clamping to 1";
 }
 
+TEST_F(VectorSearchTest, HnswUnboundedQueueRespectsFiltersAndRangeHits) {
+    FaissBuildParameter build;
+    build.dim = 2;
+    build.max_degree = 8;
+    FaissVectorIndex index;
+    index.build(build);
+    const float vectors[] = {0, 0, 1, 0, 2, 0, 3, 0};
+    ASSERT_TRUE(index.add(4, vectors).ok());
+
+    // Exclude the nearest vector. Both searches must still return rows 1 and 2.
+    const float query[] = {0, 0};
+    auto allowed = roaring::Roaring::bitmapOf(3, 1, 2, 3);
+    HNSWSearchParameters params;
+    params.bounded_queue = false;
+    params.rows_of_segment = 4;
+    params.roaring = &allowed;
+    IndexSearchResult topn;
+    ASSERT_TRUE(index.ann_topn_search(query, 2, params, topn).ok());
+    EXPECT_EQ(*topn.roaring, roaring::Roaring::bitmapOf(2, 1, 2));
+
+    IndexSearchResult filtered_range;
+    ASSERT_TRUE(index.range_search(query, 2.5f, params, filtered_range).ok());
+    EXPECT_EQ(*filtered_range.roaring, roaring::Roaring::bitmapOf(2, 1, 2));
+
+    // Even without a selector, range search must not truncate the hits to one row.
+    allowed.add(0);
+    IndexSearchResult full_range;
+    ASSERT_TRUE(index.range_search(query, 2.5f, params, full_range).ok());
+    EXPECT_EQ(*full_range.roaring, roaring::Roaring::bitmapOf(3, 0, 1, 2));
+}
+
 // efSearch < k silently returns fewer results; after fix efSearch is
 // boosted to max(ef_search, k) so we always get k valid results.
 TEST_F(VectorSearchTest, EfSearchLinkedToK) {

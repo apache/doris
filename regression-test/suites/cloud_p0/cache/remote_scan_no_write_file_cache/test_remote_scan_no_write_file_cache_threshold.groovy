@@ -60,7 +60,7 @@ suite("test_remote_scan_no_write_file_cache_threshold", "docker") {
         def chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
         def clearFileCache = {
-            def result = Http.GET("http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true", true)
+            def result = Http.opsGet("http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true", true)
             logger.info("clear file cache result: ${result}")
             assert result.status.toString().equalsIgnoreCase("OK") : result
         }

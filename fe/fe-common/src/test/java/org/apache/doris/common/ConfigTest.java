@@ -87,6 +87,7 @@ public class ConfigTest {
                 "key_store_password",
                 "auth_token",
                 "fe_meta_auth_token",
+                "http_token",
                 "mysql_ssl_default_ca_certificate_password",
                 "mysql_ssl_default_server_certificate_password",
                 "initial_root_password");
@@ -468,6 +469,8 @@ public class ConfigTest {
 
     @ParameterizedTest
     @CsvSource({
+            "grpc_connect_timeout_ms, -1, 1",
+            "grpc_connect_timeout_ms, 0, 1",
             "min_clone_task_timeout_sec, 0, 1",
             "max_clone_task_timeout_sec, 0, 1",
             "try_commit_lock_timeout_seconds, -1, 0",

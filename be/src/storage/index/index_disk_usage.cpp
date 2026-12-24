@@ -317,7 +317,8 @@ void classify_clucene_file(std::string_view name, int64_t length, IndexDiskUsage
         record->posting_bytes += length;
     } else if (extension == "prx") {
         record->position_bytes += length;
-    } else if (extension == "nrm") {
+    } else if (extension == "nrm" || extension == "nrs") {
+        // dense norms, or sparse norms that hold only the rows with the field
         record->stats_bytes += length;
     } else {
         record->other_bytes += length;

@@ -18,20 +18,35 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
+#include <string>
+#include <thread>
 
+#include "common/config.h"
+#include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/cache_sink_operator.h"
 #include "exec/operator/cache_source_operator.h"
 #include "exec/operator/repeat_operator.h"
+#include "runtime/exec_env.h"
+#include "runtime/memory/global_memory_arbitrator.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
+#include "testutil/test_config.h"
+#include "util/defer_op.h"
+#include "util/mem_info.h"
 namespace doris {
 
 class QueryCacheMockChildOperator : public OperatorXBase {
@@ -422,7 +437,7 @@ TEST_F(QueryCacheOperatorTest, test_hit_cache) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3, 4, 5});
-        query_cache->insert(cache_key, version, result, {0, 2, 3}, 1);
+        EXPECT_TRUE(query_cache->insert(cache_key, version, result, {0, 2, 3}, 1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -487,7 +502,7 @@ TEST_F(QueryCacheOperatorTest, test_stale_full_recompute) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({100, 200});
-        query_cache->insert(cache_key, 100, result, {0}, 1);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -543,7 +558,7 @@ TEST_F(QueryCacheOperatorTest, test_incremental_merge) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3, 4, 5});
-        query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/1);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -642,7 +657,7 @@ TEST_F(QueryCacheOperatorTest, test_incremental_over_entry_limit) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3, 4, 5});
-        query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/0);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/0).ok());
     }
 
     source->_cache_param = cache_param;
@@ -721,7 +736,7 @@ TEST_F(QueryCacheOperatorTest, test_incremental_write_back_infeasible) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3, 4, 5});
-        query_cache->insert(cache_key, 100, result, {0}, 1);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -815,7 +830,7 @@ TEST_F(QueryCacheOperatorTest, test_incremental_fallback_reason_in_profile) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({100, 200});
-        query_cache->insert(cache_key, 100, result, {0}, 1);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -910,7 +925,7 @@ TEST_F(QueryCacheOperatorTest, test_hit_cache_multi_block_reordered_slots) {
         result.push_back(std::make_unique<Block>());
         *result.back() = Block({ColumnHelper::create_column_with_name<DataTypeInt32>({3}),
                                 ColumnHelper::create_column_with_name<DataTypeInt64>({30})});
-        query_cache->insert(cache_key, version, result, {11, 10}, 1);
+        EXPECT_TRUE(query_cache->insert(cache_key, version, result, {11, 10}, 1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -993,7 +1008,8 @@ TEST_F(QueryCacheOperatorTest, test_incremental_reordered_write_back) {
         result.push_back(std::make_unique<Block>());
         *result.back() = Block({ColumnHelper::create_column_with_name<DataTypeInt32>({3}),
                                 ColumnHelper::create_column_with_name<DataTypeInt64>({30})});
-        query_cache->insert(cache_key, 100, result, {11, 10}, 1, /*delta_count=*/0);
+        EXPECT_TRUE(
+                query_cache->insert(cache_key, 100, result, {11, 10}, 1, /*delta_count=*/0).ok());
     }
 
     source->_cache_param = cache_param;
@@ -1123,7 +1139,7 @@ TEST_F(QueryCacheOperatorTest, test_failed_final_delta_merge_publishes_nothing) 
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3});
-        query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/0);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/0).ok());
     }
 
     source->_cache_param = cache_param;
@@ -1179,6 +1195,190 @@ TEST_F(QueryCacheOperatorTest, test_failed_final_delta_merge_publishes_nothing) 
     doris::QueryCacheHandle stale_handle;
     EXPECT_TRUE(query_cache->lookup_any_version(cache_key, &stale_handle));
     EXPECT_EQ(stale_handle.get_cache_version(), 100);
+}
+
+DORIS_TEST_CONFIG(QueryCacheOperatorTest, test_write_back_oom_preserves_query_output) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(QueryCacheOperatorTest, test_write_back_oom_preserves_query_output) {
+    sink = std::make_unique<CacheSinkOperatorX>();
+    source = std::make_unique<CacheSourceOperatorX>();
+    auto string_type = std::make_shared<DataTypeString>();
+    auto* row_desc = new MockRowDescriptor {{string_type}, &pool};
+    child_op->set_mock_row_desc(std::unique_ptr<MockRowDescriptor>(row_desc));
+    EXPECT_TRUE(source->set_child(child_op));
+
+    TQueryCacheParam cache_param;
+    cache_param.node_id = 0;
+    cache_param.digest = "string_oom_digest";
+    cache_param.output_slot_mapping[0] = 0;
+    cache_param.tablet_to_range.insert({42, "test"});
+    cache_param.force_refresh_query_cache = false;
+    cache_param.entry_max_bytes = 1024 * 1024;
+    cache_param.entry_max_rows = 1000;
+
+    std::string cache_key;
+    int64_t version = 0;
+    ASSERT_TRUE(QueryCache::build_cache_key(scan_ranges, cache_param, &cache_key, &version).ok());
+
+    source->_cache_param = cache_param;
+    source->_query_cache_runtime = std::make_shared<QueryCacheRuntime>(cache_param, query_cache);
+    source->_row_descriptor = *row_desc;
+    create_local_state();
+    ASSERT_TRUE(source_local_state->_need_insert_cache);
+
+    const std::string payload(65536, 'q');
+    {
+        auto col = ColumnString::create();
+        col->insert_data(payload.data(), payload.size());
+        Block input;
+        input.insert({std::move(col), string_type, "s"});
+        ASSERT_TRUE(sink->sink(state.get(), &input, true).ok());
+    }
+
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto baseline = cache_tracker->consumption();
+    const auto previous_limit = cache_tracker->limit();
+    Defer restore_limit {[&] { cache_tracker->set_limit(previous_limit); }};
+    cache_tracker->set_limit(baseline + 4096);
+
+    Block output;
+    bool eos = false;
+    Status st;
+    std::thread reader([&] {
+        ScopedInitThreadContext init_ctx;
+        st = source->get_block(state.get(), &output, &eos);
+    });
+    reader.join();
+
+    EXPECT_TRUE(st.ok()) << st.to_string();
+    EXPECT_TRUE(eos);
+    ASSERT_EQ(output.rows(), 1);
+    const auto& out_col = assert_cast<const ColumnString&>(*output.get_by_position(0).column);
+    EXPECT_EQ(payload, out_col.get_data_at(0).to_string());
+    EXPECT_FALSE(source_local_state->_need_insert_cache);
+    EXPECT_TRUE(source_local_state->_local_cache_blocks.empty());
+
+    doris::QueryCacheHandle handle;
+    EXPECT_FALSE(query_cache->lookup(cache_key, version, &handle));
+    EXPECT_EQ(baseline, cache_tracker->consumption());
+}
+
+static Status query_cache_get_block_under_process_oom(CacheSourceOperatorX* source,
+                                                      RuntimeState* state, Block* output, bool* eos,
+                                                      bool* wait_gc_after, int* gc_waits) {
+    const int64_t saved_mem_limit = MemInfo::mem_limit();
+    const int64_t saved_soft_limit = MemInfo::soft_mem_limit();
+    auto* sp = SyncPoint::get_instance();
+    sp->set_call_back("Allocator::sys_memory_check:wait_gc", [gc_waits](auto&&) { ++*gc_waits; });
+    sp->enable_processing();
+    Defer clear_sp {[&] {
+        sp->disable_processing();
+        sp->clear_call_back("Allocator::sys_memory_check:wait_gc");
+    }};
+    Status st;
+    std::thread reader([&] {
+        ScopedInitThreadContext init_ctx;
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        memory.enable_wait_gc();
+        Defer restore_limits {[&] {
+            MemInfo::set_mem_limit_for_test(saved_mem_limit);
+            MemInfo::set_soft_mem_limit_for_test(saved_soft_limit);
+        }};
+        // Enough headroom for the small result block, too small for the cached copy.
+        const int64_t tight_limit = GlobalMemoryArbitrator::process_memory_usage() + 4096;
+        MemInfo::set_mem_limit_for_test(tight_limit);
+        MemInfo::set_soft_mem_limit_for_test(tight_limit);
+        st = source->get_block(state, output, eos);
+        *wait_gc_after = memory.wait_gc();
+    });
+    reader.join();
+    return st;
+}
+
+DORIS_TEST_CONFIG(QueryCacheOperatorTest, test_write_back_process_oom_preserves_wait_gc) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+    config::thread_wait_gc_max_milliseconds = 200;
+}
+
+TEST_F(QueryCacheOperatorTest, test_write_back_process_oom_preserves_wait_gc) {
+    sink = std::make_unique<CacheSinkOperatorX>();
+    source = std::make_unique<CacheSourceOperatorX>();
+    auto string_type = std::make_shared<DataTypeString>();
+    auto* row_desc = new MockRowDescriptor {{string_type}, &pool};
+    child_op->set_mock_row_desc(std::unique_ptr<MockRowDescriptor>(row_desc));
+    EXPECT_TRUE(source->set_child(child_op));
+
+    TQueryCacheParam cache_param;
+    cache_param.node_id = 0;
+    cache_param.digest = "string_process_oom_wait_gc";
+    cache_param.output_slot_mapping[0] = 0;
+    cache_param.tablet_to_range.insert({42, "test"});
+    cache_param.force_refresh_query_cache = false;
+    cache_param.entry_max_bytes = 1024 * 1024;
+    cache_param.entry_max_rows = 1000;
+
+    std::string cache_key;
+    int64_t version = 0;
+    ASSERT_TRUE(QueryCache::build_cache_key(scan_ranges, cache_param, &cache_key, &version).ok());
+
+    source->_cache_param = cache_param;
+    source->_query_cache_runtime = std::make_shared<QueryCacheRuntime>(cache_param, query_cache);
+    source->_row_descriptor = *row_desc;
+    create_local_state();
+    ASSERT_TRUE(source_local_state->_need_insert_cache);
+
+    // Block 1 (64 KiB) is buffered for write-back before process memory pressure starts.
+    {
+        auto col = ColumnString::create();
+        const std::string payload(65536, 'p');
+        col->insert_data(payload.data(), payload.size());
+        Block input;
+        input.insert({std::move(col), string_type, "s"});
+        ASSERT_TRUE(sink->sink(state.get(), &input, false).ok());
+    }
+    {
+        Block first_output;
+        bool eos = false;
+        ASSERT_TRUE(source->get_block(state.get(), &first_output, &eos).ok());
+        ASSERT_FALSE(eos);
+        ASSERT_EQ(1, first_output.rows());
+    }
+
+    // Block 2 (tiny) triggers eos and write-back under tight process memory limit.
+    {
+        auto col = ColumnString::create();
+        col->insert_data("ok", 2);
+        Block input;
+        input.insert({std::move(col), string_type, "s"});
+        ASSERT_TRUE(sink->sink(state.get(), &input, true).ok());
+    }
+
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto baseline = cache_tracker->consumption();
+    Block output;
+    bool eos = false;
+    bool wait_gc_after = false;
+    int gc_waits = 0;
+    Status st = query_cache_get_block_under_process_oom(source.get(), state.get(), &output, &eos,
+                                                        &wait_gc_after, &gc_waits);
+    // The failed write-back must not enter the allocator's GC wait, and the thread
+    // keeps its own wait_gc setting afterwards.
+    EXPECT_EQ(0, gc_waits);
+
+    EXPECT_TRUE(st.ok()) << st.to_string();
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(wait_gc_after);
+    ASSERT_EQ(output.rows(), 1);
+    const auto& out_col = assert_cast<const ColumnString&>(*output.get_by_position(0).column);
+    EXPECT_EQ("ok", out_col.get_data_at(0).to_string());
+    EXPECT_FALSE(source_local_state->_need_insert_cache);
+    EXPECT_TRUE(source_local_state->_local_cache_blocks.empty());
+
+    doris::QueryCacheHandle handle;
+    EXPECT_FALSE(query_cache->lookup(cache_key, version, &handle));
+    EXPECT_EQ(baseline, cache_tracker->consumption());
 }
 
 } // namespace doris

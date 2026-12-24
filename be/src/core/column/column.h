@@ -501,6 +501,9 @@ public:
                                "update_equal_flags for " + get_name());
     }
 
+    /// Whether get_permutation can avoid sorting the whole column for this limit.
+    virtual bool can_use_partial_sort(size_t limit) const { return false; }
+
     /** Returns a permutation that sorts elements of this column,
       *  i.e. perm[i]-th element of source column should be i-th element of sorted column.
       * reverse - true: descending order, false: ascending order.

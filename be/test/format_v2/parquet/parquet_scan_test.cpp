@@ -283,7 +283,7 @@ public:
     enum class Op { GE, GT, LT };
 
     Int32ZoneMapExpr(int column_id, Op op, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _op(op),
               _value(value) {
@@ -358,7 +358,7 @@ private:
 class Int32PairSumExpr final : public VExpr {
 public:
     Int32PairSumExpr(int left_column_id, int right_column_id, int32_t upper_bound)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _left_column_id(left_column_id),
               _right_column_id(right_column_id),
               _upper_bound(upper_bound) {}
@@ -405,7 +405,7 @@ private:
 class Int32DirectGreaterExpr final : public VExpr {
 public:
     Int32DirectGreaterExpr(int column_id, int32_t lower_bound)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _lower_bound(lower_bound) {}
 
@@ -451,7 +451,7 @@ private:
 class Int64DirectGreaterExpr final : public VExpr {
 public:
     Int64DirectGreaterExpr(int column_id, int64_t lower_bound)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _lower_bound(lower_bound) {}
 
@@ -499,7 +499,8 @@ private:
 class AlwaysTrueSingleColumnExpr final : public VExpr {
 public:
     explicit AlwaysTrueSingleColumnExpr(int column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {}
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
+              _column_id(column_id) {}
 
     const std::string& expr_name() const override { return _expr_name; }
 
@@ -521,7 +522,7 @@ private:
 class ReaderValuesStringGreaterExpr final : public VExpr {
 public:
     ReaderValuesStringGreaterExpr(int column_id, std::string lower_bound)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _lower_bound(std::move(lower_bound)) {}
 
@@ -1101,6 +1102,46 @@ PreparedTopNConjunct create_topn_conjunct(RuntimeState* state, int column_id,
     DORIS_CHECK(conjunct->prepare(state, RowDescriptor()).ok());
     DORIS_CHECK(conjunct->open(state).ok());
     return {.query_context = std::move(query_context), .conjunct = std::move(conjunct)};
+}
+
+TEST(ParquetRuntimeFilterDirectReaderTest, TopNResultTypeMatchesInputNullability) {
+    const std::vector<std::pair<DataTypePtr, Field>> inputs {
+            {std::make_shared<DataTypeInt32>(), Field::create_field<TYPE_INT>(3)},
+            {std::make_shared<DataTypeString>(),
+             Field::create_field<TYPE_STRING>(std::string("charlie"))}};
+    for (const auto& [nested_type, bound] : inputs) {
+        for (bool nullable : {false, true}) {
+            const auto type = nullable ? make_nullable(nested_type) : nested_type;
+            SCOPED_TRACE(type->get_name());
+            RuntimeState state {TQueryOptions(), TQueryGlobals()};
+            auto prepared = create_topn_conjunct(&state, 0, type, bound, false);
+            auto column = type->create_column();
+            column->insert(nullable ? Field() : bound);
+            column->insert(bound);
+            Block block;
+            block.insert({std::move(column), type, "topn_column"});
+            for (bool publish_bound : {false, true}) {
+                if (publish_bound) {
+                    ASSERT_TRUE(
+                            prepared.query_context->get_runtime_predicate(10).update(bound).ok());
+                }
+                ColumnPtr result;
+                const auto status = prepared.conjunct->root()->execute_column(
+                        prepared.conjunct.get(), &block, nullptr, 2, result);
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_EQ(result->size(), 2);
+                const auto result_type = prepared.conjunct->root()->data_type();
+                const auto type_status = result_type->check_column(*result);
+                EXPECT_TRUE(type_status.ok()) << type_status;
+                EXPECT_EQ(result_type->is_nullable(), nullable);
+                // NULLS LAST rejects nulls after publication but preserves the nullable wrapper.
+                EXPECT_FALSE(result->is_null_at(0));
+                EXPECT_EQ(result->get_bool(0), !(nullable && publish_bound));
+                EXPECT_EQ(result->get_bool(1), 1);
+            }
+            prepared.conjunct->close();
+        }
+    }
 }
 
 template <PrimitiveType T>

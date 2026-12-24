@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.Http
 import org.apache.doris.regression.suite.ClusterOptions
 import groovy.json.JsonSlurper
 import org.apache.doris.regression.util.DebugPoint
@@ -37,12 +38,7 @@ def getProfileList = { String feBaseUrl ->
 }
 
 def getProfile = { String feBaseUrl, String id ->
-    def conn = new URL(feBaseUrl + "/api/profile/text/?query_id=$id").openConnection()
-    conn.setRequestMethod("GET")
-    def encoding = Base64.getEncoder().encodeToString(("root" + ":" +
-            "").getBytes("UTF-8"))
-    conn.setRequestProperty("Authorization", "Basic ${encoding}")
-    return conn.getInputStream().getText()
+    return Http.opsGet(feBaseUrl + "/api/profile/text/?query_id=$id", false, false)
 }
 
 def getProfileWithToken = { String feBaseUrl, String token ->

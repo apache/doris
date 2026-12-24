@@ -65,9 +65,10 @@ public:
 
     Status get_schema(std::vector<format::ColumnDefinition>* file_schema) const override;
 
-    std::unique_ptr<format::TableColumnMapper> create_column_mapper(
-            format::TableColumnMapperOptions options) const override;
     bool supports_rowid_fetch() const override { return true; }
+    FileProjectionCapabilities projection_capabilities() const override {
+        return {.independent_predicate_projection = true, .variant_leaf_projection = true};
+    }
 
     Status open(std::shared_ptr<format::FileScanRequest> request) override;
 
