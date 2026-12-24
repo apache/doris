@@ -45,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -263,6 +264,54 @@ public class MTMVPartitionUtilTest {
 
         Assertions.assertEquals("p_20241026000000000000000_20241027000000000000000",
                 MTMVPartitionUtil.generatePartitionName(rangeDesc));
+    }
+
+    @Test
+    public void testGeneratePartitionNameAvoidsUnicodeAndPunctuationCollisions() {
+        PartitionKeyDesc beijing = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("北京"))));
+        PartitionKeyDesc shanghai = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("上海"))));
+        PartitionKeyDesc emptyStr = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue(""))));
+        PartitionKeyDesc dash = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("a-b"))));
+        PartitionKeyDesc slash = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("a/b"))));
+        PartitionKeyDesc underscore = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("a_b"))));
+        PartitionKeyDesc plain = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("ab"))));
+
+        Set<String> names = Sets.newHashSet(
+                MTMVPartitionUtil.generatePartitionName(beijing),
+                MTMVPartitionUtil.generatePartitionName(shanghai),
+                MTMVPartitionUtil.generatePartitionName(emptyStr),
+                MTMVPartitionUtil.generatePartitionName(dash),
+                MTMVPartitionUtil.generatePartitionName(slash),
+                MTMVPartitionUtil.generatePartitionName(underscore),
+                MTMVPartitionUtil.generatePartitionName(plain));
+        Assertions.assertEquals(7, names.size(), "all distinct list partition values must produce unique names");
+        for (String name : names) {
+            Assertions.assertTrue(name.length() <= 50, "partition name exceeds max length: " + name);
+            Assertions.assertTrue(name.matches("p_[a-zA-Z0-9_]+"), "invalid partition name: " + name);
+        }
+        // Deterministic across repeated calls
+        Assertions.assertEquals(
+                MTMVPartitionUtil.generatePartitionName(beijing),
+                MTMVPartitionUtil.generatePartitionName(beijing));
+
+        // Unique name fallback when two distinct values share the same readable name
+        PartitionKeyDesc spaced = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("20201010 01:01:01"))));
+        PartitionKeyDesc compact = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("20201010010101"))));
+        Set<String> used = Sets.newHashSet();
+        String first = MTMVPartitionUtil.generateUniquePartitionName(spaced, used);
+        used.add(first);
+        String second = MTMVPartitionUtil.generateUniquePartitionName(compact, used);
+        Assertions.assertNotEquals(first, second);
+        Assertions.assertTrue(second.length() <= 50);
     }
 
     @Test

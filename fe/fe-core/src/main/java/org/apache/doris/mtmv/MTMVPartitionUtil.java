@@ -47,12 +47,14 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.google.common.hash.Hashing;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -200,9 +202,12 @@ public class MTMVPartitionUtil {
         Set<PartitionKeyDesc> relatedPartitionDescs = generateRelatedPartitionDescs(mvPartitionInfo, mvProperties,
                 partitionColumns, Maps.newHashMap())
                 .keySet();
+        Set<String> usedPartitionNames = Sets.newHashSet();
         for (PartitionKeyDesc partitionKeyDesc : relatedPartitionDescs) {
+            String partitionName = generateUniquePartitionName(partitionKeyDesc, usedPartitionNames);
+            usedPartitionNames.add(partitionName);
             SinglePartitionDesc singlePartitionDesc = new SinglePartitionDesc(true,
-                    generatePartitionName(partitionKeyDesc),
+                    partitionName,
                     partitionKeyDesc, partitionProperties);
             // mtmv can only has one partition col
             singlePartitionDesc.analyze(1, tableProperties);
@@ -480,6 +485,9 @@ public class MTMVPartitionUtil {
         return true;
     }
 
+    private static final int MAX_PARTITION_NAME_LENGTH = 50;
+    private static final int PARTITION_HASH_LENGTH = 12;
+
     /**
      * like p_00000101_20170201
      *
@@ -489,12 +497,100 @@ public class MTMVPartitionUtil {
     public static String generatePartitionName(PartitionKeyDesc desc) {
         Matcher matcher = PARTITION_NAME_PATTERN.matcher(desc.toSql());
         String prefix = hasNullPartitionValue(desc) ? PARTITION_NAME_NULL_PREFIX : PARTITION_NAME_PREFIX;
-        String partitionName = prefix + matcher.replaceAll("").replaceAll("\\,", "_");
-        if (partitionName.length() > 50) {
-            partitionName = partitionName.substring(0, 30) + Math.abs(Objects.hash(partitionName))
-                    + "_" + System.currentTimeMillis();
+        String baseName = prefix + matcher.replaceAll("").replaceAll("\\,", "_");
+        if (needsDisambiguatedName(desc) || baseName.length() > MAX_PARTITION_NAME_LENGTH) {
+            return appendDeterministicHash(baseName, desc);
         }
-        return partitionName;
+        return baseName;
+    }
+
+    /**
+     * Generates a partition name that does not collide with {@code existingNames}.
+     * Falls back to appending a deterministic digest (and numeric suffix if still needed) when two
+     * distinct partition descriptors sanitize to the same readable name.
+     */
+    public static String generateUniquePartitionName(PartitionKeyDesc desc, Set<String> existingNames) {
+        String candidate = generatePartitionName(desc);
+        if (existingNames == null || !existingNames.contains(candidate)) {
+            return candidate;
+        }
+        String hashed = appendDeterministicHash(candidate, desc);
+        if (!existingNames.contains(hashed)) {
+            return hashed;
+        }
+        int suffix = 1;
+        while (true) {
+            String suffixStr = "_" + suffix++;
+            int maxBaseLen = MAX_PARTITION_NAME_LENGTH - suffixStr.length();
+            String next = (hashed.length() > maxBaseLen ? hashed.substring(0, maxBaseLen) : hashed) + suffixStr;
+            if (!existingNames.contains(next)) {
+                return next;
+            }
+        }
+    }
+
+    /**
+     * Whether a list-partition desc contains values whose characters are stripped by
+     * {@link #PARTITION_NAME_PATTERN} in a way that can collide across distinct partition keys
+     * (such as empty strings, non-ASCII / Unicode text, or punctuation like {@code -}, {@code /}, {@code _}).
+     */
+    private static boolean needsDisambiguatedName(PartitionKeyDesc desc) {
+        if (!desc.hasInValues()) {
+            return false;
+        }
+        for (List<PartitionValue> values : desc.getInValues()) {
+            for (PartitionValue value : values) {
+                if (value.isNullPartition()) {
+                    continue;
+                }
+                String str = value.getStringValue();
+                if (StringUtils.isEmpty(str)) {
+                    return true;
+                }
+                for (int i = 0; i < str.length(); i++) {
+                    char ch = str.charAt(i);
+                    boolean isAsciiAlphaNum = (ch >= 'a' && ch <= 'z')
+                            || (ch >= 'A' && ch <= 'Z')
+                            || (ch >= '0' && ch <= '9');
+                    boolean isCommonTimestampSep = (ch == ' ' || ch == ':' || ch == '.');
+                    if (!isAsciiAlphaNum && !isCommonTimestampSep) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String appendDeterministicHash(String baseName, PartitionKeyDesc desc) {
+        String hash = Hashing.sha256()
+                .hashString(canonicalPartitionDescKey(desc), StandardCharsets.UTF_8)
+                .toString()
+                .substring(0, PARTITION_HASH_LENGTH);
+        boolean endsWithUnderscore = baseName.endsWith("_");
+        int maxPrefixLen = MAX_PARTITION_NAME_LENGTH - PARTITION_HASH_LENGTH - (endsWithUnderscore ? 0 : 1);
+        String prefix = baseName.length() > maxPrefixLen ? baseName.substring(0, maxPrefixLen) : baseName;
+        return prefix.endsWith("_") ? prefix + hash : prefix + "_" + hash;
+    }
+
+    private static String canonicalPartitionDescKey(PartitionKeyDesc desc) {
+        if (!desc.hasInValues()) {
+            return "R:" + desc.toSql();
+        }
+        StringBuilder sb = new StringBuilder("L:");
+        for (List<PartitionValue> tuple : desc.getInValues()) {
+            sb.append('[');
+            for (PartitionValue value : tuple) {
+                if (value.isNullPartition()) {
+                    sb.append("N;");
+                } else {
+                    String s = value.getStringValue();
+                    sb.append('V').append(s.length()).append(':').append(s).append(';');
+                }
+            }
+            sb.append(']');
+        }
+        return sb.toString();
     }
 
     /**
@@ -546,9 +642,16 @@ public class MTMVPartitionUtil {
      */
     public static void addPartition(MTMV mtmv, PartitionKeyDesc oldPartitionKeyDesc)
             throws DdlException {
+        Set<String> existingPartitionNames;
+        mtmv.readLock();
+        try {
+            existingPartitionNames = mtmv.getPartitionNames();
+        } finally {
+            mtmv.readUnlock();
+        }
         Map<String, String> partitionProperties = Maps.newHashMap();
         SinglePartitionDesc singlePartitionDesc = new SinglePartitionDesc(true,
-                generatePartitionName(oldPartitionKeyDesc),
+                generateUniquePartitionName(oldPartitionKeyDesc, existingPartitionNames),
                 oldPartitionKeyDesc, partitionProperties);
 
         AddPartitionOp addPartitionClause = new AddPartitionOp(singlePartitionDesc.translateToPartitionDefinition(),
