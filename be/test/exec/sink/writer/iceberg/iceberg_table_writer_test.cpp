@@ -225,7 +225,9 @@ protected:
         _helper.runtime_state->append_iceberg_commit_datas(&files);
         ASSERT_EQ(expected_files, files.size());
         PartitionRows ids_by_partition;
+        std::set<std::filesystem::path> reported_paths;
         for (const auto& file : files) {
+            EXPECT_TRUE(reported_paths.emplace(file.file_path).second);
             ASSERT_EQ(1, file.partition_values.size());
             ASSERT_GT(file.row_count, 0);
             const auto reader = ::parquet::ParquetFileReader::OpenFile(file.file_path);
@@ -247,6 +249,15 @@ protected:
                                                                    file_ids.end());
         }
         EXPECT_EQ(expected, ids_by_partition);
+
+        std::set<std::filesystem::path> written_paths;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(_temp.path())) {
+            if (entry.is_regular_file()) {
+                written_paths.insert(entry.path());
+            }
+        }
+        // An unused successor must not exist on disk, even if it was omitted from the report.
+        EXPECT_EQ(reported_paths, written_paths);
     }
 
     static std::vector<Block> standard_blocks() {
@@ -328,6 +339,19 @@ TEST_F(IcebergParquetRolloverTest, FinalSpillMergeRollsBeforeLaterRows) {
     // Each first batch has 36 bytes of rows plus a four-byte header, with rows still to merge.
     ASSERT_NO_FATAL_FAILURE(write_blocks(38, 1, TIcebergWriteType::REWRITE));
     check_output(4);
+}
+
+TEST_F(IcebergParquetRolloverTest, SpillSuccessorResetsSizeEstimate) {
+    // Each 72-byte run fits in memory. After the header pushes the first merged file above
+    // 74 bytes, multiple batches totaling 72 bytes must share one successor per partition.
+    ASSERT_NO_FATAL_FAILURE(
+            write_blocks(74, 2, TIcebergWriteType::REWRITE,
+                         {make_block({1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2},
+                                     {10, 12, 14, 16, 18, 20, 30, 32, 34, 36, 38, 40}),
+                          make_block({1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2},
+                                     {11, 13, 15, 17, 19, 21, 31, 33, 35, 37, 39, 41})}));
+    check_output(4, {{"1", {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21}},
+                     {"2", {30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41}}});
 }
 
 TEST_F(IcebergParquetRolloverTest, FirstSpillMergeFileCountsTheHeaderAfterDirectFlush) {
