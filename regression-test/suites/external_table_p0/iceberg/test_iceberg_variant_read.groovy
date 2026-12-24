@@ -1771,6 +1771,23 @@ public class AppendVariantEqualityDelete {
         ORDER BY id
     """
 
+    // The old event and the re-added event have different IDs. A cached predicate or a
+    // pruned Variant projection must use the schema of the requested snapshot on every visit.
+    [evolutionRenamed, evolutionWithAux, evolutionReadded, evolutionRenamed].each { snapshot ->
+        def metrics = spark_iceberg("""
+            select id, variant_get(event, '\$.metric', 'int')
+            from demo.${dbName}.variant_evolution version as of ${snapshot} order by id
+        """)
+        String source = "variant_evolution for version as of ${snapshot}"
+        String metric = "cast(event['metric'] as int)"
+        assertSparkDorisResultEquals(metrics.findAll { it[1] == null }.collect { [it[0]] },
+                sql("select id from ${source} where ${metric} is null order by id"))
+        assertSparkDorisResultEquals(metrics.findAll { it[1] != null && it[1] >= 20 },
+                sql("select id, ${metric} from ${source} where ${metric} >= 20 order by id"))
+        assertSparkDorisResultEquals(metrics.reverse().take(2),
+                sql("select id, ${metric} from ${source} order by id desc limit 2"))
+    }
+
     test {
         sql """SELECT payload FROM variant_evolution"""
         exception "payload"

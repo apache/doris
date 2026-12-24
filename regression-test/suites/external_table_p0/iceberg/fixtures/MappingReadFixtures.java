@@ -73,12 +73,18 @@ final class MappingReadFixtures {
 
         Schema imported = new Schema(Types.NestedField.optional(1, "rid", INT),
                 Types.NestedField.optional(2, "score", INT), Types.NestedField.optional(3, "metric", INT));
+        TableIdentifier partial = TableIdentifier.of(db, "partial_ids");
+        catalog.dropTable(partial, true);
+        Table sparse = catalog.createTable(partial, imported, PartitionSpec.unpartitioned(),
+                Map.of("format-version", "2"));
+        addImportedFile(sparse, "parquet", true);
+
         for (String format : new String[] {"parquet", "orc"}) {
             TableIdentifier name = TableIdentifier.of(db, "imported_" + format);
             catalog.dropTable(name, true);
             Table mixed = catalog.createTable(name, imported, PartitionSpec.unpartitioned(),
                     Map.of("format-version", "2"));
-            addImportedFile(mixed, format);
+            addImportedFile(mixed, format, false);
             // Embedded IDs in the next file must win for every mapping of the imported row.
             DataWriter<Record> writer = new GenericAppenderFactory(mixed.schema()).newDataWriter(
                     EncryptedFiles.plainAsEncryptedOutput(output(mixed, "parquet")), FileFormat.PARQUET, null);
@@ -136,8 +142,8 @@ final class MappingReadFixtures {
         table.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
     }
 
-    private static void addImportedFile(Table table, String format) throws Exception {
-        // Position, current name and historical name select different values. Native writers omit Iceberg IDs.
+    private static void addImportedFile(Table table, String format, boolean partialIds) throws Exception {
+        // Position, current name and historical name select different values.
         java.nio.file.Path dir = Files.createTempDirectory("imported");
         java.nio.file.Path file = dir.resolve("data." + format);
         OutputFile target = output(table, format);
@@ -147,8 +153,10 @@ final class MappingReadFixtures {
         Path path = new Path(file.toUri());
         try {
             if ("parquet".equals(format)) {
-                var type = MessageTypeParser.parseMessageType(
-                        "message data { optional int32 rid; optional int32 metric; optional int32 Legacy; }");
+                // A real ID on any field suppresses both name and position fallback for the file.
+                var type = MessageTypeParser.parseMessageType(partialIds
+                        ? "message data { optional int32 rid = 1; optional int32 metric; optional int32 Legacy = 2; }"
+                        : "message data { optional int32 rid; optional int32 metric; optional int32 Legacy; }");
                 try (var writer = ExampleParquetWriter.builder(path).withConf(conf).withType(type).build()) {
                     writer.write(new SimpleGroupFactory(type).newGroup()
                             .append("rid", 1).append("metric", 27).append("Legacy", 39));

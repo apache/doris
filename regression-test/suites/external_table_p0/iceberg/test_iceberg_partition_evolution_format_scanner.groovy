@@ -53,7 +53,7 @@ suite("test_iceberg_partition_evolution_format_scanner",
         )
     """
 
-    def savedOptions = ["enable_sql_cache", "enable_condition_cache", "runtime_filter_mode",
+    def savedOptions = ["enable_file_scanner_v2", "enable_sql_cache", "enable_condition_cache", "runtime_filter_mode",
                         "topn_lazy_materialization_threshold"].collectEntries { name ->
         [(name): sql("select @@${name}")[0][0]]
     }
@@ -410,9 +410,130 @@ suite("test_iceberg_partition_evolution_format_scanner",
                 }
             }
         }
+
+        // A repeated leaf spelling lives under two independently nullable parents.
+        // Resolve the full data first, then prune to the individual leaves in Doris.
+        String deep = "demo.${dbName}.deep_fields"
+        spark_iceberg_multi """
+            drop table if exists ${deep};
+            create table ${deep} (
+                rid int, items array<map<string,struct<`007`:int, other:int>>>,
+                props map<string,array<struct<`007`:int, other:int>>>, measurement double
+            ) using iceberg tblproperties ('format-version'='2', 'write.format.default'='parquet');
+            insert into ${deep} values
+                (1, array(map('k', named_struct('007', 11, 'other', 12))),
+                    map('k', array(named_struct('007', 21, 'other', 22))), cast('Infinity' as double)),
+                (2, array(null), map('k', array(null)), cast('-Infinity' as double)),
+                (3, array(), map(), null);
+            alter table ${deep} set tblproperties ('write.format.default'='orc');
+            insert into ${deep} values
+                (4, array(map('k', null)), map('k', array()), cast('NaN' as double)),
+                (5, array(map('k', named_struct('007', 51, 'other', 52))),
+                    map('k', array(named_struct('007', null, 'other', 62))), -0.0),
+                (6, null, null, 1.0);
+        """
+        sql "refresh catalog ${catalogName}"
+        def deepRows = spark_iceberg("""
+            select rid, try_element_at(try_element_at(items, 1), 'k').`007`,
+                   try_element_at(try_element_at(props, 'k'), 1).`007`,
+                   case when measurement > 1.0E300 then 1 else 0 end,
+                   case when measurement < -1.0E300 then 1 else 0 end
+            from ${deep} order by rid
+        """)
+        String leftLeaf = "struct_element(element_at(element_at(items, 1), 'k'), '007')"
+        String rightLeaf = "struct_element(element_at(element_at(props, 'k'), 1), '007')"
+        assertSparkDorisResultEquals(deepRows.collect { it.take(3) },
+                sql("select rid, ${leftLeaf}, ${rightLeaf} from deep_fields order by rid"))
+        assertSparkDorisResultEquals(deepRows.findAll { it[1] != null && it[2] == null }.collect { [it[0]] },
+                sql("select rid from deep_fields where ${leftLeaf} is not null and ${rightLeaf} is null order by rid"))
+        assertSparkDorisResultEquals(deepRows.findAll { it[1] == null }.collect { [it[0]] },
+                sql("select rid from deep_fields where ${leftLeaf} is null order by rid"))
+        ["measurement > 1.0E300", "measurement < -1.0E300"].eachWithIndex { filter, idx ->
+            assertSparkDorisResultEquals(deepRows.findAll { it[3 + idx] == 1 }.collect { [it[0]] },
+                    sql("select rid from deep_fields where ${filter} order by rid"))
+        }
+
+        // Three generations of the same spelling straddle three specs and two file formats.
+        // The physical order also changes, so a positional read cannot pass by accident.
+        String evolved = "demo.${dbName}.generation_mix"
+        spark_iceberg_multi """
+            drop table if exists ${evolved};
+            create table ${evolved} (rid int, grp int, sample int, label string, amount decimal(12,2))
+                using iceberg partitioned by (grp)
+                tblproperties ('format-version'='2', 'write.format.default'='parquet');
+            insert into ${evolved} values (1, -1, 10, 'AA', 1.01), (2, null, null, 'AB', null);
+            alter table ${evolved} rename column sample to intermediate;
+            alter table ${evolved} alter column intermediate type bigint;
+            alter table ${evolved} add column sample int first;
+            alter table ${evolved} replace partition field grp with bucket(4, grp);
+            alter table ${evolved} set tblproperties ('write.format.default'='orc');
+            insert into ${evolved} (rid, grp, intermediate, sample, label, amount) values
+                (3, -1, 2147483648, 30, 'AB', -2.00), (4, 2, 12, 40, null, 0.00);
+            alter table ${evolved} rename column intermediate to first_sample;
+            alter table ${evolved} drop column sample;
+            alter table ${evolved} replace partition field bucket(4, grp) with truncate(1, label);
+            alter table ${evolved} alter column amount type decimal(20,2);
+            alter table ${evolved} set tblproperties ('write.format.default'='parquet');
+            insert into ${evolved} (rid, grp, first_sample, label, amount) values
+                (5, 2, 12, 'BA', 10000000000.01), (6, null, 10, '', -10000000000.01);
+            alter table ${evolved} add column sample int;
+            alter table ${evolved} replace partition field truncate(1, label) with grp;
+            alter table ${evolved} set tblproperties ('write.format.default'='orc');
+            insert into ${evolved} (rid, grp, first_sample, sample, label, amount) values
+                (7, 2, 10, 70, 'BB', null), (8, null, 12, 80, 'AB', 1.01);
+        """
+        def layouts = spark_iceberg("select distinct spec_id, file_format from ${evolved}.files")
+        assertEquals(4, layouts.size())
+        assertEquals(3, layouts.collect { it[0] }.unique().size())
+        assertEquals(["ORC", "PARQUET"], layouts.collect { it[1].toString().toUpperCase() }.unique().sort())
+        String fields = "rid, grp, first_sample, sample, label, amount"
+        def generations = spark_iceberg("select ${fields} from ${evolved} order by rid")
+        sql "refresh catalog ${catalogName}"
+        // Use the same unfiltered reference across scanner, TopN and cache settings.
+        def compareGenerations = {
+            assertSparkDorisResultEquals(generations, sql("select ${fields} from generation_mix order by rid"))
+            assertSparkDorisResultEquals(generations.findAll { it[3] != null }.collect { [it[0], it[3]] },
+                    sql("select rid, sample from generation_mix where sample is not null order by rid"))
+            assertSparkDorisResultEquals(generations.findAll { it[1] == null || it[1] == -1 }.collect { [it[0]] },
+                    sql("select rid from generation_mix where grp is null or grp = -1 order by rid"))
+            assertSparkDorisResultEquals(generations.findAll { it[5] != null && it[5].abs() > 10000000000L }
+                    .collect { [it[0], it[5]] }, sql("""
+                select rid, amount from generation_mix
+                where amount < -10000000000 or amount > 10000000000 order by rid
+            """))
+            assertSparkDorisResultEquals(generations.reverse().take(3), sql("""
+                select ${fields} from generation_mix order by rid desc limit 3
+            """))
+        }
+        [false, true].each { scanner ->
+            sql "set enable_file_scanner_v2 = ${scanner}"
+            sql "set topn_lazy_materialization_threshold = 0"
+            compareGenerations()
+        }
+        sql "set topn_lazy_materialization_threshold = 10"
+        compareGenerations()
+        // Duplicate build keys must not collapse repeated matches in the probe side.
+        def joined = generations.collectMany { row ->
+            [10, 10, 2147483648L].findAll { it == row[2] }.collect { [row[0], row[1], row[3]] }
+        }
+        ["OFF", "GLOBAL"].each { mode ->
+            sql "set runtime_filter_mode = '${mode}'"
+            assertSparkDorisResultEquals(joined, sql("""
+                select g.rid, g.grp, g.sample from generation_mix g
+                join (select 10 as v union all select 10 union all select 2147483648) k
+                on g.first_sample = k.v order by g.rid
+            """))
+        }
+        // All files have IDs. Mapping a previous name onto a different live column must
+        // leave data and cached filter results unchanged, even across a metadata-only change.
+        spark_iceberg """alter table ${evolved} set tblproperties ('schema.name-mapping.default'=
+            '[{"field-id":2,"names":["sample"]},{"field-id":3,"names":["grp"]}]')"""
+        sql "refresh table generation_mix"
+        sql "set enable_condition_cache = true"
+        compareGenerations()
+        compareGenerations()
     } finally {
         savedOptions.each { name, value -> sql "set ${name} = '${value}'" }
-        sql """set enable_file_scanner_v2=true"""
         sql """drop catalog if exists ${catalogName}"""
     }
 }
