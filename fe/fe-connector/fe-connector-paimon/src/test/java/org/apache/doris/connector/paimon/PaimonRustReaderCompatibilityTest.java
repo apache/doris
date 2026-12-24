@@ -340,6 +340,31 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void testSingleFileReductionRowLimit() throws Exception {
+        // Aggregation and partial update can retain a whole run even with one small file.
+        for (String engine : Arrays.asList("aggregation", "partial-update")) {
+            for (int count : new int[] {1024, 1025}) {
+                FileStoreTable table = table(DataTypes.INT(), "aggregation".equals(engine)
+                        ? aggregate("sum") : ImmutableMap.of("merge-engine", engine));
+                GenericRow[] rows = new GenericRow[count];
+                for (int i = 0; i < count; ++i) {
+                    rows[i] = GenericRow.of(i, i);
+                }
+                commit(table, rows);
+                List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+                Assertions.assertEquals(1, splits.size());
+                DataSplit split = (DataSplit) splits.get(0);
+                Assertions.assertEquals(1, split.dataFiles().size());
+                Assertions.assertEquals(count, split.dataFiles().get(0).rowCount());
+                Assertions.assertTrue(split.dataFiles().get(0).fileSize() < 1024 * 1024);
+                Assertions.assertEquals(Long.valueOf(0), split.dataFiles().get(0).deleteRowCount().get());
+                Assertions.assertEquals(count == 1024, new PaimonRustReaderCapabilities(table).canRead(split),
+                        engine + " rows=" + count);
+            }
+        }
+    }
+
+    @Test
     public void testMergeLimitsApplyAcrossFiles() throws Exception {
         FileStoreTable table = table(DataTypes.INT(), Collections.emptyMap());
         GenericRow[] rows = new GenericRow[512];

@@ -20,6 +20,8 @@
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
+#include <unicode/locid.h>
+#include <unicode/unistr.h>
 
 #include <algorithm>
 #include <bit>
@@ -164,6 +166,18 @@ std::string format_options(const std::map<std::string, std::string>& options) {
     return out;
 }
 
+// FE StructField uses Locale.ROOT. Byte-wise lowercasing misses UTF-8 names such as Écho.
+// Normalize only the lookup key so the SDK still receives the original name and field ID.
+std::string paimon_field_key(const std::string& name) {
+    if (std::all_of(name.begin(), name.end(), [](unsigned char c) { return c < 128; })) {
+        return to_lower(name);
+    }
+    auto unicode = icu::UnicodeString::fromUTF8(name);
+    std::string key;
+    unicode.toLower(icu::Locale::getRoot()).toUTF8String(key);
+    return key;
+}
+
 // Keep the SDK field objects (IDs, nullability and physical types) but order each ROW by
 // the actual output slot. Reading all of ROW(a,b) into a slot pruned to b would decode a.
 using PaimonFields = std::unordered_map<std::string, rapidjson::Value*>;
@@ -177,7 +191,7 @@ Status index_paimon_fields(rapidjson::Value& parent, PaimonFields* index) {
             !field.HasMember("type")) {
             return Status::InvalidArgument("Invalid Paimon field in read schema");
         }
-        if (!index->emplace(to_lower(field["name"].GetString()), &field).second) {
+        if (!index->emplace(paimon_field_key(field["name"].GetString()), &field).second) {
             return Status::InvalidArgument("Ambiguous Paimon field name: {}",
                                            field["name"].GetString());
         }
@@ -215,7 +229,7 @@ Status project_paimon_type(rapidjson::Value& type, const DataTypePtr& slot,
         rapidjson::Value selected(rapidjson::kArrayType);
         for (size_t i = 0; i < row.get_elements().size(); ++i) {
             const auto& name = row.get_element_name(i);
-            auto it = index.find(to_lower(name));
+            auto it = index.find(paimon_field_key(name));
             if (it == index.end()) {
                 return Status::InvalidArgument("Missing projected Paimon ROW field: {}", name);
             }
@@ -313,7 +327,7 @@ Status map_vector_filter_slots(const VExprSPtr& expr,
         auto* slot = assert_cast<VSlotRef*>(expr.get());
         auto position = output_positions.find(slot->column_name());
         if (position == output_positions.end()) {
-            position = output_positions.find(to_lower(slot->column_name()));
+            position = output_positions.find(paimon_field_key(slot->column_name()));
         }
         if (position == output_positions.end()) {
             return Status::InvalidArgument("Paimon TVF prefilter column is not projected: {}",
@@ -472,7 +486,7 @@ Status PaimonRustTableReader::init(format::TableReadOptions&& options) {
         _output_name_to_idx.reserve(_projected_columns.size() * 2);
         for (size_t idx = 0; idx < _projected_columns.size(); ++idx) {
             _output_name_to_idx.emplace(_projected_columns[idx].name, idx);
-            _output_name_to_idx.emplace(to_lower(_projected_columns[idx].name), idx);
+            _output_name_to_idx.emplace(paimon_field_key(_projected_columns[idx].name), idx);
         }
     }
     return Status::OK();
@@ -753,7 +767,7 @@ Status PaimonRustTableReader::build_read_type_json(const std::string& schema,
         if (column.is_partition_key) {
             continue;
         }
-        auto it = index.find(to_lower(column.name));
+        auto it = index.find(paimon_field_key(column.name));
         if (it == index.end()) {
             return Status::InvalidArgument("Missing projected Paimon column: {}", column.name);
         }
@@ -1027,7 +1041,7 @@ const char* PaimonRustTableReader::_distance_column_name() const {
 }
 
 std::string PaimonRustTableReader::arrow_field_to_block_column(const std::string& arrow_name) {
-    std::string name = to_lower(arrow_name);
+    std::string name = paimon_field_key(arrow_name);
     if (name == kPaimonRustScoreField) {
         return kPaimonSearchDistanceColumn;
     }

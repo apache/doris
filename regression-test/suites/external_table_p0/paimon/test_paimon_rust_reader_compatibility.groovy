@@ -63,6 +63,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             def profile = profiles.getProfile(queryId, required)
             assertEquals(expected.toString(), actual.toString())
             assertEquals(rustExpected, profile.contains("PaimonRustReader"), query)
+            return profile
         }
         def createPk = { String name, String valueColumns, String extra ->
             // Separate commits must remain separate files so the reader performs the merge.
@@ -237,6 +238,33 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
         check("select id,v from narrow_values order by id", [[1,127],[2,127],[3,null]], true)
         // A narrowing predicate must also be evaluated after the Java-compatible cast.
         check("select id,v from narrow_values where v=127 order by id", [[1,127],[2,127]], true)
+
+        // The old file range excludes 127. Only 383 maps to it after the narrowing cast.
+        sql """CREATE TABLE narrow_append (id INT, v BIGINT NULL) ENGINE=paimon
+                PROPERTIES ('bucket'='-1', 'file.format'='parquet')"""
+        sql "INSERT INTO narrow_append VALUES (1,382), (2,383)"
+        assertEquals(1L, sql("SELECT COUNT(*) FROM narrow_append\$files")[0][0] as long)
+        sql "ALTER TABLE narrow_append MODIFY COLUMN v TINYINT NULL"
+        def narrowProfile = check("select id,v from narrow_append where v=127",
+                sql("SELECT 2, CAST(127 AS TINYINT)"), true)
+        // Residual filtering alone would hide an incorrectly converted or dropped Rust predicate.
+        assertTrue((narrowProfile =~ /RustPredicatesApplied:\s*[1-9]/).find(), narrowProfile)
+
+        ["sum", "product"].each { function ->
+            def name = "checked_${function}"
+            createPk(name, "v INT", ", 'merge-engine'='aggregation', "
+                    + "'fields.v.aggregate-function'='${function}', 'fields.v.${function}.fail-on-overflow'='true'")
+            // Prove the checked merge runs in Rust before adding an overflowing third run.
+            sql "INSERT INTO ${name} VALUES (1,1073741824)"
+            sql "INSERT INTO ${name} VALUES (1,1)"
+            def expected = sql(function == "sum" ? "SELECT 1073741824 + 1" : "SELECT 1073741824 * 1")
+            check("select v from ${name}", expected, true)
+            sql "INSERT INTO ${name} VALUES (1,1073741824)"
+            test {
+                sql "select v from ${name}"
+                exception "Aggregate function '${function}' overflowed on field 'v'"
+            }
+        }
 
         def integerCases = [
             ["TINYINT", "127", "1", "-128", "64", "2", "-128"],

@@ -137,6 +137,26 @@ TEST_F(PaimonRustTableReaderTest, StructuredProjectionPreservesIdsAndSlotOrder) 
               result);
 }
 
+TEST_F(PaimonRustTableReaderTest, StructuredProjectionUsesRootLocaleAndPreservesSiblingOrder) {
+    const std::string schema = R"({"fields":[{"id":1,"name":"Öbj","type":{"type":"ROW","fields":[
+        {"id":8,"name":"Écho","type":"INT"},{"id":12,"name":"B","type":"INT"}]}}]})";
+    const std::string first = R"({"id":8,"name":"Écho","type":"INT"})";
+    const std::string second = R"({"id":12,"name":"B","type":"INT"})";
+    auto check = [&](const Strings& names, const std::string& children) {
+        auto number = make_nullable(std::make_shared<DataTypeInt32>());
+        auto row = std::make_shared<DataTypeStruct>(DataTypes(names.size(), number), names);
+        std::string result;
+        auto status = PaimonRustTableReader::build_read_type_json(schema, {make_column("öbj", row)},
+                                                                  &result);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(R"([{"id":1,"name":"Öbj","type":{"type":"ROW","fields":[)" + children + "]}}]",
+                  result);
+    };
+    check({"écho", "b"}, first + "," + second);
+    check({"écho"}, first);
+    check({"b", "écho"}, second + "," + first);
+}
+
 TEST_F(PaimonRustTableReaderTest, StructuredProjectionRejectsMissingOrAmbiguousChildren) {
     auto row = std::make_shared<DataTypeStruct>(
             DataTypes {make_nullable(std::make_shared<DataTypeInt32>())}, Strings {"b"});
@@ -673,6 +693,7 @@ TEST_F(PaimonRustTableReaderTest, ArrowFieldToBlockColumnLowercasesOtherFields) 
     // case-insensitively and returns the table's canonical casing, while block
     // columns are FE-normalized to lowercase.
     EXPECT_EQ("is_qt", PaimonRustTableReader::arrow_field_to_block_column("is_QT"));
+    EXPECT_EQ("öbj", PaimonRustTableReader::arrow_field_to_block_column("Öbj"));
     EXPECT_EQ("id", PaimonRustTableReader::arrow_field_to_block_column("id"));
     // Not the score field, so it must NOT be rewritten to the distance column.
     EXPECT_EQ("__paimon_search_score_extra",
