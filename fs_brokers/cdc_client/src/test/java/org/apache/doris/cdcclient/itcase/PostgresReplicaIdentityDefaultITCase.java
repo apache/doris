@@ -18,9 +18,11 @@
 package org.apache.doris.cdcclient.itcase;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import org.apache.doris.cdcclient.common.Constants;
 import org.apache.doris.cdcclient.common.Env;
+import org.apache.doris.job.cdc.request.TaskFailureRequest;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -112,6 +114,45 @@ class PostgresReplicaIdentityDefaultITCase {
             assertThat(byId.get(1).get(Constants.DORIS_DELETE_SIGN).asInt()).isZero();
             // delete keyed by primary key, marked deleted
             assertThat(byId.get(2).get(Constants.DORIS_DELETE_SIGN).asInt()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void updateKeepingToastValueFailsInsteadOfWritingPlaceholder() throws Exception {
+        try (Connection conn = connect();
+                Statement st = conn.createStatement()) {
+            st.execute("DROP TABLE IF EXISTS t_toast");
+            st.execute("CREATE TABLE t_toast (id INT PRIMARY KEY, name VARCHAR(50), doc JSONB)");
+            st.execute("ALTER TABLE t_toast ALTER COLUMN doc SET STORAGE EXTERNAL");
+            st.execute(
+                    "INSERT INTO t_toast SELECT 1, 'a', jsonb_build_object('k', repeat('x', 10000))");
+        }
+        try (MockDorisServer mock = new MockDorisServer();
+                CdcClientWriteHarness harness =
+                        CdcClientWriteHarness.postgres(
+                                jobId,
+                                POSTGRES.getHost(),
+                                POSTGRES.getMappedPort(PostgreSQLContainer.POSTGRESQL_PORT),
+                                POSTGRES.getUsername(),
+                                POSTGRES.getPassword(),
+                                POSTGRES.getDatabaseName(),
+                                "public",
+                                "t_toast",
+                                "initial",
+                                "doris_target_db",
+                                mock)) {
+
+            List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_toast");
+            harness.writeSnapshot(splits);
+
+            try (Connection conn = connect();
+                    Statement st = conn.createStatement()) {
+                st.execute("UPDATE t_toast SET name = 'b' WHERE id = 1");
+            }
+
+            assertThatThrownBy(() -> harness.writeBinlogUntil(splits, 1, Duration.ofSeconds(90)))
+                    .hasStackTraceContaining(TaskFailureRequest.SOURCE_VALUE_UNAVAILABLE)
+                    .hasStackTraceContaining("column 'doc' in table public.t_toast");
         }
     }
 
