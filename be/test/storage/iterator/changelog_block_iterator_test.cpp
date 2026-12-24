@@ -283,11 +283,11 @@ TEST(ChangelogBlockIteratorUnitTest, MinDeltaProjectedKeyOnlySkipsUpdateAndKeeps
     const auto U = static_cast<int64_t>(ChangelogOp::UPDATE);
     const auto D = static_cast<int64_t>(ChangelogOp::DELETE);
 
-    // Full MIN_DELTA (projected_min_delta=false) with non-key value change 10 -> 11: emits both
-    // key=1 UPDATE and key=2 DELETE+APPEND (4 rows total).
+    // Full MIN_DELTA (projected_min_delta=false) with non-key value changes (10 -> 11 for key=1,
+    // 20 -> 21 for key=2): emits both key=1 UPDATE and key=2 DELETE+APPEND (4 rows total).
     {
         const std::vector<std::vector<Row>> full_batches = {
-                {{1, 11, 10, 1, 1, U}, {2, kNull, 20, 2, 2, D}, {2, 20, kNull, 3, 3, A}},
+                {{1, 11, 10, 1, 1, U}, {2, kNull, 20, 2, 2, D}, {2, 21, kNull, 3, 3, A}},
         };
         auto input = std::make_unique<FakeBlockInput>(full_read_schema, full_batches);
         ChangelogMinDeltaBlockIterator iter(std::move(input), BlockBatchLimit(16), full_read_schema,

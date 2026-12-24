@@ -564,10 +564,10 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
         }
         boolean[] keepFull = {false};
         plan.foreach(node -> {
-            if (keepFull[0]) {
+            if (keepFull[0] || !(node instanceof Plan)) {
                 return;
             }
-            for (Expression expr : node.getExpressions()) {
+            for (Expression expr : ((Plan) node).getExpressions()) {
                 if (expr.anyMatch(NormalizeOlapTableStreamScan::expressionRequiresFullMinDelta)) {
                     keepFull[0] = true;
                     return;
