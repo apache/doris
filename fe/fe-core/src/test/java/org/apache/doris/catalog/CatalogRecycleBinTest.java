@@ -190,7 +190,7 @@ public class CatalogRecycleBinTest {
         String functionName = "recycled_py_udf";
         Database db = new Database(10001, dbName);
         ScalarFunction function = ScalarFunction.createUdf(
-                TFunctionTFunctionBinaryType.PYTHON_UDF,
+                TFunctionBinaryType.PYTHON_UDF,
                 new FunctionName(dbName, functionName),
                 new Type[] {Type.INT},
                 Type.INT,

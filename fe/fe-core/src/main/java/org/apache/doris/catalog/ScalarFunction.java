@@ -44,7 +44,7 @@ import java.util.Map;
  */
 public class ScalarFunction extends Function {
     private static final Logger LOG = LogManager.getLogger(ScalarFunction.class);
-    private static final long DEFAULT_EXPIRATION_TIME = 360;
+    static final long DEFAULT_EXPIRATION_TIME = 360;
     // The name inside the binary at location_ that contains this particular
     // function. e.g. org.example.MyUdf.class.
     @SerializedName("sn")

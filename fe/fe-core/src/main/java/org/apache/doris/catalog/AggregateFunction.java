@@ -593,12 +593,30 @@ public class AggregateFunction extends Function {
                     .append("\"" + (getLocation() == null ? "" : getLocation().toString()) + "\",");
             boolean isReturnNull = this.getNullableMode() == NullableMode.ALWAYS_NULLABLE;
             sb.append("\n  \"ALWAYS_NULLABLE\"=").append("\"" + isReturnNull + "\",");
+        } else if (getBinaryType() == TFunctionBinaryType.PYTHON_UDF) {
+            if (getLocation() != null) {
+                sb.append("\n  \"FILE\"=\"").append(getLocation().toString()).append("\",");
+            }
+            boolean isReturnNull = this.getNullableMode() == NullableMode.ALWAYS_NULLABLE;
+            sb.append("\n  \"ALWAYS_NULLABLE\"=").append("\"" + isReturnNull + "\",");
+            sb.append("\n  \"RUNTIME_VERSION\"=")
+                    .append("\"" + Strings.nullToEmpty(getRuntimeVersion()) + "\",");
+            sb.append("\n  \"POOL_SIZE\"=\"").append(getPoolSize()).append("\",");
+            sb.append("\n  \"AUTO_SUSPEND\"=\"").append(getAutoSuspend()).append("\",");
+            if (getExpirationTime() != ScalarFunction.DEFAULT_EXPIRATION_TIME) {
+                sb.append("\n  \"EXPIRATION_TIME\"=").append("\"" + getExpirationTime() + "\",");
+            }
+            sb.append("\n  \"VOLATILITY\"=").append("\"" + getVolatility().toSql() + "\",");
         } else {
             sb.append("\n  \"OBJECT_FILE\"=")
                     .append("\"" + (getLocation() == null ? "" : getLocation().toString()) + "\",");
         }
         sb.append("\n  \"TYPE\"=").append("\"" + this.getBinaryType() + "\"");
-        sb.append("\n);");
+        if (getBinaryType() == TFunctionBinaryType.PYTHON_UDF && !Strings.isNullOrEmpty(getFunctionCode())) {
+            sb.append("\n)\nAS $$\n").append(getFunctionCode()).append("\n$$;");
+        } else {
+            sb.append("\n);");
+        }
         return sb.toString();
     }
 

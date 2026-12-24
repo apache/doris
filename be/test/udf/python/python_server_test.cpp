@@ -226,8 +226,12 @@ protected:
         }
     }
 
+    static void set_max_python_process_num(int32_t value) {
+        EXPECT_TRUE(config::set_config("max_python_process_num", std::to_string(value)).ok());
+    }
+
     void TearDown() override {
-        config::max_python_process_num = original_max_python_process_num_;
+        set_max_python_process_num(original_max_python_process_num_);
         if (!test_dir_.empty() && fs::exists(test_dir_)) {
             fs::remove_all(test_dir_);
         }
@@ -689,7 +693,7 @@ TEST_F(PythonServerTest, ValidatesRuntimeMetaPoolSizeAndAutoSuspend) {
 }
 
 TEST_F(PythonServerTest, GetProcessSelectsLeastLoadedProcess) {
-    config::max_python_process_num = 4;
+    set_max_python_process_num(4);
     PythonServerManager mgr;
     auto version = unused_version();
     set_process_pool(mgr, test_meta(version), version,
@@ -706,7 +710,7 @@ TEST_F(PythonServerTest, GetProcessSelectsLeastLoadedProcess) {
 }
 
 TEST_F(PythonServerTest, MultipleVersionPools) {
-    config::max_python_process_num = 4;
+    set_max_python_process_num(4);
     auto version1 = fake_socket_version("3.9.16", "python3");
     auto version2 = fake_socket_version("3.10.0", "python3.10");
 
@@ -719,7 +723,7 @@ TEST_F(PythonServerTest, MultipleVersionPools) {
 }
 
 TEST_F(PythonServerTest, EnsurePoolInitializedForDifferentVersionsDoesNotShareVersionLock) {
-    config::max_python_process_num = 2;
+    set_max_python_process_num(2);
     setup_doris_home();
     PythonVersion version39("3.9.16", test_dir_, create_fake_python_with_socket_creation());
     PythonVersion version310("3.10.0", test_dir_, install_fake_python("python3.10"));
@@ -761,7 +765,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedForDifferentVersionsDoesNotShareVe
 }
 
 TEST_F(PythonServerTest, FunctionsShareManagerWithIndependentOnDemandPools) {
-    config::max_python_process_num = 3;
+    set_max_python_process_num(3);
     auto version = fake_socket_version();
     PythonServerManager mgr;
 
@@ -1008,7 +1012,7 @@ TEST_F(PythonServerTest, DropDuringWarmExpansionKeepsPeriodicMemoryAccounting) {
     if (CpuInfo::num_cores() < 2) {
         GTEST_SKIP() << "Requires at least 2 CPU cores for warm expansion";
     }
-    config::max_python_process_num = 2;
+    set_max_python_process_num(2);
     auto version = fake_socket_version();
     auto meta = test_meta(version);
     meta.pool_size = 2;
@@ -1215,7 +1219,7 @@ TEST_F(PythonServerTest, AutoSuspendMonitorTerminatesAnIdleProcess) {
 // ============================================================================
 
 TEST_F(PythonServerTest, MaxPythonProcessNumEvictsNormalBeforeResidentLru) {
-    config::max_python_process_num = 2;
+    set_max_python_process_num(2);
     auto version = fake_socket_version();
     PythonServerManager mgr;
 
@@ -1231,13 +1235,13 @@ TEST_F(PythonServerTest, MaxPythonProcessNumEvictsNormalBeforeResidentLru) {
     EXPECT_FALSE(normal1_proc->is_alive());
 
     // Lower cap to 1: evicts the remaining resident pool.
-    config::max_python_process_num = 1;
+    set_max_python_process_num(1);
     start_pool(mgr, make_meta(4004), version, &p4);
     EXPECT_FALSE(resident_proc->is_alive());
     EXPECT_EQ(1, used_process_count(mgr));
 
     // Normal LRU among two active-cap pools.
-    config::max_python_process_num = 2;
+    set_max_python_process_num(2);
     start_pool(mgr, make_meta(4005), version, &normal1);
     ProcessPtr touch;
     ASSERT_TRUE(acquire_test_process(mgr, p4, &touch).ok());
@@ -1251,7 +1255,7 @@ TEST_F(PythonServerTest, MaxPythonProcessNumEvictsNormalBeforeResidentLru) {
 }
 
 TEST_F(PythonServerTest, MaxPythonProcessNumSkipsActivePoolsAndFastFailsWhenAllBusy) {
-    config::max_python_process_num = 2;
+    set_max_python_process_num(2);
     auto version = fake_socket_version();
     PythonServerManager mgr;
 
@@ -1273,7 +1277,7 @@ TEST_F(PythonServerTest, MaxPythonProcessNumSkipsActivePoolsAndFastFailsWhenAllB
 
     // Now at cap=1 with pool1 busy: new function fast-fails (< 500ms) instead of self-waiting.
     mgr.drop_function(4023);
-    config::max_python_process_num = 1;
+    set_max_python_process_num(1);
     auto start = std::chrono::steady_clock::now();
     auto rejected = initialize_runtime(mgr, make_meta(4024), version);
     auto elapsed = std::chrono::steady_clock::now() - start;
@@ -1289,7 +1293,7 @@ TEST_F(PythonServerTest, MaxPythonProcessNumSkipsActivePoolsAndFastFailsWhenAllB
 
 TEST_F(PythonServerTest,
        MaxPythonProcessNumReleasesQuotaAcrossReclaimDropFailureAndNonPositiveFallback) {
-    config::max_python_process_num = 2;
+    set_max_python_process_num(2);
     auto version = fake_socket_version();
     PythonServerManager mgr;
 
@@ -1307,16 +1311,16 @@ TEST_F(PythonServerTest,
     EXPECT_EQ(0, used_process_count(mgr));
 
     const size_t cores = static_cast<size_t>(std::max(1, CpuInfo::num_cores()));
-    config::max_python_process_num = -1;
+    set_max_python_process_num(-1);
     EXPECT_EQ(cores, mgr._quota->limit());
-    config::max_python_process_num = 0;
+    set_max_python_process_num(0);
     EXPECT_EQ(cores, mgr._quota->limit());
     mgr.shutdown();
     EXPECT_EQ(0, used_process_count(mgr));
 }
 
 TEST_F(PythonServerTest, MaxPythonProcessNumKeepsRetainedAndInFlightInitChargedUntilExit) {
-    config::max_python_process_num = 1;
+    set_max_python_process_num(1);
     auto version = fake_socket_version();
     PythonServerManager mgr;
 
@@ -1367,7 +1371,7 @@ TEST_F(PythonServerTest, MaxPythonProcessNumKeepsRetainedAndInFlightInitChargedU
 }
 
 TEST_F(PythonServerTest, MaxPythonProcessNumShutsDownEvictedVictimBeforeReplacement) {
-    config::max_python_process_num = 1;
+    set_max_python_process_num(1);
     auto version = fake_socket_version();
     PythonServerManager mgr;
 
@@ -1389,7 +1393,7 @@ TEST_F(PythonServerTest, MaxPythonProcessNumShutsDownEvictedVictimBeforeReplacem
     // Evicted victim stays charged in quota while its shutdown() is in progress.
     if (CpuInfo::num_cores() >= 2) {
         mgr.shutdown();
-        config::max_python_process_num = 2;
+        set_max_python_process_num(2);
         PythonServerManager mgr2;
         set_process_pool(mgr2, make_meta(4073, 2), version,
                          {create_sleep_process(), create_sleep_process()});
@@ -1417,7 +1421,7 @@ TEST_F(PythonServerTest, PerProcessEvictionFromActiveMultiWorkerPoolKeepsBusyWor
     if (CpuInfo::num_cores() < 3) {
         GTEST_SKIP() << "Requires at least 3 CPU cores for a 3-worker pool";
     }
-    config::max_python_process_num = 3;
+    set_max_python_process_num(3);
     auto version = fake_socket_version();
     PythonServerManager mgr;
 
@@ -1440,7 +1444,7 @@ TEST_F(PythonServerTest, PerProcessEvictionFromActiveMultiWorkerPoolKeepsBusyWor
 }
 
 TEST_F(PythonServerTest, ColdStartWaitsDuringAutoSuspendTeardownAndSucceeds) {
-    config::max_python_process_num = 1;
+    set_max_python_process_num(1);
     auto version = fake_socket_version();
     PythonServerManager mgr;
     start_pool(mgr, make_meta(5011, 1, 0), version);
@@ -1477,7 +1481,7 @@ TEST_F(PythonServerTest, ColdStartWaitsDuringAutoSuspendTeardownAndSucceeds) {
 }
 
 TEST_F(PythonServerTest, DeadProcessesFreeQuotaAcrossCleanupAndStaleClientRelease) {
-    config::max_python_process_num = 1;
+    set_max_python_process_num(1);
     auto version = fake_socket_version();
     PythonServerManager mgr;
 
@@ -1506,7 +1510,7 @@ TEST_F(PythonServerTest, DeadProcessesFreeQuotaAcrossCleanupAndStaleClientReleas
 }
 
 TEST_F(PythonServerTest, DynamicConfigLoweringConvergesAndRaisingTakesEffect) {
-    config::max_python_process_num = 17;
+    set_max_python_process_num(17);
     auto version = fake_socket_version();
     PythonServerManager mgr;
     for (int64_t fid = 6001; fid <= 6017; ++fid) {
@@ -1515,24 +1519,24 @@ TEST_F(PythonServerTest, DynamicConfigLoweringConvergesAndRaisingTakesEffect) {
     ASSERT_EQ(17, used_process_count(mgr));
 
     // Reconcile down from 17 -> 2 via health-check path.
-    config::max_python_process_num = 2;
+    set_max_python_process_num(2);
     mgr._reconcile_quota_limit();
     EXPECT_EQ(2, used_process_count(mgr));
     EXPECT_EQ(2, mgr._process_pools.size());
 
     // Re-add 15 idle workers so >16 workers exist (17 total) and cold start evicts all 17 at cap=1.
-    config::max_python_process_num = 17;
+    set_max_python_process_num(17);
     for (int64_t fid = 6021; fid <= 6035; ++fid) {
         set_process_pool(mgr, make_meta(fid, 1), version, {create_sleep_process()});
     }
     ASSERT_EQ(17, used_process_count(mgr));
-    config::max_python_process_num = 1;
+    set_max_python_process_num(1);
     start_pool(mgr, make_meta(6099, 1), version);
     EXPECT_EQ(1, used_process_count(mgr));
     EXPECT_EQ(1, mgr._process_pools.size());
 
     // Raise cap back to 2: new pool starts without eviction.
-    config::max_python_process_num = 2;
+    set_max_python_process_num(2);
     start_pool(mgr, make_meta(6100, 1), version);
     EXPECT_EQ(2, used_process_count(mgr));
     mgr.shutdown();
@@ -1542,7 +1546,7 @@ TEST_F(PythonServerTest, DropBetweenUdafGroupsAllowsExistingRuntimeToFinish) {
     if (CpuInfo::num_cores() < 2) {
         GTEST_SKIP() << "Requires at least 2 CPU cores";
     }
-    config::max_python_process_num = 2;
+    set_max_python_process_num(2);
     auto version = fake_socket_version();
     PythonServerManager mgr;
     UserFunctionCache cache;
@@ -1635,7 +1639,7 @@ TEST_F(PythonServerTest, ShutdownWaitsForInFlightCleanupAndSerializesConcurrentC
 }
 
 TEST_F(PythonServerTest, ColdStartEvictsIdleWorkerAfterStoppingChildStalls) {
-    config::max_python_process_num = 2;
+    set_max_python_process_num(2);
     auto version = fake_socket_version();
     PythonServerManager mgr;
 
@@ -1672,7 +1676,7 @@ TEST_F(PythonServerTest, WarmExpansionFailureProbesDeadExistingWorkerBeforeFallb
     if (CpuInfo::num_cores() < 2) {
         GTEST_SKIP() << "Requires at least 2 CPU cores for warm expansion";
     }
-    config::max_python_process_num = 2;
+    set_max_python_process_num(2);
     setup_doris_home();
     auto python_path = install_fake_python("python3.warm_fail");
     write_fake_server("if mkdir \"" + test_dir_ + "/only_first_ok\" 2>/dev/null; then\n" +
