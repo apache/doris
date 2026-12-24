@@ -381,8 +381,8 @@ Status static_cast_no_overflow(RuntimeState* /*state*/, const ColumnWithTypeAndN
                                                  unwrapped_col.get_name()));
     }
     auto col_to = ToDataType::ColumnType::create(input_rows_count);
-    const auto& vec_from = col_from->get_data();
-    auto& vec_to = col_to->get_data();
+    const auto* vec_from = col_from->get_data().data();
+    auto* vec_to = col_to->get_data().data();
 
     CastParameters params;
     for (size_t i = 0; i < input_rows_count; ++i) {

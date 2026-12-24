@@ -65,8 +65,8 @@ public:
                                                      unwrapped_col.get_name()));
         }
         auto col_to = ToDataType::ColumnType::create(input_rows_count);
-        const auto& vec_from = col_from->get_data();
-        auto& vec_to = col_to->get_data();
+        const auto* from_data = col_from->get_data().data();
+        auto* to_data = col_to->get_data().data();
         CastParameters params;
         params.is_strict = (CastMode == CastModeType::StrictMode);
         const auto default_val = ToDataType::ColumnType::default_value();
@@ -85,28 +85,19 @@ public:
         };
 
         if constexpr (CastMode == CastModeType::NonStrictMode) {
-            auto col_null_map_to = ColumnBool::create(input_rows_count);
+            auto col_null_map_to = ColumnBool::create(input_rows_count, 0);
             NullMap::value_type* vec_null_map_to = col_null_map_to->get_data().data();
-            if (null_map == nullptr) {
-                for (size_t i = 0; i < input_rows_count; ++i) {
-                    auto val = default_val;
-                    const bool ok = convert_one(vec_from[i], val);
-                    vec_to[i] = ok ? val : default_val;
-                    vec_null_map_to[i] = !ok;
+            for (size_t i = 0; i < input_rows_count; ++i) {
+                // The source value of a row marked as null by the input null map is a hidden
+                // payload and has no SQL semantics, so it must not be checked.
+                if (null_map && null_map[i]) {
+                    to_data[i] = default_val;
+                    vec_null_map_to[i] = 1;
+                    continue;
                 }
-            } else {
-                for (size_t i = 0; i < input_rows_count; ++i) {
-                    auto val = default_val;
-                    NullMap::value_type is_null = 1;
-                    // The source value of a row marked as null by the input null map is a hidden
-                    // payload and has no SQL semantics, so it must not be checked.
-                    if (!null_map[i]) {
-                        const bool ok = convert_one(vec_from[i], val);
-                        val = ok ? val : default_val;
-                        is_null = !ok;
-                    }
-                    vec_to[i] = val;
-                    vec_null_map_to[i] = is_null;
+                if (!convert_one(from_data[i], to_data[i])) {
+                    to_data[i] = default_val;
+                    vec_null_map_to[i] = 1;
                 }
             }
             target_column.column =
@@ -116,10 +107,10 @@ public:
                 // The source value of a row marked as null by the input null map is a hidden
                 // payload and has no SQL semantics, so it must not be checked.
                 if (null_map && null_map[i]) {
-                    vec_to[i] = default_val;
+                    to_data[i] = default_val;
                     continue;
                 }
-                if (!convert_one(vec_from[i], vec_to[i])) {
+                if (!convert_one(from_data[i], to_data[i])) {
                     return params.status;
                 }
             }

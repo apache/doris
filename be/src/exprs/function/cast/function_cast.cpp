@@ -172,17 +172,24 @@ WrapperType prepare_remove_nullable(const CastOptions& options, const DataTypePt
         auto to_type_not_nullable = remove_nullable(to_type);
         auto nested_wrapper = prepare_impl(options, from_type_not_nullable, to_type_not_nullable);
 
-        return [nested_wrapper = std::move(nested_wrapper), to_type_not_nullable](
-                       RuntimeState* state, const ColumnWithTypeAndName& source,
-                       ColumnWithTypeAndName& target, size_t input_rows_count) {
-            // Keep `source` wrapped in ColumnNullable so every cast kernel handles null rows
-            // directly. Nullable-returning kernels already populate source NULLs in their output
-            // null_map; non-nullable kernels get `source_null_map` attached zero-copy here.
+        return [nested_wrapper = std::move(nested_wrapper), from_type_not_nullable,
+                to_type_not_nullable](RuntimeState* state, const ColumnWithTypeAndName& source,
+                                      ColumnWithTypeAndName& target, size_t input_rows_count) {
+            // Keep `source` wrapped in ColumnNullable when it has NULL rows so every cast kernel
+            // handles null rows directly. When a Nullable source actually has no NULL rows, unwrap
+            // it zero-copy so downstream kernels run their null-free fast paths.
             const auto* source_nullable = check_and_get_column<ColumnNullable>(source.column.get());
             ColumnPtr source_null_map =
                     source_nullable ? source_nullable->get_null_map_column_ptr() : nullptr;
             ColumnWithTypeAndName nested_target {nullptr, to_type_not_nullable, target.name};
-            RETURN_IF_ERROR(nested_wrapper(state, source, nested_target, input_rows_count));
+            if (source_nullable && !source_nullable->has_null()) {
+                ColumnWithTypeAndName unwrapped_source {source_nullable->get_nested_column_ptr(),
+                                                        from_type_not_nullable, source.name};
+                RETURN_IF_ERROR(
+                        nested_wrapper(state, unwrapped_source, nested_target, input_rows_count));
+            } else {
+                RETURN_IF_ERROR(nested_wrapper(state, source, nested_target, input_rows_count));
+            }
             target.column = wrap_cast_result_with_null_map(std::move(nested_target.column),
                                                            source_null_map);
             return Status::OK();
