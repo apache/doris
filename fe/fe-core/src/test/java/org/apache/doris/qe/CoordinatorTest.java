@@ -381,7 +381,8 @@ public class CoordinatorTest extends TestWithFeService {
     public void testLoadSendsFileCacheDisabledOptionsToBe() throws IOException {
         NereidsPlanner planner = plan("select * from test.tbl where id = 1");
         PlanFragment rootFragment = topFragment(planner);
-        // Any non-blackhole sink takes the load path, which must keep evicting hot blocks.
+        // Any non-blackhole sink takes the load path, which routes freshly read blocks
+        // to the disposable queue to reduce churn in the normal queue.
         replaceSink(rootFragment, Mockito.mock(OlapTableSink.class));
         Coordinator coordinator = createInsertCoordinator(planner);
 
