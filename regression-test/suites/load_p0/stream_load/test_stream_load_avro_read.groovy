@@ -124,11 +124,12 @@ suite("test_stream_load_avro_read", "p0") {
                     assertEquals(0, response.NumberFilteredRows)
                 }
             }
-            check_sqls_result_equal """SELECT id, CAST(raw_bytes AS STRING), CAST(raw_flag AS STRING),
+            // VARIANT booleans can stringify as 1/0. Check the value and stored type independently.
+            check_sqls_result_equal """SELECT id, CAST(raw_bytes AS STRING), CAST(raw_flag AS BOOLEAN),
                     VARIANT_TYPE(raw_flag) FROM avro_load_scalars ORDER BY id""",
-                """SELECT 1, '0xAB00', 'true', VARIANT_TYPE(PARSE_TO_VARIANT('true'))
-                   UNION ALL SELECT 2, '0x', 'false', VARIANT_TYPE(PARSE_TO_VARIANT('false'))
-                   UNION ALL SELECT 3, NULL, 'false', VARIANT_TYPE(PARSE_TO_VARIANT('false')) ORDER BY 1"""
+                """SELECT 1, '0xAB00', TRUE, VARIANT_TYPE(PARSE_TO_VARIANT('true'))
+                   UNION ALL SELECT 2, '0x', FALSE, VARIANT_TYPE(PARSE_TO_VARIANT('false'))
+                   UNION ALL SELECT 3, NULL, FALSE, VARIANT_TYPE(PARSE_TO_VARIANT('false')) ORDER BY 1"""
 
             sql "DROP TABLE IF EXISTS avro_load_same_names"
             sql """CREATE TABLE avro_load_same_names (id BIGINT, items VARIANT, raw_bool VARIANT,
