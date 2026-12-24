@@ -32,6 +32,7 @@ import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.write.ConnectorSinkPlan;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
+import org.apache.doris.filesystem.properties.BackendStorageProperties;
 import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.foundation.format.ParquetTimestampUtils;
 import org.apache.doris.thrift.TDataSink;
@@ -393,7 +394,7 @@ public class HiveWritePlanProvider implements ConnectorWritePlanProvider {
             // stores / HDFS), keeping their behavior byte-identical.
             merged.putAll(storage().getBackendStorageProperties());
             for (StorageProperties sp : storage().getStorageProperties()) {
-                sp.toBackendProperties().ifPresent(b -> merged.putAll(b.toMap()));
+                sp.toBackendProperties().ifPresent(backend -> BackendStorageProperties.mergeInto(merged, backend));
             }
         }
         return merged;

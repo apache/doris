@@ -36,6 +36,7 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
+import org.apache.doris.filesystem.properties.BackendStorageProperties;
 import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.rpc.HdfsParams;
 import org.apache.doris.thrift.TBlobReadProvider;
@@ -3616,7 +3617,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         Map<String, String> properties = new HashMap<>();
         for (StorageProperties storageProperties : storage().getStorageProperties()) {
             storageProperties.toBackendProperties()
-                    .ifPresent(backend -> properties.putAll(backend.toMap()));
+                    .ifPresent(backend -> BackendStorageProperties.mergeInto(properties, backend));
         }
         return properties;
     }

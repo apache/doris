@@ -24,12 +24,10 @@ import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.RequestBody;
 import org.apache.doris.foundation.fs.ObjectStorageEndpoint;
 
-import com.aliyun.oss.ClientBuilderConfiguration;
 import com.aliyun.oss.OSS;
 import com.aliyun.oss.OSSClient;
-import com.aliyun.oss.common.comm.RequestMessage;
-import com.aliyun.oss.common.utils.HttpHeaders;
-import com.aliyun.oss.internal.OSSHeaders;
+import com.aliyun.oss.common.auth.Credentials;
+import com.aliyun.oss.common.auth.CredentialsProvider;
 import com.aliyun.oss.model.CopyObjectRequest;
 import com.aliyun.oss.model.DeleteObjectsRequest;
 import com.aliyun.oss.model.DeleteObjectsResult;
@@ -39,6 +37,8 @@ import com.aliyun.oss.model.OSSObjectSummary;
 import com.aliyun.oss.model.ObjectListing;
 import com.aliyun.oss.model.ObjectMetadata;
 import com.aliyun.oss.model.PutObjectRequest;
+import com.sun.net.httpserver.Headers;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -50,8 +50,10 @@ import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -211,27 +213,136 @@ class OssObjStorageTest {
     }
 
     @Test
-    void buildOssClient_allowsAnonymousCredentials() throws Exception {
-        InspectableOssObjStorage storage = new InspectableOssObjStorage(Map.of(
-                "OSS_ENDPOINT", "https://oss-cn-hongkong-internal.aliyuncs.com"));
+    void buildOssClient_usesOssEnvironmentChainWithAnonymousFallbackWhenKeysAbsent() throws Exception {
+        Map<String, String> env = new HashMap<>();
+        OssEnvironmentCredentialsProvider provider = new OssEnvironmentCredentialsProvider(env::get);
+        InspectableOssObjStorage storage = new InspectableOssObjStorage(
+                Map.of("OSS_ENDPOINT", "https://oss-cn-hongkong-internal.aliyuncs.com"), provider);
 
-        OSS client = storage.createClient();
+        OSSClient client = (OSSClient) storage.createClient();
+        try {
+            Assertions.assertSame(provider, client.getCredentialsProvider());
+            Assertions.assertEquals("", client.getCredentialsProvider().getCredentials().getAccessKeyId());
 
-        Assertions.assertNotNull(client);
-        client.shutdown();
+            env.put("OSS_ACCESS_KEY_ID", "env-ak");
+            env.put("OSS_ACCESS_KEY_SECRET", "env-sk");
+            env.put("OSS_SESSION_TOKEN", "env-token");
+            Credentials resolved = client.getCredentialsProvider().getCredentials();
+            Assertions.assertEquals("env-ak", resolved.getAccessKeyId());
+            Assertions.assertEquals("env-sk", resolved.getSecretAccessKey());
+            Assertions.assertEquals("env-token", resolved.getSecurityToken());
+        } finally {
+            client.shutdown();
+        }
     }
 
     @Test
-    void anonymousClientConfiguration_removesAuthHeaders() throws Exception {
-        ClientBuilderConfiguration config = OssObjStorage.anonymousClientConfiguration(false);
-        RequestMessage request = new RequestMessage("bucket", "key");
-        request.getHeaders().put(HttpHeaders.AUTHORIZATION, "OSS anonymous:signature");
-        request.getHeaders().put(OSSHeaders.OSS_SECURITY_TOKEN, "token");
+    void buildOssClient_explicitCredentialsTakePrecedenceOverEnvironment() throws Exception {
+        Map<String, String> props = new HashMap<>();
+        props.put("OSS_ENDPOINT", "https://oss-cn-beijing.aliyuncs.com");
+        props.put("OSS_ACCESS_KEY", "explicit-ak");
+        props.put("OSS_SECRET_KEY", "explicit-sk");
+        InspectableOssObjStorage storage = new InspectableOssObjStorage(
+                props, failIfConsulted("Explicit credentials must not consult the environment"));
 
-        config.getSignerHandlers().get(0).sign(request);
+        OSSClient client = (OSSClient) storage.createClient();
+        try {
+            Credentials resolved = client.getCredentialsProvider().getCredentials();
+            Assertions.assertEquals("explicit-ak", resolved.getAccessKeyId());
+            Assertions.assertEquals("explicit-sk", resolved.getSecretAccessKey());
+            Assertions.assertFalse(resolved.useSecurityToken());
+        } finally {
+            client.shutdown();
+        }
+    }
 
-        Assertions.assertFalse(request.getHeaders().containsKey(HttpHeaders.AUTHORIZATION));
-        Assertions.assertFalse(request.getHeaders().containsKey(OSSHeaders.OSS_SECURITY_TOKEN));
+    @Test
+    void buildOssClient_explicitAnonymousDoesNotConsultEnvironment() throws Exception {
+        Map<String, String> props = new HashMap<>();
+        props.put("OSS_ENDPOINT", "https://oss-cn-beijing.aliyuncs.com");
+        props.put("s3.credentials_provider_type", "ANONYMOUS");
+        InspectableOssObjStorage storage = new InspectableOssObjStorage(
+                props, failIfConsulted("Explicit ANONYMOUS must not consult the environment"));
+
+        OSSClient client = (OSSClient) storage.createClient();
+        try {
+            Credentials resolved = client.getCredentialsProvider().getCredentials();
+            Assertions.assertEquals("", resolved.getAccessKeyId());
+            Assertions.assertEquals("", resolved.getSecretAccessKey());
+            Assertions.assertFalse(resolved.useSecurityToken());
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    @Test
+    void headObject_sendsSignedHeadersWithEnvironmentCredentialsAndOmitsThemForPartialOrAnonymous() throws Exception {
+        List<Headers> capturedHeaders = Collections.synchronizedList(new ArrayList<>());
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            Headers copy = new Headers();
+            exchange.getRequestHeaders().forEach(copy::put);
+            capturedHeaders.add(copy);
+            exchange.getResponseHeaders().add("ETag", "\"etag-1\"");
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+        String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+        try {
+            Map<String, String> env = new HashMap<>();
+            env.put("OSS_ACCESS_KEY_ID", "env-ak");
+            env.put("OSS_ACCESS_KEY_SECRET", "env-sk");
+            env.put("OSS_SESSION_TOKEN", "env-token");
+            OssEnvironmentCredentialsProvider provider = new OssEnvironmentCredentialsProvider(env::get);
+
+            Map<String, String> ambientProps = Map.of(
+                    "OSS_ENDPOINT", endpoint,
+                    "OSS_REGION", "cn-beijing",
+                    "use_path_style", "true");
+            try (OssObjStorage storage = new OssObjStorage(OssFileSystemProperties.of(ambientProps), provider)) {
+                storage.headObject("oss://my-bucket/incoming/orders.csv");
+                Headers signed = capturedHeaders.get(0);
+                Assertions.assertNotNull(signed.getFirst("Authorization"));
+                Assertions.assertTrue(signed.getFirst("Authorization").contains("env-ak"),
+                        signed.getFirst("Authorization"));
+                Assertions.assertEquals("env-token", signed.getFirst("x-oss-security-token"));
+
+                env.remove("OSS_ACCESS_KEY_SECRET");
+                storage.headObject("oss://my-bucket/incoming/orders.csv");
+                Headers partial = capturedHeaders.get(1);
+                Assertions.assertNull(partial.getFirst("Authorization"));
+                Assertions.assertNull(partial.getFirst("x-oss-security-token"));
+            }
+
+            env.put("OSS_ACCESS_KEY_SECRET", "env-sk");
+            Map<String, String> anonymousProps = Map.of(
+                    "OSS_ENDPOINT", endpoint,
+                    "OSS_REGION", "cn-beijing",
+                    "use_path_style", "true",
+                    "s3.credentials_provider_type", "ANONYMOUS");
+            try (OssObjStorage storage = new OssObjStorage(OssFileSystemProperties.of(anonymousProps), provider)) {
+                storage.headObject("oss://my-bucket/incoming/orders.csv");
+                Headers anonymous = capturedHeaders.get(2);
+                Assertions.assertNull(anonymous.getFirst("Authorization"));
+                Assertions.assertNull(anonymous.getFirst("x-oss-security-token"));
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static CredentialsProvider failIfConsulted(String message) {
+        return new CredentialsProvider() {
+            @Override
+            public void setCredentials(Credentials credentials) {
+            }
+
+            @Override
+            public Credentials getCredentials() {
+                throw new AssertionError(message);
+            }
+        };
     }
 
     @Test
@@ -557,8 +668,8 @@ class OssObjStorageTest {
     }
 
     private static class InspectableOssObjStorage extends OssObjStorage {
-        InspectableOssObjStorage(Map<String, String> props) {
-            super(props);
+        InspectableOssObjStorage(Map<String, String> props, CredentialsProvider environmentProvider) {
+            super(OssFileSystemProperties.of(props), environmentProvider);
         }
 
         OSS createClient() throws IOException {

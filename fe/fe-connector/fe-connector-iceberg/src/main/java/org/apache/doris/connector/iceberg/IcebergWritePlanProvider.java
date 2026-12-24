@@ -36,6 +36,7 @@ import org.apache.doris.connector.spi.write.ConnectorWritePartitionField;
 import org.apache.doris.connector.spi.write.ConnectorWritePartitionSpec;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.connector.spi.write.ConnectorWriteSortColumn;
+import org.apache.doris.filesystem.properties.BackendStorageProperties;
 import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
@@ -1212,11 +1213,12 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
             // iceberg-catalog Configuration) would leave the BE writer with no creds.
             for (StorageProperties sp : IcebergCatalogFactory.selectEffectiveStorages(
                     storage().getStorageProperties())) {
-                sp.toBackendProperties().ifPresent(b -> merged.putAll(b.toMap()));
+                sp.toBackendProperties().ifPresent(b -> BackendStorageProperties.mergeInto(merged, b));
             }
             // REST per-table vended overlay (colliding key takes the vended value — legacy/scan precedence): a
             // vending catalog's static storage map is empty by design, so the vended creds are the only ones.
-            merged.putAll(storage().vendStorageCredentials(vendedToken));
+            IcebergScanPlanProvider.overlayVendedBackendProperties(
+                    merged, storage().vendStorageCredentials(vendedToken));
         }
         return merged;
     }

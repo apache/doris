@@ -1592,6 +1592,49 @@ public class IcebergWritePlanProviderTest {
         }
     }
 
+    @Test
+    public void planWriteDropsSupersededOssProviderOnS3VendedOverlay() {
+        InMemoryCatalog catalog = freshCatalog();
+        Map<String, String> tableProps = new HashMap<>();
+        tableProps.put("write.format.default", "parquet");
+        tableProps.put("write.data.path", "s3://bucket/wh/db1/tvend_aws/data");
+        Table real = catalog.createTable(TableIdentifier.of("db1", "tvend_aws"), SCHEMA,
+                PartitionSpec.unpartitioned(), tableProps);
+
+        Table vendedTable = new BaseTable(
+                new IcebergAuthenticatedTableOperations(
+                        ((HasTableOperations) real).operations(),
+                        new PropsFileIO(Collections.singletonMap("s3.endpoint", "https://s3.us-east-1.amazonaws.com"))),
+                real.name());
+
+        RecordingConnectorContext ctx = new RecordingConnectorContext();
+        Map<String, String> staticOss = new HashMap<>();
+        staticOss.put("provider", "OSS");
+        staticOss.put("AWS_ENDPOINT", "https://oss-cn-beijing.aliyuncs.com");
+        staticOss.put("AWS_REGION", "cn-beijing");
+        ctx.storageProperties = Collections.singletonList(fakeBackendStorage(staticOss));
+        Map<String, String> vendedAws = new HashMap<>();
+        vendedAws.put("AWS_ENDPOINT", "https://s3.us-east-1.amazonaws.com");
+        vendedAws.put("AWS_REGION", "us-east-1");
+        vendedAws.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ENV");
+        ctx.vendedBeProps = vendedAws;
+
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = vendedTable;
+        IcebergWritePlanProvider provider =
+                new IcebergWritePlanProvider(IcebergCatalogProperties.of(restVendedProps()), ops, ctx);
+        WriteSession session = new WriteSession(new IcebergConnectorTransaction(42L, ops, ctx));
+
+        ConnectorSinkPlan plan = provider.planWrite(session,
+                new WriteHandle(new IcebergTableHandle("db1", "tvend_aws")));
+        TIcebergTableSink sink = plan.getDataSink().getIcebergTableSink();
+
+        Assertions.assertFalse(sink.getHadoopConfig().containsKey("provider"), sink.getHadoopConfig().toString());
+        Assertions.assertEquals("https://s3.us-east-1.amazonaws.com", sink.getHadoopConfig().get("AWS_ENDPOINT"));
+        Assertions.assertEquals("us-east-1", sink.getHadoopConfig().get("AWS_REGION"));
+        Assertions.assertEquals("ENV", sink.getHadoopConfig().get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+    }
+
     private static Map<String, String> restVendedProps() {
         Map<String, String> props = new HashMap<>();
         props.put(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, IcebergCatalogProperties.TYPE_REST);

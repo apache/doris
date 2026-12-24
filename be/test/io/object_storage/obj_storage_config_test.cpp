@@ -329,6 +329,9 @@ TEST(ObjStorageConfigTest, NonAwsCredentialRestrictionsApplyToEveryInputFormat) 
                             EXPECT_EQ(std::get<GcpDefaultHmacObjStorageAuth>(client.auth)
                                               .implementation,
                                       AwsCredentialImplementation::V1);
+                        } else if constexpr (std::is_same_v<C, OssObjStorageConfig>) {
+                            EXPECT_TRUE(
+                                    std::holds_alternative<OssDefaultObjStorageAuth>(client.auth));
                         } else if constexpr (!std::is_same_v<C, AwsObjStorageConfig> &&
                                              !std::is_same_v<C, AzureObjStorageConfig>) {
                             EXPECT_TRUE(
@@ -411,6 +414,13 @@ TEST(ObjStorageConfigTest, ProviderParsersRejectUnsupportedCredentialsAndPreserv
                 EXPECT_EQ(std::holds_alternative<GcpDefaultHmacObjStorageAuth>(
                                   std::get<C>(result).auth),
                           !mode || std::string_view(mode) != "ANONYMOUS");
+            } else if constexpr (std::is_same_v<C, OssObjStorageConfig>) {
+                const bool explicit_anonymous = mode && std::string_view(mode) == "ANONYMOUS";
+                EXPECT_EQ(
+                        std::holds_alternative<OssDefaultObjStorageAuth>(std::get<C>(result).auth),
+                        !explicit_anonymous);
+                EXPECT_EQ(std::holds_alternative<AnonymousObjStorageAuth>(std::get<C>(result).auth),
+                          explicit_anonymous);
             } else {
                 EXPECT_TRUE(
                         std::holds_alternative<AnonymousObjStorageAuth>(std::get<C>(result).auth));

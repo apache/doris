@@ -370,7 +370,23 @@ ObjStorageConfigParseResult<AwsObjStorageConfig> parse_aws_obj_storage_config(
 
 ObjStorageConfigParseResult<OssObjStorageConfig> parse_oss_obj_storage_config(
         const ObjStorageProperties& props) {
-    return parse_access_key_client<OssObjStorageConfig>(props);
+    OssObjStorageConfig client;
+    if (auto error = read_regional_options(props, client)) {
+        return *error;
+    }
+    auto credentials = parse_access_key_credentials(props);
+    if (auto* error = std::get_if<std::string>(&credentials)) {
+        return std::move(*error);
+    }
+    auto& auth = std::get<AccessKeyOrAnonymousObjStorageAuth>(credentials);
+    if (auto* keys = std::get_if<AccessKeyObjStorageAuth>(&auth)) {
+        client.auth = std::move(*keys);
+    } else if (to_upper(value(props, "AWS_CREDENTIALS_PROVIDER_TYPE")) != "ANONYMOUS") {
+        client.auth = OssDefaultObjStorageAuth {};
+    } else {
+        client.auth = AnonymousObjStorageAuth {};
+    }
+    return client;
 }
 ObjStorageConfigParseResult<CosObjStorageConfig> parse_cos_obj_storage_config(
         const ObjStorageProperties& props) {

@@ -19,6 +19,7 @@ package org.apache.doris.datasource.credentials;
 
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.storage.StorageTypeId;
+import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -93,11 +94,20 @@ public class CredentialUtils {
         Map<String, String> result = new HashMap<>();
         for (StorageAdapter sp : storagePropertiesMap.values()) {
             Map<String, String> backendProps = sp.getBackendConfigProperties();
+            clearSupersededProvider(result, sp, backendProps);
             // the backend property's value can not be null, because it will be serialized to thrift,
             // which does not support null value.
             backendProps.entrySet().stream().filter(e -> e.getValue() != null)
                     .forEach(e -> result.put(e.getKey(), e.getValue()));
         }
         return result;
+    }
+
+    private static void clearSupersededProvider(Map<String, String> merged,
+            StorageAdapter adapter, Map<String, String> nextBackendProps) {
+        if (adapter.getSpiProperties() instanceof S3CompatibleFileSystemProperties
+                && !nextBackendProps.containsKey(S3CompatibleFileSystemProperties.PROP_PROVIDER)) {
+            merged.remove(S3CompatibleFileSystemProperties.PROP_PROVIDER);
+        }
     }
 }

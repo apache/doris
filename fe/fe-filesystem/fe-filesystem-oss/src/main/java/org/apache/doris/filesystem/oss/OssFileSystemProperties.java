@@ -172,6 +172,12 @@ public final class OssFileSystemProperties
             description = "The root path prefix inside the bucket.")
     private String rootPath = "";
 
+    @ConnectorProperty(names = {S3CompatibleFileSystemProperties.PROP_CREDENTIALS_PROVIDER_TYPE,
+            "AWS_CREDENTIALS_PROVIDER_TYPE", "aws_credentials_provider_type"},
+            required = false,
+            description = "The credentials provider type of OSS.")
+    private String credentialsProviderType = "";
+
     private final Map<String, String> rawProperties;
     private final Map<String, String> matchedProperties;
 
@@ -250,25 +256,25 @@ public final class OssFileSystemProperties
 
     private Map<String, String> toBackendKv() {
         Map<String, String> kv = new HashMap<>();
+        kv.put("provider", "OSS");
         putIfNotBlank(kv, "AWS_ENDPOINT", endpoint);
         putIfNotBlank(kv, "AWS_REGION", region);
-        putIfNotBlank(kv, "AWS_ACCESS_KEY", accessKey);
-        putIfNotBlank(kv, "AWS_SECRET_KEY", secretKey);
-        putIfNotBlank(kv, "AWS_TOKEN", sessionToken);
+        if (hasStaticCredentials()) {
+            kv.put("AWS_ACCESS_KEY", accessKey);
+            kv.put("AWS_SECRET_KEY", secretKey);
+            putIfNotBlank(kv, "AWS_TOKEN", sessionToken);
+        } else if (isExplicitAnonymous()) {
+            // Select the BE OSS credential chain via provider=OSS without forwarding FE environment
+            // credentials or forcing ANONYMOUS when explicit static credentials are absent, unless
+            // the user explicitly requested ANONYMOUS.
+            kv.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
+        }
         putIfNotBlank(kv, "AWS_BUCKET", bucket);
-        putIfNotBlank(kv, "AWS_ROLE_ARN", roleArn);
-        putIfNotBlank(kv, "AWS_EXTERNAL_ID", externalId);
         putIfNotBlank(kv, "AWS_ROOT_PATH", rootPath);
         kv.put("AWS_MAX_CONNECTIONS", maxConnections);
         kv.put("AWS_REQUEST_TIMEOUT_MS", requestTimeoutMs);
         kv.put("AWS_CONNECTION_TIMEOUT_MS", connectionTimeoutMs);
         kv.put("use_path_style", usePathStyle);
-        // Mirror fe-core AbstractS3CompatibleProperties#getAwsCredentialsProviderTypeForBackend:
-        // anonymous access (no static credentials) emits ANONYMOUS; otherwise the key is omitted so
-        // BE uses SimpleAWSCredentialsProvider. OSS never configures a provider type explicitly.
-        if (StringUtils.isBlank(accessKey) && StringUtils.isBlank(secretKey)) {
-            kv.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
-        }
         return Collections.unmodifiableMap(kv);
     }
 
@@ -376,6 +382,11 @@ public final class OssFileSystemProperties
 
     public String getForceParsingByStandardUrl() {
         return forceParsingByStandardUrl;
+    }
+
+    public boolean isExplicitAnonymous() {
+        return !hasStaticCredentials()
+                && "ANONYMOUS".equalsIgnoreCase(StringUtils.trimToEmpty(credentialsProviderType));
     }
 
     private void normalize() {

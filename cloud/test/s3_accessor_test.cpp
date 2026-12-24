@@ -555,8 +555,14 @@ TEST(S3AccessorConfigTest, PartialKeysFallBackOnlyForAws) {
         vault.clear_sk();
         auto resource = parse_recycler_storage_config(vault);
         ASSERT_TRUE(resource);
+        EXPECT_TRUE(std::holds_alternative<OssDefaultObjStorageAuth>(
+                std::get<OssObjStorageConfig>(resource->client).auth));
+        vault.set_cred_provider_type(CredProviderTypePB::ANONYMOUS);
+        resource = parse_recycler_storage_config(vault);
+        ASSERT_TRUE(resource);
         EXPECT_TRUE(std::holds_alternative<AnonymousObjStorageAuth>(
                 std::get<OssObjStorageConfig>(resource->client).auth));
+        vault.clear_cred_provider_type();
     }
     EXPECT_EQ(decrypt_calls, 0);
 }

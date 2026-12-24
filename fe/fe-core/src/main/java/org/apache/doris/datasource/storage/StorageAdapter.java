@@ -569,12 +569,14 @@ public final class StorageAdapter {
         } else {
             // Non-S3 dialects never emit role keys. Preserve an explicit credential mode
             // supplied by the filesystem plugin when no static or native credentials are present.
+            // OSS selects its own BE environment-then-anonymous chain via provider=OSS when no
+            // explicit ANONYMOUS mode is requested, rather than forcing ANONYMOUS from FE.
             aligned.remove("AWS_ROLE_ARN");
             aligned.remove("AWS_EXTERNAL_ID");
             if (s3.hasStaticCredentials()
                     || resolveAuthentication(aligned).map(ObjectStorageAuthentication::isNative).orElse(false)) {
                 aligned.remove("AWS_CREDENTIALS_PROVIDER_TYPE");
-            } else {
+            } else if (!"OSS".equals(providerKey)) {
                 aligned.putIfAbsent("AWS_CREDENTIALS_PROVIDER_TYPE", AwsCredentialsProviderMode.ANONYMOUS.name());
             }
         }

@@ -292,6 +292,10 @@ std::string credential_location(const Auth& auth) {
                 } else if constexpr (std::is_same_v<A, GcpNativeObjStorageAuth>) {
                     return fmt::format("gcp_native\n{}\n{}", static_cast<int>(source.source),
                                        source.impersonation_service_account.value_or(""));
+                } else if constexpr (std::is_same_v<A, OssDefaultObjStorageAuth>) {
+                    return "oss_default";
+                } else {
+                    static_assert(!std::is_same_v<A, A>, "unhandled object storage auth type");
                 }
             },
             auth);

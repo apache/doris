@@ -40,4 +40,17 @@ public interface BackendStorageProperties {
      * @return storage parameters using names understood by the corresponding adapter
      */
     Map<String, String> toMap();
+
+    /**
+     * Merges {@code backend}'s properties into {@code target}, clearing a superseded
+     * S3-compatible {@code provider} key when an S3-compatible backend map omits one.
+     */
+    static void mergeInto(Map<String, String> target, BackendStorageProperties backend) {
+        Map<String, String> props = backend.toMap();
+        if (backend.backendKind() == BackendStorageKind.S3_COMPATIBLE
+                && !props.containsKey(S3CompatibleFileSystemProperties.PROP_PROVIDER)) {
+            target.remove(S3CompatibleFileSystemProperties.PROP_PROVIDER);
+        }
+        target.putAll(props);
+    }
 }
