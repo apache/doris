@@ -261,7 +261,6 @@ private:
     bool _inited = false;
     mutable bool _is_same = false;
     int32_t _index_in_block = -1;
-    size_t _block_row_max = 0;
     int64_t _num_key_columns;
     const bool _use_insert_order_when_same = false;
     const std::vector<uint32_t> _key_group_cluster_key_idxes;

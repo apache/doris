@@ -365,11 +365,9 @@ void VerticalMergeIteratorContext::_mark_inactive() {
 Status VerticalMergeIteratorContext::block_reset(const std::shared_ptr<Block>& block) {
     if (!block->columns()) {
         const ReadSchema& schema = _iter->schema();
+        // The iterator reserves the rows it reads. Reserving more here would inflate the bytes per
+        // row that init() samples from a small first block.
         *block = schema.create_read_block();
-        auto columns_guard = block->mutate_columns_scoped();
-        for (auto& column : columns_guard.mutable_columns()) {
-            column->reserve(_block_row_max);
-        }
     } else {
         block->clear_column_data();
     }
@@ -451,7 +449,6 @@ Status VerticalMergeIteratorContext::init(const StorageReadOptions& opts,
     if (LIKELY(_inited)) {
         return Status::OK();
     }
-    _block_row_max = opts.block_row_max;
     RETURN_IF_ERROR(_load_next_block());
     if (sample_info != nullptr) {
         sample_info->bytes += bytes();

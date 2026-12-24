@@ -1937,6 +1937,82 @@ TEST_F(VerticalCompactionTest, TestFirstCompactionUsesFooterEstimation) {
     EXPECT_FALSE(updated_infos.empty());
 }
 
+// Wide rows merged from several ways share compaction_memory_bytes_limit, also when a way's share
+// is smaller than the default block size.
+TEST_F(VerticalCompactionTest, WideRowsShareCompactionMemoryLimit) {
+    constexpr int kWays = 4;
+    constexpr int kRowsPerWay = 64;
+    constexpr int64_t kPayloadBytes = 32 * 1024;
+    constexpr int64_t kMemoryLimit = 2L * 1024 * 1024;
+    test::set_config(config::compaction_batch_size, -1);
+    test::set_config(config::compaction_memory_bytes_limit, kMemoryLimit);
+
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_num_rows_per_row_block(1024);
+    schema_pb.set_compress_kind(COMPRESS_NONE);
+    schema_pb.set_next_column_unique_id(3);
+    ColumnPB* key_column = schema_pb.add_column();
+    key_column->set_unique_id(1);
+    key_column->set_name("key");
+    key_column->set_type("INT");
+    key_column->set_is_key(true);
+    key_column->set_length(4);
+    key_column->set_index_length(4);
+    key_column->set_is_nullable(false);
+    ColumnPB* value_column = schema_pb.add_column();
+    value_column->set_unique_id(2);
+    value_column->set_name("payload");
+    value_column->set_type("VARCHAR");
+    value_column->set_is_key(false);
+    value_column->set_length(kPayloadBytes);
+    value_column->set_index_length(20);
+    value_column->set_is_nullable(false);
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    tablet_schema->init_from_pb(schema_pb);
+    TabletSharedPtr tablet = create_tablet(*tablet_schema, false);
+
+    const std::string payload(kPayloadBytes, 'x');
+    std::vector<RowsetReaderSharedPtr> input_rs_readers;
+    for (int way = 0; way < kWays; ++way) {
+        auto writer_context =
+                create_rowset_writer_context(tablet_schema, NONOVERLAPPING, UINT32_MAX, {way, way});
+        auto res = RowsetFactory::create_rowset_writer(*engine_ref, writer_context, true);
+        ASSERT_TRUE(res.has_value()) << res.error();
+        auto rowset_writer = std::move(res).value();
+        Block block = tablet_schema->create_storage_block();
+        auto columns = std::move(block).mutate_columns();
+        for (int row = 0; row < kRowsPerWay; ++row) {
+            const int32_t key = row * kWays + way;
+            columns[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+            columns[1]->insert_data(payload.data(), payload.size());
+        }
+        ASSERT_TRUE(add_block_with_columns(rowset_writer.get(), &block, &columns).ok());
+        ASSERT_TRUE(rowset_writer->flush().ok());
+        RowsetSharedPtr rowset;
+        ASSERT_EQ(Status::OK(), rowset_writer->build(rowset));
+        ASSERT_TRUE(rowset->create_reader(&input_rs_readers.emplace_back()).ok());
+    }
+
+    auto output_context =
+            create_rowset_writer_context(tablet_schema, NONOVERLAPPING, UINT32_MAX, {0, kWays - 1});
+    auto output_res = RowsetFactory::create_rowset_writer(*engine_ref, output_context, true);
+    ASSERT_TRUE(output_res.has_value()) << output_res.error();
+    Merger::Statistics stats;
+    auto st = Merger::vertical_merge_rowsets(tablet, ReaderType::READER_BASE_COMPACTION,
+                                             *tablet_schema, input_rs_readers,
+                                             output_res.value().get(), UINT32_MAX, kWays, &stats);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(stats.output_rows, kWays * kRowsPerWay);
+
+    // The value group's sample adds up the first block of every way.
+    const auto& samples = tablet->get_sample_infos(ReaderType::READER_BASE_COMPACTION);
+    ASSERT_EQ(samples.size(), 2);
+    EXPECT_GT(samples[1].rows, 0);
+    EXPECT_LE(samples[1].rows * kPayloadBytes, kMemoryLimit);
+}
+
 // Test that raw_data_bytes in segment footer accurately reflects the original data size
 // for different column types, which is the foundation of footer-based batch size estimation.
 TEST_F(VerticalCompactionTest, TestFooterRawDataBytesAccuracy) {

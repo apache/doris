@@ -35,6 +35,7 @@ class AdaptiveBlockSizePredictor {
 public:
     static constexpr size_t kDefaultProbeRows = 4096;
     static constexpr size_t kDefaultBlockSizeRows = 65535;
+    static constexpr size_t kDefaultBlockSizeBytes = 8388608UL;
 
     // |preferred_block_size_bytes|: target total bytes of each output block chunk.
     // |metadata_hint_bytes_per_row|: pre-computed conservative estimate from metadata (e.g.

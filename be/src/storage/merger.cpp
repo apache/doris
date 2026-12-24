@@ -39,6 +39,7 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
+#include "core/block/adaptive_block_size_predictor.h"
 #include "core/block/block.h"
 #include "core/column/column_string.h"
 #include "runtime/runtime_state.h"
@@ -360,12 +361,16 @@ void Merger::vertical_split_columns(const TabletSchema& tablet_schema,
     }
 }
 
+// Rows of a way's first block when the segment does not tell the row width. The predictor sizes the
+// next blocks from the measured width.
+static constexpr size_t UNKNOWN_WIDTH_PROBE_ROWS = 32;
+
 Status Merger::vertical_compact_one_group(
         BaseTabletSPtr tablet, ReaderType reader_type, const TabletSchema& tablet_schema,
         bool is_key, const std::vector<uint32_t>& column_group, RowSourcesBuffer* row_source_buf,
         const std::vector<RowsetReaderSharedPtr>& src_rowset_readers,
         RowsetWriter* dst_rowset_writer, uint32_t max_rows_per_segment, Statistics* stats_output,
-        std::vector<uint32_t> key_group_cluster_key_idxes, int64_t batch_size,
+        std::vector<uint32_t> key_group_cluster_key_idxes, int64_t batch_size, size_t way_max_bytes,
         CompactionSampleInfo* sample_info, VerticalCompactionContextStats* context_stats,
         bool enable_sparse_optimization, std::optional<std::pair<int64_t, int64_t>> segment_range,
         std::optional<KeyRange> key_range, RuntimeState* runtime_state) {
@@ -432,6 +437,8 @@ Status Merger::vertical_compact_one_group(
         reader_params.read_schema->append_compaction_rowid_column();
     }
     reader_params.batch_size = batch_size;
+    reader.set_preferred_block_size_bytes(way_max_bytes);
+    reader.set_adaptive_probe_rows(UNKNOWN_WIDTH_PROBE_ROWS);
     RETURN_IF_ERROR(reader.init(reader_params, sample_info));
 
     Block block = reader_params.read_schema->create_read_block();
@@ -576,6 +583,19 @@ Status Merger::vertical_compact_one_group(
     return Status::OK();
 }
 
+// Lower bound of a way's byte budget, so that a tiny compaction_memory_bytes_limit or thousands of
+// ways do not turn compaction of ordinary rows into row-by-row reads.
+static constexpr int64_t MIN_WAY_BYTES = 64 * 1024;
+
+// The share of compaction_memory_bytes_limit that one merge way may hold.
+static int64_t way_memory_limit(const BaseTabletSPtr& tablet, int64_t way_cnt) {
+    int64_t limit = config::compaction_memory_bytes_limit / std::max<int64_t>(way_cnt, 1);
+    if (tablet->last_compaction_status.status().is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
+        limit /= 4;
+    }
+    return limit;
+}
+
 int64_t estimate_batch_size(int group_index, BaseTabletSPtr tablet, int64_t way_cnt,
                             ReaderType reader_type, int64_t group_per_row_from_footer,
                             bool footer_fallback) {
@@ -588,10 +608,7 @@ int64_t estimate_batch_size(int group_index, BaseTabletSPtr tablet, int64_t way_
                   << tablet->tablet_id() << " way cnt: " << way_cnt;
         return 4096 - 32;
     }
-    int64_t block_mem_limit = config::compaction_memory_bytes_limit / way_cnt;
-    if (tablet->last_compaction_status.status().is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
-        block_mem_limit /= 4;
-    }
+    const int64_t block_mem_limit = way_memory_limit(tablet, way_cnt);
 
     int64_t group_data_size = 0;
     if (info.group_data_size > 0 && info.bytes > 0 && info.rows > 0) {
@@ -861,6 +878,12 @@ Status Merger::vertical_merge_rowsets(
         group_footer_fallback[i] = need_fallback;
     }
 
+    // With many ways, a way's share of the memory limit is below the default block size, e.g. 1 GB
+    // shared by 256 ways leaves 4 MB for each.
+    const auto way_max_bytes = static_cast<size_t>(
+            std::clamp<int64_t>(way_memory_limit(tablet, merge_way_num), MIN_WAY_BYTES,
+                                AdaptiveBlockSizePredictor::kDefaultBlockSizeBytes));
+
     // compact group one by one
     for (auto i = 0; i < column_groups.size(); ++i) {
         if (runtime_state != nullptr) {
@@ -880,8 +903,9 @@ Status Merger::vertical_merge_rowsets(
         Status st = vertical_compact_one_group(
                 tablet, reader_type, tablet_schema, is_key, column_groups[i], &row_sources_buf,
                 src_rowset_readers, dst_rowset_writer, max_rows_per_segment, group_stats_ptr,
-                key_group_cluster_key_idxes, batch_size, &sample_info, &context_stats,
-                enable_sparse_optimization, segment_range, key_range, runtime_state);
+                key_group_cluster_key_idxes, batch_size, way_max_bytes, &sample_info,
+                &context_stats, enable_sparse_optimization, segment_range, key_range,
+                runtime_state);
         {
             std::unique_lock<std::mutex> lock(sample_info_lock);
             sample_infos[i] = sample_info;
