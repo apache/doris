@@ -107,7 +107,8 @@ public class CloudTabletRebalancer extends MasterDaemon {
     //   * a set is modified only while holding its own monitor (fillBeToTablets, updateBeToTablets); the lock is
     //     uncontended while statRouteInfo fills the sets, as they are published by the volatile field write after;
     //   * other threads copy a set only while holding its monitor (addSnapshotTablets);
-    //   * the rebalancer thread reads them without locking, and size() is read without locking.
+    //   * size() is also read while holding that monitor (tabletSetSize), including getTabletNumByBackendId;
+    //   * the rebalancer thread may still iterate or look up a published set without locking.
     // Without the lock, a concurrent removal may shift unrelated elements of the open hash table and a copy may
     // miss them, then the tablet report would drop a tablet that is still in use.
     private volatile ConcurrentHashMap<Long, Set<Long>> beToTabletsGlobal =
@@ -199,7 +200,9 @@ public class CloudTabletRebalancer extends MasterDaemon {
 
     private BalanceTypeEnum globalBalanceTypeEnum = BalanceTypeEnum.getCloudWarmUpForRebalanceTypeEnum();
 
-    private Set<Long> activeTabletIds = new HashSet<>();
+    // Only the rebalancer daemon thread reads or replaces this set, so it stays a primitive
+    // LongOpenHashSet and is accessed without locking.
+    private Set<Long> activeTabletIds = new LongOpenHashSet();
     private long lastActiveTabletIdsRefreshMs = 0L;
     private int consecutiveActiveUnbalancedRounds = 0;
 
@@ -524,7 +527,13 @@ public class CloudTabletRebalancer extends MasterDaemon {
     }
 
     private static int tabletSetSize(Set<Long> tablets) {
-        return tablets == null ? 0 : tablets.size();
+        if (tablets == null) {
+            return 0;
+        }
+        // see beToTabletsGlobal: size() shares the monitor with mutation and snapshot copy
+        synchronized (tablets) {
+            return tablets.size();
+        }
     }
 
     private static void addSnapshotTablets(Set<Long> snapshot, Set<Long> tablets) {
@@ -552,8 +561,8 @@ public class CloudTabletRebalancer extends MasterDaemon {
         Set<Long> tablets = sourceMap.get(beId);
         Set<Long> colocateTablets = beToColocateTabletsGlobal.get(beId);
 
-        int tabletsSize = (tablets == null) ? 0 : tablets.size();
-        int colocateTabletsSize = (colocateTablets == null) ? 0 : colocateTablets.size();
+        int tabletsSize = tabletSetSize(tablets);
+        int colocateTabletsSize = tabletSetSize(colocateTablets);
 
         return tabletsSize + colocateTabletsSize;
     }
@@ -790,11 +799,11 @@ public class CloudTabletRebalancer extends MasterDaemon {
         if (LOG.isDebugEnabled()) {
             for (Map.Entry<Long, Set<Long>> entry : beToTabletsGlobal.entrySet()) {
                 LOG.debug("before partition balance({}) be {} tablet num {}",
-                        phase, entry.getKey(), entry.getValue().size());
+                        phase, entry.getKey(), tabletSetSize(entry.getValue()));
             }
             for (Map.Entry<Long, Set<Long>> entry : futureBeToTabletsGlobal.entrySet()) {
                 LOG.debug("before partition balance({}) be {} tablet num(current + pre heating inflight) {}",
-                        phase, entry.getKey(), entry.getValue().size());
+                        phase, entry.getKey(), tabletSetSize(entry.getValue()));
             }
         }
 
@@ -826,11 +835,11 @@ public class CloudTabletRebalancer extends MasterDaemon {
         if (LOG.isDebugEnabled()) {
             for (Map.Entry<Long, Set<Long>> entry : beToTabletsGlobal.entrySet()) {
                 LOG.debug("after partition balance({}) be {} tablet num {}",
-                        phase, entry.getKey(), entry.getValue().size());
+                        phase, entry.getKey(), tabletSetSize(entry.getValue()));
             }
             for (Map.Entry<Long, Set<Long>> entry : futureBeToTabletsGlobal.entrySet()) {
                 LOG.debug("after partition balance({}) be {} tablet num(current + pre heating inflight) {}",
-                        phase, entry.getKey(), entry.getValue().size());
+                        phase, entry.getKey(), tabletSetSize(entry.getValue()));
             }
         }
         return indexBalanced;
@@ -842,11 +851,11 @@ public class CloudTabletRebalancer extends MasterDaemon {
         if (LOG.isDebugEnabled()) {
             for (Map.Entry<Long, Set<Long>> entry : beToTabletsGlobal.entrySet()) {
                 LOG.debug("before table balance({}) be {} tablet num {}",
-                        phase, entry.getKey(), entry.getValue().size());
+                        phase, entry.getKey(), tabletSetSize(entry.getValue()));
             }
             for (Map.Entry<Long, Set<Long>> entry : futureBeToTabletsGlobal.entrySet()) {
                 LOG.debug("before table balance({}) be {} tablet num(current + pre heating inflight) {}",
-                        phase, entry.getKey(), entry.getValue().size());
+                        phase, entry.getKey(), tabletSetSize(entry.getValue()));
             }
         }
 
@@ -876,11 +885,11 @@ public class CloudTabletRebalancer extends MasterDaemon {
         if (LOG.isDebugEnabled()) {
             for (Map.Entry<Long, Set<Long>> entry : beToTabletsGlobal.entrySet()) {
                 LOG.debug("after table balance({}) be {} tablet num {}",
-                        phase, entry.getKey(), entry.getValue().size());
+                        phase, entry.getKey(), tabletSetSize(entry.getValue()));
             }
             for (Map.Entry<Long, Set<Long>> entry : futureBeToTabletsGlobal.entrySet()) {
                 LOG.debug("after table balance({}) be {} tablet num(current + pre heating inflight) {}",
-                        phase, entry.getKey(), entry.getValue().size());
+                        phase, entry.getKey(), tabletSetSize(entry.getValue()));
             }
         }
         return tableBalanced;
@@ -889,11 +898,12 @@ public class CloudTabletRebalancer extends MasterDaemon {
     public void globalBalance() {
         if (LOG.isDebugEnabled()) {
             for (Map.Entry<Long, Set<Long>> entry : beToTabletsGlobal.entrySet()) {
-                LOG.debug("before global balance be {} tablet num {}", entry.getKey(), entry.getValue().size());
+                LOG.debug("before global balance be {} tablet num {}", entry.getKey(),
+                        tabletSetSize(entry.getValue()));
             }
             for (Map.Entry<Long, Set<Long>> entry : futureBeToTabletsGlobal.entrySet()) {
                 LOG.debug("before global balance be {} tablet num(current + pre heating inflight) {}",
-                        entry.getKey(), entry.getValue().size());
+                        entry.getKey(), tabletSetSize(entry.getValue()));
             }
         }
 
@@ -918,11 +928,12 @@ public class CloudTabletRebalancer extends MasterDaemon {
 
         if (LOG.isDebugEnabled()) {
             for (Map.Entry<Long, Set<Long>> entry : beToTabletsGlobal.entrySet()) {
-                LOG.debug("after global balance be {} tablet num {}", entry.getKey(), entry.getValue().size());
+                LOG.debug("after global balance be {} tablet num {}", entry.getKey(),
+                        tabletSetSize(entry.getValue()));
             }
             for (Map.Entry<Long, Set<Long>> entry : futureBeToTabletsGlobal.entrySet()) {
                 LOG.debug("after global balance be {} tablet num(current + pre heating inflight) {}",
-                        entry.getKey(), entry.getValue().size());
+                        entry.getKey(), tabletSetSize(entry.getValue()));
             }
         }
     }
@@ -1026,7 +1037,7 @@ public class CloudTabletRebalancer extends MasterDaemon {
             List<Long> beList = entry.getValue();
             for (long beId : beList) {
                 Set<Long> tablets = beToTabletsGlobal.get(beId);
-                int tabletNum = tablets == null ? 0 : tablets.size();
+                int tabletNum = tabletSetSize(tablets);
                 Backend backend = cloudSystemInfoService.getBackend(beId);
                 if (backend == null) {
                     LOG.info("backend {} not found", beId);
@@ -1335,7 +1346,7 @@ public class CloudTabletRebalancer extends MasterDaemon {
         return be -> {
             Set<Long> previousTablets = previousRoute.get(be);
             // An open hash set grows by rehashing the whole table, so size it to the previous round at once.
-            int initialCapacity = previousTablets == null ? 0 : previousTablets.size();
+            int initialCapacity = tabletSetSize(previousTablets);
             return newGlobalTabletSet(initialCapacity);
         };
     }
@@ -1459,7 +1470,8 @@ public class CloudTabletRebalancer extends MasterDaemon {
             for (Tablet tablet : index.getTablets()) {
                 Long tabletId = tablet.getId();
                 // active tablet scoring (used for scheduling order)
-                if (activeTabletIds != null && !activeTabletIds.isEmpty() && activeTabletIds.contains(tabletId)) {
+                if (activeTabletIds != null && !activeTabletIds.isEmpty()
+                        && containsTablet(activeTabletIds, tabletId)) {
                     tmpTableActive.merge(tableId, 1L, Long::sum);
                     tmpPartitionActive.merge(partitionId, 1L, Long::sum);
                     tmpDbActive.merge(dbId, 1L, Long::sum);
@@ -2305,9 +2317,9 @@ public class CloudTabletRebalancer extends MasterDaemon {
                     TabletSlidingWindowAccessStats.getInstance()
                         .getTopNActive(Config.cloud_active_partition_scheduling_topn);
             if (active == null || active.isEmpty()) {
-                return Collections.emptySet();
+                return new LongOpenHashSet();
             }
-            Set<Long> ids = new HashSet<>(active.size() * 2);
+            LongOpenHashSet ids = new LongOpenHashSet(active.size());
             for (TabletSlidingWindowAccessStats.AccessStatsResult r : active) {
                 ids.add(r.id);
             }
@@ -2316,7 +2328,7 @@ public class CloudTabletRebalancer extends MasterDaemon {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Failed to get active tablets from CloudTabletAccessStats, fallback to random pick", t);
             }
-            return Collections.emptySet();
+            return new LongOpenHashSet();
         }
     }
 
@@ -2386,7 +2398,7 @@ public class CloudTabletRebalancer extends MasterDaemon {
             if (pickedTabletIds.contains(tabletId)) {
                 continue;
             }
-            if (requireCold && activeTabletIds != null && activeTabletIds.contains(tabletId)) {
+            if (requireCold && activeTabletIds != null && containsTablet(activeTabletIds, tabletId)) {
                 continue;
             }
             seen++;

@@ -27,6 +27,7 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
+import org.apache.doris.catalog.TabletSlidingWindowAccessStats;
 import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.cloud.persist.UpdateCloudReplicaInfo;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
@@ -522,6 +523,26 @@ public class CloudTabletRebalancerTest {
     }
 
     @Test
+    public void testGetTabletNumByBackendIdCountsPublishedPrimaryAndColocateSets() throws Exception {
+        TestRebalancer rebalancer = new TestRebalancer();
+        long beId = 10_001L;
+        ConcurrentHashMap<Long, Set<Long>> current = new ConcurrentHashMap<>();
+        current.put(beId, new LongOpenHashSet(new long[] {1L, 2L, 3L}));
+        ConcurrentHashMap<Long, Set<Long>> colocate = new ConcurrentHashMap<>();
+        colocate.put(beId, new HashSet<>(Set.of(3L, 4L)));
+        setField(rebalancer, "beToTabletsGlobal", current);
+        setField(rebalancer, "beToColocateTabletsGlobal", colocate);
+
+        Assertions.assertEquals(5, rebalancer.getTabletNumByBackendId(beId));
+        Assertions.assertEquals(0, rebalancer.getTabletNumByBackendId(10_002L));
+
+        ConcurrentHashMap<Long, Set<Long>> future = new ConcurrentHashMap<>();
+        future.put(beId, new LongOpenHashSet(new long[] {1L, 2L}));
+        setField(rebalancer, "futureBeToTabletsGlobal", future);
+        Assertions.assertEquals(4, rebalancer.getTabletNumByBackendId(beId));
+    }
+
+    @Test
     public void testFillBeToTabletsReusesBoxedIdsAcrossIndexes() {
         TestRebalancer rebalancer = new TestRebalancer();
         Long beId = 10_001L;
@@ -823,6 +844,10 @@ public class CloudTabletRebalancerTest {
                             throw new AssertionError("snapshot misses unmoved tablet " + tabletId);
                         }
                     }
+                    int tabletNum = rebalancer.getTabletNumByBackendId(beA);
+                    if (tabletNum < stableNum || tabletNum > stableNum + movingNum) {
+                        throw new AssertionError("tablet num " + tabletNum + " is outside the published range");
+                    }
                     snapshots.incrementAndGet();
                 } while (!writerDone.get() && readerError.get() == null);
             } catch (Throwable t) {
@@ -849,6 +874,8 @@ public class CloudTabletRebalancerTest {
                 for (long tabletId = stableNum; tabletId < stableNum + movingNum; tabletId++) {
                     update.invoke(rebalancer, tabletId, src, dest, current.global, current.byTable,
                             current.byPartition);
+                    update.invoke(rebalancer, tabletId, src, dest, future.global, future.byTable,
+                            future.byPartition);
                 }
             }
         } finally {
@@ -860,6 +887,8 @@ public class CloudTabletRebalancerTest {
         Assertions.assertTrue(snapshots.get() > 0);
         Assertions.assertEquals(stableNum + movingNum, current.global.get(beA).size());
         Assertions.assertTrue(current.global.get(beB).isEmpty());
+        Assertions.assertEquals(stableNum + movingNum, rebalancer.getTabletNumByBackendId(beA));
+        Assertions.assertEquals(0, rebalancer.getTabletNumByBackendId(beB));
     }
 
     private static MockedStatic<Env> mockAnyTabletMeta(Long tableId, Long partitionId, Long indexId) {
@@ -1190,8 +1219,7 @@ public class CloudTabletRebalancerTest {
         tabletIds.add(100L); // hot
         tabletIds.add(200L); // cold
 
-        Set<Long> activeIds = new HashSet<>();
-        activeIds.add(100L);
+        Set<Long> activeIds = new LongOpenHashSet(new long[] {100L});
 
         Set<Long> picked = new HashSet<>();
 
@@ -1207,7 +1235,7 @@ public class CloudTabletRebalancerTest {
     public void testPickTabletPreferCold_primitiveCandidates() throws Exception {
         TestRebalancer r = new TestRebalancer();
         setField(r, "rand", new Random(1));
-        Set<Long> activeIds = new HashSet<>(Collections.singletonList(100L));
+        Set<Long> activeIds = new LongOpenHashSet(new long[] {100L});
 
         // partition index: list, table: set; 200 is cold, 100 is hot, 300 is already picked
         List<Collection<Long>> candidates = List.of(LongArrayList.wrap(new long[] {100L, 200L, 300L}),
@@ -1241,7 +1269,7 @@ public class CloudTabletRebalancerTest {
         tabletIds.add(300L);
 
         // active stats unavailable -> activeIds empty or cache null
-        Set<Long> activeIds = new HashSet<>();
+        Set<Long> activeIds = new LongOpenHashSet();
         Set<Long> picked = new HashSet<>();
 
         Long pickedTabletId = invokePrivate(r, "pickTabletPreferCold",
@@ -1250,6 +1278,29 @@ public class CloudTabletRebalancerTest {
 
         Assertions.assertNotNull(pickedTabletId);
         Assertions.assertEquals(300L, pickedTabletId.longValue());
+    }
+
+    @Test
+    public void testGetActiveTabletIdsUsesPrimitiveSet() throws Exception {
+        TestRebalancer rebalancer = new TestRebalancer();
+        TabletSlidingWindowAccessStats stats = Mockito.mock(TabletSlidingWindowAccessStats.class);
+        Mockito.when(stats.getTopNActive(Config.cloud_active_partition_scheduling_topn)).thenReturn(List.of(
+                new TabletSlidingWindowAccessStats.AccessStatsResult(100L, 1L, 0L, 1L, 1.0, 0.0),
+                new TabletSlidingWindowAccessStats.AccessStatsResult(200L, 1L, 0L, 1L, 1.0, 0.0)));
+
+        try (MockedStatic<TabletSlidingWindowAccessStats> mocked =
+                     Mockito.mockStatic(TabletSlidingWindowAccessStats.class)) {
+            mocked.when(TabletSlidingWindowAccessStats::getInstance).thenReturn(stats);
+            Set<Long> ids = invokePrivate(rebalancer, "getActiveTabletIds", new Class<?>[] {}, new Object[] {});
+            Assertions.assertInstanceOf(LongOpenHashSet.class, ids);
+            Assertions.assertEquals(Set.of(100L, 200L), ids);
+
+            Mockito.when(stats.getTopNActive(Config.cloud_active_partition_scheduling_topn))
+                    .thenReturn(Collections.emptyList());
+            Set<Long> empty = invokePrivate(rebalancer, "getActiveTabletIds", new Class<?>[] {}, new Object[] {});
+            Assertions.assertInstanceOf(LongOpenHashSet.class, empty);
+            Assertions.assertTrue(empty.isEmpty());
+        }
     }
 
     @Test
