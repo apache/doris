@@ -53,7 +53,7 @@ Suite.metaClass.http_client = { String method, String url /* param */ ->
     Integer retryCount = 0
     Integer sleepTime = 1000 // milliseconds
 
-    logger.info("HTTP request: ${method} ${url}")
+    logger.info("HTTP request: ${method} ${Http.redactOpsToken(url)}")
 
     CloseableHttpClient httpClient
     if ((suite.context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false ) {

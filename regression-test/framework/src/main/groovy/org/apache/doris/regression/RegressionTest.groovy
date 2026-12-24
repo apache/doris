@@ -33,6 +33,7 @@ import org.apache.doris.regression.suite.event.RecorderEventListener
 import org.apache.doris.regression.suite.event.StackEventListeners
 import org.apache.doris.regression.suite.SuiteScript
 import org.apache.doris.regression.suite.event.TeamcityEventListener
+import org.apache.doris.regression.util.Http
 import org.apache.doris.regression.util.Recorder
 import org.apache.doris.regression.util.TeamcityUtils
 import groovy.util.logging.Slf4j
@@ -90,6 +91,7 @@ class RegressionTest {
         }
 
         Config config = Config.fromCommandLine(cmd)
+        Http.opsHttpToken = config.otherConfigs.getOrDefault("opsHttpToken", "ops-test").toString()
         
         // Print log file path
         printLogFilePath()

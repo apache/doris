@@ -27,13 +27,9 @@ suite("test_http_api_auth", "docker") {
         assertEquals(expectedCode, json.code)
     }
 
-    // Exercise the production default instead of the regression cluster's legacy client setting.
+    // Only the positive token checks use opsUri; raw uri keeps the negative cases independent.
     def strict = new ClusterOptions()
     strict.cloudMode = false
-    [strict.feConfigs, strict.beConfigs].each { configs ->
-        configs.remove("enable_ops_http_basic_auth=true")
-        configs.add("http_token=ops-test")
-    }
 
     docker(strict) {
         def fe = cluster.getFeByIndex(1)
@@ -82,7 +78,7 @@ suite("test_http_api_auth", "docker") {
         }
         httpTest {
             endpoint feHost
-            uri "/api/show_runtime_info?token=ops-test"
+            opsUri "/api/show_runtime_info"
             op "get"
             check { code, body ->
                 checkJsonCode(body, 0)
@@ -98,7 +94,7 @@ suite("test_http_api_auth", "docker") {
         }
         httpTest {
             endpoint beHost
-            uri "/api/compaction/run_status?token=ops-test"
+            opsUri "/api/compaction/run_status"
             op "get"
             check { code, body -> assertEquals(200, code) }
         }
@@ -108,8 +104,8 @@ suite("test_http_api_auth", "docker") {
     def options = new ClusterOptions()
     options.cloudMode = false  // 存算一体模式
 
-    options.feConfigs += ['http_token=ops-test']
-    options.beConfigs += ['http_token=ops-test']
+    options.feConfigs += ['enable_ops_http_basic_auth=true']
+    options.beConfigs += ['enable_ops_http_basic_auth=true']
     docker(options) {
         def be = cluster.getBeByIndex(1)
         def beHost = be.host + ":" + be.httpPort
@@ -122,7 +118,7 @@ suite("test_http_api_auth", "docker") {
         }
         httpTest {
             endpoint beHost
-            uri "/api/compaction/run_status?token=ops-test"
+            opsUri "/api/compaction/run_status"
             op "get"
             check { code, body -> assertEquals(200, code) }
         }
@@ -189,7 +185,7 @@ suite("test_http_api_auth", "docker") {
         // An operations token works even in compatibility mode, but anonymous access does not.
         httpTest {
             endpoint feHost
-            uri "/api/show_runtime_info?token=ops-test"
+            opsUri "/api/show_runtime_info"
             op "get"
             check { code, body -> checkJsonCode(body, 0) }
         }

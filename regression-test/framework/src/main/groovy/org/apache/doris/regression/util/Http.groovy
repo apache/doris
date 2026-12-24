@@ -46,6 +46,7 @@ class Http {
 
     final static Logger logger = LoggerFactory.getLogger(this.class)
 
+    static String opsHttpToken = ''
     static Boolean enableTls = false
     static String tlsVerifyMode = "strict"
     static String trustStorePath = null
@@ -135,7 +136,19 @@ class Http {
     }
 
     static OpsRequest opsRequest(String url, String user = '', String password = '') {
-        return new OpsRequest(url, user ?: '', password ?: '')
+        if (!opsHttpToken) {
+            return new OpsRequest(url, user ?: '', password ?: '')
+        }
+        // Preserve the caller's encoded query and never combine a token with Basic credentials.
+        if (!(url =~ /[?&]token=/)) {
+            String separator = url.contains('?') ? '&' : '?'
+            url += separator + 'token=' + URLEncoder.encode(opsHttpToken, 'UTF-8')
+        }
+        return new OpsRequest(url, '', '')
+    }
+
+    static String redactOpsToken(String url) {
+        return url.replaceAll(/([?&]token=)[^&#]*/, '$1******')
     }
 
     static URLConnection openConnection(String url) {
@@ -162,7 +175,7 @@ class Http {
 
     private static Object readGet(URLConnection conn, boolean isJson, boolean printText) {
         conn.setRequestMethod('GET')
-        def url = conn.getURL()
+        def url = redactOpsToken(conn.getURL().toString())
         def code = conn.responseCode
         def text = conn.inputStream.withCloseable { it.getText('UTF-8') }
         if (printText) {
