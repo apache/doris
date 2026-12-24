@@ -81,8 +81,9 @@ public class IcebergPredicateTest {
                     new BinaryPredicate(BinaryPredicate.Operator.GE, cast, bound), schema));
             Assert.assertNull(IcebergUtils.convertToIcebergExpr(
                     new BinaryPredicate(BinaryPredicate.Operator.LE, bound, cast), schema));
+            // FE tests target Java 8, where List.of is unavailable.
             Assert.assertNull(IcebergUtils.convertToIcebergExpr(
-                    new InPredicate(cast, List.of(bound), false), schema));
+                    new InPredicate(cast, Lists.newArrayList(bound), false), schema));
         }
         Assert.assertNotNull(IcebergUtils.convertToIcebergExpr(
                 new BinaryPredicate(BinaryPredicate.Operator.GE, id, new IntLiteral(100)), schema));
