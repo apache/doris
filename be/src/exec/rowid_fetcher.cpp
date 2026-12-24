@@ -27,10 +27,10 @@
 #include <stdint.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -54,8 +54,6 @@
 #include "runtime/fragment_mgr.h"  // FragmentMgr
 #include "runtime/runtime_state.h" // RuntimeState
 #include "runtime/thread_context.h"
-#include "runtime/workload_group/workload_group.h"
-#include "runtime/workload_group/workload_group_manager.h"
 #include "service/backend_options.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/beta_rowset.h"
@@ -63,7 +61,6 @@
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
-#include "util/countdown_latch.h"
 #include "util/jsonb/serialize.h"
 #include "util/pretty_printer.h"
 
@@ -201,158 +198,283 @@ static void scatter_scan_blocks_to_result_block(
     }
 }
 
-void RowIdStorageReader::read_by_rowids_for_rpc(const PMultiGetRequestV2& request,
-                                                PMultiGetResponseV2* response) {
-    Status st = Status::OK();
-    ASSIGN_STATUS_IF_CATCH_EXCEPTION(st = read_by_rowids(request, response), st);
-    st.to_protobuf(response->mutable_status());
-}
+class RowIdStorageReader::ExternalFetch {
+public:
+    ExternalFetch(const PRequestBlockDesc& desc, const TUniqueId& query_id)
+            : _query_id(query_id), tuple_desc(desc.desc(), false) {}
 
-Status RowIdStorageReader::read_by_rowids(const PMultiGetRequestV2& request,
-                                          PMultiGetResponseV2* response) {
-    if (request.request_block_descs_size()) {
-        auto tquery_id = ((UniqueId)request.query_id()).to_thrift();
-        // todo: use mutableBlock instead of block
-        std::vector<Block> result_blocks(request.request_block_descs_size());
+    Status prepare(const PRequestBlockDesc& request_block_desc,
+                   const std::shared_ptr<IdFileMap>& id_file_map,
+                   const std::vector<SlotDescriptor>& slots, FileMapping& first_file_mapping);
+    void read(ScannerScheduler& scheduler, int max_file_scanners, const std::string& task_id,
+              std::function<void(Status)> done);
+    Status assemble(PRuntimeProfileTree* pprofile, int64_t* init_reader_avg_ms,
+                    int64_t* get_block_avg_ms, size_t* scan_range_cnt);
 
-        OlapReaderStatistics stats;
-        int64_t acquire_tablet_ms = 0;
-        int64_t acquire_rowsets_ms = 0;
-        int64_t acquire_segments_ms = 0;
-        int64_t lookup_row_data_ms = 0;
+    Block result_block;
 
-        int64_t external_init_reader_avg_ms = 0;
-        int64_t external_get_block_avg_ms = 0;
-        size_t external_scan_range_cnt = 0;
+private:
+    using ScanRange = std::pair<std::multimap<uint64_t, size_t>, std::shared_ptr<FileMapping>>;
 
-        const auto file_cache_miss_policy =
-                request.file_cache_remote_only_on_miss()
-                        ? io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS
-                        : io::FileCacheMissPolicy::READ_THROUGH_AND_WRITE_BACK;
+    TUniqueId _query_id;
+    TFileScanRangeParams rpc_scan_params;
+    TupleDescriptor tuple_desc;
+    std::unordered_map<std::string, int> colname_to_slot_id;
+    std::shared_ptr<RuntimeState> runtime_state;
+    std::vector<SlotDescriptor> scan_slots;
+    std::vector<size_t> result_column_to_scan_column;
+    // Retain duplicate row IDs and the original position of each requested row.
+    std::map<std::string, ScanRange> scan_rows;
+    std::vector<const ScanRange*> scan_info_list;
+    std::vector<Block> scan_blocks;
+    std::vector<std::pair<size_t, size_t>> row_id_block_idx;
+    std::vector<ExternalFetchStatistics> fetch_statistics;
+    MonotonicStopWatch _read_watch;
+};
 
-        // Add counters for different file mapping types
-        std::unordered_map<FileMappingType, int64_t> file_type_counts;
+class RowIdStorageReader::FetchRequest : public std::enable_shared_from_this<FetchRequest> {
+public:
+    FetchRequest(const PMultiGetRequestV2& request, PMultiGetResponseV2* response,
+                 ScannerScheduler& scheduler, std::function<void()> done)
+            : _request(request),
+              _response(response),
+              _scheduler(scheduler),
+              _done(std::move(done)),
+              _query_id(((UniqueId)request.query_id()).to_thrift()),
+              _task_id(fmt::format("{}-multiget-{}", print_id(_query_id),
+                                   UniqueId::gen_uid().to_string())),
+              _file_cache_miss_policy(
+                      request.file_cache_remote_only_on_miss()
+                              ? io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS
+                              : io::FileCacheMissPolicy::READ_THROUGH_AND_WRITE_BACK) {}
 
-        auto id_file_map =
-                ExecEnv::GetInstance()->get_id_manager()->get_id_file_map(request.query_id());
-        // if id_file_map is null, means the BE not have scan range, just return ok
-        if (!id_file_map) {
-            // padding empty block to response
-            LOG(INFO) << "id_file_map not found for query_id: " << print_id(request.query_id());
-            for (int i = 0; i < request.request_block_descs_size(); ++i) {
-                response->add_blocks();
-            }
-            return Status::OK();
-        }
-
-        for (int i = 0; i < request.request_block_descs_size(); ++i) {
-            const auto& request_block_desc = request.request_block_descs(i);
-            PMultiGetBlockV2* pblock = response->add_blocks();
-            if (request_block_desc.row_id_size() >= 1) {
-                // Every row is addressed by the pair (file_id(j), row_id(j)). A sender that
-                // appended 2 row IDs but 1 file ID would make the per-row lookups below read
-                // file_id(1), which does not exist.
-                if (request_block_desc.file_id_size() != request_block_desc.row_id_size()) {
-                    return Status::InvalidArgument(
-                            "Row-id fetch has mismatched file_id and row_id counts: "
-                            "file_ids={}, row_ids={}",
-                            request_block_desc.file_id_size(), request_block_desc.row_id_size());
-                }
-                // A version this binary does not know (for example 2 from a newer sender) may use
-                // a different row ID meaning; reading it as FILE_LOCAL_ROW_ID would return
-                // unrelated rows instead of failing.
-                const auto row_location_version = request_block_desc.row_location_version();
-                switch (row_location_version) {
-                case static_cast<uint32_t>(ROW_VERSION::FILE_LOCAL_ROW_ID):
-                case static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID):
-                    break;
-                default:
-                    return Status::NotSupported("unsupported row location version in fetch: {}",
-                                                row_location_version);
-                }
-                // Since this block belongs to the same table, we only need to take the first type for judgment.
-                auto first_file_id = request_block_desc.file_id(0);
-                auto first_file_mapping = id_file_map->get_file_mapping(first_file_id);
-                if (!first_file_mapping) {
-                    return Status::InternalError(
-                            "Backend:{} file_mapping not found, query_id: {}, file_id: {}",
-                            BackendOptions::get_localhost(), print_id(request.query_id()),
-                            first_file_id);
-                }
-                // Only a Lance scan produces LANCE_DATASET_ROW_ID, and Lance mappings are external.
-                // An internal segment never has a dataset row ID to take.
-                if (first_file_mapping->type != FileMappingType::EXTERNAL &&
-                    row_location_version ==
-                            static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID)) {
-                    return Status::InvalidArgument(
-                            "Lance dataset row IDs require an external file mapping");
-                }
-                file_type_counts[first_file_mapping->type] += request_block_desc.row_id_size();
-
-                // prepare slots to build block
-                std::vector<SlotDescriptor> slots;
-                slots.reserve(request_block_desc.slots_size());
-                for (const auto& pslot : request_block_desc.slots()) {
-                    slots.push_back(SlotDescriptor(pslot));
-                }
-                try {
-                    if (first_file_mapping->type == FileMappingType::INTERNAL) {
-                        RETURN_IF_ERROR(read_batch_doris_format_row(
-                                request_block_desc, id_file_map, slots, tquery_id, result_blocks[i],
-                                stats, &acquire_tablet_ms, &acquire_rowsets_ms,
-                                &acquire_segments_ms, &lookup_row_data_ms, file_cache_miss_policy));
-                    } else {
-                        RETURN_IF_ERROR(read_batch_external_row(
-                                request.wg_id(), request_block_desc, id_file_map, slots,
-                                first_file_mapping, tquery_id, result_blocks[i],
-                                pblock->mutable_profile(), &external_init_reader_avg_ms,
-                                &external_get_block_avg_ms, &external_scan_range_cnt));
+    void schedule() {
+        auto self = shared_from_this();
+        _scheduler.submit_scan_task_with_completion(
+                [self]() {
+                    SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->rowid_storage_reader_tracker());
+                    signal::set_signal_task_id(self->_request.query_id());
+                    return self->advance();
+                },
+                [self](Status status) {
+                    if (!status.ok()) {
+                        self->finish(status);
                     }
-                } catch (const Exception& e) {
-                    return Status::Error<false>(e.code(), "Row id fetch failed because {}",
-                                                e.what());
-                }
-            }
-
-            [[maybe_unused]] size_t compressed_size = 0;
-            [[maybe_unused]] size_t uncompressed_size = 0;
-            [[maybe_unused]] int64_t compress_time = 0;
-            int be_exec_version = request.has_be_exec_version() ? request.be_exec_version() : 0;
-            RETURN_IF_ERROR(result_blocks[i].serialize(
-                    be_exec_version, pblock->mutable_block(), &uncompressed_size, &compressed_size,
-                    &compress_time, segment_v2::CompressionTypePB::LZ4));
-        }
-
-        // Build file type statistics string
-        std::string file_type_stats;
-        for (const auto& [type, count] : file_type_counts) {
-            if (!file_type_stats.empty()) {
-                file_type_stats += ", ";
-            }
-            file_type_stats += fmt::format("{}:{}", type, count);
-        }
-
-        LOG(INFO) << "Query stats: "
-                  << fmt::format(
-                             "query_id:{}, "
-                             "Internal table:"
-                             "hit_cached_pages:{}, total_pages_read:{}, compressed_bytes_read:{}, "
-                             "io_latency:{}ns, uncompressed_bytes_read:{}, bytes_read:{}, "
-                             "acquire_tablet_ms:{}, acquire_rowsets_ms:{}, acquire_segments_ms:{}, "
-                             "lookup_row_data_ms:{}, file_types:[{}]; "
-                             "External table : init_reader_ms:{}, get_block_ms:{}, "
-                             "external_scan_range_cnt:{}",
-                             print_id(request.query_id()), stats.cached_pages_num,
-                             stats.total_pages_num, stats.compressed_bytes_read, stats.io_ns,
-                             stats.uncompressed_bytes_read, stats.bytes_read, acquire_tablet_ms,
-                             acquire_rowsets_ms, acquire_segments_ms, lookup_row_data_ms,
-                             file_type_stats, external_init_reader_avg_ms,
-                             external_get_block_avg_ms, external_scan_range_cnt);
-        set_topn_lazy_materialization_file_cache_stats(
-                stats.file_cache_stats,
-                response->mutable_topn_lazy_materialization_file_cache_stats());
+                },
+                _task_id);
     }
 
+private:
+    Status advance();
+    void finish_success();
+    void complete_external(std::shared_ptr<ExternalFetch> fetch, PMultiGetBlockV2& pblock,
+                           Status status);
+    Status assemble_external(std::shared_ptr<ExternalFetch> fetch, PMultiGetBlockV2& pblock);
+
+    Status serialize(const Block& block, PMultiGetBlockV2& pblock) const {
+        size_t compressed_size = 0;
+        size_t uncompressed_size = 0;
+        int64_t compress_time = 0;
+        const int be_exec_version = _request.has_be_exec_version() ? _request.be_exec_version() : 0;
+        return block.serialize(be_exec_version, pblock.mutable_block(), &uncompressed_size,
+                               &compressed_size, &compress_time,
+                               segment_v2::CompressionTypePB::LZ4);
+    }
+
+    void finish(const Status& status) {
+        status.to_protobuf(_response->mutable_status());
+        auto done = std::move(_done);
+        DORIS_CHECK(done);
+        done();
+    }
+
+    const PMultiGetRequestV2& _request;
+    PMultiGetResponseV2* const _response;
+    ScannerScheduler& _scheduler;
+    std::function<void()> _done;
+    const TUniqueId _query_id;
+    const std::string _task_id;
+    const io::FileCacheMissPolicy _file_cache_miss_policy;
+    std::shared_ptr<IdFileMap> _id_file_map;
+    int _next_block = 0;
+    OlapReaderStatistics _stats;
+    int64_t _acquire_tablet_ms = 0;
+    int64_t _acquire_rowsets_ms = 0;
+    int64_t _acquire_segments_ms = 0;
+    int64_t _lookup_row_data_ms = 0;
+    int64_t _external_init_reader_avg_ms = 0;
+    int64_t _external_get_block_avg_ms = 0;
+    size_t _external_scan_range_cnt = 0;
+    std::unordered_map<FileMappingType, int64_t> _file_type_counts;
+};
+
+void RowIdStorageReader::read_by_rowids_for_rpc(const PMultiGetRequestV2& request,
+                                                PMultiGetResponseV2* response,
+                                                ScannerScheduler& scheduler,
+                                                std::function<void()> done) {
+    auto fetch = std::make_shared<FetchRequest>(request, response, scheduler, std::move(done));
+    fetch->schedule();
+}
+
+Status RowIdStorageReader::FetchRequest::advance() {
+    if (_request.request_block_descs_size() == 0) {
+        finish(Status::OK());
+        return Status::OK();
+    }
+    if (_next_block == 0) {
+        _id_file_map =
+                ExecEnv::GetInstance()->get_id_manager()->get_id_file_map(_request.query_id());
+        if (!_id_file_map) {
+            LOG(INFO) << "id_file_map not found for query_id: " << print_id(_request.query_id());
+            for (int i = 0; i < _request.request_block_descs_size(); ++i) {
+                _response->add_blocks();
+            }
+            finish(Status::OK());
+            return Status::OK();
+        }
+    }
+    for (; _next_block < _request.request_block_descs_size(); ++_next_block) {
+        const auto& request_block_desc = _request.request_block_descs(_next_block);
+        PMultiGetBlockV2& pblock = *_response->add_blocks();
+        Block result_block;
+        if (request_block_desc.row_id_size() >= 1) {
+            // Every row is addressed by the pair (file_id(j), row_id(j)). A sender that
+            // appended 2 row IDs but 1 file ID would make the per-row lookups below read
+            // file_id(1), which does not exist.
+            if (request_block_desc.file_id_size() != request_block_desc.row_id_size()) {
+                return Status::InvalidArgument(
+                        "Row-id fetch has mismatched file_id and row_id counts: "
+                        "file_ids={}, row_ids={}",
+                        request_block_desc.file_id_size(), request_block_desc.row_id_size());
+            }
+            // A version this binary does not know (for example 2 from a newer sender) may use
+            // a different row ID meaning; reading it as FILE_LOCAL_ROW_ID would return
+            // unrelated rows instead of failing.
+            const auto row_location_version = request_block_desc.row_location_version();
+            switch (row_location_version) {
+            case static_cast<uint32_t>(ROW_VERSION::FILE_LOCAL_ROW_ID):
+            case static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID):
+                break;
+            default:
+                return Status::NotSupported("unsupported row location version in fetch: {}",
+                                            row_location_version);
+            }
+            // Since this block belongs to the same table, we only need to take the first type for judgment.
+            auto first_file_id = request_block_desc.file_id(0);
+            auto first_file_mapping = _id_file_map->get_file_mapping(first_file_id);
+            if (!first_file_mapping) {
+                return Status::InternalError(
+                        "Backend:{} file_mapping not found, query_id: {}, file_id: {}",
+                        BackendOptions::get_localhost(), print_id(_request.query_id()),
+                        first_file_id);
+            }
+            // Only a Lance scan produces LANCE_DATASET_ROW_ID, and Lance mappings are external.
+            // An internal segment never has a dataset row ID to take.
+            if (first_file_mapping->type != FileMappingType::EXTERNAL &&
+                row_location_version == static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID)) {
+                return Status::InvalidArgument(
+                        "Lance dataset row IDs require an external file mapping");
+            }
+            _file_type_counts[first_file_mapping->type] += request_block_desc.row_id_size();
+
+            // prepare slots to build block
+            std::vector<SlotDescriptor> slots;
+            slots.reserve(request_block_desc.slots_size());
+            for (const auto& pslot : request_block_desc.slots()) {
+                slots.push_back(SlotDescriptor(pslot));
+            }
+            if (first_file_mapping->type == FileMappingType::INTERNAL) {
+                RETURN_IF_ERROR(read_batch_doris_format_row(
+                        request_block_desc, _id_file_map, slots, _query_id, result_block, _stats,
+                        &_acquire_tablet_ms, &_acquire_rowsets_ms, &_acquire_segments_ms,
+                        &_lookup_row_data_ms, _file_cache_miss_policy));
+            } else {
+                auto fetch = std::make_shared<ExternalFetch>(request_block_desc, _query_id);
+                RETURN_IF_ERROR(fetch->prepare(request_block_desc, _id_file_map, slots,
+                                               *first_file_mapping));
+                auto self = shared_from_this();
+                fetch->read(_scheduler, _id_file_map->get_max_file_scanners(),
+                            fmt::format("{}-block-{}", _task_id, _next_block),
+                            [self, fetch, block = &pblock](Status status) mutable {
+                                self->complete_external(std::move(fetch), *block,
+                                                        std::move(status));
+                            });
+                // The completion now owns advancement of the request, even when admission
+                // failed inline. This worker must return to the WG scheduler.
+                return Status::OK();
+            }
+        }
+        RETURN_IF_ERROR(serialize(result_block, pblock));
+    }
+
+    finish_success();
+    return Status::OK();
+}
+
+void RowIdStorageReader::FetchRequest::finish_success() {
+    // Build file type statistics string
+    std::string file_type_stats;
+    for (const auto& [type, count] : _file_type_counts) {
+        if (!file_type_stats.empty()) {
+            file_type_stats += ", ";
+        }
+        file_type_stats += fmt::format("{}:{}", type, count);
+    }
+
+    LOG(INFO) << "Query stats: "
+              << fmt::format(
+                         "query_id:{}, "
+                         "Internal table:"
+                         "hit_cached_pages:{}, total_pages_read:{}, compressed_bytes_read:{}, "
+                         "io_latency:{}ns, uncompressed_bytes_read:{}, bytes_read:{}, "
+                         "acquire_tablet_ms:{}, acquire_rowsets_ms:{}, acquire_segments_ms:{}, "
+                         "lookup_row_data_ms:{}, file_types:[{}]; "
+                         "External table : init_reader_ms:{}, get_block_ms:{}, "
+                         "external_scan_range_cnt:{}",
+                         print_id(_request.query_id()), _stats.cached_pages_num,
+                         _stats.total_pages_num, _stats.compressed_bytes_read, _stats.io_ns,
+                         _stats.uncompressed_bytes_read, _stats.bytes_read, _acquire_tablet_ms,
+                         _acquire_rowsets_ms, _acquire_segments_ms, _lookup_row_data_ms,
+                         file_type_stats, _external_init_reader_avg_ms, _external_get_block_avg_ms,
+                         _external_scan_range_cnt);
+    set_topn_lazy_materialization_file_cache_stats(
+            _stats.file_cache_stats,
+            _response->mutable_topn_lazy_materialization_file_cache_stats());
+    finish(Status::OK());
+}
+
+void RowIdStorageReader::FetchRequest::complete_external(std::shared_ptr<ExternalFetch> fetch,
+                                                         PMultiGetBlockV2& pblock, Status status) {
+    if (status.ok()) {
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = assemble_external(std::move(fetch), pblock),
+                                         status);
+    }
+    if (!status.ok()) {
+        finish(status);
+    }
+}
+
+Status RowIdStorageReader::FetchRequest::assemble_external(std::shared_ptr<ExternalFetch> fetch,
+                                                           PMultiGetBlockV2& pblock) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    std::optional<AttachTask> attachment;
+    if (!thread_context()->is_attach_task()) {
+        attachment.emplace(ExecEnv::GetInstance()->rowid_storage_reader_tracker());
+        signal::set_signal_task_id(_request.query_id());
+    }
+
+    // Free the batch under the row-ID tracker before moving on to another request block.
+    auto batch = std::move(fetch);
+    RETURN_IF_ERROR(batch->assemble(pblock.mutable_profile(), &_external_init_reader_avg_ms,
+                                    &_external_get_block_avg_ms, &_external_scan_range_cnt));
+    RETURN_IF_ERROR(serialize(batch->result_block, pblock));
+    batch.reset();
+    ++_next_block;
+    if (_next_block == _request.request_block_descs_size()) {
+        finish_success();
+    } else {
+        schedule();
+    }
     return Status::OK();
 }
 
@@ -692,55 +814,89 @@ std::string RowIdStorageReader::source_column_key(const SlotDescriptor& slot, ui
     return fmt::to_string(key);
 }
 
-Status RowIdStorageReader::run_external_scan_tasks(
-        ScannerScheduler* scheduler, int max_workers, size_t task_count,
-        const std::function<std::string(size_t)>& make_task_id,
-        std::function<Status(size_t)> read_range) {
-    DORIS_CHECK_GT(max_workers, 0);
-    struct ScanState {
-        ScanState(size_t count, std::function<Status(size_t)> read)
-                : remaining(cast_set<int>(count)), read_range(std::move(read)) {}
+namespace {
 
-        std::atomic<size_t> next_range {0};
-        CountDownLatch remaining;
-        AtomicStatus status;
-        std::function<Status(size_t)> read_range;
-    };
-    auto state = std::make_shared<ScanState>(task_count, std::move(read_range));
-    auto read_ranges = [state, task_count] {
-        for (size_t idx = state->next_range.fetch_add(1); idx < task_count;
-             idx = state->next_range.fetch_add(1)) {
-            Status status;
-            ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = state->read_range(idx), status);
-            state->status.update(status);
-            state->remaining.count_down();
+// Only the dispatcher reserves new ranges. It drops the lock for submission because a
+// rejected task may report completion inline. Every completed range releases one slot.
+class ExternalScanBatch : public std::enable_shared_from_this<ExternalScanBatch> {
+public:
+    ExternalScanBatch(ScannerScheduler& scheduler, size_t max_workers, size_t count, std::string id,
+                      std::function<Status(size_t)> read_range, std::function<void(Status)> done)
+            : _scheduler(scheduler),
+              _max_workers(max_workers),
+              _count(count),
+              _id(std::move(id)),
+              _read_range(std::move(read_range)),
+              _done(std::move(done)) {}
+
+    void start() {
+        std::unique_lock lock(_mutex);
+        dispatch(lock);
+    }
+
+private:
+    void dispatch(std::unique_lock<std::mutex>& lock) {
+        if (_dispatching) {
+            return;
         }
-        return true;
-    };
-
-    // The RPC already owns a worker in this scheduler. Use it to drain unclaimed
-    // ranges before waiting. With one worker, it reads every range and queued
-    // helpers cannot keep it from finishing. After it drains the ranges, only
-    // active readers can still owe a completion. Late helpers only see an
-    // exhausted cursor and never touch the range callback's stack references.
-    {
-        Defer finish([&] {
-            read_ranges();
-            state->remaining.wait();
-            state->read_range = nullptr;
-        });
-        const auto workers = std::min(static_cast<size_t>(max_workers), task_count);
-        for (size_t idx = 1; idx < workers; ++idx) {
-            const auto status = scheduler->submit_scan_task(
-                    SimplifiedScanTask(read_ranges, nullptr, nullptr), make_task_id(idx));
-            // Helpers are optional. If the queue is full, the RPC worker can
-            // finish every range that another worker has not yet claimed.
+        _dispatching = true;
+        while (_status.ok() && _next < _count && _in_flight < _max_workers) {
+            const size_t index = _next++;
+            ++_in_flight;
+            lock.unlock();
+            auto self = shared_from_this();
+            Status status;
+            ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+                    _scheduler.submit_scan_task_with_completion(
+                            [self, index] { return self->_read_range(index); },
+                            [self](Status result) { self->range_finished(std::move(result)); },
+                            _id),
+                    status);
             if (!status.ok()) {
-                break;
+                range_finished(std::move(status));
             }
+            lock.lock();
+        }
+        _dispatching = false;
+        if (_in_flight == 0 && (_next == _count || !_status.ok())) {
+            auto done = std::move(_done);
+            lock.unlock();
+            done(std::move(_status));
         }
     }
-    return state->status.status();
+
+    void range_finished(Status status) {
+        std::unique_lock lock(_mutex);
+        if (_status.ok()) {
+            _status = std::move(status);
+        }
+        --_in_flight;
+        dispatch(lock);
+    }
+
+    ScannerScheduler& _scheduler;
+    const size_t _max_workers;
+    const size_t _count;
+    const std::string _id;
+    std::function<Status(size_t)> _read_range;
+    std::function<void(Status)> _done;
+    std::mutex _mutex;
+    size_t _next = 0;
+    size_t _in_flight = 0;
+    bool _dispatching = false;
+    Status _status;
+};
+
+} // namespace
+
+void RowIdStorageReader::run_external_scan_tasks(ScannerScheduler& scheduler, int max_workers,
+                                                 size_t task_count, const std::string& task_id,
+                                                 std::function<Status(size_t)> read_range,
+                                                 std::function<void(Status)> done) {
+    DORIS_CHECK_GT(max_workers, 0);
+    auto batch = std::make_shared<ExternalScanBatch>(scheduler, max_workers, task_count, task_id,
+                                                     std::move(read_range), std::move(done));
+    batch->start();
 }
 
 TFileScanRangeParams RowIdStorageReader::build_external_scan_params(
@@ -805,108 +961,79 @@ void RowIdStorageReader::add_external_fetch_avg_time_profile(
                                      std::to_string(*get_block_avg_ms) + "ms");
 }
 
-Status RowIdStorageReader::read_batch_external_row(
-        const uint64_t workload_group_id, const PRequestBlockDesc& request_block_desc,
-        std::shared_ptr<IdFileMap> id_file_map, std::vector<SlotDescriptor>& slots,
-        std::shared_ptr<FileMapping> first_file_mapping, const TUniqueId& query_id,
-        Block& result_block, PRuntimeProfileTree* pprofile, int64_t* init_reader_avg_ms,
-        int64_t* get_block_avg_ms, size_t* scan_range_cnt) {
-    TFileScanRangeParams rpc_scan_params;
-    TupleDescriptor tuple_desc(request_block_desc.desc(), false);
-    std::unordered_map<std::string, int> colname_to_slot_id;
-    std::shared_ptr<RuntimeState> runtime_state = nullptr;
-    std::vector<SlotDescriptor> scan_slots;
-    std::vector<size_t> result_column_to_scan_column;
+Status RowIdStorageReader::ExternalFetch::prepare(const PRequestBlockDesc& request_block_desc,
+                                                  const std::shared_ptr<IdFileMap>& id_file_map,
+                                                  const std::vector<SlotDescriptor>& slots,
+                                                  FileMapping& first_file_mapping) {
     std::vector<uint32_t> scan_column_idxs;
-
-    int max_file_scanners = 0;
-    {
-        if (result_block.is_empty_column()) [[likely]] {
-            result_block = Block(slots, request_block_desc.row_id_size());
-        }
-        if (request_block_desc.column_idxs_size() != slots.size()) {
-            return Status::InternalError(
-                    "Row id fetch request has mismatched slots and column indexes, "
-                    "query_id={}, slots={}, column_idxs={}",
-                    print_id(query_id), slots.size(), request_block_desc.column_idxs_size());
-        }
-
-        auto& external_info = first_file_mapping->get_external_file_info();
-        int plan_node_id = external_info.plan_node_id;
-        const auto& first_scan_range_desc = external_info.scan_range_desc;
-
-        DCHECK(id_file_map->get_external_scan_params().contains(plan_node_id));
-        const auto* old_scan_params = &(id_file_map->get_external_scan_params().at(plan_node_id));
-        // A Lance dataset row ID is meaningful only to Lance take_rows. Paired with a Parquet or
-        // ORC mapping it would be read as a physical row position of that file.
-        if (request_block_desc.row_location_version() ==
-            static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID)) {
-            const auto format_type = first_scan_range_desc.__isset.format_type
-                                             ? first_scan_range_desc.format_type
-                                             : old_scan_params->format_type;
-            if (format_type != TFileFormatType::FORMAT_LANCE) {
-                return Status::InvalidArgument(
-                        "Lance dataset row IDs cannot be fetched with file format {}",
-                        static_cast<int>(format_type));
-            }
-        }
-        std::unordered_map<std::string, size_t> source_column_to_scan_idx;
-
-        result_column_to_scan_column.reserve(slots.size());
-        scan_slots.reserve(slots.size());
-        scan_column_idxs.reserve(slots.size());
-        for (auto slot_idx = 0; slot_idx < slots.size(); ++slot_idx) {
-            const auto& slot = slots[slot_idx];
-            const auto column_idx = request_block_desc.column_idxs(slot_idx);
-            const auto key = source_column_key(slot, column_idx);
-            auto [it, inserted] =
-                    source_column_to_scan_idx.emplace(key, source_column_to_scan_idx.size());
-            result_column_to_scan_column.emplace_back(it->second);
-            if (inserted) {
-                scan_slots.emplace_back(slot);
-                scan_column_idxs.emplace_back(column_idx);
-            }
-        }
-
-        for (auto& slot : scan_slots) {
-            tuple_desc.add_slot(&slot);
-            colname_to_slot_id[slot.col_name()] = slot.id();
-        }
-        rpc_scan_params = build_external_scan_params(*old_scan_params, first_scan_range_desc,
-                                                     scan_slots, scan_column_idxs);
-
-        const auto& query_options = id_file_map->get_query_options();
-        const auto& query_globals = id_file_map->get_query_globals();
-        /*
-         * The scan stage needs the information in query_options to generate different behaviors according to the specific variables:
-         *  query_options.hive_parquet_use_column_names, query_options.truncate_char_or_varchar_columns,query_globals.time_zone ...
-         *
-         * To ensure the same behavior as the scan stage, I get query_options query_globals from id_file_map, then create runtime_state
-         * and pass it to vfile_scanner so that the runtime_state information is the same as the scan stage and the behavior is also consistent.
-         */
-        runtime_state = RuntimeState::create_shared(
-                query_id, -1, query_options, query_globals, ExecEnv::GetInstance(),
-                ExecEnv::GetInstance()->rowid_storage_reader_tracker());
-
-        max_file_scanners = id_file_map->get_max_file_scanners();
+    if (result_block.is_empty_column()) [[likely]] {
+        result_block = Block(slots, request_block_desc.row_id_size());
+    }
+    if (request_block_desc.column_idxs_size() != slots.size()) {
+        return Status::InternalError(
+                "Row id fetch request has mismatched slots and column indexes, "
+                "query_id={}, slots={}, column_idxs={}",
+                print_id(_query_id), slots.size(), request_block_desc.column_idxs_size());
     }
 
-    // Hash(TFileRangeDesc) => { all the rows that need to be read and their positions in the result block. } +  file mapping
-    // The multimap retains duplicate row IDs because the same source row can appear more than once
-    // in the materialized result.
-    std::map<std::string, std::pair<std::multimap<uint64_t, size_t>, std::shared_ptr<FileMapping>>>
-            scan_rows;
+    const auto& first_external_info = first_file_mapping.get_external_file_info();
+    int plan_node_id = first_external_info.plan_node_id;
+    const auto& first_scan_range_desc = first_external_info.scan_range_desc;
 
-    // Block corresponding to the order of `scan_rows` map.
-    std::vector<Block> scan_blocks;
+    DCHECK(id_file_map->get_external_scan_params().contains(plan_node_id));
+    const auto* old_scan_params = &(id_file_map->get_external_scan_params().at(plan_node_id));
+    // A Lance dataset row ID is meaningful only to Lance take_rows. Paired with a Parquet or
+    // ORC mapping it would be read as a physical row position of that file.
+    if (request_block_desc.row_location_version() ==
+        static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID)) {
+        const auto format_type = first_scan_range_desc.__isset.format_type
+                                         ? first_scan_range_desc.format_type
+                                         : old_scan_params->format_type;
+        if (format_type != TFileFormatType::FORMAT_LANCE) {
+            return Status::InvalidArgument(
+                    "Lance dataset row IDs cannot be fetched with file format {}",
+                    static_cast<int>(format_type));
+        }
+    }
+    std::unordered_map<std::string, size_t> source_column_to_scan_idx;
 
-    // row_id (Indexing of vectors) => < In which block, which line in the block >
-    std::vector<std::pair<size_t, size_t>> row_id_block_idx;
+    result_column_to_scan_column.reserve(slots.size());
+    scan_slots.reserve(slots.size());
+    scan_column_idxs.reserve(slots.size());
+    for (auto slot_idx = 0; slot_idx < slots.size(); ++slot_idx) {
+        const auto& slot = slots[slot_idx];
+        const auto column_idx = request_block_desc.column_idxs(slot_idx);
+        const auto key = source_column_key(slot, column_idx);
+        auto [it, inserted] =
+                source_column_to_scan_idx.emplace(key, source_column_to_scan_idx.size());
+        result_column_to_scan_column.emplace_back(it->second);
+        if (inserted) {
+            scan_slots.emplace_back(slot);
+            scan_column_idxs.emplace_back(column_idx);
+        }
+    }
 
-    // Count the time/bytes it takes to read each TFileRangeDesc. (for profile)
-    std::vector<ExternalFetchStatistics> fetch_statistics;
+    for (auto& slot : scan_slots) {
+        tuple_desc.add_slot(&slot);
+        colname_to_slot_id[slot.col_name()] = slot.id();
+    }
+    rpc_scan_params = build_external_scan_params(*old_scan_params, first_scan_range_desc,
+                                                 scan_slots, scan_column_idxs);
 
-    auto hash_file_range = [&rpc_scan_params](const ExternalFileMappingInfo& external_info) {
+    const auto& query_options = id_file_map->get_query_options();
+    const auto& query_globals = id_file_map->get_query_globals();
+    /*
+     * The scan stage needs the information in query_options to generate different behaviors according to the specific variables:
+     *  query_options.hive_parquet_use_column_names, query_options.truncate_char_or_varchar_columns,query_globals.time_zone ...
+     *
+     * To ensure the same behavior as the scan stage, I get query_options query_globals from id_file_map, then create runtime_state
+     * and pass it to vfile_scanner so that the runtime_state information is the same as the scan stage and the behavior is also consistent.
+     */
+    runtime_state = RuntimeState::create_shared(
+            _query_id, -1, query_options, query_globals, ExecEnv::GetInstance(),
+            ExecEnv::GetInstance()->rowid_storage_reader_tracker());
+
+    auto hash_file_range = [this](const ExternalFileMappingInfo& external_info) {
         const auto& file_range_desc = external_info.scan_range_desc;
         const auto format_type = file_range_desc.__isset.format_type ? file_range_desc.format_type
                                                                      : rpc_scan_params.format_type;
@@ -937,7 +1064,7 @@ Status RowIdStorageReader::read_batch_external_row(
         if (!file_mapping) {
             return Status::InternalError(
                     "Backend:{} file_mapping not found, query_id: {}, file_id: {}",
-                    BackendOptions::get_localhost(), print_id(query_id), file_id);
+                    BackendOptions::get_localhost(), print_id(_query_id), file_id);
         }
 
         const auto& external_info = file_mapping->get_external_file_info();
@@ -954,46 +1081,34 @@ Status RowIdStorageReader::read_batch_external_row(
     row_id_block_idx.resize(request_block_desc.row_id_size());
     fetch_statistics.resize(scan_rows.size());
 
-    // Get the workload group for subsequent scan task submission.
-    std::vector<uint64_t> workload_group_ids;
-    workload_group_ids.emplace_back(workload_group_id);
-    auto wg = ExecEnv::GetInstance()->workload_group_mgr()->get_group(workload_group_ids);
-    doris::TaskScheduler* exec_sched = nullptr;
-    ScannerScheduler* scan_sched = nullptr;
-    ScannerScheduler* remote_scan_sched = nullptr;
-    wg->get_query_scheduler(&exec_sched, &scan_sched, &remote_scan_sched);
-    DCHECK(remote_scan_sched);
+    scan_info_list.reserve(scan_rows.size());
+    for (const auto& [_, scan_info] : scan_rows) {
+        scan_info_list.emplace_back(&scan_info);
+    }
+    return Status::OK();
+}
 
-    int64_t scan_running_time = 0;
-    RETURN_IF_ERROR(scope_timer_run(
-            [&]() -> Status {
-                std::vector<
-                        std::pair<std::multimap<uint64_t, size_t>, std::shared_ptr<FileMapping>>>
-                        scan_info_list;
-                scan_info_list.reserve(scan_rows.size());
-                for (const auto& [_, scan_info] : scan_rows) {
-                    scan_info_list.emplace_back(scan_info);
-                }
-
-                // TaskExecutor removes helpers by task ID. A helper still queued from
-                // the previous batch must not remove the next batch's registration.
-                auto batch_id = UniqueId::gen_uid().to_string();
-                return run_external_scan_tasks(
-                        remote_scan_sched, max_file_scanners, scan_rows.size(),
-                        [&](size_t idx) {
-                            return fmt::format("{}-read_batch_external_row-{}-{}",
-                                               print_id(query_id), batch_id, idx);
-                        },
-                        [&](size_t idx) -> Status {
-                            const auto& [row_ids, file_mapping] = scan_info_list[idx];
-                            return read_external_row_from_file_mapping(
-                                    idx, row_ids, file_mapping, scan_slots, query_id, runtime_state,
-                                    scan_blocks, row_id_block_idx, fetch_statistics,
-                                    rpc_scan_params, colname_to_slot_id, tuple_desc);
-                        });
+void RowIdStorageReader::ExternalFetch::read(ScannerScheduler& scheduler, int max_file_scanners,
+                                             const std::string& task_id,
+                                             std::function<void(Status)> done) {
+    _read_watch.start();
+    run_external_scan_tasks(
+            scheduler, max_file_scanners, scan_info_list.size(), task_id,
+            [this](size_t idx) {
+                const auto& [row_ids, file_mapping] = *scan_info_list[idx];
+                return read_external_row_from_file_mapping(
+                        idx, row_ids, file_mapping, scan_slots, _query_id, runtime_state,
+                        scan_blocks, row_id_block_idx, fetch_statistics, rpc_scan_params,
+                        colname_to_slot_id, tuple_desc);
             },
-            &scan_running_time));
+            std::move(done));
+}
 
+Status RowIdStorageReader::ExternalFetch::assemble(PRuntimeProfileTree* pprofile,
+                                                   int64_t* init_reader_avg_ms,
+                                                   int64_t* get_block_avg_ms,
+                                                   size_t* scan_range_cnt) {
+    const auto scan_running_time = _read_watch.elapsed_time() / 1000 / 1000;
     // Insert the read data into result_block. Use insert_indices_from() instead of
     // scatter_scan_blocks_to_result_block()/insert_from_multi_column(), because
     // scan_blocks may have fewer columns than result_block when duplicate physical columns
@@ -1023,8 +1138,8 @@ Status RowIdStorageReader::read_batch_external_row(
                 return Status::InternalError(
                         "Row id fetch source index out of range, query_id={}, column={}, "
                         "source_block={}, source_rows={}, row_index={}",
-                        print_id(query_id), result_block.get_by_position(column_id).name, pos_block,
-                        src_col->size(), block_idx);
+                        print_id(_query_id), result_block.get_by_position(column_id).name,
+                        pos_block, src_col->size(), block_idx);
             }
             uint32_t scan_position = cast_set<uint32_t>(block_idx);
             dst_col->insert_indices_from(*src_col, &scan_position, &scan_position + 1);

@@ -112,6 +112,9 @@ public:
             std::shared_ptr<TaskHandle> task_handle, bool intermediate,
             const std::vector<std::shared_ptr<SplitRunner>>& splits) override;
 
+    // Admit a single terminal split directly to the bounded worker queue.
+    Status submit_one_shot(const TaskId& task_id, std::shared_ptr<SplitRunner> runner);
+
     Status re_enqueue_split(std::shared_ptr<TaskHandle> task_handle, bool intermediate,
                             const std::shared_ptr<SplitRunner>& split) override;
 

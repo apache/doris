@@ -343,6 +343,7 @@ void ThreadPool::shutdown() {
     // The shutdown/destroy of ThreadPool is guaranteed to take place before doris_main exits by
     // ExecEnv::destroy().
     DorisMetrics::instance()->metric_registry()->deregister_entity(_metric_entity);
+    std::deque<std::deque<Task>> to_release;
     std::unique_lock<std::mutex> l(_lock);
     check_not_pool_thread_unlocked();
 
@@ -360,7 +361,6 @@ void ThreadPool::shutdown() {
     // locks, etc, so this also prevents lock inversions.
     _queue.clear();
 
-    std::deque<std::deque<Task>> to_release;
     for (auto* t : _tokens) {
         if (!t->_entries.empty()) {
             to_release.emplace_back(std::move(t->_entries));

@@ -18,13 +18,16 @@
 #include "exec/rowid_fetcher.h"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "agent/cgroup_cpu_ctl.h"
@@ -372,86 +375,313 @@ class SubmitExternalScanTasksTest : public RowIdStorageReaderTest {
 protected:
     static constexpr int kRangeCount = 3;
 
-    static Status run_tasks(ScannerScheduler& scheduler,
-                            const std::function<Status(size_t)>& read_range) {
-        return RowIdStorageReader::run_external_scan_tasks(
-                &scheduler, kRangeCount, kRangeCount,
-                [](size_t idx) { return fmt::format("file-range-{}", idx); }, read_range);
+    static void run_tasks(ScannerScheduler& scheduler, std::function<Status(size_t)> read_range,
+                          std::function<void(Status)> done, int max_workers = kRangeCount) {
+        RowIdStorageReader::run_external_scan_tasks(scheduler, max_workers, kRangeCount, "rowid-ut",
+                                                    std::move(read_range), std::move(done));
     }
 
-    static Status run_tasks(const std::function<Status(size_t)>& read_range) {
+    static Status run_tasks(std::function<Status(size_t)> read_range) {
         InlineScanScheduler scheduler;
-        return run_tasks(scheduler, read_range);
+        Status result = Status::InternalError("completion did not run");
+        run_tasks(scheduler, std::move(read_range),
+                  [&](Status status) { result = std::move(status); });
+        return result;
     }
 
-    static void check_requests_on_pool(int initial_limit, int final_limit, int request_count) {
+    static std::unique_ptr<ScannerScheduler> make_scheduler(bool time_sharing) {
+        const std::string name = testing::UnitTest::GetInstance()->current_test_info()->name();
+        if (time_sharing) {
+            return std::make_unique<TaskExecutorSimplifiedScanScheduler>(name, nullptr);
+        }
+        return std::make_unique<ThreadPoolSimplifiedScanScheduler>(name, nullptr);
+    }
+
+    static void check_requests_on_pool(bool time_sharing, int initial_limit, int final_limit,
+                                       int request_count) {
         using namespace std::chrono_literals;
-        ThreadPoolSimplifiedScanScheduler scheduler(
-                testing::UnitTest::GetInstance()->current_test_info()->name(), nullptr);
         CountDownLatch started(request_count);
         CountDownLatch finished(request_count);
+        std::vector<std::thread::id> wg_threads(request_count);
         std::vector<std::array<std::atomic<int>, kRangeCount>> reads(request_count);
-        std::vector<Status> results(request_count);
         std::atomic<int> active_reads {0};
 
-        ASSERT_TRUE(scheduler.start(initial_limit, initial_limit, 16, 1).ok());
-        Defer stop([&] { scheduler.stop(); });
-        ASSERT_EQ(scheduler.thread_debug_info().back(), initial_limit);
-        scheduler.reset_thread_num(final_limit, final_limit, 1);
-        ASSERT_EQ(scheduler.thread_debug_info().back(), final_limit);
+        auto scheduler = make_scheduler(time_sharing);
+        ASSERT_TRUE(scheduler->start(initial_limit, initial_limit, 16, 1).ok());
+        Defer stop([&] { scheduler->stop(); });
+        scheduler->reset_thread_num(final_limit, final_limit, 1);
+        ASSERT_EQ(scheduler->thread_debug_info().back(), final_limit);
 
         for (int request = 0; request < request_count; ++request) {
-            auto run_request = [&, request] {
-                Defer done([&] { finished.count_down(); });
-                started.count_down();
-                // Each request holds a scan slot before it tries to read a file. With
-                // two requests on two workers, neither has a spare worker to rely on.
-                if (!started.wait_for(5s)) {
-                    results[request] = Status::InternalError("requests did not fill the scan pool");
-                    return true;
-                }
-
-                results[request] = run_tasks(scheduler, [&](size_t idx) {
-                    EXPECT_LT(active_reads.fetch_add(1), final_limit);
-                    ++reads[request][idx];
-                    --active_reads;
-                    return Status::OK();
-                });
-                return true;
-            };
-            const auto status =
-                    scheduler.submit_scan_task(SimplifiedScanTask(run_request, nullptr, nullptr));
-            ASSERT_TRUE(status.ok()) << status;
+            scheduler->submit_scan_task_with_completion(
+                    [&, request] {
+                        wg_threads[request] = std::this_thread::get_id();
+                        started.count_down();
+                        // All remote workers are occupied by coordinators before any can
+                        // submit a file read.
+                        if (!started.wait_for(5s)) {
+                            return Status::InternalError("requests did not fill the scan pool");
+                        }
+                        run_tasks(
+                                *scheduler,
+                                [&, request](size_t idx) {
+                                    EXPECT_NE(std::find(wg_threads.begin(), wg_threads.end(),
+                                                        std::this_thread::get_id()),
+                                              wg_threads.end());
+                                    EXPECT_LT(active_reads.fetch_add(1), final_limit);
+                                    ++reads[request][idx];
+                                    --active_reads;
+                                    return Status::OK();
+                                },
+                                [&](Status status) {
+                                    EXPECT_TRUE(status.ok()) << status;
+                                    finished.count_down();
+                                });
+                        return Status::OK();
+                    },
+                    [&](Status status) {
+                        if (!status.ok()) {
+                            ADD_FAILURE() << status;
+                            finished.count_down();
+                        }
+                    },
+                    "rowid-coordinator");
         }
 
-        const bool completed_under_limit = finished.wait_for(5s);
-        // Rescue the unfixed scheduler before joining its threads. Otherwise the
-        // regression would leave the test process stuck after the assertion.
-        if (!completed_under_limit) {
-            scheduler.reset_thread_num(final_limit + 1, 1, 1);
-            finished.wait_for(5s);
-        }
-        EXPECT_TRUE(completed_under_limit);
-        scheduler.stop();
-        for (int request = 0; request < request_count; ++request) {
-            EXPECT_TRUE(results[request].ok()) << results[request];
-            for (const auto& read_count : reads[request]) {
+        ASSERT_TRUE(finished.wait_for(5s));
+        EXPECT_EQ(0, scheduler->get_queue_size());
+        for (const auto& request_reads : reads) {
+            for (const auto& read_count : request_reads) {
                 EXPECT_EQ(1, read_count.load());
             }
         }
     }
+
+    static void check_requests_bounded(int initial_limit, int final_limit, int request_count) {
+        GTEST_FLAG_SET(death_test_style, "threadsafe");
+        ASSERT_EXIT(
+                {
+                    // If a coordinator ever waits for the occupied pool again, joining
+                    // its workers cannot hang the parent test process.
+                    alarm(25);
+                    check_requests_on_pool(false, initial_limit, final_limit, request_count);
+                    check_requests_on_pool(true, initial_limit, final_limit, request_count);
+                    _exit(HasFailure() ? 1 : 0);
+                },
+                testing::ExitedWithCode(0), "");
+    }
+
+    static void check_running_resize(bool time_sharing) {
+        using namespace std::chrono_literals;
+        CountDownLatch reading(2);
+        CountDownLatch release_first(1);
+        CountDownLatch release_second(1);
+        CountDownLatch third_read(1);
+        CountDownLatch finished(1);
+        auto scheduler = make_scheduler(time_sharing);
+        ASSERT_TRUE(scheduler->start(2, 2, 8, 1).ok());
+        Defer stop([&] {
+            release_first.count_down();
+            release_second.count_down();
+            scheduler->stop();
+        });
+        run_tasks(
+                *scheduler,
+                [&](size_t idx) {
+                    if (idx < 2) {
+                        reading.count_down();
+                        auto& release = idx == 0 ? release_first : release_second;
+                        EXPECT_TRUE(release.wait_for(5s));
+                    } else {
+                        third_read.count_down();
+                    }
+                    return Status::OK();
+                },
+                [&](Status status) {
+                    EXPECT_TRUE(status.ok()) << status;
+                    finished.count_down();
+                },
+                2);
+
+        ASSERT_TRUE(reading.wait_for(5s));
+        scheduler->reset_thread_num(1, 1, 1);
+        release_first.count_down();
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (scheduler->thread_debug_info().front() != 1 && third_read.count() != 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        EXPECT_EQ(1, scheduler->thread_debug_info().front());
+        EXPECT_EQ(1, third_read.count());
+        release_second.count_down();
+        ASSERT_TRUE(finished.wait_for(5s));
+        EXPECT_EQ(0, third_read.count());
+    }
 };
 
 TEST_F(SubmitExternalScanTasksTest, FixedSingleRemoteWorker) {
-    check_requests_on_pool(1, 1, 1);
+    check_requests_bounded(1, 1, 1);
 }
 
 TEST_F(SubmitExternalScanTasksTest, RemotePoolShrunkToOneWorker) {
-    check_requests_on_pool(2, 1, 1);
+    check_requests_bounded(2, 1, 1);
+}
+
+TEST_F(SubmitExternalScanTasksTest, RunningReadsYieldToShrink) {
+    check_running_resize(false);
+    check_running_resize(true);
 }
 
 TEST_F(SubmitExternalScanTasksTest, ConcurrentRequestsFillRemotePool) {
-    check_requests_on_pool(2, 2, 2);
+    check_requests_bounded(2, 2, 2);
+}
+
+TEST_F(SubmitExternalScanTasksTest, RejectsExcessRangesAndFinishesAcceptedRead) {
+    using namespace std::chrono_literals;
+    for (bool time_sharing : {false, true}) {
+        SCOPED_TRACE(time_sharing);
+        CountDownLatch occupied(1);
+        CountDownLatch release(1);
+        CountDownLatch finished(1);
+        std::atomic<int> reads {0};
+        auto scheduler = make_scheduler(time_sharing);
+        ASSERT_TRUE(scheduler->start(1, 1, 1, 1).ok());
+        Defer stop([&] {
+            release.count_down();
+            scheduler->stop();
+        });
+
+        scheduler->submit_scan_task_with_completion(
+                [&] {
+                    occupied.count_down();
+                    EXPECT_TRUE(release.wait_for(5s));
+                    return Status::OK();
+                },
+                [](Status status) { EXPECT_TRUE(status.ok()) << status; }, "rowid-blocker");
+        ASSERT_TRUE(occupied.wait_for(5s));
+        run_tasks(
+                *scheduler,
+                [&](size_t) {
+                    ++reads;
+                    return Status::OK();
+                },
+                [&](Status status) {
+                    EXPECT_FALSE(status.ok());
+                    EXPECT_NE(status.to_string().find("is at capacity"), std::string::npos)
+                            << status;
+                    finished.count_down();
+                });
+        EXPECT_EQ(1, scheduler->get_queue_size());
+        EXPECT_EQ(1, finished.count());
+        release.count_down();
+        ASSERT_TRUE(finished.wait_for(5s));
+        EXPECT_EQ(1, reads.load());
+        EXPECT_EQ(0, scheduler->get_queue_size());
+        if (time_sharing) {
+            auto& adapter = static_cast<TaskExecutorSimplifiedScanScheduler&>(*scheduler);
+            auto executor =
+                    std::static_pointer_cast<TimeSharingTaskExecutor>(adapter.task_executor());
+            EXPECT_EQ(0, executor->waiting_splits_size());
+            EXPECT_EQ(0, executor->total_splits_size());
+            EXPECT_EQ(0, executor->tasks_size());
+        }
+    }
+}
+
+TEST_F(SubmitExternalScanTasksTest, ShutdownCompletesQueuedRead) {
+    using namespace std::chrono_literals;
+    for (bool time_sharing : {false, true}) {
+        SCOPED_TRACE(time_sharing);
+        CountDownLatch occupied(1);
+        CountDownLatch release(1);
+        CountDownLatch finished(1);
+        auto scheduler = make_scheduler(time_sharing);
+        ASSERT_TRUE(scheduler->start(1, 1, 4, 1).ok());
+        Defer stop([&] {
+            release.count_down();
+            scheduler->stop();
+        });
+        scheduler->submit_scan_task_with_completion(
+                [&] {
+                    occupied.count_down();
+                    EXPECT_TRUE(release.wait_for(5s));
+                    return Status::OK();
+                },
+                [](Status status) { EXPECT_TRUE(status.ok()) << status; }, "rowid-blocker");
+        ASSERT_TRUE(occupied.wait_for(5s));
+        run_tasks(
+                *scheduler,
+                [](size_t) {
+                    ADD_FAILURE() << "A dropped range must not run";
+                    return Status::OK();
+                },
+                [&](Status status) {
+                    EXPECT_FALSE(status.ok());
+                    EXPECT_NE(status.to_string().find("Scan task was discarded"), std::string::npos)
+                            << status;
+                    finished.count_down();
+                });
+        std::thread stopper([&] { scheduler->stop(); });
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (scheduler->get_queue_size() != 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        EXPECT_EQ(0, scheduler->get_queue_size());
+        release.count_down();
+        stopper.join();
+        EXPECT_TRUE(finished.wait_for(5s));
+    }
+}
+
+TEST_F(SubmitExternalScanTasksTest, CompletedBlockLeavesRoomForOrdinaryScan) {
+    using namespace std::chrono_literals;
+    CountDownLatch finished(2);
+    auto scheduler = make_scheduler(false);
+    ASSERT_TRUE(scheduler->start(1, 1, 2, 1).ok());
+    Defer stop([&] { scheduler->stop(); });
+    auto read = [](size_t) { return Status::OK(); };
+    run_tasks(
+            *scheduler, read,
+            [&](Status status) {
+                EXPECT_TRUE(status.ok()) << status;
+                EXPECT_EQ(0, scheduler->get_queue_size());
+                scheduler->submit_scan_task_with_completion([] { return Status::OK(); },
+                                                            [&](Status scan_status) {
+                                                                EXPECT_TRUE(scan_status.ok())
+                                                                        << scan_status;
+                                                                finished.count_down();
+                                                            },
+                                                            "ordinary-file-scan");
+                run_tasks(
+                        *scheduler, read,
+                        [&](Status next_status) {
+                            EXPECT_TRUE(next_status.ok()) << next_status;
+                            finished.count_down();
+                        },
+                        1);
+            },
+            1);
+    EXPECT_TRUE(finished.wait_for(5s));
+}
+
+TEST_F(SubmitExternalScanTasksTest, AsynchronousReadErrorReachesCompletion) {
+    using namespace std::chrono_literals;
+    CountDownLatch finished(1);
+    auto scheduler = make_scheduler(false);
+    ASSERT_TRUE(scheduler->start(1, 1, 4, 1).ok());
+    Defer stop([&] { scheduler->stop(); });
+    run_tasks(
+            *scheduler,
+            [](size_t idx) {
+                return idx == kRangeCount - 1 ? Status::InternalError("final range failed")
+                                              : Status::OK();
+            },
+            [&](Status status) {
+                EXPECT_FALSE(status.ok());
+                EXPECT_NE(status.to_string().find("final range failed"), std::string::npos);
+                finished.count_down();
+            });
+    EXPECT_TRUE(finished.wait_for(5s));
 }
 
 TEST_F(SubmitExternalScanTasksTest, AllTasksSucceedingReturnsOk) {
@@ -530,17 +760,8 @@ TEST_F(RowIdStorageReaderTest, RpcHelperReportsThrownExceptionOnThreadPoolPath) 
     ASSERT_TRUE(scheduler.start(1, 1, 4, 1).ok());
     Defer stop_scheduler {[&] { scheduler.stop(); }};
 
-    ASSERT_TRUE(scheduler
-                        .submit_scan_task(SimplifiedScanTask(
-                                                  [&]() {
-                                                      RowIdStorageReader::read_by_rowids_for_rpc(
-                                                              request, &response);
-                                                      finished.count_down();
-                                                      return true;
-                                                  },
-                                                  nullptr, nullptr),
-                                          "rowid_rpc_test_task")
-                        .ok());
+    RowIdStorageReader::read_by_rowids_for_rpc(request, &response, scheduler,
+                                               [&] { finished.count_down(); });
     ASSERT_TRUE(finished.wait_for(std::chrono::seconds(30)));
 
     EXPECT_NE(response.status().status_code(), 0);
@@ -569,7 +790,12 @@ protected:
 
     Status fetch() const {
         PMultiGetResponseV2 response;
-        return RowIdStorageReader::read_by_rowids(_request, &response);
+        InlineScanScheduler scheduler;
+        bool completed = false;
+        RowIdStorageReader::read_by_rowids_for_rpc(_request, &response, scheduler,
+                                                   [&] { completed = true; });
+        EXPECT_TRUE(completed);
+        return Status::create(response.status());
     }
 
     IdManager _id_manager;

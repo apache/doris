@@ -318,6 +318,7 @@ void TimeSharingTaskExecutor::stop() {
     // The shutdown/destroy of SplitThreadPool is guaranteed to take place before doris_main exits by
     // ExecEnv::destroy().
     DorisMetrics::instance()->metric_registry()->deregister_entity(_metric_entity);
+    std::vector<std::shared_ptr<PrioritizedSplitRunner>> to_release;
     std::unique_lock<std::mutex> l(_lock);
     check_not_pool_thread_unlocked();
 
@@ -334,10 +335,9 @@ void TimeSharingTaskExecutor::stop() {
     // wanting to access the SplitThreadPool. The task's destructors may acquire
     // locks, etc, so this also prevents lock inversions.
 
-    std::deque<std::shared_ptr<SplitQueue>> to_release;
-    if (_tokenless->_entries->size() > 0) {
-        to_release.emplace_back(_tokenless->_entries);
-        _tokenless->_entries->clear();
+    to_release.reserve(_tokenless->_entries->size());
+    while (_tokenless->_entries->size() > 0) {
+        to_release.emplace_back(_tokenless->_entries->take());
     }
     switch (_tokenless->state()) {
     case SplitThreadPoolToken::State::IDLE:
@@ -857,6 +857,26 @@ Result<std::vector<SharedListenableFuture<Void>>> TimeSharingTaskExecutor::enque
         }
     }
     return finished_futures;
+}
+
+Status TimeSharingTaskExecutor::submit_one_shot(const TaskId& task_id,
+                                                std::shared_ptr<SplitRunner> runner) {
+    // A terminal split needs a priority handle for the worker queue. It does not
+    // need a task registration or any pending splits to reschedule.
+    auto handle = TimeSharingTaskHandle::create_shared(
+            task_id, _tokenless->_entries, [] { return 0.0; }, 1, std::chrono::milliseconds(100),
+            1);
+    RETURN_IF_ERROR(handle->init());
+    auto split = PrioritizedSplitRunner::create_shared(handle, 0, std::move(runner), _ticker);
+    RETURN_IF_ERROR(split->init());
+    auto status = _do_submit(split);
+    if (status.is<ErrorCode::RUNTIME_ERROR>()) {
+        // Thread creation returns RuntimeError after admission. Full or stopped queues
+        // return ServiceUnavailable before insertion, so there is nothing to withdraw.
+        std::unique_lock<std::mutex> lock(_lock);
+        _remove_queued_splits_unlocked({split});
+    }
+    return status;
 }
 
 Status TimeSharingTaskExecutor::re_enqueue_split(std::shared_ptr<TaskHandle> task_handle,

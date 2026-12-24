@@ -83,18 +83,15 @@ public:
     static const std::string TopNLazyMaterializationSecondPhaseRowsRead;
     static const std::string TopNLazyMaterializationSecondPhaseSegmentsRead;
 
-    static Status read_by_rowids(const PMultiGetRequestV2& request, PMultiGetResponseV2* response);
-
-    // Runs read_by_rowids() for the multiget_data_v2 RPC and serializes the outcome into the
-    // response status. The remote scan scheduler runs the RPC callback on a plain ThreadPool
-    // worker, which has no exception boundary of its own, so a doris::Exception thrown while
-    // reading (for example by a slot of the request whose PTypeNode this BE does not know) is
-    // converted into an error status here instead of terminating the process.
+    // The caller keeps the request, response and scheduler alive through completion.
     static void read_by_rowids_for_rpc(const PMultiGetRequestV2& request,
-                                       PMultiGetResponseV2* response);
+                                       PMultiGetResponseV2* response, ScannerScheduler& scheduler,
+                                       std::function<void()> done);
 
 private:
     struct ExternalFetchStatistics;
+    class ExternalFetch;
+    class FetchRequest;
 
     static Status read_doris_format_row(
             const std::shared_ptr<IdFileMap>& id_file_map,
@@ -112,13 +109,6 @@ private:
             OlapReaderStatistics& stats, int64_t* acquire_tablet_ms, int64_t* acquire_rowsets_ms,
             int64_t* acquire_segments_ms, int64_t* lookup_row_data_ms,
             io::FileCacheMissPolicy file_cache_miss_policy);
-
-    static Status read_batch_external_row(
-            const uint64_t workload_group_id, const PRequestBlockDesc& request_block_desc,
-            std::shared_ptr<IdFileMap> id_file_map, std::vector<SlotDescriptor>& slots,
-            std::shared_ptr<FileMapping> first_file_mapping, const TUniqueId& query_id,
-            Block& result_block, PRuntimeProfileTree* pprofile, int64_t* init_reader_avg_ms,
-            int64_t* get_block_avg_ms, size_t* scan_range_cnt);
 
     static Status read_lance_rows_by_row_ids(const TFileRangeDesc& scan_range_desc,
                                              const std::vector<uint64_t>& row_ids,
@@ -150,10 +140,10 @@ private:
 
     friend class RowIdStorageReaderTest;
 
-    static Status run_external_scan_tasks(ScannerScheduler* scheduler, int max_workers,
-                                          size_t task_count,
-                                          const std::function<std::string(size_t)>& make_task_id,
-                                          std::function<Status(size_t)> read_range);
+    static void run_external_scan_tasks(ScannerScheduler& scheduler, int max_workers,
+                                        size_t task_count, const std::string& task_id,
+                                        std::function<Status(size_t)> read_range,
+                                        std::function<void(Status)> done);
 
     // Reports InitReaderAvgTime and GetBlockAvgTime of one request block: the mean reader-init
     // and block-read times over its scan ranges, e.g. 20ms and 200ms for two ranges that took

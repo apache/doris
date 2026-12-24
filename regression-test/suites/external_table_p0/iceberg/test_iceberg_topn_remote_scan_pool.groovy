@@ -24,18 +24,21 @@ suite("test_iceberg_topn_remote_scan_pool", "p0,external,iceberg,external_docker
     }
 
     String host = context.config.otherConfigs.get("externalEnvIp")
-    String restPort = context.config.otherConfigs.get("iceberg_rest_uri_port")
-    String minioPort = context.config.otherConfigs.get("iceberg_minio_port")
+    int restPort = context.config.otherConfigs.get("iceberg_rest_uri_port").toInteger()
+    int minioPort = context.config.otherConfigs.get("iceberg_minio_port").toInteger()
+    String restEndpoint = new URL("http", host, restPort, "").toExternalForm()
+    String minioEndpoint = new URL("http", host, minioPort, "").toExternalForm()
     sql "drop catalog if exists iceberg_topn_remote_scan_pool"
     sql """
         create catalog iceberg_topn_remote_scan_pool properties (
             "type" = "iceberg",
             "iceberg.catalog.type" = "rest",
-            "uri" = "http://${host}:${restPort}",
-            "s3.endpoint" = "http://${host}:${minioPort}",
+            "uri" = "${restEndpoint}",
+            "s3.endpoint" = "${minioEndpoint}",
             "s3.access_key" = "admin",
             "s3.secret_key" = "password",
-            "s3.region" = "us-east-1"
+            "s3.region" = "us-east-1",
+            "use_path_style" = "true"
         )
     """
     sql "create database if not exists iceberg_topn_remote_scan_pool.regression"
@@ -57,22 +60,25 @@ suite("test_iceberg_topn_remote_scan_pool", "p0,external,iceberg,external_docker
         "true".equalsIgnoreCase("${it.Alive}") && it.HttpPort.toString() != "-1"
     }
     assertFalse(backends.isEmpty())
+    def poolMetrics = { be ->
+        String metrics = new URL("http", be.Host.toString(), be.HttpPort.toString().toInteger(),
+                "/metrics").getText(connectTimeout: 3000, readTimeout: 3000)
+        metrics.readLines().findAll {
+            it.contains("thread_pool_name=\"rs_${group}\"")
+        }.collectEntries {
+            [(it.substring(0, it.indexOf('{'))): it.split(/\s+/)[1].toDouble()]
+        }
+    }
+    def executedTasks = {
+        backends.sum { poolMetrics(it)["doris_be_thread_pool_task_execution_count_total"] ?: 0 }
+    }
     def awaitRemotePool = { int limit, boolean drained = false ->
-        awaitUntil(90) {
+        awaitUntil(drained ? 20 : 90) {
             backends.every { be ->
-                String metrics = new URL("http://${be.Host}:${be.HttpPort}/metrics").getText(
-                        connectTimeout: 3000, readTimeout: 3000)
-                def poolMetrics = metrics.readLines().findAll {
-                    it.contains("thread_pool_name=\"rs_${group}\"")
-                }
-                def hasMetric = { String name, int value ->
-                    poolMetrics.any {
-                        it.startsWith("doris_be_thread_pool_${name}{") &&
-                                it.split(/\s+/)[1].toDouble() == value
-                    }
-                }
-                hasMetric("max_threads", limit) && (!drained ||
-                        (hasMetric("active_threads", 0) && hasMetric("queue_size", 0)))
+                def metrics = poolMetrics(be)
+                metrics["doris_be_thread_pool_max_threads"] == limit && (!drained ||
+                        (metrics["doris_be_thread_pool_active_threads"] == 0 &&
+                                metrics["doris_be_thread_pool_queue_size"] == 0))
             }
         }
     }
@@ -95,18 +101,24 @@ suite("test_iceberg_topn_remote_scan_pool", "p0,external,iceberg,external_docker
             "max_remote_scan_thread_num" = "1"
         )
     """
-    boolean completed = false
+    boolean startedFetch = false
+    Throwable queryFailure = null
     try {
         awaitRemotePool(1)
         sql "set workload_group = '${group}'"
         assertTrue((sql "explain shape plan ${topn}").toString().contains("PhysicalLazyMaterialize"))
+        def beforeFetch = executedTasks()
+        startedFetch = true
         assertEquals(eagerRows, sql(topn))
+        // A published group can exist while the query still runs in the default group.
+        // Only this suite sends scans to its uniquely named group.
+        awaitUntil(10) { executedTasks() > beforeFetch }
 
         sql "alter workload group ${group} properties ('max_remote_scan_thread_num' = '2')"
         awaitRemotePool(2)
         def ready = new CyclicBarrier(2)
         def queries = (1..2).collect { idx ->
-            thread("iceberg-topn-fetch-${idx}") {
+            extraThread("iceberg-topn-fetch-${idx}") {
                 sql "set workload_group = '${group}'"
                 sql "set enable_sql_cache = false"
                 sql "set query_timeout = 20"
@@ -120,15 +132,36 @@ suite("test_iceberg_topn_remote_scan_pool", "p0,external,iceberg,external_docker
         sql "alter workload group ${group} properties ('max_remote_scan_thread_num' = '1')"
         awaitRemotePool(1)
         assertEquals(eagerRows, sql(topn))
-        completed = true
+    } catch (Throwable failure) {
+        queryFailure = failure
+        throw failure
     } finally {
-        sql "set workload_group = 'normal'"
-        // An unfixed BE can still have file tasks queued after the SQL timeout.
-        // Let those tasks drain before dropping the group and stopping its pool.
-        if (!completed) {
-            sql "alter workload group ${group} properties ('max_remote_scan_thread_num' = '3')"
-            awaitRemotePool(3, true)
+        Throwable cleanupFailure = null
+        def clean = { Closure action ->
+            try {
+                action()
+            } catch (Throwable failure) {
+                if (cleanupFailure == null) {
+                    cleanupFailure = failure
+                } else {
+                    cleanupFailure.addSuppressed(failure)
+                }
+            }
         }
-        sql "drop workload group ${group}"
+        clean { sql "set workload_group = 'normal'" }
+        if (startedFetch && queryFailure != null) {
+            // An unfixed backend can still hold the scan workers after SQL timeout.
+            clean {
+                sql "alter workload group ${group} properties ('max_remote_scan_thread_num' = '3')"
+                awaitRemotePool(3, true)
+            }
+        }
+        clean { sql "drop workload group ${group}" }
+        if (cleanupFailure != null) {
+            if (queryFailure == null) {
+                throw cleanupFailure
+            }
+            queryFailure.addSuppressed(cleanupFailure)
+        }
     }
 }
