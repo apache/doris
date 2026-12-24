@@ -561,10 +561,16 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
                     return false;
                 } catch (FileSystemIOException e) {
                     // A missing location can be ignored only before any remote file was observed.
-                    if (!observedFile && e.getErrorCode().orElse(null) == ErrCode.NOT_FOUND
-                            && Boolean.parseBoolean(catalog.getProperties()
-                                    .getOrDefault("hive.ignore_absent_partitions", "true"))) {
-                        return false;
+                    if (!observedFile && e.getErrorCode().orElse(null) == ErrCode.NOT_FOUND) {
+                        if (Boolean.parseBoolean(catalog.getProperties()
+                                .getOrDefault("hive.ignore_absent_partitions", "true"))) {
+                            return false;
+                        }
+                        // Split planning reports the deepest cause. Keep the filesystem details as suppressed.
+                        FileSystemIOException missing = new FileSystemIOException(ErrCode.NOT_FOUND,
+                                "Partition location does not exist: " + path.getNormalizedLocation());
+                        missing.addSuppressed(e);
+                        throw missing;
                     }
                     throw e;
                 } catch (UserException e) {

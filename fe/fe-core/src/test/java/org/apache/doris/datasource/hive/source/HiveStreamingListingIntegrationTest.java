@@ -22,6 +22,7 @@ import org.apache.doris.analysis.TupleId;
 import org.apache.doris.backup.Status;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.CatalogProperty;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
@@ -35,6 +36,7 @@ import org.apache.doris.datasource.hive.HiveExternalMetaCache;
 import org.apache.doris.datasource.hive.HivePartition;
 import org.apache.doris.fs.FileSystemCache;
 import org.apache.doris.fs.FileSystemDirectoryLister;
+import org.apache.doris.fs.FileSystemIOException;
 import org.apache.doris.fs.RemoteIterator;
 import org.apache.doris.fs.remote.RemoteFile;
 import org.apache.doris.fs.remote.RemoteFileSystem;
@@ -53,6 +55,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.FileNotFoundException;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -162,6 +165,36 @@ class HiveStreamingListingIntegrationTest {
         }
     }
 
+    @Test
+    void missingPartitionHonorsCatalogSetting() throws Exception {
+        try (Fixture f = new Fixture(0, 1, 0, 32); SplitProducer.BatchSource source = f.source()) {
+            f.failAtEnd = true;
+            Mockito.when(f.catalog.getProperties())
+                    .thenReturn(Collections.singletonMap("hive.ignore_absent_partitions", "false"));
+            FileSystemIOException error = Assertions.assertThrows(FileSystemIOException.class,
+                    source::getNextBatch);
+            Assertions.assertTrue(Util.getRootCauseMessage(error)
+                    .contains("Partition location does not exist: hdfs://test/data"), error::toString);
+        }
+        try (Fixture f = new Fixture(0, 1, 0, 32); SplitProducer.BatchSource source = f.source()) {
+            f.failAtEnd = true;
+            Assertions.assertTrue(source.getNextBatch().isEmpty());
+            Assertions.assertEquals(1, f.opens.get());
+        }
+    }
+
+    @Test
+    void missingFileAfterFirstBatchCannotSilentlyTruncateListing() throws Exception {
+        try (Fixture f = new Fixture(128, 128, 0, 32); SplitProducer.BatchSource source = f.source()) {
+            f.failAtEnd = true;
+            Assertions.assertEquals(128, source.getNextBatch().size());
+            FileSystemIOException error = Assertions.assertThrows(FileSystemIOException.class,
+                    source::getNextBatch);
+            Assertions.assertTrue(Util.getRootCauseMessage(error).contains("missing file"), error::toString);
+            Assertions.assertEquals(-1, f.cache.getCachedFileCount(f.partitions));
+        }
+    }
+
     // Shared by the task-local benchmark, which also runs this fixture against the pristine 4.2 jar.
     static class Fixture implements AutoCloseable {
         final AtomicInteger consumed = new AtomicInteger();
@@ -175,6 +208,8 @@ class HiveStreamingListingIntegrationTest {
         final ConnectContext previous = ConnectContext.get();
         final MockedStatic<Env> mockedEnv;
         final Node node;
+        final HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
+        boolean failAtEnd;
 
         Fixture(int fileCount, int pageSize, long pageNanos, int pathLength) throws Exception {
             SessionVariable variables = new SessionVariable();
@@ -190,7 +225,6 @@ class HiveStreamingListingIntegrationTest {
             context.setStatementContext(new StatementContext(context, null));
             context.setThreadLocalInfo();
             Map<String, String> properties = Collections.emptyMap();
-            HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
             Mockito.when(catalog.getId()).thenReturn(0L);
             Mockito.when(catalog.bindBrokerName()).thenReturn("");
             Mockito.when(catalog.getProperties()).thenReturn(properties);
@@ -260,7 +294,11 @@ class HiveStreamingListingIntegrationTest {
             }
 
             @Override
-            public boolean hasNext() {
+            public boolean hasNext() throws FileSystemIOException {
+                if (failAtEnd && index == count) {
+                    throw new FileSystemIOException(Status.ErrCode.NOT_FOUND, "listing failed",
+                            new FileNotFoundException("missing file"));
+                }
                 if (index < count && index / pageSize != lastPage) {
                     lastPage = index / pageSize;
                     if (pageNanos > 0) {
