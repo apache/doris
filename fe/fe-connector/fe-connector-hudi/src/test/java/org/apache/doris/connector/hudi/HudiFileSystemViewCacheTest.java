@@ -23,22 +23,33 @@ import org.apache.doris.connector.cache.MetaCacheGovernance;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TTableFormatFileDesc;
 
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.LocalFileSystem;
 import org.apache.hadoop.fs.PathFilter;
+import org.apache.hudi.avro.model.HoodieMetadataRecord;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.log.HoodieLogFormat;
+import org.apache.hudi.common.table.log.block.HoodieAvroDataBlock;
+import org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.metadata.HoodieMetadataPayload;
+import org.apache.hudi.metadata.HoodieTableMetadata;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 import org.apache.hudi.storage.hadoop.HoodieHadoopStorage;
 import org.junit.jupiter.api.Assertions;
@@ -48,6 +59,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -77,7 +89,7 @@ class HudiFileSystemViewCacheTest {
         init(type, 8);
     }
 
-    private void init(HoodieTableType type, int version) throws Exception {
+    private String init(HoodieTableType type, int version) throws Exception {
         String uri = root.toUri().toString();
         meta = HoodieTableMetaClient.newTableBuilder().setTableType(type).setTableVersion(version)
                 .setTableName("t")
@@ -85,7 +97,7 @@ class HudiFileSystemViewCacheTest {
                 .initTable(new HadoopStorageConfiguration(new Configuration()), uri);
         handle = new HudiTableHandle.Builder("db", "t", uri, type.name())
                 .partitionKeyNames(List.of("p")).prunedPartitionPaths(List.of("p=1")).build();
-        addFile(LATEST);
+        return addFile(LATEST);
     }
 
     private String addFile(String time) throws Exception {
@@ -111,18 +123,33 @@ class HudiFileSystemViewCacheTest {
         Files.write(dir.resolve(file), new byte[] {1});
         boolean mor = meta.getTableType() == HoodieTableType.MERGE_ON_READ;
         if (mor) {
-            Files.write(dir.resolve("." + id + "_" + time + ".log.1_0-0-0"), new byte[] {2});
+            writeLog(commit, partition, id, time);
         }
+        recordWrite(commit, partition, id, file);
+        return id;
+    }
+
+    private String writeLog(HoodieCommitMetadata commit, String partition, String id, String time) throws IOException {
+        String name = "." + id + "_" + time + ".log.1_0-0-0";
+        Files.write(root.resolve(partition).resolve(name), new byte[] {2});
+        recordWrite(commit, partition, id, name);
+        return name;
+    }
+
+    private void recordWrite(HoodieCommitMetadata commit, String partition, String id, String file) {
         HoodieWriteStat stat = new HoodieWriteStat();
         stat.setPartitionPath(partition);
         stat.setFileId(id);
         stat.setPath(partition + "/" + file);
         stat.setFileSizeInBytes(1L);
         commit.addWriteStat(partition, stat);
-        return id;
     }
 
     private void complete(String time, String action, HoodieCommitMetadata commit) {
+        complete(meta, time, action, commit);
+    }
+
+    private void complete(HoodieTableMetaClient meta, String time, String action, HoodieCommitMetadata commit) {
         HoodieInstant requested = meta.createNewInstant(HoodieInstant.State.REQUESTED, action, time);
         meta.getActiveTimeline().createNewInstant(requested);
         meta.getActiveTimeline().transitionRequestedToInflight(requested, Option.empty());
@@ -162,10 +189,20 @@ class HudiFileSystemViewCacheTest {
 
     public static class RecordingFileSystem extends LocalFileSystem {
         private static final AtomicInteger LISTINGS = new AtomicInteger();
+        private IOException nextTimelineFailure;
+        private IOException partitionFailure;
 
         @Override
         public FileStatus[] listStatus(org.apache.hadoop.fs.Path path, PathFilter filter) throws IOException {
+            if (nextTimelineFailure != null && path.getName().equals("timeline")) {
+                IOException failure = nextTimelineFailure;
+                nextTimelineFailure = null;
+                throw failure;
+            }
             if (path.getName().startsWith("p=")) {
+                if (partitionFailure != null) {
+                    throw partitionFailure;
+                }
                 LISTINGS.incrementAndGet();
             }
             return super.listStatus(path, filter);
@@ -208,6 +245,157 @@ class HudiFileSystemViewCacheTest {
             Assertions.assertTrue(ranges.stream().anyMatch(r -> r.getPath().orElseThrow().contains("/p=2/")));
             Assertions.assertEquals(1, entry().metrics().getHitCount());
             Assertions.assertEquals(1, entry().loadSuccessCount());
+        }
+    }
+
+    private HoodieRecord<HoodieMetadataPayload> fileRecord(String partition, String id, String time, long size) {
+        return HoodieMetadataPayload.createPartitionFilesRecord(partition,
+                Map.of(id + "_0-0-0_" + time + ".parquet", size), List.of());
+    }
+
+    private void indexFiles(HoodieTableMetaClient index, String instant, List<HoodieRecord> records)
+            throws Exception {
+        StoragePath files = new StoragePath(index.getBasePath(), "files");
+        index.getStorage().createDirectory(files);
+        Map<HeaderMetadataType, String> header = Map.of(HeaderMetadataType.INSTANT_TIME, instant,
+                HeaderMetadataType.SCHEMA, HoodieMetadataRecord.getClassSchema().toString());
+        try (HoodieLogFormat.Writer writer = HoodieLogFormat.newWriterBuilder()
+                .withStorage(index.getStorage()).onParentPath(files).withFileId("files-0000-0")
+                .withFileExtension(".log").withInstantTime(instant).withLogWriteToken("0-0-0").build()) {
+            writer.appendBlock(new HoodieAvroDataBlock(records, header, "key"));
+        }
+        HoodieCommitMetadata delta = new HoodieCommitMetadata();
+        delta.setOperationType(WriteOperationType.UPSERT);
+        complete(index, instant, HoodieTimeline.DELTA_COMMIT_ACTION, delta);
+    }
+
+    @Test
+    void retainedFilesIndexServesWarmAndNewPartitions() throws Exception {
+        String first = init(HoodieTableType.COPY_ON_WRITE, 8);
+        HoodieTableMetaClient index = HoodieTableMetaClient.newTableBuilder()
+                .setTableType(HoodieTableType.MERGE_ON_READ).setTableName("t_metadata")
+                .setTableVersion(8).setRecordKeyFields("key")
+                .setPopulateMetaFields(false).setPayloadClass(HoodieMetadataPayload.class)
+                .initTable(meta.getStorageConf(), HoodieTableMetadata.getMetadataTableBasePath(handle.getBasePath()));
+        // Distinct indexed lengths make a fallback to the one-byte filesystem fixtures observable.
+        indexFiles(index, LATEST, List.of(fileRecord("p=1", first, LATEST, 11L)));
+        meta.getTableConfig().setMetadataPartitionState(meta, "files", true);
+        HudiTableHandle both = handle.toBuilder().prunedPartitionPaths(List.of("p=1", "p=2")).build();
+        List<ConnectorScanRange> warm;
+        try (HudiConnector connector = connector(enabled())) {
+            Assertions.assertEquals(11L, scan(connector, handle).get(0).getLength());
+            String time = "20261212190100000";
+            HoodieCommitMetadata commit = new HoodieCommitMetadata();
+            commit.setOperationType(WriteOperationType.INSERT);
+            String added = writeFile(time, commit, "p=1", ".parquet");
+            String next = writeFile(time, commit, "p=2", ".parquet");
+            indexFiles(index, time, List.of(fileRecord("p=1", added, time, 1L), fileRecord("p=2", next, time, 21L)));
+            complete(time, HoodieTimeline.COMMIT_ACTION, commit);
+            warm = scan(connector, both);
+            Assertions.assertEquals(1, entry().metrics().getHitCount());
+            Assertions.assertEquals(List.of(1L, 11L, 21L), warm.stream().map(ConnectorScanRange::getLength)
+                    .sorted().toList());
+        }
+        try (HudiConnector connector = connector(HudiTestProperties.minimalMap())) {
+            Assertions.assertEquals(pathsAndLengths(scan(connector, both)), pathsAndLengths(warm));
+        }
+    }
+
+    private List<String> pathsAndLengths(List<ConnectorScanRange> ranges) {
+        return ranges.stream().map(r -> r.getPath().orElseThrow() + "@" + r.getLength()).sorted().toList();
+    }
+
+    @Test
+    void partitionRefreshRelistsRestoredFilesWithoutANewCommit() throws Exception {
+        init(HoodieTableType.COPY_ON_WRITE);
+        String id = addFile(FIRST);
+        Path hidden = root.resolve("p=1").resolve(id + "_0-0-0_" + FIRST + ".parquet");
+        byte[] contents = Files.readAllBytes(hidden);
+        Files.delete(hidden);
+        try (HudiConnector connector = connector(enabled())) {
+            Assertions.assertEquals(1, scan(connector, handle).size());
+            Files.write(hidden, contents);
+            Assertions.assertEquals(1, scan(connector, handle).size());
+            connector.invalidatePartition("db", "other", List.of("p=1"));
+            Assertions.assertEquals(1, entry().size());
+            connector.invalidatePartition("db", "t", List.of("p=1"));
+            Assertions.assertEquals(0, entry().size());
+            Assertions.assertEquals(2, scan(connector, handle).size());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "false,true"})
+    void onlyRecoverableSyncFailuresUseTheFrozenClient(boolean interrupted, boolean readFails) throws Exception {
+        init(HoodieTableType.COPY_ON_WRITE);
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged();
+                RecordingFileSystem fs = new RecordingFileSystem()) {
+            fs.initialize(root.toUri(), new Configuration());
+            HoodieTableMetaClient seed = HoodieTableMetaClient.builder().setStorage(new HoodieHadoopStorage(fs))
+                    .setBasePath(handle.getBasePath()).build();
+            HudiFileSystemViewCache cache = new HudiFileSystemViewCache(owner, HudiCatalogProperties.of(enabled()));
+            try (HudiFileSystemViewCache.Lease warm = HudiFileSystemViewCache.acquire(cache, handle, seed)) {
+                Assertions.assertEquals(1, warm.view.getLatestBaseFiles("p=1").count());
+            }
+            HoodieTableMetaClient frozen = readFails ? seed : HoodieTableMetaClient.reload(meta);
+            frozen.getActiveTimeline();
+            IOException failure = interrupted ? new InterruptedIOException("interrupted") : new IOException("sync");
+            fs.nextTimelineFailure = failure;
+            if (interrupted) {
+                RuntimeException error = Assertions.assertThrows(RuntimeException.class, () ->
+                        HudiFileSystemViewCache.acquire(cache, handle, frozen));
+                Assertions.assertSame(failure, ExceptionUtils.getRootCause(error));
+            } else if (readFails) {
+                fs.partitionFailure = new IOException("statement listing");
+                try (HudiFileSystemViewCache.Lease fallback = HudiFileSystemViewCache.acquire(cache, handle, frozen)) {
+                    RuntimeException error = Assertions.assertThrows(RuntimeException.class, () ->
+                            fallback.view.getLatestBaseFiles("p=1").count());
+                    Assertions.assertSame(fs.partitionFailure, ExceptionUtils.getRootCause(error));
+                }
+            } else {
+                try (HudiFileSystemViewCache.Lease fallback = HudiFileSystemViewCache.acquire(cache, handle, frozen);
+                        HudiFileSystemViewCache.Lease expected =
+                                HudiFileSystemViewCache.acquire(null, handle, frozen)) {
+                    Assertions.assertEquals(expected.view.getLatestBaseFiles("p=1")
+                                    .map(HoodieBaseFile::getPath).toList(),
+                            fallback.view.getLatestBaseFiles("p=1").map(HoodieBaseFile::getPath).toList());
+                }
+            }
+            Assertions.assertNull(fs.nextTimelineFailure);
+            Assertions.assertEquals(0, owner.entries().get("hudi-fs-view").size());
+        }
+    }
+
+    private List<String> serializedLogs(HudiScanRange range) {
+        TTableFormatFileDesc format = new TTableFormatFileDesc();
+        range.populateRangeParams(format, new TFileRangeDesc());
+        return format.getHudiParams().getDeltaLogs();
+    }
+
+    @Test
+    void logOnlyDeltaReachesTheJniReaderOnAWarmScan() throws Exception {
+        String id = init(HoodieTableType.MERGE_ON_READ, 8);
+        HudiScanRange warm;
+        String later = "20261212190100000";
+        try (HudiConnector connector = connector(enabled())) {
+            HudiScanRange first = (HudiScanRange) scan(connector, handle).get(0);
+            Assertions.assertEquals(1, serializedLogs(first).size());
+            HoodieCommitMetadata commit = new HoodieCommitMetadata();
+            commit.setOperationType(WriteOperationType.UPSERT);
+            String log = writeLog(commit, "p=1", id, later);
+            complete(later, HoodieTimeline.DELTA_COMMIT_ACTION, commit);
+            warm = (HudiScanRange) scan(connector, handle).get(0);
+            Assertions.assertEquals(1, entry().metrics().getHitCount());
+            Assertions.assertEquals(first.getPath(), warm.getPath());
+            Assertions.assertEquals("jni", warm.getFileFormat());
+            Assertions.assertEquals(2, serializedLogs(warm).size());
+            Assertions.assertTrue(serializedLogs(warm).stream().anyMatch(path -> path.endsWith(log)));
+        }
+        try (HudiConnector connector = connector(HudiTestProperties.minimalMap())) {
+            HudiScanRange fresh = (HudiScanRange) scan(connector, handle).get(0);
+            Assertions.assertEquals(fresh.getPath(), warm.getPath());
+            Assertions.assertEquals(fresh.getFileFormat(), warm.getFileFormat());
+            Assertions.assertEquals(serializedLogs(fresh), serializedLogs(warm));
         }
     }
 
@@ -495,7 +683,7 @@ class HudiFileSystemViewCacheTest {
         properties.put(property, value);
         try (HudiConnector connector = connector(properties)) {
             Assertions.assertEquals(1, scan(connector, handle).size());
-            Assertions.assertTrue(entry() == null || entry().size() == 0L);
+            Assertions.assertNull(entry(), "a bypassed cache must not be advertised as enabled");
         }
     }
 }
