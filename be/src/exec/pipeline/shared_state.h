@@ -464,6 +464,17 @@ public:
 };
 
 struct JoinSharedState : public BasicSharedState {
+    // Only real build rows contribute. Hash joins also store a synthetic row at index zero.
+    void merge_build_filters(const Block& block, bool first) {
+        DCHECK(!block.empty());
+        if (first) {
+            build_filters = block.applied_runtime_filters();
+        } else {
+            build_filters &= block.applied_runtime_filters();
+        }
+    }
+
+    RuntimeFilterBitmap build_filters;
     // For some join case, we can apply a short circuit strategy
     // 1. _has_null_in_build_side = true
     // 2. build side rows is empty, Join op is: inner join/right outer join/left semi/right semi/right anti
@@ -479,6 +490,9 @@ struct HashJoinSharedState : public JoinSharedState {
     // Defined in shared_state.cpp (they materialize JoinDataVariants).
     HashJoinSharedState();
     HashJoinSharedState(int num_instances);
+    void release_probe_rf_waits(int channel);
+    // Each probe channel can skip its own source waits when this join needs no input.
+    std::vector<std::vector<std::weak_ptr<Dependency>>> probe_rf_dependencies {1};
     std::shared_ptr<Arena> arena = std::make_shared<Arena>();
 
     const std::vector<TupleDescriptor*> build_side_child_desc;
@@ -534,7 +548,11 @@ struct NestedLoopJoinSharedState : public JoinSharedState {
     bool probe_side_eos = false;
     // Visited flags for each row in build side.
     MutableColumns build_side_visited_flags;
-    // List of build blocks, constructed in prepare()
+    void append_build_block(Block&& block) {
+        merge_build_filters(block, build_blocks.empty());
+        build_blocks.emplace_back(std::move(block));
+    }
+
     Blocks build_blocks;
 };
 

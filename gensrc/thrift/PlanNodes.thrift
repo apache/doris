@@ -2184,6 +2184,8 @@ struct TRuntimeFilterDesc {
   // distribution column. BE still verifies that the delivered filter has an
   // exact IN set before using it for bucket pruning.
   22: optional set<Types.TPlanNodeId> bucket_pruning_target_ids;
+
+  // Field 23 (formerly block_dedup_target_ids) is reserved and must not be reused.
 }
 
 

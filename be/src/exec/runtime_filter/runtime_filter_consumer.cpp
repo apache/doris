@@ -17,6 +17,9 @@
 
 #include "exec/runtime_filter/runtime_filter_consumer.h"
 
+#include <algorithm>
+
+#include "core/block/block.h"
 #include "exec/runtime_filter/runtime_filter_selectivity.h"
 #include "exprs/minmax_predicate.h"
 #include "exprs/vbloom_predicate.h"
@@ -36,6 +39,22 @@ Status RuntimeFilterConsumer::_apply_ready_expr(std::vector<RuntimeFilterExprPtr
     auto origin_size = push_exprs.size();
     RETURN_IF_ERROR(_get_push_exprs(push_exprs, _probe_expr));
 
+    if (has_remote_target() && stage() == 0 &&
+        RuntimeFilterBitmap::supports(_wrapper->filter_id())) {
+        _dedup_skipped_rows = std::make_shared<RuntimeProfile::Counter>(TUnit::UNIT, 0, 1);
+        using DedupComponent = RuntimeFilterExpr::DedupComponent;
+        if (_wrapper->get_real_type() == RuntimeFilterType::MINMAX_FILTER) {
+            DCHECK_EQ(push_exprs.size(), origin_size + 2);
+            push_exprs[origin_size]->track_block_evaluation(DedupComponent::MAX,
+                                                            _dedup_skipped_rows);
+            push_exprs[origin_size + 1]->track_block_evaluation(DedupComponent::MIN,
+                                                                _dedup_skipped_rows);
+        } else {
+            DCHECK_EQ(push_exprs.size(), origin_size + 1);
+            push_exprs.back()->track_block_evaluation(DedupComponent::SINGLE, _dedup_skipped_rows);
+        }
+    }
+
     for (auto i = origin_size; i < push_exprs.size(); i++) {
         push_exprs[i]->attach_profile_counter(_rf_input, _rf_filter, _always_true_counter);
     }
@@ -47,7 +66,9 @@ Status RuntimeFilterConsumer::acquire_expr(std::vector<RuntimeFilterExprPtr>& pu
     if (_rf_state == State::READY) {
         RETURN_IF_ERROR(_apply_ready_expr(push_exprs));
     }
-    if (_rf_state != State::APPLIED && _rf_state != State::TIMEOUT) {
+    // A timerless receiver or a short-circuited probe opens without waiting for publication.
+    if (_rf_state == State::NOT_READY &&
+        !std::ranges::all_of(_filter_timer, &RuntimeFilterTimer::wait_bypassed)) {
         _set_state(State::TIMEOUT);
     }
     return Status::OK();
@@ -91,10 +112,17 @@ void RuntimeFilterConsumer::signal(RuntimeFilter* other) {
 }
 
 std::shared_ptr<RuntimeFilterTimer> RuntimeFilterConsumer::create_filter_timer(
-        std::shared_ptr<Dependency> dependencies) {
+        std::shared_ptr<Dependency> dependencies, std::optional<int32_t> max_wait_time_ms) {
     std::unique_lock<std::recursive_mutex> l(_rmtx);
+    if (max_wait_time_ms) {
+        _rf_wait_time_ms = std::min(_rf_wait_time_ms, *max_wait_time_ms);
+    }
     auto timer = std::make_shared<RuntimeFilterTimer>(_registration_time, _rf_wait_time_ms,
                                                       dependencies);
+    // A publisher can reach the consumer between registering it and creating its wait timer.
+    if (_rf_state == State::READY || (max_wait_time_ms && _rf_wait_time_ms <= 0)) {
+        timer->call_ready();
+    }
     _filter_timer.push_back(timer);
     return timer;
 }
@@ -261,6 +289,11 @@ void RuntimeFilterConsumer::collect_realtime_profile(RuntimeProfile* parent_oper
     c = parent_operator_profile->add_counter(fmt::format("RF{} AlwaysTrueFilterRows", filter_id),
                                              TUnit::UNIT, "RuntimeFilterInfo", 1);
     c->update(_always_true_counter->value());
+    if (_dedup_skipped_rows != nullptr) {
+        c = parent_operator_profile->add_counter(fmt::format("RF{} AlreadyAppliedRows", filter_id),
+                                                 TUnit::UNIT, "RuntimeFilterInfo", 1);
+        c->update(_dedup_skipped_rows->value());
+    }
 }
 
 } // namespace doris

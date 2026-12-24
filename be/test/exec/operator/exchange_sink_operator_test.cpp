@@ -145,6 +145,25 @@ auto test_for_no_partitioned(std::vector<ChannelInfo> channel_info) {
     }
 }
 
+TEST(ExchangeSinkOperatorTest, SendAppliedFilterIdsOnlyWhenExchangeFilteringIsEnabled) {
+    auto [op, ctx, channels] = create_exchange_sink(
+            {{.is_local = false, .fragment_instance_id = create_TUniqueId(1, 1)}});
+    auto& sink = op->get_local_state(&ctx->state);
+    BlockSerializer serializer(&sink, false);
+    Block input = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3});
+    input.set_applied_runtime_filters({5});
+    PBlock output;
+    ASSERT_TRUE(serializer.serialize_block(&input, &output).ok());
+    EXPECT_FALSE(output.has_applied_runtime_filters());
+    EXPECT_EQ(input.applied_runtime_filters().bits, 5);
+    ctx->state._query_options.__set_enable_runtime_filter_on_exchange(true);
+    ASSERT_TRUE(serializer.serialize_block(&input, &output).ok());
+    EXPECT_EQ(output.applied_runtime_filters(), 5);
+    input.set_applied_runtime_filters({});
+    ASSERT_TRUE(serializer.serialize_block(&input, &output).ok());
+    EXPECT_FALSE(output.has_applied_runtime_filters());
+}
+
 TEST(ExchangeSinkOperatorTest, test_remote_and_local) {
     test_for_no_partitioned({{.is_local = true, .fragment_instance_id = create_TUniqueId(1, 1)},
                              {.is_local = true, .fragment_instance_id = create_TUniqueId(1, 2)},

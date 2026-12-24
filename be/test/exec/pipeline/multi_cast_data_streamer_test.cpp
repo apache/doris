@@ -140,7 +140,28 @@ public:
         EXPECT_EQ(state.enable_spill(), false);
     }
 
+    void check_reader_after_spill(int id) {
+        SCOPED_TRACE(id);
+        Block output;
+        bool eos = false;
+        if (id != 0) {
+            // The first pull by a lagging reader fills its spill cache.
+            ASSERT_TRUE(multi_cast_data_streamer->pull(&state, id, &output, &eos).ok());
+            ASSERT_TRUE(output.empty());
+        }
+        for (int next = id == 0 ? 4 : 0; next < 6; ++next) {
+            ASSERT_FALSE(eos);
+            ASSERT_TRUE(multi_cast_data_streamer->pull(&state, id, &output, &eos).ok());
+            ASSERT_EQ(output.rows(), 1);
+            EXPECT_EQ(output.get_by_position(0).column->get_int(0), next);
+            EXPECT_EQ(output.applied_runtime_filters().bits, next == 4 ? 5 : 0);
+        }
+        EXPECT_TRUE(eos);
+    }
+
     void TearDown() override {
+        // Release any reader's spill files before their directories are destroyed.
+        multi_cast_data_streamer.reset();
         ExecEnv::GetInstance()->_fragment_mgr->stop();
         SAFE_DELETE(ExecEnv::GetInstance()->_fragment_mgr);
         ExecEnv::GetInstance()->_fragment_mgr = fragment_mgr;
@@ -200,6 +221,32 @@ TEST_F(MultiCastDataStreamerTest, NormTest) {
             EXPECT_TRUE(ColumnHelper::block_equal(
                     block2, ColumnHelper::create_block<DataTypeString>({"a", "b", "c"})));
         }
+    }
+}
+
+TEST_F(MultiCastDataStreamerTest, PendingBlockRetainsAppliedFiltersAfterSpill) {
+    // Reader zero catches up while the other readers keep four blocks queued.
+    bool eos = false;
+    for (int i = 0; i < 4; ++i) {
+        auto input = ColumnHelper::create_block<DataTypeInt64>({i});
+        ASSERT_TRUE(multi_cast_data_streamer->push(&state, &input, false).ok());
+        Block output;
+        ASSERT_TRUE(multi_cast_data_streamer->pull(&state, 0, &output, &eos).ok());
+    }
+
+    state.set_enable_spill(true);
+    test::set_config(config::exchg_node_buffer_size_bytes, 1);
+    auto marked = ColumnHelper::create_block<DataTypeInt64>({4});
+    marked.set_applied_runtime_filters({5});
+    ASSERT_TRUE(multi_cast_data_streamer->push(&state, &marked, false).ok());
+    {
+        LockGuard lock(multi_cast_data_streamer->_mutex);
+        ASSERT_NE(multi_cast_data_streamer->_pending_block, nullptr);
+    }
+    auto unmarked = ColumnHelper::create_block<DataTypeInt64>({5});
+    ASSERT_TRUE(multi_cast_data_streamer->push(&state, &unmarked, true).ok());
+    for (int id = 0; id < cast_sender_count; ++id) {
+        check_reader_after_spill(id);
     }
 }
 

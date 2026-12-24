@@ -244,7 +244,8 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
     Block temp_block;
 
     Status st;
-    if (local_state._probe_index < local_state._probe_block.rows()) {
+    const bool probing = local_state._probe_index < local_state._probe_block.rows();
+    if (probing) {
         DCHECK(local_state._has_set_need_null_map_for_probe);
         std::visit(
                 [&](auto&& arg, auto&& process_hashtable_ctx) {
@@ -314,6 +315,18 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
         return st;
     }
 
+    if (!temp_block.empty()) {
+        // finish_probing() emits build rows with no probe input.
+        if (probing) {
+            temp_block.set_applied_runtime_filters(
+                    local_state._probe_block.applied_runtime_filters());
+        }
+        // finish_probing() drains real build rows for right semi/anti and outer joins.
+        // During probing, a full outer join can also emit rows with NULL build keys.
+        if (!probing || _join_op == TJoinOp::INNER_JOIN || _join_op == TJoinOp::RIGHT_OUTER_JOIN) {
+            temp_block.add_applied_runtime_filters(local_state._shared_state->build_filters);
+        }
+    }
     local_state._estimate_memory_usage += temp_block.allocated_bytes();
     // if left_semi_direct_return is true,
     // here does not increase the output rows count(just same as `_probe_block`'s rows count).

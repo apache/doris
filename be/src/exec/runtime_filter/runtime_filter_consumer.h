@@ -20,6 +20,7 @@
 #include <gen_cpp/Metrics_types.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "exec/pipeline/dependency.h"
@@ -56,7 +57,8 @@ public:
     void signal(RuntimeFilter* other);
 
     std::shared_ptr<RuntimeFilterTimer> create_filter_timer(
-            std::shared_ptr<Dependency> dependencies);
+            std::shared_ptr<Dependency> dependencies,
+            std::optional<int32_t> max_wait_time_ms = std::nullopt);
 
     // Called after `State` is ready (e.g. signaled)
     Status acquire_expr(std::vector<RuntimeFilterExprPtr>& push_exprs);
@@ -153,6 +155,8 @@ private:
             std::make_shared<RuntimeProfile::Counter>(TUnit::UNIT, 0, 1);
     std::shared_ptr<RuntimeProfile::Counter> _always_true_counter =
             std::make_shared<RuntimeProfile::Counter>(TUnit::UNIT, 0, 1);
+
+    std::shared_ptr<RuntimeProfile::Counter> _dedup_skipped_rows;
 
     int32_t _rf_wait_time_ms;
     const int64_t _registration_time;

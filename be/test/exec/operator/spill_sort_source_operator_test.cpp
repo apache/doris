@@ -103,7 +103,8 @@ Status prepare_spill_sort_source_context(
 SpillFileSPtr create_sort_test_spill_file(RuntimeState* state, RuntimeProfile* profile, int node_id,
                                           const std::string& prefix,
                                           const std::vector<int32_t>& first_column,
-                                          const std::vector<int64_t>& second_column) {
+                                          const std::vector<int64_t>& second_column,
+                                          RuntimeFilterBitmap filters = {}) {
     EXPECT_EQ(first_column.size(), second_column.size());
 
     SpillFileSPtr spill_file;
@@ -126,6 +127,7 @@ SpillFileSPtr create_sort_test_spill_file(RuntimeState* state, RuntimeProfile* p
     auto input_block = ColumnHelper::create_block<DataTypeInt32>(first_column);
     input_block.insert(ColumnHelper::create_column_with_name<DataTypeInt64>(second_column));
 
+    input_block.set_applied_runtime_filters(filters);
     st = writer->write_block(state, input_block);
     EXPECT_TRUE(st.ok()) << "write block failed: " << st.to_string();
     if (!st.ok()) {
@@ -733,7 +735,7 @@ TEST_F(SpillSortSourceOperatorTest, ExecuteMergeSortSpillFilesIntermediateRound)
         auto spill_file = create_sort_test_spill_file(
                 _helper.runtime_state.get(), context.local_state->operator_profile(),
                 source_operator->node_id(), fmt::format("spill_sort_merge_intermediate_{}", i), {i},
-                {100 + i});
+                {100 + i}, {i == 0 ? 0b011U : 0b101U});
         ASSERT_TRUE(spill_file != nullptr);
         original_files.emplace_back(spill_file);
         context.shared_state->sorted_spill_groups.emplace_back(spill_file);
@@ -758,6 +760,7 @@ TEST_F(SpillSortSourceOperatorTest, ExecuteMergeSortSpillFilesIntermediateRound)
     ASSERT_EQ(mutable_block->rows(), 9);
 
     auto output_block = mutable_block->to_block();
+    EXPECT_EQ(output_block.applied_runtime_filters().bits, 1);
     const auto& col1 = output_block.get_by_position(0).column;
     for (int i = 0; i < 9; ++i) {
         ASSERT_EQ(col1->get_int(i), i);

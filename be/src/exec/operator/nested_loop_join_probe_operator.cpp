@@ -124,6 +124,14 @@ void append_mark_value(MutableColumnPtr& dst_column, int8_t mark_value) {
     value_column.get_data().push_back(mark_value == MARK_TRUE);
     nullable_column->get_null_map_column().get_data().push_back(mark_value == MARK_NULL);
 }
+
+void preserve_probe_filters(Block& output, const Block& probe, size_t probe_rows) {
+    // Right and full joins can append build-only rows to a batch of matches.
+    // The probe bitmap is valid for the whole batch only if no such rows were added.
+    if (probe_rows != 0 && probe_rows == output.rows()) {
+        output.set_applied_runtime_filters(probe.applied_runtime_filters());
+    }
+}
 } // namespace
 
 NestedLoopJoinProbeLocalState::NestedLoopJoinProbeLocalState(RuntimeState* state,
@@ -944,9 +952,11 @@ Status NestedLoopJoinProbeLocalState::generate_other_join_block_data(RuntimeStat
         if (!_matched_rows_done && !_need_more_input_data) {
             RETURN_IF_ERROR(_generate_lazy_block_base_probe(state, probe_block, ignore_null));
         }
+        const size_t probe_rows = _join_block.rows();
         if (_matched_rows_done) {
             RETURN_IF_ERROR(_finalize_lazy_build_side(state));
         }
+        preserve_probe_filters(_join_block, *probe_block, probe_rows);
         return Status::OK();
     }
 
@@ -985,6 +995,7 @@ Status NestedLoopJoinProbeLocalState::generate_other_join_block_data(RuntimeStat
         _update_additional_flags(&_join_block);
     }
 
+    const size_t probe_rows = _join_block.rows();
     if constexpr (set_build_side_flag) {
         if (_matched_rows_done &&
             _output_null_idx_build_side < _shared_state->build_blocks.size()) {
@@ -992,6 +1003,7 @@ Status NestedLoopJoinProbeLocalState::generate_other_join_block_data(RuntimeStat
                     _join_block, state->batch_size());
         }
     }
+    preserve_probe_filters(_join_block, *probe_block, probe_rows);
     return Status::OK();
 }
 
@@ -1269,6 +1281,20 @@ Status NestedLoopJoinProbeOperatorX::pull(RuntimeState* state, Block* block, boo
                               local_state._matched_rows_done
                     : local_state._matched_rows_done);
 
+    if (!local_state._join_block.empty()) {
+        const bool inner_or_cross =
+                _join_op == TJoinOp::INNER_JOIN || _join_op == TJoinOp::CROSS_JOIN;
+        if (inner_or_cross) {
+            local_state._join_block.set_applied_runtime_filters(
+                    local_state._child_block->applied_runtime_filters());
+        }
+        // Right semi/anti output only build rows. Right outer matches and unmatched
+        // rows also retain the build keys, even when they share a batch.
+        if (inner_or_cross || _join_op == TJoinOp::RIGHT_OUTER_JOIN || _is_right_semi_anti) {
+            local_state._join_block.add_applied_runtime_filters(
+                    local_state._shared_state->build_filters);
+        }
+    }
     size_t join_block_column_size = local_state._join_block.columns();
     {
         {

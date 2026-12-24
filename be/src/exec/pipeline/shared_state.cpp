@@ -216,11 +216,20 @@ void BucketedAggSharedState::_close_one_agg_data(BucketedAggDataVariants& agg_da
                agg_data.method_variant);
 }
 
+void HashJoinSharedState::release_probe_rf_waits(int channel) {
+    // Only this probe no longer needs input. Producers must still publish to other consumers.
+    for (const auto& weak_dep : probe_rf_dependencies[channel]) {
+        if (auto dep = weak_dep.lock()) {
+            dep->set_always_ready();
+        }
+    }
+}
+
 HashJoinSharedState::HashJoinSharedState() {
     hash_table_variant_vector.push_back(std::make_shared<JoinDataVariants>());
 }
 
-HashJoinSharedState::HashJoinSharedState(int num_instances) {
+HashJoinSharedState::HashJoinSharedState(int num_instances) : probe_rf_dependencies(num_instances) {
     source_deps.resize(num_instances, nullptr);
     hash_table_variant_vector.resize(num_instances, nullptr);
     for (int i = 0; i < num_instances; i++) {

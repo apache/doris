@@ -166,6 +166,7 @@ Status AnalyticLocalState::_next_replay_rows(RuntimeState* state, Block* block, 
     for (const auto& column : _replay_block) {
         slice.insert({column.column->cut(_replay_block_position, rows), column.type, column.name});
     }
+    slice.set_applied_runtime_filters(_replay_block.applied_runtime_filters());
     block->swap(slice);
     _replay_block_position += rows;
     return Status::OK();

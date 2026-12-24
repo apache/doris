@@ -396,6 +396,11 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
         for (int i = 0; i < hashJoinConjuncts.size(); i++) {
             EqualPredicate equalTo = JoinUtils.swapEqualToForChildrenOrder(
                     (EqualPredicate) hashJoinConjuncts.get(i), join.left().getOutputSet());
+            // A decoupled filter has no conjunct on its builder (exprOrder = -1), so it cannot
+            // derive null_aware and would discard NULLs that match under <=>.
+            if (equalTo instanceof NullSafeEqual) {
+                continue;
+            }
             Expression probeExpr = equalTo.left();
             Expression buildExpr = equalTo.right();
             if (buildExpr.getInputSlots().size() != 1) {
@@ -1111,6 +1116,9 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
                         ctx, rf.getBuilderNode(), rf.getSrcExpr(), producerTargetExpression,
                         rf.getType(), rf.gettMinMaxType(),
                         !rf.isBloomFilterSizeCalculatedByNdv(), rf.getBuildSideNdv(), rf.getExprOrder())
+                        // A shuffle above a UNION uses the union output slots, even after the scan
+                        // target moves to the producer. Keep its original boundary expression.
+                        .withExchangeTargets(rf.getExchangeTargets())
                         .withNonBlocking(nonBlocking);
         if (pushDownContext.isValid()) {
             return new RuntimeFilterPushDownVisitor().pushDown(inputPlanNode, pushDownContext);

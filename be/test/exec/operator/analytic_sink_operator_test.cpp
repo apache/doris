@@ -1220,10 +1220,11 @@ TEST_F(AnalyticSinkOperatorTest, SpillPathPeerStatisticsResetAtPartitionBoundary
 namespace {
 
 void expect_next_spill_block(AnalyticSourceOperatorX* source, RuntimeState* state,
-                             const Block& expected) {
+                             const Block& expected, RuntimeFilterBitmap filters = {}) {
     Block output;
     bool eos = false;
     auto status = source->get_block(state, &output, &eos);
+    EXPECT_EQ(output.applied_runtime_filters().bits, filters.bits);
     ASSERT_TRUE(status.ok()) << status.to_string();
     EXPECT_FALSE(eos);
     EXPECT_TRUE(ColumnHelper::block_equal(output, expected))
@@ -1688,10 +1689,11 @@ void AnalyticSinkOperatorTest::prepare_spilled_full_partition_sum() {
 namespace {
 
 void sink_small_blocks(AnalyticSinkOperatorX* sink, RuntimeState* state, int64_t first_value,
-                       size_t block_count) {
+                       size_t block_count, RuntimeFilterBitmap filters = {}) {
     for (size_t i = 0; i < block_count; ++i) {
         const auto base = first_value + static_cast<int64_t>(i * 3);
         Block block = ColumnHelper::create_block<DataTypeInt64>({base, base + 1, base + 2});
+        block.set_applied_runtime_filters(filters);
         auto status = sink->sink(state, &block, false);
         ASSERT_TRUE(status.ok()) << status.to_string();
     }
@@ -1760,7 +1762,7 @@ TEST_F(AnalyticSinkOperatorTest, SpillPathCoalescesSmallBlocksAndSlicesReplay) {
 
     // The first Block triggers the spill and is written on its own. The next nine small Blocks
     // are coalesced and written as one Block when the batch is sealed.
-    sink_small_blocks(sink.get(), state.get(), 0, 10);
+    sink_small_blocks(sink.get(), state.get(), 0, 10, {5});
     ASSERT_TRUE(sink_local_state->_batch_store->is_spilled());
     EXPECT_EQ(spill_write_block_count(sink_local_state), 1);
     EXPECT_GT(sink_local_state->_batch_store->revocable_mem_size(), 0);
@@ -1780,16 +1782,16 @@ TEST_F(AnalyticSinkOperatorTest, SpillPathCoalescesSmallBlocksAndSlicesReplay) {
     EXPECT_EQ(source_local_state->_spill_replay_reserve_bytes(state.get()),
               replay_read_reserve(record_memory));
     // The 27-row coalesced Block is replayed in batch-size slices.
-    expect_next_spill_block(source.get(), state.get(), values_with_sum(0, 3, 435));
+    expect_next_spill_block(source.get(), state.get(), values_with_sum(0, 3, 435), {5});
     EXPECT_EQ(source_local_state->_spill_replay_reserve_bytes(state.get()),
               replay_read_reserve(record_memory));
-    expect_next_spill_block(source.get(), state.get(), values_with_sum(3, 8, 435));
+    expect_next_spill_block(source.get(), state.get(), values_with_sum(3, 8, 435), {5});
     EXPECT_EQ(source_local_state->_spill_replay_reserve_bytes(state.get()), 0);
     source_local_state->estimate_memory_usage() = 100 * 1024 * 1024;
     EXPECT_LT(source->get_reserve_mem_size(state.get()), 100 * 1024 * 1024);
-    expect_next_spill_block(source.get(), state.get(), values_with_sum(11, 8, 435));
-    expect_next_spill_block(source.get(), state.get(), values_with_sum(19, 8, 435));
-    expect_next_spill_block(source.get(), state.get(), values_with_sum(27, 3, 435));
+    expect_next_spill_block(source.get(), state.get(), values_with_sum(11, 8, 435), {5});
+    expect_next_spill_block(source.get(), state.get(), values_with_sum(19, 8, 435), {5});
+    expect_next_spill_block(source.get(), state.get(), values_with_sum(27, 3, 435), {5});
     expect_spill_source_eos(source.get(), state.get());
 }
 

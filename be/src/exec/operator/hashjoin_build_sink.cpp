@@ -901,6 +901,8 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
             RETURN_IF_ERROR(local_state._do_evaluate(*in_block, local_state._build_expr_ctxs,
                                                      *local_state._build_expr_call_timer,
                                                      res_col_ids));
+            local_state._shared_state->merge_build_filters(*in_block,
+                                                           local_state._build_side_rows == 0);
             local_state._build_side_rows += in_block->rows();
             if (local_state._build_side_rows > std::numeric_limits<uint32_t>::max()) {
                 return Status::NotSupported(
@@ -976,8 +978,11 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
         // If a shared hash table is used, states are shared by all tasks.
         // Sink and source has n-n relationship If a shared hash table is used otherwise 1-1 relationship.
         // So we should notify the `_task_idx` source task if a shared hash table is used.
-        local_state._shared_state->set_ready_to_read(_use_shared_hash_table ? local_state._task_idx
-                                                                            : 0);
+        const int channel = _use_shared_hash_table ? local_state._task_idx : 0;
+        local_state._shared_state->set_ready_to_read(channel);
+        if (local_state._shared_state->short_circuit_for_probe) {
+            local_state._shared_state->release_probe_rf_waits(channel);
+        }
     }
 
     return Status::OK();
