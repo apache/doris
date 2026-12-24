@@ -63,6 +63,7 @@ import org.apache.commons.math3.util.Precision;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -490,14 +491,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         double nonHotValueRatio = 1.0 - matchedHotValueRatio
                 - missMatchedHotValues.values().stream().mapToDouble(x -> x).sum();
 
-        if (matchedHotValues.isEmpty()) {
-            selectivity = nonHotValueRatio * selectivity;
-            filterKeyColStatsBuilder.setHotValues(null);
-        } else {
-            selectivity = nonHotValueRatio * selectivity + matchedHotValueRatio;
-            filterKeyColStatsBuilder.setHotValues(matchedHotValues);
-        }
-
+        selectivity = nonHotValueRatio * selectivity + matchedHotValueRatio;
         selectivity = Math.min(selectivity, 1.0);
         selectivity = Math.max(selectivity, 0.0);
 
@@ -505,6 +499,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             selectivity = Math.max(selectivity, RANGE_SELECTIVITY_THRESHOLD);
         }
 
+        filterKeyColStatsBuilder.setHotValues(rebaseHotValues(matchedHotValues, selectivity));
         selectivity = getNotNullSelectivity(leftStats.numNulls,
                 context.statistics.getRowCount(), leftStats.ndv, selectivity);
 
@@ -708,19 +703,13 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                     selectivity = 0.0;
                 } else if (ndv >= 1.0) {
                     selectivity = StatsMathUtil.minNonNaN(1.0, 1.0 / ndv);
-                    if (statsForLeft.getHotValues() != null && cp.child(1) instanceof Literal) {
-                        Literal constHand = (Literal) cp.child(1);
-                        for (Literal hot : statsForLeft.getHotValues().keySet()) {
-                            try {
-                                // stats-derive may be applied before type coercion. so we need to try to catch
-                                // comparison exception. for example: boolean compare with int
-                                if (((ComparableLiteral) hot).compareTo((ComparableLiteral) constHand) == 0) {
-                                    selectivity = statsForLeft.getHotValues().get(hot);
-                                    break;
-                                }
-                            } catch (Exception e) {
-                                // ignore
-                            }
+                    Map<Literal, Float> hotValues = statsForLeft.getHotValues();
+                    if (hotValues != null && !hotValues.isEmpty() && cp.child(1) instanceof Literal) {
+                        Map.Entry<Literal, Float> match = findMatchingHotValue(hotValues, (Literal) cp.child(1));
+                        if (match != null && match.getValue() > 0) {
+                            selectivity = Statistics.getValidSelectivity(match.getValue());
+                        } else {
+                            selectivity = estimateSkewedValueSelectivity(statsForLeft, rowCount, 1, List.of());
                         }
                     }
                 } else {
@@ -758,28 +747,79 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         }
     }
 
-    private Map<Literal, Float> computeHotValuesForInPredicates(ColumnStatistic colStats,
-                                                                List<Literal> options) {
-        if (colStats.getHotValues() != null) {
-            Map<Literal, Float> hotValues = colStats.getHotValues();
-            Map<Literal, Float> matchedHotValues = new HashMap<>();
-            for (Expression option : options) {
-                try {
-                    for (Map.Entry<Literal, Float> entry : hotValues.entrySet()) {
-                        if (((ComparableLiteral) entry.getKey()).compareTo((ComparableLiteral) option) == 0) {
-                            matchedHotValues.put(entry.getKey(), entry.getValue());
-                            break;
-                        }
-                    }
-                } catch (Exception e) {
-                    // ignore
+    private static Map.Entry<Literal, Float> findMatchingHotValue(Map<Literal, Float> hotValues, Literal option) {
+        for (Map.Entry<Literal, Float> entry : hotValues.entrySet()) {
+            try {
+                if (((ComparableLiteral) entry.getKey()).compareTo((ComparableLiteral) option) == 0) {
+                    return entry;
                 }
-            }
-            if (!matchedHotValues.isEmpty()) {
-                return matchedHotValues;
+            } catch (Exception e) {
+                // Statistics may be derived before type coercion makes the literals comparable.
             }
         }
         return null;
+    }
+
+    private Map<Literal, Float> computeHotValuesForInPredicates(ColumnStatistic colStats, List<Literal> options) {
+        Map<Literal, Float> matchedHotValues = new HashMap<>();
+        for (Literal option : options) {
+            Map.Entry<Literal, Float> entry = findMatchingHotValue(colStats.getHotValues(), option);
+            if (entry != null) {
+                matchedHotValues.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return matchedHotValues.isEmpty() ? null : matchedHotValues;
+    }
+
+    // A surviving key keeps its row count. Its frequency now uses the surviving non-NULL rows
+    // as the denominator, including rows for values outside the hot map.
+    private static Map<Literal, Float> rebaseHotValues(Map<Literal, Float> survivors, double nonNullSelectivity) {
+        if (survivors.isEmpty() || nonNullSelectivity == 0) {
+            return null;
+        }
+        Map<Literal, Float> result = new HashMap<>();
+        survivors.forEach((key, ratio) -> result.put(key,
+                (float) Statistics.getValidSelectivity(ratio / nonNullSelectivity)));
+        return result;
+    }
+
+    private static double estimateSkewedValueSelectivity(ColumnStatistic inputStats, double rowCount,
+            double selectedNdv, Collection<Float> matchedHotRatios) {
+        // These frequencies are conditional on the value being non-NULL. Legacy statistics
+        // can round rare values to zero, so include those values in the remaining distribution.
+        double remainingRatio = 1;
+        double remainingNdv = inputStats.ndv;
+        for (float ratio : inputStats.getHotValues().values()) {
+            if (ratio > 0) {
+                remainingRatio -= ratio;
+                remainingNdv--;
+            }
+        }
+        double selectivity = 0;
+        double selectedColdNdv = selectedNdv;
+        for (float ratio : matchedHotRatios) {
+            if (ratio > 0) {
+                selectivity += ratio;
+                selectedColdNdv--;
+            }
+        }
+        if (selectedColdNdv <= 0) {
+            return Statistics.getValidSelectivity(selectivity);
+        }
+        // A filter can cap NDV at its output row count while retaining the input hot map.
+        if (remainingNdv < 0 || (remainingNdv == 0 && inputStats.ndv < inputStats.getOriginalNdv())) {
+            return Statistics.getValidSelectivity(StatsMathUtil.divide(selectedNdv, inputStats.ndv));
+        }
+        if (remainingNdv > 0) {
+            // Rounded frequencies can consume all of the mass while leaving distinct values.
+            // Allow one non-NULL row for each such value when the residual is lost to rounding.
+            if (remainingRatio <= Math.ulp(1.0f)) {
+                remainingRatio = remainingNdv / Math.max(1, rowCount - inputStats.numNulls);
+            }
+            double coldFraction = Statistics.getValidSelectivity(selectedColdNdv / remainingNdv);
+            selectivity += remainingRatio * coldFraction;
+        }
+        return Statistics.getValidSelectivity(selectivity);
     }
 
     private ColumnStatistic updateInPredicateColumnStatistics(InPredicate inPredicate, EstimationContext context,
@@ -787,7 +827,10 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         List<Expression> options = inPredicate.getOptions();
         ColumnStatisticBuilder compareExprStatsBuilder = new ColumnStatisticBuilder(compareExprStats);
 
-        if (!compareExprStats.isMinMaxInvalid()) {
+        // Date casts can have valid hot keys without ordered source bounds. Literal options
+        // still provide the output range and can match those keys.
+        if (!compareExprStats.isMinMaxInvalid() || (inPredicate.getCompareExpr().getDataType().isDateLikeType()
+                && compareExprStats.getHotValues() != null && inPredicate.optionsAreLiterals())) {
             // init minOption and maxOption by compareExpr.max and compareExpr.min respectively,
             // and then adjust min/max by options
             double minOptionValue = compareExprStats.maxValue;
@@ -818,9 +861,9 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                     // remove the options which is out of compareExpr.range
                     Preconditions.checkState(Math.abs(optionStats.maxValue - optionStats.minValue) < 1e-06,
                             "literal's min/max doesn't equal");
-                    literalOptions.add((Literal) option);
                     double constValue = optionStats.maxValue;
                     if (compareExprStats.minValue <= constValue && compareExprStats.maxValue >= constValue) {
+                        literalOptions.add((Literal) option);
                         validInOptCount++;
                         LiteralExpr optionLiteralExpr = ((Literal) option).toLegacyLiteral();
                         if (maxOptionLiteral == null || optionLiteralExpr.compareTo(maxOptionLiteral) >= 0) {
@@ -837,7 +880,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                     nonLiteralOptionCount++;
                 }
             }
-            if (!literalOptions.isEmpty() && compareExprStats.getHotValues() != null) {
+            if (nonLiteralOptionCount < options.size() && compareExprStats.getHotValues() != null) {
                 Map<Literal, Float> matchedHotValues =
                         computeHotValuesForInPredicates(compareExprStats, literalOptions);
                 compareExprStatsBuilder.setHotValues(matchedHotValues);
@@ -884,20 +927,22 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         ColumnStatistic newCompareExprStats = updateInPredicateColumnStatistics(inPredicate, context, compareExprStats);
         double selectivity;
         if (!newCompareExprStats.isMinMaxInvalid()) {
-            if (newCompareExprStats.getHotValues() == null) {
+            Map<Literal, Float> hotValues = compareExprStats.getHotValues();
+            Map<Literal, Float> matched = newCompareExprStats.getHotValues();
+            if (hotValues != null && !hotValues.isEmpty() && inPredicate.optionsAreLiterals()) {
+                selectivity = estimateSkewedValueSelectivity(compareExprStats, context.statistics.getRowCount(),
+                        newCompareExprStats.ndv, matched == null ? List.of() : matched.values());
+            } else if (matched == null || matched.isEmpty()) {
+                // A runtime option can match any hot key, even when none of the literals do.
                 selectivity = Statistics.getValidSelectivity(
-                        Math.min(StatsMathUtil.divide(newCompareExprStats.ndv, compareExprStats.ndv), 1));
+                        StatsMathUtil.divide(newCompareExprStats.ndv, compareExprStats.ndv));
             } else {
-                double nonHotRatio = 1
-                        - compareExprStats.getHotValues().values().stream().mapToDouble(x -> x).sum();
-                if (nonHotRatio > 0) {
-                    double nonHotSel = nonHotRatio
-                            * (newCompareExprStats.ndv - newCompareExprStats.getHotValues().size())
-                            / (compareExprStats.ndv - compareExprStats.getHotValues().size());
-                    double hotSel = newCompareExprStats.getHotValues().values().stream().mapToDouble(x -> x).sum();
-                    selectivity = nonHotSel + hotSel;
-                } else {
-                    selectivity = newCompareExprStats.getHotValues().values().stream().mapToDouble(x -> x).sum();
+                // Preserve the original estimate for mixed lists with known hot matches.
+                selectivity = matched.values().stream().mapToDouble(Float::doubleValue).sum();
+                double remainingRatio = 1 - hotValues.values().stream().mapToDouble(Float::doubleValue).sum();
+                if (remainingRatio > 0 && compareExprStats.ndv > hotValues.size()) {
+                    selectivity += remainingRatio * (newCompareExprStats.ndv - matched.size())
+                            / (compareExprStats.ndv - hotValues.size());
                 }
             }
         } else {
@@ -905,6 +950,11 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                     Math.min(options.size() / compareExprStats.getOriginalNdv(), 1));
         }
 
+        if (newCompareExprStats.getHotValues() != null) {
+            Map<Literal, Float> survivors = inPredicate.optionsAreLiterals() && !newCompareExprStats.isMinMaxInvalid()
+                    ? rebaseHotValues(newCompareExprStats.getHotValues(), selectivity) : null;
+            newCompareExprStats = new ColumnStatisticBuilder(newCompareExprStats).setHotValues(survivors).build();
+        }
         Statistics estimated = new StatisticsBuilder(context.statistics).build();
         selectivity = getNotNullSelectivity(compareExprStats.numNulls, estimated.getRowCount(),
                 compareExprStats.ndv, selectivity);
@@ -999,22 +1049,13 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                     rowCount = Math.max(rowCount - originColStats.numNulls, 1);
                     statisticsBuilder.setRowCount(rowCount);
                 }
-                // update hot values
-                Map<Literal, Float> origHots = originColStats.getHotValues();
-                if (origHots != null) {
-                    Map<Literal, Float> childHots = childColStats.getHotValues();
-                    Map<Literal, Float> newHotValues = new HashMap<>();
-                    if (childHots != null) {
-                        for (Literal hot : origHots.keySet()) {
-                            if (!childHots.containsKey(hot)) {
-                                newHotValues.put(hot, origHots.get(hot));
-                            }
-                        }
-                        colBuilder.setHotValues(newHotValues);
-                    } else {
-                        newHotValues.putAll(origHots);
-                    }
-                    colBuilder.setHotValues(newHotValues);
+                Map<Literal, Float> original = originColStats.getHotValues();
+                if (original == null || child instanceof IsNull) {
+                    colBuilder.setHotValues(original);
+                } else {
+                    double nonNullRows = context.statistics.getRowCount() - originColStats.numNulls;
+                    colBuilder.setHotValues(hotValuesAfterNot(child, original, childColStats,
+                            StatsMathUtil.divide(rowCount, nonNullRows)));
                 }
                 statisticsBuilder.putColumnStatistics(slot, colBuilder.build());
             }
@@ -1030,6 +1071,31 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                     .setDerivedNullCount(input.numNulls, input.nullCountUnknown).build());
         }
         return outputStats;
+    }
+
+    private static Map<Literal, Float> hotValuesAfterNot(Expression child, Map<Literal, Float> original,
+            ColumnStatistic childStats, double nonNullSelectivity) {
+        Map<Literal, Float> survivors = new HashMap<>(original);
+        if (child instanceof EqualPredicate) {
+            Expression value = child.child(0) instanceof Slot ? child.child(1) : child.child(0);
+            if (!(value instanceof Literal)) {
+                return null;
+            }
+            // Match the same way as equality estimation, including literals of a different integer type.
+            Map.Entry<Literal, Float> match = findMatchingHotValue(original, (Literal) value);
+            if (match != null) {
+                survivors.remove(match.getKey());
+            }
+        } else if (child instanceof InPredicate && ((InPredicate) child).optionsAreLiterals()
+                && !childStats.isMinMaxInvalid()) {
+            if (childStats.getHotValues() != null) {
+                survivors.keySet().removeAll(childStats.getHotValues().keySet());
+            }
+        } else {
+            // A runtime predicate can remove only part of the rows for a key.
+            return null;
+        }
+        return rebaseHotValues(survivors, nonNullSelectivity);
     }
 
     private boolean doubleNearlyEqual(double a, double b) {

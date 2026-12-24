@@ -17,7 +17,6 @@
 
 package org.apache.doris.nereids.stats;
 
-import org.apache.doris.analysis.DateLiteral;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
@@ -314,26 +313,26 @@ class ExpressionEstimationTest {
         Assertions.assertNull(est.maxExpr);
     }
 
-    // cast(str to date) = date
-    // both min and max can be converted to date
     @Test
-    public void testCastStrToDateSuccess() {
+    public void testCastStringToDateWithOrderedEndpoints() {
+        // "20200101" sorts between these strings but converts to a date before both endpoints.
         SlotReference a = new SlotReference("a", StringType.INSTANCE);
         Map<Expression, ColumnStatistic> slotToColumnStat = new HashMap<>();
         ColumnStatisticBuilder builder = new ColumnStatisticBuilder()
                 .setNdv(100)
-                .setMinExpr(new StringLiteral("2020-01-01"))
-                .setMinValue(20200101000000.0)
+                .setMinExpr(new StringLiteral("2020-06-01"))
+                .setMinValue(20200601000000.0)
                 .setMaxExpr(new StringLiteral("2021-01-01"))
                 .setMaxValue(20210101000000.0);
         slotToColumnStat.put(a, builder.build());
         Statistics stats = new Statistics(1000, slotToColumnStat);
         Cast cast = new Cast(a, DateType.INSTANCE);
         ColumnStatistic est = ExpressionEstimation.estimate(cast, stats);
-        Assertions.assertTrue(est.minExpr instanceof DateLiteral);
-        Assertions.assertTrue(est.maxExpr instanceof DateLiteral);
-        Assertions.assertEquals(est.minValue, 20200101000000.0);
-        Assertions.assertEquals(est.maxValue, 20210101000000.0);
+        Assertions.assertEquals(100, est.ndv);
+        Assertions.assertEquals(Double.NEGATIVE_INFINITY, est.minValue);
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, est.maxValue);
+        Assertions.assertNull(est.minExpr);
+        Assertions.assertNull(est.maxExpr);
     }
 
     // cast(str to date) = date

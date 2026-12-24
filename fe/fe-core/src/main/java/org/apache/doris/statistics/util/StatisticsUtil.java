@@ -56,6 +56,7 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IPv4Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IPv6Literal;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -351,6 +352,7 @@ public class StatisticsUtil {
                     return literal.getDouble();
 
                 case DATETIMEV2:
+                    return new DateTimeV2Literal(columnValue).getDouble();
                 case TIMESTAMP_NS:
                 case DATETIME:
                     DateTimeLiteral dateTimeLiteral = new DateTimeLiteral(columnValue);
@@ -1048,6 +1050,8 @@ public class StatisticsUtil {
             if (maxCount <= 0) {
                 maxCount = 10;
             }
+            DataType dataType = type.isDatetimeV2() || type.isDecimalV2() || type.isDecimalV3()
+                    ? DataType.fromCatalogType(type) : DataType.legacyTypeToNereidsType().get(type.getPrimitiveType());
             for (String oneRow : stringValues.split(" ;")) {
                 if (ret.size() >= maxCount) {
                     break;
@@ -1058,7 +1062,6 @@ public class StatisticsUtil {
                         new org.apache.doris.nereids.trees.expressions.literal.StringLiteral(
                                 oneRowSplit[0].replaceAll("\\\\:", ":")
                                         .replaceAll("\\\\;", ";"));
-                DataType dataType = DataType.legacyTypeToNereidsType().get(type.getPrimitiveType());
                 if (dataType != null) {
                     try {
                         Literal hotValue = (Literal) stringLiteral.checkedCastTo(dataType);
