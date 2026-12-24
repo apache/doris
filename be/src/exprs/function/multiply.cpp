@@ -29,6 +29,7 @@
 #include "core/value/decimalv2_value.h"
 #include "exec/common/arithmetic_overflow.h"
 #include "exprs/function/cast_type_to_either.h"
+#include "exprs/function/round.h"
 #include "exprs/function/simple_function_factory.h"
 
 namespace doris {
@@ -366,11 +367,6 @@ struct MultiplyDecimalImpl {
         }
     }
 
-    template <typename T>
-    static int8_t sgn(const T& x) {
-        return (x > 0) ? 1 : ((x < 0) ? -1 : 0);
-    }
-
     template <PrimitiveType ResultType>
         requires(is_decimal(ResultType))
     static ColumnPtr vector_vector(
@@ -409,23 +405,19 @@ struct MultiplyDecimalImpl {
                                             max_result_number, scale_diff_multiplier));
                         }
                     },
-                    make_bool_variant(need_adjust_scale && check_overflow_for_decimal),
+                    make_bool_variant(need_adjust_scale),
                     make_bool_variant(check_overflow_for_decimal));
-
-            if (need_adjust_scale && !check_overflow_for_decimal) {
-                auto sig_uptr = std::unique_ptr<int8_t[]>(new int8_t[sz]);
-                int8_t* sig = sig_uptr.get();
-                for (size_t i = 0; i < sz; i++) {
-                    sig[i] = sgn(c[i].value);
-                }
-                for (size_t i = 0; i < sz; i++) {
-                    c[i].value = (c[i].value - sig[i]) / scale_diff_multiplier.value + sig[i];
-                }
-            }
         }
 
         return column_result;
     }
+
+    // Round the quotient using the remainder, just like ROUND. Adding half the divisor to
+    // the product first can overflow even when the product fits (e.g. INT128_MAX - 1 + 50).
+    template <PrimitiveType PT>
+    using ProductRounding =
+            IntegerRoundingComputation<PT, RoundingMode::Round, ScaleMode::Negative,
+                                       TieBreakingMode::Auto, typename RoundType<PT>::NativeType>;
 
     template <bool need_adjust_scale, bool check_overflow, PrimitiveType ResultType>
         requires(is_decimal(ResultType) && ResultType != TYPE_DECIMALV2)
@@ -442,14 +434,8 @@ struct MultiplyDecimalImpl {
                 if constexpr (ResultType == TYPE_DECIMAL128I) {
                     wide::Int256 res256 = apply<TYPE_DECIMAL256>(a, b);
                     if constexpr (need_adjust_scale) {
-                        if (res256 > 0) {
-                            res256 = (res256 + scale_diff_multiplier.value / 2) /
-                                     scale_diff_multiplier.value;
-
-                        } else {
-                            res256 = (res256 - scale_diff_multiplier.value / 2) /
-                                     scale_diff_multiplier.value;
-                        }
+                        res256 = ProductRounding<TYPE_DECIMAL256>::compute(
+                                res256, scale_diff_multiplier.value, 1);
                     }
                     // check if final result is overflow
                     if (res256 > wide::Int256(max_result_number.value) ||
@@ -462,9 +448,8 @@ struct MultiplyDecimalImpl {
                                         type_left.to_string(ArgA(a)), "multiply",
                                         type_right.to_string(ArgB(b)), result_str,
                                         type_result.get_name());
-                    } else {
-                        res = res256;
                     }
+                    return res256;
                 } else {
                     auto result_str = DataTypeDecimal256 {BeConsts::MAX_DECIMAL256_PRECISION,
                                                           type_result.get_scale()}
@@ -475,38 +460,26 @@ struct MultiplyDecimalImpl {
                                     type_right.to_string(ArgB(b)), result_str,
                                     type_result.get_name());
                 }
-            } else {
-                // round to final result precision
-                if constexpr (need_adjust_scale) {
-                    if (res >= 0) {
-                        res = (res + scale_diff_multiplier.value / 2) / scale_diff_multiplier.value;
-                    } else {
-                        res = (res - scale_diff_multiplier.value / 2) / scale_diff_multiplier.value;
-                    }
-                }
-                if (res > max_result_number.value || res < -max_result_number.value) {
-                    auto result_str = DataTypeDecimal256 {BeConsts::MAX_DECIMAL256_PRECISION,
-                                                          type_result.get_scale()}
-                                              .to_string(Decimal256(res));
-                    throw Exception(ErrorCode::ARITHMETIC_OVERFLOW_ERRROR,
-                                    "Arithmetic overflow: {} {} {} = {}, result type: {}",
-                                    type_left.to_string(ArgA(a)), "multiply",
-                                    type_right.to_string(ArgB(b)), result_str,
-                                    type_result.get_name());
-                }
             }
-            return res;
         } else {
             res = apply<ResultType>(a, b);
-            if constexpr (need_adjust_scale) {
-                if (res >= 0) {
-                    res = (res + scale_diff_multiplier.value / 2) / scale_diff_multiplier.value;
-                } else {
-                    res = (res - scale_diff_multiplier.value / 2) / scale_diff_multiplier.value;
-                }
-            }
-            return res;
         }
+
+        if constexpr (need_adjust_scale) {
+            res = ProductRounding<ResultType>::compute(res, scale_diff_multiplier.value, 1);
+        }
+        if constexpr (check_overflow) {
+            if (res > max_result_number.value || res < -max_result_number.value) {
+                auto result_str = DataTypeDecimal256 {BeConsts::MAX_DECIMAL256_PRECISION,
+                                                      type_result.get_scale()}
+                                          .to_string(Decimal256(res));
+                throw Exception(ErrorCode::ARITHMETIC_OVERFLOW_ERRROR,
+                                "Arithmetic overflow: {} {} {} = {}, result type: {}",
+                                type_left.to_string(ArgA(a)), "multiply",
+                                type_right.to_string(ArgB(b)), result_str, type_result.get_name());
+            }
+        }
+        return res;
     }
 
     template <bool need_adjust_scale, bool check_overflow, PrimitiveType ResultType>
