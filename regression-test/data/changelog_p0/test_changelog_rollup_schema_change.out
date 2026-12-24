@@ -77,3 +77,13 @@ test_changelog_multi_rollup_sc	UNIQUE_KEYS	k1	int	int	Yes	true	\N		true
 1	1	10	100	1000	13	y	15	1000	\N	\N	\N
 0	3	30	300	3000	33	z	35	\N	\N	\N	\N
 
+-- !no_hist_after_rejected_ddl --
+1	10	ok
+
+-- !show_index_after_rollup_drop --
+test_changelog_rollup_idx_case		idx_v2		v2						INVERTED		
+
+-- !changelog_idx_case_tvf --
+0	1	10	100	1000	abc	11	22	33	44	\N	\N
+1	1	10	100	1000	xyz	12	22	33	44	abc	11
+

@@ -193,4 +193,79 @@ suite("test_changelog_rollup_schema_change", "nonConcurrent") {
         FROM changelog("table" = "test_changelog_multi_rollup_sc")
         ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
     """
+
+    // 3. Direct DDL against internal changelog index must be rejected (both historical=false and true).
+    test {
+        sql "ALTER TABLE test_changelog_multi_rollup_sc DROP COLUMN v3 FROM `changelog(test_changelog_multi_rollup_sc)`"
+        exception "Cannot alter internal changelog index"
+    }
+    test {
+        sql "ALTER TABLE test_changelog_multi_rollup_sc ADD COLUMN v9 INT TO `changelog(test_changelog_multi_rollup_sc)`"
+        exception "Cannot alter internal changelog index"
+    }
+
+    sql "DROP TABLE IF EXISTS test_changelog_reject_direct_no_hist FORCE"
+    sql """
+        CREATE TABLE test_changelog_reject_direct_no_hist (
+            k1 INT,
+            v1 INT,
+            v2 VARCHAR(32)
+        )
+        UNIQUE KEY(k1)
+        DISTRIBUTED BY HASH(k1) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "true",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "false"
+        )
+    """
+    test {
+        sql "ALTER TABLE test_changelog_reject_direct_no_hist DROP COLUMN v2 FROM `changelog(test_changelog_reject_direct_no_hist)`"
+        exception "Cannot alter internal changelog index"
+    }
+    sql "INSERT INTO test_changelog_reject_direct_no_hist VALUES (1, 10, 'ok')"
+    sql "sync"
+    order_qt_no_hist_after_rejected_ddl "SELECT k1, v1, v2 FROM test_changelog_reject_direct_no_hist"
+
+    // 4. Case-insensitive duplicate ADD COLUMN across rollups (single & batch) and secondary index preservation.
+    sql "DROP TABLE IF EXISTS test_changelog_rollup_idx_case FORCE"
+    sql """
+        CREATE TABLE test_changelog_rollup_idx_case (
+            k1 INT,
+            k2 INT,
+            k3 INT,
+            v1 INT,
+            v2 VARCHAR(32),
+            INDEX idx_v2 (v2) USING INVERTED
+        )
+        UNIQUE KEY(k1, k2, k3)
+        DISTRIBUTED BY HASH(k1) BUCKETS 1
+        ROLLUP (
+            r1(k2, k1, k3, v1, v2),
+            r2(k3, k1, k2, v1, v2)
+        )
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "true",
+            "disable_auto_compaction" = "true",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "true"
+        )
+    """
+    sql "ALTER TABLE test_changelog_rollup_idx_case DROP COLUMN v2 FROM r1, DROP COLUMN v2 FROM r2"
+    qt_show_index_after_rollup_drop "SHOW INDEX FROM test_changelog_rollup_idx_case"
+
+    sql "ALTER TABLE test_changelog_rollup_idx_case ADD COLUMN v_case INT TO r1, ADD COLUMN V_CASE INT TO r2"
+    sql "ALTER TABLE test_changelog_rollup_idx_case ADD COLUMN (v_batch INT, v_b1 INT) TO r1, ADD COLUMN (V_BATCH INT, v_b2 INT) TO r2"
+    sql "INSERT INTO test_changelog_rollup_idx_case VALUES (1, 10, 100, 1000, 'abc', 11, 22, 33, 44)"
+    sql "UPDATE test_changelog_rollup_idx_case SET v2 = 'xyz', v_case = 12 WHERE k1 = 1 AND k2 = 10 AND k3 = 100"
+    sql "sync"
+    qt_changelog_idx_case_tvf """
+        SELECT __DORIS_CHANGELOG_OP__ AS op,
+               k1, k2, k3, v1, v2, v_case, v_batch, v_b1, v_b2,
+               __DORIS_CHANGELOG_BEFORE_v2__, __DORIS_CHANGELOG_BEFORE_v_case__
+        FROM changelog("table" = "test_changelog_rollup_idx_case")
+        ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
+    """
 }
