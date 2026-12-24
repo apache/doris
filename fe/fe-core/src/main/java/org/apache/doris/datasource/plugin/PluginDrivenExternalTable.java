@@ -489,10 +489,9 @@ public class PluginDrivenExternalTable extends ExternalTable {
     }
 
     /**
-     * Path keys a connector can identify before scan translation. A partition source column
-     * (for example, the input to a bucket transform) can still be a regular file column.
+     * Projected columns that a lazy TopN should keep in the scan for this table reference.
      */
-    public Optional<Set<String>> getKnownPathPartitionKeys(Optional<MvccSnapshot> snapshot) {
+    public Optional<Set<String>> getTopnEarlyReadColumns(Optional<MvccSnapshot> snapshot) {
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
         ConnectorSession session = pluginCatalog.buildConnectorSession();
@@ -504,7 +503,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
                     ConnectorScanPlanProvider provider = withPluginContextClassLoader(connector,
                             () -> connector.getScanPlanProvider(handle));
                     return read.execute(() -> withPluginContextClassLoader(provider,
-                            () -> provider.getPathPartitionKeys(session, handle)));
+                            () -> provider.getTopnEarlyReadColumns(session, handle)));
                 })
                 .map(keys -> keys.stream()
                         .map(key -> metadata.fromRemoteColumnName(session, db.getRemoteName(), getRemoteName(), key))

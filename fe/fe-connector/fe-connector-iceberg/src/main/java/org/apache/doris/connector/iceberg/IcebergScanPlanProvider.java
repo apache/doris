@@ -434,6 +434,29 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     @Override
+    public Optional<List<String>> getTopnEarlyReadColumns(ConnectorSession session, ConnectorTableHandle handle) {
+        IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
+        if (iceHandle.isSystemTable()) {
+            return Optional.of(Collections.emptyList());
+        }
+        Table table = resolveTable(session, iceHandle);
+        Schema schema = pinnedSchema(table, iceHandle);
+        List<String> columns = IcebergPartitionUtils.getIdentityPartitionColumns(table, schema);
+        // The split supplies the path. The reader already decodes equality keys to remove deleted rows.
+        columns.add(ICEBERG_FILE_PATH_COL);
+        if (!iceHandle.isResolvedEmptySnapshot()) {
+            TableScan scan = buildScan(table, iceHandle, Optional.empty(), session);
+            for (int fieldId : cachedApplicableEqualityDeleteFieldIds(table, scan, session, iceHandle)) {
+                String name = IcebergPartitionUtils.topLevelSourceColumnName(schema, fieldId);
+                if (name != null) {
+                    columns.add(name);
+                }
+            }
+        }
+        return Optional.of(columns);
+    }
+
+    @Override
     public boolean supportsFileCache() {
         // iceberg data files are read by BE's native parquet/orc/avro readers, so the BE file cache applies.
         return true;
@@ -2616,12 +2639,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         if (!systemTable) {
             scanSchema = pinnedSchema(table, iceHandle);
             exactScan = buildScan(table, iceHandle, filter, session);
-            try {
-                applicableEqualityDeleteFieldIds = cachedApplicableEqualityDeleteFieldIds(
-                        table, exactScan, session, iceHandle);
-            } catch (RuntimeException e) {
-                throw IcebergExceptionUtils.wrapMetadataReadFailure(iceHandle, e);
-            }
+            applicableEqualityDeleteFieldIds = cachedApplicableEqualityDeleteFieldIds(
+                    table, exactScan, session, iceHandle);
             hasApplicableEqualityDeletes = !applicableEqualityDeleteFieldIds.isEmpty();
             Optional<Map<Integer, List<String>>> nameMapping = IcebergSchemaUtils.extractNameMapping(table);
             if (requiresCurrentScanSemantics(
@@ -2869,6 +2888,15 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private Set<Integer> cachedApplicableEqualityDeleteFieldIds(Table table, TableScan scan,
+            ConnectorSession session, IcebergTableHandle readHandle) {
+        try {
+            return loadEqualityDeleteFieldIds(table, scan, session, readHandle);
+        } catch (RuntimeException e) {
+            throw IcebergExceptionUtils.wrapMetadataReadFailure(readHandle, e);
+        }
+    }
+
+    private Set<Integer> loadEqualityDeleteFieldIds(Table table, TableScan scan,
             ConnectorSession session, IcebergTableHandle readHandle) {
         Snapshot snapshot = scan.snapshot();
         if (snapshot == null || "0".equals(snapshot.summary().get(TOTAL_EQUALITY_DELETES))) {

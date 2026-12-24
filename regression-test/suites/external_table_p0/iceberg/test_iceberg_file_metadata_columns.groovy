@@ -166,7 +166,7 @@ suite("test_iceberg_file_metadata_columns", "p0,external,iceberg,external_docker
 
         // Compare against an eager scan: file paths depend on the writer, and metadata slots
         // pruned from phase one must still be synthesized during the row-id fetch.
-        for (String projection : ["upper(payload)", "`_pos` + 1", "`_file`", "`_pos`", "`_file`, `_pos`",
+        for (String projection : ["upper(payload)", "`_pos` + 1", "`_pos`", "`_file`, `_pos`",
                                   "id, payload, `_file`, `_pos`"]) {
             String query = "select ${projection} from ${tableName} order by id limit 3"
             sql "set topn_lazy_materialization_threshold = -1"
@@ -177,6 +177,21 @@ suite("test_iceberg_file_metadata_columns", "p0,external,iceberg,external_docker
                 contains "VMaterializeNode"
             }
             assertEquals(eagerRows, sql(query))
+        }
+
+        // The scan already has the file path. Only a physical payload warrants a second read.
+        for (String projection : ["`_file`", "upper(`_file`)"]) {
+            String query = "id, ${projection} from ${tableName} order by id limit 3"
+            explain {
+                sql "select ${query}"
+                notContains("VMaterializeNode")
+            }
+            assertEquals(sql("select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${query}"),
+                    sql("select ${query}"))
+        }
+        explain {
+            sql "select id, upper(`_file`), upper(payload) from ${tableName} order by id limit 3"
+            contains("column_descs_lists[[`payload` text NULL]]")
         }
 
         explain {

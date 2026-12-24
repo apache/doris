@@ -279,6 +279,25 @@ public class AppendEvolutionEqualityDelete {
             where category = 'A' order by id
         """
 
+        // Before the delete, id is a regular file column. Afterwards the reader needs it to delete id=2.
+        sql "set topn_lazy_materialization_threshold=10"
+        explain {
+            sql "select id + 1 from ${tableName} for version as of ${baseSnapshot} order by code limit 3"
+            contains("column_descs_lists[[`id` int NULL]]")
+        }
+        String deleted = "from ${tableName} for version as of ${firstDeleteSnapshot}"
+        explain {
+            sql "select id + 1 ${deleted} order by code limit 3"
+            notContains("VMaterializeNode")
+        }
+        String mixed = "id + 1, upper(code) ${deleted} order by event_time limit 3"
+        explain {
+            sql "select ${mixed}"
+            contains("column_descs_lists[[`code` text NULL]]")
+        }
+        assertEquals(sql("select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${mixed}"),
+                sql("select ${mixed}"))
+
         // Scenario PE-EQ07: both scanner implementations apply the same equality deletes.
         sql """set enable_file_scanner_v2=true"""
         qt_scanner_v2 """

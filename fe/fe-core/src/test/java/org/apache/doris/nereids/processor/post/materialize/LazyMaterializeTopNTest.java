@@ -50,7 +50,7 @@ public class LazyMaterializeTopNTest {
     public void testFileScanKeepsOnlySplitSuppliedPartitionKeys() {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.supportsTopNLazyMaterialize()).thenReturn(true);
-        Mockito.when(table.getKnownPathPartitionKeys(Optional.empty()))
+        Mockito.when(table.getTopnEarlyReadColumns(Optional.empty()))
                 .thenReturn(Optional.of(ImmutableSet.of("file_id")));
         PhysicalFileScan scan = Mockito.mock(PhysicalFileScan.class);
         Mockito.when(scan.getTable()).thenReturn(table);
@@ -65,7 +65,7 @@ public class LazyMaterializeTopNTest {
 
         Assertions.assertEquals(ImmutableSet.of(fileId), required);
 
-        Mockito.when(table.getKnownPathPartitionKeys(Optional.empty())).thenReturn(Optional.empty());
+        Mockito.when(table.getTopnEarlyReadColumns(Optional.empty())).thenReturn(Optional.empty());
         required.clear();
         LazyMaterializeTopN.collectProjectAndScanInputs(scan, required);
         Assertions.assertEquals(ImmutableSet.of(fileId, payload), required);

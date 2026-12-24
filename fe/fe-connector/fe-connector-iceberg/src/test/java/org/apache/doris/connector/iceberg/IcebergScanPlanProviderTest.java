@@ -2509,6 +2509,33 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
+    public void topnKeepsOnlyTheSelectedSnapshotsEqualityKeysAndFilePathEarly() {
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "payload", Types.StringType.get()));
+        Table table = createTable("topn_eq", schema, PartitionSpec.unpartitioned(),
+                Collections.singletonMap(TableProperties.FORMAT_VERSION, "2"));
+        table.newAppend().appendFile(dataFile(table.spec(),
+                "s3://b/db/topn_eq/f1.parquet", 1024, null, null)).commit();
+        long base = table.currentSnapshot().snapshotId();
+        int schemaId = table.schema().schemaId();
+        table.newRowDelta().addDeletes(equalityDeleteFile(
+                "s3://b/db/topn_eq/eq.parquet", FileFormat.PARQUET, 1)).commit();
+        long deleted = table.currentSnapshot().snapshotId();
+        table.updateSchema().renameColumn("id", "renamed").commit();
+
+        IcebergScanPlanProvider provider = providerOver(table);
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "topn_eq");
+        Assertions.assertEquals(Optional.of(List.of("_file")),
+                provider.getTopnEarlyReadColumns(null, handle.withSnapshot(base, null, schemaId)));
+        Assertions.assertEquals(Optional.of(List.of("_file", "id")),
+                provider.getTopnEarlyReadColumns(null, handle.withSnapshot(deleted, null, schemaId)));
+        Assertions.assertEquals(Optional.of(List.of("_file", "renamed")),
+                provider.getTopnEarlyReadColumns(null, handle));
+        Assertions.assertEquals(Optional.of(Collections.emptyList()), provider.getPathPartitionKeys(null, handle));
+    }
+
+    @Test
     public void getScanNodePropertiesCachesEqualityDeleteFieldIdsWithManifestCacheDisabled() {
         Schema schema = new Schema(
                 Types.NestedField.required(1, "id", Types.IntegerType.get()),

@@ -220,6 +220,15 @@ public interface ConnectorScanPlanProvider {
     }
 
     /**
+     * Remote column names to keep in the first scan when projected under a lazy TopN. Fetching these
+     * values by row ID saves no file read. Unlike {@link #getMustReadColumns}, this never adds columns
+     * to a query. The default keeps split keys early. Return an empty optional if the keys are unknown.
+     */
+    default Optional<List<String>> getTopnEarlyReadColumns(ConnectorSession session, ConnectorTableHandle handle) {
+        return getPathPartitionKeys(session, handle);
+    }
+
+    /**
      * Plans the scan described by {@code request}, returning the ranges that cover the requested data.
      *
      * <p>This is the one method a scanning connector must implement. Everything the engine can tell it about
