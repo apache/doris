@@ -48,6 +48,12 @@ file(GLOB_RECURSE UT_FILES CONFIGURE_DEPENDS
 set(PHDR_CACHE_TEST_DSO_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/common/phdr_cache_test_dso.cpp)
 list(REMOVE_ITEM UT_FILES ${PHDR_CACHE_TEST_DSO_SOURCE})
 
+# The parallel runner copies test/util into each worker's DORIS_HOME.
+set(CDC_SIGNAL_HELPER_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cdc_signal_helper.cpp)
+list(REMOVE_ITEM UT_FILES ${CDC_SIGNAL_HELPER_SOURCE})
+add_executable(cdc_signal_helper ${CDC_SIGNAL_HELPER_SOURCE})
+set_target_properties(cdc_signal_helper PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${BUILD_DIR}/test/util")
+
 option(ENABLE_BE_UT_UNITY "Enable small directory-local unity batches for doris_be_test" ON)
 include(unity.cmake)
 
@@ -138,6 +144,7 @@ include_directories(
 add_subdirectory(storage/index/ann)
 
 add_executable(doris_be_test ${UT_FILES})
+add_dependencies(doris_be_test cdc_signal_helper)
 set_target_properties(doris_be_test PROPERTIES
     UNITY_BUILD "${ENABLE_BE_UT_UNITY}"
     UNITY_BUILD_MODE GROUP
