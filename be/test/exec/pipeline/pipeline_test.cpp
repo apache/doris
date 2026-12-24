@@ -352,8 +352,9 @@ TEST_F(PipelineTest, HAPPY_PATH) {
     EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->_wait_to_start(), true);
     _query_ctx->get_execution_dependency()->set_ready();
     // Task is ready and be push into runnable task queue.
-    EXPECT_EQ(((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0) != nullptr,
-              true);
+    EXPECT_EQ(
+            ((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0).task != nullptr,
+            true);
     EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->_wait_to_start(), false);
 
     bool eos = false;
@@ -375,8 +376,9 @@ TEST_F(PipelineTest, HAPPY_PATH) {
     EXPECT_EQ(block.columns(), 0);
 
     // Task is ready since a new block reached.
-    EXPECT_EQ(((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0) != nullptr,
-              true);
+    EXPECT_EQ(
+            ((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0).task != nullptr,
+            true);
     EXPECT_EQ(std::all_of(read_deps.cbegin(), read_deps.cend(),
                           [](const auto& dep) { return dep->ready(); }),
               true);
@@ -404,8 +406,9 @@ TEST_F(PipelineTest, HAPPY_PATH) {
     EXPECT_EQ(block.columns(), 0);
 
     // Task is ready since a new block reached.
-    EXPECT_EQ(((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0) != nullptr,
-              true);
+    EXPECT_EQ(
+            ((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0).task != nullptr,
+            true);
     EXPECT_EQ(std::all_of(read_deps.cbegin(), read_deps.cend(),
                           [](const auto& dep) { return dep->ready(); }),
               true);
@@ -474,8 +477,9 @@ TEST_F(PipelineTest, HAPPY_PATH) {
 
     // Upstream task finished.
     local_state.stream_recvr->_sender_queues[0]->decrement_senders(0);
-    EXPECT_EQ(((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0) != nullptr,
-              true);
+    EXPECT_EQ(
+            ((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0).task != nullptr,
+            true);
     {
         // Blocked by exchange read dependency due to no data reached.
         EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->execute(&eos), Status::OK());
@@ -1061,8 +1065,9 @@ TEST_F(PipelineTest, PLAN_HASH_JOIN) {
         for (size_t i = 0; i < _pipelines.size(); i++) {
             for (int j = 0; j < parallelism; j++) {
                 // Task is ready and be push into runnable task queue.
-                EXPECT_EQ(((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0) !=
-                                  nullptr,
+                EXPECT_EQ(((MockTaskScheduler*)_query_ctx->_task_scheduler)
+                                          ->_task_queue->take(0)
+                                          .task != nullptr,
                           true);
             }
         }
@@ -1125,11 +1130,13 @@ TEST_F(PipelineTest, PLAN_HASH_JOIN) {
         // Pipeline 0 is blocked by hash join dependency and is still waiting for upstream tasks done.
         for (int j = 0; j < parallelism; j++) {
             // Task is ready and be push into runnable task queue.
-            EXPECT_EQ(((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0) !=
-                              nullptr,
-                      true);
+            EXPECT_EQ(
+                    ((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0).task !=
+                            nullptr,
+                    true);
         }
-        EXPECT_EQ(((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0), nullptr);
+        EXPECT_EQ(((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0).task,
+                  nullptr);
         for (int j = 0; j < parallelism; j++) {
             EXPECT_EQ(_pipeline_tasks[1][j]->_is_blocked(), false);
         }

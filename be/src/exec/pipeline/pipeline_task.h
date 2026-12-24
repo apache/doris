@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -139,15 +140,10 @@ public:
     // inside execute() on the worker thread because operator state is not thread-safe.
     void unblock_all_dependencies(std::optional<PipelineId> downstream_pipeline = std::nullopt);
 
-    // 1 used for update priority queue
-    // note(wb) an ugly implementation, need refactor later
-    // 1.1 pipeline task
-    void inc_runtime_ns(uint64_t delta_time) { this->_runtime += delta_time; }
-    uint64_t get_runtime_ns() const { return this->_runtime; }
-
-    // 1.2 priority queue's queue level
-    void update_queue_level(int queue_level) { this->_queue_level = queue_level; }
-    int get_queue_level() const { return this->_queue_level; }
+    void inc_runtime_ns(uint64_t delta_time) {
+        _runtime.fetch_add(delta_time, std::memory_order_relaxed);
+    }
+    uint64_t get_runtime_ns() const { return _runtime.load(std::memory_order_relaxed); }
 
     void put_in_runnable_queue() {
         _schedule_time++;
@@ -229,15 +225,8 @@ private:
 
     std::weak_ptr<PipelineFragmentContext> _fragment_context;
 
-    // used for priority queue
-    // it may be visited by different thread but there is no race condition
-    // so no need to add lock
-    uint64_t _runtime = 0;
-    // it's visited in one thread, so no need to thread synchronization
-    // 1 get task, (set _queue_level/_core_id)
-    // 2 exe task
-    // 3 update task statistics(update _queue_level/_core_id)
-    int _queue_level = 0;
+    // A dependency can requeue this task while the current worker accounts for its runtime.
+    std::atomic<uint64_t> _runtime = 0;
 
     RuntimeProfile* _parent_profile = nullptr;
     std::unique_ptr<RuntimeProfile> _task_profile;
