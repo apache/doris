@@ -25,6 +25,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.URI
+import java.net.UnknownHostException
 
 import static java.util.concurrent.TimeUnit.SECONDS
 
@@ -72,7 +73,12 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
             InetAddress externalAddress = InetAddress.getByName(externalEnvIp)
             boolean local = !externalAddress.isLoopbackAddress() && !externalAddress.isAnyLocalAddress()
                     && NetworkInterface.getByInetAddress(externalAddress) != null
-            certificateHost = local ? externalAddress.hostAddress : InetAddress.localHost.hostAddress
+            try {
+                certificateHost = local ? externalAddress.hostAddress : InetAddress.localHost.hostAddress
+            } catch (UnknownHostException ignored) {
+                log.warn("Cannot resolve runner hostname, using 127.0.0.1. Set httpTvfHost for a remote FE.")
+                certificateHost = "127.0.0.1"
+            }
         }
         HttpHandler caHandler = { HttpExchange exchange ->
             try {
