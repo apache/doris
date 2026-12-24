@@ -139,33 +139,39 @@ suite("condition_cache_eligibility") {
         JOIN [broadcast] condition_cache_rf_build b
         ON CAST(CAST(p.s AS TIME) AS DATETIME) = b.d
     """
-    explain {
-        sql rfQuery
-        // TIME to DATETIME uses the query date, so the cast must not become a scan predicate.
-        contains "CAST(CAST"
-        notContains "runtime filters"
+    // The original join has no storage predicate. Add an independent predicate to exercise the cache.
+    def filteredRfQuery = rfQuery + " WHERE p.k % 2 = 0"
+    for (String query : [rfQuery, filteredRfQuery]) {
+        explain {
+            sql query
+            // TIME to DATETIME uses the query date, so the cast must not become a scan predicate.
+            contains "CAST(CAST"
+            notContains "runtime filters"
+        }
     }
     checkNoCacheLookup(rfQuery, { query -> order_qt_volatile_rf_first query })
     checkNoCacheLookup(rfQuery, { query -> order_qt_volatile_rf_second query })
 
-    sql "set enable_profile = false"
-    def token = UUID.randomUUID().toString()
-    def deterministic = """
-        SELECT '${token}', count(*) FROM condition_cache_eligibility WHERE k % 10000 = 0
-    """
-    // Execute the same SQL twice so both scans have the same digest; omit the profile token from output.
-    quickRunTest("deterministic_first", deterministic, true, { row -> [row[1]] })
-    // Only the second execution records a profile, so the token cannot select the warm-up query.
-    sql "set enable_profile = true"
-    sql "set profile_level = 2"
-    quickRunTest("deterministic_second", deterministic, true, { row -> [row[1]] })
-    def profile = profileAction.getProfileBySql(token, ["ConditionCacheLookup", "ConditionCacheHit"])
-    def lookups = (profile =~ /ConditionCacheLookup: (\d+)/)
-    assertTrue(lookups.findAll().any { (it[1] as long) > 0 },
-            "Second deterministic scan did not look up condition cache: ${profile}")
-    def hits = (profile =~ /ConditionCacheHit: (\d+)/)
-    assertTrue(hits.findAll().any { (it[1] as long) > 0 },
-            "Second deterministic scan did not hit condition cache: ${profile}")
+    def checkCacheHit = { String tag, String query ->
+        // Use identical SQL for both runs and only profile the second one.
+        def token = UUID.randomUUID().toString()
+        def markedQuery = "/* ${token} */ ${query}"
+        sql "set enable_profile = false"
+        quickRunTest("${tag}_first", markedQuery, true)
+        sql "set enable_profile = true"
+        sql "set profile_level = 2"
+        quickRunTest("${tag}_second", markedQuery, true)
+        def profile = profileAction.getProfileBySql(token, ["ConditionCacheLookup", "ConditionCacheHit"])
+        for (String counter : ["ConditionCacheLookup", "ConditionCacheHit"]) {
+            def values = (profile =~ /${counter}: (\d+)/)
+            assertTrue(values.findAll().any { (it[1] as long) > 0 },
+                    "Expected positive ${counter} for ${query}\n${profile}")
+        }
+    }
+    checkCacheHit("filtered_rf", filteredRfQuery)
+    checkCacheHit("deterministic", """
+        SELECT count(*) FROM condition_cache_eligibility WHERE k % 10000 = 0
+    """)
 
     order_qt_null_expressions """
         SELECT count(*) FROM condition_cache_eligibility
