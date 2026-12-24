@@ -19,6 +19,8 @@ package org.apache.doris.connector.spi;
 
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
@@ -43,9 +45,11 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.TreeSet;
 
@@ -95,8 +99,24 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 50 adds the saved database to stored view definitions.
-        Assertions.assertEquals("50.0", version.getProperty("api.version"));
+        // Major 54 adds snapshot-scoped optimizer estimates.
+        Assertions.assertEquals("54.0", version.getProperty("api.version"));
+    }
+
+    @Test
+    public void snapshotStatisticsKeepPublicConstructionAndFieldIdLookup() throws ReflectiveOperationException {
+        Class<ConnectorSnapshotStatistics> type = ConnectorSnapshotStatistics.class;
+        type.getConstructor(long.class, Map.class);
+        ColumnNdv.class.getConstructor(long.class, long.class);
+        Field empty = type.getField("EMPTY");
+        Assertions.assertEquals(type, empty.getType());
+        Assertions.assertTrue(Modifier.isStatic(empty.getModifiers()) && Modifier.isFinal(empty.getModifiers()));
+        Assertions.assertEquals(new ConnectorSnapshotStatistics(-1, Map.of()), empty.get(null));
+
+        // Erased signatures cannot detect a change from stable integer field IDs to names.
+        ParameterizedType map = (ParameterizedType) type.getMethod("columnNdvs").getGenericReturnType();
+        Assertions.assertEquals(Map.class, map.getRawType());
+        Assertions.assertArrayEquals(new Class<?>[] {Integer.class, ColumnNdv.class}, map.getActualTypeArguments());
     }
 
     @Test
@@ -129,6 +149,9 @@ public class ConnectorPluginSurfaceTest {
             ConnectorStatementScope.class,
             ConnectorStatementScopes.class,
             Connector.class,
+            SiblingConnector.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.Builder.class,
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
             ConnectorViewOps.class,
@@ -136,9 +159,13 @@ public class ConnectorPluginSurfaceTest {
             ConnectorViewMetadata.class,
             ConnectorViewMetadata.Representation.class,
             ConnectorViewMetadata.Version.class,
+            ConnectorViewDialectChange.class,
             ConnectorType.class,
             ConnectorTableSchema.class,
+            ConnectorTableSchema.Delegation.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
+            ConnectorSnapshotStatistics.class,
+            ColumnNdv.class,
             org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.Builder.class,
             ConnectorScanPlanProvider.class,
@@ -164,6 +191,7 @@ public class ConnectorPluginSurfaceTest {
                     ConnectorSearchFunction.class, ConnectorSearchLazyMaterialization.class,
                     ConnectorSearchFilter.Placement.class,
                     ConnectorViewMetadata.Kind.class,
+                    ConnectorViewDialectChange.Operation.class,
                     org.apache.doris.connector.spi.write.ConnectorRowChangeStyle.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.Mode.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.WriterAssignment.class);

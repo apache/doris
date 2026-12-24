@@ -65,10 +65,8 @@ public enum ConnectorCapability {
      * of the single partition-name column used by connectors that only implement
      * {@code listPartitionNames}.</p>
      *
-     * <p><b>Scope: catalog-wide only.</b> Two call sites must return the SAME answer — one decides how many
-     * columns each result row carries, the other how many column headers to declare — and the header path
-     * has no resolved table in hand. A per-table answer risks a row width that disagrees with its header,
-     * which is a visibly wrong result rather than a missed optimization.</p>
+     * <p><b>Scope: table or catalog.</b> SHOW PARTITIONS resolves this once against the target table
+     * and uses that same decision for both rows and column headers.</p>
      */
     SUPPORTS_PARTITION_STATS,
     /**
@@ -111,9 +109,9 @@ public enum ConnectorCapability {
      * <b>including credentials</b> (e.g. JDBC, ES) must NOT declare it, or SHOW CREATE TABLE would leak
      * the connection password — the security control the legacy engine-name gate provided.</p>
      *
-     * <p><b>Scope: catalog-wide only.</b> Nothing needs the refinement — property safety is a property of the
-     * connector, not of one of its tables — and since this doubles as the credential-leak guard, moving it to
-     * table scope would put a security decision behind a per-table value. Widening it needs its own review.</p>
+     * <p><b>Scope: catalog, or table for delegated CREATE TABLE engines.</b> A gateway may inherit
+     * this only from a plugin that declares its properties safe, never from remote table properties.
+     * Database properties always require the catalog-wide declaration.</p>
      */
     SUPPORTS_SHOW_CREATE_DDL,
     /**
@@ -377,5 +375,20 @@ public enum ConnectorCapability {
      * <p><b>Scope: catalog-wide only.</b> It follows the catalog's configuration (Iceberg declares it for
      * {@code iceberg.view.dialect-mode=true}), and the engine needs the answer before it reads any view.</p>
      */
-    SUPPORTS_VIEW_METADATA
+    SUPPORTS_VIEW_METADATA,
+    /**
+     * Indicates the connector serves {@code ALTER VIEW ... ADD DIALECT} and {@code ALTER VIEW ... MODIFY DIALECT}
+     * through {@link ConnectorViewOps#alterViewDialect}: it writes one dialect's SQL into a new version of a view and
+     * commits that version only if the view is still at the version the engine validated the SQL against. The engine
+     * rejects the statement up front for any catalog that does not declare it, before it analyzes the query. Declaring
+     * it says the catalog's commit compares the whole view version, not only the view's identity, so that it does not
+     * overwrite a version another engine committed meanwhile; where the catalog's configuration cannot make that
+     * comparison atomic, {@link ConnectorViewOps#alterViewDialect} refuses the write. Only meaningful together with
+     * {@link #SUPPORTS_VIEW_METADATA}, whose snapshot names the version the engine validates against.
+     *
+     * <p><b>Scope: catalog-wide only.</b> It follows the catalog's configuration (Iceberg declares it for an HMS
+     * catalog with {@code iceberg.view.dialect-mode=true}), and the engine needs the answer before it reads the
+     * view.</p>
+     */
+    SUPPORTS_VIEW_DIALECT_WRITE
 }

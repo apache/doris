@@ -86,6 +86,7 @@ import org.apache.doris.datasource.split.PluginDrivenSplit;
 import org.apache.doris.datasource.split.SplitAssignment;
 import org.apache.doris.datasource.split.SplitProducer;
 import org.apache.doris.datasource.split.SplitTaskCleanup;
+import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
@@ -97,6 +98,7 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.rpc.FileScanEncryption;
 import org.apache.doris.spi.Split;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TBlobReadResource;
 import org.apache.doris.thrift.TColumnCategory;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TFileAttributes;
@@ -105,6 +107,7 @@ import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileTextScanRangeParams;
 import org.apache.doris.thrift.TPushAggOp;
+import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 import org.apache.doris.thrift.TUnit;
 import org.apache.doris.thrift.TVectorSearchParams;
@@ -216,6 +219,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     // Memoized resolveScanProvider() result, keyed on currentHandle identity. See resolveScanProvider().
     // Volatile so the concurrent partition-batch appendBatch threads read a self-consistent (handle, provider).
     private volatile ResolvedScanProvider resolvedScanProvider;
+
+    // Publish frozen IDs to lazy split-dispatch threads, including ranges queued before planning.
+    private volatile Map<String, TBlobReadResource> blobReadResources = Collections.emptyMap();
 
     // This node's per-statement ConnectorMetadata. The funnel already memoizes it in the statement scope
     // (keyed by catalogId); cached here as well so the per-method resolvers don't re-hit the scope map.
@@ -2707,6 +2713,36 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     }
 
     @Override
+    public void prepareBlobReadResources() {
+        if (!params.isSetBlobReadResources() || params.getBlobReadResources().isEmpty()) {
+            return;
+        }
+        blobReadResources = Collections.unmodifiableMap(new HashMap<>(params.getBlobReadResources()));
+        bindBlobReadResources(scanRangeLocations);
+    }
+
+    @Override
+    public void bindBlobReadResources(List<TScanRangeLocations> ranges) {
+        Map<String, TBlobReadResource> resources = blobReadResources;
+        if (resources.isEmpty() || ranges.isEmpty()) {
+            return;
+        }
+        ConnectorScanPlanProvider scanProvider = resolveScanProvider();
+        onPluginClassLoader(scanProvider, () -> {
+            for (TScanRangeLocations locations : ranges) {
+                // Batch-mode initial dispatch carries a split-source ID, not physical file ranges.
+                if (locations.getScanRange().getExtScanRange().getFileScanRange().isSetRanges()) {
+                    for (TFileRangeDesc range : locations.getScanRange().getExtScanRange()
+                            .getFileScanRange().getRanges()) {
+                        scanProvider.bindBlobReadResources(range, resources);
+                    }
+                }
+            }
+            return null;
+        });
+    }
+
+    @Override
     protected void setScanParams(TFileRangeDesc rangeDesc, Split split) {
         if (!(split instanceof PluginDrivenSplit)) {
             return;
@@ -2761,9 +2797,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     @Override
     protected void prepareScanRangeParams(Map<String, String> locationProperties) throws UserException {
         TFileFormatType format = getFileFormatType();
+        // A protected scan can read an HDFS delete file for an S3 data range. Publish both
+        // transports before any range is emitted, even if no data range uses HDFS.
         if (format == TFileFormatType.FORMAT_PARQUET || format == TFileFormatType.FORMAT_ORC
                 || format == TFileFormatType.FORMAT_AVRO || format == TFileFormatType.FORMAT_TEXT
-                || format == TFileFormatType.FORMAT_JSON || Util.isCsvFormat(format)) {
+                || format == TFileFormatType.FORMAT_JSON || Util.isCsvFormat(format)
+                || FileScanEncryption.isProtectedFormat(format)) {
             prepareNativeFileSystemParams(locationProperties);
         }
         ConnectorScanPlanProvider scanProvider = resolveScanProvider();
@@ -2785,6 +2824,24 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 return null;
             });
         }
+        if (format == TFileFormatType.FORMAT_PARQUET && params.isSetProperties()) {
+            setNativeS3CacheKey(params.getProperties());
+        }
+    }
+
+    private static void setNativeS3CacheKey(Map<String, String> properties) {
+        if (properties.getOrDefault("AWS_ENDPOINT", "").isEmpty()) {
+            return;
+        }
+        // Native readers get a flat map, separate from Hadoop's per-scheme configuration.
+        // Fingerprint the final S3 settings after credential overrides, excluding scan metadata.
+        Map<String, String> storage = new HashMap<>();
+        properties.forEach((key, value) -> {
+            if (key.startsWith("AWS_") || key.equals("provider") || key.equals("use_path_style")) {
+                storage.put(key, value);
+            }
+        });
+        properties.put(FsCacheKeys.FS_CACHE_KEY_PROPERTY, FsCacheKeys.fingerprintOf("s3", storage));
     }
 
     /**
@@ -3011,7 +3068,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         // recovers from the drop by its own means (iceberg's pinned-schema dict rebuild) keeps the
         // unchanged silent-skip path; synthetic slots absent from the pinned schema are still skipped.
         Set<String> pinnedNames = Collections.emptySet();
-        if (pinnedSchema != null && metadata.supportsColumnHandleSnapshotPin(connectorSession)) {
+        if (pinnedSchema != null && metadata.supportsColumnHandleSnapshotPin(connectorSession, currentHandle)) {
             pinnedNames = pinnedSchema.getSchema().stream()
                     .map(Column::getName).collect(Collectors.toSet());
         }
@@ -3103,7 +3160,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * Builds the remaining filter expression from unconsumed conjuncts.
      * If no conjuncts remain, returns {@link Optional#empty()}.
      * Filters out CAST-containing predicates when the connector does not support CAST pushdown, and
-     * TIMESTAMPTZ, UUID value casts and complex-kind casts ({@link #containsComplexKindCast}) for every connector.
+     * TIMESTAMPTZ, UUID value, complex-kind and column-to-string casts for every connector.
      */
     private Optional<ConnectorExpression> buildRemainingFilter() {
         if (conjuncts == null || conjuncts.isEmpty()) {
@@ -3112,15 +3169,15 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         List<Expr> pushableConjuncts = new ArrayList<>();
         filteredToOriginalIndex = new ArrayList<>();
-        boolean supportsCast = metadata().supportsCastPredicatePushdown(connectorSession);
+        boolean supportsCast = metadata().supportsCastPredicatePushdown(connectorSession, currentHandle);
         for (int i = 0; i < conjuncts.size(); i++) {
             Expr conjunct = conjuncts.get(i);
             // The neutral converter strips CASTs. Instant casts can depend on the Doris session
-            // timezone, and a cast into or out of a complex type changes the shape of the value, so in
-            // both cases the predicate and its LIMIT must stay local before type information is lost.
+            // timezone, complex casts can change the value's shape, and a column cast to a string
+            // can change its ordering. Keep the predicate and its LIMIT local in these cases.
             if ((!supportsCast && containsCastExpr(conjunct)) || containsTimestampTzCast(conjunct)
                     || containsComplexKindCast(conjunct) || containsUuidValueCast(conjunct)
-                    || containsUuidCase(conjunct)) {
+                    || containsUuidCase(conjunct) || containsColumnCastToString(conjunct)) {
                 continue;
             }
             pushableConjuncts.add(conjunct);
@@ -3193,6 +3250,31 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     private static boolean changesComplexKind(Type from, Type to) {
         return from.isArrayType() != to.isArrayType() || from.isMapType() != to.isMapType()
                 || from.isStructType() != to.isStructType();
+    }
+
+    /**
+     * Whether {@code expr} casts a column to a string type through a non-string value. The converter strips
+     * every CAST in the chain, so a connector would bind the string literal to the column's own type and
+     * prune on that order instead: {@code CAST(int_col AS VARCHAR) >= '100'}, or the nested
+     * {@code CAST(CAST(int_col AS BIGINT) AS VARCHAR) >= '100'}, becomes {@code int_col >= 100}, which skips
+     * a file holding only {@code 15} although {@code '15' >= '100'}. A cast of a constant, or a chain of
+     * string casts over a string column, compares in string order on both sides and is not matched.
+     */
+    static boolean containsColumnCastToString(Expr expr) {
+        List<Expr> casts = new ArrayList<>();
+        expr.collect(node -> node instanceof CastExpr && node.getType().isStringType()
+                && castsColumnThroughNonString(node.getChild(0)), casts);
+        return !casts.isEmpty();
+    }
+
+    /** Whether {@code expr} is a column, under zero or more CASTs, with a non-string type on the way. */
+    private static boolean castsColumnThroughNonString(Expr expr) {
+        boolean nonString = !expr.getType().isStringType();
+        while (expr instanceof CastExpr) {
+            expr = expr.getChild(0);
+            nonString |= !expr.getType().isStringType();
+        }
+        return expr instanceof SlotRef && nonString;
     }
 
     static boolean containsCastExpr(Expr expr) {

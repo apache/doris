@@ -60,21 +60,28 @@ suite("test_point_query_light_schema_change", "p0") {
         sql schemaChangeStatus
         time 600
     })
-    sql """ ALTER TABLE ${tableName} ADD COLUMN v_null INT """
+    sql """ ALTER TABLE ${tableName} ADD COLUMN (v_null INT, v_empty VARCHAR(30) NULL DEFAULT '') """
     waitForSchemaChangeDone({
         sql schemaChangeStatus
         time 600
     })
 
-    // No load since the alter: the BE's tablet schema has neither column. Both must read as
-    // their default rather than failing the query.
+    // Before the next load, the BE builds the missing columns from their slots.
     qt_added_column_default """ SELECT k, v_default FROM ${tableName} WHERE k = 1 """
     qt_added_column_null """ SELECT k, v_null FROM ${tableName} WHERE k = 1 """
     qt_added_columns_together """ SELECT k, v2, v_default, v_null FROM ${tableName} WHERE k = 2 """
 
+    // An ordinary scan also returns 0. Require the short-circuit column-store fallback.
+    def emptyDefault = "SELECT k, LENGTH(v_empty) FROM ${tableName} WHERE k = 1"
+    explain {
+        sql emptyDefault
+        contains "SHORT-CIRCUIT"
+    }
+    order_qt_added_empty_default emptyDefault
+
     // A load carries the new schema to the BE. Rows written before the alter still answer with
     // the default, now through the segment's own default iterator; the new row keeps its value.
-    sql """ INSERT INTO ${tableName} VALUES (3, 300, 3000, 3777, 42) """
+    sql """ INSERT INTO ${tableName} VALUES (3, 300, 3000, 3777, 42, 'abc') """
     qt_after_load_old_row """ SELECT k, v_default, v_null FROM ${tableName} WHERE k = 1 """
     qt_after_load_new_row """ SELECT k, v_default, v_null FROM ${tableName} WHERE k = 3 """
 
@@ -93,7 +100,7 @@ suite("test_point_query_light_schema_change", "p0") {
     })
     qt_added_complex_columns """ SELECT k, v2, v_map, v_struct, v_array FROM ${tableName} WHERE k = 3 """
 
-    sql """ INSERT INTO ${tableName} VALUES (4, 400, 4000, 4777, 44, {'x': [1, 2]}, {7, 'seven'}, [8, 9]) """
+    sql """ INSERT INTO ${tableName} VALUES (4, 400, 4000, 4777, 44, 'xyz', {'x': [1, 2]}, {7, 'seven'}, [8, 9]) """
     qt_complex_after_load_old_row """ SELECT k, v_map, v_struct, v_array FROM ${tableName} WHERE k = 1 """
     qt_complex_after_load_new_row """ SELECT k, v_map, v_struct, v_array FROM ${tableName} WHERE k = 4 """
 }

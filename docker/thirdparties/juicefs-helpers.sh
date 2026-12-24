@@ -34,7 +34,6 @@ juicefs_default_thirdparty_repository_url() {
         echo "https://${s3BucketName}.${s3Endpoint}/regression/datalake/thirdparty/juicefs"
         return 0
     fi
-    echo "https://doris-regression-hk.oss-cn-hongkong.aliyuncs.com/regression/datalake/thirdparty/juicefs"
 }
 
 juicefs_thirdparty_repository_url() {
@@ -47,7 +46,11 @@ juicefs_thirdparty_repository_url() {
 
 juicefs_repository_file_url() {
     local filename="$1"
-    echo "$(juicefs_thirdparty_repository_url)/${filename}"
+    local repository_url
+    repository_url=$(juicefs_thirdparty_repository_url)
+    if [[ -n "${repository_url}" ]]; then
+        echo "${repository_url}/${filename}"
+    fi
 }
 
 juicefs_find_hadoop_jar_by_globs() {
@@ -84,9 +87,8 @@ juicefs_hadoop_jar_download_url() {
 juicefs_hadoop_jar_download_urls() {
     local juicefs_version="$1"
     local jar_name="juicefs-hadoop-${juicefs_version}.jar"
-    printf '%s\n' \
-        "$(juicefs_repository_file_url "${jar_name}")" \
-        "$(juicefs_hadoop_jar_download_url "${juicefs_version}")"
+    juicefs_repository_file_url "${jar_name}"
+    juicefs_hadoop_jar_download_url "${juicefs_version}"
 }
 
 juicefs_cli_archive_name() {
@@ -110,9 +112,8 @@ juicefs_cli_archive_download_url() {
 
 juicefs_cli_archive_download_urls() {
     local juicefs_version="$1"
-    printf '%s\n' \
-        "$(juicefs_cli_archive_mirror_url "${juicefs_version}")" \
-        "$(juicefs_cli_archive_download_url "${juicefs_version}")"
+    juicefs_cli_archive_mirror_url "${juicefs_version}"
+    juicefs_cli_archive_download_url "${juicefs_version}"
 }
 
 juicefs_download_file() {

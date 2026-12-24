@@ -23,7 +23,7 @@ import org.apache.doris.regression.util.NodeType
 suite('test_mow_publish_clone_missing_rowset_fault_injection', 'docker') {
 
     def set_be_param = { paramName, paramValue, beIp, bePort ->
-        def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
+        def (code, out, err) = update_be_config(beIp, bePort, paramName, paramValue)
         assertTrue(out.contains("OK"))
     }
 

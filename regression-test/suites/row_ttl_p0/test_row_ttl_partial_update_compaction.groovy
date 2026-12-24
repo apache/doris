@@ -49,7 +49,7 @@ suite("test_row_ttl_partial_update_compaction", "nonConcurrent") {
                     }
                     def physicalRows = {
                         def metaUrl = sql_return_maparray("SHOW TABLETS FROM row_ttl_partial_compaction")[0].MetaUrl
-                        def (code, out, err) = curl("GET", metaUrl)
+                        def (code, out, err) = opsGet(metaUrl)
                         assertEquals(0, code)
                         parseJson(out.trim()).rs_metas.sum { it.num_rows as long }
                     }

@@ -203,48 +203,6 @@ Suite.metaClass.checkBrokerLoadFinished = { String label /* param */ ->
     }
 }
 
-Suite.metaClass.checkCopyIntoLoading = { String label /* param */ ->
-    int tryTimes = 600
-    while (tryTimes-- > 0) {
-        def stateResult = sql "show copy where label like '${label}'"
-        def loadState = stateResult[stateResult.size() - 1][3].toString()
-        if ("pending".equalsIgnoreCase(loadState)) {
-            if (tryTimes <= 1) {
-                throw new IllegalStateException("check copy into ${label} timeout")
-            }
-            sleep(1000)
-            continue
-        } 
-
-        logger.info("stateResult:{}", stateResult)
-        if ("loading".equalsIgnoreCase(loadState)) {
-            break
-        }
-        if ("cancelled".equalsIgnoreCase(loadState)) {
-            throw new IllegalStateException("copy into ${label} has been cancelled")
-        }
-        if ("finished".equalsIgnoreCase(loadState)) {
-            throw new IllegalStateException("copy into ${label} has been finished")
-        }
-    }
-}
-
-Suite.metaClass.checkCopyIntoFinished = { String label /* param */ ->
-    int tryTimes = 20
-    while (tryTimes-- > 0) {
-        def stateResult = sql "show copy where label like '${label}'"
-        def loadState = stateResult[stateResult.size() - 1][3].toString()
-        if ('cancelled'.equalsIgnoreCase(loadState)) {
-            logger.info("stateResult:{}", stateResult)
-            throw new IllegalStateException("copy into ${label} has been cancelled")
-        } else if ('finished'.equalsIgnoreCase(loadState)) {
-            logger.info("stateResult:{}", stateResult)
-            break
-        }
-        sleep(60000)
-    }
-}
-
 Suite.metaClass.waitSchemaChangeJobRunning = { String tableName /* param */ ->
     int tryTimes = 600
     while (tryTimes-- > 0) {

@@ -170,9 +170,18 @@ protected:
         EXPECT_EQ(std::string(payload["aud"].GetString()), token_uri);
     }
 
-    static constexpr std::array<const char*, 3> ENV_NAMES {
-            "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GCLOUD_ADC_PATH_OVERRIDE",
-            "GOOGLE_CLOUD_CPP_EXPERIMENTAL_DISABLE_SELF_SIGNED_JWT"};
+    static constexpr std::array<const char*, 11> ENV_NAMES {
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_GCLOUD_ADC_PATH_OVERRIDE",
+            "GOOGLE_CLOUD_CPP_EXPERIMENTAL_DISABLE_SELF_SIGNED_JWT",
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "no_proxy",
+            "NO_PROXY"};
     std::array<std::optional<std::string>, ENV_NAMES.size()> saved_env;
     std::string adc_path;
     std::string private_key;

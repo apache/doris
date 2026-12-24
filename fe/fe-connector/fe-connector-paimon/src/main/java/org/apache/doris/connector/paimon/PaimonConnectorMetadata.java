@@ -672,12 +672,36 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
                 () -> readMetadataAuthenticated(
                         () -> catalogOps.latestSnapshotId(resolveTable(paimonHandle)).orElse(-1L)));
         StatementPin pin = statementPin(paimonHandle, resolveTable(paimonHandle), id);
-        Map<String, String> coordinates = new HashMap<>(pin.coordinates);
+        return Optional.of(partitionSnapshot(pin.snapshotId, pin.schemaId(), pin.coordinates));
+    }
+
+    private ConnectorMvccSnapshot partitionSnapshot(long snapshotId, long schemaId, Map<String, String> coordinates) {
+        ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder().snapshotId(snapshotId)
+                .schemaId(schemaId).retainSchema(schemaId >= 0);
         if (!coordinates.isEmpty()) {
-            coordinates.putAll(PaimonScanParams.pinOptionsToSnapshot(Collections.emptyMap(), pin.snapshotId));
+            snapshot.properties(coordinates)
+                    .properties(PaimonScanParams.pinOptionsToSnapshot(Collections.emptyMap(), snapshotId));
+            // A REST partition endpoint may list only the current partitions, independent of the pinned copy.
+            if (!PaimonCatalogProperties.REST.equals(catalogProperties.getFlavor())) {
+                snapshot.partitionValuesFingerprint(PaimonSchemaPin.fingerprint(coordinates));
+            }
         }
-        return Optional.of(ConnectorMvccSnapshot.builder().snapshotId(pin.snapshotId).schemaId(pin.schemaId())
-                .retainSchema(pin.schemaId() >= 0).properties(coordinates).build());
+        return snapshot.build();
+    }
+
+    @Override
+    public ConnectorMvccSnapshot restorePartitionValuesSnapshot(ConnectorSession session,
+            ConnectorTableHandle handle, long snapshotId, long schemaId, String fingerprint) {
+        PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
+        return readMetadataAuthenticated(() -> {
+            // Read the requested files, never the current snapshot or its name-keyed cache.
+            Map<String, String> coordinates = PaimonSchemaPin.capture(resolveTable(paimonHandle), schemaId, snapshotId);
+            ConnectorMvccSnapshot restored = partitionSnapshot(snapshotId, schemaId, coordinates);
+            if (!restored.getPartitionValuesFingerprint().filter(fingerprint::equals).isPresent()) {
+                throw new DorisConnectorException("Paimon partition_values() snapshot changed; retry the query");
+            }
+            return restored;
+        });
     }
 
     private <T> T readMetadataAuthenticated(Supplier<T> read) {

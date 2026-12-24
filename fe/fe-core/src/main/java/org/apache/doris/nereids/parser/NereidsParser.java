@@ -24,8 +24,10 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.DorisLexer;
 import org.apache.doris.nereids.DorisParser;
 import org.apache.doris.nereids.DorisParser.NonReservedContext;
+import org.apache.doris.nereids.DorisParser.SelectHintContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
@@ -41,12 +43,15 @@ import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.CommonTokenStream;
 import org.antlr.v4.runtime.ParserRuleContext;
+import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.TokenSource;
@@ -468,6 +473,55 @@ public class NereidsParser {
             hintToken = tokenIterator.hasNext() ? tokenIterator.next() : null;
         }
         return selectHintMap;
+    }
+
+    /**
+     * Parse a raw MTMV {@code refresh_hints} property value (e.g.
+     * {@code "SET_VAR(query_timeout=600)"}) into ordered session variable overrides using the
+     * same strict {@code SET_VAR} hint parser as {@code REFRESH /*+ SET_VAR(...) *\/ MATERIALIZED VIEW}.
+     */
+    public static Map<String, String> parseRefreshHints(String rawHints) {
+        if (Strings.isNullOrEmpty(rawHints)) {
+            return ImmutableMap.of();
+        }
+        // Always lex and decode stored refresh_hints under the default SQL mode so CREATE, ALTER,
+        // and refresh interpret string literals identically regardless of session SQL mode.
+        return SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> {
+            boolean[] hasSyntaxError = new boolean[] {false};
+            BaseErrorListener errorRecorder = new BaseErrorListener() {
+                @Override
+                public void syntaxError(Recognizer<?, ?> recognizer, Object offendingSymbol, int line,
+                        int charPositionInLine, String msg, RecognitionException e) {
+                    hasSyntaxError[0] = true;
+                }
+            };
+            String hintSql = rawHints + "\n*/";
+            DorisLexer hintLexer = new DorisLexer(CaseInsensitiveStream.fromString(hintSql));
+            hintLexer.isNoBackslashEscapes = false;
+            hintLexer.removeErrorListeners();
+            hintLexer.addErrorListener(errorRecorder);
+            CommonTokenStream hintTokenStream = new CommonTokenStream(hintLexer);
+            hintTokenStream.fill();
+            if (hasSyntaxError[0]) {
+                throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
+            }
+            for (Token token : hintTokenStream.getTokens()) {
+                if (token.getChannel() == 2 && token.getText().startsWith("/*+")) {
+                    throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
+                }
+            }
+            DorisParser hintParser = new DorisParser(hintTokenStream);
+            hintParser.removeErrorListeners();
+            hintParser.addErrorListener(errorRecorder);
+            SelectHintContext selectHintContext = hintParser.selectHint();
+            int expectedHintEndStart = rawHints.codePointCount(0, rawHints.length()) + 1;
+            if (hasSyntaxError[0] || selectHintContext.HINT_END() == null
+                    || selectHintContext.HINT_END().getSymbol().getStartIndex() != expectedHintEndStart
+                    || hintTokenStream.LA(1) != Token.EOF) {
+                throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
+            }
+            return new LogicalPlanBuilder(ImmutableMap.of()).extractStrictSetVarHints(selectHintContext);
+        });
     }
 
     public static ParserRuleContext toAst(

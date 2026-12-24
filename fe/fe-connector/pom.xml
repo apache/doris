@@ -55,8 +55,8 @@ under the License.
           of the latter two means bumping this property as well (and fe-extension-spi means bumping
           all five families).
         -->
-        <!-- Add the saved database to stored view definitions. -->
-        <connector.plugin.api.version>50.0</connector.plugin.api.version>
+        <!-- Add snapshot-scoped column estimates for planning. -->
+        <connector.plugin.api.version>54.0</connector.plugin.api.version>
     </properties>
 
     <modules>

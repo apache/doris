@@ -136,15 +136,12 @@ public:
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
 
-    // Expose shared pruning state through the native execution model.
-    bool current_split_pruned() const override;
     // Report shared COUNT, a retained planning aggregate, or successfully materialized COUNT/MINMAX.
     bool current_split_uses_aggregate_pushdown() const override;
 
     // Refine a prepared source using physical reader capabilities. A planning reader is closed
     // on failure; when refinement is unavailable, the original split remains readable.
-    Status build_physical_splits(const FileScanSplit& source_split,
-                                 std::vector<FileScanSplit>* splits, bool* was_split) override;
+    Result<ScanSplitPlan> build_physical_splits(const FileScanSplit& source_split) override;
 
     // Close any partially opened physical reader and discard the active task and incomplete
     // cache state, so a subsequent prepare_split() cannot reuse the failed split.
@@ -236,8 +233,6 @@ protected:
     // Publish only complete EOF results, coordinating physical children when needed.
     // Abort/stop discards partial misses so another split cannot skip unexamined rows.
     void _finalize_reader_condition_cache();
-    // Request a shared digest only for physical readers that consume adaptive predicate keys.
-    std::optional<uint64_t> _current_predicate_snapshot_digest() const;
     // Return the file-local predicate digest only when its row bitmap is cacheable. Table formats
     // must reject unstable physical bindings (such as Iceberg positional ID fallback), even when
     // the scanner and localized expression digests stay unchanged.
@@ -439,6 +434,7 @@ protected:
     // Latest immutable request queued to the physical reader. The file-block layout remains fixed
     // for the split even while predicates are refreshed at a reader-defined granule boundary.
     std::shared_ptr<FileScanRequest> _file_scan_request;
+    bool _count_star_projection = false;
     std::unique_ptr<ScanTask> _current_task;
     std::optional<TFileEncryptionInfo> _current_file_encryption;
     ShardedKVCache* _encrypted_file_cache = nullptr;

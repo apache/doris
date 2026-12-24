@@ -92,9 +92,17 @@ TEST(FileReaderFactoryTest, EncryptionAndUnsupportedFormatsFailBeforeIo) {
     EXPECT_FALSE(
             FileReaderFactory::create(FileFormat::JNI, resource, {}, {}, {}, {}, &reader).ok());
     EXPECT_EQ(reader, nullptr);
-    EXPECT_TRUE(FileReaderFactory::capabilities(FileFormat::PARQUET).physical_splits);
-    EXPECT_TRUE(FileReaderFactory::capabilities(FileFormat::ORC).physical_splits);
-    EXPECT_FALSE(FileReaderFactory::capabilities(FileFormat::AVRO).physical_splits);
+}
+
+TEST(FileReaderFactoryTest, OnlyParquetAndOrcSupportPhysicalSplits) {
+    EXPECT_TRUE(FileReaderFactory::supports_physical_splits(FileFormat::PARQUET));
+    EXPECT_TRUE(FileReaderFactory::supports_physical_splits(FileFormat::ORC));
+    for (const auto format : {FileFormat::AVRO, FileFormat::CSV, FileFormat::JSON, FileFormat::TEXT,
+                              FileFormat::JNI, FileFormat::ARROW, FileFormat::WAL,
+                              FileFormat::ES_HTTP, FileFormat::MONGODB, FileFormat::LANCE}) {
+        EXPECT_FALSE(FileReaderFactory::supports_physical_splits(format))
+                << static_cast<int>(format);
+    }
 }
 
 TEST(FileLocalReadBindingTest, MapperUsesFieldIdentityBeforePhysicalTypeBinding) {
@@ -123,8 +131,9 @@ TEST(FileLocalReadBindingTest, MapperUsesFieldIdentityBeforePhysicalTypeBinding)
             std::make_shared<DataTypeStruct>(DataTypes {table.children[0].type, clock.type},
                                              Strings {table.children[0].name, clock.name}));
     std::vector<ColumnDefinition> files {file};
-    ASSERT_TRUE(TableColumnMapper::bind_binary_outputs(
-                        {table}, &files, {.mode = TableColumnMappingMode::BY_FIELD_ID})
+    ASSERT_TRUE(TableColumnMapper::bind_output_types(FileValueRepresentation::BINARY, {table},
+                                                     &files,
+                                                     {.mode = TableColumnMappingMode::BY_FIELD_ID})
                         .ok());
     EXPECT_EQ(files[0].children[0].read_representation, FileValueRepresentation::BINARY);
     EXPECT_TRUE(files[0].children[1].type->equals(*clock.type));
@@ -135,8 +144,9 @@ TEST(FileLocalReadBindingTest, MapperUsesFieldIdentityBeforePhysicalTypeBinding)
               (std::vector<LocalColumnId> {LocalColumnId(0), LocalColumnId(0)}));
     EXPECT_EQ(file.children[0].read_representation, FileValueRepresentation::ANNOTATED);
     files = {file};
-    ASSERT_TRUE(TableColumnMapper::bind_binary_outputs({table}, &files,
-                                                       {.mode = TableColumnMappingMode::BY_NAME})
+    ASSERT_TRUE(TableColumnMapper::bind_output_types(FileValueRepresentation::BINARY, {table},
+                                                     &files,
+                                                     {.mode = TableColumnMappingMode::BY_NAME})
                         .ok());
     TableColumnMapper::collect_output_bindings(files, &request);
     EXPECT_TRUE(request.output_bindings.empty());
@@ -167,7 +177,9 @@ TEST(FileLocalReadBindingTest, SynthesizedChildrenShareReorderAndRenameOwnership
             Strings {"age", "renamed_shape"}));
     std::vector<ColumnDefinition> files {file};
     TableColumnMapperOptions options {.mode = TableColumnMappingMode::BY_FIELD_ID};
-    ASSERT_TRUE(TableColumnMapper::bind_binary_outputs({table}, &files, options).ok());
+    ASSERT_TRUE(TableColumnMapper::bind_output_types(FileValueRepresentation::BINARY, {table},
+                                                     &files, options)
+                        .ok());
     EXPECT_EQ(files[0].children[0].read_representation, FileValueRepresentation::BINARY);
     TableColumnMapper mapper(options);
     ASSERT_TRUE(mapper.create_mapping({table}, {}, files).ok());
@@ -225,8 +237,9 @@ TEST(FileLocalReadBindingTest, ArraysAndBothMapLeavesBindBeforePhysicalDecoding)
         table.type = map ? DataTypePtr(std::make_shared<DataTypeMap>(binary, binary))
                          : DataTypePtr(std::make_shared<DataTypeArray>(binary));
         std::vector<ColumnDefinition> files {file};
-        ASSERT_TRUE(TableColumnMapper::bind_binary_outputs(
-                            {table}, &files, {.mode = TableColumnMappingMode::BY_NAME})
+        ASSERT_TRUE(TableColumnMapper::bind_output_types(FileValueRepresentation::BINARY, {table},
+                                                         &files,
+                                                         {.mode = TableColumnMappingMode::BY_NAME})
                             .ok());
         FileScanRequest request;
         TableColumnMapper::collect_output_bindings(files, &request);

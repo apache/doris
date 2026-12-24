@@ -36,6 +36,8 @@ import java.util.Set;
  */
 public class HiveConnectorProvider implements ConnectorProvider {
 
+    static final Set<String> DELEGATED_ENGINES = Collections.singleton(HiveTableType.PAIMON.connectorType());
+
     @Override
     public String getType() {
         return "hms";
@@ -54,6 +56,11 @@ public class HiveConnectorProvider implements ConnectorProvider {
     @Override
     public Set<String> acceptedCreateTableEngineNames() {
         return Collections.singleton("hive");
+    }
+
+    @Override
+    public Set<String> delegatedCreateTableEngineNames() {
+        return DELEGATED_ENGINES;
     }
 
     @Override
