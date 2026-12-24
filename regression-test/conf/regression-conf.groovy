@@ -167,8 +167,9 @@ enableKafkaTest=false
 kafka_port=19193
 
 // fluss catalog test config
-// to enable fluss test, you need firstly to start fluss containers
-// See `docker/thirdparties/run-thirdparties-docker.sh -c fluss`
+// The self-contained P0 cluster needs a JDK and Maven, but no external services.
+enableFlussEmbeddedTest=false
+// For external fixtures, first run `docker/thirdparties/run-thirdparties-docker.sh -c fluss`.
 enableFlussTest=false
 fluss_coordinator_port=19123
 // The object store the fluss lake lives in. Fluss removes every lake option whose
