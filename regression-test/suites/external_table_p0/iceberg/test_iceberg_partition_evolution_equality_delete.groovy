@@ -143,7 +143,10 @@ public class AppendEvolutionEqualityDelete {
     String encodedFixture = new File(context.file.parentFile, "fixtures/MappingReadFixtures.java")
             .bytes.encodeBase64().toString()
     String fixtureDir = "/tmp/iceberg_reads_${UUID.randomUUID()}"
-    def previousCache = sql("select @@enable_sql_cache")[0][0]
+    def savedOptions = ["enable_sql_cache", "enable_count_push_down_for_external_table",
+                        "enable_file_scanner_v2"].collectEntries { name ->
+        [(name): sql("select @@${name}")[0][0]]
+    }
     String encodedJava = javaSource.getBytes("UTF-8").encodeBase64().toString()
 
     sql """drop catalog if exists ${catalogName}"""
@@ -385,9 +388,98 @@ public class AppendEvolutionEqualityDelete {
             check_sqls_result_equal "select rid from ${source} where score is not null order by rid",
                     "select rid from ${source} where rid = 3 order by rid"
         }
+
+        // One file has IDs on rid and Legacy only. The other has all IDs. Neither file
+        // may borrow a position or the name "metric" for a missing ID.
+        String partial = "demo.${dbName}.partial_ids"
+        spark_iceberg_multi """
+            refresh table ${partial};
+            insert into ${partial} values (2, 51, 63);
+        """
+        def comparePartial = {
+            sql "refresh table partial_ids"
+            def rows = spark_iceberg("select rid, score, metric from ${partial} order by rid")
+            assertSparkDorisResultEquals(rows, sql("select rid, score, metric from partial_ids order by rid"))
+            assertSparkDorisResultEquals(rows.findAll { it[2] == null }.collect { [it[0]] },
+                    sql("select rid from partial_ids where metric is null order by rid"))
+            check_sqls_result_equal "select score from partial_ids where metric is null", "select 39"
+            check_sqls_result_equal "select rid from partial_ids where metric is not null", "select 2"
+        }
+        comparePartial()
+        spark_iceberg """alter table ${partial} set tblproperties ('schema.name-mapping.default'=
+            '[{"field-id":1,"names":["rid"]},{"field-id":2,"names":["metric"]},
+              {"field-id":3,"names":["Legacy"]}]')"""
+        comparePartial()
+        // Invalid mappings must surface a planning error instead of silently changing fallback mode.
+        String duplicateAlias = '[{"field-id":2,"names":["x"]},{"field-id":3,"names":["x"]}]'
+        ["{", "{}", "[42]", duplicateAlias].each { invalid ->
+            try {
+                spark_iceberg """alter table ${partial} set tblproperties
+                    ('schema.name-mapping.default'='${invalid}')"""
+                sql "refresh table partial_ids"
+                test {
+                    sql "select score, metric from partial_ids order by rid"
+                    exception "schema.name-mapping.default"
+                }
+            } finally {
+                spark_iceberg "alter table ${partial} unset tblproperties ('schema.name-mapping.default')"
+            }
+            comparePartial()
+        }
+
+        // Keep one V2 file with both equality and position deletes. Writing a different
+        // partition after the table upgrades to V3 must leave those deletes in force alongside its deletion vector.
+        String history = "demo.${dbName}.delete_history"
+        spark_iceberg_multi """
+            drop table if exists ${history};
+            create table ${history} (rid int, grp int, marker int) using iceberg
+                tblproperties ('format-version'='2', 'write.format.default'='parquet',
+                               'write.delete.mode'='merge-on-read');
+            insert into ${history} select /*+ COALESCE(1) */ * from values
+                (1, 10, 71), (2, 10, 72), (3, 10, 73), (4, 10, null) as t(rid, grp, marker);
+        """
+        def historySnapshot = {
+            spark_iceberg("refresh table ${history}")
+            spark_iceberg("select snapshot_id from ${history}.refs where name = 'main'")[0][0].toString()
+        }
+        String original = historySnapshot()
+        runInSparkContainer("java -cp \"${fixtureDir}:/opt/spark/jars/*\" AppendEvolutionEqualityDelete " +
+                "${dbName} delete_history marker 71")
+        String equality = historySnapshot()
+        spark_iceberg "delete from ${history} where rid = 2"
+        String position = historySnapshot()
+        // The new file repeats the deleted key with a higher sequence number. Its row must survive.
+        spark_iceberg_multi """
+            alter table ${history} add partition field grp;
+            alter table ${history} set tblproperties ('format-version'='3');
+            insert into ${history} select /*+ COALESCE(1) */ * from values
+                (5, 20, 71), (6, 20, 76), (7, 20, null) as t(rid, grp, marker);
+        """
+        String upgraded = historySnapshot()
+        spark_iceberg "delete from ${history} where rid = 6"
+        def deletes = spark_iceberg("""
+            select distinct content, upper(file_format) from ${history}.files where content <> 0
+        """).collect { row -> "${row[0]}:${row[1]}".toString() }.sort()
+        assertEquals(["1:PARQUET", "1:PUFFIN", "2:PARQUET"], deletes)
+        sql "refresh catalog ${catalogName}"
+        [original, equality, position, upgraded, null].each { snapshot ->
+            String sparkRef = snapshot == null ? history : "${history} version as of ${snapshot}"
+            String dorisRef = snapshot == null ? "delete_history" : "delete_history for version as of ${snapshot}"
+            def rows = spark_iceberg("select rid, grp, marker from ${sparkRef} order by rid")
+            assertSparkDorisResultEquals(rows, sql("select rid, grp, marker from ${dorisRef} order by rid"))
+            assertSparkDorisResultEquals(rows.collect { [it[0]] }, sql("select rid from ${dorisRef} order by rid"))
+            assertSparkDorisResultEquals(rows.findAll { it[2] == null }.collect { [it[0]] },
+                    sql("select rid from ${dorisRef} where marker is null order by rid"))
+            [true, false].each { push ->
+                sql "set enable_count_push_down_for_external_table = ${push}"
+                assertSparkDorisResultEquals([[rows.size()]], sql("select count(*) from ${dorisRef}"))
+            }
+        }
+        check_sqls_result_equal "select rid from delete_history order by rid",
+                "select 3 union all select 4 union all select 5 union all select 7 order by 1"
+        check_sqls_result_equal "select rid from delete_history where marker = 71", "select 5"
     } finally {
-        sql "set enable_sql_cache = '${previousCache}'"
-        sql """set enable_file_scanner_v2=true"""
+        savedOptions.each { name, value -> sql "set ${name} = '${value}'" }
         sql """drop catalog if exists ${catalogName}"""
         runInSparkContainer("rm -f ${fixtureDir}/*.class ${fixtureDir}/*.java && if [ -d ${fixtureDir} ]; then rmdir ${fixtureDir}; fi")
     }
