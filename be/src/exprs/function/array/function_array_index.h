@@ -136,6 +136,10 @@ public:
             std::vector<segment_v2::IndexIterator*> iterators, uint32_t num_rows,
             const InvertedIndexAnalyzerCtx* analyzer_ctx,
             segment_v2::InvertedIndexResultBitmap& bitmap_result) const override {
+        // A membership bitmap cannot supply an element position or occurrence count.
+        if constexpr (!is_membership_test) {
+            return Status::OK();
+        }
         DCHECK(arguments.size() == 1);
         DCHECK(data_type_with_names.size() == 1);
         DCHECK(iterators.size() == 1);
@@ -222,20 +226,22 @@ public:
 
     ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx,
                                                 const VExprSPtrs& arguments) const override {
-        if constexpr (!std::is_same_v<ConcreteAction, ArrayContainsAction>) {
+        if constexpr (!is_membership_test) {
             return unsupported_zonemap_filter(ctx);
         }
         return expr_zonemap::evaluate_array_contains_zonemap(ctx, arguments);
     }
 
     bool can_evaluate_zonemap_filter(const VExprSPtrs& arguments) const override {
-        if constexpr (!std::is_same_v<ConcreteAction, ArrayContainsAction>) {
+        if constexpr (!is_membership_test) {
             return false;
         }
         return expr_zonemap::can_evaluate_array_contains_zonemap(arguments);
     }
 
 private:
+    static constexpr bool is_membership_test = std::is_same_v<ConcreteAction, ArrayContainsAction>;
+
     template <PrimitiveType PType>
     ColumnPtr _execute_view(const ColumnArrayView<PType>& array_view,
                             const ColumnView<PType>& right_view) const {
