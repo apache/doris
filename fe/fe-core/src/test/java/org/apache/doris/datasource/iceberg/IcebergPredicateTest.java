@@ -140,8 +140,8 @@ public class IcebergPredicateTest {
                 { // double
                         false, false, false, true, true, true, true, true, true, true, false, false, false
                 },
-                { // decimal
-                        false, false, false, true, true, true, true, true, true, true, false, false, false
+                { // decimal: a floating comparison can merge distinct decimal values
+                        false, false, false, true, false, false, true, true, true, true, false, false, false
                 },
                 { // date
                         false, true, false, false, false, false, true, true, true, true, false, true, false
