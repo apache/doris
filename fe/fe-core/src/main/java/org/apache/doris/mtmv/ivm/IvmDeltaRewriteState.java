@@ -376,6 +376,7 @@ class IvmDeltaRewriteState {
         }
         return false;
     }
+
     boolean preferPostSnapshotOnRight(Plan left, Plan right) {
         long leftRows = estimatePreSnapshotRebuildRows(left);
         // If left has no pending rebuildable rows (e.g. right-only delta/append), there is no
@@ -462,6 +463,7 @@ class IvmDeltaRewriteState {
         LogicalCTEProducer<Plan> producer = new LogicalCTEProducer<>(cteId, childPlan);
         if (statementContext != null) {
             statementContext.setCteProducer(cteId, producer);
+            statementContext.addIvmGeneratedCteId(cteId);
         }
         cteProducers.add(producer);
         return producer;

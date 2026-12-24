@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.trees.copier.DeepCopierContext;
 import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
@@ -30,8 +31,13 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.NondeterministicFunctionCollector;
@@ -157,5 +163,45 @@ public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implem
         List<Expression> nondeterministicFunctions = new ArrayList<>();
         producer.accept(NondeterministicFunctionCollector.INSTANCE, nondeterministicFunctions);
         return !nondeterministicFunctions.isEmpty();
+    }
+
+    /**
+     * Inlines IVM-generated CTE producers that simplified to a plain single-table OLAP scan
+     * (or empty relation) after partition pruning and stream lowering, so downstream joins can
+     * push independent runtime filters into each scan instead of multicasting a full table scan.
+     */
+    public static CustomRewriter inlineSimplifiedIvmProducers() {
+        return (plan, jobContext) -> {
+            Set<CTEId> ivmCteIds = jobContext.getCascadesContext().getStatementContext().getIvmGeneratedCteIds();
+            if (ivmCteIds.isEmpty()) {
+                return plan;
+            }
+            boolean added = false;
+            List<LogicalCTEProducer<?>> producers = plan.collectToList(LogicalCTEProducer.class::isInstance);
+            for (LogicalCTEProducer<?> producer : producers) {
+                if (ivmCteIds.contains(producer.getCteId()) && isSimpleScanForIvmCte(producer.child())) {
+                    jobContext.getCascadesContext().getStatementContext().addToMustLineCTEs(producer.getCteId());
+                    added = true;
+                }
+            }
+            if (!added) {
+                return plan;
+            }
+            jobContext.getCascadesContext().getCteIdToConsumers().clear();
+            return new CTEInline().rewriteRoot(plan, jobContext);
+        };
+    }
+
+    static boolean isSimpleScanForIvmCte(Plan plan) {
+        if (plan instanceof LogicalProject || plan instanceof LogicalFilter || plan instanceof LogicalSubQueryAlias) {
+            return isSimpleScanForIvmCte(plan.child(0));
+        }
+        if (plan instanceof LogicalEmptyRelation) {
+            return true;
+        }
+        if (plan instanceof LogicalOlapScan && !(plan instanceof LogicalOlapTableStreamScan)) {
+            return !(((LogicalOlapScan) plan).getTable() instanceof OlapChangelogTableWrapper);
+        }
+        return false;
     }
 }

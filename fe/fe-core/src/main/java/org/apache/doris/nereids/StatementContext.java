@@ -469,6 +469,7 @@ public class StatementContext implements Closeable {
     private boolean queryStatsRecorded = false;
 
     private final Set<CTEId> mustInlineCTE = new HashSet<>();
+    private final Set<CTEId> ivmGeneratedCteIds = new HashSet<>();
     private final Set<String> usedAIResourceNames = new LinkedHashSet<>();
     private final Set<TableNameInfo> excludedTriggerTables = new HashSet<>();
 
@@ -2670,6 +2671,14 @@ public class StatementContext implements Closeable {
 
     public Set<CTEId> getMustInlineCTEs() {
         return mustInlineCTE;
+    }
+
+    public void addIvmGeneratedCteId(CTEId cteId) {
+        ivmGeneratedCteIds.add(cteId);
+    }
+
+    public Set<CTEId> getIvmGeneratedCteIds() {
+        return ivmGeneratedCteIds;
     }
 
     public void addForceMaterializeCTE(CTEId cteId) {

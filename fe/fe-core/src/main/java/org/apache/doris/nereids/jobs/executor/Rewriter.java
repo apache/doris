@@ -916,6 +916,10 @@ public class Rewriter extends AbstractBatchJobExecutor {
                         custom(RuleType.REWRITE_CTE_CHILDREN,
                                 () -> new RewriteCteChildren(beforePushDownJobs, runCboRules)
                         )
+                ),
+                topic("inline simplified ivm cte",
+                        cascadesContext -> !cascadesContext.getStatementContext().getIvmGeneratedCteIds().isEmpty(),
+                        custom(RuleType.CTE_INLINE, CTEInline::inlineSimplifiedIvmProducers)
                 )));
         builder.addAll(jobs(topic("convert outer join to anti",
                 custom(RuleType.CONVERT_OUTER_JOIN_TO_ANTI, ConvertOuterJoinToAntiJoin::new))));

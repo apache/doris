@@ -684,7 +684,8 @@ class IvmJoinDeltaHandler {
      * probing the retained-side snapshot.
      */
     private Plan buildNullSideDetailEvent(NullSideDeltaContext deltaContext, EquiJoinKeys equiJoinKeys) {
-        Pair<Plan, Map<Slot, Slot>> nullSideDelta = deltaContext.consumeDeltaPlan(NULL_SIDE_DETAIL_DELTA_ALIAS);
+        Pair<Plan, Map<Slot, Slot>> nullSideDelta = deltaContext.consumeRepairSingleDeltaPlan(
+                NULL_SIDE_DETAIL_DELTA_ALIAS);
         ImmutableList.Builder<NamedExpression> projects = ImmutableList.builder();
         List<Expression> nullSideKeyExpressions = deltaContext.deltaSideKeyExpressions(equiJoinKeys);
         for (int i = 0; i < nullSideKeyExpressions.size(); i++) {

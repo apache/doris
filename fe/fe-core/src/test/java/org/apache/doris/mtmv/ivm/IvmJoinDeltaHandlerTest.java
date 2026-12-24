@@ -26,6 +26,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
+import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.trees.expressions.Add;
@@ -33,6 +34,7 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.IsNull;
@@ -51,6 +53,7 @@ import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
@@ -1050,6 +1053,34 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         assertNoDuplicateScanRelationIds(result.plan);
     }
 
+    @Test
+    void testHintedRightEqualityJoinDoesNotCreateSingleReaderCte() {
+        // X RIGHT JOIN [shuffle] R on unique key: when shouldKeepDetailDeltaInline() is true,
+        // buildNullSideDetailEvent must also keep the delta inline so no single-reader CTE is created.
+        LogicalOlapScan leftA = buildUniqueScan(1351, "cte_hint_right_a", false);
+        LogicalOlapScan leftD = buildSnapshotScanForTable(1352, "cte_hint_right_d");
+        LogicalOlapScan rightSnapshot = buildSnapshotScanForTable(1353, "cte_hint_right_r");
+        LogicalProject<Plan> complexLeft = normalizedInnerJoin(rowIdProject(leftA), rowIdProject(leftD));
+        LogicalProject<Plan> right = rowIdProject(rightSnapshot);
+        LogicalJoin<?, ?> rightJoin = new LogicalJoin<>(JoinType.RIGHT_OUTER_JOIN,
+                ImmutableList.of(new EqualTo(firstUserSlot(complexLeft), firstUserSlot(right))),
+                ImmutableList.of(),
+                new DistributeHint(DistributeType.SHUFFLE_RIGHT),
+                complexLeft, right, JoinReorderContext.EMPTY);
+        LogicalProject<Plan> top = normalizedJoinProject(rightJoin);
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler().exposeRewritePlan(
+                top, newRefreshContext(top, deterministicRewriteResult(top)));
+
+        Map<CTEId, Long> consumerCounts = countCteConsumers(result.plan);
+        for (Map.Entry<CTEId, Long> entry : consumerCounts.entrySet()) {
+            Assertions.assertTrue(entry.getValue() >= 2L,
+                    "Expected no single-reader CTE producer, but " + entry.getKey()
+                            + " had only " + entry.getValue() + " consumer(s)");
+        }
+        assertNoDuplicateScanRelationIds(result.plan);
+    }
+
     private Plan unwrapCteAnchors(Plan plan) {
         Plan current = plan;
         while (current instanceof LogicalCTEAnchor) {
@@ -1169,7 +1200,14 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
 
     private void assertLeftNullSideRowId(LogicalProject<?> project, int rightRowIdIndex, byte expectedDmlFactor) {
         Assertions.assertEquals(Column.IVM_ROW_ID_COL, project.getProjects().get(0).getName());
+        Assertions.assertInstanceOf(Alias.class, project.getProjects().get(0));
+        Alias leftRowIdAlias = (Alias) project.getProjects().get(0);
+        Assertions.assertInstanceOf(NullLiteral.class, leftRowIdAlias.child());
+
         Assertions.assertEquals(Column.IVM_ROW_ID_COL, project.getProjects().get(rightRowIdIndex).getName());
+        Assertions.assertInstanceOf(Alias.class, project.getProjects().get(rightRowIdIndex));
+        Alias rightRowIdAlias = (Alias) project.getProjects().get(rightRowIdIndex);
+        Assertions.assertFalse(rightRowIdAlias.child() instanceof NullLiteral);
 
         // dml_factor is second-to-last, sequence is last
         int size = project.getProjects().size();
@@ -1260,6 +1298,18 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         for (LogicalOlapScan scan : plan.<LogicalOlapScan>collectToList(node -> node instanceof LogicalOlapScan)) {
             Assertions.assertTrue(relationIds.add(scan.getRelationId().asInt()),
                     "Duplicate scan relation id: " + scan.getRelationId());
+        }
+        Map<CTEId, Set<ExprId>> consumerExprIdsByCte = new HashMap<>();
+        for (LogicalCTEConsumer consumer : plan.<LogicalCTEConsumer>collectToList(LogicalCTEConsumer.class::isInstance)) {
+            Assertions.assertTrue(relationIds.add(consumer.getRelationId().asInt()),
+                    "Duplicate CTE consumer relation id: " + consumer.getRelationId());
+            Set<ExprId> seenExprIds = consumerExprIdsByCte
+                    .computeIfAbsent(consumer.getCteId(), k -> new HashSet<>());
+            for (Slot slot : consumer.getOutput()) {
+                Assertions.assertTrue(seenExprIds.add(slot.getExprId()),
+                        "Sibling CTE consumers for " + consumer.getCteId()
+                                + " share output ExprId: " + slot.getExprId());
+            }
         }
     }
 
