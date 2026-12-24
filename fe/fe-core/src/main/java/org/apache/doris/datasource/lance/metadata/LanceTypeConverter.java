@@ -48,6 +48,7 @@ import java.util.Map;
 public final class LanceTypeConverter {
     private static final int MAX_DECIMAL_PRECISION = 76;
     private static final String ARROW_EXTENSION_NAME = "ARROW:extension:name";
+    private static final String ARROW_UUID_EXTENSION = "arrow.uuid";
     private static final String ARROW_JSON_EXTENSION = "arrow.json";
     private static final String LANCE_JSON_EXTENSION = "lance.json";
     private static final String LANCE_BFLOAT16_EXTENSION = "lance.bfloat16";
@@ -186,6 +187,9 @@ public final class LanceTypeConverter {
         }
         if (type.getPrimitiveType() == PrimitiveType.JSONB) {
             metadata.put(ARROW_EXTENSION_NAME, ARROW_JSON_EXTENSION);
+        } else if (type.isUuid()) {
+            // A bare fixed-width field would reopen as VARBINARY.
+            metadata.put(ARROW_EXTENSION_NAME, ARROW_UUID_EXTENSION);
         }
         return new Field(name, new FieldType(nullable, toArrowType(type), null, metadata),
                 toArrowChildren(type));
@@ -215,6 +219,8 @@ public final class LanceTypeConverter {
             case VARCHAR:
             case STRING:
                 return ArrowType.Utf8.INSTANCE;
+            case UUID:
+                return new ArrowType.FixedSizeBinary(16);
             case VARBINARY:
                 return ArrowType.Binary.INSTANCE;
             case JSONB:
@@ -322,11 +328,11 @@ public final class LanceTypeConverter {
                 || typeId == ArrowType.ArrowTypeID.Duration) {
             return true;
         }
-        String extensionName = field.getMetadata() == null
-                ? null : field.getMetadata().get(ARROW_EXTENSION_NAME);
+        String extensionName = extensionNameOf(field);
         if (ARROW_JSON_EXTENSION.equals(extensionName)
                 || LANCE_JSON_EXTENSION.equals(extensionName)
-                || LANCE_BFLOAT16_EXTENSION.equals(extensionName)) {
+                || LANCE_BFLOAT16_EXTENSION.equals(extensionName)
+                || ARROW_UUID_EXTENSION.equals(extensionName)) {
             return true;
         }
         for (Field child : field.getChildren()) {
@@ -343,8 +349,7 @@ public final class LanceTypeConverter {
         // Dataset.getLanceSchema() fails to convert a schema containing Dictionary in the
         // Lance Java SDK. Reject physical Dictionary columns after that SDK
         // conversion is fixed; an unmarked Int16 field cannot be distinguished safely here.
-        String extensionName = field.getMetadata() == null
-                ? null : field.getMetadata().get(ARROW_EXTENSION_NAME);
+        String extensionName = extensionNameOf(field);
         if (field.getDictionary() != null) {
             return Type.UNSUPPORTED;
         }
@@ -434,10 +439,28 @@ public final class LanceTypeConverter {
         }
     }
 
+    private static String extensionNameOf(Field field) {
+        String metadataName = field.getMetadata() == null ? null : field.getMetadata().get(ARROW_EXTENSION_NAME);
+        if (field.getType() instanceof ArrowType.ExtensionType) {
+            String registeredName = ((ArrowType.ExtensionType) field.getType()).extensionName();
+            // Conflicting annotations cannot safely select either extension's storage decoder.
+            if (metadataName != null && !metadataName.isEmpty() && !metadataName.equals(registeredName)) {
+                return "unsupported.conflicting.extensions";
+            }
+            return registeredName;
+        }
+        return metadataName;
+    }
+
     /** Maps a known extension and validates its storage type. */
     private static Type extensionType(Field field, String extensionName) {
-        ArrowType storageType = field.getType();
+        ArrowType storageType = field.getType() instanceof ArrowType.ExtensionType
+                ? ((ArrowType.ExtensionType) field.getType()).storageType() : field.getType();
         switch (extensionName) {
+            case ARROW_UUID_EXTENSION:
+                return storageType instanceof ArrowType.FixedSizeBinary
+                                && ((ArrowType.FixedSizeBinary) storageType).getByteWidth() == 16
+                        ? Type.UUID : Type.UNSUPPORTED;
             case ARROW_JSON_EXTENSION:
                 return storageType.getTypeID() == ArrowType.ArrowTypeID.Utf8
                                 || storageType.getTypeID() == ArrowType.ArrowTypeID.LargeUtf8

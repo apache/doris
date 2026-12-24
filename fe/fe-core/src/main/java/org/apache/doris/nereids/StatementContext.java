@@ -30,8 +30,10 @@ import org.apache.doris.catalog.View;
 import org.apache.doris.common.Id;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.ExternalScanTaskCacheKey;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.iceberg.IcebergWriteSchemaContext;
 import org.apache.doris.datasource.mvcc.EmptyMvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
@@ -104,7 +106,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
-import java.util.Stack;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -219,8 +220,8 @@ public class StatementContext implements Closeable {
     private final Set<SlotReference> keySlots = Sets.newHashSet();
     private BitSet disableRules;
 
-    // table locks
-    private final Stack<CloseableResource> plannerResources = new Stack<>();
+    // table locks and other planner-scoped resources
+    private final PlannerResourceGuard plannerResources = new PlannerResourceGuard();
     // Resources that must outlive planning and remain valid until the statement itself finishes.
     // Keep these separate from plannerResources: NereidsPlanner releases planner resources as soon as
     // physical planning completes, while external split planning can still use statement-scoped objects.
@@ -559,7 +560,10 @@ public class StatementContext implements Closeable {
                 throw new AnalysisException("Unknown table from " + tableFrom);
         }
         return tables.computeIfAbsent(
-                tableQualifier, k -> RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation));
+                tableQualifier, k -> {
+                    TableIf table = RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation);
+                    return tableFrom == TableFrom.QUERY ? ExternalUtil.resolveForRead(table) : table;
+                });
     }
 
     public void setConnectContext(ConnectContext connectContext) {
@@ -1073,6 +1077,7 @@ public class StatementContext implements Closeable {
         tableIfs.addAll(tables.values());
         tableIfs.addAll(mtmvRelatedTables.values());
         tableIfs.addAll(insertTargetTables.values());
+        String queryId = connectContext == null ? "" : DebugUtil.printId(connectContext.queryId());
         while (!tableIfs.isEmpty()) {
             TableIf tableIf = tableIfs.poll();
             if (!tableIf.needReadLockWhenPlan()) {
@@ -1082,30 +1087,13 @@ public class StatementContext implements Closeable {
                 close();
                 throw new RuntimeException("Failed to get read lock on table:" + tableIf.getName());
             }
-            String fullTableName = tableIf.getNameWithFullQualifiers();
-            String resourceName = "tableReadLock(" + fullTableName + ")";
-            plannerResources.push(new CloseableResource(
-                    resourceName, Thread.currentThread().getName(),
-                    originStatement == null ? null : originStatement.originStmt, tableIf::readUnlock));
+            plannerResources.add(tableIf::readUnlock, tableIf.getNameWithFullQualifiers(), queryId);
         }
     }
 
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
-        Throwable throwable = null;
-        while (!plannerResources.isEmpty()) {
-            try {
-                plannerResources.pop().close();
-            } catch (Throwable t) {
-                if (throwable == null) {
-                    throwable = t;
-                }
-            }
-        }
-        if (throwable != null) {
-            Throwables.throwIfInstanceOf(throwable, RuntimeException.class);
-            throw new IllegalStateException("Release resource failed", throwable);
-        }
+        plannerResources.releaseAll();
     }
 
     /**
@@ -1152,17 +1140,6 @@ public class StatementContext implements Closeable {
             throw new IllegalStateException("Release statement resource failed", throwable);
         }
     }
-
-    // CHECKSTYLE OFF
-    @Override
-    protected void finalize() throws Throwable {
-        if (!plannerResources.isEmpty() || !statementResources.isEmpty()) {
-            String msg = "Resources leak: planner=" + plannerResources + ", statement=" + statementResources;
-            LOG.error(msg);
-            throw new IllegalStateException(msg);
-        }
-    }
-    // CHECKSTYLE ON
 
     @Override
     public void close() {

@@ -712,6 +712,40 @@ public class VariableMgrTest {
     }
 
     @Test
+    public void testFileCacheQueryLimitPercentDefaultAndBounds() throws Exception {
+        SessionVariable sessionVariable = ctx.getSessionVariable();
+        int originalValue = sessionVariable.fileCacheQueryLimitPercent;
+        int maxPercent = Config.file_cache_query_limit_max_percent;
+        try {
+            Assertions.assertEquals("-1", VariableMgr.getDefaultValue(
+                    SessionVariable.FILE_CACHE_QUERY_LIMIT_PERCENT));
+
+            int regularPercent = Math.min(10, maxPercent);
+            runSet("set file_cache_query_limit_percent = " + regularPercent);
+            Assertions.assertEquals(regularPercent, sessionVariable.fileCacheQueryLimitPercent);
+
+            runSet("set file_cache_query_limit_percent = default");
+            Assertions.assertEquals(-1, sessionVariable.fileCacheQueryLimitPercent);
+
+            runSet("set file_cache_query_limit_percent = -1");
+            Assertions.assertEquals(-1, sessionVariable.fileCacheQueryLimitPercent);
+
+            runSet("set file_cache_query_limit_percent = 1");
+            Assertions.assertEquals(1, sessionVariable.fileCacheQueryLimitPercent);
+            runSet("set file_cache_query_limit_percent = " + maxPercent);
+            Assertions.assertEquals(maxPercent, sessionVariable.fileCacheQueryLimitPercent);
+
+            for (int invalidValue : new int[] {-2, 0, maxPercent + 1}) {
+                Assertions.assertThrows(DdlException.class,
+                        () -> runSet("set file_cache_query_limit_percent = " + invalidValue));
+                Assertions.assertEquals(maxPercent, sessionVariable.fileCacheQueryLimitPercent);
+            }
+        } finally {
+            sessionVariable.fileCacheQueryLimitPercent = originalValue;
+        }
+    }
+
+    @Test
     public void testEnableNereidsDistributePlannerAfterUpgrade() {
         SessionVariable defaultSessionVariable = VariableMgr.getDefaultSessionVariable();
         boolean originalValue = defaultSessionVariable.isEnableNereidsDistributePlanner();
@@ -732,6 +766,51 @@ public class VariableMgrTest {
             defaultSessionVariable.setEnableSqlCache(originalEnableSqlCache);
             GlobalVariable.enable_ansi_query_organization_behavior = originalAnsiBehavior;
             GlobalVariable.enableNewTypeCoercionBehavior = originalTypeCoercionBehavior;
+            GlobalVariable.variableVersion = originalVersion;
+        }
+    }
+
+    @Test
+    public void testIvfNprobeDefaultsAfterUpgrade() {
+        SessionVariable defaults = VariableMgr.getDefaultSessionVariable();
+        int originalVersion = GlobalVariable.variableVersion;
+        int originalNprobe = defaults.ivfNprobe;
+        double originalRatio = defaults.ivfNprobeRatio;
+        try {
+            GlobalVariable.variableVersion = GlobalVariable.VARIABLE_VERSION_400;
+            defaults.ivfNprobe = 32;
+            defaults.ivfNprobeRatio = 0.0;
+
+            VariableMgr.forceUpdateVariables();
+
+            Assertions.assertEquals(GlobalVariable.CURRENT_VARIABLE_VERSION, GlobalVariable.variableVersion);
+            Assertions.assertEquals(-1, VariableMgr.newSessionVariable().ivfNprobe);
+            Assertions.assertEquals(0.05, VariableMgr.newSessionVariable().ivfNprobeRatio);
+        } finally {
+            defaults.ivfNprobe = originalNprobe;
+            defaults.ivfNprobeRatio = originalRatio;
+            GlobalVariable.variableVersion = originalVersion;
+        }
+    }
+
+    @Test
+    public void testIvfNprobeUpgradePreservesCustomRatio() {
+        SessionVariable defaults = VariableMgr.getDefaultSessionVariable();
+        int originalVersion = GlobalVariable.variableVersion;
+        int originalNprobe = defaults.ivfNprobe;
+        double originalRatio = defaults.ivfNprobeRatio;
+        try {
+            GlobalVariable.variableVersion = GlobalVariable.VARIABLE_VERSION_400;
+            defaults.ivfNprobe = 32;
+            defaults.ivfNprobeRatio = 0.2;
+
+            VariableMgr.forceUpdateVariables();
+
+            Assertions.assertEquals(-1, VariableMgr.newSessionVariable().ivfNprobe);
+            Assertions.assertEquals(0.2, VariableMgr.newSessionVariable().ivfNprobeRatio);
+        } finally {
+            defaults.ivfNprobe = originalNprobe;
+            defaults.ivfNprobeRatio = originalRatio;
             GlobalVariable.variableVersion = originalVersion;
         }
     }
@@ -775,10 +854,9 @@ public class VariableMgrTest {
             for (String name : new String[] {SessionVariable.DEBUG_VARIANT_MAX_SUBCOLUMNS_COUNT,
                     SessionVariable.DEBUG_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE,
                     SessionVariable.DEBUG_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE,
-                    SessionVariable.DEBUG_VARIANT_SPARSE_HASH_SHARD_COUNT,
+                    SessionVariable.DEBUG_VARIANT_DOC_HASH_SHARD_COUNT,
                     SessionVariable.DEBUG_VARIANT_ENABLE_DOC_MODE,
                     SessionVariable.DEBUG_VARIANT_DOC_MATERIALIZATION_MIN_ROWS,
-                    SessionVariable.DEBUG_VARIANT_DOC_HASH_SHARD_COUNT,
                     SessionVariable.DEBUG_VARIANT_ENABLE_NESTED_GROUP}) {
                 Assertions.assertTrue(VariableMgr.dump(SetType.SESSION, new SessionVariable(), null).stream()
                         .noneMatch(row -> row.get(0).equals(name)), name);

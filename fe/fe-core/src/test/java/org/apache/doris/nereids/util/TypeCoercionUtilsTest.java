@@ -22,6 +22,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.trees.expressions.Add;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -103,11 +104,13 @@ import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.types.VariantField;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
 import org.apache.doris.nereids.types.coercion.IntegralType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -904,6 +907,31 @@ public class TypeCoercionUtilsTest {
 
             Assertions.assertEquals(v1,
                     TypeCoercionUtils.findWiderTypeForTwo(v1, new VariantType(100), false, true).get());
+            VariantType v1DifferentStats = new VariantType(ImmutableList.of(), 100, false, 222, 2,
+                    false, 0L, 0, false, TVariantSerializeType.V1);
+            Assertions.assertTrue(
+                    TypeCoercionUtils.findWiderTypeForTwo(v1, v1DifferentStats, false, true).isPresent());
+            Assertions.assertTrue(
+                    TypeCoercionUtils.findCommonPrimitiveTypeForCaseWhen(v1, v1DifferentStats).isPresent());
+            VariantType v1Zero = new VariantType(ImmutableList.of(), 0, false, 10000, 0,
+                    false, 0L, 0, false, TVariantSerializeType.V1);
+            VariantType v2Zero = v1Zero.withSerializeType(TVariantSerializeType.V2);
+            Assertions.assertTrue(
+                    TypeCoercionUtils.findWiderTypeForTwo(v1Zero, v2Zero, false, true).isPresent());
+            // the legacy execution compares the fields it compared before the serialize type
+            VariantType v1TypedSparse = new VariantType(ImmutableList.of(), 100, true, 10000, 0,
+                    false, 0L, 0, false, TVariantSerializeType.V1);
+            VariantType v1MinRows = new VariantType(ImmutableList.of(), 100, false, 10000, 0,
+                    false, 10L, 0, false, TVariantSerializeType.V1);
+            VariantType v1Template = new VariantType(ImmutableList.of(new VariantField("a", IntegerType.INSTANCE, "")),
+                    100, false, 10000, 0, false, 0L, 0, false, TVariantSerializeType.V1);
+            for (VariantType other : ImmutableList.of(v1TypedSparse, v1MinRows, v1Template)) {
+                Assertions.assertFalse(
+                        TypeCoercionUtils.findWiderTypeForTwo(v1, other, false, true).isPresent(), other.toSql());
+                Assertions.assertFalse(
+                        TypeCoercionUtils.findCommonPrimitiveTypeForCaseWhen(v1, other).isPresent(), other.toSql());
+                Assertions.assertFalse(TypeCoercionUtils.isNoOpCastCompatible(v1, other), other.toSql());
+            }
 
             Config.enable_variant_v2 = true;
             Assertions.assertEquals(anotherV1,
@@ -1148,7 +1176,7 @@ public class TypeCoercionUtilsTest {
     }
 
     @Test
-    public void testVariantComparisonRequiresExplicitCast() {
+    public void testVariantComparisonCoercion() {
         boolean originalEnableVariantV2 = Config.enable_variant_v2;
         Config.enable_variant_v2 = true;
         try {
@@ -1179,24 +1207,21 @@ public class TypeCoercionUtilsTest {
                     () -> TypeCoercionUtils.processComparisonPredicate(
                             new GreaterThan(variant, NullLiteral.INSTANCE)));
 
-            AnalysisException mixedType = Assertions.assertThrows(AnalysisException.class,
-                    () -> TypeCoercionUtils.processComparisonPredicate(new GreaterThan(variant, integer)));
-            Assertions.assertTrue(mixedType.getMessage().contains("could not used in ComparisonPredicate"));
-            Assertions.assertTrue(mixedType.getMessage().contains("CAST to a concrete type first"));
+            AnalysisException ordering = Assertions.assertThrows(AnalysisException.class,
+                    () -> TypeCoercionUtils.processComparisonPredicate(new GreaterThan(variant, anotherVariant)));
+            Assertions.assertTrue(ordering.getMessage().contains("CAST to a concrete type first"));
 
-            Assertions.assertThrows(AnalysisException.class,
-                    () -> TypeCoercionUtils.processComparisonPredicate(
-                            new GreaterThan(variant, anotherVariant)));
-            Assertions.assertThrows(AnalysisException.class,
-                    () -> TypeCoercionUtils.processComparisonPredicate(new EqualTo(variant, integer)));
-
-            Expression subpathComparison = TypeCoercionUtils.processComparisonPredicate(
-                    new EqualTo(variantSubpath, integer));
-            Assertions.assertTrue(subpathComparison instanceof EqualTo);
-            Assertions.assertTrue(subpathComparison.child(0) instanceof Cast);
-            Assertions.assertFalse(subpathComparison.child(0).getDataType().isVariantType());
-            Assertions.assertEquals(subpathComparison.child(0).getDataType(),
-                    subpathComparison.child(1).getDataType());
+            for (Expression operand : ImmutableList.of(
+                    variant, variantSubpath, new Alias(variantSubpath, "x").toSlot())) {
+                for (ComparisonPredicate comparison : ImmutableList.of(
+                        new EqualTo(operand, integer), new GreaterThan(operand, integer))) {
+                    Expression coerced = TypeCoercionUtils.processComparisonPredicate(comparison);
+                    Assertions.assertEquals(comparison.getClass(), coerced.getClass());
+                    Assertions.assertTrue(coerced.child(0) instanceof Cast);
+                    Assertions.assertFalse(coerced.child(0).getDataType().isVariantType());
+                    Assertions.assertEquals(coerced.child(0).getDataType(), coerced.child(1).getDataType());
+                }
+            }
 
             EqualTo subpathEquality = new EqualTo(variantSubpath, anotherVariantSubpath);
             Assertions.assertSame(subpathEquality, TypeCoercionUtils.processComparisonPredicate(subpathEquality));

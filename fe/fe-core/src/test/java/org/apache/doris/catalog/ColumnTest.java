@@ -30,7 +30,10 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.thrift.TColumn;
+import org.apache.doris.thrift.TVariantSerializeType;
 
+import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -40,6 +43,8 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 public class ColumnTest {
 
@@ -186,9 +191,91 @@ public class ColumnTest {
     }
 
     @Test
+    public void testVariantSerializeTypeReachesThriftAndPb() throws DdlException {
+        Column v1Zero = new Column("v", new VariantType(new ArrayList<>(), 0, false, 10000, 1, false, 0L, 64, false,
+                TVariantSerializeType.V1), false, null, true, null, "");
+        Column v2Zero = new Column("v", new VariantType(new ArrayList<>(), 0, false, 10000, 1, false, 0L, 64, false,
+                TVariantSerializeType.V2), false, null, true, null, "");
+        Assertions.assertEquals(TVariantSerializeType.V2,
+                v2Zero.toThrift().getVariantSerializeType());
+        Assertions.assertEquals(OlapFile.VariantSerializeTypePB.VARIANT_SERIALIZE_V2,
+                v2Zero.toPb(Sets.newHashSet(), Lists.newArrayList()).getVariantSerializeType());
+        Assertions.assertEquals(OlapFile.VariantSerializeTypePB.VARIANT_SERIALIZE_V1,
+                v1Zero.toPb(Sets.newHashSet(), Lists.newArrayList()).getVariantSerializeType());
+    }
+
+    @Test
+    public void testVariantSchemaChangeOfTheRowThreshold() throws DdlException {
+        // a new column without doc mode can change its row threshold
+        Column ordinary = new Column("v", new VariantType(new ArrayList<>(), 2048, false, 10000, 2, false, 0L, 0,
+                false, TVariantSerializeType.V2), false, null, true, null, "");
+        ordinary.checkSchemaChangeAllowed(new Column("v", new VariantType(new ArrayList<>(), 2048, false, 10000, 2,
+                false, 100L, 0, false, TVariantSerializeType.V2), false, null, true, null, ""));
+        // a V1 column keeps its serialize type, and without doc mode takes no threshold, whatever its count
+        Column oldOrdinary = new Column("v", new VariantType(new ArrayList<>(), 2048, false, 10000, 2, false, 0L, 0,
+                false, TVariantSerializeType.V1), false, null, true, null, "");
+        Assertions.assertThrows(DdlException.class, () -> oldOrdinary.checkSchemaChangeAllowed(new Column("v",
+                new VariantType(new ArrayList<>(), 2048, false, 10000, 2, false, 0L, 0, false,
+                        TVariantSerializeType.V2), false, null, true, null, "")));
+        Assertions.assertThrows(DdlException.class, () -> oldOrdinary.checkSchemaChangeAllowed(new Column("v",
+                new VariantType(new ArrayList<>(), 2048, false, 10000, 2, false, 100L, 0, false,
+                        TVariantSerializeType.V1), false, null, true, null, "")));
+        // without doc mode a count of 0 on a column of an older version extracts every path, so it takes none
+        Column oldCountZero = new Column("v", new VariantType(new ArrayList<>(), 0, false, 10000, 2, false, 0L, 0,
+                false, TVariantSerializeType.V1), false, null, true, null, "");
+        Assertions.assertThrows(DdlException.class, () -> oldCountZero.checkSchemaChangeAllowed(new Column("v",
+                new VariantType(new ArrayList<>(), 0, false, 10000, 2, false, 100L, 0, false,
+                        TVariantSerializeType.V1), false, null, true, null, "")));
+
+        // a doc column can change it, also one of an older version
+        Column oldDoc = new Column("v", new VariantType(new ArrayList<>(), 0, false, 0, 0, true, 10L, 8, false,
+                TVariantSerializeType.V1), false, null, true, null, "");
+        oldDoc.checkSchemaChangeAllowed(new Column("v", new VariantType(new ArrayList<>(), 0, false, 0, 0, true, 2L,
+                8, false, TVariantSerializeType.V1), false, null, true, null, ""));
+        // the shard count is kept in the field of the mode and cannot change
+        Assertions.assertThrows(DdlException.class, () -> oldDoc.checkSchemaChangeAllowed(new Column("v",
+                new VariantType(new ArrayList<>(), 0, false, 0, 0, true, 10L, 4, false, TVariantSerializeType.V1),
+                false, null, true, null, "")));
+    }
+
+    @Test
     public void testSchemaChangeArrayToArray() throws DdlException {
-        Column oldColumn = new Column("a", ArrayType.create(Type.TINYINT, true), false, null, true, "0", "");
-        Column newColumn = new Column("a", ArrayType.create(Type.INT, true), false, null, true, "0", "");
+        Assertions.assertThrows(DdlException.class, () -> {
+            Column oldColumn = new Column("a", ArrayType.create(Type.TINYINT, true), false, null, true, "0", "");
+            Column newColumn = new Column("a", ArrayType.create(Type.INT, true), false, null, true, "0", "");
+            oldColumn.checkSchemaChangeAllowed(newColumn);
+            Assertions.fail("No exception throws.");
+        });
+    }
+
+    // A complex-column type change on an internal table rewrites no data, so the old segments would be
+    // decoded with the new nested type. Every nested primitive promotion must be rejected.
+    @Test
+    public void testSchemaChangeNestedPrimitivePromotionRejectedForInternalTable() {
+        List<Type[]> rejected = new ArrayList<>();
+        rejected.add(new Type[] {ArrayType.create(Type.INT, true), ArrayType.create(Type.BIGINT, true)});
+        rejected.add(new Type[] {ArrayType.create(Type.FLOAT, true), ArrayType.create(Type.DOUBLE, true)});
+        rejected.add(new Type[] {ArrayType.create(ArrayType.create(Type.INT, true), true),
+                ArrayType.create(ArrayType.create(Type.BIGINT, true), true)});
+        rejected.add(new Type[] {new MapType(Type.INT, Type.INT), new MapType(Type.INT, Type.BIGINT)});
+        rejected.add(new Type[] {new MapType(Type.INT, Type.INT), new MapType(Type.BIGINT, Type.INT)});
+        rejected.add(new Type[] {new StructType(new StructField("f", Type.INT)),
+                new StructType(new StructField("f", Type.BIGINT))});
+        for (Type[] change : rejected) {
+            Column oldColumn = new Column("a", change[0], false, null, true, "0", "");
+            Column newColumn = new Column("a", change[1], false, null, true, "0", "");
+            DdlException e = Assertions.assertThrows(DdlException.class,
+                    () -> oldColumn.checkSchemaChangeAllowed(newColumn), change[1].toSql());
+            Assertions.assertTrue(e.getMessage().contains("in nested types"), e.getMessage());
+        }
+    }
+
+    @Test
+    public void testSchemaChangeNestedVarcharGrowthAllowedForInternalTable() throws DdlException {
+        Column oldColumn = new Column("a", ArrayType.create(ScalarType.createVarcharType(10), true),
+                false, null, true, "0", "");
+        Column newColumn = new Column("a", ArrayType.create(ScalarType.createVarcharType(20), true),
+                false, null, true, "0", "");
         oldColumn.checkSchemaChangeAllowed(newColumn);
     }
 

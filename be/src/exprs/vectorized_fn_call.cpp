@@ -24,7 +24,6 @@
 #include <gen_cpp/Types_types.h>
 
 #include <memory>
-#include <optional>
 #include <ostream>
 #include <set>
 
@@ -53,6 +52,7 @@
 #include "exprs/function/function_rpc.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
+#include "exprs/raw_fixed_comparison.h"
 #include "exprs/varray_literal.h"
 #include "exprs/vcast_expr.h"
 #include "exprs/vexpr_context.h"
@@ -89,42 +89,6 @@ namespace {
 
 using simd::RawComparisonOp;
 
-std::optional<RawComparisonOp> raw_comparison_op(std::string_view function_name, bool reverse) {
-    RawComparisonOp op;
-    if (function_name == "eq" || function_name == "eq_for_null") {
-        op = RawComparisonOp::EQ;
-    } else if (function_name == "ne") {
-        op = RawComparisonOp::NE;
-    } else if (function_name == "lt") {
-        op = RawComparisonOp::LT;
-    } else if (function_name == "le") {
-        op = RawComparisonOp::LE;
-    } else if (function_name == "gt") {
-        op = RawComparisonOp::GT;
-    } else if (function_name == "ge") {
-        op = RawComparisonOp::GE;
-    } else {
-        return std::nullopt;
-    }
-    if (!reverse || op == RawComparisonOp::EQ || op == RawComparisonOp::NE) {
-        return op;
-    }
-    switch (op) {
-    case RawComparisonOp::LT:
-        return RawComparisonOp::GT;
-    case RawComparisonOp::LE:
-        return RawComparisonOp::GE;
-    case RawComparisonOp::GT:
-        return RawComparisonOp::LT;
-    case RawComparisonOp::GE:
-        return RawComparisonOp::LE;
-    case RawComparisonOp::EQ:
-    case RawComparisonOp::NE:
-        break;
-    }
-    __builtin_unreachable();
-}
-
 bool raw_string_comparison_matches(int comparison, RawComparisonOp op) {
     switch (op) {
     case RawComparisonOp::EQ:
@@ -141,78 +105,6 @@ bool raw_string_comparison_matches(int comparison, RawComparisonOp op) {
         return comparison >= 0;
     }
     __builtin_unreachable();
-}
-
-template <typename T, PrimitiveType PT>
-void execute_raw_comparison(const uint8_t* values, size_t num_values, const Field& literal,
-                            RawComparisonOp op, uint8_t* matches) {
-    const T rhs = literal.get<PT>();
-    simd::raw_compare(values, num_values, rhs, op, matches);
-}
-
-template <typename T>
-bool raw_scalar_comparison_matches(const T& lhs, const T& rhs, RawComparisonOp op) {
-    switch (op) {
-    case RawComparisonOp::EQ:
-        return lhs == rhs;
-    case RawComparisonOp::NE:
-        return lhs != rhs;
-    case RawComparisonOp::LT:
-        return lhs < rhs;
-    case RawComparisonOp::LE:
-        return lhs <= rhs;
-    case RawComparisonOp::GT:
-        return lhs > rhs;
-    case RawComparisonOp::GE:
-        return lhs >= rhs;
-    }
-    __builtin_unreachable();
-}
-
-template <PrimitiveType PT>
-void execute_raw_scalar_comparison(const uint8_t* values, size_t num_values, const Field& literal,
-                                   RawComparisonOp op, uint8_t* matches) {
-    using T = typename PrimitiveTypeTraits<PT>::CppType;
-    const T& rhs = literal.get<PT>();
-    for (size_t row = 0; row < num_values; ++row) {
-        T lhs;
-        std::memcpy(&lhs, values + row * sizeof(T), sizeof(T));
-        matches[row] &= raw_scalar_comparison_matches(lhs, rhs, op) ? 1 : 0;
-    }
-}
-
-size_t raw_comparison_value_size(PrimitiveType primitive_type) {
-    switch (primitive_type) {
-#define RETURN_RAW_COMPARISON_SIZE(TYPE) \
-    case TYPE:                           \
-        return sizeof(typename PrimitiveTypeTraits<TYPE>::CppType)
-        RETURN_RAW_COMPARISON_SIZE(TYPE_BOOLEAN);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_TINYINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_SMALLINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_INT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_BIGINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_LARGEINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_FLOAT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DOUBLE);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATE);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATETIME);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATEV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATETIMEV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_TIMESTAMP_NS);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_TIMESTAMPTZ);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_TIMEV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL32);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL64);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMALV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL128I);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL256);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_IPV4);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_IPV6);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_UUID);
-#undef RETURN_RAW_COMPARISON_SIZE
-    default:
-        return 0;
-    }
 }
 
 } // namespace
@@ -475,94 +367,26 @@ Status VectorizedFnCall::execute_column_impl(VExprContext* context, const Block*
 
 bool VectorizedFnCall::can_execute_on_raw_fixed_values(const DataTypePtr& data_type,
                                                        int column_id) const {
-    if (data_type == nullptr || !raw_comparison_op(_function_name, false).has_value()) {
-        return false;
-    }
-    auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
-    if (!slot_literal.has_value() || slot_literal->slot_index != column_id ||
-        slot_literal->literal.is_null()) {
-        return false;
-    }
-    const auto raw_type = remove_nullable(data_type);
-    if (!remove_nullable(slot_literal->slot_type)->equals(*raw_type) ||
-        !remove_nullable(slot_literal->literal_type)->equals(*raw_type)) {
-        return false;
-    }
-    return raw_comparison_value_size(raw_type->get_primitive_type()) != 0;
+    return extract_raw_fixed_comparison(*this, data_type, column_id).has_value();
 }
 
 Status VectorizedFnCall::execute_on_raw_fixed_values(const uint8_t* values, size_t num_values,
                                                      size_t value_width,
                                                      const DataTypePtr& data_type, int column_id,
                                                      uint8_t* matches) const {
-    if (!can_execute_on_raw_fixed_values(data_type, column_id)) {
+    const auto comparison = extract_raw_fixed_comparison(*this, data_type, column_id);
+    if (!comparison.has_value()) {
         return Status::NotSupported("Expression {} cannot evaluate raw fixed-width values",
                                     expr_name());
     }
-    DORIS_CHECK(values != nullptr || num_values == 0);
-    DORIS_CHECK(matches != nullptr || num_values == 0);
-    const auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
-    DORIS_CHECK(slot_literal.has_value());
-    const auto op = raw_comparison_op(_function_name, slot_literal->literal_on_left);
-    DORIS_CHECK(op.has_value());
-    const auto primitive_type = remove_nullable(data_type)->get_primitive_type();
-    const size_t expected_width = raw_comparison_value_size(primitive_type);
-    if (value_width != expected_width) {
-        return Status::Corruption("Raw expression width {} does not match expected {}", value_width,
-                                  expected_width);
-    }
-    switch (primitive_type) {
-    case TYPE_INT:
-        execute_raw_comparison<int32_t, TYPE_INT>(values, num_values, slot_literal->literal, *op,
-                                                  matches);
-        break;
-    case TYPE_BIGINT:
-        execute_raw_comparison<int64_t, TYPE_BIGINT>(values, num_values, slot_literal->literal, *op,
-                                                     matches);
-        break;
-    case TYPE_FLOAT:
-        execute_raw_comparison<float, TYPE_FLOAT>(values, num_values, slot_literal->literal, *op,
-                                                  matches);
-        break;
-    case TYPE_DOUBLE:
-        execute_raw_comparison<double, TYPE_DOUBLE>(values, num_values, slot_literal->literal, *op,
-                                                    matches);
-        break;
-#define EXECUTE_RAW_SCALAR_COMPARISON(TYPE)                                                 \
-    case TYPE:                                                                              \
-        execute_raw_scalar_comparison<TYPE>(values, num_values, slot_literal->literal, *op, \
-                                            matches);                                       \
-        break
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_BOOLEAN);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TINYINT);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_SMALLINT);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_LARGEINT);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATE);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATETIME);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATEV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATETIMEV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TIMESTAMP_NS);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TIMESTAMPTZ);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TIMEV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL32);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL64);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMALV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL128I);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL256);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_IPV4);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_IPV6);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_UUID);
-#undef EXECUTE_RAW_SCALAR_COMPARISON
-    default:
-        __builtin_unreachable();
-    }
-    return Status::OK();
+    return execute_raw_fixed_comparison(*comparison, values, num_values, value_width, matches);
 }
 
 bool VectorizedFnCall::can_execute_on_raw_binary_values(const DataTypePtr& data_type,
                                                         int column_id) const {
     if (data_type == nullptr || !is_string_type(remove_nullable(data_type)->get_primitive_type()) ||
-        !raw_comparison_op(_function_name, false).has_value()) {
+        _fn.binary_type != TFunctionBinaryType::BUILTIN ||
+        !raw_comparison_op(op(), false).has_value()) {
         return false;
     }
     const auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
@@ -582,13 +406,14 @@ Status VectorizedFnCall::execute_on_raw_binary_values(const StringRef* values, s
     DORIS_CHECK(matches != nullptr || num_values == 0);
     const auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
     DORIS_CHECK(slot_literal.has_value());
-    const auto op = raw_comparison_op(_function_name, slot_literal->literal_on_left);
-    DORIS_CHECK(op.has_value());
+    const auto comparison_op = raw_comparison_op(op(), slot_literal->literal_on_left);
+    DORIS_CHECK(comparison_op.has_value());
     const auto& literal = slot_literal->literal.get<TYPE_STRING>();
     const StringRef literal_ref(literal.data(), literal.size());
     for (size_t row = 0; row < num_values; ++row) {
         matches[row] &=
-                raw_string_comparison_matches(values[row].compare(literal_ref), *op) ? 1 : 0;
+                raw_string_comparison_matches(values[row].compare(literal_ref), *comparison_op) ? 1
+                                                                                                : 0;
     }
     return Status::OK();
 }
@@ -970,13 +795,12 @@ Status VectorizedFnCall::evaluate_ann_range_search(
     }
 
     const auto& user_params = range_search_runtime.user_params;
-    if (user_params.should_fallback_ann_index_by_small_candidate(origin_num, rows_of_segment)) {
+    if (user_params.should_fallback_by_distance_budget(origin_num, range_search_runtime.dim)) {
         VLOG_DEBUG << fmt::format(
-                "Ann range search input rows {} reach small candidate threshold, "
-                "rows_of_segment: {}, absolute_threshold: {}, percent_threshold: {}, "
-                "will not use ann index to filter",
-                origin_num, rows_of_segment, user_params.ann_index_candidate_rows_threshold,
-                user_params.ann_index_candidate_rows_percent_threshold);
+                "Skipping ANN range search for {} candidates among {} rows of dimension {} "
+                "within distance budget {}",
+                origin_num, rows_of_segment, range_search_runtime.dim,
+                user_params.ann_index_max_distance_computations);
         ann_index_stats.fall_back_brute_force_cnt += 1;
         ann_index_stats.range_fallback_by_small_candidate_cnt += 1;
         ann_index_stats.range_fallback_small_candidate_rows += origin_num;

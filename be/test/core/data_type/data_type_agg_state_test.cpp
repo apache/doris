@@ -21,6 +21,8 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
 
@@ -134,15 +136,19 @@ void insert_data_agg_state(MutableColumns* agg_state_cols, DataTypePtr datatype_
             // std::cout<<"insert_data_agg_state: "<<val<<" "<<val.size()<<" "<<column->get_data_at(i).to_string()<<std::endl;
         }
     } else {
-        assert_cast<ColumnFixedLengthObject*>((*agg_state_cols)[0].get())->set_item_size(8);
-        column_fixed->resize(rows_value);
+        auto* fixed_col = assert_cast<ColumnFixedLengthObject*>((*agg_state_cols)[0].get());
+        fixed_col->set_item_size(sizeof(uint64_t));
+        fixed_col->resize(rows_value);
         ASSERT_EQ(assert_cast<const DataTypeAggState*>(datatype_agg_state.get())
                           ->get_serialized_type()
                           ->get_primitive_type(),
                   TYPE_FIXED_LENGTH_OBJECT);
-        auto& data = assert_cast<ColumnFixedLengthObject*>((*agg_state_cols)[0].get())->get_data();
-        for (size_t i = 0; i != rows_value; ++i) {
-            data[i] = i;
+        ASSERT_EQ(fixed_col->item_size(), sizeof(uint64_t));
+        auto& data = fixed_col->get_data();
+        ASSERT_EQ(data.size(), static_cast<size_t>(rows_value) * sizeof(uint64_t));
+        for (size_t i = 0; i != fixed_col->size(); ++i) {
+            uint64_t value = i;
+            std::memcpy(data.data() + i * sizeof(uint64_t), &value, sizeof(uint64_t));
         }
     }
     std::cout << "finish insert data" << std::endl;
@@ -245,9 +251,17 @@ TEST_P(DataTypeAggStateTest, SerializeDeserializeTest2) {
     auto column2 = datatype_agg_state_count->create_column();
     datatype_agg_state_count->deserialize(buf.get(), &column2,
                                           BeExecVersionManager::get_newest_version());
-    for (size_t i = 0; i != rows_value; ++i) {
-        auto* column_res = assert_cast<ColumnFixedLengthObject*>(column2.get());
-        ASSERT_EQ(column->get_data_at(i).to_string(), column_res->get_data_at(i).to_string());
+    auto* column_res = assert_cast<ColumnFixedLengthObject*>(column2.get());
+    ASSERT_EQ(column->size(), column_res->size());
+    ASSERT_EQ(column->item_size(), column_res->item_size());
+    for (size_t i = 0; i != column->size(); ++i) {
+        auto expected = column->get_data_at(i);
+        auto actual = column_res->get_data_at(i);
+        ASSERT_EQ(expected.to_string(), actual.to_string());
+        ASSERT_EQ(actual.size, sizeof(uint64_t));
+        uint64_t decoded = 0;
+        std::memcpy(&decoded, actual.data, sizeof(uint64_t));
+        ASSERT_EQ(decoded, i);
     }
     helper->serialize_deserialize_assert(agg_state_cols, {datatype_agg_state_count});
     std::cout << "finish serialize deserialize test2" << std::endl;

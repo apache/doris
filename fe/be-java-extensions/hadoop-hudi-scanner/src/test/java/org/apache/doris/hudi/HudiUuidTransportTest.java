@@ -28,6 +28,7 @@ import org.apache.avro.generic.GenericRecord;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat;
 import org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe;
+import org.apache.hadoop.hive.ql.io.parquet.serde.primitive.ParquetPrimitiveInspectorFactory;
 import org.apache.hadoop.hive.serde2.objectinspector.StructField;
 import org.apache.hadoop.hive.serde2.objectinspector.StructObjectInspector;
 import org.apache.hadoop.hive.serde2.objectinspector.primitive.PrimitiveObjectInspectorFactory;
@@ -41,6 +42,7 @@ import org.apache.hadoop.mapred.RecordReader;
 import org.apache.hadoop.mapred.Reporter;
 import org.apache.hudi.hadoop.utils.HoodieRealtimeRecordReaderUtils;
 import org.apache.parquet.avro.AvroParquetWriter;
+import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.junit.Assert;
 import org.junit.Test;
@@ -93,6 +95,45 @@ public class HudiUuidTransportTest {
     }
 
     @Test
+    public void testUuidTextUsesNativeCastGrammar() {
+        for (boolean strict : new boolean[] {false, true}) {
+            HadoopHudiColumnValue value = new HadoopHudiColumnValue(ZoneOffset.UTC, strict);
+            value.setField(ColumnType.parseType("id", "uuid"),
+                    PrimitiveObjectInspectorFactory.writableStringObjectInspector);
+            for (String text : Arrays.asList(UUID_VALUE.toString(), UUID_VALUE.toString().replace("-", ""))) {
+                value.setRow(new Text(text));
+                Assert.assertFalse(value.isNull());
+                Assert.assertEquals(UUID_VALUE, value.getUuid());
+            }
+            for (String text : Arrays.asList("1-1-1-1-1", UUID_VALUE.toString().replace('0', (char) 0xff10))) {
+                value.setRow(new Text(text));
+                if (strict) {
+                    Assert.assertThrows(IllegalArgumentException.class, value::isNull);
+                } else {
+                    Assert.assertTrue(value.isNull());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testBinaryUuidBeforeHiveStringInspection() {
+        HadoopHudiColumnValue value = new HadoopHudiColumnValue(ZoneOffset.UTC);
+        value.setField(ColumnType.parseType("id", "uuid"),
+                ParquetPrimitiveInspectorFactory.parquetStringInspector);
+        for (UUID expected : Arrays.asList(UUID_VALUE, new UUID(0, 0), new UUID(-1, -1))) {
+            byte[] bytes = ByteBuffer.allocate(16).putLong(expected.getMostSignificantBits())
+                    .putLong(expected.getLeastSignificantBits()).array();
+            BytesWritable padded = new BytesWritable(bytes);
+            padded.setCapacity(64);
+            value.setRow(padded);
+            Assert.assertEquals(expected, value.getUuid());
+        }
+        value.setRow(new BytesWritable(UUID_VALUE.toString().getBytes(StandardCharsets.UTF_8)));
+        Assert.assertEquals(UUID_VALUE, value.getUuid());
+    }
+
+    @Test
     public void testNestedUuidThroughHudiWritableSerdeAndJniVector() throws Exception {
         OffHeap.setTesting();
         for (boolean fixed : new boolean[] {false, true}) {
@@ -138,46 +179,64 @@ public class HudiUuidTransportTest {
 
     @Test
     public void testParquetStringAndFixedUuidWithNormalizedHiveSchema() throws Exception {
+        assertParquetUuidTransport(false, false, "binary");
+        assertParquetUuidTransport(true, false, "binary");
+    }
+
+    @Test
+    public void testParquetUuidAnnotationWithHiveStringInspector() throws Exception {
+        assertParquetUuidTransport(false, true, "string");
+    }
+
+    private void assertParquetUuidTransport(boolean fixed, boolean writeUuid, String hiveType) throws Exception {
         Path directory = Files.createTempDirectory("hudi-uuid");
         try {
-            for (boolean fixed : new boolean[] {false, true}) {
-                Path file = directory.resolve(fixed + ".parquet");
-                Schema uuid = LogicalTypes.uuid().addToSchema(fixed
-                        ? Schema.createFixed("uuid_fixed", null, null, 16) : Schema.create(Schema.Type.STRING));
-                Schema record = Schema.createRecord("uuid_record", null, null, false);
-                record.setFields(Arrays.asList(new Schema.Field("id", uuid)));
-                GenericRecord row = new GenericData.Record(record);
-                row.put("id", fixed ? new GenericData.Fixed(uuid, uuidBytes()) : UUID_VALUE.toString());
-                JobConf conf = new JobConf(false);
-                conf.set("fs.file.impl", "org.apache.hadoop.fs.RawLocalFileSystem");
-                org.apache.hadoop.fs.Path hadoopPath = new org.apache.hadoop.fs.Path(file.toUri());
-                try (ParquetWriter<GenericRecord> writer = AvroParquetWriter.<GenericRecord>builder(hadoopPath)
-                        .withSchema(record).withConf(conf).build()) {
-                    writer.write(row);
-                }
-                conf.set("columns", "id");
-                conf.set("columns.types", "binary");
-                conf.set("hive.io.file.read.all.columns", "true");
-                Properties properties = new Properties();
-                properties.setProperty("columns", "id");
-                properties.setProperty("columns.types", "binary");
-                ParquetHiveSerDe serde = new ParquetHiveSerDe();
-                serde.initialize(conf, properties);
-                StructObjectInspector inspector = (StructObjectInspector) serde.getObjectInspector();
-                StructField field = inspector.getStructFieldRef("id");
-                try (RecordReader<NullWritable, ArrayWritable> reader = new MapredParquetInputFormat()
-                        .getRecordReader(new FileSplit(hadoopPath, 0, Files.size(file), new String[0]),
-                                conf, Reporter.NULL)) {
-                    ArrayWritable writable = reader.createValue();
-                    Assert.assertTrue(reader.next(reader.createKey(), writable));
-                    HadoopHudiColumnValue value = new HadoopHudiColumnValue(ZoneOffset.UTC);
-                    value.setField(ColumnType.parseType("id", "uuid"), field.getFieldObjectInspector());
-                    value.setRow(inspector.getStructFieldData(serde.deserialize(writable), field));
-                    Assert.assertEquals(UUID_VALUE, value.getUuid());
-                    Assert.assertFalse(reader.next(reader.createKey(), writable));
-                } finally {
-                    Files.deleteIfExists(file);
-                }
+            Path file = directory.resolve(fixed + ".parquet");
+            Schema uuid = LogicalTypes.uuid().addToSchema(fixed
+                    ? Schema.createFixed("uuid_fixed", null, null, 16) : Schema.create(Schema.Type.STRING));
+            Schema record = Schema.createRecord("uuid_record", null, null, false);
+            record.setFields(Arrays.asList(new Schema.Field("id", uuid)));
+            GenericRecord row = new GenericData.Record(record);
+            row.put("id", fixed ? new GenericData.Fixed(uuid, uuidBytes()) : UUID_VALUE.toString());
+            JobConf conf = new JobConf(false);
+            conf.setBoolean("parquet.avro.write-parquet-uuid", writeUuid);
+            conf.set("fs.file.impl", "org.apache.hadoop.fs.RawLocalFileSystem");
+            org.apache.hadoop.fs.Path hadoopPath = new org.apache.hadoop.fs.Path(file.toUri());
+            try (ParquetWriter<GenericRecord> writer = AvroParquetWriter.<GenericRecord>builder(hadoopPath)
+                    .withSchema(record).withConf(conf).build()) {
+                writer.write(row);
+            }
+            if (writeUuid) {
+                org.apache.parquet.schema.PrimitiveType physical = ParquetFileReader.readFooter(conf, hadoopPath)
+                        .getFileMetaData().getSchema().getType("id").asPrimitiveType();
+                Assert.assertEquals(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY,
+                        physical.getPrimitiveTypeName());
+                Assert.assertEquals(16, physical.getTypeLength());
+                Assert.assertEquals(org.apache.parquet.schema.LogicalTypeAnnotation.uuidType(),
+                        physical.getLogicalTypeAnnotation());
+            }
+            conf.set("columns", "id");
+            conf.set("columns.types", hiveType);
+            conf.set("hive.io.file.read.all.columns", "true");
+            Properties properties = new Properties();
+            properties.setProperty("columns", "id");
+            properties.setProperty("columns.types", hiveType);
+            ParquetHiveSerDe serde = new ParquetHiveSerDe();
+            serde.initialize(conf, properties);
+            StructObjectInspector inspector = (StructObjectInspector) serde.getObjectInspector();
+            StructField field = inspector.getStructFieldRef("id");
+            try (RecordReader<NullWritable, ArrayWritable> reader = new MapredParquetInputFormat()
+                    .getRecordReader(new FileSplit(hadoopPath, 0, Files.size(file), new String[0]),
+                            conf, Reporter.NULL)) {
+                ArrayWritable writable = reader.createValue();
+                Assert.assertTrue(reader.next(reader.createKey(), writable));
+                HadoopHudiColumnValue value = new HadoopHudiColumnValue(ZoneOffset.UTC);
+                value.setField(ColumnType.parseType("id", "uuid"), field.getFieldObjectInspector());
+                value.setRow(inspector.getStructFieldData(serde.deserialize(writable), field));
+                Assert.assertEquals(UUID_VALUE, value.getUuid());
+                Assert.assertFalse(reader.next(reader.createKey(), writable));
+            } finally {
+                Files.deleteIfExists(file);
             }
         } finally {
             try (java.util.stream.Stream<Path> files = Files.list(directory)) {
@@ -207,6 +266,9 @@ public class HudiUuidTransportTest {
         ColumnType[] actual = (ColumnType[]) types.get(scanner);
         Assert.assertEquals(ColumnType.Type.UUID, actual[0].getChildTypes().get(0).getType());
         Assert.assertEquals(ColumnType.Type.UUID, actual[1].getType());
+        Field ids = HadoopHudiJniScanner.class.getDeclaredField("requiredColumnIds");
+        ids.setAccessible(true);
+        Assert.assertEquals(Arrays.asList(2, 0), ids.get(scanner));
         Method properties = HadoopHudiJniScanner.class.getDeclaredMethod("getReaderProperties");
         properties.setAccessible(true);
         Assert.assertEquals("binary,string,array<binary>",

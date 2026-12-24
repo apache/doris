@@ -178,13 +178,14 @@ void propagate_native_max_levels(ParquetColumnSchema* schema) {
     }
 }
 
-void rebuild_logical_complex_type(ParquetColumnSchema* schema) {
+void rebuild_logical_complex_type(ParquetColumnSchema* schema, bool force = false) {
     DORIS_CHECK(schema != nullptr);
     schema->contains_variant = schema->kind == ParquetColumnSchemaKind::VARIANT;
     for (const auto& child : schema->children) {
         schema->contains_variant |= child->contains_variant;
     }
-    if (schema->kind == ParquetColumnSchemaKind::VARIANT || !schema->contains_variant) {
+    // Table-selected UUID leaves also change their enclosing collection or struct type.
+    if (schema->kind == ParquetColumnSchemaKind::VARIANT || (!force && !schema->contains_variant)) {
         return;
     }
 
@@ -327,6 +328,42 @@ Status build_parquet_column_schema(const NativeFieldDescriptor& schema,
                 build_native_node_schema(native_fields[field_idx], cast_set<int32_t>(field_idx)));
     }
     return Status::OK();
+}
+
+bool apply_uuid_types(format::ColumnDefinition* column, ParquetColumnSchema* schema) {
+    DORIS_CHECK(column->local_id == schema->local_id);
+    const auto requested = remove_nullable(column->type)->get_primitive_type();
+    const auto physical = remove_nullable(schema->type)->get_primitive_type();
+    auto& descriptor = schema->type_descriptor;
+    // Hudi's default Avro writer stores UUID as unannotated FIXED(16). Decoding these bytes
+    // as text before a UUID cast produces NULL, for example for fedcba98-7654-3210-8123-456789abcdef.
+    if (requested == TYPE_UUID && (physical == TYPE_STRING || physical == TYPE_VARBINARY) &&
+        descriptor.physical_type == tparquet::Type::FIXED_LEN_BYTE_ARRAY &&
+        descriptor.fixed_length == 16 && !descriptor.is_decimal &&
+        !descriptor.is_string_annotation && descriptor.unsupported_reason.empty()) {
+        schema->type = column->type->is_nullable() && !schema->type->is_nullable()
+                               ? remove_nullable(column->type)
+                               : column->type;
+        descriptor.doris_type = schema->type;
+        // Physical bounds are binary, not the canonical UUID text seen by predicates.
+        descriptor.is_uuid = true;
+        return true;
+    }
+    if (schema->children.empty()) {
+        // A legacy STRING UUID still needs the ordinary text-to-UUID cast; do not reinterpret it.
+        column->type = make_nullable(schema->type);
+        return false;
+    }
+    DORIS_CHECK(column->children.size() == schema->children.size());
+    bool changed = false;
+    for (size_t i = 0; i < column->children.size(); ++i) {
+        changed |= apply_uuid_types(&column->children[i], schema->children[i].get());
+    }
+    if (changed) {
+        rebuild_logical_complex_type(schema, true);
+        column->type = make_nullable(schema->type);
+    }
+    return changed;
 }
 
 Status apply_variant_schema_overrides(

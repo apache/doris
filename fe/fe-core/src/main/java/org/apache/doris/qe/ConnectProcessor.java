@@ -90,6 +90,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -761,6 +762,19 @@ public abstract class ConnectProcessor {
         }
     }
 
+    static void restoreForwardedIdentity(ConnectContext ctx, TMasterOpRequest request) {
+        if (request.isSetCurrentUserIdent()) {
+            UserIdentity currentUserIdentity = UserIdentity.fromThrift(request.getCurrentUserIdent());
+            ctx.setCurrentUserIdentity(currentUserIdentity);
+        } else {
+            ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(request.user, "%"));
+        }
+        // A legacy sender supplies no mapped roles. Never retain the previous request's roles.
+        ctx.setAuthenticatedRoles(request.isSetCurrentUserIdent()
+                && request.getCurrentUserIdent().isSetAuthenticatedRoles()
+                ? request.getCurrentUserIdent().getAuthenticatedRoles() : Collections.emptySet());
+    }
+
     public TMasterOpResult proxyExecute(TMasterOpRequest request) throws TException {
         ctx.setDatabase(request.db);
         ctx.setEnv(Env.getCurrentEnv());
@@ -771,12 +785,7 @@ public abstract class ConnectProcessor {
         if (request.isSetStmtId()) {
             ctx.setForwardedStmtId(request.getStmtId());
         }
-        if (request.isSetCurrentUserIdent()) {
-            UserIdentity currentUserIdentity = UserIdentity.fromThrift(request.getCurrentUserIdent());
-            ctx.setCurrentUserIdentity(currentUserIdentity);
-        } else {
-            ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(request.user, "%"));
-        }
+        restoreForwardedIdentity(ctx, request);
         if (request.isFoldConstantByBe()) {
             ctx.getSessionVariable().setEnableFoldConstantByBe(request.foldConstantByBe);
         }
@@ -888,6 +897,12 @@ public abstract class ConnectProcessor {
             }
         }
         if (executor != null) {
+            StmtExecutor auditExecutor = request.isSetPrepareExecuteBuffer() ? ctx.getExecutor() : executor;
+            List<Long> auditStatisticsBackendIds = Lists.newArrayList(
+                    AuditLogHelper.getAuditStatisticsBackendIds(auditExecutor));
+            if (!auditStatisticsBackendIds.isEmpty()) {
+                result.setAuditStatisticsBackendIds(auditStatisticsBackendIds);
+            }
             if (executor.getProxyShowResultSet() != null) {
                 result.setResultSet(executor.getProxyShowResultSet().tothrift());
             } else if (!executor.getProxyQueryResultBufList().isEmpty()) {

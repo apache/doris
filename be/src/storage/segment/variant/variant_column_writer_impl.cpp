@@ -1360,6 +1360,11 @@ Status VariantV1ColumnWriter::init() {
                 _opts, _tablet_column, _nested_group_provider.get(), &_statistics);
         return _streaming_compaction_writer->init();
     }
+    if (_tablet_column->executes_as_variant_v2()) {
+        return Status::InternalError(
+                "VARIANT column {} of serialize type V2 requires the Variant V2 writer",
+                _tablet_column->name());
+    }
     DCHECK(_tablet_column->variant_max_subcolumns_count() >= 0)
             << "max subcolumns count is: " << _tablet_column->variant_max_subcolumns_count();
     int count = _tablet_column->variant_max_subcolumns_count();
@@ -2338,12 +2343,25 @@ Status VariantSubcolumnWriter::finalize() {
                                                                       true /* is_nullable */);
         } else {
             flush_type = storage_type != nullptr ? storage_type : merged_type;
+            UInt32 precision = 0;
             for (auto& chunk : _chunks) {
                 if (chunk.builder->non_null_rows() == 0) {
                     continue;
                 }
                 RETURN_IF_ERROR(chunk.builder->convert_to(flush_type));
                 non_null_value_size += chunk.builder->rowids().size();
+                if (!storage_type) {
+                    precision = std::max(precision,
+                                         variant_decimal_precision(*chunk.builder->column()));
+                }
+            }
+            if (precision) {
+                flush_type = with_variant_decimal_precision(flush_type, precision);
+                for (auto& chunk : _chunks) {
+                    if (chunk.builder->non_null_rows()) {
+                        RETURN_IF_ERROR(chunk.builder->convert_to(flush_type, false));
+                    }
+                }
             }
         }
     }
@@ -2462,6 +2480,12 @@ Status VariantDocCompactWriter::_initialize_v2_shredder() {
     RETURN_IF_ERROR(variant_writer_helpers::make_variant_shredder_options(
             *_opts.rowset_ctx->tablet_schema, parent_column, VariantShredderPhysicalLayout::DOC,
             &options));
+    // Doc value columns are only in a compaction output schema, which chose the dynamic paths that
+    // the column extracts for all its doc buckets.
+    const auto* path_set_info =
+            _opts.rowset_ctx->tablet_schema->try_path_set_info(parent_column.unique_id());
+    DORIS_CHECK(path_set_info != nullptr);
+    options.compaction_extracted_paths = &path_set_info->sub_path_set;
     _v2_shredder = std::make_unique<VariantShredder>(std::move(options));
     return Status::OK();
 }

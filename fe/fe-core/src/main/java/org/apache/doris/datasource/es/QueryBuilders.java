@@ -308,6 +308,7 @@ public final class QueryBuilders {
 
     private static boolean isEsQuery(Expr expr) {
         return expr instanceof FunctionCallExpr
+                && !((FunctionCallExpr) expr).isNonBuiltinFunction()
                 && "esquery".equalsIgnoreCase(((FunctionCallExpr) expr).getFnName().getFunction());
     }
 
@@ -336,6 +337,12 @@ public final class QueryBuilders {
     public static QueryBuilder toEsDsl(Expr expr, List<Expr> notPushDownList, Map<String, String> fieldsContext,
             BuilderOptions builderOptions, Map<String, String> column2typeMap) {
         if (expr == null) {
+            return null;
+        }
+        // Keep the whole predicate local before peeling casts or splitting OR/NOT.
+        if (expr.contains((Expr child) -> child instanceof FunctionCallExpr
+                && ((FunctionCallExpr) child).isNonBuiltinFunction())) {
+            notPushDownList.add(expr);
             return null;
         }
         // esquery functionCallExpr will be rewritten to castExpr in where clause rewriter,

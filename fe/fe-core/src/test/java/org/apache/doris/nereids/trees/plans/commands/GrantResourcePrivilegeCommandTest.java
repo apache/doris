@@ -51,17 +51,9 @@ public class GrantResourcePrivilegeCommandTest extends TestWithFeService {
     public void testResource() {
         String createUserSql = "CREATE USER 'jack'";
         String createRoleSql = "CREATE ROLE role1";
-        String resourceSql = "GRANT USAGE_PRIV ON RESOURCE 'jdbc_resource' TO 'jack'@'%';";
-        String createJdbcResourceSql = "CREATE EXTERNAL RESOURCE \"jdbc_resource\"\n"
-                + "PROPERTIES\n"
-                + "(\n"
-                + " \"type\" = \"jdbc\",\n"
-                + " \"user\" = \"jdbc_user\",\n"
-                + " \"password\" = \"jdbc_passwd\",\n"
-                + " \"jdbc_url\" = \"jdbc:mysql://127.0.0.1:3316/doris_test?useSSL=false\",\n"
-                + " \"driver_url\" = \"https://doris-regression-hk.oss-cn-hongkong.aliyuncs.com/regression/jdbc_driver/mysql-connector-java-8.0.25.jar\",\n"
-                + " \"driver_class\" = \"com.mysql.cj.jdbc.Driver\"\n"
-                + ");";
+        String resourceSql = "GRANT USAGE_PRIV ON RESOURCE 'hdfs_resource' TO 'jack'@'%';";
+        String createResourceSql = "CREATE RESOURCE \"hdfs_resource\" PROPERTIES "
+                + "(\"type\" = \"hdfs\", \"fs.defaultFS\" = \"file:///\");";
 
         NereidsParser nereidsParser = new NereidsParser();
 
@@ -73,7 +65,7 @@ public class GrantResourcePrivilegeCommandTest extends TestWithFeService {
         Assertions.assertTrue(logicalPlan1 instanceof CreateRoleCommand);
         Assertions.assertDoesNotThrow(() -> ((CreateRoleCommand) logicalPlan1).run(connectContext, null));
 
-        LogicalPlan logicalPlan2 = nereidsParser.parseSingle(createJdbcResourceSql);
+        LogicalPlan logicalPlan2 = nereidsParser.parseSingle(createResourceSql);
         Assertions.assertTrue(logicalPlan2 instanceof CreateResourceCommand);
         Assertions.assertDoesNotThrow(() -> ((CreateResourceCommand) logicalPlan2).run(connectContext, null));
 
@@ -81,7 +73,7 @@ public class GrantResourcePrivilegeCommandTest extends TestWithFeService {
         Assertions.assertTrue(plan instanceof GrantResourcePrivilegeCommand);
         Assertions.assertDoesNotThrow(() -> ((GrantResourcePrivilegeCommand) plan).run(connectContext, null));
 
-        resourceSql = "GRANT USAGE_PRIV ON RESOURCE 'jdbc_resource' TO ROLE 'role1';";
+        resourceSql = "GRANT USAGE_PRIV ON RESOURCE 'hdfs_resource' TO ROLE 'role1';";
         LogicalPlan plan1 = nereidsParser.parseSingle(resourceSql);
         Assertions.assertTrue(plan instanceof GrantResourcePrivilegeCommand);
         Assertions.assertDoesNotThrow(() -> ((GrantResourcePrivilegeCommand) plan1).run(connectContext, null));

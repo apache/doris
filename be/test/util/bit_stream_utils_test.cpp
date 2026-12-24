@@ -17,15 +17,14 @@
 
 #include "util/bit_stream_utils.h"
 
-#include <gtest/gtest-message.h>
-#include <gtest/gtest-test-part.h>
+#include <gtest/gtest.h>
 
+#include <algorithm>
 #include <boost/utility/binary.hpp>
 #include <cstdint>
 #include <string>
 #include <vector>
 
-#include "gtest/gtest_pred_impl.h"
 #include "util/bit_stream_utils.inline.h"
 #include "util/bit_util.h"
 #include "util/faststring.h"
@@ -37,6 +36,36 @@ namespace doris {
 
 const int kMaxWidth = 64;
 class TestBitStreamUtil : public testing::Test {};
+
+TEST(TestBitStreamUtil, UnpackMisalignedUint32Batches) {
+    for (int width = 1; width <= 32; ++width) {
+        for (int count : {31, 32, 33, 64, 255, 1027}) {
+            const int bytes = (count * width + 7) / 8;
+            vector<uint8_t> input(bytes + 1);
+            auto* data = input.data() + 1;
+            for (int i = 0; i < bytes; ++i) {
+                data[i] = static_cast<uint8_t>(i * 137 + width);
+            }
+            for (int length : {bytes, bytes - 1}) {
+                vector<uint32_t> buffer(count + 2, 0xdeadbeef);
+                uint32_t* output = buffer.data() + 1;
+                const auto [next, n] = BitPacking::UnpackValues(width, data, length, count, output);
+                ASSERT_EQ(n, std::min(count, length * 8 / width));
+                EXPECT_EQ(next, data + (n * width + 7) / 8);
+                EXPECT_EQ(buffer.front(), 0xdeadbeef);
+                EXPECT_EQ(output[n], 0xdeadbeef);
+                for (int i = 0; i < n; ++i) {
+                    uint32_t value = 0;
+                    for (int j = 0; j < width; ++j) {
+                        const int bit = i * width + j;
+                        value |= static_cast<uint32_t>((data[bit / 8] >> (bit % 8)) & 1) << j;
+                    }
+                    ASSERT_EQ(output[i], value) << width << " bits at index " << i;
+                }
+            }
+        }
+    }
+}
 
 TEST(TestBitStreamUtil, TestBool) {
     const int len_bytes = 2;

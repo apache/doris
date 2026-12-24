@@ -99,6 +99,42 @@ public class BitmapValueTest {
     }
 
     @Test
+    public void testEmptyXorBitmapOwnsResult() {
+        BitmapValue right = new BitmapValue();
+        right.add(20);
+        right.add(30);
+        BitmapValue result = new BitmapValue();
+
+        result.xor(right);
+        Assert.assertEquals(right, result);
+        result.add(40);
+        Assert.assertFalse(right.contains(40));
+    }
+
+    @Test
+    public void testSingleXorBitmap() {
+        BitmapValue right = new BitmapValue();
+        right.add(20);
+        right.add(30);
+        BitmapValue disjoint = new BitmapValue();
+        disjoint.add(Long.MAX_VALUE);
+
+        disjoint.xor(right);
+        Assert.assertEquals(3, disjoint.cardinality());
+        Assert.assertTrue(disjoint.contains(Long.MAX_VALUE));
+        Assert.assertTrue(disjoint.contains(20));
+        Assert.assertTrue(disjoint.contains(30));
+        Assert.assertEquals(2, right.cardinality());
+
+        BitmapValue overlapping = new BitmapValue();
+        overlapping.add(20);
+        overlapping.xor(right);
+        Assert.assertEquals(1, overlapping.cardinality());
+        Assert.assertTrue(overlapping.contains(30));
+        Assert.assertTrue(right.contains(20));
+    }
+
+    @Test
     public void testBitmapValueAnd() {
         // empty and empty
         BitmapValue bitmapValue1 = new BitmapValue();

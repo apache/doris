@@ -50,15 +50,14 @@
 namespace doris {
 #include "common/compile_check_begin.h"
 
-using ConstColumnVariant =
-        std::variant<const ColumnUInt8*, const ColumnInt8*, const ColumnInt16*, const ColumnInt32*,
-                     const ColumnInt64*, const ColumnInt128*, const ColumnFloat32*,
-                     const ColumnFloat64*, const ColumnString*, const ColumnVarbinary*,
-                     const ColumnArray*, const ColumnIPv4*, const ColumnIPv6*, const ColumnUUID*,
-                     const ColumnDecimal32*, const ColumnDecimal64*, const ColumnDecimal128V2*,
-                     const ColumnDecimal128V3*, const ColumnDecimal256*, const ColumnDate*,
-                     const ColumnDateTime*, const ColumnDateV2*, const ColumnDateTimeV2*,
-                     const ColumnTime*, const ColumnTimeStampNs*, const ColumnTimeV2*>;
+using ConstColumnVariant = std::variant<
+        const ColumnUInt8*, const ColumnInt8*, const ColumnInt16*, const ColumnInt32*,
+        const ColumnInt64*, const ColumnInt128*, const ColumnFloat32*, const ColumnFloat64*,
+        const ColumnString*, const ColumnVarbinary*, const ColumnArray*, const ColumnIPv4*,
+        const ColumnIPv6*, const ColumnUUID*, const ColumnDecimal32*, const ColumnDecimal64*,
+        const ColumnDecimal128V2*, const ColumnDecimal128V3*, const ColumnDecimal256*,
+        const ColumnDate*, const ColumnDateTime*, const ColumnDateV2*, const ColumnDateTimeV2*,
+        const ColumnTime*, const ColumnTimeStampNs*, const ColumnTimeV2*, const ColumnTimeStampTz*>;
 
 template <typename T>
 struct is_column_vector : std::false_type {};
@@ -496,6 +495,7 @@ private:
             DISPATCH_PRIMITIVE_TYPE(TYPE_DATETIMEV2, ColumnDateTimeV2)
             DISPATCH_PRIMITIVE_TYPE(TYPE_TIME, ColumnTime)
             DISPATCH_PRIMITIVE_TYPE(TYPE_TIMESTAMP_NS, ColumnTimeStampNs)
+            DISPATCH_PRIMITIVE_TYPE(TYPE_TIMESTAMPTZ, ColumnTimeStampTz)
             DISPATCH_PRIMITIVE_TYPE(TYPE_TIMEV2, ColumnTimeV2)
         default:
             return Status::InternalError("Unsupported type in array_sort");

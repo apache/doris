@@ -104,7 +104,8 @@ enum TPrimitiveType {
   VARBINARY = 43, // represent varbinary type
   TIMESTAMPTZ = 44, // timestamp with time zone
   TIMESTAMP_NS = 45, // signed nanoseconds since the Unix epoch
-  UUID = 46
+  UUID = 46,
+  FILE = 47
 }
 
 enum TTypeNodeType {
@@ -113,6 +114,7 @@ enum TTypeNodeType {
     MAP = 2,
     STRUCT = 3,
     VARIANT = 4,
+    FILE = 5,
 }
 
 enum TStorageBackendType {
@@ -167,7 +169,7 @@ struct TTypeNode {
     // only set for scalar types
     2: optional TScalarType scalar_type
 
-    // only used for structs; has struct_fields.size() corresponding child types
+    // used for STRUCT and FILE; has struct_fields.size() corresponding child types
     3: optional list<TStructField> struct_fields
 
     // old version used for array
@@ -280,6 +282,14 @@ enum TRuntimeFilterMode {
 
   // All fiters are computed in the BE, and are published globally.
   GLOBAL = 3
+}
+
+// How a VARIANT column shreds its paths. It only changes what variant_max_subcolumns_count == 0
+// means: V1 materializes every dynamic path, V2 none and keeps them in the sparse column.
+// Mirrors VariantSerializeTypePB in olap_file.proto.
+enum TVariantSerializeType {
+  V1 = 0,
+  V2 = 1
 }
 
 struct TColumnType {
@@ -787,6 +797,8 @@ struct TUserIdentity {
     1: optional string username
     2: optional string host
     3: optional bool is_domain
+    // Session-only roles carried by forwarded statements.
+    4: optional set<string> authenticated_roles
 }
 
 const i32 TSNAPSHOT_REQ_VERSION1 = 3; // corresponding to alpha rowset

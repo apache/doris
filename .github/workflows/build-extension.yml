@@ -43,7 +43,7 @@ jobs:
       cdc_client_changes: ${{ steps.filter.outputs.cdc_client_changes }}
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
         with:
           persist-credentials: false
           submodules: recursive
@@ -59,6 +59,7 @@ jobs:
               - 'docs/**'
             cdc_client_changes:
               - 'fs_brokers/cdc_client/**'
+              - '.github/workflows/build-extension.yml'
   build-broker:
     name: Build Broker
     needs: changes
@@ -66,10 +67,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
 
       - name: Setup java
-        uses: actions/setup-java@v2
+        uses: actions/setup-java@215b7e5f829ab9cac114c149667e57dc1b70b4bc # v2.5.2
         with:
           distribution: adopt
           java-version: '17'
@@ -102,16 +103,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
 
       - name: Setup java
-        uses: actions/setup-java@v2
+        uses: actions/setup-java@215b7e5f829ab9cac114c149667e57dc1b70b4bc # v2.5.2
         with:
           distribution: adopt
           java-version: '17'
 
       - name: Setup thrift
-        run: |
+        run: &setup-cdc-thrift |
           pushd thirdparty
           branch="${{ github.base_ref }}"
           if [[ -z "${branch}" ]] || [[ "${branch}" == 'master' || "${branch}" == 'branch-4.1'|| "${branch}" == 'branch-4.0' || "${branch}" == 'branch-3.0' || "${branch}" == 'branch-2.1' ]]; then
@@ -137,18 +138,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
 
       - name: Setup java
-        uses: actions/setup-java@v2
+        uses: actions/setup-java@215b7e5f829ab9cac114c149667e57dc1b70b4bc # v2.5.2
         with:
           distribution: adopt
           java-version: '17'
 
+      - name: Setup thrift
+        run: *setup-cdc-thrift
+
       - name: Run cdc client integration tests
         run: |
-          cd fe && mvn -Pflatten install -pl fe-common -am -Dskip.doc=true -DskipTests -Dmaven.build.cache.enabled=false
-          cd ../fs_brokers/cdc_client && mvn -B test failsafe:integration-test failsafe:verify
+          ./generated-source.sh noclean
+          cd fe && mvn install -pl fe-common -am -Dskip.doc=true -DskipTests -Dmaven.build.cache.enabled=false
+          cd ../fs_brokers/cdc_client && mvn -B verify
   # build-docs:
   #   name: Build Documents
   #   needs: changes

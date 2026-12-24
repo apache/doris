@@ -36,8 +36,10 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/field.h"
+#include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
+#include "exprs/vslot_ref.h"
 #include "format_v2/column_data.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
@@ -161,7 +163,7 @@ TEST_F(PaimonRustTableReaderTest, ValidatesRustSplit) {
     EXPECT_TRUE(reader.TEST_validate_rust_split(make_rust_range()).ok());
 }
 
-TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
+static void prepare_batch_size_fixture(SplitReadOptions* result) {
     const auto fixture = std::filesystem::path(__FILE__).parent_path() /
                          "../../exec/test_data/paimon_rust_batch_size";
     const auto read_file = [](const std::filesystem::path& path) {
@@ -189,6 +191,57 @@ TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
     params.__set_paimon_table_schema_json(read_file(fixture / "schema/schema-0"));
     params.__set_paimon_split(encoded);
 
+    *result = std::move(options);
+}
+
+TEST_F(PaimonRustTableReaderTest, NullSafeEqualityWithLiteralKeepsMatchingKey) {
+    SplitReadOptions options;
+    ASSERT_NO_FATAL_FAILURE(prepare_batch_size_fixture(&options));
+    TExprNode node;
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_node_type(TExprNodeType::NULL_AWARE_BINARY_PRED);
+    node.__set_opcode(TExprOpcode::EQ_FOR_NULL);
+    node.__set_fn(TFunction());
+    node.fn.__set_name(TFunctionName());
+    node.fn.name.function_name = "eq_for_null";
+    node.__set_is_nullable(false);
+    auto call = VectorizedFnCall::create_shared(node);
+    call->add_child(VSlotRef::create_shared(0, 0, -1, _projected_column.type, "k"));
+    call->add_child(VLiteral::create_shared(std::make_shared<DataTypeInt32>(),
+                                            Field::create_field<TYPE_INT>(1)));
+    options.conjuncts = VExprContextSPtrs {VExprContext::create_shared(call)};
+    PaimonRustTableReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = {_projected_column},
+                             .conjuncts = {},
+                             .format = FileFormat::JNI,
+                             .scan_params = nullptr,
+                             .io_ctx = nullptr,
+                             .runtime_state = _runtime_state.get(),
+                             .scanner_profile = nullptr})
+                        .ok());
+    auto status = reader.prepare_split(options);
+    ASSERT_TRUE(status.ok()) << status;
+    Block block({ColumnWithTypeAndName(_projected_column.type->create_column(),
+                                       _projected_column.type, "k")});
+    bool eos = false;
+    size_t matches = 0;
+    while (!eos) {
+        status = reader.get_block(&block, &eos);
+        ASSERT_TRUE(status.ok()) << status;
+        const auto& keys = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+        for (size_t row = 0; row < block.rows(); ++row) {
+            ASSERT_FALSE(keys.is_null_at(row));
+            EXPECT_EQ(keys.get_nested_column().get_int(row), 1);
+            ++matches;
+        }
+    }
+    EXPECT_EQ(matches, 1);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
+    SplitReadOptions options;
+    ASSERT_NO_FATAL_FAILURE(prepare_batch_size_fixture(&options));
     const auto value_column = make_column("v", std::make_shared<DataTypeString>());
     PaimonRustTableReader reader;
     ASSERT_TRUE(reader.init({.projected_columns = {_projected_column, value_column},
@@ -247,7 +300,7 @@ TEST_F(PaimonRustTableReaderTest, TableLevelCountEmitsSyntheticRows) {
     options.all_runtime_filters_applied = true;
     options.current_range.table_format_params.__set_table_level_row_count(5);
     ASSERT_TRUE(reader.prepare_split(options).ok());
-    EXPECT_TRUE(reader.current_split_uses_metadata_count());
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = Block({ColumnWithTypeAndName(_projected_column.type->create_column(),
                                                _projected_column.type, _projected_column.name)});
@@ -285,7 +338,7 @@ TEST_F(PaimonRustTableReaderTest, TableLevelCountDisabledByConjuncts) {
 
     const auto status = reader.prepare_split(options);
     EXPECT_FALSE(status.ok());
-    EXPECT_FALSE(reader.current_split_uses_metadata_count());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = Block({ColumnWithTypeAndName(_projected_column.type->create_column(),
                                                _projected_column.type, _projected_column.name)});
@@ -401,7 +454,7 @@ TEST_F(PaimonRustTableReaderTest, DirectPathTruncatesBoundedStringColumns) {
     // Utf8, so the direct Arrow path must enforce truncate_char_or_varchar_
     // columns itself: a value written under an old wider schema and read into
     // a column narrowed to VARCHAR(3) truncates to "abc" — the semantics
-    // TableReader::finalize_chunk applies on the normal path, which this
+    // TableReader::materialize_output applies on the normal path, which this
     // direct path bypasses. Unbounded STRING columns and non-string columns
     // stay untouched, and with the option off nothing truncates.
     const auto fill_block = [] {

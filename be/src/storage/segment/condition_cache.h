@@ -27,6 +27,7 @@
 #include <mutex>
 #include <optional>
 #include <roaring/roaring.hh>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,29 @@
 
 namespace doris {
 
+// Optional source-local Parquet hint. A set bit means "must check", including
+// every unknown or partial range. The coarse result remains authoritative.
+struct FineFilter {
+    static constexpr int ROWS = 16;
+    static constexpr int BYTE_ROWS = ROWS * 8;
+    int64_t first_byte;
+    size_t bytes;
+    std::unique_ptr<uint8_t[]> keep;
+    std::shared_ptr<MemTrackerLimiter> tracker;
+
+    static std::shared_ptr<FineFilter> create(int64_t base, size_t count,
+                                              const std::shared_ptr<MemTrackerLimiter>& tracker);
+    bool adds_pruning(const std::vector<bool>& coarse, int64_t base) const;
+    void transfer_to(const std::shared_ptr<MemTrackerLimiter>& cache_tracker) {
+        cache_tracker->consume(bytes);
+        tracker->release(bytes);
+        tracker = cache_tracker;
+    }
+    ~FineFilter() {
+        if (tracker) tracker->release(bytes);
+    }
+};
+
 // Context passed from scan/table-reader layers to physical readers for condition cache
 // integration. On MISS, readers set filter_result[granule] to true when row-level predicates keep
 // at least one row in that granule. On HIT, readers skip granules whose cached bit is false.
@@ -52,6 +76,8 @@ struct ConditionCacheContext {
     int64_t base_granule = 0;                         // global granule index of filter_result[0]
     size_t num_granules = 0; // authoritative bitmap length; excludes allocation-only guard bits
     static constexpr int GRANULE_SIZE = 2048;
+    bool allow_fine = false;
+    std::shared_ptr<FineFilter> fine;
 };
 
 // Coordinates condition-cache MISS results produced by row-group children of one BE-local source
@@ -66,6 +92,7 @@ struct ConditionCacheSplitContext {
     std::optional<std::string> encoded_key;
     int64_t base_granule = 0;
     std::vector<bool> merged_filter_result;
+    std::shared_ptr<FineFilter> fine;
 };
 
 namespace segment_v2 {
@@ -100,6 +127,7 @@ public:
         // The bitmap coordinate system is part of the cached result. A later scan may prune a
         // different first row group, so it must not derive this origin from its current plan.
         int64_t base_granule = 0;
+        std::shared_ptr<FineFilter> fine;
     };
 
     // Cache key for external tables (Hive ORC/Parquet)
@@ -155,14 +183,30 @@ public:
             : LRUCachePolicy(CachePolicy::CacheType::CONDITION_CACHE, capacity, LRUCacheType::SIZE,
                              config::inverted_index_cache_stale_sweep_time_sec, num_shards,
                              /*element_count_capacity*/ 0, /*enable_prune*/ true,
-                             /*is_lru_k*/ false) {}
+                             /*is_lru_k*/ false),
+              _shards(num_shards) {}
 
     template <typename KeyType>
     bool lookup(const KeyType& key, ConditionCacheHandle* handle);
 
     template <typename KeyType>
     void insert(const KeyType& key, std::shared_ptr<std::vector<bool>> filter_result,
-                int64_t base_granule = 0);
+                int64_t base_granule = 0, std::shared_ptr<FineFilter> fine = nullptr);
+
+    // Publishers may run in parallel. Only a resize needs exclusive access.
+    int64_t adjust_capacity_weighted(double weight) override {
+        std::lock_guard guard(_resize_guard);
+        return LRUCachePolicy::adjust_capacity_weighted(weight);
+    }
+
+    int64_t reset_initial_capacity(double weight) override {
+        std::lock_guard guard(_resize_guard);
+        return LRUCachePolicy::reset_initial_capacity(weight);
+    }
+
+private:
+    std::shared_mutex _resize_guard;
+    const uint32_t _shards;
 };
 
 class ConditionCacheHandle {
@@ -197,6 +241,10 @@ public:
             return nullptr;
         }
         return ((ConditionCache::CacheValue*)_cache->value(_handle))->filter_result;
+    }
+
+    std::shared_ptr<FineFilter> get_fine() const {
+        return static_cast<ConditionCache::CacheValue*>(_cache->value(_handle))->fine;
     }
 
     int64_t get_base_granule() const {

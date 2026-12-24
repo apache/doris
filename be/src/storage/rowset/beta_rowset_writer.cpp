@@ -58,6 +58,7 @@
 #include "storage/schema_change/schema_change.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_writer.h"
+#include "storage/segment/variant/variant_desc_fingerprint.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/debug_points.h"
@@ -118,6 +119,7 @@ SegmentStatistics copy_segment_statistics_with_truncated_key_bounds(const Segmen
     dst.row_num = src.row_num;
     dst.data_size = src.data_size;
     dst.index_size = src.index_size;
+    dst.variant_desc_fingerprint = src.variant_desc_fingerprint;
     key_bounds_truncated = copy_key_bounds_with_truncation(src.key_bounds, &dst.key_bounds);
     return dst;
 }
@@ -873,7 +875,9 @@ Status BaseBetaRowsetWriter::add_rowset(RowsetSharedPtr rowset) {
     // append key_bounds to current rowset
     RETURN_IF_ERROR(rowset->get_segments_key_bounds(&_segments_encoded_key_bounds));
     rowset->get_num_segment_rows(&_segment_num_rows);
-    _segments_key_bounds_truncated = rowset->rowset_meta()->is_segments_key_bounds_truncated();
+    _segments_key_bounds_truncated = _segments_key_bounds_truncated.value_or(false) ||
+                                     rowset->rowset_meta()->is_segments_key_bounds_truncated();
+    _segments_key_bounds_aggregated |= rowset->rowset_meta()->is_segments_key_bounds_aggregated();
 
     // TODO update zonemap
     if (rowset->rowset_meta()->has_delete_predicate()) {
@@ -1051,6 +1055,7 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     int64_t total_index_size = 0;
     std::vector<KeyBoundsPB> segments_encoded_key_bounds;
     std::vector<uint32_t> segment_rows;
+    std::vector<std::pair<int64_t, std::string>> desc_fingerprints;
     std::optional<bool> segments_key_bounds_truncated;
     {
         std::lock_guard<std::mutex> lock(_segid_statistics_map_mutex);
@@ -1061,6 +1066,9 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
             segments_encoded_key_bounds.push_back(itr.second.key_bounds);
             // segcompaction don't modify _segment_num_rows, so we need to get segment rows from _segid_statistics_map for load
             segment_rows.push_back(cast_set<uint32_t>(itr.second.row_num));
+            if (!itr.second.variant_desc_fingerprint.empty()) {
+                desc_fingerprints.emplace_back(itr.first, itr.second.variant_desc_fingerprint);
+            }
         }
         segments_key_bounds_truncated = _segments_key_bounds_truncated;
     }
@@ -1077,27 +1085,43 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
         rowset_meta->set_segments_key_bounds_truncated(segments_key_bounds_truncated.value());
     }
     rowset_meta->set_num_segment_rows(segment_rows);
+    auto segment_num = _num_seg();
     // segment key bounds are empty in old version(before version 1.2.x). So we should not modify
     // the overlap property when key bounds are empty.
     // for mow table with cluster keys, the overlap is used for cluster keys,
-    // the key_bounds is primary keys
-    if (!segments_encoded_key_bounds.empty() &&
+    // the key_bounds is primary keys.
+    // Re-inferring segments_overlap from key bounds requires complete per-segment bounds.
+    // When a multi-segment OVERLAPPING rowset with aggregated key bounds is linked via
+    // add_rowset() (e.g. clone/convert_rowset_ids, storage migration, snapshot restore, or
+    // linked schema change), segments_encoded_key_bounds holds only a single global [min, max]
+    // entry for N > 1 segments (e.g. 3 overlapping segments collapsed into 1 entry). Passing
+    // that single entry to is_segment_overlapping() always returns false and would overwrite
+    // OVERLAPPING with NONOVERLAPPING, causing subsequent compaction to concatenate overlapping
+    // segments sequentially without multi-way merge. Also require size == segment_num (when not
+    // building a partial tmp rowset) so legacy inconsistent metadata cannot downgrade overlap.
+    const auto bounds_count = cast_set<int64_t>(segments_encoded_key_bounds.size());
+    const bool has_complete_per_segment_key_bounds =
+            !_segments_key_bounds_aggregated && !segments_encoded_key_bounds.empty() &&
+            (rowset_meta != _rowset_meta.get() || bounds_count == segment_num);
+    if (has_complete_per_segment_key_bounds &&
         !is_segment_overlapping(segments_encoded_key_bounds) &&
         _context.tablet_schema->cluster_key_uids().empty()) {
         rowset_meta->set_segments_overlap(NONOVERLAPPING);
     }
 
-    auto segment_num = _num_seg();
     if (check_segment_num && config::check_segment_when_build_rowset_meta) {
-        auto segments_encoded_key_bounds_size = segments_encoded_key_bounds.size();
-        if (segments_encoded_key_bounds_size != segment_num) {
+        // Aggregated key bounds store a single global [min, max] entry for all segments
+        // (olap_file.proto), whereas unaggregated rowsets store one entry per segment.
+        // Reject mismatched counts (e.g. 2 bounds for 3 segments) instead of silently
+        // re-aggregating corrupted metadata.
+        const int64_t expected_bounds = _segments_key_bounds_aggregated ? 1 : segment_num;
+        if (bounds_count != expected_bounds) {
             return Status::InternalError(
-                    "segments_encoded_key_bounds_size should  equal to _num_seg, "
-                    "segments_encoded_key_bounds_size "
-                    "is: {}, _num_seg is: {}",
-                    segments_encoded_key_bounds_size, segment_num);
+                    "expected {} key bounds, got {} for {} segments, tablet={}, rowset={}",
+                    expected_bounds, bounds_count, segment_num, _context.tablet_id,
+                    _context.rowset_id.to_string());
         }
-        if (segment_rows.size() != segment_num) {
+        if (cast_set<int64_t>(segment_rows.size()) != segment_num) {
             return Status::InternalError(
                     "segment_rows size should equal to _num_seg, segment_rows size is: {}, "
                     "_num_seg is {}, tablet={}, rowset={}, txn={}",
@@ -1107,13 +1131,22 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     }
 
     rowset_meta->set_num_segments(segment_num);
+    variant_util::set_rowset_desc_fingerprint(*rowset_meta, _vertical_desc_fingerprints.empty()
+                                                                    ? desc_fingerprints
+                                                                    : _vertical_desc_fingerprints);
     rowset_meta->set_num_rows(num_rows_written + _num_rows_written);
     rowset_meta->set_total_disk_size(total_data_size + _total_data_size + total_index_size +
                                      _total_index_size);
     rowset_meta->set_data_disk_size(total_data_size + _total_data_size);
     rowset_meta->set_index_disk_size(total_index_size + _total_index_size);
-    bool aggregate_key_bounds = config::enable_aggregate_non_mow_key_bounds &&
-                                !_context.enable_unique_key_merge_on_write;
+    // If any linked input rowset already carried aggregated key bounds, we cannot recover
+    // per-segment bounds even when enable_aggregate_non_mow_key_bounds is false on this BE
+    // (e.g. cross-config clone from an aggregated source BE to a non-aggregated target BE).
+    // Keep the output aggregated so segments_key_bounds_aggregated stays consistent with the
+    // single-entry bounds layout.
+    bool aggregate_key_bounds =
+            _segments_key_bounds_aggregated || (config::enable_aggregate_non_mow_key_bounds &&
+                                                !_context.enable_unique_key_merge_on_write);
     rowset_meta->set_segments_key_bounds(segments_encoded_key_bounds, aggregate_key_bounds);
     // TODO write zonemap to meta
     rowset_meta->set_empty((num_rows_written + _num_rows_written) == 0);
@@ -1324,6 +1357,7 @@ Status BetaRowsetWriter::flush_segment_writer_for_segcompaction(
     segstat.row_num = row_num;
     segstat.data_size = segment_size;
     segstat.index_size = inverted_index_file_size;
+    segstat.variant_desc_fingerprint = (*writer)->variant_desc_fingerprint();
     bool key_bounds_truncated = copy_key_bounds_with_truncation(key_bounds, &segstat.key_bounds);
     {
         std::lock_guard<std::mutex> lock(_segid_statistics_map_mutex);

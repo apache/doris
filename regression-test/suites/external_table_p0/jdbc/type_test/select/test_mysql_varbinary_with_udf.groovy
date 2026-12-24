@@ -67,6 +67,32 @@ suite("test_mysql_varbinary_with_udf", "p0,external,mysql,external_docker,extern
         qt_select_varbinary_type4 """select id, varbinary_c, udf_test_varbinary(varbinary_c) as col_varbinary_reversed from mysql_varbinary_udf_catalog.test_varbinary_db.test_varbinary_udf order by id;"""
         qt_select_varbinary_type5 """select id, varbinary_c, udf_test_varbinary2(varbinary_c) as col_varbinary_reversed from mysql_varbinary_udf_catalog.test_varbinary_db.test_varbinary_udf order by id;"""
 
+        // IntTest adds one, so replacing this qualified UDF with MySQL ABS changes the row.
+        String source = "mysql_varbinary_udf_catalog.test_varbinary_db.test_varbinary_udf"
+        sql "DROP FUNCTION IF EXISTS test_mysql_udf.abs(int)"
+        try {
+            sql """CREATE FUNCTION test_mysql_udf.abs(int) RETURNS int PROPERTIES (
+                "file"="file://${jarPath}",
+                "symbol"="org.apache.doris.udf.IntTest",
+                "always_nullable"="true",
+                "type"="JAVA_UDF"
+            )"""
+            String query = "SELECT /*+ SET_VAR(enable_ext_func_pred_pushdown=true) */ id FROM ${source}"
+            String localFilter = "${query} WHERE test_mysql_udf.abs(id) = 3"
+            explain {
+                sql(localFilter)
+                check { String plan ->
+                    String remote = plan.readLines().find { it.contains("QUERY:") }
+                    assertTrue(remote != null, plan)
+                    assertFalse(remote.contains("WHERE"), remote)
+                }
+            }
+            assertEquals([[2]].toString(), sql(localFilter).toString())
+            assertEquals([[3]].toString(), sql("${query} WHERE abs(id) = 3").toString())
+        } finally {
+            sql "DROP FUNCTION IF EXISTS test_mysql_udf.abs(int)"
+        }
+
         sql """drop catalog if exists mysql_varbinary_udf_catalog """
     }
 }

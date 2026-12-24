@@ -100,6 +100,39 @@ public class BitmapUDFTest {
     }
 
     @Test
+    public void bitmapXorMixedHighWords() throws Exception {
+        BitmapValue right = new BitmapValue();
+        right.add(1);
+        right.add(Long.MIN_VALUE);
+        BitmapValue result = xorBinary(new BitmapValue(), right);
+        Assert.assertEquals(2, result.cardinality());
+        Assert.assertTrue(result.contains(1));
+        Assert.assertTrue(result.contains(Long.MIN_VALUE));
+    }
+
+    @Test
+    public void bitmapXorUnsignedSingleton() throws Exception {
+        BitmapValue left = new BitmapValue();
+        left.add(Long.MIN_VALUE);
+        BitmapValue right = new BitmapValue();
+        right.add(Long.MIN_VALUE);
+        right.add(Long.MIN_VALUE + 1);
+        BitmapValue result = xorBinary(left, right);
+        Assert.assertEquals(1, result.cardinality());
+        Assert.assertTrue(result.contains(Long.MIN_VALUE + 1));
+        Assert.assertFalse(result.contains(1));
+    }
+
+    private BitmapValue xorBinary(BitmapValue left, BitmapValue right) throws Exception {
+        BitmapXorUDF udf = new BitmapXorUDF();
+        udf.initialize(new ObjectInspector[] {inputOI0, inputOI1});
+        Object result = udf.evaluate(new GenericUDF.DeferredObject[] {
+                new GenericUDF.DeferredJavaObject(BitmapValueUtil.serializeToBytes(left)),
+                new GenericUDF.DeferredJavaObject(BitmapValueUtil.serializeToBytes(right))});
+        return BitmapValueUtil.deserializeToBitmap((byte[]) result);
+    }
+
+    @Test
     public void bitmapCountTest() throws Exception {
         BitmapCountUDF bitmapCountUDF = new BitmapCountUDF();
         bitmapCountUDF.initialize(new ObjectInspector[] { inputOI0 });

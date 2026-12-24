@@ -35,6 +35,7 @@
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_meta_cache.h"
 #include "io/fs/file_reader.h"
+#include "io/fs/local_file_reader.h"
 #include "io/fs/tracing_file_reader.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
@@ -328,9 +329,15 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
     // identical HDFS paths from different nameservices, while an unknown mutable version bypasses
     // both caches rather than reusing an overwritten file of the same size.
     auto* meta_cache = ExecEnv::GetInstance()->file_meta_cache();
-    auto meta_cache_key = build_page_cache_file_key(*native_file, file_description);
-    const bool has_stable_meta_cache_identity = !meta_cache_key.empty();
-    if (has_stable_meta_cache_identity) {
+    auto page_cache_file_key = build_page_cache_file_key(*native_file, file_description);
+    // A versioned TVF can share its footer among sibling row groups in this scan even
+    // though the same path may refer to a different endpoint in a later query.
+    const bool has_stable_identity = !page_cache_file_key.empty();
+    if (file_description.bypass_shared_cache) {
+        page_cache_file_key.clear();
+    }
+    auto meta_cache_key = page_cache_file_key;
+    if (!meta_cache_key.empty()) {
         // The discriminator prevents a v1 metadata value from being cast as the v2-owned type;
         // schema mapping flags participate because they change the cached native schema tree.
         meta_cache_key.append("\0v2", 3);
@@ -356,8 +363,8 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
         auto loaded = std::make_shared<ParquetSharedFileContext>();
         loaded->adaptive_scan_context = std::make_shared<ParquetAdaptiveContext>();
         loaded->file_identity = file_identity;
-        loaded->has_stable_identity = has_stable_meta_cache_identity;
-        if (has_stable_meta_cache_identity && meta_cache != nullptr && meta_cache->enabled() &&
+        loaded->has_stable_identity = has_stable_identity;
+        if (!meta_cache_key.empty() && meta_cache != nullptr && meta_cache->enabled() &&
             meta_cache->lookup(meta_cache_key, &loaded->metadata_cache_handle)) {
             loaded->metadata = loaded->metadata_cache_handle.data<NativeParquetMetadata>();
             ++native_footer_cache_hits;
@@ -373,7 +380,7 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
                                                          native_file->path().native()));
             }
             ++native_footer_read_calls;
-            if (has_stable_meta_cache_identity && meta_cache != nullptr && meta_cache->enabled()) {
+            if (!meta_cache_key.empty() && meta_cache != nullptr && meta_cache->enabled()) {
                 meta_cache->insert(meta_cache_key, loaded->metadata_owner.release(),
                                    &loaded->metadata_cache_handle);
                 loaded->metadata = loaded->metadata_cache_handle.data<NativeParquetMetadata>();
@@ -401,10 +408,9 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
     native_metadata = shared_file_context->metadata;
     DORIS_CHECK(native_metadata != nullptr);
 
-    auto page_cache_file_key = build_page_cache_file_key(*native_file, file_description);
     native_page_cache_enabled = enable_page_cache && !page_cache_file_key.empty();
     // Native page readers use the FileDescription-derived immutable identity directly.
-    native_page_cache_file_key = page_cache_file_key;
+    native_page_cache_file_key = std::move(page_cache_file_key);
     return Status::OK();
 }
 
@@ -644,6 +650,41 @@ void ParquetFileContext::prefetch_ranges(const std::vector<ParquetPageCacheRange
     }
 }
 
+bool ParquetFileContext::is_local_file() const {
+    auto* tracing = typeid_cast<io::TracingFileReader*>(native_file.get());
+    const auto* underlying = tracing ? tracing->inner_reader().get() : native_file.get();
+    return typeid_cast<const io::LocalFileReader*>(underlying) != nullptr;
+}
+
+std::optional<ParquetLocalReadAhead> ParquetFileContext::local_read_ahead_budget(
+        const std::vector<ParquetPageCacheRange>& ranges, int64_t merge_read_slice_size) const {
+    if (!is_local_file()) {
+        return std::nullopt;
+    }
+    const auto group_limit =
+            static_cast<size_t>(std::max(0, config::parquet_rowgroup_max_buffer_mb)) << 20;
+    const auto column_limit = static_cast<size_t>(std::max(0, config::parquet_column_max_buffer_mb))
+                              << 20;
+    // Local streams bypass the merge reader but still honor its configured speculative I/O cap.
+    // Reads for an individual page can exceed the cap when the decoder needs the page in full.
+    const size_t slice_limit = merge_read_slice_size < 0 ? io::MergeRangeFileReader::READ_SLICE_SIZE
+                                                         : cast_set<size_t>(merge_read_slice_size);
+    const size_t max_per_column = std::min(column_limit, slice_limit);
+    ParquetLocalReadAhead budget {ranges.empty() ? 0 : group_limit, max_per_column};
+    auto remaining = group_limit;
+    for (const auto& range : ranges) {
+        const auto bytes = std::min(cast_set<size_t>(range.size), max_per_column);
+        if (bytes > remaining) {
+            // Each leaf retains its buffer for the row group. Use demand reads for wide scans
+            // so the first batch doesn't retain a chunk-sized buffer for every projected leaf.
+            budget.remaining = 0;
+            break;
+        }
+        remaining -= bytes;
+    }
+    return budget;
+}
+
 bool ParquetFileContext::set_native_random_access_ranges(
         const std::vector<ParquetPageCacheRange>& ranges, size_t avg_io_size,
         RuntimeProfile* profile, int64_t merge_read_slice_size) {
@@ -663,6 +704,24 @@ bool ParquetFileContext::set_native_random_access_ranges(
                                    cast_set<size_t>(range.end_offset()));
     }
     std::ranges::sort(native_ranges, {}, &io::PrefetchRange::start_offset);
+    if (is_local_file()) {
+        const size_t slice_size = merge_read_slice_size < 0
+                                          ? io::MergeRangeFileReader::READ_SLICE_SIZE
+                                          : cast_set<size_t>(merge_read_slice_size);
+        const size_t group_limit =
+                static_cast<size_t>(std::max(0, config::parquet_rowgroup_max_buffer_mb)) << 20;
+        // Use the shared buffer only when it can replace several adjacent physical reads
+        // with one slice. Otherwise local streams can read directly into their own buffers.
+        if (native_ranges.size() < 2 ||
+            native_ranges.back().end_offset - native_ranges.front().start_offset >
+                    std::min(slice_size, group_limit) ||
+            std::ranges::adjacent_find(native_ranges, [](const auto& left, const auto& right) {
+                return left.end_offset != right.start_offset;
+            }) != native_ranges.end()) {
+            native_row_group_file = native_file;
+            return false;
+        }
+    }
     native_row_group_file = std::make_shared<io::MergeRangeFileReader>(
             profile, native_file, native_ranges, merge_read_slice_size);
     return true;

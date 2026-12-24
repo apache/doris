@@ -29,6 +29,10 @@
 #include "io/fs/path.h"
 #include "util/slice.h"
 
+namespace doris {
+class ResourceContext;
+}
+
 namespace doris::io {
 class FileSystem;
 struct FileCacheAllocatorBuilder;
@@ -50,6 +54,8 @@ struct FileWriterOptions {
     bool sync_file_data = true;              // Whether flush data into storage system
     uint64_t file_cache_expiration_time = 0; // Absolute time, 0 means no TTL
     uint64_t approximate_bytes_to_write = 0; // Approximate bytes to write, used for file cache
+    // If set, charge object-storage upload buffers to this resource owner instead of S3FileBuffer.
+    std::shared_ptr<ResourceContext> upload_buffer_owner = nullptr;
 };
 
 struct AsyncCloseStatusPack {
@@ -83,6 +89,10 @@ public:
     virtual Status try_finish_close() {
         return Status::NotSupported("try_finish_close is not supported");
     }
+
+    // Persist appended data while keeping the file open for further appends.
+    // WAL writers must allow append during sync. The caller serializes sync calls and close.
+    virtual Status sync() { return Status::NotSupported("sync is not supported"); }
 
     Status append(const Slice& data) { return appendv(&data, 1); }
 

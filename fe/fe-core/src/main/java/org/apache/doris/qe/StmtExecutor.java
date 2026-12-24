@@ -17,13 +17,13 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.PlaceHolderExpr;
 import org.apache.doris.analysis.Queriable;
 import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
@@ -143,6 +143,7 @@ import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -159,6 +160,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -198,6 +200,21 @@ public class StmtExecutor {
     // Keep this state scoped to the coordinator publication handoff: other execution targets
     // retain their existing cancellation contracts.
     private final AtomicReference<Status> pendingCoordinatorCancelReason = new AtomicReference<>();
+    // The coordinator may be cleared after a post-dispatch exception or closed before audit.
+    // Pair the snapshot with its query id atomically so a retried attempt cannot inherit
+    // stale BEs even when audit and query retry run on different threads.
+    private volatile AuditBackendSnapshot dispatchedAuditBackends;
+
+    private static final class AuditBackendSnapshot {
+        private final TUniqueId queryId;
+        private final Set<Long> backendIds;
+
+        private AuditBackendSnapshot(TUniqueId queryId, Set<Long> backendIds) {
+            this.queryId = queryId;
+            this.backendIds = backendIds;
+        }
+    }
+
     // Arrow Flight SQL: when true, this query's coordinator is kept alive past GetFlightInfo and
     // is finalized later by ConnectContext (see #62259), so the eager close in executeAndSendResult
     // is skipped.
@@ -446,6 +463,29 @@ public class StmtExecutor {
      */
     public boolean hasForwardedToMaster() {
         return masterOpExecutor != null;
+    }
+
+    public Set<Long> getAuditStatisticsBackendIds() {
+        if (masterOpExecutor != null) {
+            return masterOpExecutor.getAuditStatisticsBackendIds();
+        }
+        Set<Long> backendIds = Sets.newHashSet();
+        AuditBackendSnapshot snapshot = dispatchedAuditBackends;
+        if (snapshot != null && Objects.equals(snapshot.queryId, context.queryId())) {
+            backendIds.addAll(snapshot.backendIds);
+        }
+        if (coord != null) {
+            backendIds.addAll(coord.getDispatchedBackendIdsForAudit());
+        }
+        return backendIds;
+    }
+
+    private void rememberDispatchedAuditBackends(Coordinator executedCoordinator) {
+        Set<Long> backendIds = executedCoordinator.getDispatchedBackendIdsForAudit();
+        if (!backendIds.isEmpty()) {
+            dispatchedAuditBackends = new AuditBackendSnapshot(context.queryId().deepCopy(),
+                    ImmutableSet.copyOf(backendIds));
+        }
     }
 
     public ShowResultSet getProxyShowResultSet() {
@@ -732,6 +772,7 @@ public class StmtExecutor {
         context.getState().setNereids(true);
         LogicalPlanAdapter parsedPlan = (LogicalPlanAdapter) parsedStmt;
         LogicalPlan logicalPlan = parsedPlan.getLogicalPlan();
+        BootstrapPasswordGuard.check(context, logicalPlan);
         checkSqlBlocked(logicalPlan.getClass());
         if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
             if (isForwardToMaster()) {
@@ -1517,15 +1558,12 @@ public class StmtExecutor {
         }
 
         coordBase.setIsProfileSafeStmt(this.isProfileSafeStmt());
-        OutFileClause outFileClause = null;
-        if (isOutfileQuery) {
-            outFileClause = queryStmt.getOutFileClause();
-            Preconditions.checkState(outFileClause != null, "OUTFILE query must have OutFileClause");
-        }
-
         try {
-            if (outFileClause != null) {
-                deleteExistingOutfileFilesInFe(outFileClause);
+            // Cleanup, writers and the success marker must use the same resource snapshot,
+            // even if ALTER RESOURCE runs after planning.
+            ResultFileSink fileSink = isOutfileQuery ? getResultFileSink() : null;
+            if (fileSink != null) {
+                prepareOutfile(fileSink);
             }
             coordBase.exec();
             profile.getSummaryProfile().setQueryScheduleFinishTime(TimeUtils.getStartTimeMs());
@@ -1588,8 +1626,8 @@ public class StmtExecutor {
                             sendFields(queryStmt.getColLabels(), queryStmt.getFieldInfos(),
                                     getReturnTypes(queryStmt));
                         } else {
-                            if (!Strings.isNullOrEmpty(outFileClause.getSuccessFileName())) {
-                                outfileWriteSuccess(outFileClause);
+                            if (!Strings.isNullOrEmpty(fileSink.getOutFileClause().getSuccessFileName())) {
+                                outfileWriteSuccess(fileSink);
                             }
                             sendFields(OutFileClause.RESULT_COL_NAMES, OutFileClause.RESULT_COL_TYPES);
                         }
@@ -1671,6 +1709,9 @@ public class StmtExecutor {
             setCoord(null);
             throw e;
         } finally {
+            if (coordBase instanceof Coordinator) {
+                rememberDispatchedAuditBackends((Coordinator) coordBase);
+            }
             // For deferred Arrow Flight queries the coordinator is closed later by ConnectContext
             // (next query / connection teardown), so the BE can still fetch splits during DoGet.
             // See #62259.
@@ -1680,16 +1721,15 @@ public class StmtExecutor {
         }
     }
 
-    private void outfileWriteSuccess(OutFileClause outFileClause) throws Exception {
+    private void outfileWriteSuccess(ResultFileSink fileSink) throws Exception {
         // 1. set TResultFileSinkOptions
-        TResultFileSinkOptions sinkOptions = outFileClause.toSinkOptions();
+        TResultFileSinkOptions sinkOptions = fileSink.getSuccessFileOptions();
 
         // 2. set brokerNetAddress
-        StorageType storageType = outFileClause.getBrokerDesc() == null
-                ? StorageBackend.StorageType.LOCAL : outFileClause.getBrokerDesc().getStorageType();
+        StorageType storageType = fileSink.getStorageType();
         if (storageType == StorageType.BROKER) {
             // set the broker address for OUTFILE sink
-            String brokerName = outFileClause.getBrokerDesc().getName();
+            String brokerName = fileSink.getBrokerName();
             FsBroker broker = Env.getCurrentEnv().getBrokerMgr().getAnyBroker(brokerName);
             sinkOptions.setBrokerAddresses(Lists.newArrayList(new TNetworkAddress(broker.host, broker.port)));
         }
@@ -1736,20 +1776,27 @@ public class StmtExecutor {
         }
     }
 
-    private void deleteExistingOutfileFilesInFe(OutFileClause outFileClause) throws UserException {
+    private void prepareOutfile(ResultFileSink fileSink) throws UserException {
+        OutFileClause outFileClause = fileSink.getOutFileClause();
         // Handle directory cleanup once in FE so parallel outfile writers never race on deletion.
         if (!outFileClause.shouldDeleteExistingFiles()) {
             return;
         }
-        Preconditions.checkState(outFileClause.getBrokerDesc() != null,
+        BrokerDesc execution = outFileClause.getBrokerDesc();
+        Preconditions.checkState(execution != null,
                 "delete_existing_files requires a remote outfile sink");
-        Preconditions.checkState(outFileClause.getBrokerDesc().storageType() != StorageType.LOCAL,
+        Preconditions.checkState(execution.storageType() != StorageType.LOCAL,
                 "delete_existing_files is not supported for local outfile sinks");
-        BrokerUtil.deleteParentDirectoryWithFileSystem(outFileClause.getFilePath(), outFileClause.getBrokerDesc());
-        clearDeleteExistingFilesInPlan();
+        // Recheck cancellation before deleting output that the query can no longer replace.
+        Status cancelReason = getPendingCancelReason();
+        if (cancelReason != null) {
+            throw new UserException(cancelReason.getErrorMsg());
+        }
+        BrokerUtil.deleteParentDirectoryWithFileSystem(outFileClause.getFilePath(), execution);
+        fileSink.setDeleteExistingFiles(false);
     }
 
-    private void clearDeleteExistingFilesInPlan() {
+    private ResultFileSink getResultFileSink() {
         ResultFileSink resultFileSink = null;
         for (PlanFragment fragment : planner.getFragments()) {
             if (fragment.getSink() instanceof ResultFileSink) {
@@ -1758,7 +1805,7 @@ public class StmtExecutor {
             }
         }
         Preconditions.checkState(resultFileSink != null, "OUTFILE query must have ResultFileSink");
-        resultFileSink.setDeleteExistingFiles(false);
+        return resultFileSink;
     }
 
     public static void syncLoadForTablets(List<List<Backend>> backendsList, List<Long> allTabletIds) {
@@ -1879,7 +1926,11 @@ public class StmtExecutor {
                     Column column = slotReference.getOriginalColumn().get();
                     DatabaseIf database = table.getDatabase();
                     String dbName = database == null ? "" : database.getFullName();
-                    serializer.writeField(dbName, table.getName(), column, false);
+                    // Read the table name once in case it is renamed after planning.
+                    String tableName = table.getName();
+                    FieldInfo fieldInfo = new FieldInfo(dbName, tableName, tableName,
+                            slot.getName(), column.getName());
+                    serializer.writeField(fieldInfo, column.getType());
                 } else {
                     serializer.writeField(slot.getName(), slot.getDataType().toCatalogDataType());
                 }

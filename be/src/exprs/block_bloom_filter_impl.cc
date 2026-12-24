@@ -171,6 +171,34 @@ bool BlockBloomFilter::bucket_find(const uint32_t bucket_idx, const uint32_t has
 #endif
 }
 
+void BlockBloomFilter::find_uint32_batch(const uint8_t* values, size_t rows,
+                                         uint8_t* matches) const noexcept {
+    if (rows == 0) {
+        return;
+    }
+    if (_always_false) {
+        std::memset(matches, 0, rows);
+        return;
+    }
+    // Intersect with earlier predicates so this filter can never restore a discarded row.
+    for (size_t row = 0; row < rows; ++row) {
+        uint32_t hash;
+        std::memcpy(&hash, values + row * sizeof(hash), sizeof(hash));
+        const uint32_t bucket_idx = rehash32to32(hash) & _directory_mask;
+#ifdef __AVX2__
+        const __m256i bucket = reinterpret_cast<const __m256i*>(_directory)[bucket_idx];
+        const bool found = _mm256_testc_si256(bucket, make_mark(hash));
+#else
+        const bool found = bucket_find(bucket_idx, hash);
+#endif
+        matches[row] &= found ? 1 : 0;
+    }
+#ifdef __AVX2__
+    // No legacy SSE instructions run between probes in this loop.
+    _mm256_zeroupper();
+#endif
+}
+
 void BlockBloomFilter::insert_no_avx2(const uint32_t hash) noexcept {
     _always_false = false;
     const uint32_t bucket_idx = rehash32to32(hash) & _directory_mask;

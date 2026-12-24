@@ -140,7 +140,7 @@ public class HadoopHudiJniScanner extends JniScanner {
         } else {
             zoneId = ZoneId.of(params.get("time_zone"));
         }
-        this.columnValue = new HadoopHudiColumnValue(zoneId);
+        this.columnValue = new HadoopHudiColumnValue(zoneId, Boolean.parseBoolean(params.get("enable_strict_cast")));
         this.fetchSize = fetchSize;
         this.classLoader = this.getClass().getClassLoader();
     }

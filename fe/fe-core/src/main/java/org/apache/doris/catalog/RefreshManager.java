@@ -554,12 +554,15 @@ public class RefreshManager {
             return;
         }
 
-        ExternalTable externalTable = (ExternalTable) table;
-        HiveExternalMetaCache cache = Env.getCurrentEnv().getExtMetaCacheMgr().hive(externalTable.getCatalog().getId());
-        for (String partitionName : partitionNames) {
-            cache.invalidatePartitionCache(externalTable, partitionName);
+        HMSExternalTable hmsTable = (HMSExternalTable) table;
+        ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
+        if (!cacheMgr.invalidatePaimonOnHmsPartitionEvent(hmsTable)) {
+            HiveExternalMetaCache cache = cacheMgr.hive(catalog.getId());
+            for (String partitionName : partitionNames) {
+                cache.invalidatePartitionCache(hmsTable, partitionName);
+            }
         }
-        ((HMSExternalTable) table).setUpdateTime(updateTime);
+        hmsTable.setUpdateTime(updateTime);
     }
 
     public void addToRefreshMap(long catalogId, Integer[] sec) {

@@ -18,12 +18,16 @@
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gtest/gtest.h>
 
+#include <memory>
+#include <mutex>
+
 #include "common/config.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/frontend_info.h"
 #include "runtime/index_policy/index_policy_mgr.h"
+#include "runtime/query_context.h"
 #include "runtime/workload_group/workload_group_manager.h"
 #include "storage/id_manager.h"
 #include "util/defer_op.h"
@@ -186,6 +190,101 @@ TEST(FragmentMgrDelayDeleteMapTest, ClearShouldNotAbortWhenReleasingLastQueryCon
     exec_env->_fragment_mgr->stop();
     delete exec_env->_fragment_mgr;
     exec_env->_fragment_mgr = previous_fragment_mgr;
+}
+
+class FragmentMgrRerunnableParamsTest : public testing::Test {
+public:
+    void SetUp() override {
+        _exec_env = ExecEnv::GetInstance();
+        _previous_fragment_mgr = _exec_env->_fragment_mgr;
+        _fragment_mgr = std::make_unique<FragmentMgr>(_exec_env);
+        _exec_env->_fragment_mgr = _fragment_mgr.get();
+    }
+
+    void TearDown() override {
+        if (!_stopped) {
+            stop_fragment_mgr();
+        }
+        _exec_env->_fragment_mgr = _previous_fragment_mgr;
+        _fragment_mgr.reset();
+    }
+
+protected:
+    std::shared_ptr<QueryContext> create_query_context(const TUniqueId& query_id) {
+        TQueryOptions query_options;
+        query_options.__set_query_type(TQueryType::SELECT);
+        query_options.__set_execution_timeout(60);
+        query_options.__set_mem_limit(64L * 1024 * 1024);
+
+        TNetworkAddress fe_addr;
+        fe_addr.hostname = "127.0.0.1";
+        fe_addr.port = 9030;
+        return QueryContext::create(query_id, _exec_env, query_options, fe_addr,
+                                    /*is_nereids*/ true, fe_addr, QuerySource::INTERNAL_FRONTEND);
+    }
+
+    void stop_fragment_mgr() {
+        _fragment_mgr->stop();
+        _stopped = true;
+    }
+
+    ExecEnv* _exec_env = nullptr;
+    FragmentMgr* _previous_fragment_mgr = nullptr;
+    std::unique_ptr<FragmentMgr> _fragment_mgr;
+    bool _stopped = false;
+};
+
+TEST_F(FragmentMgrRerunnableParamsTest, StopReleasesLastQueryContextRefOutsideLock) {
+    TUniqueId query_id;
+    query_id.__set_hi(303);
+    query_id.__set_lo(404);
+    auto query_ctx = create_query_context(query_id);
+    std::weak_ptr<QueryContext> weak_query_ctx = query_ctx;
+    {
+        std::lock_guard lock(_fragment_mgr->_rerunnable_params_lock);
+        _fragment_mgr->_rerunnable_params_map[{query_id, 1}].query_ctx = query_ctx;
+    }
+    query_ctx.reset();
+
+    EXPECT_FALSE(weak_query_ctx.expired());
+    stop_fragment_mgr();
+    EXPECT_TRUE(weak_query_ctx.expired());
+    EXPECT_TRUE(_fragment_mgr->_rerunnable_params_map.empty());
+}
+
+TEST_F(FragmentMgrRerunnableParamsTest, RemoveOnlyMatchingQueryReleasesReferencesOutsideLock) {
+    TUniqueId query_id;
+    query_id.__set_hi(505);
+    query_id.__set_lo(606);
+    TUniqueId other_query_id;
+    other_query_id.__set_hi(707);
+    other_query_id.__set_lo(808);
+    auto query_ctx = create_query_context(query_id);
+    auto other_query_ctx = create_query_context(other_query_id);
+    std::weak_ptr<QueryContext> weak_query_ctx = query_ctx;
+    std::weak_ptr<QueryContext> weak_other_query_ctx = other_query_ctx;
+    {
+        std::lock_guard lock(_fragment_mgr->_rerunnable_params_lock);
+        _fragment_mgr->_rerunnable_params_map[{query_id, 1}].query_ctx = query_ctx;
+        _fragment_mgr->_rerunnable_params_map[{other_query_id, 1}].query_ctx = other_query_ctx;
+        _fragment_mgr->_rerunnable_params_map[{query_id, 2}].query_ctx = query_ctx;
+    }
+    query_ctx.reset();
+    other_query_ctx.reset();
+
+    _fragment_mgr->remove_query_context(query_id);
+    EXPECT_TRUE(weak_query_ctx.expired());
+    EXPECT_FALSE(weak_other_query_ctx.expired());
+    {
+        std::lock_guard lock(_fragment_mgr->_rerunnable_params_lock);
+        EXPECT_EQ(_fragment_mgr->_rerunnable_params_map.size(), 1);
+        EXPECT_TRUE(_fragment_mgr->_rerunnable_params_map.contains({other_query_id, 1}));
+    }
+
+    _fragment_mgr->remove_query_context(query_id);
+    EXPECT_FALSE(weak_other_query_ctx.expired());
+    stop_fragment_mgr();
+    EXPECT_TRUE(weak_other_query_ctx.expired());
 }
 
 } // namespace doris

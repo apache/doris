@@ -32,6 +32,7 @@
 
 #include "common/config.h"
 #include "core/column/column_array.h"
+#include "core/column/column_decimal.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -608,6 +609,19 @@ TEST(VariantPathBuilderTest, PromotesCompatibleDecimalScalesInEitherOrderAndInsi
     }
 }
 
+TEST(VariantPathBuilderTest, DecimalPrecisionIgnoresHiddenNullPayload) {
+    // CAST can leave arbitrary payloads in NULL slots. Make the regression deterministic
+    // even when the allocator happens to return zero-filled memory.
+    auto values = ColumnDecimal128V3::create(3, 4);
+    values->get_data()[0] = Decimal128V3(12300);
+    values->get_data()[1] = Decimal128V3(123456789);
+    values->get_data()[2] = Decimal128V3(-23400);
+    auto nulls = ColumnUInt8::create(3, 0);
+    nulls->get_data()[1] = 1;
+    auto column = ColumnNullable::create(std::move(values), std::move(nulls));
+    EXPECT_EQ(segment_v2::variant_decimal_precision(*column), 5);
+}
+
 TEST(VariantPathBuilderTest, EqualFullTypeDoesNotPromoteButDifferentDecimalScaleDoes) {
     VariantBatchBuilder value_builder;
     for (const uint8_t scale : {2, 2, 4}) {
@@ -737,9 +751,33 @@ TEST(VariantPathBuilderTest, StableScalarFastPathPreservesInferenceBoundaries) {
     };
     verify_out_of_range_falls_back(
             [](auto& row, bool invalid) { row.add_date(invalid ? 3'000'000 : 0); });
+    verify_out_of_range_falls_back(
+            [](auto& row, bool invalid) { row.add_date(invalid ? -719468 : 0); });
     verify_out_of_range_falls_back([](auto& row, bool invalid) {
         row.add_timestamp_micros(invalid ? 253'402'300'800'000'000LL : 0, true);
     });
+}
+
+TEST(VariantPathBuilderTest, YearZeroDatesKeepSameTypeAcrossSegments) {
+    VariantBatchBuilder source;
+    // A year-zero date must keep the same grouping key with or without the Gregorian leap day.
+    for (int32_t days : {-719470, -719468, -719469}) {
+        auto row = source.begin_row();
+        row.add_date(days);
+        row.finish();
+    }
+    auto values = source.finish_batch();
+    segment_v2::VariantPathBuilder builder(PathInData("d"));
+    ASSERT_TRUE(builder.append(values.value_at(0), 0).ok());
+    ASSERT_EQ(remove_nullable(builder.type())->get_primitive_type(), TYPE_JSONB);
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 0), R"("0000-02-28")");
+    ASSERT_TRUE(builder.append(values.value_at(1), 1).ok());
+    ASSERT_TRUE(builder.append(values.value_at(2), 2).ok());
+    ASSERT_EQ(remove_nullable(builder.type())->get_primitive_type(), TYPE_JSONB);
+    ASSERT_EQ(builder.column()->size(), 3);
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 0), R"("0000-02-28")");
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 1), R"("0000-03-01")");
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 2), R"("0000-02-29")");
 }
 
 TEST(VariantPathBuilderTest, StableScalarGuardRetainsDecimalAndAppendFailureFallbacks) {
@@ -1115,14 +1153,95 @@ TEST(VariantPathBuilderTest, SelectsMaterializedAndSparsePathsInStableOrder) {
             {false, {"a", "b.c", "typed"}, {"a.c", "z"}},
             {true, {"a", "b.c"}, {"a.c", "z"}},
     };
+    const auto select = [&](size_t count, bool typed_paths_to_sparse,
+                            VariantSerializeTypePB serialize_type, size_t min_rows) {
+        segment_v2::VariantShredderOptions options;
+        options.max_subcolumns_count = count;
+        options.typed_paths_to_sparse = typed_paths_to_sparse;
+        options.serialize_type = serialize_type;
+        options.doc_materialization_min_rows = min_rows;
+        // the candidates come from a data file of 10 rows
+        return segment_v2::select_variant_paths(candidates, 10, options);
+    };
     for (const auto& test_case : cases) {
         SCOPED_TRACE(testing::Message()
                      << "typed_paths_to_sparse=" << test_case.typed_paths_to_sparse);
-        const auto selection =
-                segment_v2::select_variant_paths(candidates, 2, test_case.typed_paths_to_sparse);
+        const auto selection = select(2, test_case.typed_paths_to_sparse,
+                                      VariantSerializeTypePB::VARIANT_SERIALIZE_V1, 0);
         EXPECT_EQ(selected_paths(selection.materialized), test_case.materialized);
         EXPECT_EQ(selected_paths(selection.sparse), test_case.sparse);
     }
+    // A count of 0 materializes every dynamic path under V1 and none under V2; typed paths stay.
+    const auto v1_zero = select(0, false, VariantSerializeTypePB::VARIANT_SERIALIZE_V1, 0);
+    EXPECT_EQ(selected_paths(v1_zero.materialized),
+              (std::vector<std::string> {"a", "a.c", "b.c", "typed", "z"}));
+    EXPECT_TRUE(v1_zero.sparse.empty());
+    const auto v2_zero = select(0, false, VariantSerializeTypePB::VARIANT_SERIALIZE_V2, 0);
+    EXPECT_EQ(selected_paths(v2_zero.materialized), (std::vector<std::string> {"typed"}));
+    EXPECT_EQ(selected_paths(v2_zero.sparse), (std::vector<std::string> {"a", "a.c", "b.c", "z"}));
+    // with typed_paths_to_sparse the typed path is not materialized either; this one has no row, so
+    // it is not stored at all
+    const auto v2_zero_typed_to_sparse =
+            select(0, true, VariantSerializeTypePB::VARIANT_SERIALIZE_V2, 0);
+    EXPECT_TRUE(v2_zero_typed_to_sparse.materialized.empty());
+    EXPECT_EQ(selected_paths(v2_zero_typed_to_sparse.sparse),
+              (std::vector<std::string> {"a", "a.c", "b.c", "z"}));
+    // Below the row threshold no dynamic path is materialized under either serialize type; typed
+    // paths stay. At the threshold the count applies again.
+    for (const auto serialize_type : {VariantSerializeTypePB::VARIANT_SERIALIZE_V1,
+                                      VariantSerializeTypePB::VARIANT_SERIALIZE_V2}) {
+        SCOPED_TRACE(testing::Message() << "serialize_type=" << serialize_type);
+        const auto below = select(2, false, serialize_type, 11);
+        EXPECT_EQ(selected_paths(below.materialized), (std::vector<std::string> {"typed"}));
+        EXPECT_EQ(selected_paths(below.sparse),
+                  (std::vector<std::string> {"a", "a.c", "b.c", "z"}));
+        const auto at = select(2, false, serialize_type, 10);
+        EXPECT_EQ(selected_paths(at.materialized),
+                  (std::vector<std::string> {"a", "b.c", "typed"}));
+        EXPECT_EQ(selected_paths(at.sparse), (std::vector<std::string> {"a.c", "z"}));
+    }
+}
+
+TEST(VariantShredderTest, InfersPrecisionAfterRescalingMaterializedDecimals) {
+    const auto check = [](__int128 value, UInt32 precision, PrimitiveType primitive) {
+        VariantBatchBuilder batch;
+        for (int i = 0; i < 2; ++i) {
+            auto row = batch.begin_row();
+            auto object = row.start_object();
+            object.add_key(StringRef("price"));
+            row.add_decimal(i == 0 ? value : 1, i == 0 ? 2 : 4, 16);
+            object.finish();
+            row.finish();
+        }
+        auto values = ColumnVariantV2::create();
+        values->insert_encoded_batch(batch.finish_batch());
+        for (const auto layout : {segment_v2::VariantShredderPhysicalLayout::ORDINARY,
+                                  segment_v2::VariantShredderPhysicalLayout::DOC}) {
+            SCOPED_TRACE(static_cast<int>(layout));
+            segment_v2::VariantShredderOptions options;
+            options.physical_layout = layout;
+            options.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+            options.max_subcolumns_count = 8;
+            options.sparse_bucket_count = 1;
+            segment_v2::VariantShredder shredder(std::move(options));
+            ASSERT_TRUE(shredder.append(values->read_view(), 0, values->size()).ok());
+            segment_v2::VariantShreddedColumns result;
+            ASSERT_TRUE(shredder.finish(&result).ok());
+            ASSERT_EQ(result.materialized.size(), 1);
+            const auto& path = result.materialized.front();
+            const auto type = remove_nullable(path.type);
+            EXPECT_EQ(type->get_primitive_type(), primitive);
+            EXPECT_EQ(type->get_precision(), precision);
+            EXPECT_EQ(type->get_scale(), 4);
+            EXPECT_EQ(path.type->to_string(*path.column, 1), "0.0001");
+        }
+    };
+    check(0, 4, TYPE_DECIMAL32);
+    check(-9999999, 9, TYPE_DECIMAL32);
+    check(10000000, 10, TYPE_DECIMAL64);
+    check(9999999999999999LL, 18, TYPE_DECIMAL64);
+    check(-10000000000000000LL, 19, TYPE_DECIMAL128I);
+    check(-static_cast<__int128>(VARIANT_DECIMAL16_MAX / 100), 38, TYPE_DECIMAL128I);
 }
 
 TEST(VariantPathBuilderTest, ShredderReusesCanonicalPathsAcrossAppends) {
@@ -1178,7 +1297,9 @@ TEST(VariantShredderTest, SparseRowsUseByteOrderWithoutChangingStatisticsSelecti
             options.sparse_bucket_count = buckets;
             options.max_sparse_column_statistics_size = 1;
             options.doc_bucket_count = buckets;
-            options.doc_materialization_min_rows = 4;
+            // the threshold is the doc layout's here; the ordinary layout keeps none
+            options.doc_materialization_min_rows =
+                    layout == segment_v2::VariantShredderPhysicalLayout::DOC ? 4 : 0;
             segment_v2::VariantShredder shredder(options);
             segment_v2::VariantShredder::TestAccess::set_binary_cells_per_chunk(shredder, 2);
             ASSERT_TRUE(shredder.append(values.read_view(), 0, values.size()).ok());
@@ -1397,12 +1518,16 @@ TEST(VariantShredderTest, ChunkedBinaryTransposeMatchesSingleChunkForOrdinaryAnd
         SCOPED_TRACE(physical_layout == segment_v2::VariantShredderPhysicalLayout::ORDINARY
                              ? "ordinary"
                              : "doc");
+        // the threshold is the doc layout's here; the ordinary layout keeps none
         const segment_v2::VariantShredderOptions options {
                 .physical_layout = physical_layout,
                 .max_subcolumns_count = 1,
                 .sparse_bucket_count = 2,
                 .doc_bucket_count = 2,
-                .doc_materialization_min_rows = sparse_masks.size() + 1,
+                .doc_materialization_min_rows =
+                        physical_layout == segment_v2::VariantShredderPhysicalLayout::DOC
+                                ? sparse_masks.size() + 1
+                                : 0,
         };
         segment_v2::VariantShredder single_chunk(options);
         ASSERT_TRUE(single_chunk.append(values->read_view(), 0, values->size()).ok());
@@ -3704,6 +3829,67 @@ static TabletColumn make_string_typed_path_template(std::string_view path) {
     return column;
 }
 
+static TabletColumn make_decimal_typed_path_template(std::string_view path, const char* type,
+                                                     int precision, int scale) {
+    ColumnPB column_pb;
+    column_pb.set_unique_id(-1);
+    column_pb.set_name(std::string(path));
+    column_pb.set_type(type);
+    column_pb.set_is_nullable(true);
+    column_pb.set_precision(precision);
+    column_pb.set_frac(scale);
+    column_pb.set_pattern_type(PatternTypePB::MATCH_NAME);
+
+    TabletColumn column;
+    column.init_from_pb(column_pb);
+    return column;
+}
+
+TEST_F(VariantColumnWriterReaderTest, DynamicDecimalPreservesTemplatesAndNulls) {
+    init_variant_tablet(11423, 3);
+    auto fixed = make_decimal_typed_path_template("fixed", "DECIMAL128I", 28, 4);
+    _tablet_schema->mutable_column_by_uid(1).add_sub_column(fixed);
+
+    VariantBatchBuilder batch;
+    for (int i = 0; i < 3; ++i) {
+        auto row = batch.begin_row();
+        auto object = row.start_object();
+        if (i != 1) {
+            object.add_key(StringRef("fixed"));
+            row.add_decimal(123, 2, 4);
+            object.add_key(StringRef("price"));
+            row.add_decimal(i == 0 ? -123 : 1, i == 0 ? 2 : 4, 8);
+        }
+        object.add_key(StringRef("zero"));
+        row.add_decimal(0, 0, 4);
+        object.finish();
+        row.finish();
+    }
+    auto source = ColumnVariantV2::create();
+    source->insert_encoded_batch(batch.finish_batch());
+    SegmentFooterPB footer;
+    std::string file_path;
+    const auto type = std::make_shared<DataTypeVariantV2>(3, false);
+    ASSERT_TRUE(write_variant_segment(source->get_ptr(), type, "decimal_template", &footer,
+                                      &file_path, 1)
+                        .ok());
+    const auto check = [&](const char* name, FieldType field, int precision, int scale) {
+        const auto* meta = find_footer_column_meta_by_relative_path(footer, name);
+        ASSERT_NE(meta, nullptr) << name;
+        EXPECT_EQ(meta->type(), static_cast<int>(field)) << name;
+        EXPECT_EQ(meta->precision(), precision) << name;
+        EXPECT_EQ(meta->frac(), scale) << name;
+    };
+    check("fixed", FieldType::OLAP_FIELD_TYPE_DECIMAL128I, 28, 4);
+    check("price", FieldType::OLAP_FIELD_TYPE_DECIMAL32, 5, 4);
+    check("zero", FieldType::OLAP_FIELD_TYPE_DECIMAL32, 1, 0);
+    std::vector<std::optional<std::string>> actual;
+    ASSERT_TRUE(read_variant_root_rows(footer, file_path, &actual).ok());
+    EXPECT_EQ(actual, (std::vector<std::optional<std::string>> {
+                              R"({"fixed":1.23,"price":-1.23,"zero":0})", R"({"zero":0})",
+                              R"({"fixed":1.23,"price":0.0001,"zero":0})"}));
+}
+
 TEST_P(VariantWriterCompatibilityTest, typed_path_and_sparse_round_trip) {
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -4086,6 +4272,178 @@ TEST_F(VariantColumnWriterReaderTest,
                               "{}",
                               "NULL",
                       }));
+}
+
+// variant_max_subcolumns_count == 0 materializes every dynamic path under V1 and none under V2;
+// the predefined typed path is materialized under both. The reader rebuilds the same value from
+// either layout.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- GTest macros inflate the matrix.
+TEST_F(VariantColumnWriterReaderTest, serialize_type_decides_what_count_zero_materializes) {
+    struct LayoutCase {
+        VariantSerializeTypePB serialize_type;
+        int64_t tablet_id;
+        std::string_view rowset_id;
+        bool expect_materialized;
+    };
+    const std::vector<LayoutCase> cases {
+            {.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V1,
+             .tablet_id = 11201,
+             .rowset_id = "v1_count_zero_materializes_every_path",
+             .expect_materialized = true},
+            {.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2,
+             .tablet_id = 11202,
+             .rowset_id = "v2_count_zero_dynamic_paths_sparse",
+             .expect_materialized = false},
+    };
+    const std::vector<std::string> jsons {
+            R"({"hot":"h0","nested":{"a":1,"b":[1,2]},"typed":1})",
+            R"({"nested":{"c":{"deep":true}},"typed":2})",
+            R"({"hot":"h2","z":[3,4]})",
+    };
+    const std::vector<std::string_view> paths {"typed",    "hot",           "nested.a",
+                                               "nested.b", "nested.c.deep", "z"};
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.rowset_id);
+        TabletSchemaPB schema_pb;
+        schema_pb.set_keys_type(KeysType::DUP_KEYS);
+        construct_column(schema_pb.add_column(), 1, "VARIANT", "v",
+                         /*variant_max_subcolumns_count=*/0);
+        schema_pb.mutable_column(0)->set_variant_serialize_type(test_case.serialize_type);
+        _tablet_schema = std::make_shared<TabletSchema>();
+        _tablet_schema->init_from_pb(schema_pb);
+        auto typed = make_int_typed_path_template("typed");
+        _tablet_schema->mutable_column_by_uid(1).add_sub_column(typed);
+        init_tablet_from_current_schema(test_case.tablet_id);
+
+        ColumnPtr source;
+        DataTypePtr source_type;
+        ASSERT_TRUE(create_variant_writer_source(VariantWriterInput::V2, jsons, 0, false, {},
+                                                 &source, &source_type)
+                            .ok());
+        SegmentFooterPB footer;
+        std::string file_path;
+        ASSERT_TRUE(
+                write_variant_segment(source, source_type, test_case.rowset_id, &footer, &file_path)
+                        .ok());
+
+        // every path is either its own footer column or only in the sparse column's stats
+        const auto* sparse_meta =
+                find_footer_column_meta_by_relative_path(footer, SPARSE_COLUMN_PATH);
+        ASSERT_NE(sparse_meta, nullptr);
+        const auto& sparse_stats = sparse_meta->variant_statistics().sparse_column_non_null_size();
+        for (std::string_view path : paths) {
+            const bool materialized = path == "typed" || test_case.expect_materialized;
+            EXPECT_EQ(find_footer_column_meta_by_relative_path(footer, path) != nullptr,
+                      materialized)
+                    << path;
+            EXPECT_EQ(sparse_stats.count(std::string(path)) > 0, !materialized) << path;
+        }
+
+        std::vector<std::optional<std::string>> actual;
+        ASSERT_TRUE(read_variant_root_rows(footer, file_path, &actual).ok());
+        ASSERT_EQ(actual.size(), jsons.size());
+        for (size_t row = 0; row < jsons.size(); ++row) {
+            ASSERT_TRUE(actual[row].has_value()) << row;
+            EXPECT_EQ(*actual[row], jsons[row]) << row;
+        }
+    }
+}
+
+// V2 with count 0 and typed_paths_to_sparse writes no subcolumn: every path, the typed one too, is
+// only in the sparse column. The typed path is cast to its declared INT before it is stored, so "1"
+// reads back as 1, and "x", which cannot be cast, is dropped.
+TEST_F(VariantColumnWriterReaderTest, v2_count_zero_typed_paths_to_sparse_keeps_every_path_sparse) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    construct_column(schema_pb.add_column(), 1, "VARIANT", "v",
+                     /*variant_max_subcolumns_count=*/0);
+    schema_pb.mutable_column(0)->set_variant_serialize_type(
+            VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+    schema_pb.mutable_column(0)->set_variant_enable_typed_paths_to_sparse(true);
+    _tablet_schema = std::make_shared<TabletSchema>();
+    _tablet_schema->init_from_pb(schema_pb);
+    auto typed = make_int_typed_path_template("typed");
+    _tablet_schema->mutable_column_by_uid(1).add_sub_column(typed);
+    init_tablet_from_current_schema(11203);
+
+    const std::vector<std::string> jsons {
+            R"({"hot":"h0","nested":{"a":1},"typed":"1"})",
+            R"({"nested":{"b":[1,2]},"typed":"2"})",
+            R"({"hot":"h2","typed":"x"})",
+    };
+    ColumnPtr source;
+    DataTypePtr source_type;
+    ASSERT_TRUE(create_variant_writer_source(VariantWriterInput::V2, jsons, 0, false, {}, &source,
+                                             &source_type)
+                        .ok());
+    SegmentFooterPB footer;
+    std::string file_path;
+    ASSERT_TRUE(write_variant_segment(source, source_type, "v2_count_zero_typed_to_sparse", &footer,
+                                      &file_path)
+                        .ok());
+
+    // no subcolumn at all: every path is only in the sparse column
+    const auto* sparse_meta = find_footer_column_meta_by_relative_path(footer, SPARSE_COLUMN_PATH);
+    ASSERT_NE(sparse_meta, nullptr);
+    const auto& sparse_stats = sparse_meta->variant_statistics().sparse_column_non_null_size();
+    for (std::string_view path : {"typed", "hot", "nested.a", "nested.b"}) {
+        EXPECT_EQ(find_footer_column_meta_by_relative_path(footer, path), nullptr) << path;
+        EXPECT_TRUE(sparse_stats.count(std::string(path)) > 0) << path;
+    }
+    // "x" cannot be cast to INT, so only two rows keep the typed path
+    EXPECT_EQ(sparse_stats.at("typed"), 2);
+
+    std::vector<std::optional<std::string>> actual;
+    ASSERT_TRUE(read_variant_root_rows(footer, file_path, &actual).ok());
+    const std::vector<std::string> expected {
+            R"({"hot":"h0","nested":{"a":1},"typed":1})",
+            R"({"nested":{"b":[1,2]},"typed":2})",
+            R"({"hot":"h2"})",
+    };
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t row = 0; row < expected.size(); ++row) {
+        ASSERT_TRUE(actual[row].has_value()) << row;
+        EXPECT_EQ(*actual[row], expected[row]) << row;
+    }
+}
+
+// A V2 column with count 0 materializes no dynamic path, so opening a segment of such a column that
+// holds one fails: here a segment written as V1, where count 0 materializes `a`, is opened with the
+// column declared V2.
+TEST_F(VariantColumnWriterReaderTest, reader_rejects_dynamic_subcolumn_of_v2_count_zero_column) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    construct_column(schema_pb.add_column(), 1, "VARIANT", "v",
+                     /*variant_max_subcolumns_count=*/0);
+    schema_pb.mutable_column(0)->set_variant_serialize_type(
+            VariantSerializeTypePB::VARIANT_SERIALIZE_V1);
+    _tablet_schema = std::make_shared<TabletSchema>();
+    _tablet_schema->init_from_pb(schema_pb);
+    init_tablet_from_current_schema(11204);
+
+    ColumnPtr source;
+    DataTypePtr source_type;
+    ASSERT_TRUE(create_variant_writer_source(VariantWriterInput::V2, {R"({"a":1})", R"({"a":2})"},
+                                             0, false, {}, &source, &source_type)
+                        .ok());
+    SegmentFooterPB footer;
+    std::string file_path;
+    ASSERT_TRUE(write_variant_segment(source, source_type, "v1_count_zero_read_as_v2", &footer,
+                                      &file_path)
+                        .ok());
+    ASSERT_NE(find_footer_column_meta_by_relative_path(footer, "a"), nullptr);
+
+    schema_pb.mutable_column(0)->set_variant_serialize_type(
+            VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+    auto v2_schema = std::make_shared<TabletSchema>();
+    v2_schema->init_from_pb(schema_pb);
+    io::FileReaderSPtr file_reader;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(file_path, &file_reader).ok());
+    std::shared_ptr<ColumnReader> column_reader;
+    const Status st = create_variant_root_reader(footer, file_reader, v2_schema, &column_reader);
+    EXPECT_TRUE(st.is<ErrorCode::INTERNAL_ERROR>()) << st;
+    EXPECT_NE(st.to_string().find("materializes path a"), std::string::npos) << st;
+    EXPECT_NE(st.to_string().find(file_path), std::string::npos) << st;
 }
 
 TEST_F(VariantColumnWriterReaderTest, v2_root_only_preserves_layout_validation) {
@@ -6542,6 +6900,18 @@ TEST_P(VariantSpecializedWriterCompatibilityTest, doc_compact_writer_round_trip)
     RowsetWriterContext rowset_ctx;
     rowset_ctx.write_type = DataWriteType::TYPE_DIRECT;
     rowset_ctx.tablet_schema = _tablet_schema;
+    // A doc value column is only in a compaction output schema, which chooses the dynamic paths
+    // that every doc bucket extracts; here up to the count of 3, all of them in bucket 0.
+    std::unordered_map<int32_t, TabletSchema::PathsSetInfo> path_set_info_map;
+    auto& extracted_paths = path_set_info_map[parent_column.unique_id()].sub_path_set;
+    for (int j = 0; j < 10 && extracted_paths.size() < 3; ++j) {
+        const std::string key = "key" + std::to_string(j);
+        if (variant_util::variant_binary_shard_of(StringRef {key.data(), key.size()},
+                                                  kDocBuckets) == static_cast<uint32_t>(kBucket)) {
+            extracted_paths.insert(key);
+        }
+    }
+    _tablet_schema->set_path_set_info(std::move(path_set_info_map));
 
     ColumnWriterOptions root_opts;
     root_opts.meta = footer.add_columns();
@@ -6782,6 +7152,10 @@ TEST_F(VariantColumnWriterReaderTest, test_doc_compact_sparse_write_array_gap) {
     RowsetWriterContext rowset_ctx;
     rowset_ctx.write_type = DataWriteType::TYPE_DIRECT;
     rowset_ctx.tablet_schema = _tablet_schema;
+    // A doc value column is only in a compaction output schema, which chose `arr` to extract.
+    std::unordered_map<int32_t, TabletSchema::PathsSetInfo> path_set_info_map;
+    path_set_info_map[parent_column.unique_id()].sub_path_set.insert("arr");
+    _tablet_schema->set_path_set_info(std::move(path_set_info_map));
 
     TabletColumn extracted_doc_bucket_col = _tablet_schema->column(1);
     ColumnWriterOptions doc_compact_opts;
@@ -10752,6 +11126,9 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
             auto array = row.start_array();
             const bool high_scale = (index == 1) != reverse;
             row.add_decimal(high_scale ? 12345 : 123, high_scale ? 4 : 2, 16);
+            if (!high_scale) {
+                row.add_null();
+            }
             array.finish();
             row.finish();
         }
@@ -10768,6 +11145,7 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
         std::vector<std::string> ref_rows;
         ASSERT_TRUE(read_extracted_variant_rows(ref_footer, ref_path, &ref_rows).ok());
         ASSERT_EQ(ref_footer.columns(0).children_columns(0).frac(), 4);
+        EXPECT_EQ(ref_footer.columns(0).children_columns(0).precision(), 5);
 
         struct ChunkGuard {
             ChunkGuard() { VariantSubcolumnWriter::set_chunk_values_for_test(1); }
@@ -10783,6 +11161,7 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
         ASSERT_TRUE(read_extracted_variant_rows(chunked_footer, chunked_path, &chunked_rows).ok());
         EXPECT_EQ(chunked_rows, ref_rows);
         EXPECT_EQ(chunked_footer.columns(0).children_columns(0).frac(), 4);
+        EXPECT_EQ(chunked_footer.columns(0).children_columns(0).precision(), 5);
     }
 }
 

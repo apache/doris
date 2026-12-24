@@ -23,6 +23,7 @@
 
 #include "common/check.h"
 #include "common/status.h"
+#include "format_v2/parquet/selection_mask_compaction.h"
 
 namespace doris::format::parquet {
 
@@ -223,12 +224,23 @@ private:
     size_t _compact(const uint8_t* filter, size_t count, bool filter_uses_row_index) {
         DORIS_CHECK(filter != nullptr);
         DORIS_CHECK(count <= _size);
-        Index* source = _data;
-        if (_data == nullptr) {
+        const Index* source = _data;
+        if (source == nullptr) {
             if (_owned.size() < _size) {
                 _owned.resize(_size);
             }
             _data = _owned.data();
+        }
+        // A position mask is contiguous even when the selected row indices are sparse.
+        if (!filter_uses_row_index && count >= 32 && count <= std::numeric_limits<Index>::max() &&
+            detail::supports_parquet_mask_compress()) {
+            const auto result =
+                    detail::compact_parquet_selection_mask(_data, source, filter, count);
+            _identity = result.identity;
+            ++_generation;
+            return result.count;
+        }
+        if (source == nullptr) {
             // An implicit identity maps both filter coordinate systems to the same position.
             // Specialize this first compaction so split batches do not pay source/coordinate
             // branches for every row after already avoiding identity materialization.
@@ -251,7 +263,7 @@ private:
         size_t output = 0;
         bool remains_identity = true;
         for (size_t position = 0; position < count; ++position) {
-            const Index row = source == nullptr ? static_cast<Index>(position) : source[position];
+            const Index row = source[position];
             const size_t filter_position = filter_uses_row_index ? row : position;
             if (filter[filter_position] != 0) {
                 _data[output] = row;

@@ -169,6 +169,53 @@ std::string get_instance_id(const std::shared_ptr<ResourceManager>& rc_mgr,
     return instance_id;
 }
 
+bool MetaServiceProxy::check_strict_instance_auth(const ::google::protobuf::Message& req,
+                                                  MetaServiceResponseStatus* status) {
+    if (!config::enable_strict_instance_auth) {
+        return true;
+    }
+    const auto* descriptor = req.GetDescriptor();
+    const auto* reflection = req.GetReflection();
+    // get_cluster_status names instances by `instance_ids`, rpc callers use `cloud_unique_ids`.
+    const auto* instance_ids_field = descriptor->FindFieldByName("instance_ids");
+    if (instance_ids_field != nullptr) {
+        if (reflection->FieldSize(req, instance_ids_field) == 0) {
+            return true;
+        }
+        status->set_code(MetaServiceCode::INVALID_ARGUMENT);
+        status->set_msg("instance_ids is not allowed, use cloud_unique_ids instead");
+        LOG(WARNING) << status->msg() << ", request=" << descriptor->name();
+        return false;
+    }
+
+    // call_impl only checks requests with an instance_id or instance_ids field, the latter is
+    // handled above.
+    const auto* instance_id_field = descriptor->FindFieldByName("instance_id");
+    CHECK(instance_id_field != nullptr) << descriptor->name();
+    std::string instance_id = reflection->GetString(req, instance_id_field);
+    const auto* cloud_unique_id_field = descriptor->FindFieldByName("cloud_unique_id");
+    // Only the presence of cloud_unique_id is required here.
+    // MS asks other MS to refresh an instance by instance_id, which changes nothing.
+    const auto* alter_instance = dynamic_cast<const AlterInstanceRequest*>(&req);
+    if (instance_id.empty() ||
+        (cloud_unique_id_field != nullptr &&
+         !reflection->GetString(req, cloud_unique_id_field).empty()) ||
+        (alter_instance != nullptr && alter_instance->op() == AlterInstanceRequest::REFRESH)) {
+        return true;
+    }
+    // FIXME: Remove this compatibility once all FEs send cloud_unique_id for ALTER_VCLUSTER_INFO.
+    const auto* alter_cluster = dynamic_cast<const AlterClusterRequest*>(&req);
+    if (alter_cluster != nullptr &&
+        alter_cluster->op() == AlterClusterRequest::ALTER_VCLUSTER_INFO) {
+        return true;
+    }
+    status->set_code(MetaServiceCode::INVALID_ARGUMENT);
+    status->set_msg("cloud_unique_id is required with instance_id");
+    LOG(WARNING) << status->msg() << ", request=" << descriptor->name()
+                 << " instance_id=" << instance_id;
+    return false;
+}
+
 // Return `true` if tablet has been dropped; otherwise or it may not determine when meeting errors, return false
 bool is_dropped_tablet(Transaction* txn, const std::string& instance_id, int64_t index_id,
                        int64_t partition_id) {
@@ -749,7 +796,7 @@ void internal_create_tablet(const CreateTabletsRequest* request, MetaServiceCode
         }
         MetaRowsetKeyInfo rs_key_info {instance_id, tablet_id, first_rowset->end_version()};
         meta_rowset_key(rs_key_info, &rs_key);
-        if (!first_rowset->SerializeToString(&rs_val)) {
+        if (!serialize_rowset_meta_for_storage(*first_rowset, &rs_val)) {
             code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
             msg = "failed to serialize first rowset meta";
             return;
@@ -1641,7 +1688,7 @@ void MetaServiceImpl::prepare_restore_job(::google::protobuf::RpcController* con
             JobRestoreRowsetKeyInfo rs_key_info {instance_id, tablet_idx.tablet_id(),
                                                  rowset_meta.end_version()};
             job_restore_rowset_key(rs_key_info, &restore_job_rs_key);
-            if (!rowset_meta.SerializeToString(&restore_job_rs_val)) {
+            if (!serialize_rowset_meta_for_storage(rowset_meta, &restore_job_rs_val)) {
                 code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
                 msg = "failed to serialize rowset meta";
                 return;
@@ -1821,7 +1868,7 @@ void MetaServiceImpl::commit_restore_job(::google::protobuf::RpcController* cont
             MetaRowsetKeyInfo rs_key_info {instance_id, tablet_idx.tablet_id(),
                                            rowset_meta.end_version()};
             meta_rowset_key(rs_key_info, &rs_key);
-            if (!rowset_meta.SerializeToString(&rs_val)) {
+            if (!serialize_rowset_meta_for_storage(rowset_meta, &rs_val)) {
                 code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
                 msg = "failed to serialize rowset meta";
                 return;
@@ -2600,6 +2647,7 @@ void MetaServiceImpl::prepare_rowset(::google::protobuf::RpcController* controll
     prepare_rowset.set_expiration(request->rowset_meta().txn_expiration());
     // Schema is useless for PREPARE type recycle rowset, set it to null to reduce storage space
     rowset_meta.set_allocated_tablet_schema(nullptr);
+    rowset_meta.clear_variant_desc_fingerprint();
     prepare_rowset.mutable_rowset_meta()->CopyFrom(rowset_meta);
     prepare_rowset.set_type(RecycleRowsetPB::PREPARE);
     prepare_rowset.SerializeToString(&val);
@@ -2868,7 +2916,12 @@ void MetaServiceImpl::commit_rowset(::google::protobuf::RpcController* controlle
 
     txn->remove(recycle_rs_key);
     DCHECK_GT(rowset_meta.txn_expiration(), 0);
-    auto tmp_rs_val = rowset_meta.SerializeAsString();
+    std::string tmp_rs_val;
+    if (!serialize_rowset_meta_for_storage(rowset_meta, &tmp_rs_val)) {
+        code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
+        msg = "failed to serialize rowset meta";
+        return;
+    }
     txn->put(tmp_rs_key, tmp_rs_val);
 
     if (is_version_write_enabled(instance_id)) {
@@ -2978,7 +3031,7 @@ void MetaServiceImpl::update_tmp_rowset(::google::protobuf::RpcController* contr
         if (code != MetaServiceCode::OK) return;
     }
     DCHECK_GT(rowset_meta.txn_expiration(), 0);
-    if (!rowset_meta.SerializeToString(&update_val)) {
+    if (!serialize_rowset_meta_for_storage(rowset_meta, &update_val)) {
         code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
         msg = "failed to serialize rowset meta";
         return;

@@ -1288,7 +1288,8 @@ void WriteSingleEncodedValueToComplexFile(std::ofstream& out) {
         } else if (field_type == FieldType::OLAP_FIELD_TYPE_STRING) {
             index_size = value.size();
         }
-        coder->encode_ascending(&value, index_size, &encoded_buf);
+        Slice value_slice(value);
+        coder->encode_ascending(&value_slice, index_size, &encoded_buf);
     } else {
         FAIL() << "Unsupported field type: " << static_cast<int>(field_type);
     }
@@ -1401,10 +1402,12 @@ void ReadAndDecodeFromComplexFile(std::ifstream& in) {
         EXPECT_NE(coder_i, nullptr);
         EXPECT_NE(coder_j, nullptr);
 
+        Slice value_slice_i(value_i);
         std::string encoded_buf_i;
-        coder_i->encode_ascending(&value_i, index_size_i, &encoded_buf_i);
+        coder_i->encode_ascending(&value_slice_i, index_size_i, &encoded_buf_i);
+        Slice value_slice_j(value_j);
         std::string encoded_buf_j;
-        coder_j->encode_ascending(&value_j, index_size_j, &encoded_buf_j);
+        coder_j->encode_ascending(&value_slice_j, index_size_j, &encoded_buf_j);
 
         std::string encoded_buf_i_str = ReadEncodedStringFromComplexFile(in);
         std::string encoded_buf_j_str = ReadEncodedStringFromComplexFile(in);
@@ -1430,8 +1433,9 @@ void ReadAndDecodeFromComplexFile(std::ifstream& in) {
         EXPECT_NE(coder_i, nullptr);
         EXPECT_NE(coder_j, nullptr);
 
+        Slice value_slice_i(value_i);
         std::string encoded_buf_i;
-        coder_i->encode_ascending(&value_i, index_size_i, &encoded_buf_i);
+        coder_i->encode_ascending(&value_slice_i, index_size_i, &encoded_buf_i);
         std::string encoded_buf_j;
         coder_j->full_encode_ascending(&original_value, &encoded_buf_j);
         std::string encoded_buf_i_str = ReadEncodedStringFromComplexFile(in);
@@ -1467,8 +1471,9 @@ void ReadAndDecodeFromComplexFile(std::ifstream& in) {
 
         std::string encoded_buf_i;
         coder_i->full_encode_ascending(&original_value, &encoded_buf_i);
+        Slice value_slice_j(value_j);
         std::string encoded_buf_j;
-        coder_j->encode_ascending(&value_j, index_size_j, &encoded_buf_j);
+        coder_j->encode_ascending(&value_slice_j, index_size_j, &encoded_buf_j);
 
         std::string encoded_buf_i_str = ReadEncodedStringFromComplexFile(in);
         std::string encoded_buf_j_str = ReadEncodedStringFromComplexFile(in);

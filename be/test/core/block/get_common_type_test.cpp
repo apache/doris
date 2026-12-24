@@ -21,9 +21,12 @@
 #include <string>
 
 #include "core/data_type/data_type.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_nothing.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/get_least_supertype.h"
@@ -38,6 +41,39 @@ static bool operator==(const IDataType& left, const IDataType& right) {
 } // namespace doris
 
 using namespace doris;
+
+TEST(VariantDecimalTypeTest, MergeDifferentWidthsWithoutLosingScale) {
+    const auto small = create_decimal(9, 4, false);
+    const auto medium = create_decimal(18, 2, false);
+    const auto wide = create_decimal(38, 2, false);
+    DataTypePtr result;
+    for (const auto& types : {DataTypes {small, medium}, DataTypes {medium, small}}) {
+        get_least_supertype_jsonb(types, &result);
+        EXPECT_TRUE(result->equals(*create_decimal(20, 4, false)));
+    }
+    get_least_supertype_jsonb(DataTypes {wide, small}, &result);
+    EXPECT_EQ(result->get_primitive_type(), TYPE_JSONB);
+}
+
+TEST(VariantDecimalTypeTest, NestedDecimalCapacityBoundary) {
+    const auto nested = [](const DataTypePtr& leaf) {
+        return make_nullable(std::make_shared<DataTypeArray>(
+                make_nullable(std::make_shared<DataTypeArray>(make_nullable(leaf)))));
+    };
+    const auto empty = nested(std::make_shared<DataTypeNothing>());
+    const auto fractional = nested(create_decimal(9, 6, false));
+    for (UInt32 integer_digits : {32U, 33U}) {
+        const auto large = nested(create_decimal(integer_digits + 2, 2, false));
+        const auto expected = nested(integer_digits == 32 ? create_decimal(38, 6, false)
+                                                          : std::make_shared<DataTypeJsonb>());
+        for (const auto& types :
+             {DataTypes {empty, fractional, large}, DataTypes {large, fractional, empty}}) {
+            DataTypePtr result;
+            get_least_supertype_jsonb(types, &result);
+            EXPECT_TRUE(result->equals(*expected)) << result->get_name();
+        }
+    }
+}
 
 static DataTypePtr typeFromString(const std::string& str) {
     if (str == "Nothing") {

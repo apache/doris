@@ -44,7 +44,6 @@
 #include "common/factory_creator.h"
 #include "common/status.h"
 #include "exec/scan/vector_search_user_params.h"
-#include "io/fs/s3_file_system.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/task_execution_context.h"
 #include "runtime/workload_group/workload_group.h"
@@ -52,6 +51,9 @@
 #include "util/timezone_utils.h"
 
 namespace doris {
+namespace io {
+class ObjStorageFileSystem;
+} // namespace io
 class RuntimeFilter;
 
 inline int32_t get_execution_rpc_timeout_ms(int32_t execution_timeout_sec) {
@@ -870,14 +872,12 @@ public:
         params.hnsw_check_relative_distance = _query_options.hnsw_check_relative_distance;
         params.hnsw_bounded_queue = _query_options.hnsw_bounded_queue;
         params.ivf_nprobe = _query_options.ivf_nprobe;
-        params.ann_index_candidate_rows_threshold =
-                _query_options.__isset.ann_index_candidate_rows_threshold
-                        ? _query_options.ann_index_candidate_rows_threshold
-                        : 0;
-        params.ann_index_candidate_rows_percent_threshold =
-                _query_options.__isset.ann_index_candidate_rows_percent_threshold
-                        ? _query_options.ann_index_candidate_rows_percent_threshold
-                        : 0.3;
+        params.ivf_nprobe_ratio =
+                _query_options.__isset.ivf_nprobe_ratio ? _query_options.ivf_nprobe_ratio : 0.0;
+        if (_query_options.__isset.ann_index_max_distance_computations) {
+            params.ann_index_max_distance_computations =
+                    _query_options.ann_index_max_distance_computations;
+        }
         return params;
     }
 
@@ -926,28 +926,28 @@ private:
     std::vector<std::string> _error_log;
 
     // _error_log[_unreported_error_idx+] has been not reported to the coordinator.
-    int _unreported_error_idx;
+    int _unreported_error_idx = 0;
 
     // Username of user that is executing the query to which this RuntimeState belongs.
     std::string _user;
 
     //Query-global timestamp_ms
-    int64_t _timestamp_ms;
-    int32_t _nano_seconds;
+    int64_t _timestamp_ms = 0;
+    int32_t _nano_seconds = 0;
     std::string _timezone;
     cctz::time_zone _timezone_obj;
     std::string _lc_time_names;
 
     TUniqueId _query_id;
     // fragment id for each TPipelineFragmentParams
-    int32_t _fragment_id;
+    int32_t _fragment_id = -1;
     TUniqueId _fragment_instance_id;
     TQueryOptions _query_options;
     ExecEnv* _exec_env = nullptr;
 
     AtomicStatus _exec_status;
 
-    int _per_fragment_instance_idx;
+    int _per_fragment_instance_idx = 0;
     int _num_per_fragment_instances = 0;
     int _load_stream_per_node = 0;
     int _total_load_streams = 0;
@@ -957,24 +957,24 @@ private:
     int64_t _backend_id = -1;
 
     // used as send id
-    int _be_number;
+    int _be_number = 0;
 
     // put here to collect files??
     std::vector<std::string> _output_files;
-    std::atomic<int64_t> _num_rows_load_total;      // total rows read from source
-    std::atomic<int64_t> _num_rows_load_filtered;   // unqualified rows
-    std::atomic<int64_t> _num_rows_load_unselected; // rows filtered by predicates
-    std::atomic<int64_t> _num_rows_filtered_in_strict_mode_partial_update;
-    std::atomic<int64_t> _num_print_error_rows;
+    std::atomic<int64_t> _num_rows_load_total {0};      // total rows read from source
+    std::atomic<int64_t> _num_rows_load_filtered {0};   // unqualified rows
+    std::atomic<int64_t> _num_rows_load_unselected {0}; // rows filtered by predicates
+    std::atomic<int64_t> _num_rows_filtered_in_strict_mode_partial_update {0};
+    std::atomic<int64_t> _num_print_error_rows {0};
 
-    std::atomic<int64_t> _num_bytes_load_total; // total bytes read from source
-    std::atomic<int64_t> _num_finished_scan_range;
+    std::atomic<int64_t> _num_bytes_load_total {0}; // total bytes read from source
+    std::atomic<int64_t> _num_finished_scan_range {0};
 
     std::vector<std::string> _export_output_files;
     std::string _import_label;
     std::string _db_name;
     std::string _load_dir;
-    int64_t _load_job_id;
+    int64_t _load_job_id = -1;
     int64_t _wal_id = -1;
     size_t _content_length = 0;
 
@@ -1018,7 +1018,7 @@ private:
     RuntimeState(const RuntimeState&);
 
     // save error log to s3
-    std::shared_ptr<io::S3FileSystem> _s3_error_fs;
+    std::shared_ptr<io::ObjStorageFileSystem> _error_log_fs;
     // error file path on s3, ${bucket}/${prefix}/error_log/${label}_${fragment_instance_id}
     std::string _s3_error_log_file_path;
     // Protects the load error log stream, paths, and first error message.

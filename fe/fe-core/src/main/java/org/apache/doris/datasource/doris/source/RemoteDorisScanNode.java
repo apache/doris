@@ -32,7 +32,6 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.FileQueryScanNode;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.spi.Split;
 import org.apache.doris.statistics.StatisticalType;
@@ -44,9 +43,12 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import com.google.common.base.Joiner;
 import com.google.common.collect.Lists;
+import io.grpc.ManagedChannel;
+import io.grpc.netty.NettyChannelBuilder;
 import org.apache.arrow.flight.CallOptions;
 import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightEndpoint;
+import org.apache.arrow.flight.FlightGrpcUtils;
 import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.grpc.CredentialCallOption;
@@ -162,7 +164,7 @@ public class RemoteDorisScanNode extends FileQueryScanNode {
         createColumns();
         createFilters();
 
-        if (isExplainStatement()) {
+        if (scanContext.isExplainOnly()) {
             return new ArrayList<>();
         }
 
@@ -280,16 +282,22 @@ public class RemoteDorisScanNode extends FileQueryScanNode {
         return expr.toExternalSql(TableIf.TableType.DORIS_EXTERNAL_TABLE, tbl);
     }
 
-    // TODO: Use AST parsing instead of string matching for EXPLAIN detection
-    private boolean isExplainStatement() {
-        return ConnectContext.get().getStatementContext().getOriginStatement().originStmt
-            .trim().toLowerCase().startsWith("explain");
-    }
-
     private FlightClient createFlightClient(BufferAllocator allocator,
                                             Pair<String, Integer> hostAndPort) throws Exception {
         URI uri = new URI("grpc", null, hostAndPort.first, hostAndPort.second, null, null, null);
-        return FlightClient.builder(allocator, new Location(uri)).build();
+        return newClient(allocator, new Location(uri));
+    }
+
+    static FlightClient newClient(BufferAllocator allocator, Location location) {
+        // Keep Arrow 19's direct socket address and Flight limits. With a host:port target gRPC can
+        // interpret a host such as "dns" as a resolver scheme or route the call via the JVM proxy.
+        ManagedChannel channel = NettyChannelBuilder.forAddress(location.toSocketAddress())
+                .usePlaintext()
+                .maxTraceEvents(0)
+                .maxInboundMessageSize(Integer.MAX_VALUE)
+                .maxInboundMetadataSize(Integer.MAX_VALUE)
+                .build();
+        return FlightGrpcUtils.createFlightClient(allocator, channel);
     }
 
     private CredentialCallOption authenticate(FlightClient client, String user, String psw) throws UserException {

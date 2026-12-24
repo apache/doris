@@ -58,8 +58,15 @@ public abstract class AbstractJobProcessor implements JobProcessor {
         this.backendFragmentTasks = Optional.empty();
     }
 
-    protected abstract void doProcessReportExecStatus(
-            TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask);
+    // Accept report state before status cancellation can unblock join(), without counting down completion latches.
+    protected boolean acceptReportExecStatus(
+            TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {
+        return false;
+    }
+
+    // Release completion latches after error status has been recorded so join() never sees OK on a failing report.
+    protected void completeReportExecStatus(
+            TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {}
 
     @Override
     public final void setPipelineExecutionTask(PipelineExecutionTask pipelineExecutionTask) {
@@ -113,27 +120,36 @@ public abstract class AbstractJobProcessor implements JobProcessor {
 
         TUniqueId queryId = coordinatorContext.queryId;
         Status status = new Status(params.status);
-        // for now, abort the query if we see any error except if the error is cancelled
-        // and returned_all_results_ is true.
-        // (UpdateStatus() initiates cancellation, if it hasn't already been initiated)
-        if (!status.ok()) {
-            if (coordinatorContext.isEos() && status.isCancelled()) {
-                logger.warn("Query {} has returned all results, fragment_id={} instance_id={}, be={}"
-                                + " is reporting failed status {}",
-                        DebugUtil.printId(queryId), params.getFragmentId(),
-                        DebugUtil.printId(params.getFragmentInstanceId()),
-                        params.getBackendId(),
-                        status.toString());
-            } else {
-                logger.warn("one instance report fail, query_id={} fragment_id={} instance_id={}, be={},"
-                                + " error message: {}",
-                        DebugUtil.printId(queryId), params.getFragmentId(),
-                        DebugUtil.printId(params.getFragmentInstanceId()),
-                        params.getBackendId(), status.toString());
-                coordinatorContext.updateStatusIfOk(status);
+        boolean accepted = false;
+        try {
+            // Publish final report metadata (such as trackingUrl, firstErrorMsg, loadCounters, and commit data)
+            // before updateStatusIfOk() can trigger cancellation and unblock LoadProcessor.join().
+            accepted = acceptReportExecStatus(params, fragmentTask);
+        } finally {
+            // for now, abort the query if we see any error except if the error is cancelled
+            // and returned_all_results_ is true.
+            // (UpdateStatus() initiates cancellation, if it hasn't already been initiated)
+            if (!status.ok()) {
+                if (coordinatorContext.isEos() && status.isCancelled()) {
+                    logger.warn("Query {} has returned all results, fragment_id={} instance_id={}, be={}"
+                                    + " is reporting failed status {}",
+                            DebugUtil.printId(queryId), params.getFragmentId(),
+                            DebugUtil.printId(params.getFragmentInstanceId()),
+                            params.getBackendId(),
+                            status.toString());
+                } else {
+                    logger.warn("one instance report fail, query_id={} fragment_id={} instance_id={}, be={},"
+                                    + " error message: {}",
+                            DebugUtil.printId(queryId), params.getFragmentId(),
+                            DebugUtil.printId(params.getFragmentInstanceId()),
+                            params.getBackendId(), status.toString());
+                    coordinatorContext.updateStatusIfOk(status);
+                }
             }
         }
-        doProcessReportExecStatus(params, fragmentTask);
+        if (accepted) {
+            completeReportExecStatus(params, fragmentTask);
+        }
     }
 
     private Map<BackendFragmentId, SingleFragmentPipelineTask> buildBackendFragmentTasks(

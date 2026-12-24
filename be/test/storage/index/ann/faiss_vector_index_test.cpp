@@ -49,8 +49,8 @@
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/faiss_ann_index.h"
 // metrics.h not used directly here
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/index/ann/vector_search_utils.h"
+#include "testutil/scoped_storage_page_cache.h"
 #include "util/cpu_info.h"
 #include "util/defer_op.h"
 
@@ -64,8 +64,7 @@ TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
     config::enable_ann_index_empty_array = false;
     Defer restore_config([&] { config::enable_ann_index_empty_array = previous; });
     // FAISS serialization and readers do not consult the index-writer feature flag.
-    AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-    Defer destroy_cache([] { AnnIndexIVFListCache::destroy_global_cache(); });
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
     for (auto type : {FaissBuildParameter::IndexType::HNSW, FaissBuildParameter::IndexType::IVF,
                       FaissBuildParameter::IndexType::IVF_ON_DISK}) {
         for (auto metric :
@@ -250,6 +249,37 @@ TEST_F(VectorSearchTest, FailedIvfIdReadDoesNotPublishPartialDomain) {
     EXPECT_EQ(reader_ptr->reads, 4);
 }
 
+TEST_F(VectorSearchTest, HnswUnboundedQueueRespectsFiltersAndRangeHits) {
+    FaissBuildParameter build;
+    build.dim = 2;
+    build.max_degree = 8;
+    FaissVectorIndex index;
+    index.build(build);
+    const float vectors[] = {0, 0, 1, 0, 2, 0, 3, 0};
+    ASSERT_TRUE(index.add(4, vectors).ok());
+
+    // Exclude the nearest vector. Both searches must still return rows 1 and 2.
+    const float query[] = {0, 0};
+    auto allowed = roaring::Roaring::bitmapOf(3, 1, 2, 3);
+    HNSWSearchParameters params;
+    params.bounded_queue = false;
+    params.rows_of_segment = 4;
+    params.roaring = &allowed;
+    IndexSearchResult topn;
+    ASSERT_TRUE(index.ann_topn_search(query, 2, params, topn).ok());
+    EXPECT_EQ(*topn.roaring, roaring::Roaring::bitmapOf(2, 1, 2));
+
+    IndexSearchResult filtered_range;
+    ASSERT_TRUE(index.range_search(query, 2.5f, params, filtered_range).ok());
+    EXPECT_EQ(*filtered_range.roaring, roaring::Roaring::bitmapOf(2, 1, 2));
+
+    // Even without a selector, range search must not truncate the hits to one row.
+    allowed.add(0);
+    IndexSearchResult full_range;
+    ASSERT_TRUE(index.range_search(query, 2.5f, params, full_range).ok());
+    EXPECT_EQ(*full_range.roaring, roaring::Roaring::bitmapOf(3, 0, 1, 2));
+}
+
 TEST_F(VectorSearchTest, LegacyDenseHnswNeedsNoLabelCollection) {
     FaissBuildParameter build;
     build.dim = 2;
@@ -284,8 +314,7 @@ TEST_F(VectorSearchTest, LegacyDenseHnswNeedsNoLabelCollection) {
 }
 
 TEST_F(VectorSearchTest, DenseIvfComplementsDoNotCollectAllListIds) {
-    AnnIndexIVFListCache::create_global_cache(16 * 1024 * 1024);
-    Defer destroy_cache([] { AnnIndexIVFListCache::destroy_global_cache(); });
+    ScopedStoragePageCache cache(16 * 1024 * 1024);
     for (auto type :
          {FaissBuildParameter::IndexType::IVF, FaissBuildParameter::IndexType::IVF_ON_DISK}) {
         FaissBuildParameter build;
@@ -914,10 +943,14 @@ TEST_F(VectorSearchTest, CompareResultWithNativeFaiss2) {
         IndexSearchResult doris_results;
         std::ignore = doris_index->ann_topn_search(query_vec, top_k, search_params, doris_results);
 
-        // Search in native Faiss index
+        // Search in native Faiss index using the same efSearch that Doris applies:
+        // ann_topn_search clamps to max(ef_search, k), so native must match.
         std::vector<float> native_distances(top_k, -1);
         std::vector<faiss::idx_t> native_indices(top_k, -1);
-        native_index->search(1, query_vec, top_k, native_distances.data(), native_indices.data());
+        faiss::SearchParametersHNSW native_params;
+        native_params.efSearch = std::max(search_params.ef_search, top_k);
+        native_index->search(1, query_vec, top_k, native_distances.data(), native_indices.data(),
+                             &native_params);
         size_t cnt = std::count_if(native_indices.begin(), native_indices.end(),
                                    [](faiss::idx_t idx) { return idx != -1; });
         for (size_t i = 0; i < cnt; ++i) {
@@ -1929,8 +1962,7 @@ TEST_F(VectorSearchTest, InnerProductRangeSearchZeroAndNegativeRadius) {
 }
 
 TEST_F(VectorSearchTest, IVFOnDiskSaveLoadAndSearch) {
-    AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-    Defer destroy_cache([] { AnnIndexIVFListCache::destroy_global_cache(); });
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
 
     auto index1 = std::make_unique<FaissVectorIndex>();
     FaissBuildParameter params;
@@ -1970,29 +2002,43 @@ TEST_F(VectorSearchTest, IVFOnDiskSaveLoadAndSearch) {
     ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, result).ok());
     EXPECT_GT(result.roaring->cardinality(), 0u);
     EXPECT_GT(result.ivf_on_disk_cache_miss_cnt, 0);
+    auto* page_cache = StoragePageCache::instance();
+    EXPECT_GT(page_cache->mem_tracker(DATA_PAGE)->consumption(), 0);
+    EXPECT_EQ(page_cache->mem_tracker(INDEX_PAGE)->consumption(), 0);
+
+    IndexSearchResult warm_result;
+    ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, warm_result).ok());
+    EXPECT_GT(warm_result.ivf_on_disk_cache_hit_cnt, 0);
+    EXPECT_EQ(warm_result.ivf_on_disk_cache_miss_cnt, 0);
+    EXPECT_EQ(*warm_result.roaring, *result.roaring);
+
+    // Clearing the shared data-page cache must evict IVF lists too.
+    page_cache->_data_page_cache->prune_all(true);
+    IndexSearchResult reloaded_result;
+    ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, reloaded_result).ok());
+    EXPECT_GT(reloaded_result.ivf_on_disk_cache_miss_cnt, 0);
+    EXPECT_EQ(*reloaded_result.roaring, *result.roaring);
+
+    // Even a warm page cache must be bypassed when storage page caching is disabled.
+    config::disable_storage_page_cache = true;
+    IndexSearchResult uncached_result;
+    ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, uncached_result).ok());
+    EXPECT_EQ(uncached_result.ivf_on_disk_cache_hit_cnt, 0);
+    EXPECT_EQ(uncached_result.ivf_on_disk_cache_miss_cnt, 0);
+    EXPECT_EQ(*uncached_result.roaring, *result.roaring);
+    for (size_t i = 0; i < result.roaring->cardinality(); ++i) {
+        EXPECT_FLOAT_EQ(warm_result.distances[i], result.distances[i]);
+        EXPECT_FLOAT_EQ(reloaded_result.distances[i], result.distances[i]);
+        EXPECT_FLOAT_EQ(uncached_result.distances[i], result.distances[i]);
+    }
 }
 
-// Searching WITHOUT a list cache has to read, not recurse.
-//
-// faiss documents RandomAccessReader::borrow()'s default as "allocates a buffer
-// and calls read_at()", and CachedRandomAccessReader::read_at() is implemented by
-// calling borrow(). Falling back to the base borrow() when
-// AnnIndexIVFListCache::instance() is null is therefore unbounded mutual
-// recursion. Every other IVF-on-disk test above installs the cache first, which
-// is exactly why nothing has ever hit it.
-//
-// exec_env_init installs the cache unconditionally at BE startup, so a running BE
-// does not reach this today. It is a trap for any unit test that does not know to
-// install one -- it does not fail, it never returns -- and for any change that
-// makes the cache optional.
-//
-// The search runs on a worker with a deadline because before the fix it does not
-// return at all: called inline it would hang the whole suite instead of failing
-// this one case. Everything the worker touches is shared-owned so a hung thread
-// cannot outlive its arguments.
-TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
-    ASSERT_EQ(AnnIndexIVFListCache::instance(), nullptr)
-            << "this case is about the no-cache path, but something installed a cache";
+// With no page cache, borrow() must read directly: the base borrow() calls read_at(),
+// which calls borrow() again. Keep a deadline so that recursion cannot hang the suite.
+TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutPageCacheStillReads) {
+    auto* previous_cache = StoragePageCache::instance();
+    ExecEnv::GetInstance()->set_storage_page_cache(nullptr);
+    Defer restore_cache([&] { ExecEnv::GetInstance()->set_storage_page_cache(previous_cache); });
 
     auto builder = std::make_unique<FaissVectorIndex>();
     FaissBuildParameter params;
@@ -2017,7 +2063,7 @@ TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
 
     auto index = std::make_shared<FaissVectorIndex>();
     index->set_type(AnnIndexType::IVF_ON_DISK);
-    index->set_ivfdata_cache_key_prefix("ut_no_list_cache");
+    index->set_ivfdata_cache_key_prefix("ut_no_page_cache");
     ASSERT_TRUE(vector_search_utils::load_from_directory(index.get(), dir).ok());
 
     auto query_vec = std::make_shared<std::vector<float>>(
@@ -2040,7 +2086,7 @@ TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
     const bool returned = ready.wait_for(std::chrono::seconds(60)) == std::future_status::ready;
     if (!returned) {
         worker.detach();
-        FAIL() << "the search never returned: borrow() recurses when there is no list cache";
+        FAIL() << "the search never returned: borrow() recurses when there is no page cache";
     }
     worker.join();
     ASSERT_TRUE(ready.get().ok());
@@ -2051,10 +2097,9 @@ TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
 // CachedRandomAccessReader with its _io_mutex).  On the first round
 // (cold cache) threads contend on the same _io_mutex; the first thread
 // through loads from "disk" while the rest hit the double-check cache
-// lookup path (lines 372-375 in faiss_ann_index.cpp).
+// lookup path.
 TEST_F(VectorSearchTest, IVFOnDiskConcurrentSearchStampedeProtection) {
-    AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-    Defer destroy_cache([] { AnnIndexIVFListCache::destroy_global_cache(); });
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
 
     auto index_builder = std::make_unique<FaissVectorIndex>();
     FaissBuildParameter params;
@@ -2123,6 +2168,101 @@ TEST_F(VectorSearchTest, IVFOnDiskConcurrentSearchStampedeProtection) {
 
     EXPECT_GT(total_hits, 0) << "Expected cache hits from stampede double-check path";
     EXPECT_GT(total_misses, 0) << "Expected cache misses from first-thread disk reads";
+}
+
+// Exercise both bounds of effective_ivf_nprobe on a reloaded index.
+TEST_F(VectorSearchTest, NprobeClampedToNlist) {
+    const int dim = 32;
+    const int nlist = 4;
+    const int num_vectors = 200;
+
+    auto index = std::make_unique<FaissVectorIndex>();
+    FaissBuildParameter params;
+    params.dim = dim;
+    params.ivf_nlist = nlist;
+    params.index_type = FaissBuildParameter::IndexType::IVF;
+    params.quantizer = FaissBuildParameter::Quantizer::FLAT;
+    index->build(params);
+
+    std::vector<float> vecs;
+    vecs.reserve(num_vectors * dim);
+    for (int i = 0; i < num_vectors; i++) {
+        auto v = vector_search_utils::generate_random_vector(dim);
+        vecs.insert(vecs.end(), v.begin(), v.end());
+    }
+    ASSERT_TRUE(index->train(num_vectors, vecs.data()).ok());
+    ASSERT_TRUE(index->add(num_vectors, vecs.data()).ok());
+
+    ASSERT_TRUE(vector_search_utils::save_to_directory(index.get(), _ram_dir).ok());
+    auto loaded = std::make_unique<FaissVectorIndex>();
+    loaded->set_type(AnnIndexType::IVF);
+    ASSERT_TRUE(vector_search_utils::load_from_directory(loaded.get(), _ram_dir).ok());
+
+    auto roaring = std::make_unique<roaring::Roaring>();
+    for (int i = 0; i < num_vectors; ++i) roaring->add(i);
+
+    auto query = vector_search_utils::generate_random_vector(dim);
+    IndexSearchResult result;
+
+    // Use the real nlist from the loaded index.
+    IVFSearchParameters search_params;
+    search_params.roaring = roaring.get();
+    search_params.rows_of_segment = num_vectors;
+    search_params.nprobe = 9999;
+    ASSERT_TRUE(loaded->ann_topn_search(query.data(), 5, search_params, result).ok());
+    EXPECT_EQ(result.roaring->cardinality(), 5);
+
+    // Bypass the FE checker to verify the BE guard against FAISS's nprobe > 0 assertion.
+    IndexSearchResult result2;
+    search_params.nprobe = 0;
+    EXPECT_TRUE(loaded->ann_topn_search(query.data(), 5, search_params, result2).ok())
+            << "nprobe = 0 should succeed after clamping to 1";
+}
+
+TEST_F(VectorSearchTest, EfSearchLinkedToK) {
+    const int dim = 16;
+    const int num_vectors = 200;
+    const int k = 50;
+
+    auto index = std::make_unique<FaissVectorIndex>();
+    FaissBuildParameter params;
+    params.dim = dim;
+    params.max_degree = 8;
+    params.ef_construction = 64;
+    params.index_type = FaissBuildParameter::IndexType::HNSW;
+    index->build(params);
+
+    std::vector<float> vecs;
+    vecs.reserve(num_vectors * dim);
+    for (int i = 0; i < num_vectors; i++) {
+        auto v = vector_search_utils::generate_random_vector(dim);
+        vecs.insert(vecs.end(), v.begin(), v.end());
+    }
+    // HNSW does not need explicit train
+    ASSERT_TRUE(index->add(num_vectors, vecs.data()).ok());
+
+    ASSERT_TRUE(vector_search_utils::save_to_directory(index.get(), _ram_dir).ok());
+    auto loaded = std::make_unique<FaissVectorIndex>();
+    loaded->set_type(AnnIndexType::HNSW);
+    ASSERT_TRUE(vector_search_utils::load_from_directory(loaded.get(), _ram_dir).ok());
+
+    auto roaring = std::make_unique<roaring::Roaring>();
+    for (int i = 0; i < num_vectors; ++i) roaring->add(i);
+
+    auto query = vector_search_utils::generate_random_vector(dim);
+    IndexSearchResult result;
+
+    HNSWSearchParameters search_params;
+    search_params.roaring = roaring.get();
+    search_params.rows_of_segment = num_vectors;
+    // Without the clamp, two expansions visit at most 1 + 2 * (2 * 8) < k nodes.
+    search_params.check_relative_distance = false;
+    search_params.ef_search = 1;
+
+    ASSERT_TRUE(loaded->ann_topn_search(query.data(), k, search_params, result).ok());
+    // With the fix, efSearch = max(1, k) = k, so all k results must be valid (no -1 labels)
+    EXPECT_EQ(static_cast<int>(result.roaring->cardinality()), k)
+            << "efSearch boosted to max(ef_search, k): should return exactly k results";
 }
 
 } // namespace doris

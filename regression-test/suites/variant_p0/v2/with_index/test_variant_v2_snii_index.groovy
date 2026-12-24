@@ -25,6 +25,8 @@ suite("test_variant_v2_snii_index", "p0,nonConcurrent") {
         // Match the session subcolumn limit to parse_to_variant() output.
         sql """ set debug_variant_max_subcolumns_count = 0 """
         sql """ set debug_variant_enable_doc_mode = false """
+        sql """ set debug_variant_enable_typed_paths_to_sparse = false """
+        sql """ set enable_segment_limit_pushdown = true """
 
         sql "DROP TABLE IF EXISTS ${tblName}"
         sql """

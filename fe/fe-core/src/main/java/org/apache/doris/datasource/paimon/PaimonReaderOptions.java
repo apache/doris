@@ -142,6 +142,12 @@ public final class PaimonReaderOptions {
         return Collections.unmodifiableMap(compatibleOptions);
     }
 
+    // Keep cached handles relation-neutral. Validate the effective options after relation overrides.
+    static Table copyWithCatalogOptions(Table table, Map<String, String> options) {
+        return options.isEmpty() ? table : PaimonScanParams.copyWithHistoricalSchema(
+                table, PaimonScanParams.withCatalogOptions(options, options));
+    }
+
     public static void validateReaderOptions(Map<String, String> options) {
         SUPPORTED_OPTIONS.stream()
                 .filter(options::containsKey)

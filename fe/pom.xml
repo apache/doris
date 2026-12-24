@@ -325,7 +325,7 @@ under the License.
         <!--Need to ensure that the version is the same as in arrow/java/pom.xml or compatible with it.-->
         <grpc.version>1.85.1</grpc.version>
         <check.freamework.version>3.53.0</check.freamework.version>
-        <!-- FE-only Arrow 19 startup POC: align protobuf runtime with Arrow Java 19's protobuf BOM. -->
+        <!-- Flight's generated messages require a runtime at least as new as Arrow Java's protobuf BOM. -->
         <protobuf.version>4.36.2</protobuf.version>
         <cel.version>0.15.0</cel.version>
         <!-- we use protoc-jar-maven-plugin to generate protobuf generated code -->
@@ -367,8 +367,9 @@ under the License.
         <substrait.version>0.40.0</substrait.version>
         <!-- 0.56.1 has bug that "SplitMode" in query response may not be set-->
         <maxcompute.version>0.53.2-public</maxcompute.version>
-        <!-- FE-only POC: validate whether Arrow Java 19.0.0 can compile before touching BE/C++ thirdparty. -->
-        <arrow.version>19.0.0</arrow.version>
+        <arrow.version>20.0.0</arrow.version>
+        <!-- Exercise the upgraded Flight server with the same client as the regression framework. -->
+        <flight-sql-jdbc.version>19.0.0</flight-sql-jdbc.version>
         <presto.hadoop.version>2.7.4-11</presto.hadoop.version>
         <presto.hive.version>3.0.0-8</presto.hive.version>
         <!-- lakesoul -->
@@ -2088,7 +2089,7 @@ under the License.
             <dependency>
                 <groupId>org.apache.arrow</groupId>
                 <artifactId>flight-sql-jdbc-driver</artifactId>
-                <version>${arrow.version}</version>
+                <version>${flight-sql-jdbc.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.apache.arrow</groupId>

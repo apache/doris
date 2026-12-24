@@ -1042,10 +1042,9 @@ public class SessionVariable implements Serializable, Writable {
     public static final String HNSW_CHECK_RELATIVE_DISTANCE = "hnsw_check_relative_distance";
     public static final String HNSW_BOUNDED_QUEUE = "hnsw_bounded_queue";
     public static final String IVF_NPROBE = "ivf_nprobe";
-    public static final String ANN_INDEX_CANDIDATE_ROWS_THRESHOLD =
-            "ann_index_candidate_rows_threshold";
-    public static final String ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD =
-            "ann_index_candidate_rows_percent_threshold";
+    public static final String IVF_NPROBE_RATIO = "ivf_nprobe_ratio";
+    public static final String ANN_INDEX_MAX_DISTANCE_COMPUTATIONS =
+            "ann_index_max_distance_computations";
 
     public static final String DEBUG_VARIANT_MAX_SUBCOLUMNS_COUNT = "debug_variant_max_subcolumns_count";
 
@@ -1054,7 +1053,6 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String DEBUG_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE =
                                                             "debug_variant_max_sparse_column_statistics_size";
-    public static final String DEBUG_VARIANT_SPARSE_HASH_SHARD_COUNT = "debug_variant_sparse_hash_shard_count";
 
     public static final String DEBUG_VARIANT_ENABLE_DOC_MODE = "debug_variant_enable_doc_mode";
 
@@ -1114,7 +1112,7 @@ public class SessionVariable implements Serializable, Writable {
             description = {"启用解耦 Runtime Filter：允许 RF 的生产者和条件来源分属不同 join 节点",
                     "Enable decoupled runtime filter: allow RF producer and predicate source "
                     + "to be on different join nodes"})
-    public boolean enableDecoupledRuntimeFilter = true;
+    public boolean enableDecoupledRuntimeFilter = false;
 
     @VariableMgr.VarAttr(name = DECOUPLED_RF_NDV_RATIO_THRESHOLD,
             description = {"解耦 RF 的 NDV 比值阈值。当 probe_ndv/build_ndv < 该值时，"
@@ -3353,17 +3351,21 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = FILE_CACHE_QUERY_LIMIT_PERCENT, needForward = true,
             checker = "checkFileCacheQueryLimitPercent",
             description = {"限制用户的单个查询能使用的 FILE_CACHE 比例 "
-                    + "（用户设置，取值范围 1 到 Config.file_cache_query_limit_max_percent）。",
+                    + "（-1 表示沿用 Config.file_cache_query_limit_max_percent，其他取值范围为 1 到 "
+                    + "Config.file_cache_query_limit_max_percent）。",
                     "Limit the FILE_CACHE percent that a single query of a user can use "
-                    + "(set by user via session variables, range: 1 to Config.file_cache_query_limit_max_percent)."})
+                    + "(-1 follows Config.file_cache_query_limit_max_percent; otherwise range: 1 to "
+                    + "Config.file_cache_query_limit_max_percent)."})
     public int fileCacheQueryLimitPercent = -1;
 
     public void checkFileCacheQueryLimitPercent(String fileCacheQueryLimitPercentStr) {
         int fileCacheQueryLimitPct = Integer.valueOf(fileCacheQueryLimitPercentStr);
-        if (fileCacheQueryLimitPct < 1 || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent) {
+        if (fileCacheQueryLimitPct != -1
+                && (fileCacheQueryLimitPct < 1
+                        || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent)) {
             throw new InvalidParameterException(
-                String.format("file_cache_query_limit_percent should be between 1 and %d",
-                Config.file_cache_query_limit_max_percent));
+                    String.format("file_cache_query_limit_percent should be -1 or between 1 and %d",
+                            Config.file_cache_query_limit_max_percent));
         }
     }
 
@@ -3541,7 +3543,7 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = FETCH_REMOTE_SCHEMA_TIMEOUT_SECONDS, fuzzy = true)
     public long fetchRemoteSchemaTimeoutSeconds = 120;
     // max tablet count for fetch remote schema
-    @VariableMgr.VarAttr(name = MAX_FETCH_REMOTE_TABLET_COUNT, fuzzy = true)
+    @VariableMgr.VarAttr(name = MAX_FETCH_REMOTE_TABLET_COUNT, fuzzy = true, needForward = true)
     public int maxFetchRemoteTabletCount = 512;
 
     @VariableMgr.VarAttr(
@@ -3879,7 +3881,7 @@ public class SessionVariable implements Serializable, Writable {
     })
     public boolean enableAddIndexForNewData = false;
 
-    @VariableMgr.VarAttr(name = HNSW_EF_SEARCH, needForward = true,
+    @VariableMgr.VarAttr(name = HNSW_EF_SEARCH, needForward = true, checker = "checkHnswEfSearch",
             description = {"HNSW 索引的 EF 搜索参数，控制搜索的精度和速度",
                     "HNSW index EF search parameter, controls the precision and speed of the search"})
     public int hnswEFSearch = 32;
@@ -3895,39 +3897,30 @@ public class SessionVariable implements Serializable, Writable {
     public boolean hnswBoundedQueue = true;
 
     @VariableMgr.VarAttr(name = IVF_NPROBE, needForward = true,
-            description = {"IVF 索引的 nprobe 参数，控制搜索时访问的聚类数量",
-                    "IVF index nprobe parameter, controls the number of clusters to search"})
-    public int ivfNprobe = 32;
+            checker = "checkIvfNprobe",
+            description = {"IVF absolute nprobe. -1 uses ivf_nprobe_ratio; a positive value overrides it",
+                    "IVF absolute nprobe. -1 uses ivf_nprobe_ratio; a positive value overrides it"})
+    public int ivfNprobe = -1;
 
-    @VariableMgr.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_THRESHOLD, needForward = true,
-            checker = "checkAnnIndexCandidateRowsThreshold",
-            description = {"Skip ANN index when candidate rows before ANN search are less "
-                    + "than this threshold. 0 disables the absolute row threshold",
-                    "Skip ANN index when candidate rows before ANN search are less "
-                            + "than this threshold. 0 disables the absolute row threshold"})
-    public long annIndexCandidateRowsThreshold = 0;
+    @VariableMgr.VarAttr(name = IVF_NPROBE_RATIO, needForward = true,
+            checker = "checkIvfNprobeRatio",
+            description = {"Fraction of IVF lists to probe when ivf_nprobe is -1, in [0, 1]. "
+                    + "Zero probes one list.",
+                    "Fraction of IVF lists to probe when ivf_nprobe is -1, in [0, 1]. "
+                    + "Zero probes one list."})
+    public double ivfNprobeRatio = 0.05;
 
-    @VariableMgr.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD, needForward = true,
-            checker = "checkAnnIndexCandidateRowsPercentThreshold",
-            description = {"Skip ANN index when candidate row ratio before ANN search is less "
-                    + "than this threshold",
-                    "Skip ANN index when candidate row ratio before ANN search is less "
-                            + "than this threshold"})
-    public double annIndexCandidateRowsPercentThreshold = 0.3;
+    @VariableMgr.VarAttr(name = ANN_INDEX_MAX_DISTANCE_COMPUTATIONS, needForward = true,
+            checker = "checkAnnIndexMaxDistanceComputations",
+            description = {"当一个 Segment 内的候选行数与向量维度的乘积不超过该值时，使用精确计算。设为 0 禁用此回退。",
+                    "Use exact vector evaluation when candidate rows times vector dimension "
+                            + "in a segment is at most this value. 0 disables this fallback."})
+    public long annIndexMaxDistanceComputations = 2_048_000L;
 
-    public void checkAnnIndexCandidateRowsThreshold(String value) {
-        long threshold = Long.parseLong(value);
-        if (threshold < 0) {
+    public void checkAnnIndexMaxDistanceComputations(String value) {
+        if (Long.parseLong(value) < 0) {
             throw new InvalidParameterException(
-                    ANN_INDEX_CANDIDATE_ROWS_THRESHOLD + " should be greater than or equal to 0");
-        }
-    }
-
-    public void checkAnnIndexCandidateRowsPercentThreshold(String value) {
-        double threshold = Double.parseDouble(value);
-        if (Double.isNaN(threshold) || Double.isInfinite(threshold) || threshold < 0 || threshold > 1) {
-            throw new InvalidParameterException(
-                    ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD + " should be between 0 and 1");
+                    ANN_INDEX_MAX_DISTANCE_COMPUTATIONS + " should be greater than or equal to 0");
         }
     }
 
@@ -3967,15 +3960,6 @@ public class SessionVariable implements Serializable, Writable {
             description = "Whether to fall back to RE2 when Hyperscan cannot compile a regular expression")
     public boolean enableHyperscanFallback = true;
 
-    @VariableMgr.VarAttr(
-            name = DEBUG_VARIANT_SPARSE_HASH_SHARD_COUNT,
-            flag = VariableMgr.INVISIBLE,
-            needForward = true,
-            checker = "checkDefaultVariantSettable",
-            fuzzy = true
-    )
-    public int defaultVariantSparseHashShardCount = 0;
-
     @VariableMgr.VarAttr(name = CLOUD_PARTITIONS_TABLE_USE_CACHED_VISIBLE_VERSION, needForward = false,
             description = {"partitions系统表的visible_version列在cloud模式是否使用cached",
                     "Whether cache is used for the visible_version column"
@@ -4001,6 +3985,7 @@ public class SessionVariable implements Serializable, Writable {
     )
     public long defaultVariantDocMaterializationMinRows = 0L;
 
+    // the shard count with and without doc mode
     @VariableMgr.VarAttr(
             name = DEBUG_VARIANT_DOC_HASH_SHARD_COUNT,
             flag = VariableMgr.INVISIBLE,
@@ -4008,7 +3993,7 @@ public class SessionVariable implements Serializable, Writable {
             checker = "checkDefaultVariantSettable",
             fuzzy = true
     )
-    public int defaultVariantDocHashShardCount = 64;
+    public int defaultVariantDocHashShardCount = 0;
 
     @VariableMgr.VarAttr(
             name = DEBUG_VARIANT_ENABLE_NESTED_GROUP,
@@ -4095,19 +4080,14 @@ public class SessionVariable implements Serializable, Writable {
         int maxBytes = 10 * 1024 * 1024;
         this.exchangeMultiBlocksByteSize = minBytes + (int) (random.nextDouble() * (maxBytes - minBytes));
         this.defaultVariantMaxSubcolumnsCount = random.nextInt(10);
-        this.defaultVariantSparseHashShardCount = random.nextInt(5) + 1;
+        this.defaultVariantDocHashShardCount = random.nextInt(5) + 1;
         this.useV3StorageFormat = random.nextBoolean();
         this.defaultVariantEnableDocMode = random.nextBoolean();
-        this.defaultVariantDocHashShardCount = random.nextInt(5);
         boolean zeroOrOne = random.nextBoolean();
+        // the row threshold applies with and without doc mode
         this.defaultVariantDocMaterializationMinRows = zeroOrOne ? 0 : random.nextInt(20);
-        if (this.defaultVariantEnableDocMode) {
-            this.defaultVariantMaxSubcolumnsCount = 0;
-            this.defaultEnableTypedPathsToSparse = false;
-        } else {
-            this.defaultVariantDocMaterializationMinRows = 0L;
-            this.defaultVariantDocHashShardCount = 0;
-        }
+        // Deprecated and ignored on newly created V2 columns; dedicated suites enable it explicitly.
+        this.defaultEnableTypedPathsToSparse = false;
         int randomInt = random.nextInt(4);
         if (randomInt % 2 == 0) {
             this.rewriteOrToInPredicateThreshold = 100000;
@@ -6161,8 +6141,8 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setHnswCheckRelativeDistance(hnswCheckRelativeDistance);
         tResult.setHnswBoundedQueue(hnswBoundedQueue);
         tResult.setIvfNprobe(ivfNprobe);
-        tResult.setAnnIndexCandidateRowsThreshold(annIndexCandidateRowsThreshold);
-        tResult.setAnnIndexCandidateRowsPercentThreshold(annIndexCandidateRowsPercentThreshold);
+        tResult.setIvfNprobeRatio(ivfNprobeRatio);
+        tResult.setAnnIndexMaxDistanceComputations(annIndexMaxDistanceComputations);
         tResult.setMergeReadSliceSize(mergeReadSliceSizeBytes);
         tResult.setEnableExtendedRegex(enableExtendedRegex);
         tResult.setEnableHyperscanFallback(enableHyperscanFallback);
@@ -7104,6 +7084,34 @@ public class SessionVariable implements Serializable, Writable {
         }
     }
 
+    public void checkHnswEfSearch(String efSearch) {
+        int value = Integer.valueOf(efSearch);
+        if (value < 1) {
+            throw new UnsupportedOperationException(
+                    "hnsw_ef_search must be >= 1, got: " + efSearch);
+        }
+    }
+
+    public void checkIvfNprobe(String nprobe) {
+        int value = Integer.valueOf(nprobe);
+        if (value != -1 && value < 1) {
+            throw new UnsupportedOperationException(
+                    "ivf_nprobe must be -1 or >= 1, got: " + nprobe);
+        }
+    }
+
+    public void checkIvfNprobeRatio(String ratio) {
+        double value;
+        try {
+            value = Double.parseDouble(ratio);
+        } catch (NumberFormatException e) {
+            throw new UnsupportedOperationException("ivf_nprobe_ratio must be a number in [0, 1], got: " + ratio);
+        }
+        if (!(value >= 0.0 && value <= 1.0)) {
+            throw new UnsupportedOperationException("ivf_nprobe_ratio must be in [0, 1], got: " + ratio);
+        }
+    }
+
     public boolean getDefaultEnableTypedPathsToSparse() {
         return defaultEnableTypedPathsToSparse;
     }
@@ -7114,10 +7122,6 @@ public class SessionVariable implements Serializable, Writable {
 
     public int getDefaultVariantMaxSparseColumnStatisticsSize() {
         return defaultVariantMaxSparseColumnStatisticsSize;
-    }
-
-    public int getDefaultVariantSparseHashShardCount() {
-        return defaultVariantSparseHashShardCount;
     }
 
     public boolean getCloudPartitionsTableUseCachedVisibleVersion() {

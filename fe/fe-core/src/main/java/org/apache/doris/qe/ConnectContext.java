@@ -337,6 +337,17 @@ public class ConnectContext {
 
     private MysqlHandshakePacket mysqlHandshakePacket;
 
+    // Set only by client authentication. Internal jobs construct unrestricted execution contexts.
+    private boolean passwordResetRequired;
+
+    public boolean isPasswordResetRequired() {
+        return passwordResetRequired;
+    }
+
+    public void setPasswordResetRequired(boolean passwordResetRequired) {
+        this.passwordResetRequired = passwordResetRequired;
+    }
+
     public void setUserQueryTimeout(int queryTimeout) {
         if (queryTimeout > 0) {
             sessionVariable.setQueryTimeoutS(queryTimeout);
@@ -544,6 +555,8 @@ public class ConnectContext {
         context.setEnv(env);
         context.setDatabase(currentDb);
         context.setCurrentUserIdentity(currentUserIdentity);
+        // Procedure statements must retain grants supplied by the login role mapping.
+        context.setAuthenticatedRoles(authenticatedRoles);
         context.setProcedureExec(exec);
         context.setConnectAttributes(connectAttributes);
         return context;
