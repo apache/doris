@@ -179,6 +179,31 @@ public class MTMV extends OlapTable {
         return true;
     }
 
+    @Override
+    public void setName(String newName) {
+        String oldName = this.name;
+        super.setName(newName);
+        // An unpartitioned MTMV has a single default partition whose name tracks the MV table name.
+        // Re-key partition-name-indexed IVM/refresh metadata so RENAME and REPLACE (both master and
+        // edit-log replay) do not orphan the partition state and force a full PARTITION_REBUILD.
+        PartitionInfo partInfo = getPartitionInfo();
+        if (partInfo != null && partInfo.getType() == PartitionType.UNPARTITIONED
+                && oldName != null && !oldName.equals(newName)) {
+            writeMvLock();
+            try {
+                MTMVPartitionState state = partitionStates.remove(oldName);
+                if (state != null) {
+                    partitionStates.put(newName, state);
+                }
+                if (refreshSnapshot != null) {
+                    refreshSnapshot.renamePartition(oldName, newName);
+                }
+            } finally {
+                writeMvUnlock();
+            }
+        }
+    }
+
     public MTMVRefreshInfo getRefreshInfo() {
         readMvLock();
         try {
