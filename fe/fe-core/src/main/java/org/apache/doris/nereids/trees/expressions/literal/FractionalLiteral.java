@@ -77,9 +77,6 @@ public abstract class FractionalLiteral extends NumericLiteral {
                 if (!Double.isFinite(floating)) {
                     throw integralCastException(targetType);
                 }
-                if (targetType.isBigIntType() && fitsBigInt(floating)) {
-                    return new BigIntLiteral((long) floating);
-                }
             }
             // Use the stored value rather than a nearby decimal that prints the same float.
             BigDecimal decimal = value instanceof BigDecimal
