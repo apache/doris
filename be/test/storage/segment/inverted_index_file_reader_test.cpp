@@ -503,6 +503,33 @@ TEST_F(InvertedIndexFileReaderTest, TestHasNullSniiWithoutNullBitmap) {
     EXPECT_FALSE(res);
 }
 
+// An opened SNII reader already knows which indexes the container holds, so
+// index_file_exist answers from it without asking the filesystem again.
+TEST_F(InvertedIndexFileReaderTest, TestIndexFileExistSniiAnswersFromOpenedReader) {
+    std::string index_path = kTestDir + "/exist_snii_opened";
+    create_snii_file_with_null_bitmap(index_path + ".idx", 1, "test", false);
+
+    InvertedIndexFileInfo file_info;
+    IndexFileReader reader(io::global_local_filesystem(), index_path,
+                           InvertedIndexStorageFormatPB::SNII, file_info);
+
+    Status init_status = reader.init(4096);
+    ASSERT_TRUE(init_status.ok()) << init_status;
+    ASSERT_TRUE(io::global_local_filesystem()->delete_file(index_path + ".idx").ok());
+
+    MockTabletIndex tablet_index(1, "test");
+    bool res = false;
+    Status status = reader.index_file_exist(&tablet_index, &res);
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_TRUE(res);
+
+    MockTabletIndex missing_index(2, "test");
+    res = true;
+    status = reader.index_file_exist(&missing_index, &res);
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_FALSE(res);
+}
+
 // Test case for has_null method with V2 format stream nullptr
 TEST_F(InvertedIndexFileReaderTest, TestHasNullV2StreamNullptr) {
     std::string index_path = kTestDir + "/has_null_stream_null";
