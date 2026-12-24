@@ -39,6 +39,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.CloseableIterable;
@@ -74,6 +75,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -755,8 +757,7 @@ final class IcebergPartitionUtils {
 
     /**
      * Cache-aware overload (PERF-02): {@code id} + {@code cache} route the PARTITIONS scan through the
-     * per-catalog {@link IcebergPartitionCache} keyed by {@code (id, resolvedSnapshotId)}. {@code cache == null}
-     * reads live (offline tests / no-cache catalog).
+     * per-catalog {@link IcebergPartitionCache} keyed by table, snapshot and published metadata file.
      */
     static ConnectorMvccPartitionView buildMvccPartitionView(Table table, long pinnedSnapshotId,
             TableIdentifier id, IcebergPartitionCache cache) {
@@ -1010,29 +1011,18 @@ final class IcebergPartitionUtils {
         return allFields.size() == 1;
     }
 
-    /**
-     * Port of master {@code IcebergUtils.loadIcebergPartition} + {@code generateIcebergPartition}: scan the
-     * PARTITIONS metadata table at {@code snapshotId} and reduce each row to an {@link IcebergRawPartition}.
-     * {@code last_updated_at} (row 9) / {@code last_updated_snapshot_id} (row 10) are optional, so a missing
-     * value (NPE on the typed getter) degrades to {@code 0} / {@code UNKNOWN_SNAPSHOT_ID}, exactly like master.
-     */
-    /**
-     * The cross-query PARTITIONS-scan de-duplication seam (PERF-02): when {@code cache} is non-null the raw
-     * partition list is served from / populated into the per-catalog {@link IcebergPartitionCache} keyed by
-     * {@code (id, snapshotId, schemaId, specId)}. The schema/spec generation is required because metadata-only
-     * evolution can change the unified partition projection without creating a snapshot.
-     * A {@code null} cache (offline unit tests / the no-cache catalog) reads live every call. The cached list is
-     * unmodifiable so a shared entry cannot be mutated by a concurrent reader; loader exceptions propagate
-     * verbatim so callers keep their own degradation, and a failed scan is not cached.
-     */
     private static List<IcebergRawPartition> loadRawPartitions(TableIdentifier id, Table table, long snapshotId,
             IcebergPartitionCache cache) {
-        if (cache == null) {
-            return loadRawPartitionsUncached(table, snapshotId);
+        if (cache != null && cache.isEnabled()) {
+            Optional<TableMetadata> metadata = IcebergSnapshotTableOperations.publishedMetadata(table);
+            if (metadata.isPresent()) {
+                IcebergPartitionCache.Key key = new IcebergPartitionCache.Key(
+                        id, snapshotId, metadata.get().metadataFileLocation());
+                return cache.getOrLoad(key, () -> Collections.unmodifiableList(
+                        loadRawPartitionsUncached(table, snapshotId)));
+            }
         }
-        return cache.getOrLoad(new IcebergPartitionCache.Key(
-                        id, snapshotId, table.schema().schemaId(), table.spec().specId()),
-                () -> Collections.unmodifiableList(loadRawPartitionsUncached(table, snapshotId)));
+        return loadRawPartitionsUncached(table, snapshotId);
     }
 
     private static List<IcebergRawPartition> loadRawPartitionsUncached(Table table, long snapshotId) {
@@ -1042,14 +1032,10 @@ final class IcebergPartitionUtils {
             partitionFieldOrdinals.put(unifiedPartitionType.fields().get(i).fieldId(), i);
         }
         Table partitionsTable = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.PARTITIONS);
-        return readRawPartitions(table, partitionsTable.newScan().useSnapshot(snapshotId).planFiles(),
-                partitionFieldOrdinals);
-    }
-
-    static List<IcebergRawPartition> readRawPartitions(Table table, CloseableIterable<FileScanTask> tasks,
-            Map<Integer, Integer> partitionFieldOrdinals) {
         List<IcebergRawPartition> partitions = new ArrayList<>();
-        try (CloseableIterable<FileScanTask> scanTasks = tasks) {
+        // Iceberg reads and closes the manifests eagerly while planning the PARTITIONS task.
+        try (CloseableIterable<FileScanTask> scanTasks =
+                partitionsTable.newScan().useSnapshot(snapshotId).planFiles()) {
             for (FileScanTask task : scanTasks) {
                 CloseableIterable<StructLike> rows = task.asDataTask().rows();
                 for (StructLike row : rows) {
@@ -1066,8 +1052,8 @@ final class IcebergPartitionUtils {
                     partitions.add(generateRawPartition(table, row, partitionFieldOrdinals));
                 }
             }
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed to get Iceberg table " + table.name() + " partition info", e);
+        } catch (IOException | UncheckedIOException e) {
+            throw new DorisConnectorException("Failed to get Iceberg table " + table.name() + " partition info", e);
         }
         return partitions;
     }

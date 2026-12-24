@@ -36,13 +36,11 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.time.LocalDateTime;
@@ -79,7 +77,7 @@ public class IcebergPartitionUtilsTest {
         TableIdentifier id = TableIdentifier.of("db1", "t");
         IcebergPartitionCache cache = new IcebergPartitionCache(3600, 10);
         IcebergPartitionCache.Key key = new IcebergPartitionCache.Key(id, table.currentSnapshot().snapshotId(),
-                table.schema().schemaId(), table.spec().specId());
+                IcebergSnapshotTableOperations.publishedMetadata(table).orElseThrow().metadataFileLocation());
         cache.getOrLoad(key, () -> Arrays.asList(
                 new IcebergPartitionUtils.IcebergRawPartition("ts_day=100", Collections.singletonList("ts"),
                         Collections.singletonList("100"), Collections.singletonList("day"),
@@ -224,25 +222,6 @@ public class IcebergPartitionUtilsTest {
     @Test
     public void equalityDeletesMakePartitionRowsUnknown() {
         assertDeleteMakesRowsUnknown(true);
-    }
-
-    @Test
-    public void metadataReadFailureDoesNotBecomeEmptyPartitionRows() {
-        Table table = tableWith(RELATED_SCHEMA, PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build());
-        CloseableIterable<FileScanTask> tasks = new CloseableIterable<FileScanTask>() {
-            @Override
-            public CloseableIterator<FileScanTask> iterator() {
-                return CloseableIterable.withNoopClose(Collections.<FileScanTask>emptyList()).iterator();
-            }
-
-            @Override
-            public void close() throws IOException {
-                throw new IOException("partition metadata failure");
-            }
-        };
-        UncheckedIOException exception = Assertions.assertThrows(UncheckedIOException.class,
-                () -> IcebergPartitionUtils.readRawPartitions(table, tasks, Collections.emptyMap()));
-        Assertions.assertEquals("partition metadata failure", exception.getCause().getMessage());
     }
 
     private static DataFile appendRangeFile(Table table, PartitionSpec spec, String partitionPath, long rows) {

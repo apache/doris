@@ -28,7 +28,9 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.HasTableOperations;
@@ -40,16 +42,23 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 /**
@@ -58,10 +67,9 @@ import java.util.stream.Collectors;
  * {@link IcebergConnectorMetadata#listPartitions}. Uses the real {@link InMemoryCatalog} +
  * {@link RecordingIcebergCatalogOps} harness (no Mockito, no docker): the cache sits ABOVE the per-query build,
  * whose first step is {@code resolveTableForRead -> catalogOps.loadTable} (logged as {@code loadTable:db1.t1}).
- * The spec generation must be read before each lookup because an external spec-only commit changes neither the
- * snapshot nor schema id; object identity therefore proves a derived-cache hit while load counts prove generation
- * checks still happen. The raw partition cache (PERF-02) is passed null throughout, so object identity comes
- * directly from cache A. The partition math/merge parity itself is covered by {@link IcebergPartitionUtilsTest}.
+ * Each lookup resolves the published metadata generation because spec evolution and expiry can preserve snapshot
+ * and schema IDs. Object identity proves a derived-cache hit, and load counts prove generation checks still happen.
+ * The partition math itself is covered by {@link IcebergPartitionUtilsTest}.
  */
 public class IcebergConnectorMetadataPartitionViewCacheTest {
 
@@ -223,6 +231,187 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
+    public void snapshotExpiryChangesBothPartitionCacheKeys() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        PartitionSpec day = PartitionSpec.builderFor(PARTITIONED_SCHEMA).day("ts").build();
+        Table table = catalog.createTable(id, PARTITIONED_SCHEMA, day);
+        table.newFastAppend().appendFile(DataFiles.builder(day).withPath("s3://b/day.parquet")
+                .withFileSizeInBytes(100).withRecordCount(100).withPartitionPath("ts_day=2024-01-02")
+                .withFormat(FileFormat.PARQUET).build()).commit();
+        long origin = table.currentSnapshot().snapshotId();
+        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("s3://b/month.parquet")
+                .withFileSizeInBytes(100).withRecordCount(10).withPartitionPath("ts_month=648")
+                .withFormat(FileFormat.PARQUET).build()).commit();
+
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = catalog.loadTable(id);
+        IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
+        ConnectorMetadataCache<ConnectorMvccPartitionView> derived = mvccCache();
+        IcebergConnectorMetadata md = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(Collections.emptyMap()), new RecordingConnectorContext(),
+                new IcebergLatestSnapshotCache(0L, 1), null, raw, null, derived, null);
+        long snapshotId = table.currentSnapshot().snapshotId();
+        int schemaId = table.schema().schemaId();
+        int specId = table.spec().specId();
+        IcebergTableHandle pinned = handle().withSnapshot(snapshotId, null, schemaId);
+        IcebergStatementScopeTest.ScopeSession before = new IcebergStatementScopeTest.ScopeSession(
+                1L, "before-expiry", new TestStatementScope());
+        String beforeVersion = md.getPartitionViewVersion(before, pinned).orElseThrow();
+        ConnectorMvccPartitionView beforeView = md.getMvccPartitionView(before, pinned).orElseThrow();
+        Assertions.assertEquals(1, beforeView.getPartitions().size());
+        ConnectorMvccPartition beforePartition = beforeView.getPartitions().get(0);
+        Assertions.assertEquals(110, beforePartition.getRowCount());
+        Assertions.assertEquals(1, raw.loadCountForTest());
+
+        table.expireSnapshots().expireSnapshotId(origin).cleanExpiredFiles(false).commit();
+        ops.table = catalog.loadTable(id);
+        Assertions.assertEquals(snapshotId, ops.table.currentSnapshot().snapshotId());
+        Assertions.assertEquals(schemaId, ops.table.schema().schemaId());
+        Assertions.assertEquals(specId, ops.table.spec().specId());
+        Assertions.assertNull(ops.table.snapshot(origin));
+        IcebergStatementScopeTest.ScopeSession after = new IcebergStatementScopeTest.ScopeSession(
+                1L, "after-expiry", new TestStatementScope());
+        String afterVersion = md.getPartitionViewVersion(after, pinned).orElseThrow();
+        Assertions.assertNotEquals(beforeVersion, afterVersion);
+        Assertions.assertSame(beforeView, md.getMvccPartitionView(before, pinned).orElseThrow());
+
+        ConnectorMvccPartitionView warm = md.getMvccPartitionView(after, pinned).orElseThrow();
+        Assertions.assertEquals(1, warm.getPartitions().size());
+        ConnectorMvccPartition warmPartition = warm.getPartitions().get(0);
+        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, warmPartition.getRowCount(),
+                "the new metadata generation must not reuse either cache's pre-expiry counts");
+        Assertions.assertSame(warm, md.getMvccPartitionView(after, pinned).orElseThrow());
+        Assertions.assertEquals(2, raw.loadCountForTest());
+
+        derived.invalidateTable("db1", "t1");
+        raw.invalidate(id);
+        ConnectorMvccPartitionView cold = md.getMvccPartitionView(after, pinned).orElseThrow();
+        Assertions.assertEquals(afterVersion, md.getPartitionViewVersion(after, pinned).orElseThrow());
+        Assertions.assertEquals(1, cold.getPartitions().size());
+        ConnectorMvccPartition coldPartition = cold.getPartitions().get(0);
+        Assertions.assertEquals(warmPartition.getName(), coldPartition.getName());
+        Assertions.assertEquals(warmPartition.getLowerBound(), coldPartition.getLowerBound());
+        Assertions.assertEquals(warmPartition.getUpperBound(), coldPartition.getUpperBound());
+        Assertions.assertEquals(warmPartition.getFreshnessValue(), coldPartition.getFreshnessValue());
+        Assertions.assertEquals(warmPartition.getRowCount(), coldPartition.getRowCount());
+    }
+
+    @Test
+    public void manifestCloseFailureDoesNotCacheEmptyPartitionView() {
+        TwoSnap f = twoSnapshotTable();
+        String manifest = f.table.currentSnapshot().dataManifests(f.table.io()).get(0).path();
+        IOException closeFailure = new IOException("injected Iceberg manifest close failure");
+        AtomicBoolean failOnce = new AtomicBoolean(true);
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = new BaseTable(new StaticTableOperations(((BaseTable) f.table).operations().current(),
+                manifestCloseFailingIO(f.table.io(), manifest, failOnce, closeFailure)), f.table.name());
+        IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
+        IcebergConnectorMetadata md = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(Collections.emptyMap()), new RecordingConnectorContext(),
+                new IcebergLatestSnapshotCache(0L, 1), null, raw, null, mvccCache(), null);
+        IcebergTableHandle pinned = handle().withSnapshot(f.s2, null, f.schemaId);
+        IcebergStatementScopeTest.ScopeSession session = new IcebergStatementScopeTest.ScopeSession(
+                1L, "manifest-close", new TestStatementScope());
+        String version = md.getPartitionViewVersion(session, pinned).orElseThrow();
+
+        RuntimeException error = Assertions.assertThrows(RuntimeException.class,
+                () -> md.getMvccPartitionView(session, pinned));
+        Assertions.assertTrue(ExceptionUtils.getThrowableList(error).contains(closeFailure), error::toString);
+        Assertions.assertEquals(0, raw.size());
+        Assertions.assertTrue(error.getMessage().contains(
+                "Failed to get Iceberg table " + f.table.name() + " partition info"), error::toString);
+
+        ConnectorMvccPartitionView recovered = md.getMvccPartitionView(session, pinned).orElseThrow();
+        Assertions.assertEquals(version, md.getPartitionViewVersion(session, pinned).orElseThrow());
+        Assertions.assertEquals(List.of(1L, 1L), recovered.getPartitions().stream()
+                .map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+        Assertions.assertEquals(1, raw.size());
+        Assertions.assertSame(recovered, md.getMvccPartitionView(session, pinned).orElseThrow());
+    }
+
+    private static FileIO manifestCloseFailingIO(FileIO delegate, String manifest, AtomicBoolean failOnce,
+            IOException closeFailure) {
+        return new FileIO() {
+            @Override
+            public Map<String, String> properties() {
+                return Map.of(CatalogProperties.IO_MANIFEST_CACHE_ENABLED, "false");
+            }
+
+            @Override
+            public InputFile newInputFile(String path) {
+                InputFile input = delegate.newInputFile(path);
+                if (!manifest.equals(path)) {
+                    return input;
+                }
+                return new InputFile() {
+                    @Override
+                    public long getLength() {
+                        return input.getLength();
+                    }
+
+                    @Override
+                    public String location() {
+                        return input.location();
+                    }
+
+                    @Override
+                    public boolean exists() {
+                        return input.exists();
+                    }
+
+                    @Override
+                    public SeekableInputStream newStream() {
+                        SeekableInputStream stream = input.newStream();
+                        return new SeekableInputStream() {
+                            @Override
+                            public int read() throws IOException {
+                                return stream.read();
+                            }
+
+                            @Override
+                            public int read(byte[] bytes, int offset, int length) throws IOException {
+                                return stream.read(bytes, offset, length);
+                            }
+
+                            @Override
+                            public long getPos() throws IOException {
+                                return stream.getPos();
+                            }
+
+                            @Override
+                            public void seek(long position) throws IOException {
+                                stream.seek(position);
+                            }
+
+                            @Override
+                            public void close() throws IOException {
+                                stream.close();
+                                if (failOnce.compareAndSet(true, false)) {
+                                    throw closeFailure;
+                                }
+                            }
+                        };
+                    }
+                };
+            }
+
+            @Override
+            public OutputFile newOutputFile(String path) {
+                return delegate.newOutputFile(path);
+            }
+
+            @Override
+            public void deleteFile(String path) {
+                delegate.deleteFile(path);
+            }
+        };
+    }
+
+    @Test
     public void derivedViewWeightsIncludeTailAtEveryPosition() {
         ConnectorTableKey key = new ConnectorTableKey("db", "table", 1L, 1L);
         String large = "x".repeat(1024 * 1024);
@@ -285,9 +474,8 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
 
     @Test
     public void getMvccPartitionViewCachesDerivedViewAcrossQueries() {
-        // WHY: cache A must memoize the BUILT MVCC view keyed by snapshot/schema/spec generation, so a repeated
-        // query on the same generation skips the derived rebuild. Resolving the live table is still required to
-        // detect spec-only commits that do not change snapshot/schema ids.
+        // A repeated query on the same metadata generation skips the derived rebuild. Resolving the live table
+        // is still required to detect spec-only commits that do not change snapshot/schema IDs.
         TwoSnap f = twoSnapshotTable();
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.table = f.table;
@@ -301,7 +489,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(mvccNames(first), mvccNames(second), "the cached view is returned verbatim");
         Assertions.assertSame(first.orElseThrow(), second.orElseThrow(),
                 "a cache hit must return the same derived view instance");
-        Assertions.assertEquals(2, loadCount(ops), "each lookup must resolve the live spec generation");
+        Assertions.assertEquals(2, loadCount(ops), "each lookup must resolve the live metadata generation");
     }
 
     @Test
@@ -481,7 +669,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(names,
                 second.stream().map(ConnectorPartitionInfo::getPartitionName).collect(Collectors.toList()));
         Assertions.assertSame(first, second, "a cache hit must return the same derived list instance");
-        Assertions.assertEquals(2, loadCount(ops), "each lookup must resolve the live spec generation");
+        Assertions.assertEquals(2, loadCount(ops), "each lookup must resolve the live metadata generation");
     }
 
     @Test

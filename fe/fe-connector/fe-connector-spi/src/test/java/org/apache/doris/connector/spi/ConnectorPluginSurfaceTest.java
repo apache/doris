@@ -19,6 +19,7 @@ package org.apache.doris.connector.spi;
 
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
 import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
@@ -104,6 +105,13 @@ public class ConnectorPluginSurfaceTest {
     }
 
     @Test
+    public void mvccPartitionKeepsPublicConstructors() throws NoSuchMethodException {
+        Class<ConnectorMvccPartition> type = ConnectorMvccPartition.class;
+        type.getConstructor(String.class, List.class, List.class, long.class);
+        type.getConstructor(String.class, List.class, List.class, long.class, long.class);
+    }
+
+    @Test
     public void snapshotStatisticsKeepPublicConstructionAndFieldIdLookup() throws ReflectiveOperationException {
         Class<ConnectorSnapshotStatistics> type = ConnectorSnapshotStatistics.class;
         type.getConstructor(long.class, Map.class);
@@ -163,7 +171,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorType.class,
             ConnectorTableSchema.class,
             ConnectorTableSchema.Delegation.class,
-            org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition.class,
+            ConnectorMvccPartition.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
             ConnectorSnapshotStatistics.class,
             ColumnNdv.class,

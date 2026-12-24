@@ -139,6 +139,7 @@ import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * {@link ConnectorMetadata} implementation for Iceberg catalogs.
@@ -2890,23 +2891,14 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             ConnectorSession session, ConnectorTableHandle handle) {
         IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
         try {
-            // PERF-06 cache A: memoize the BUILT derived view keyed by snapshot/schema/spec generation.
-            // The lookup sits INSIDE executeAuthenticated: every lookup resolves the live spec generation, while
-            // a miss additionally runs the remote PARTITIONS build under the FE-injected auth scope. A null cache
-            // (session=user / no-cache catalog) computes directly every call. A resolved-empty -1
-            // bypasses cache A because its numeric key is otherwise indistinguishable from an unresolved latest
-            // read, even though only the former is a query-begin MVCC boundary.
             return executeAuthenticated(() -> {
-                if (mvccPartitionViewCache == null || iceHandle.isResolvedEmptySnapshot()) {
-                    return Optional.of(buildMvccPartitionViewUncached(session, iceHandle));
+                if (iceHandle.isResolvedEmptySnapshot()) {
+                    // Preserve the query-begin style and emptiness across first append or spec evolution.
+                    return Optional.of(IcebergPartitionUtils.buildResolvedEmptyMvccPartitionView(
+                            iceHandle.getResolvedEmptyPartitionStyle()));
                 }
                 Table table = resolveTableForRead(session, iceHandle);
-                // A partition-spec commit does not create a snapshot or schema, so the spec id is a separate
-                // cache generation; omitting it can retain a stale derived view for the full cache TTL.
-                ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
-                        iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
-                        table.spec().specId());
-                return Optional.of(mvccPartitionViewCache.get(key,
+                return Optional.of(getCachedPartitionView(table, iceHandle, mvccPartitionViewCache,
                         () -> buildMvccPartitionView(table, iceHandle)));
             });
         } catch (Exception e) {
@@ -2915,22 +2907,20 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
     }
 
-    /**
-     * Builds the derived MVCC partition view live (no cache-A layer): the same resolveTableForRead + remote
-     * PARTITIONS build the pre-cache code ran. Extracted so it can serve as cache A's per-miss loader. MUST run
-     * inside {@code context.executeAuthenticated} (the caller wraps it). A {@code NoSuchTableException} propagates
-     * (fail-loud parity) and, running through the framework loader, is never cached.
-     */
-    private ConnectorMvccPartitionView buildMvccPartitionViewUncached(
-            ConnectorSession session, IcebergTableHandle iceHandle) {
-        if (iceHandle.isResolvedEmptySnapshot()) {
-            // Data rows, partition style and freshness must describe one query-begin generation; neither a first
-            // append nor metadata-only spec evolution may be observed through the live table after this pin.
-            return IcebergPartitionUtils.buildResolvedEmptyMvccPartitionView(
-                    iceHandle.getResolvedEmptyPartitionStyle());
+    private static <T> T getCachedPartitionView(Table table, IcebergTableHandle handle,
+            ConnectorMetadataCache<T> cache, Supplier<T> loader) {
+        if (cache == null) {
+            return loader.get();
         }
-        Table table = resolveTableForRead(session, iceHandle);
-        return buildMvccPartitionView(table, iceHandle);
+        // Spec evolution and snapshot expiry can change PARTITIONS rows while the data snapshot stays fixed.
+        // Fence reuse on the published metadata file used by the partition view version.
+        Optional<TableMetadata> metadata = IcebergSnapshotTableOperations.publishedMetadata(table);
+        if (metadata.isEmpty()) {
+            return loader.get();
+        }
+        ConnectorTableKey key = new ConnectorTableKey(handle.getDbName(), handle.getTableName(),
+                handle.getSnapshotId(), handle.getSchemaId(), metadata.get().metadataFileLocation());
+        return cache.get(key, loader);
     }
 
     private ConnectorMvccPartitionView buildMvccPartitionView(Table table, IcebergTableHandle iceHandle) {
@@ -2961,17 +2951,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     }
 
     private static Optional<String> metadataVersion(Table table, IcebergTableHandle handle) {
-        // Custom catalog tables and unpublished metadata cannot supply a stable metadata generation.
-        if (!(table instanceof BaseTable)) {
-            return Optional.empty();
-        }
-        TableMetadata metadata = ((BaseTable) table).operations().current();
-        String location = metadata.metadataFileLocation();
-        if (location == null) {
-            return Optional.empty();
-        }
-        return Optional.of(metadata.uuid() + ":" + handle.getSnapshotId() + ":"
-                + handle.getSchemaId() + ":" + location);
+        return IcebergSnapshotTableOperations.publishedMetadata(table)
+                .map(metadata -> metadata.uuid() + ":" + handle.getSnapshotId() + ":"
+                        + handle.getSchemaId() + ":" + metadata.metadataFileLocation());
     }
 
     @Override
@@ -3012,39 +2994,16 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             return Collections.emptyList();
         }
         try {
-            // PERF-06 cache A: memoize the BUILT partition-info list keyed by snapshot/schema/spec generation.
-            // The lookup sits INSIDE executeAuthenticated (each lookup resolves the current spec, and a miss runs
-            // the remote build under the auth scope). BYPASS the cache when the filter is present -- that is not the
-            // pruning path (which always passes Optional.empty()) and is not keyed by (snapshot, schema) alone -- or
-            // when the cache is null (session=user / no-cache catalog): compute directly every call.
             return executeAuthenticated(() -> {
-                if (listPartitionsViewCache == null || filter.isPresent()) {
-                    return listPartitionsUncached(session, iceHandle);
-                }
                 Table table = resolveTableForRead(session, iceHandle);
-                ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
-                        iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
-                        table.spec().specId());
-                // A partition-spec commit does not create a snapshot or schema, so the spec id is a separate
-                // cache generation; omitting it can retain a stale derived view for the full cache TTL.
-                return listPartitionsViewCache.get(key, () -> listPartitions(table, iceHandle));
+                // The derived cache only keys the full listing, so filtered calls bypass it.
+                return getCachedPartitionView(table, iceHandle, filter.isPresent() ? null : listPartitionsViewCache,
+                        () -> listPartitions(table, iceHandle));
             });
         } catch (Exception e) {
             throw IcebergExceptionUtils.wrapTableLoadFailure(iceHandle, e,
                     "Failed to list iceberg partitions, error message is:");
         }
-    }
-
-    /**
-     * Builds the derived partition-info list live (no cache-A layer): the same resolveTableForRead + remote
-     * PARTITIONS build the pre-cache code ran. Confirmed table absence must reach the caller's guarded cleanup.
-     * Extracted so it can serve as cache A's per-miss loader. MUST run inside
-     * {@code context.executeAuthenticated} (the caller wraps it).
-     */
-    private List<ConnectorPartitionInfo> listPartitionsUncached(
-            ConnectorSession session, IcebergTableHandle iceHandle) {
-        Table table = resolveTableForRead(session, iceHandle);
-        return listPartitions(table, iceHandle);
     }
 
     private List<ConnectorPartitionInfo> listPartitions(Table table, IcebergTableHandle iceHandle) {

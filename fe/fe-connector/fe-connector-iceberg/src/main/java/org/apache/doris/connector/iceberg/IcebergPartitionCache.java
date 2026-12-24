@@ -36,7 +36,7 @@ import java.util.function.Supplier;
 
 /**
  * Per-catalog cache of an iceberg table's raw partition list (PERF-02), keyed by {@code (TableIdentifier,
- * snapshotId, schemaId, specId)}. Restores the partition-info half of the legacy
+ * snapshotId, metadataFileLocation)}. Restores the partition-info half of the legacy
  * {@code IcebergExternalMetaCache} that the SPI
  * cutover dropped: the analysis-phase PARTITIONS metadata-table scan
  * ({@link IcebergPartitionUtils#loadRawPartitionsUncached}, which the iceberg SDK materializes by reading EVERY
@@ -45,12 +45,11 @@ import java.util.function.Supplier;
  * {@code listPartitions} for {@code selectedPartitionNum}, {@code listPartitionNames} for SHOW PARTITIONS) all
  * funnel through it, so they share a single scan per metadata generation.
  *
- * <p><b>Metadata-generation-keyed.</b> A data commit yields a new snapshot id, while schema/spec IDs fence
- * metadata-only evolution that changes Iceberg's unified partition struct without changing the snapshot.
+ * <p><b>Metadata-generation-keyed.</b> The metadata file identifies both schema/spec evolution and the
+ * snapshot history that Iceberg uses to attribute live partition rows to their origin.
  *
- * <p><b>No credential gate</b> (unlike {@link IcebergTableCache}): the cached value is pure metadata (partition
- * names, values, transforms, timestamps, snapshot ids) and carries no {@code FileIO} / credential, so it is
- * safe to share across users and is built unconditionally (only the TTL knob disables it).
+ * <p>The cached value is pure metadata and carries no {@code FileIO} or credentials. {@link IcebergConnector}
+ * disables sharing for REST catalogs whose authorization depends on the user session.
  *
  * <p>Backed identically to {@link IcebergLatestSnapshotCache}: a contextual, access-TTL {@link MetaCache}
  * with manual miss-load, so the scan runs OUTSIDE Caffeine's compute lock and its exception (e.g. the
@@ -61,18 +60,16 @@ import java.util.function.Supplier;
  */
 final class IcebergPartitionCache {
 
-    /** Immutable composite key: partition projection depends on the snapshot and current schema/spec metadata. */
+    /** The pinned data snapshot and the published metadata used to interpret its partitions. */
     static final class Key {
         final TableIdentifier id;
         final long snapshotId;
-        final int schemaId;
-        final int specId;
+        final String metadataFileLocation;
 
-        Key(TableIdentifier id, long snapshotId, int schemaId, int specId) {
+        Key(TableIdentifier id, long snapshotId, String metadataFileLocation) {
             this.id = id;
             this.snapshotId = snapshotId;
-            this.schemaId = schemaId;
-            this.specId = specId;
+            this.metadataFileLocation = Objects.requireNonNull(metadataFileLocation, "metadataFileLocation");
         }
 
         @Override
@@ -85,14 +82,13 @@ final class IcebergPartitionCache {
             }
             Key that = (Key) o;
             return snapshotId == that.snapshotId
-                    && schemaId == that.schemaId
-                    && specId == that.specId
+                    && metadataFileLocation.equals(that.metadataFileLocation)
                     && Objects.equals(id, that.id);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(id, snapshotId, schemaId, specId);
+            return Objects.hash(id, snapshotId, metadataFileLocation);
         }
     }
 

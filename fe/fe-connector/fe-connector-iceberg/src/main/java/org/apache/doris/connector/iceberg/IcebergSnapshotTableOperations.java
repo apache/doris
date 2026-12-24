@@ -33,6 +33,7 @@ import org.apache.iceberg.util.ByteBuffers;
 
 import java.nio.ByteBuffer;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /** Read-only operations that retain one immutable Iceberg metadata generation. */
@@ -51,6 +52,15 @@ final class IcebergSnapshotTableOperations implements TableOperations {
         this.readIO = readIO;
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.metadata = Objects.requireNonNull(metadata, "metadata");
+    }
+
+    /** The published metadata generation shared by the partition view token and caches. */
+    static Optional<TableMetadata> publishedMetadata(Table table) {
+        if (!(table instanceof BaseTable)) {
+            return Optional.empty();
+        }
+        TableMetadata metadata = ((BaseTable) table).operations().current();
+        return metadata.metadataFileLocation() == null ? Optional.empty() : Optional.of(metadata);
     }
 
     static Table v4ReadTable(Table table) {
