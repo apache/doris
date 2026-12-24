@@ -646,7 +646,7 @@ class FE(Node):
             parser = configparser.ConfigParser()
             parser.read_string('[dummy_section]\n' + f.read())
             section = parser['dummy_section']
-            for key in ("JAVA_OPTS", "JAVA_OPTS_FOR_JDK_17"):
+            for key in ("JAVA_OPTS", "JAVA_OPTS_FOR_JDK_17", "JAVA_OPTS_FOR_JDK_21"):
                 value = section.get(key)
                 if value:
                     value = value.strip().strip('"')
@@ -656,7 +656,6 @@ class FE(Node):
                             f"{key} = \"{value} -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address={java_debug_port}\""
                         )
                     else:
-                        # JAVA_OPTS_FOR_JDK_17
                         # >= java 9
                         cfg.append(
                             f"{key} = \"{value} -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:{java_debug_port}\""
