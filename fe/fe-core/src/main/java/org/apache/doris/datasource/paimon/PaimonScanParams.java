@@ -254,11 +254,16 @@ public final class PaimonScanParams {
         TableSchema bound = table.schemaManager().schema(schemaId);
         Map<String, String> persisted = persistedSchema.options();
         Map<String, String> merged = new HashMap<>(bound.options());
-        if (bound.primaryKeys().isEmpty() && bound.bucketKeys().isEmpty() && bound.numBuckets() > 0) {
-            // Legacy append schemas have implicit full-row bucket keys, which the current SDK rejects.
-            // Read every bucket rather than inventing a hash key and pruning valid historical files.
+        // Paimon 0.7 accepts one implicit bucket. Switching it to unaware mode invalidates fixed-bucket
+        // options such as full-compaction.delta-commits, even when the historical schema is readable.
+        boolean legacySingleBucket = bound.version() == TableSchema.PAIMON_07_VERSION && bound.numBuckets() == 1;
+        if (!legacySingleBucket && bound.primaryKeys().isEmpty()
+                && bound.numBuckets() > 0 && bound.bucketKeys().isEmpty()) {
+            // Legacy append schemas used an implicit full-row hash. Guessing a key could prune valid files.
             merged.put(CoreOptions.BUCKET.key(), "-1");
             merged.remove(CoreOptions.BUCKET_KEY.key());
+            // This writer interval requires fixed buckets. Only the temporary read schema is unaware.
+            merged.remove(CoreOptions.FULL_COMPACTION_DELTA_COMMITS.key());
         }
         // Field-referencing options evolve with the schema (e.g. bucket-key and sequence.field
         // on rename). Only replay the catalog/runtime delta, never another generation's options.

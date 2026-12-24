@@ -17,7 +17,10 @@
 
 package org.apache.doris.datasource;
 
+import org.apache.doris.analysis.CastExpr;
+import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MapType;
@@ -43,6 +46,19 @@ import java.util.Map;
 import java.util.Set;
 
 public class ExternalUtil {
+    public static SlotRef getSlotForPredicatePushdown(Expr expr) {
+        if (expr instanceof SlotRef) {
+            return (SlotRef) expr;
+        }
+        if (!(expr instanceof CastExpr) || !(expr.getChild(0) instanceof SlotRef)) {
+            return null;
+        }
+        // Dropping a cast to text can reverse the ordering used for pruning:
+        // '15' >= '100' is true even though 15 >= 100 is false.
+        SlotRef slot = (SlotRef) expr.getChild(0);
+        return expr.getType().isStringType() && !slot.getType().isStringType() ? null : slot;
+    }
+
     /** Resolve the format reader before snapshot binding. Keep the lookup owner for writes and DDL. */
     public static TableIf resolveForRead(TableIf table) {
         return table instanceof ExternalTable ? resolveForRead((ExternalTable) table) : table;

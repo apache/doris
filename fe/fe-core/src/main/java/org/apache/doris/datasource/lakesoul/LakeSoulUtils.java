@@ -31,6 +31,7 @@ import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.planner.ColumnBound;
 import org.apache.doris.planner.ColumnRange;
 import org.apache.doris.thrift.TExprOpcode;
@@ -246,15 +247,7 @@ public class LakeSoulUtils {
     }
 
     public static SlotRef convertDorisExprToSlotRef(Expr expr) {
-        SlotRef slotRef = null;
-        if (expr instanceof SlotRef) {
-            slotRef = (SlotRef) expr;
-        } else if (expr instanceof CastExpr) {
-            if (expr.getChild(0) instanceof SlotRef) {
-                slotRef = (SlotRef) expr.getChild(0);
-            }
-        }
-        return slotRef;
+        return ExternalUtil.getSlotForPredicatePushdown(expr);
     }
 
     public static LiteralExpr convertDorisExprToLiteralExpr(Expr expr) {

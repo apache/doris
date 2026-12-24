@@ -40,6 +40,7 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.security.authentication.AuthenticationConfig;
 import org.apache.doris.common.security.authentication.HadoopAuthenticator;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.thrift.TExprOpcode;
 
@@ -339,15 +340,7 @@ public class HiveMetaStoreClientHelper {
     }
 
     public static SlotRef convertDorisExprToSlotRef(Expr expr) {
-        SlotRef slotRef = null;
-        if (expr instanceof SlotRef) {
-            slotRef = (SlotRef) expr;
-        } else if (expr instanceof CastExpr) {
-            if (expr.getChild(0) instanceof SlotRef) {
-                slotRef = (SlotRef) expr.getChild(0);
-            }
-        }
-        return slotRef;
+        return ExternalUtil.getSlotForPredicatePushdown(expr);
     }
 
     public static LiteralExpr convertDorisExprToLiteralExpr(Expr expr) {
