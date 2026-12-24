@@ -23,9 +23,12 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <future>
 #include <thread>
 
 #include "common/config.h"
+#include "common/status.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -75,6 +78,92 @@ TEST(CompactionPermitLimiterTest, UsageCorrectness) {
     }
 
     EXPECT_EQ(0, limiter.usage());
+}
+
+DORIS_TEST_CONFIG(CompactionPermitLimiterTest, BaseCannotConsumeCumulativeReserve) {
+    config::total_permits_for_compaction_score = 12000;
+}
+
+TEST(CompactionPermitLimiterTest, BaseCannotConsumeCumulativeReserve) {
+    CompactionAdmission admission(3000);
+    const auto base = CompactionType::BASE_COMPACTION;
+    const auto cumulative = CompactionType::CUMULATIVE_COMPACTION;
+    std::unique_ptr<CompactionAdmission::Lease> slow_base, rejected, cumu;
+
+    ASSERT_TRUE(admission.acquire(nullptr, base, 4, 9000, false, slow_base).ok());
+    EXPECT_TRUE(admission.acquire(nullptr, base, 4, 1, false, rejected)
+                        .is<ErrorCode::TOO_MANY_TASKS>());
+    EXPECT_TRUE(
+            admission.acquire(nullptr, CompactionType::CHANGELOG_COMPACTION, 4, 1, false, rejected)
+                    .is<ErrorCode::TOO_MANY_TASKS>());
+    ASSERT_TRUE(admission.acquire(nullptr, cumulative, 4, 3000, false, cumu).ok());
+    EXPECT_TRUE(admission.acquire(nullptr, cumulative, 4, 1, false, rejected)
+                        .is<ErrorCode::TOO_MANY_TASKS>());
+    cumu.reset();
+    EXPECT_TRUE(admission.acquire(nullptr, cumulative, 4, 3000, false, cumu).ok());
+    slow_base.reset();
+    EXPECT_TRUE(admission.acquire(nullptr, base, 4, 9000, false, slow_base).ok());
+}
+
+DORIS_TEST_CONFIG(CompactionPermitLimiterTest, QueuedAndForceTasksRespectReservedDiskSlot) {
+    config::total_permits_for_compaction_score = 12000;
+}
+
+TEST(CompactionPermitLimiterTest, QueuedAndForceTasksRespectReservedDiskSlot) {
+    CompactionAdmission admission(3000);
+    const auto base = CompactionType::BASE_COMPACTION;
+    const auto cumulative = CompactionType::CUMULATIVE_COMPACTION;
+    std::unique_ptr<CompactionAdmission::Lease> full, cumu, rejected;
+
+    ASSERT_TRUE(
+            admission.acquire(nullptr, CompactionType::FULL_COMPACTION, 2, 1, false, full).ok());
+    EXPECT_FALSE(admission.has_disk_slot(nullptr, base, 2));
+    EXPECT_TRUE(admission.acquire(nullptr, base, 2, 0, false, rejected)
+                        .is<ErrorCode::TOO_MANY_TASKS>());
+    ASSERT_TRUE(admission.acquire(nullptr, cumulative, 2, 3000, false, cumu).ok());
+    EXPECT_FALSE(admission.has_disk_slot(nullptr, cumulative, 2));
+    full.reset();
+    EXPECT_TRUE(admission.acquire(nullptr, base, 2, 1, false, rejected).ok());
+}
+
+DORIS_TEST_CONFIG(CompactionPermitLimiterTest, OversizedTaskDrainsOnlyItsOwnLane) {
+    config::total_permits_for_compaction_score = 12000;
+}
+
+TEST(CompactionPermitLimiterTest, OversizedTaskDrainsOnlyItsOwnLane) {
+    CompactionAdmission admission(3000);
+    const auto base = CompactionType::BASE_COMPACTION;
+    const auto cumulative = CompactionType::CUMULATIVE_COMPACTION;
+    std::unique_ptr<CompactionAdmission::Lease> small, large, cumu;
+
+    ASSERT_TRUE(admission.acquire(nullptr, base, 4, 1, false, small).ok());
+    ASSERT_TRUE(admission.acquire(nullptr, cumulative, 4, 3000, false, cumu).ok());
+    EXPECT_TRUE(admission.acquire(nullptr, base, 4, 15000, false, large)
+                        .is<ErrorCode::TOO_MANY_TASKS>());
+    small.reset();
+    ASSERT_TRUE(admission.acquire(nullptr, base, 4, 15000, false, large).ok());
+    EXPECT_TRUE(
+            admission.acquire(nullptr, base, 4, 1, false, small).is<ErrorCode::TOO_MANY_TASKS>());
+    large.reset();
+    EXPECT_TRUE(admission.acquire(nullptr, base, 4, 9000, false, small).ok());
+}
+
+DORIS_TEST_CONFIG(CompactionPermitLimiterTest, ClosingCancelsBlockingAdmission) {
+    config::total_permits_for_compaction_score = 2;
+}
+
+TEST(CompactionPermitLimiterTest, ClosingCancelsBlockingAdmission) {
+    CompactionAdmission admission(1);
+    const auto base = CompactionType::BASE_COMPACTION;
+    std::unique_ptr<CompactionAdmission::Lease> running;
+    ASSERT_TRUE(admission.acquire(nullptr, base, 4, 1, false, running).ok());
+
+    auto waiter = std::async(std::launch::async, [&] {
+        std::unique_ptr<CompactionAdmission::Lease> lease;
+        return admission.acquire(nullptr, base, 4, 1, true, lease);
+    });
+    admission.close();
+    EXPECT_TRUE(waiter.get().is<ErrorCode::CANCELLED>());
 }
 
 } // namespace doris
