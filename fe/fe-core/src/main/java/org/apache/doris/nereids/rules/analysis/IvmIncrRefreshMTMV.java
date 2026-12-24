@@ -64,7 +64,7 @@ public class IvmIncrRefreshMTMV implements CustomRewriter {
         IvmRewriteContext context = rewriteContext.get();
         Plan rewritten = rewriteIncrementalPlan(plan, rewriteResult, context,
                 jobContext.getCascadesContext().getConnectContext());
-        CloudTableStreamReadStateHook.installReadStates(rewritten);
+        CloudTableStreamReadStateHook.installReadStates(rewritten, statementContext);
         rewriteResult.setIncrRefreshRewritten(true);
         return rewritten;
     }

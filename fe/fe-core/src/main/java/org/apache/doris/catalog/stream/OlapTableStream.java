@@ -494,4 +494,13 @@ public class OlapTableStream extends BaseTableStream {
             partitionIds.forEach(partitionStates::remove);
         }
     }
+
+    public Cloud.TableStreamIdentityPB getCloudIdentity() {
+        return Cloud.TableStreamIdentityPB.newBuilder()
+                .setBaseDbId(getBaseTableInfo().getDbId())
+                .setBaseTableId(getBaseTableInfo().getTableId())
+                .setStreamDbId(getDatabase().getId())
+                .setStreamId(getId())
+                .build();
+    }
 }

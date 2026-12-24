@@ -264,12 +264,7 @@ public class OlapTableStreamWrapper extends OlapTable {
     }
 
     public Cloud.TableStreamIdentityPB getCloudIdentity() {
-        return Cloud.TableStreamIdentityPB.newBuilder()
-                .setBaseDbId(getBaseDbId())
-                .setBaseTableId(getBaseTableId())
-                .setStreamDbId(getStreamDbId())
-                .setStreamId(getStreamId())
-                .build();
+        return stream.getCloudIdentity();
     }
 
     @Override
@@ -505,7 +500,12 @@ public class OlapTableStreamWrapper extends OlapTable {
         for (Long partitionId : partitionIds) {
             if (!consumedIds.contains(partitionId)) {
                 // Not read at all: rows it holds are missing from the answer.
-                if (getBaseTable().getPartition(partitionId).hasData()) {
+                if (hasCloudReadStates()) {
+                    Cloud.TableStreamPartitionReadStatePB state = getCloudReadState(partitionId);
+                    if (state != null && state.getVisibleVersion() > Partition.PARTITION_INIT_VERSION) {
+                        return false;
+                    }
+                } else if (getBaseTable().getPartition(partitionId).hasData()) {
                     return false;
                 }
                 continue;

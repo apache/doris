@@ -32,6 +32,7 @@ import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.common.Id;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
@@ -174,6 +175,12 @@ public class StatementContext implements Closeable {
     // Initialized on first cost calculation so per-query SET_VAR hints have already taken effect.
     private CostWeight costWeight;
     private Optional<IvmRewriteContext> ivmRewriteContext = Optional.empty();
+    // Cloud mode: partitionId -> (visibleVersion, commitTso) pinned for this statement so base scans,
+    // stream scans, @reset scans, and IVM hasData checks all observe one consistent snapshot.
+    private final Map<Long, Pair<Long, Long>> cloudPartitionVersionSnapshots = new HashMap<>();
+    // Cloud mode: stream identity -> (partitionId -> aligned read state) resolved for this statement.
+    private final Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>>
+            cloudTableStreamReadStates = new HashMap<>();
 
     private final Stopwatch stopwatch = Stopwatch.createUnstarted();
     private final Stopwatch materializedViewStopwatch = Stopwatch.createUnstarted();
@@ -1205,6 +1212,31 @@ public class StatementContext implements Closeable {
 
     public boolean isIvmMTMVRewrite() {
         return getIvmRewriteContext().isPresent();
+    }
+
+    public Map<Long, Pair<Long, Long>> getCloudPartitionVersionSnapshots() {
+        return cloudPartitionVersionSnapshots;
+    }
+
+    public void putCloudPartitionVersionSnapshot(long partitionId, long visibleVersion, long commitTso) {
+        cloudPartitionVersionSnapshots.put(partitionId, Pair.of(visibleVersion, commitTso));
+    }
+
+    /** Returns partitionId to pinned visibleVersion for cloud partitions resolved in this statement. */
+    public Map<Long, Long> getCloudPartitionVisibleVersions() {
+        if (cloudPartitionVersionSnapshots.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Long, Long> versions = Maps.newHashMapWithExpectedSize(cloudPartitionVersionSnapshots.size());
+        cloudPartitionVersionSnapshots.forEach((partitionId, versionAndTso) ->
+                versions.put(partitionId, versionAndTso.first));
+        return versions;
+    }
+
+    /** Returns the statement-scoped Cloud Table Stream read states aligned to pinned partition versions. */
+    public Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>>
+            getCloudTableStreamReadStates() {
+        return cloudTableStreamReadStates;
     }
 
     public Set<String> getUsedAIResourceNames() {
