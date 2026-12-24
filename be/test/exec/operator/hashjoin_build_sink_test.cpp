@@ -27,6 +27,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <memory>
 #include <string>
 #include <variant>
@@ -35,6 +36,7 @@
 #include "common/config.h"
 #include "core/block/block.h"
 #include "core/column/column_const.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/operator/hash_join_test_helper.h"
@@ -114,6 +116,41 @@ public:
 private:
     const std::string _name = "asof_key";
 };
+
+TEST_F(HashJoinBuildSinkTest, TinyAsofBuildReleasesBucketScratchBeforeProbe) {
+    auto* state = _helper.runtime_state.get();
+    state->_batch_size = 65535;
+    auto node = _helper.create_test_plan_node(TJoinOp::ASOF_LEFT_INNER_JOIN, {TPrimitiveType::INT},
+                                              {false}, {false});
+    auto [probe, sink] = _helper.create_operators(node);
+    auto shared = HashJoinSharedState::create_shared();
+    auto& ctx = shared->hash_table_variant_vector.front()
+                        ->method_variant.emplace<DirectPrimaryTypeHashTableContext<UInt32>>(5, 5);
+    ctx.hash_table->prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(2, state->batch_size(), false,
+                                                                 ctx.direct_mapping_range());
+    const std::array<UInt32, 2> keys {0, 5};
+    ctx.hash_table->init_asof_build(keys.data(), false);
+    ctx.bucket_nums = {0, 1};
+
+    RuntimeProfile::Counter timer(TUnit::TIME_NS);
+    RuntimeProfile::Counter ht_mem(TUnit::BYTES);
+    RuntimeProfile::HighWaterMarkCounter used_mem(TUnit::BYTES, 1, "");
+    HashJoinBuildSinkLocalState local(sink.get(), state);
+    local._shared_state = shared.get();
+    local._hash_table_memory_usage = &ht_mem;
+    local._memory_used_counter = &used_mem;
+    local._asof_index_total_timer = &timer;
+    local._asof_index_group_timer = &timer;
+    local._asof_index_sort_timer = &timer;
+    local._asof_build_col_id = 0;
+    Block block = ColumnHelper::create_block<DataTypeDateTimeV2>(
+            std::vector<DataTypeDateTimeV2::FieldType>(2));
+    ASSERT_TRUE(local.build_asof_index(block).ok());
+    EXPECT_EQ(ctx.bucket_nums.capacity(), 0U);
+    const auto& groups = std::get<std::vector<AsofIndexGroup<uint64_t>>>(shared->asof_index_groups);
+    ASSERT_EQ(groups.size(), 1U);
+    EXPECT_EQ(groups.front().row_indexes, (std::vector<uint32_t> {1}));
+}
 
 TEST_F(HashJoinBuildSinkTest, MaterializeAsofKeyWithoutEvaluatingMockRow) {
     for (const auto join_op : {TJoinOp::ASOF_LEFT_INNER_JOIN, TJoinOp::ASOF_LEFT_OUTER_JOIN}) {

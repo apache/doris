@@ -47,7 +47,7 @@ suite("test_segment_limit_condition_cache", "nonConcurrent") {
     }
 
     def tablets = sql_return_maparray("SHOW TABLETS FROM ${tbl}")
-    def (code, out, err) = curl("GET", tablets[0].MetaUrl)
+    def (code, out, err) = opsGet(tablets[0].MetaUrl)
     assertEquals(0, code)
     def hasMergeLayout = parseJson(out.trim()).rs_metas.any { meta ->
         meta.segments_overlap_pb == "OVERLAPPING" && meta.num_segments > 1

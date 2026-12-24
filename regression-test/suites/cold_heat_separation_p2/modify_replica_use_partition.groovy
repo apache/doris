@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 import groovy.json.JsonSlurper
-import org.codehaus.groovy.runtime.IOGroovyMethods
 
 suite("modify_replica_use_partition") {
 
@@ -30,7 +29,7 @@ try {
         endPoint = endPoint.substring(i + 1)
         httpTest {
             endpoint endPoint
-            uri metaUri
+            opsUri metaUri
             op "get"
             check check_func
         }
@@ -52,15 +51,7 @@ try {
     // used as passing out parameter to fetchDataSize
     List<Long> sizes = [-1, -1]
     def get_meta = { url ->
-        StringBuilder sb = new StringBuilder();
-        sb.append("curl ")
-        sb.append(url)
-        String command = sb.toString()
-        log.info(command)
-        def process = command.execute()
-        int code = process.waitFor()
-        def err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-        def out = process.getText()
+        def (code, out, err) = opsGet(url)
         logger.info("Run compaction: code=" + code + ", err=" + err)
         assertEquals(code, 0)
         return out

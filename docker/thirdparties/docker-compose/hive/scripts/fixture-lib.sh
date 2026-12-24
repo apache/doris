@@ -60,7 +60,27 @@ hive_fixture_prefix() {
     if [[ -z ${HIVE_FIXTURE_URL_PREFIX:-} && ( -z ${s3BucketName:-} || -z ${s3Endpoint:-} ) ]]; then
         . "$(dirname "${BASH_SOURCE[0]}")/../../../custom_settings.env"
     fi
-    printf '%s\n' "${HIVE_FIXTURE_URL_PREFIX:-https://${s3BucketName}.${s3Endpoint}}"
+    if [[ -n ${HIVE_FIXTURE_URL_PREFIX:-} ]]; then
+        printf '%s\n' "$HIVE_FIXTURE_URL_PREFIX"
+    elif [[ -n ${s3BucketName:-} && -n ${s3Endpoint:-} ]]; then
+        printf 'https://%s.%s\n' "$s3BucketName" "$s3Endpoint"
+    fi
+}
+
+# CI may stage private objects under their bucket-relative keys. A cache hit
+# still works without coordinates. All sources use the manifest digest.
+hive_download_fixture() {
+    local target=$1 sha=$2 prefix=$3 object=$4
+    local staged="${HIVE_FIXTURE_ARTIFACT_DIR:-}/$object"
+    if [[ -n ${HIVE_FIXTURE_ARTIFACT_DIR:-} && -f $staged ]]; then
+        hive_download_verified "$target" "$sha" "file://$staged"
+    elif [[ -n $prefix ]]; then
+        hive_download_verified "$target" "$sha" "${prefix%/}/$object"
+    else
+        hive_download_verified "$target" "$sha" && return 0
+        echo "Set s3BucketName and s3Endpoint or stage $object in HIVE_FIXTURE_ARTIFACT_DIR" >&2
+        return 1
+    fi
 }
 
 # Manifests use OSS object paths relative to the bucket, independent of region.

@@ -189,7 +189,12 @@ struct OpenedIndex {
 Status open_index(const std::vector<Point>& points, uint32_t points_per_leaf, OpenedIndex* out) {
     RETURN_IF_ERROR(build_container(points, points_per_leaf, &out->container));
     out->file = std::make_unique<CountingFileReader>(out->container.image);
-    return BkdReader::open(out->file.get(), out->container.sections, &out->reader);
+    // The row count of a segment whose last row holds the largest doc id.
+    uint32_t doc_id_end = 0;
+    for (const Point& point : points) {
+        doc_id_end = std::max(doc_id_end, point.doc_id + 1);
+    }
+    return BkdReader::open(out->file.get(), out->container.sections, doc_id_end, &out->reader);
 }
 
 // ---------------------------------------------------------------------------
@@ -336,19 +341,19 @@ TEST(BkdReaderTest, OpenRejectsSectionsThatRunPastTheEndOfTheFile) {
     BkdSections beyond = container.sections;
     beyond.index_length = container.image.size() + 1;
     std::unique_ptr<BkdReader> reader;
-    const Status status = BkdReader::open(&file, beyond, &reader);
+    const Status status = BkdReader::open(&file, beyond, 2, &reader);
     EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << status;
     EXPECT_EQ(reader, nullptr);
 
     BkdSections data_beyond = container.sections;
     data_beyond.data_offset = container.image.size() - 1;
     data_beyond.data_length = 4;
-    const Status data_status = BkdReader::open(&file, data_beyond, &reader);
+    const Status data_status = BkdReader::open(&file, data_beyond, 2, &reader);
     EXPECT_TRUE(data_status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << data_status;
 
     BkdSections leaf_crc_beyond = container.sections;
     leaf_crc_beyond.leaf_crc_length = container.image.size();
-    const Status leaf_crc_status = BkdReader::open(&file, leaf_crc_beyond, &reader);
+    const Status leaf_crc_status = BkdReader::open(&file, leaf_crc_beyond, 2, &reader);
     EXPECT_TRUE(leaf_crc_status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << leaf_crc_status;
     EXPECT_EQ(file.reads(), 0U);
 }
@@ -361,7 +366,7 @@ TEST(BkdReaderTest, OpenRejectsATruncatedIndexSection) {
     BkdSections truncated = container.sections;
     truncated.index_length -= 1;
     std::unique_ptr<BkdReader> reader;
-    const Status status = BkdReader::open(&file, truncated, &reader);
+    const Status status = BkdReader::open(&file, truncated, 3, &reader);
     // A damaged hot section downgrades the query; it never crashes the node.
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(reader, nullptr);
@@ -623,8 +628,9 @@ TEST(BkdReaderTest, WideAndNarrowRangesMatchBruteForceForEveryShapeOfDocIds) {
     for (uint32_t i = 0; i < 2000; ++i) {
         around_limit.push_back(kBitmapLimit + i);
     }
+    // Up to the largest doc id a segment can have: its row count is a uint32_t.
     for (uint32_t i = 2000; i > 0; --i) {
-        around_limit.push_back(std::numeric_limits<uint32_t>::max() - i + 1);
+        around_limit.push_back(std::numeric_limits<uint32_t>::max() - i);
     }
     shapes.push_back(with_values(around_limit));
 
@@ -749,7 +755,7 @@ TEST(BkdReaderTest, DamagedWholeLeafHitIsReportedFromInsideARead) {
         SCOPED_TRACE(has_leaf_crcs ? "with checksums" : "without checksums");
         damaged.sections.has_leaf_crcs = has_leaf_crcs;
         std::unique_ptr<BkdReader> reader;
-        ASSERT_TRUE(BkdReader::open(&file, damaged.sections, &reader).ok());
+        ASSERT_TRUE(BkdReader::open(&file, damaged.sections, 400, &reader).ok());
         roaring::Roaring hits;
         const Status status = reader->range(Slice(lower), true, Slice(upper), true, &hits);
         EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << status;
@@ -821,7 +827,7 @@ TEST(BkdReaderTest, DamagedLeafBytesDowngradeToAStatusInsteadOfCrashing) {
 
     CountingFileReader file(container.image);
     std::unique_ptr<BkdReader> reader;
-    ASSERT_TRUE(BkdReader::open(&file, container.sections, &reader).ok());
+    ASSERT_TRUE(BkdReader::open(&file, container.sections, 20, &reader).ok());
 
     const std::vector<uint8_t> lower = sortable_bigint(0);
     const std::vector<uint8_t> upper = sortable_bigint(19);

@@ -1867,31 +1867,47 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             if (!(hintCtx instanceof SelectHintContext)) {
                 throw new AnalysisException("Invalid hint syntax in REFRESH MATERIALIZED VIEW");
             }
-            SelectHintContext selectHintContext = (SelectHintContext) hintCtx;
-            if (hasParseError(selectHintContext) || selectHintContext.HINT_END() == null
-                    || selectHintContext.hintStatements.isEmpty()) {
-                throw new AnalysisException("Invalid hint syntax in REFRESH MATERIALIZED VIEW");
-            }
-            for (HintStatementContext hintStatement : selectHintContext.hintStatements) {
-                if (hintStatement.USE_MV() != null || hintStatement.NO_USE_MV() != null
-                        || hintStatement.hintName() == null
-                        || !hintStatement.hintName().getText().equalsIgnoreCase("set_var")) {
-                    throw new AnalysisException(
-                            "Only SET_VAR hint is supported in REFRESH MATERIALIZED VIEW");
-                }
-                SelectHintSetVar setVar = buildSelectHintSetVar(hintStatement, true);
-                for (Map.Entry<String, Optional<String>> kv : setVar.getParameters().entrySet()) {
-                    String parameterName = kv.getKey();
-                    String lowerKey = parameterName.toLowerCase(Locale.ROOT);
-                    String prevKey = originalKeyByLower.put(lowerKey, parameterName);
-                    if (prevKey != null) {
-                        sessionVariables.remove(prevKey);
-                    }
-                    sessionVariables.put(parameterName, kv.getValue().get());
-                }
-            }
+            collectStrictSetVarHints((SelectHintContext) hintCtx, sessionVariables, originalKeyByLower);
         }
         return sessionVariables;
+    }
+
+    /**
+     * Extract strict {@code SET_VAR} hint assignments from a parsed {@link SelectHintContext}.
+     * Used by both {@code REFRESH /*+ SET_VAR(...) *\/ MATERIALIZED VIEW} and the MTMV
+     * {@code refresh_hints} property.
+     */
+    public Map<String, String> extractStrictSetVarHints(SelectHintContext selectHintContext) {
+        Map<String, String> sessionVariables = Maps.newLinkedHashMap();
+        Map<String, String> originalKeyByLower = Maps.newHashMap();
+        collectStrictSetVarHints(selectHintContext, sessionVariables, originalKeyByLower);
+        return sessionVariables;
+    }
+
+    private void collectStrictSetVarHints(SelectHintContext selectHintContext,
+            Map<String, String> sessionVariables, Map<String, String> originalKeyByLower) {
+        if (hasParseError(selectHintContext) || selectHintContext.HINT_END() == null
+                || selectHintContext.hintStatements.isEmpty()) {
+            throw new AnalysisException("Invalid hint syntax in REFRESH MATERIALIZED VIEW");
+        }
+        for (HintStatementContext hintStatement : selectHintContext.hintStatements) {
+            if (hintStatement.USE_MV() != null || hintStatement.NO_USE_MV() != null
+                    || hintStatement.hintName() == null
+                    || !hintStatement.hintName().getText().equalsIgnoreCase("set_var")) {
+                throw new AnalysisException(
+                        "Only SET_VAR hint is supported in REFRESH MATERIALIZED VIEW");
+            }
+            SelectHintSetVar setVar = buildSelectHintSetVar(hintStatement, true);
+            for (Map.Entry<String, Optional<String>> kv : setVar.getParameters().entrySet()) {
+                String parameterName = kv.getKey();
+                String lowerKey = parameterName.toLowerCase(Locale.ROOT);
+                String prevKey = originalKeyByLower.put(lowerKey, parameterName);
+                if (prevKey != null) {
+                    sessionVariables.remove(prevKey);
+                }
+                sessionVariables.put(parameterName, kv.getValue().get());
+            }
+        }
     }
 
     /**

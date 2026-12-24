@@ -77,10 +77,10 @@ done
 for pid in "${pids[@]}"; do wait "$pid"; done
 dir=$(cat "$tmp/dir1")
 [[ $(sort -u "$tmp"/dir? | wc -l) -eq 1 ]]
-[[ $(find "$dir" -name '*.jar' -type f | wc -l) -eq 18 ]]
+[[ $(find "$dir" -name '*.jar' -type f | wc -l) -eq 17 ]]
 [[ -z $(find "$scripts/auxlib" -name '*.jar') ]]
 [[ -z $(find "$hive/cache" -name '.auxlib.*') ]]
-if command -v flock >/dev/null; then [[ $(wc -l <"$REQUESTS") -eq 16 ]]; fi
+if command -v flock >/dev/null; then [[ $(wc -l <"$REQUESTS") -eq 15 ]]; fi
 echo "PASS: bad digest, HTTP 404 and concurrent auxlib preparation"
 
 while read -r path _; do

@@ -93,6 +93,7 @@ import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -109,6 +110,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 /**
  * Iceberg connector implementation. Manages the lifecycle of an Iceberg SDK
@@ -180,11 +182,8 @@ public class IcebergConnector implements Connector {
     // The bound connector-level facts (flavor, type-mapping switches, namespace level), the single
     // reader of those keys. Also handed to the metadata / scan / write providers, so all four agree.
     private final IcebergCatalogProperties catalogProps;
-    // The bound iceberg.rest.* facts, the single reader of those keys on this side. Bound for EVERY flavor:
-    // of() only binds (it never validates, that is the provider's CREATE-time job), and the two listing flags
-    // it carries are read unconditionally below -- IcebergCatalogOps gates them on restFlavor instead, so a
-    // non-REST catalog reads the same defaults it read from the raw map before.
     private final IcebergRestMetaStoreProperties restProperties;
+    private final LongSupplier credentialClock;
     private final ConnectorContext context;
     private volatile Catalog icebergCatalog;
     private boolean closed;
@@ -251,12 +250,20 @@ public class IcebergConnector implements Connector {
     private volatile boolean pluginAuthComputed;
 
     public IcebergConnector(Map<String, String> properties, ConnectorContext context) {
+        this(properties, context, System::currentTimeMillis);
+    }
+
+    IcebergConnector(Map<String, String> properties, ConnectorContext context, LongSupplier credentialClock) {
+        this.credentialClock = credentialClock;
         // Configure the SDK before any catalog/scan/commit can initialize its static worker pool.
         IcebergWorkerPool.initialize(context);
         this.properties = Collections.unmodifiableMap(properties);
         // Both before isUserSessionEnabled(), which the cache fields below gate on.
         this.catalogProps = IcebergCatalogProperties.of(this.properties);
-        this.restProperties = IcebergRestMetaStoreProperties.of(this.properties);
+        // CREATE and ALTER validate only the active metastore. Opaque REST options on other catalogs
+        // must not become typed settings during replay or a connector rebuild.
+        this.restProperties = IcebergRestMetaStoreProperties.of(
+                IcebergCatalogProperties.TYPE_REST.equals(catalogProps.getFlavor()) ? this.properties : Map.of());
         // Pin the thread-context classloader to the plugin loader for the duration of every
         // executeAuthenticated call (see TcclPinningConnectorContext). The injected context is fanned out to
         // the metadata / transaction / procedure ops below; wrapping it once here is what extends the
@@ -980,8 +987,9 @@ public class IcebergConnector implements Connector {
                         ? producingCatalogFileIo : restCatalogFileIO(catalog);
                 tableOwned = catalogFileIO != null
                         ? shouldCloseTableFileIO(flavor, table.io(), catalogFileIO)
-                        : table.io() instanceof SupportsStorageCredentials
-                                && !((SupportsStorageCredentials) table.io()).credentials().isEmpty();
+                        : table.io() instanceof VendedS3FileIO
+                                || (table.io() instanceof SupportsStorageCredentials
+                                && !((SupportsStorageCredentials) table.io()).credentials().isEmpty());
             }
         } catch (Exception e) {
             LOG.warn("Failed to determine Iceberg table FileIO ownership", e);
@@ -1255,12 +1263,16 @@ public class IcebergConnector implements Connector {
     /** Builds and initializes a bare Iceberg {@link RESTSessionCatalog} (fresh REST client + OAuth2 token fetch). */
     private RESTSessionCatalog newRestSessionCatalog(String catalogName, Map<String, String> props,
             Configuration conf) {
+        IcebergVendedCredentials credentials = restProperties.isVendedCredentialsEnabled()
+                ? new IcebergVendedCredentials(Duration.ofSeconds(restProperties.getVendedCredentialsMaxAgeSeconds()),
+                        credentialClock)
+                : null;
         RESTSessionCatalog sessionCatalog = new DorisRESTSessionCatalog(config -> HTTPClient.builder(config)
                 .uri(config.get(CatalogProperties.URI))
                 .withHeaders(RESTUtil.configHeaders(config))
                 .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper(
                         restProperties.isFormatVersionFenceEnabled()))
-                .build(), IcebergConnector::restCatalogFileIO);
+                .build(), IcebergConnector::restCatalogFileIO, credentials);
         CatalogUtil.configureHadoopConf(sessionCatalog, conf);
         sessionCatalog.initialize(catalogName, props);
         return sessionCatalog;

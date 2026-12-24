@@ -29,7 +29,6 @@
 #include <exception>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -111,6 +110,8 @@ void TaskScheduler::_do_work(int index) {
             continue;
         }
 
+        // A wake-up may have been queued while the previous worker was finishing.
+        // That worker holds the running flag through both close() and finalize().
         if (task->is_finalized()) {
             task->set_running(false);
             continue;
@@ -130,6 +131,9 @@ void TaskScheduler::_do_work(int index) {
         int64_t exec_ns = 0;
         SCOPED_RAW_TIMER(&exec_ns);
         Defer task_running_defer {[&]() {
+            // A wake or a handoff to the blocking pool can already be queued.
+            // Finish accounting before the next worker can change the thread id.
+            _task_queue.update_statistics(task.get(), exec_ns);
             // If fragment is finished, fragment context will be de-constructed with all tasks in it.
             if (done || !status.ok()) {
                 auto id = task->pipeline_id();
@@ -139,19 +143,20 @@ void TaskScheduler::_do_work(int index) {
             } else {
                 task->set_running(false);
             }
-            _task_queue.update_statistics(task.get(), exec_ns);
         }};
-        bool canceled = fragment_context->is_canceled();
-
-        // Close task if canceled
-        if (canceled) {
-            status = fragment_context->get_query_ctx()->exec_status();
-            DCHECK(!status.ok());
-            continue;
-        }
-
-        // Main logics of execution
         try {
+            // Route before handling cancellation. A spill can make the cached hint
+            // stale, and closing a spill writer can block even for a canceled task.
+            const bool blockable = task->_refresh_blockable_hint();
+            if (_type == Type::SIMPLE && blockable) {
+                status = fragment_context->get_query_ctx()->get_pipe_exec_scheduler()->submit(task);
+                continue;
+            }
+            if (fragment_context->is_canceled()) {
+                status = fragment_context->get_query_ctx()->exec_status();
+                DCHECK(!status.ok());
+                continue;
+            }
             ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = task->execute(&done), status);
         } catch (const std::exception& e) {
             status = Status::InternalError("Catch std::exception: {}", e.what());
@@ -177,19 +182,8 @@ void TaskScheduler::stop() {
 }
 
 Status HybridTaskScheduler::submit(PipelineTaskSPtr task) {
-    bool blockable = false;
-    {
-        std::unique_lock<std::mutex> blockable_check_lock(task->_blockable_check_lock);
-        if (!task->_accept_submit) {
-            return Status::OK();
-        }
-        blockable = task->is_blockable();
-    }
-    if (blockable) {
-        return _blocking_scheduler.submit(task);
-    } else {
-        return _simple_scheduler.submit(task);
-    }
+    auto& scheduler = task->blockable_hint() ? _blocking_scheduler : _simple_scheduler;
+    return scheduler.submit(std::move(task));
 }
 
 Status HybridTaskScheduler::start() {

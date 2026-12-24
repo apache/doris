@@ -183,11 +183,16 @@ TEST(RuntimeInt32SetTest, DigestHitUsesCachedValue) {
     for (int i = 0; i < 128; ++i) {
         set.insert(&i);
     }
-    const auto value = set.get_digest(11);
-    ASSERT_EQ(1, set._digest_count);
-    // A distinct sentinel makes a fresh sort/hash observable without production counters.
-    set._digests[0].value = ~value;
-    EXPECT_EQ(~value, set.get_digest(11));
+    const auto first = set.get_digest(11);
+    const auto second = set.get_digest(22);
+    ASSERT_EQ(2, set._digest_count);
+    // A third seed must leave both hot seeds cached. Sentinels expose a silent re-sort.
+    set._digests[0].value = ~first;
+    set._digests[1].value = ~second;
+    EXPECT_EQ(set.HybridSet<TYPE_INT>::get_digest(33), set.get_digest(33));
+    EXPECT_EQ(2, set._digest_count);
+    EXPECT_EQ(~first, set.get_digest(11));
+    EXPECT_EQ(~second, set.get_digest(22));
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): Check both paths under one reservation.
