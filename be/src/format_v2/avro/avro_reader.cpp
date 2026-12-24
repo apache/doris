@@ -295,7 +295,8 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
     }
     column->name = lowercase(name);
     column->local_id = ordinal;
-    column->identifier = Field::create_field<TYPE_STRING>(column->name);
+    // Iceberg aliases match physical Avro names exactly, including their original case.
+    column->identifier = Field::create_field<TYPE_STRING>(iceberg_compatible ? name : column->name);
     if (node->type() == ::avro::AVRO_UNION) {
         ::avro::NodePtr value;
         for (size_t i = 0; i < node->leaves(); ++i) {
