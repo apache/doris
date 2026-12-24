@@ -363,10 +363,13 @@ int BucketedAggLocalState::_merge_bucket(int bucket, int merge_target) {
 // lock and has already verified that all states can be zero-initialized.
 template <typename Method>
 static void replay_deferred_chunk(Method& method, const BucketedAggSharedState& ss, Arena& arena,
-                                  const MutableColumns& chunk, PODArray<AggregateDataPtr>& places) {
+                                  const MutableColumns& chunk, PODArray<AggregateDataPtr>& places,
+                                  bool count_runs) {
     const size_t key_count = ss.probe_expr_ctxs.size();
     ColumnRawPtrs keys(key_count);
     const auto rows = static_cast<uint32_t>(chunk[0]->size());
+    const auto* counts =
+            count_runs ? assert_cast<const ColumnInt32&>(*chunk[1]).get_data().data() : nullptr;
     for (size_t i = 0; i < key_count; ++i) {
         keys[i] = chunk[i].get();
     }
@@ -386,7 +389,7 @@ static void replay_deferred_chunk(Method& method, const BucketedAggSharedState& 
             method, state, rows, creator, [](auto&) { DCHECK(false); },
             [&](uint32_t i, auto& mapped) {
                 if (ss.use_simple_count) {
-                    ++reinterpret_cast<UInt64&>(mapped);
+                    reinterpret_cast<UInt64&>(mapped) += counts ? counts[i] : 1;
                 } else {
                     places[i] = mapped;
                 }
@@ -408,7 +411,7 @@ void BucketedAggLocalState::_replay_bucket(int bucket, int merge_target) {
     for (auto& inst : ss.per_instance_data) {
         const auto& buffer = inst.bucket_agg_data[bucket]->deferred;
         if (buffer) {
-            total += buffer->rows;
+            total += buffer->records;
         }
     }
     if (total == 0) {
@@ -437,9 +440,9 @@ void BucketedAggLocalState::_replay_bucket(int bucket, int merge_target) {
                                      }
                                      for (const auto& chunk : buffer->chunks) {
                                          replay_deferred_chunk(method, ss, arena, chunk,
-                                                               _replay_places);
-                                         COUNTER_UPDATE(_replayed_rows, chunk[0]->size());
+                                                               _replay_places, buffer->count_runs);
                                      }
+                                     COUNTER_UPDATE(_replayed_rows, buffer->rows);
                                  }
                              } else {
                                  throw Exception(ErrorCode::INTERNAL_ERROR,

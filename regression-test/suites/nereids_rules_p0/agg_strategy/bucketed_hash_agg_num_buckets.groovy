@@ -36,7 +36,8 @@ suite("bucketed_hash_agg_num_buckets") {
             nullable_numeric_grp INT,
             non_null_grp VARCHAR(32) NOT NULL,
             grp VARCHAR(32),
-            val BIGINT
+            val BIGINT,
+            freeze_key INT NOT NULL
         ) DUPLICATE KEY(id, distribution_key)
         DISTRIBUTED BY HASH(distribution_key) BUCKETS 4
         PROPERTIES('replication_num'='1')
@@ -49,7 +50,7 @@ suite("bucketed_hash_agg_num_buckets") {
         SELECT number, number % 13, number % 11, IF(number % 8 = 0, NULL, number % 11),
                CAST(number % 7 AS VARCHAR(32)),
                IF(number % 8 = 0, NULL, CAST(number % 7 AS VARCHAR(32))),
-               IF(number % 5 = 0, NULL, number)
+               IF(number % 5 = 0, NULL, number), number DIV 4
         FROM numbers('number'='32768')
     """
 
@@ -167,6 +168,38 @@ suite("bucketed_hash_agg_num_buckets") {
                 assertEquals(limitReference[row[0]], row[1])
             }
         }
+    }
+    // Adjacent equal INT keys exercise counted runs. Compare every group against regular
+    // aggregation, including mixed blocks where only some rows update local states.
+    sql "set parallel_pipeline_task_num=4"
+    sql "set bucketed_agg_num_buckets=64"
+    sql "set enable_adaptive_bucketed_agg=true"
+    for (def aggregates : ["COUNT(*)", "COUNT(*), SUM(id), AVG(id)"]) {
+        String query = """
+            SELECT freeze_key, ${aggregates}
+            FROM bucketed_agg_num_buckets_test GROUP BY freeze_key
+        """
+        sql "set enable_bucketed_hash_agg=false"
+        def reference = order_sql(query)
+        sql "set enable_bucketed_hash_agg=true"
+        for (def threshold : [64, 1, 0]) {
+            sql "set bucketed_agg_freeze_threshold=${threshold}"
+            explain {
+                sql query
+                contains "VBUCKETED AGGREGATE"
+                contains "adaptive aggregation: enabled"
+                if (threshold > 0) {
+                    contains "freeze threshold: ${threshold}"
+                } else {
+                    notContains "freeze threshold:"
+                }
+            }
+            assertEquals(reference, order_sql(query))
+        }
+    }
+    test {
+        sql "set bucketed_agg_freeze_threshold=-1"
+        exception "bucketed_agg_freeze_threshold must be a non-negative integer"
     }
     for (def invalid : [-1, 3, 255, 257, 512]) {
         test {

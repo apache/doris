@@ -205,7 +205,9 @@ using ArenaUPtr = std::unique_ptr<Arena>;
 struct DeferredBucketRows {
     static constexpr size_t CHUNK_ROWS = 32768;
     std::vector<MutableColumns> chunks;
-    size_t rows = 0;
+    size_t rows = 0;    // Logical input rows.
+    size_t records = 0; // Physical rows after optional run compression.
+    bool count_runs = false;
 };
 
 /// Data variants for bucketed hash aggregation.

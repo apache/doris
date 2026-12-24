@@ -49,6 +49,34 @@ class SessionVariableBucketedAggTest {
     }
 
     @Test
+    void testFreezeThresholdIsLocalValidatedAndForwarded() throws Exception {
+        SessionVariable session = new SessionVariable();
+        Assertions.assertEquals(64, session.bucketedAggFreezeThreshold);
+        VariableMgr.setVar(session, new SetVar(SetType.SESSION,
+                SessionVariable.BUCKETED_AGG_FREEZE_THRESHOLD, new StringLiteral("448")));
+        SessionVariable other = new SessionVariable();
+        Assertions.assertEquals(64, other.bucketedAggFreezeThreshold);
+        other.setForwardedSessionVariables(session.getForwardVariables());
+        Assertions.assertEquals(448, other.bucketedAggFreezeThreshold);
+        VariableMgr.setVar(session, new SetVar(SetType.SESSION,
+                SessionVariable.BUCKETED_AGG_FREEZE_THRESHOLD, new StringLiteral("0")));
+        other.setForwardedSessionVariables(session.getForwardVariables());
+        Assertions.assertEquals(0, other.bucketedAggFreezeThreshold);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"-1", "2147483648", "1.5", "auto", ""})
+    void testRejectsInvalidFreezeThresholds(String value) {
+        SessionVariable session = new SessionVariable();
+        DdlException exception = Assertions.assertThrows(DdlException.class, () ->
+                VariableMgr.setVar(session, new SetVar(SetType.SESSION,
+                        SessionVariable.BUCKETED_AGG_FREEZE_THRESHOLD, new StringLiteral(value))));
+        Assertions.assertTrue(exception.getMessage().contains(
+                "bucketed_agg_freeze_threshold must be a non-negative integer"));
+        Assertions.assertEquals(64, session.bucketedAggFreezeThreshold);
+    }
+
+    @Test
     void testDefaultAndForwarding() throws Exception {
         SessionVariable sessionVariable = new SessionVariable();
         Assertions.assertEquals(0, sessionVariable.bucketedAggNumBuckets);

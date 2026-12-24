@@ -64,4 +64,32 @@ TEST(AdaptiveBucketPolicyTest, SkewFallbackIsStickyAndIgnoresShortTails) {
     EXPECT_FALSE(policy.resume_if_skewed(256, 256));
 }
 
+TEST(AdaptiveBucketPolicyTest, IndependentLimitsAndMemoryGuard) {
+    BucketFreezePolicy a;
+    BucketFreezePolicy b;
+    EXPECT_FALSE(a.should_freeze(63, 64, false));
+    EXPECT_TRUE(a.should_freeze(64, 64, false));
+    a.freeze();
+    EXPECT_FALSE(a.should_freeze(64, 64, false));
+    EXPECT_FALSE(b.frozen());
+    EXPECT_FALSE(b.observe_probes(1000, 0, 256));
+    EXPECT_TRUE(b.should_freeze(3, 64, true));
+    EXPECT_FALSE(a.bypass());
+}
+
+TEST(AdaptiveBucketPolicyTest, ProbeThresholdAndStickyBypass) {
+    BucketFreezePolicy a;
+    a.freeze();
+    EXPECT_FALSE(a.observe_probes(255, 64, 256));
+    EXPECT_FALSE(a.observe_probes(1, 0, 256));
+    EXPECT_TRUE(a.observe_probes(1, 0, 256));
+    EXPECT_TRUE(a.bypass());
+    EXPECT_FALSE(a.observe_probes(1000, 1000, 256));
+    EXPECT_TRUE(a.bypass());
+    BucketFreezePolicy b;
+    b.freeze();
+    EXPECT_FALSE(b.observe_probes(1023, 0, 64));
+    EXPECT_TRUE(b.observe_probes(1, 0, 64));
+}
+
 } // namespace doris

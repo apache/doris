@@ -1667,6 +1667,8 @@ struct TBucketedAggregationNode {
   6: optional i32 num_buckets
   // Missing on plans from older FEs. Keep the regular bucketed aggregation path.
   7: optional bool enable_adaptive = false
+  // Positive values bound the number of local groups per sink and bucket. Zero uses sampling.
+  8: optional i32 freeze_threshold = 0
 }
 
 struct TRepeatNode {

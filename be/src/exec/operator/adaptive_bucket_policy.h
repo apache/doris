@@ -54,4 +54,34 @@ private:
     size_t _rows = 0;
 };
 
+// One instance per sink and bucket. The key limit is exact, while the memory
+// guard is sampled at block boundaries. Both transitions are monotonic.
+class BucketFreezePolicy {
+public:
+    bool should_freeze(size_t groups, size_t limit, bool budget_reached) const {
+        return !_frozen && (groups >= limit || budget_reached);
+    }
+    void freeze() { _frozen = true; }
+    bool frozen() const { return _frozen; }
+    bool bypass() const { return _bypass; }
+
+    // Return true only on transition, for the profile. The local sample is
+    // proportional to the bucket's share of a 64K-row probe window.
+    bool observe_probes(size_t probes, size_t hits, size_t num_buckets) {
+        if (!_frozen || _bypass || !probes) {
+            return false;
+        }
+        _probes += probes;
+        _hits += hits;
+        _bypass = _probes >= 65536 / num_buckets && _hits * 4 < _probes;
+        return _bypass;
+    }
+
+private:
+    size_t _probes = 0;
+    size_t _hits = 0;
+    bool _frozen = false;
+    bool _bypass = false;
+};
+
 } // namespace doris

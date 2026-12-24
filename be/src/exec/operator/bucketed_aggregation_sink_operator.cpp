@@ -18,10 +18,12 @@
 #include "exec/operator/bucketed_aggregation_sink_operator.h"
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <string>
 
 #include "common/status.h"
+#include "core/column/column_vector.h"
 #include "exec/common/hash_table/hash.h"
 #include "exec/operator/operator.h"
 #include "exprs/vectorized_agg_fn.h"
@@ -140,7 +142,18 @@ Status BucketedAggSinkLocalState::open(RuntimeState* state) {
     // for data types), which is safe since they were cloned above.
     RETURN_IF_ERROR(_init_hash_method(_probe_expr_ctxs));
     if (p._enable_adaptive && _can_defer()) {
-        _policy.start_sampling();
+        if (p._freeze_threshold > 0) {
+            _freeze.resize(_num_buckets);
+            COUNTER_SET(ADD_COUNTER(custom_profile(), "AdaptiveFreezeThreshold", TUnit::UNIT),
+                        static_cast<int64_t>(p._freeze_threshold));
+            _frozen_buckets = ADD_COUNTER(custom_profile(), "AdaptiveFrozenBuckets", TUnit::UNIT);
+            _bypassed_buckets = ADD_COUNTER(custom_profile(), "AdaptiveBypassBuckets", TUnit::UNIT);
+            _probe_hits = ADD_COUNTER(custom_profile(), "AdaptiveProbeHits", TUnit::UNIT);
+            _probe_rows = ADD_COUNTER(custom_profile(), "AdaptiveProbeRows", TUnit::UNIT);
+            _staged_records = ADD_COUNTER(custom_profile(), "AdaptiveStagedRecords", TUnit::UNIT);
+        } else {
+            _policy.start_sampling();
+        }
         _deferred_rows = ADD_COUNTER(custom_profile(), "AdaptiveStagedRows", TUnit::UNIT);
         _deferred_bytes = ADD_COUNTER(custom_profile(), "AdaptiveStagedBytes", TUnit::BYTES);
         _defer_timer = ADD_TIMER(custom_profile(), "AdaptiveStageTime");
@@ -230,10 +243,38 @@ Status BucketedAggSinkLocalState::_defer_rows(Block* block, ColumnRawPtrs& keys,
         return Status::OK();
     }
 
+    return _append_deferred(block, keys, rows);
+}
+
+// Adjacent misses in the same bucket can share one count, even across input
+// blocks. Keep the full key for equality and split runs before count overflow.
+static size_t append_count_runs(const ColumnInt32& keys, const DorisVector<uint32_t>& indices,
+                                MutableColumns& chunk) {
+    auto& out = assert_cast<ColumnInt32&>(*chunk[0]).get_data();
+    auto& counts = assert_cast<ColumnInt32&>(*chunk[1]).get_data();
+    const auto before = out.size();
+    const auto& data = keys.get_data();
+    for (const auto row : indices) {
+        const auto key = data[row];
+        if (!out.empty() && out.back() == key &&
+            counts.back() < std::numeric_limits<Int32>::max()) {
+            ++counts.back();
+        } else {
+            out.push_back(key);
+            counts.push_back(1);
+        }
+    }
+    return out.size() - before;
+}
+
+Status BucketedAggSinkLocalState::_append_deferred(Block* block, ColumnRawPtrs& keys,
+                                                   uint32_t rows) {
+    const bool runs = !_freeze.empty() && _shared_state->use_simple_count && keys.size() == 1 &&
+                      _probe_expr_ctxs[0]->root()->data_type()->get_primitive_type() == TYPE_INT;
     ColumnRawPtrs columns = keys;
     for (const auto* eval : _aggregate_evaluators) {
         const auto& args = eval->input_exprs_ctxs();
-        if (!args.empty()) {
+        if (!args.empty() && !runs) {
             int pos = -1;
             RETURN_IF_ERROR(args.front()->execute(block, &pos));
             auto& column = block->get_by_position(pos).column;
@@ -249,6 +290,7 @@ Status BucketedAggSinkLocalState::_defer_rows(Block* block, ColumnRawPtrs& keys,
         auto& buffer = _bucket_agg_data[b]->deferred;
         if (!buffer) {
             buffer = std::make_unique<DeferredBucketRows>();
+            buffer->count_runs = runs;
         }
         auto& chunks = buffer->chunks;
         if (chunks.empty() ||
@@ -257,15 +299,30 @@ Status BucketedAggSinkLocalState::_defer_rows(Block* block, ColumnRawPtrs& keys,
             for (const auto* col : columns) {
                 chunk.emplace_back(col->clone_empty());
             }
+            if (runs) {
+                chunk.emplace_back(ColumnInt32::create());
+            }
         }
         auto& chunk = chunks.back();
-        for (size_t i = 0; i < columns.size(); ++i) {
-            auto& dst = chunk[i];
-            _buffered_bytes -= dst->allocated_bytes();
-            dst->insert_indices_from(*columns[i], indices.data(), indices.data() + indices.size());
-            _buffered_bytes += dst->allocated_bytes();
+        size_t records = indices.size();
+        if (runs) {
+            _buffered_bytes -= chunk[0]->allocated_bytes() + chunk[1]->allocated_bytes();
+            records = append_count_runs(assert_cast<const ColumnInt32&>(*keys[0]), indices, chunk);
+            _buffered_bytes += chunk[0]->allocated_bytes() + chunk[1]->allocated_bytes();
+        } else {
+            for (size_t i = 0; i < columns.size(); ++i) {
+                auto& dst = chunk[i];
+                _buffered_bytes -= dst->allocated_bytes();
+                dst->insert_indices_from(*columns[i], indices.data(),
+                                         indices.data() + indices.size());
+                _buffered_bytes += dst->allocated_bytes();
+            }
         }
         buffer->rows += indices.size();
+        buffer->records += records;
+        if (_staged_records) {
+            COUNTER_UPDATE(_staged_records, records);
+        }
     }
     COUNTER_UPDATE(_deferred_rows, rows);
     COUNTER_SET(_deferred_bytes, _buffered_bytes);
@@ -311,7 +368,25 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
         _places.resize(rows);
     }
 
+    _block_misses = 0;
+    if (!_freeze.empty() && !shared_state.use_simple_count) {
+        std::fill_n(_places.data(), rows, nullptr);
+    }
     _emplace_into_hash_table(_places.data(), key_columns, rows);
+
+    if (_block_misses) {
+        {
+            SCOPED_TIMER(_defer_timer);
+            RETURN_IF_ERROR(_append_deferred(block, key_columns, _block_misses));
+        }
+        if (!shared_state.use_simple_count && _block_misses < rows) {
+            for (size_t i = 0; i < _aggregate_evaluators.size(); ++i) {
+                RETURN_IF_ERROR(_aggregate_evaluators[i]->execute_batch_add_selected(
+                        block, p._offsets_of_aggregate_states[i], _places.data(), *_arena));
+            }
+        }
+        return Status::OK();
+    }
 
     if (!shared_state.use_simple_count) {
         for (int i = 0; i < _aggregate_evaluators.size(); ++i) {
@@ -321,6 +396,60 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
     }
 
     return Status::OK();
+}
+
+template <typename Method, typename Creator, typename NullCreator>
+void BucketedAggSinkLocalState::_probe_bucket(int b, Method& agg_method,
+                                              typename Method::State& state, Creator& creator,
+                                              NullCreator& creator_for_null_key,
+                                              AggregateDataPtr* places) {
+    auto& indices = _bucket_row_indices[b];
+    auto& bucket_ht = *std::get<Method>(_bucket_agg_data[b]->method_variant).hash_table;
+    const bool use_simple_count = _shared_state->use_simple_count;
+    const auto limit = Base::_parent->template cast<BucketedAggSinkOperatorX>()._freeze_threshold;
+    auto& policy = _freeze[b];
+    if (policy.bypass()) {
+        _block_misses += indices.size();
+        return;
+    }
+    size_t misses = 0;
+    size_t probes = 0;
+    for (const auto row : indices) {
+        const auto& key = agg_method.keys[row];
+        const auto hash = agg_method.hash_values[row];
+        if (policy.should_freeze(bucket_ht.size(), limit, _budget_reached)) {
+            policy.freeze();
+            COUNTER_UPDATE(_frozen_buckets, 1);
+        }
+        AggregateDataPtr* mapped;
+        if (policy.frozen()) {
+            ++probes;
+            auto* found = bucket_ht.find(key, hash);
+            if (!found) {
+                // Compact misses into the consumed prefix.
+                indices[misses++] = row;
+                continue;
+            }
+            mapped = &found->second;
+        } else {
+            mapped = state.lazy_emplace_key(bucket_ht, row, agg_method.keys[row], hash, creator,
+                                            creator_for_null_key);
+        }
+        if (use_simple_count) {
+            ++reinterpret_cast<UInt64&>(*mapped);
+        } else {
+            places[row] = *mapped;
+        }
+    }
+    indices.resize(misses);
+    _block_misses += misses;
+    if (probes) {
+        COUNTER_UPDATE(_probe_rows, probes);
+        COUNTER_UPDATE(_probe_hits, probes - misses);
+        if (policy.observe_probes(probes, probes - misses, _num_buckets)) {
+            COUNTER_UPDATE(_bypassed_buckets, 1);
+        }
+    }
 }
 
 void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
@@ -420,6 +549,15 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                                           _bucket_agg_data[b]->method_variant);
                                   auto& bucket_ht = *bucket_method.hash_table;
 
+                                  if constexpr (std::is_same_v<
+                                                        typename HashMethodType::HashMapType,
+                                                        AggData<typename HashMethodType::Key>>) {
+                                      if (!_freeze.empty()) {
+                                          _probe_bucket(b, agg_method, state, creator,
+                                                        creator_for_null_key, places);
+                                          continue;
+                                      }
+                                  }
                                   for (size_t j = 0; j < indices.size(); ++j) {
                                       if (j + HASH_MAP_PREFETCH_DIST < indices.size()) {
                                           uint32_t prefetch_row =
@@ -442,7 +580,7 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                               }
                           }
 
-                          COUNTER_UPDATE(_hash_table_input_counter, num_rows);
+                          COUNTER_UPDATE(_hash_table_input_counter, num_rows - _block_misses);
                       }},
             _bucket_agg_data[0]->method_variant);
 }
@@ -481,6 +619,15 @@ void BucketedAggSinkLocalState::_update_memusage() {
     }
     int64_t arena_memory_usage = _arena->size();
 
+    // Stop adding local keys on the next block if wide states hit the per-sink
+    // guard before the key cap. Staged columns stay in the query memory tracker.
+    constexpr int64_t local_table_budget = 512LL << 20;
+    if (!_freeze.empty() && !_budget_reached &&
+        hash_table_memory_usage + arena_memory_usage >= local_table_budget) {
+        _budget_reached = true;
+        COUNTER_SET(ADD_COUNTER(custom_profile(), "AdaptiveBudgetReached", TUnit::UNIT),
+                    int64_t {1});
+    }
     COUNTER_SET(_hash_table_memory_usage, hash_table_memory_usage);
     COUNTER_SET(_memory_usage_arena, arena_memory_usage);
     COUNTER_SET(_memory_used_counter,
@@ -528,6 +675,9 @@ BucketedAggSinkOperatorX::BucketedAggSinkOperatorX(ObjectPool* pool, int operato
         : DataSinkOperatorX<BucketedAggSinkLocalState>(operator_id, tnode, dest_id),
           _enable_adaptive(tnode.bucketed_agg_node.__isset.enable_adaptive &&
                            tnode.bucketed_agg_node.enable_adaptive),
+          _freeze_threshold(tnode.bucketed_agg_node.__isset.freeze_threshold
+                                    ? tnode.bucketed_agg_node.freeze_threshold
+                                    : 0),
           _tuple_id(tnode.bucketed_agg_node.tuple_id),
           _pool(pool) {}
 
