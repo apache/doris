@@ -117,6 +117,20 @@ void LoadChannel::_init_profile() {
 }
 
 Status LoadChannel::open(const PTabletWriterOpenRequest& params) {
+    std::lock_guard<std::mutex> lock(_open_lock);
+    // A concurrent opener may retain this instance before its first open fails
+    // and the manager removes it. Do not let that request reopen a cancelled load.
+    RETURN_IF_ERROR(cancel_status());
+    auto status = _open(params);
+    // The creator can run after another opener succeeds. Only cancel when no
+    // open has succeeded, and publish cancellation before releasing _open_lock.
+    if (!status.ok() && !_opened) {
+        RETURN_IF_ERROR(cancel(status));
+    }
+    return status;
+}
+
+Status LoadChannel::_open(const PTabletWriterOpenRequest& params) {
     if (config::is_cloud_mode() && params.txn_expiration() <= 0) {
         return Status::InternalError(
                 "The txn expiration of PTabletWriterOpenRequest is invalid, value={}",
