@@ -50,6 +50,7 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
@@ -65,6 +66,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -73,6 +75,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
@@ -84,9 +87,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -995,11 +998,15 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertFalse(allChanged.isPresent());
         Assertions.assertTrue(mvP1 > 0 && mvP3 > 0);
 
-        // 5. Unmapped / unsynced base partition -> conservatively skip pruning.
+        // 5. Unmapped / unsynced base partition -> conservatively skip pruning (both alone and
+        // when combined with a mapped partition factP2 so coverage check is exercised).
         addTestPartition(factTable, "p4_unsynced", 140104L);
         Optional<List<Long>> unsynced = MTMVPartitionUtil.resolveAffectedMvPartitionIds(
                 mtmv, ImmutableMap.of(factTable, ImmutableSet.of(140104L)), mappings);
         Assertions.assertFalse(unsynced.isPresent());
+        Optional<List<Long>> partiallyMapped = MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP2, 140104L)), mappings);
+        Assertions.assertFalse(partiallyMapped.isPresent());
 
         // 6. Default LIST catch-all partition -> conservatively skip pruning.
         ListPartitionInfo listPartInfo = new ListPartitionInfo(
@@ -1141,6 +1148,49 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 true, Optional.empty(), scan);
         Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(renamedAgg, mtmv),
                 "MV partition key renamed via alias from PCT column id must pass verification");
+
+        // Multi-arm UNION ALL: both arms tracing to recorded PCT columns must pass; changing only
+        // the second arm's effective partition output to a non-PCT column must fail verification.
+        LogicalOlapScan scanA = buildScanForTableWithTwoPartitions(1422L, "t_union_a");
+        LogicalOlapScan scanB = buildScanForTableWithTwoPartitions(1423L, "t_union_b");
+        OlapTable tableA = (OlapTable) scanA.getTable();
+        OlapTable tableB = (OlapTable) scanB.getTable();
+        SlotReference aId = (SlotReference) scanA.getOutput().get(0);
+        SlotReference bId = (SlotReference) scanB.getOutput().get(0);
+        SlotReference bVal = (SlotReference) scanB.getOutput().get(1);
+
+        SlotReference unionKeyOk = aId.withName("id");
+        LogicalUnion validUnion = new LogicalUnion(Qualifier.ALL,
+                ImmutableList.of(unionKeyOk),
+                ImmutableList.of(ImmutableList.of(aId), ImmutableList.of(bId)),
+                ImmutableList.of(), false,
+                ImmutableList.of(scanA, scanB));
+        LogicalAggregate<LogicalUnion> validUnionAgg = new LogicalAggregate<>(
+                ImmutableList.of(unionKeyOk),
+                ImmutableList.of(unionKeyOk, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), validUnion);
+
+        MTMV unionMtmv = buildMtmvFromPlan(validUnionAgg.getOutput());
+        MTMVPartitionInfo unionPctInfo = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE, "id");
+        unionPctInfo.setPctInfos(ImmutableList.of(
+                new BaseColInfo("id", new BaseTableInfo(tableA)),
+                new BaseColInfo("id", new BaseTableInfo(tableB))));
+        unionMtmv.setMvPartitionInfo(unionPctInfo);
+        Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(validUnionAgg, unionMtmv),
+                "UNION ALL with all arms tracing to recorded PCT columns must pass verification");
+
+        SlotReference unionKeyBad = aId.withName("id");
+        LogicalUnion mismatchedSecondArmUnion = new LogicalUnion(Qualifier.ALL,
+                ImmutableList.of(unionKeyBad),
+                ImmutableList.of(ImmutableList.of(aId), ImmutableList.of(bVal)),
+                ImmutableList.of(), false,
+                ImmutableList.of(scanA, scanB));
+        LogicalAggregate<LogicalUnion> mismatchedUnionAgg = new LogicalAggregate<>(
+                ImmutableList.of(unionKeyBad),
+                ImmutableList.of(unionKeyBad, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), mismatchedSecondArmUnion);
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(mismatchedUnionAgg, unionMtmv),
+                "UNION ALL with second arm projecting non-PCT column must fail verification");
     }
 
     private void markMvKeyColumns(MTMV mtmv, String... keyColNames) {
