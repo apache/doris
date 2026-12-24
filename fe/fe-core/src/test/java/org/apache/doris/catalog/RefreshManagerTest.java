@@ -27,6 +27,7 @@ import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
+import org.apache.doris.datasource.hudi.HudiExternalMetaCache;
 import org.apache.doris.datasource.lance.LanceExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalMetaCache;
@@ -353,6 +354,8 @@ public class RefreshManagerTest {
         ExternalDatabase<?> db = Mockito.mock(ExternalDatabase.class);
         HMSExternalTable table = Mockito.mock(HMSExternalTable.class);
         Mockito.when(catalog.getId()).thenReturn(catalogId);
+        Mockito.when(catalog.getProperties()).thenReturn(
+                java.util.Collections.singletonMap(HudiExternalMetaCache.INCREMENTAL_SYNC, "true"));
         Mockito.doReturn(db).when(catalog).getDbNullable("db1");
         Mockito.doReturn(table).when(db).getTableNullable("tbl1");
         Mockito.when(table.getCatalog()).thenReturn(catalog);
@@ -372,6 +375,8 @@ public class RefreshManagerTest {
                     "hms", "db1", "tbl1", java.util.Collections.singletonList("p=1"), 1L, true);
         }
 
+        Mockito.verify(cacheMgr).invalidateTableByEngine(catalogId, HudiExternalMetaCache.ENGINE, "db1", "tbl1");
+        Mockito.verify(hiveCache).invalidatePartitionCache(table, "p=1");
         // One fence before the selective invalidation, one after it closes the admission window.
         Mockito.verify(cacheMgr, Mockito.times(2))
                 .invalidateRowCountCache(catalogId, "db1", "tbl1");

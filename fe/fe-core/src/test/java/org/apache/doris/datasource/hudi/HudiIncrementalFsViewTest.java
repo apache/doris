@@ -17,9 +17,11 @@
 
 package org.apache.doris.datasource.hudi;
 
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.NameMapping;
+import org.apache.doris.datasource.hive.HMSExternalCatalog;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -120,6 +122,21 @@ public class HudiIncrementalFsViewTest {
     }
 
     @Test
+    public void testLegacySyncFlagDoesNotBlockUnrelatedAlter() throws Exception {
+        String flag = HudiExternalMetaCache.INCREMENTAL_SYNC;
+        Map<String, String> stored = ImmutableMap.of("type", "hms", "hive.metastore.uris", "thrift://hms:9083",
+                flag, "yes");
+        HMSExternalCatalog catalog = new HMSExternalCatalog(1L, "legacy", null, stored, "");
+        Assert.assertThrows(DdlException.class, catalog::checkProperties);
+        // Replay builds the catalog without CREATE validation.
+        Assert.assertTrue(catalog.validatePropertiesBeforeUpdate(stored,
+                ImmutableMap.of("metadata_refresh_interval_sec", "600")));
+        Assert.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(stored,
+                ImmutableMap.of(flag, "yes")));
+        Assert.assertTrue(catalog.validatePropertiesBeforeUpdate(stored, ImmutableMap.of(flag, "true")));
+    }
+
+    @Test
     public void testCatalogSettingAfterCacheReset() throws Exception {
         init(HoodieTableType.COPY_ON_WRITE);
         CatalogIf<?> catalog = Mockito.mock(CatalogIf.class);
@@ -132,7 +149,7 @@ public class HudiIncrementalFsViewTest {
         };
         NameMapping name = new NameMapping(1L, "db", "t", "db", "t");
         try {
-            for (String setting : new String[] {null, "true", "false"}) {
+            for (String setting : new String[] {null, "true", "false", "yes"}) {
                 Map<String, String> properties = setting == null ? ImmutableMap.of()
                         : ImmutableMap.of("hoodie.filesystem.view.incr.timeline.sync.enable", setting);
                 Mockito.when(catalog.getProperties()).thenReturn(properties);
@@ -308,7 +325,10 @@ public class HudiIncrementalFsViewTest {
     @Test
     public void testDeltaLogAndCompaction() throws Exception {
         init(HoodieTableType.MERGE_ON_READ);
-        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, true)) {
+        HoodieStorage storage = Mockito.spy(client.getStorage());
+        HoodieTableMetaClient reader = Mockito.spy(client);
+        Mockito.doReturn(storage).when(reader).getStorage();
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(reader, true)) {
             Assert.assertEquals(ImmutableSet.of(baseFile), files(view, FIRST));
             String log = "." + fileId + "_" + SECOND + ".log.1_0-0-0";
             HoodieCommitMetadata delta = new HoodieCommitMetadata();
@@ -329,7 +349,14 @@ public class HudiIncrementalFsViewTest {
             timeline.saveToCompactionRequested(requested,
                     HoodieCompactionPlan.newBuilder().setOperations(ImmutableList.of(op)).setVersion(2).build());
             view.sync();
-            assertSlice(view, SECOND, baseFile, ImmutableSet.of(log));
+            String later = client.createNewInstantTime(false);
+            String newLog = "." + fileId + "_" + later + ".log.1_0-0-0";
+            HoodieCommitMetadata pendingDelta = new HoodieCommitMetadata();
+            pendingDelta.setOperationType(WriteOperationType.UPSERT);
+            addFile(pendingDelta, fileId, newLog);
+            commit(HoodieTimeline.DELTA_COMMIT_ACTION, later, pendingDelta);
+            view.sync();
+            assertWarmAndFreshSlices(view, later, baseFile, ImmutableSet.of(log, newLog));
 
             HoodieInstant inflight = timeline.transitionCompactionRequestedToInflight(requested);
             HoodieCommitMetadata compacted = new HoodieCommitMetadata();
@@ -338,7 +365,19 @@ public class HudiIncrementalFsViewTest {
             addFile(compacted, fileId, next);
             timeline.transitionCompactionInflightToComplete(false, inflight, compacted);
             view.sync();
-            assertSlice(view, compaction, next, ImmutableSet.of());
+            assertWarmAndFreshSlices(view, later, next, ImmutableSet.of(newLog));
+            Mockito.verify(storage, Mockito.times(1)).listDirectEntries(
+                    Mockito.argThat((StoragePath path) -> PARTITION.equals(path.getName())),
+                    Mockito.any(StoragePathFilter.class));
+        }
+    }
+
+    private void assertWarmAndFreshSlices(HoodieTableFileSystemView view, String time, String base, Set<String> logs) {
+        assertSlice(view, time, base, logs);
+        try (HoodieTableFileSystemView fresh = HudiExternalMetaCache.createFileSystemView(
+                HoodieTableMetaClient.reload(client), false)) {
+            fresh.sync();
+            assertSlice(fresh, time, base, logs);
         }
     }
 

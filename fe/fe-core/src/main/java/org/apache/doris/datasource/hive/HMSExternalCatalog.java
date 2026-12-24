@@ -199,7 +199,7 @@ public class HMSExternalCatalog extends ExternalCatalog {
         Map<String, String> candidateProperties = currentProperties == null
                 ? new HashMap<>() : new HashMap<>(currentProperties);
         candidateProperties.putAll(updatedProperties);
-        checkProperties(new CatalogProperty(null, candidateProperties));
+        checkProperties(new CatalogProperty(null, candidateProperties), updatedProperties);
         return true;
     }
 
@@ -310,8 +310,13 @@ public class HMSExternalCatalog extends ExternalCatalog {
 
     @Override
     protected void checkProperties(CatalogProperty property) throws DdlException {
+        checkProperties(property, property.getProperties());
+    }
+
+    private void checkProperties(CatalogProperty property, Map<String, String> submitted) throws DdlException {
         super.checkProperties(property);
-        CacheSpec.checkBooleanProperty(property.getOrDefault(HudiExternalMetaCache.INCREMENTAL_SYNC, null),
+        // Older FEs accepted arbitrary values. Only validate the flag on CREATE or an explicit ALTER.
+        CacheSpec.checkBooleanProperty(submitted.get(HudiExternalMetaCache.INCREMENTAL_SYNC),
                 HudiExternalMetaCache.INCREMENTAL_SYNC);
         String hiveParquetTimeZone = property.getOrDefault(
                 FileFormatConstants.PROP_HIVE_PARQUET_TIME_ZONE, null);
