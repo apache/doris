@@ -1689,11 +1689,22 @@ public class MTMVTask extends AbstractTask {
             Database mvDb = (Database) mtmv.getDatabase();
             Set<TableNameInfo> excluded = mtmv.getExcludedTriggerTables();
             for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
-                OlapTable baseTable = (OlapTable) MTMVUtil.getTable(baseTableInfo);
                 if (MTMVPartitionUtil.isTableExcluded(excluded,
-                        new TableNameInfo(baseTable.getFullQualifiers()))) {
+                        new TableNameInfo(baseTableInfo.getCtlName(),
+                                baseTableInfo.getDbName(), baseTableInfo.getTableName()))) {
                     continue;
                 }
+                TableIf table = MTMVUtil.getTable(baseTableInfo);
+                if (MTMVPartitionUtil.isTableExcluded(excluded,
+                        new TableNameInfo(table.getFullQualifiers()))) {
+                    continue;
+                }
+                if (!(table instanceof OlapTable)) {
+                    throw new JobException("Failed to reconcile IVM streams for mv=" + mtmv.getName()
+                            + ": base table " + table.getName() + " is not an OlapTable (type="
+                            + table.getType() + ")");
+                }
+                OlapTable baseTable = (OlapTable) table;
                 if (usableIvmStream(mvDb, baseTable) != null) {
                     continue;
                 }
