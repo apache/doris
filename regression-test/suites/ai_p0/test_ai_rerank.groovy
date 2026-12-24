@@ -155,11 +155,11 @@ suite("test_ai_rerank", "p0") {
         sql "SET short_circuit_evaluation = false"
         qt_ai_rerank_8 """SELECT ai_rerank('test_ai_rerank_resource', IF(id > 0, 'q', 'x'), ['a', 'b'])
                            FROM test_ai_rerank_rows WHERE id IN (1, 2) ORDER BY id"""
-        assertEquals(9, calls.get())
+        assertEquals(8, calls.get())
 
         sql "SET short_circuit_evaluation = true"
         def beforeBranch = calls.get()
-        qt_ai_rerank_9 """SELECT id, IF(id < 0, ai_rerank('test_ai_rerank_resource', 'q', ['a', 'b']), NULL)
+        qt_ai_rerank_9 """SELECT id, IF(id < 0, ai_rerank('test_ai_rerank_resource', q, ['a', 'b']), NULL)
                            FROM test_ai_rerank_rows ORDER BY id"""
         assertEquals(beforeBranch, calls.get())
         qt_ai_rerank_10 """SELECT ai_rerank('q', NULL, '{"top_n":1}'),
@@ -167,13 +167,13 @@ suite("test_ai_rerank", "p0") {
                                   ai_rerank('test_ai_rerank_resource', NULL, NULL)"""
         assertEquals(beforeBranch, calls.get())
         qt_ai_rerank_11 """SELECT ai_rerank('test_ai_rerank_resource', 'q', ['a','b'], concat('{', '}'))"""
-        assertEquals(10, calls.get())
+        assertEquals(9, calls.get())
 
         qt_ai_rerank_dashscope """SELECT ai_rerank('test_ai_rerank_qwen', 'train',
                 ['train', 'boat', 'railway'], '{"top_n":2,"instruct":"Retrieve relevant passages.","query":"custom"}')"""
         qt_ai_rerank_voyage """SELECT ai_rerank('test_ai_rerank_voyage', 'train',
                 ['boat', 'train', 'railway'], '{"top_k":2,"return_documents":true}')"""
-        assertEquals(12, calls.get())
+        assertEquals(11, calls.get())
     } finally {
         server.stop(0)
         sql "SET short_circuit_evaluation = ${original[0]}"
