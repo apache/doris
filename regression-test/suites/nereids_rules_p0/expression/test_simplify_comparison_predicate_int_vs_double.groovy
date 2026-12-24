@@ -38,12 +38,12 @@ suite('test_simplify_comparison_predicate_int_vs_double') {
     """
 
 
-    // Preserve the value and shape of each floating comparison across JDK decimal renderings.
+    // Render the stored floating value exactly as decimal, independent of JDK formatting.
     def normalizeFloatingComparison = { row ->
         row.collect { cell ->
             cell.replaceAll(/( as (DOUBLE|FLOAT)\) = )([-+]?\d+(?:\.\d+)?(?:[Ee][-+]?\d+)?)(?=\))/) { match, prefix, type, number ->
-                prefix + (type == 'DOUBLE' ? Double.toHexString(Double.parseDouble(number))
-                        : Float.toHexString(Float.parseFloat(number)))
+                double value = type == 'DOUBLE' ? Double.parseDouble(number) : Float.parseFloat(number)
+                prefix + new BigDecimal(value).toPlainString()
             }
         }
     }
