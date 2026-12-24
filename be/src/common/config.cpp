@@ -1388,14 +1388,6 @@ DEFINE_Int32(inverted_index_query_cache_shards, "256");
 DEFINE_mDouble(inverted_index_candidate_pushdown_ratio, "0.3");
 DEFINE_Validator(inverted_index_candidate_pushdown_ratio,
                  [](const double v) -> bool { return std::isfinite(v) && v <= 1.0; });
-static std::atomic<double> published_inverted_index_candidate_pushdown_ratio {0.0};
-DEFINE_ON_UPDATE(inverted_index_candidate_pushdown_ratio, [](double, double value) {
-    published_inverted_index_candidate_pushdown_ratio.store(value);
-});
-
-double get_inverted_index_candidate_pushdown_ratio() {
-    return published_inverted_index_candidate_pushdown_ratio.load();
-}
 
 // inverted index match bitmap cache size
 DEFINE_String(inverted_index_query_cache_limit, "10%");
@@ -1636,15 +1628,6 @@ DEFINE_mInt64(lookup_connection_cache_capacity, "2048");
 DEFINE_mInt32(lookup_connection_cache_block_pool_size, "1");
 DEFINE_Validator(lookup_connection_cache_block_pool_size,
                  [](int32_t value) -> bool { return value >= 1 && value <= 32; });
-static std::atomic<size_t> atomic_lookup_connection_cache_block_pool_size {1};
-DEFINE_ON_UPDATE(lookup_connection_cache_block_pool_size, [](int32_t, int32_t value) {
-    atomic_lookup_connection_cache_block_pool_size.store(static_cast<size_t>(value),
-                                                         std::memory_order_relaxed);
-});
-
-size_t get_lookup_connection_cache_block_pool_size() {
-    return atomic_lookup_connection_cache_block_pool_size.load(std::memory_order_relaxed);
-}
 
 // level of compression when using LZ4_HC, whose defalut value is LZ4HC_CLEVEL_DEFAULT
 DEFINE_mInt64(LZ4_HC_compression_level, "9");
@@ -2244,7 +2227,8 @@ DEFINE_String(test_s3_prefix, "prefix");
 // clang-format on
 
 std::map<std::string, Register::Field>* Register::_s_field_map = nullptr;
-std::map<std::string, std::function<bool()>>* RegisterConfValidator::_s_field_validator = nullptr;
+std::map<std::string, RegisterConfValidator::ValidatorFunc>*
+        RegisterConfValidator::_s_field_validator = nullptr;
 std::map<std::string, RegisterConfUpdateCallback::CallbackFunc>*
         RegisterConfUpdateCallback::_s_field_update_callback = nullptr;
 std::map<std::string, std::string>* full_conf_map = nullptr;
@@ -2505,6 +2489,40 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
     return out;
 }
 
+template <typename T>
+T read_field_value(const Register::Field& field) {
+    if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, int16_t> ||
+                  std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t> ||
+                  std::is_same_v<T, double>) {
+        if (field.valmutable) {
+            return static_cast<const AtomicConfig<T>*>(field.storage)->load();
+        }
+    } else if constexpr (std::is_same_v<T, std::string>) {
+        if (field.valmutable) {
+            return static_cast<const MutableStringConfig*>(field.storage)->get();
+        }
+    }
+    return *static_cast<const T*>(field.storage);
+}
+
+template <typename T>
+void write_field_value(const Register::Field& field, const T& value) {
+    if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, int16_t> ||
+                  std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t> ||
+                  std::is_same_v<T, double>) {
+        if (field.valmutable) {
+            static_cast<AtomicConfig<T>*>(field.storage)->store(value);
+            return;
+        }
+    } else if constexpr (std::is_same_v<T, std::string>) {
+        if (field.valmutable) {
+            static_cast<MutableStringConfig*>(field.storage)->set(value);
+            return;
+        }
+    }
+    *static_cast<T*>(field.storage) = value;
+}
+
 // A failed environment expansion can leave part of the HTTP token in raw_value.
 #define SET_FIELD(FIELD, TYPE, FILL_CONF_MAP, SET_TO_DEFAULT)                                  \
     if (strcmp((FIELD).type, #TYPE) == 0) {                                                    \
@@ -2523,22 +2541,19 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
         if (!is_newval_set) {                                                                  \
             continue;                                                                          \
         }                                                                                      \
-        TYPE& ref_conf_value = *reinterpret_cast<TYPE*>((FIELD).storage);                      \
-        TYPE old_value = ref_conf_value;                                                       \
-        ref_conf_value = new_value;                                                            \
         if (RegisterConfValidator::_s_field_validator != nullptr) {                            \
             auto validator = RegisterConfValidator::_s_field_validator->find((FIELD).name);    \
             if (validator != RegisterConfValidator::_s_field_validator->end() &&               \
-                !(validator->second)()) {                                                      \
-                ref_conf_value = old_value;                                                    \
+                !(validator->second)(&new_value)) {                                            \
                 std::cerr << "validate " << (FIELD).name << "=" << new_value << " failed"      \
                           << std::endl;                                                        \
                 return false;                                                                  \
             }                                                                                  \
         }                                                                                      \
+        write_field_value<TYPE>((FIELD), new_value);                                           \
         if (FILL_CONF_MAP) {                                                                   \
             std::ostringstream oss;                                                            \
-            oss << ref_conf_value;                                                             \
+            oss << new_value;                                                                  \
             (*full_conf_map)[(FIELD).name] = oss.str();                                        \
         }                                                                                      \
         continue;                                                                              \
@@ -2628,12 +2643,7 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
         SET_FIELD(it.second, std::vector<double>, fill_conf_map, set_to_default);
         SET_FIELD(it.second, std::vector<std::string>, fill_conf_map, set_to_default);
     }
-    publish_group_commit_plan_mode(group_commit_stream_load_plan_mode);
-    published_inverted_index_candidate_pushdown_ratio.store(
-            inverted_index_candidate_pushdown_ratio);
-    atomic_lookup_connection_cache_block_pool_size.store(
-            static_cast<size_t>(lookup_connection_cache_block_pool_size),
-            std::memory_order_relaxed);
+    publish_group_commit_plan_mode(group_commit_stream_load_plan_mode.get());
 
     // Emit a warning for every key present in the conf file that does not correspond to a
     // registered BE config field. Such keys (typos or configs removed in a newer version)
@@ -2670,14 +2680,10 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
             return Status::Error<ErrorCode::INVALID_ARGUMENT, false>("convert '{}' as {} failed",  \
                                                                      VALUE, #TYPE);                \
         }                                                                                          \
-        TYPE& ref_conf_value = *reinterpret_cast<TYPE*>((FIELD).storage);                          \
-        TYPE old_value = ref_conf_value;                                                           \
-        ref_conf_value = new_value;                                                                \
         if (RegisterConfValidator::_s_field_validator != nullptr) {                                \
             auto validator = RegisterConfValidator::_s_field_validator->find((FIELD).name);        \
             if (validator != RegisterConfValidator::_s_field_validator->end() &&                   \
-                !(validator->second)()) {                                                          \
-                ref_conf_value = old_value;                                                        \
+                !(validator->second)(&new_value)) {                                                \
                 return Status::Error<ErrorCode::INVALID_ARGUMENT, false>("validate {}={} failed",  \
                                                                          (FIELD).name, new_value); \
             }                                                                                      \
@@ -2685,10 +2691,11 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
         if (PERSIST) {                                                                             \
             Status persist_status = persist_config(std::string((FIELD).name), VALUE);              \
             if (!persist_status.ok()) {                                                            \
-                ref_conf_value = old_value;                                                        \
                 return persist_status;                                                             \
             }                                                                                      \
         }                                                                                          \
+        TYPE old_value = read_field_value<TYPE>((FIELD));                                          \
+        write_field_value<TYPE>((FIELD), new_value);                                               \
         if (full_conf_map != nullptr) {                                                            \
             std::ostringstream oss;                                                                \
             oss << new_value;                                                                      \

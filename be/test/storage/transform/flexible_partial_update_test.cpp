@@ -149,7 +149,7 @@ protected:
     // disabled (so the delete bitmap holds only the real marks and exact
     // cardinality / contains assertions are meaningful).
     Status run_flexible_fill(TransformExecContext& ctx, Block* block) {
-        auto saved = config::enable_merge_on_write_correctness_check;
+        auto saved = config::enable_merge_on_write_correctness_check.load();
         test::set_config(config::enable_merge_on_write_correctness_check, false);
         FlexiblePartialUpdateFillStage stage;
         auto st = stage.apply(ctx, block);

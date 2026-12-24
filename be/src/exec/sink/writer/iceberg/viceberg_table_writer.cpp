@@ -618,7 +618,8 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                             "Split the write into multiple statements or increase this "
                             "configuration.",
                             _partitions_to_writers.size(), _partitions_to_writers.size() + 1,
-                            config::table_sink_partition_write_max_partition_nums_per_writer);
+                            config::table_sink_partition_write_max_partition_nums_per_writer
+                                    .load());
                 }
                 RETURN_IF_ERROR(create_and_open_writer(partition_name, i, nullptr, 0, writer));
             } else {

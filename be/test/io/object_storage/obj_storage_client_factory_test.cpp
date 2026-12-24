@@ -166,7 +166,7 @@ void check_s3_provider_client() {
 class CloudModeConfigGuard {
 public:
     explicit CloudModeConfigGuard(bool cloud_mode)
-            : _deploy_mode(config::deploy_mode), _cloud_unique_id(config::cloud_unique_id) {
+            : _deploy_mode(config::deploy_mode), _cloud_unique_id(config::cloud_unique_id.get()) {
         test::set_config(config::deploy_mode, cloud_mode ? "cloud" : "");
         test::set_config(config::cloud_unique_id, "");
     }

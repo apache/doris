@@ -647,7 +647,7 @@ public:
     std::unique_ptr<ExchangerBase> exchanger {};
     std::vector<RuntimeProfile::Counter*> mem_counters;
     std::atomic<int64_t> mem_usage = 0;
-    std::atomic<size_t> _buffer_mem_limit = config::local_exchange_buffer_mem_limit;
+    std::atomic<size_t> _buffer_mem_limit = config::local_exchange_buffer_mem_limit.load();
     // We need to make sure to add mem_usage first and then enqueue, otherwise sub mem_usage may cause negative mem_usage during concurrent dequeue.
     std::mutex le_lock;
     void sub_running_sink_operators();

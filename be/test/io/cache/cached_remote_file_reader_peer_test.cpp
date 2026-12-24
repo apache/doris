@@ -4353,7 +4353,7 @@ TEST_F(CachedRemoteFileReaderPeerTest, peer_dns_rotation_and_nxdomain_evict_stal
         std::lock_guard lock(dns_mu);
         fail_dns = true;
     }
-    const int32_t evict_rounds = std::max(1, config::dns_cache_max_consecutive_failures);
+    const int32_t evict_rounds = std::max(1, config::dns_cache_max_consecutive_failures.load());
     for (int i = 0; i < evict_rounds; ++i) {
         custom_dns->refresh_for_test();
     }

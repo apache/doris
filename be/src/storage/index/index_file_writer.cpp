@@ -139,18 +139,19 @@ void snii_resolve_index_write_params(bool is_direct_load, bool has_norms,
     // and -1 is the historic "auto at default level 3" sentinel -- a
     // configured level 1 would silently resolve to 3 anyway (levels 1-2 buy
     // nothing over 3 on these payloads).
-    input->dict_block_zstd_level = std::clamp(config::snii_dict_block_zstd_level, 1, 19);
+    input->dict_block_zstd_level = std::clamp(config::snii_dict_block_zstd_level.load(), 1, 19);
     // Patch C prx tiering: a direct load compresses prx at the cheaper load
     // level; compaction / schema change / ADD INDEX keep snii_prx_zstd_level
     // and compaction rewrites every segment with it, so settled segments (and
     // the cold-query path over them) are byte-for-byte unaffected.
-    input->prx_zstd_level = std::clamp(
-            is_direct_load ? config::snii_prx_zstd_level_direct_load : config::snii_prx_zstd_level,
-            3, 19);
+    input->prx_zstd_level =
+            std::clamp(is_direct_load ? config::snii_prx_zstd_level_direct_load.load()
+                                      : config::snii_prx_zstd_level.load(),
+                       3, 19);
     // Negative: the index chooses the percentage within its own size budget.
     input->prx_zstd_budget = config::snii_prx_zstd_min_saving_percent < 0;
-    input->prx_window_limits.zstd_min_saving_percent =
-            static_cast<uint32_t>(std::clamp(config::snii_prx_zstd_min_saving_percent, 0, 100));
+    input->prx_window_limits.zstd_min_saving_percent = static_cast<uint32_t>(
+            std::clamp(config::snii_prx_zstd_min_saving_percent.load(), 0, 100));
     // G16-d: dict block size experiment knob; <= 0 keeps the format default.
     if (config::snii_target_dict_block_bytes > 0) {
         input->target_dict_block_bytes =

@@ -17,14 +17,142 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <ostream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace doris::config {
+
+// Thread-safe wrapper for runtime-mutable scalar BE configs (DEFINE_mBool/mInt16/mInt32/mInt64/mDouble).
+// Uses acquire/release memory ordering so concurrent readers never race with config::set_config().
+template <typename T>
+class AtomicConfig {
+    static_assert(std::is_same_v<T, bool> || std::is_same_v<T, int16_t> ||
+                  std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t> ||
+                  std::is_same_v<T, double>);
+    static_assert(std::atomic<T>::is_always_lock_free);
+
+public:
+    using value_type = T;
+
+    constexpr AtomicConfig() noexcept = default;
+    constexpr explicit AtomicConfig(T v) noexcept : _val(v) {}
+    AtomicConfig(const AtomicConfig&) = delete;
+    AtomicConfig& operator=(const AtomicConfig&) = delete;
+
+    T load(std::memory_order order = std::memory_order_acquire) const noexcept {
+        return _val.load(order);
+    }
+
+    void store(T v, std::memory_order order = std::memory_order_release) noexcept {
+        _val.store(v, order);
+    }
+
+    operator T() const noexcept { return load(); }
+
+    AtomicConfig& operator=(T v) noexcept {
+        store(v);
+        return *this;
+    }
+
+    friend std::ostream& operator<<(std::ostream& os, const AtomicConfig& v) {
+        return os << v.load();
+    }
+
+private:
+    std::atomic<T> _val {};
+};
+
+// Thread-safe wrapper for runtime-mutable string BE configs (DEFINE_mString).
+// Callers must take an explicit value snapshot via get() so concurrent config::set_config()
+// updates cannot cause data races or use-after-free on string reallocation. empty() is lock-free
+// for hot predicates such as config::is_cloud_mode().
+class MutableStringConfig {
+public:
+    using value_type = std::string;
+
+    MutableStringConfig() = default;
+    explicit MutableStringConfig(std::string v) : _val(std::move(v)), _empty(_val.empty()) {}
+    MutableStringConfig(const MutableStringConfig&) = delete;
+    MutableStringConfig& operator=(const MutableStringConfig&) = delete;
+
+    std::string get() const {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _val;
+    }
+
+    bool empty() const noexcept { return _empty.load(std::memory_order_acquire); }
+
+    void set(std::string v) {
+        const bool is_empty = v.empty();
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _val.swap(v);
+            _empty.store(is_empty, std::memory_order_release);
+        }
+    }
+
+    void clear() { set(std::string()); }
+
+    MutableStringConfig& operator=(std::string v) {
+        set(std::move(v));
+        return *this;
+    }
+
+    MutableStringConfig& operator=(const char* v) {
+        set(v != nullptr ? std::string(v) : std::string());
+        return *this;
+    }
+
+    friend std::ostream& operator<<(std::ostream& os, const MutableStringConfig& v) {
+        return os << v.get();
+    }
+
+private:
+    mutable std::mutex _mutex;
+    std::string _val;
+    std::atomic<bool> _empty {true};
+};
+
+template <typename T>
+struct ConfigValueType {
+    using type = T;
+};
+template <typename T>
+struct ConfigValueType<AtomicConfig<T>> {
+    using type = T;
+};
+template <>
+struct ConfigValueType<MutableStringConfig> {
+    using type = std::string;
+};
+template <typename T>
+using ConfigValueTypeT = typename ConfigValueType<T>::type;
+
+template <typename T, bool ValMutable>
+struct ConfigStorageType {
+    using type = T;
+};
+template <typename T>
+struct ConfigStorageType<T, true> {
+    using type = AtomicConfig<T>;
+};
+template <>
+struct ConfigStorageType<std::string, true> {
+    using type = MutableStringConfig;
+};
+template <typename T, bool ValMutable>
+using ConfigStorageTypeT = typename ConfigStorageType<T, ValMutable>::type;
+
+} // namespace doris::config
 
 #define DECLARE_FIELD(FIELD_TYPE, FIELD_NAME) extern FIELD_TYPE FIELD_NAME
 
@@ -40,22 +168,27 @@
 #define DECLARE_Int64s(name) DECLARE_FIELD(std::vector<int64_t>, name)
 #define DECLARE_Doubles(name) DECLARE_FIELD(std::vector<double>, name)
 #define DECLARE_Strings(name) DECLARE_FIELD(std::vector<std::string>, name)
-#define DECLARE_mBool(name) DECLARE_FIELD(bool, name)
-#define DECLARE_mInt16(name) DECLARE_FIELD(int16_t, name)
-#define DECLARE_mInt32(name) DECLARE_FIELD(int32_t, name)
-#define DECLARE_mInt64(name) DECLARE_FIELD(int64_t, name)
-#define DECLARE_mDouble(name) DECLARE_FIELD(double, name)
-#define DECLARE_mString(name) DECLARE_FIELD(std::string, name)
+#define DECLARE_mBool(name) DECLARE_FIELD(::doris::config::AtomicConfig<bool>, name)
+#define DECLARE_mInt16(name) DECLARE_FIELD(::doris::config::AtomicConfig<int16_t>, name)
+#define DECLARE_mInt32(name) DECLARE_FIELD(::doris::config::AtomicConfig<int32_t>, name)
+#define DECLARE_mInt64(name) DECLARE_FIELD(::doris::config::AtomicConfig<int64_t>, name)
+#define DECLARE_mDouble(name) DECLARE_FIELD(::doris::config::AtomicConfig<double>, name)
+#define DECLARE_mString(name) DECLARE_FIELD(::doris::config::MutableStringConfig, name)
 
 #define DEFINE_FIELD(FIELD_TYPE, FIELD_NAME, FIELD_DEFAULT, VALMUTABLE)                      \
-    FIELD_TYPE FIELD_NAME;                                                                   \
+    ::doris::config::ConfigStorageTypeT<FIELD_TYPE, VALMUTABLE> FIELD_NAME;                  \
     static Register reg_##FIELD_NAME(#FIELD_TYPE, #FIELD_NAME, &(FIELD_NAME), FIELD_DEFAULT, \
                                      VALMUTABLE);
 
-#define DEFINE_VALIDATOR(FIELD_NAME, VALIDATOR)              \
-    static auto validator_##FIELD_NAME = VALIDATOR;          \
-    static RegisterConfValidator reg_validator_##FIELD_NAME( \
-            #FIELD_NAME, []() -> bool { return validator_##FIELD_NAME(FIELD_NAME); });
+#define DEFINE_VALIDATOR(FIELD_NAME, VALIDATOR)                                                  \
+    static auto validator_##FIELD_NAME = VALIDATOR;                                              \
+    static RegisterConfValidator reg_validator_##FIELD_NAME(                                     \
+            #FIELD_NAME, [](const void* new_ptr) -> bool {                                       \
+                return validator_##FIELD_NAME(                                                   \
+                        *reinterpret_cast<                                                       \
+                                const ::doris::config::ConfigValueTypeT<decltype(FIELD_NAME)>*>( \
+                                new_ptr));                                                       \
+            });
 
 // DEFINE_ON_UPDATE macro is used to register a callback function that will be called
 // when the config field is updated at runtime.
@@ -65,13 +198,13 @@
 //   DEFINE_ON_UPDATE(my_config, [](int64_t old_val, int64_t new_val) {
 //       LOG(INFO) << "my_config changed from " << old_val << " to " << new_val;
 //   });
-#define DEFINE_ON_UPDATE_IMPL(FIELD_NAME, CALLBACK)                               \
-    static auto on_update_callback_##FIELD_NAME = CALLBACK;                       \
-    static RegisterConfUpdateCallback reg_update_callback_##FIELD_NAME(           \
-            #FIELD_NAME, [](const void* old_ptr, const void* new_ptr) {           \
-                on_update_callback_##FIELD_NAME(                                  \
-                        *reinterpret_cast<const decltype(FIELD_NAME)*>(old_ptr),  \
-                        *reinterpret_cast<const decltype(FIELD_NAME)*>(new_ptr)); \
+#define DEFINE_ON_UPDATE_IMPL(FIELD_NAME, CALLBACK)                                            \
+    static auto on_update_callback_##FIELD_NAME = CALLBACK;                                    \
+    static RegisterConfUpdateCallback reg_update_callback_##FIELD_NAME(                        \
+            #FIELD_NAME, [](const void* old_ptr, const void* new_ptr) {                        \
+                using ValueType = ::doris::config::ConfigValueTypeT<decltype(FIELD_NAME)>;     \
+                on_update_callback_##FIELD_NAME(*reinterpret_cast<const ValueType*>(old_ptr),  \
+                                                *reinterpret_cast<const ValueType*>(new_ptr)); \
             });
 
 #define DEFINE_ON_UPDATE(name, callback) DEFINE_ON_UPDATE_IMPL(name, callback)
@@ -414,7 +547,7 @@ DECLARE_String(sys_log_dir);
 // for udf
 DECLARE_String(user_function_dir);
 // INFO, WARNING, ERROR, FATAL
-DECLARE_String(sys_log_level);
+DECLARE_mString(sys_log_level);
 // TIME-DAY, TIME-HOUR, SIZE-MB-nnn
 DECLARE_String(sys_log_roll_mode);
 // log roll num
@@ -443,11 +576,11 @@ DECLARE_mInt32(pipeline_status_report_interval);
 DECLARE_mInt32(pipeline_task_exec_time_slice);
 
 // task executor min concurrency per task
-DECLARE_mInt32(task_executor_min_concurrency_per_task);
+DECLARE_Int32(task_executor_min_concurrency_per_task);
 // task executor max concurrency per task
-DECLARE_mInt32(task_executor_max_concurrency_per_task);
+DECLARE_Int32(task_executor_max_concurrency_per_task);
 // task task executor inital split max concurrency per task, later concurrency may be adjusted dynamically
-DECLARE_mInt32(task_executor_initial_max_concurrency_per_task);
+DECLARE_Int32(task_executor_initial_max_concurrency_per_task);
 // Enable task executor in internal table scan.
 DECLARE_Bool(enable_task_executor_in_internal_table);
 // Enable task executor in external table scan.
@@ -455,10 +588,10 @@ DECLARE_Bool(enable_task_executor_in_external_table);
 
 // number of scanner thread pool size for olap table
 // and the min thread num of remote scanner thread pool
-DECLARE_mInt32(doris_scanner_thread_pool_thread_num);
-DECLARE_mInt32(doris_scanner_min_thread_pool_thread_num);
+DECLARE_Int32(doris_scanner_thread_pool_thread_num);
+DECLARE_Int32(doris_scanner_min_thread_pool_thread_num);
 // number of batch size to fetch the remote split source
-DECLARE_mInt32(remote_split_source_batch_size);
+DECLARE_Int32(remote_split_source_batch_size);
 // max number of remote scanner thread pool size
 // if equal to -1, value is std::max(512, CpuInfo::num_cores() * 10)
 DECLARE_Int32(doris_max_remote_scanner_thread_pool_thread_num);
@@ -548,7 +681,7 @@ DECLARE_mInt32(file_cache_mem_storage_shard_num);
 DECLARE_Int32(index_page_cache_percentage);
 // whether to disable page cache feature in storage
 // TODO delete it. Divided into Data page, Index page, pk index page
-DECLARE_Bool(disable_storage_page_cache);
+DECLARE_mBool(disable_storage_page_cache);
 // whether to disable row cache feature in storage
 DECLARE_mBool(disable_storage_row_cache);
 // Parquet page cache: threshold ratio for caching decompressed vs compressed pages
@@ -1147,7 +1280,7 @@ DECLARE_mInt32(common_obj_lru_cache_stale_sweep_time_sec);
 // and the valid values are: 0.9.0.x, 0.8.x.y.
 DECLARE_String(kafka_api_version_request);
 DECLARE_String(kafka_broker_version_fallback);
-DECLARE_mString(kafka_debug);
+DECLARE_String(kafka_debug);
 
 // The number of pool siz of routine load consumer.
 // If you meet the error describe in https://github.com/edenhill/librdkafka/issues/3608
@@ -1187,7 +1320,7 @@ DECLARE_String(rpc_load_balancer);
 
 // a soft limit of string type length, the hard limit is 2GB - 4, but if too long will cause very low performance,
 // so we set a soft limit, default is 1MB
-DECLARE_mInt32(string_type_length_soft_limit_bytes);
+DECLARE_Int32(string_type_length_soft_limit_bytes);
 
 // Threshold fo reading a small file into memory
 DECLARE_mInt32(in_memory_file_size);
@@ -1254,7 +1387,7 @@ DECLARE_Bool(enable_brpc_connection_check);
 
 DECLARE_mInt64(brpc_connection_check_timeout_ms);
 
-DECLARE_Int32(fragment_mgr_cancel_worker_interval_seconds);
+DECLARE_mInt32(fragment_mgr_cancel_worker_interval_seconds);
 
 // Node role tag for backend. Mix role is the default role, and computation role have no
 // any tablet.
@@ -1352,8 +1485,8 @@ DECLARE_Int64(file_cache_each_block_size);
 DECLARE_Bool(clear_file_cache);
 DECLARE_mBool(enable_file_cache_query_limit);
 DECLARE_mBool(enable_file_cache_query_limit_segment_meta);
-DECLARE_Int32(file_cache_enter_disk_resource_limit_mode_percent);
-DECLARE_Int32(file_cache_exit_disk_resource_limit_mode_percent);
+DECLARE_mInt32(file_cache_enter_disk_resource_limit_mode_percent);
+DECLARE_mInt32(file_cache_exit_disk_resource_limit_mode_percent);
 DECLARE_mBool(enable_evict_file_cache_in_advance);
 DECLARE_mInt32(file_cache_enter_need_evict_cache_in_advance_percent);
 DECLARE_mInt32(file_cache_exit_need_evict_cache_in_advance_percent);
@@ -1369,7 +1502,7 @@ DECLARE_mInt64(file_cache_evict_in_advance_recycle_keys_num_threshold);
 // they are in use are moved to the end of their queue, so later reservations get past them.
 DECLARE_mInt64(file_cache_evict_max_scan_entries);
 DECLARE_mBool(enable_read_cache_file_directly);
-DECLARE_Bool(file_cache_enable_evict_from_other_queue_by_size);
+DECLARE_mBool(file_cache_enable_evict_from_other_queue_by_size);
 DECLARE_mBool(enbale_dump_error_file);
 // limit the max size of error log on disk
 DECLARE_mInt64(file_cache_error_log_limit_bytes);
@@ -1447,7 +1580,6 @@ DECLARE_Int32(inverted_index_query_cache_shards);
 // doc-list intersection and verification run only over the candidates
 // (see IndexQueryContext::candidate_rows). <= 0 disables the pushdown.
 DECLARE_mDouble(inverted_index_candidate_pushdown_ratio);
-double get_inverted_index_candidate_pushdown_ratio();
 
 // inverted index match bitmap cache size
 DECLARE_String(inverted_index_query_cache_limit);
@@ -1642,7 +1774,7 @@ DECLARE_Int32(rocksdb_max_write_buffer_number);
 // Convert date 0000-00-00 to 0000-01-01. It's recommended to set to false.
 DECLARE_mBool(allow_zero_date);
 // Allow invalid decimalv2 literal for compatible with old version. Recommend set it false strongly.
-DECLARE_mBool(allow_invalid_decimalv2_literal);
+DECLARE_Bool(allow_invalid_decimalv2_literal);
 // Allow to specify kerberos credentials cache path.
 DECLARE_mString(kerberos_ccache_path);
 // set krb5.conf path, use "/etc/krb5.conf" by default
@@ -1671,7 +1803,6 @@ DECLARE_mInt64(auto_inc_fetch_thread_num);
 DECLARE_mInt64(lookup_connection_cache_capacity);
 // Number of reusable result blocks retained by each point lookup cache entry, in [1, 32].
 DECLARE_mInt32(lookup_connection_cache_block_pool_size);
-size_t get_lookup_connection_cache_block_pool_size();
 
 // level of compression when using LZ4_HC, whose defalut value is LZ4HC_CLEVEL_DEFAULT
 DECLARE_mInt64(LZ4_HC_compression_level);
@@ -1748,16 +1879,16 @@ DECLARE_String(group_commit_wal_path);
 DECLARE_Int32(group_commit_replay_wal_retry_num);
 DECLARE_Int32(group_commit_replay_wal_retry_interval_seconds);
 DECLARE_Int32(group_commit_replay_wal_retry_interval_max_seconds);
-DECLARE_mInt32(group_commit_relay_wal_threads);
+DECLARE_Int32(group_commit_relay_wal_threads);
 // This config can be set to limit thread number in group commit request fragment thread pool.
-DECLARE_mInt32(group_commit_insert_threads);
-DECLARE_mInt32(group_commit_memory_rows_for_max_filter_ratio);
+DECLARE_Int32(group_commit_insert_threads);
+DECLARE_Int32(group_commit_memory_rows_for_max_filter_ratio);
 DECLARE_Bool(wait_internal_group_commit_finish);
 // Max size(bytes) of group commit queues, used for mem back pressure.
 DECLARE_mInt32(group_commit_queue_mem_limit);
 // Max size(bytes) or percentage(%) of wal disk usage, used for disk space back pressure, default 10% of the disk available space.
 // group_commit_wal_max_disk_limit=1024 or group_commit_wal_max_disk_limit=10% can be automatically identified.
-DECLARE_mString(group_commit_wal_max_disk_limit);
+DECLARE_String(group_commit_wal_max_disk_limit);
 DECLARE_Bool(group_commit_wait_replay_wal_finish);
 // Startup flag: at EOS, require async loads to wait for local WAL sync before ACK (default off).
 DECLARE_Bool(group_commit_wal_sync_before_ack);
@@ -1772,14 +1903,14 @@ DECLARE_mInt32(group_commit_create_plan_timeout_ms);
 // typically employed to ensure CPU scheduling for write operations.
 // Default is 0, which is default value of thread nice value, increase this value
 // to lower the priority of scan threads
-DECLARE_Int32(scan_thread_nice_value);
+DECLARE_mInt32(scan_thread_nice_value);
 // Used to modify the recycle interval of tablet schema cache
 DECLARE_mInt32(tablet_schema_cache_recycle_interval);
 // Granularity is at the column level
 DECLARE_mInt32(tablet_schema_cache_capacity);
 
 // Use `LOG(FATAL)` to replace `throw` when true
-DECLARE_mBool(exit_on_exception);
+DECLARE_Bool(exit_on_exception);
 
 // cgroup
 DECLARE_String(doris_cgroup_cpu_path);
@@ -2172,7 +2303,7 @@ DECLARE_mBool(print_stack_when_cache_miss);
 
 DECLARE_mBool(read_cluster_cache_opt_verbose_log);
 
-DECLARE_mString(aws_credentials_provider_version);
+DECLARE_String(aws_credentials_provider_version);
 
 // Concurrency stats dump configuration
 DECLARE_mBool(enable_concurrency_stats_dump);
@@ -2231,13 +2362,14 @@ public:
 // be modified and the API will return failure.
 class RegisterConfValidator {
 public:
-    // Validator for each config name.
-    static std::map<std::string, std::function<bool()>>* _s_field_validator;
+    using ValidatorFunc = std::function<bool(const void* new_ptr)>;
+    // Validator for each config name. Receives a pointer to the candidate value before publishing.
+    static std::map<std::string, ValidatorFunc>* _s_field_validator;
 
 public:
-    RegisterConfValidator(const char* fname, const std::function<bool()>& validator) {
+    RegisterConfValidator(const char* fname, const ValidatorFunc& validator) {
         if (_s_field_validator == nullptr) {
-            _s_field_validator = new std::map<std::string, std::function<bool()>>();
+            _s_field_validator = new std::map<std::string, ValidatorFunc>();
         }
         // register validator to _s_field_validator
         _s_field_validator->insert(std::make_pair(std::string(fname), validator));

@@ -170,7 +170,7 @@ Status DeltaWriterV2::write(const Block* block, const TabletAddRowsPayload& rows
     }
     {
         SCOPED_RAW_TIMER(&_wait_flush_limit_time);
-        auto memtable_flush_running_count_limit = config::memtable_flush_running_count_limit;
+        auto memtable_flush_running_count_limit = config::memtable_flush_running_count_limit.load();
         DBUG_EXECUTE_IF("DeltaWriterV2.write.back_pressure",
                         { std::this_thread::sleep_for(std::chrono::milliseconds(10 * 1000)); });
         while (_memtable_writer->flush_running_count() >= memtable_flush_running_count_limit) {

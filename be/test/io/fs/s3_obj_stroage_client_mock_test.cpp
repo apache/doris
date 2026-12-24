@@ -254,7 +254,7 @@ TYPED_TEST(S3ProviderOperationsTest, uploads_preserve_provider_encryption_policy
 }
 
 TEST_F(S3ObjStorageClientMockTest, test_ca_cert) {
-    auto path = doris::get_valid_ca_cert_path(doris::split(config::ca_cert_file_paths, ";"));
+    auto path = doris::get_valid_ca_cert_path(doris::split(config::ca_cert_file_paths.get(), ";"));
     LOG(INFO) << "config:" << config::ca_cert_file_paths << " path:" << path;
     ASSERT_FALSE(path.empty());
 }

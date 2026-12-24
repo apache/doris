@@ -260,9 +260,9 @@ std::vector<std::string> JvmLauncher::_build_options() {
     }
 
     options.push_back(_class_path_option());
-    options.push_back("-Djava.security.krb5.conf=" + config::kerberos_krb5_conf_path);
+    options.push_back("-Djava.security.krb5.conf=" + config::kerberos_krb5_conf_path.get());
     options.push_back(fmt::format("-Djdk.lang.processReaperUseDefaultStackSize={}",
-                                  config::jdk_process_reaper_use_default_stack_size));
+                                  config::jdk_process_reaper_use_default_stack_size.load()));
     // Where PluginRegistry looks for plugins, where it lets them read hadoop configuration files
     // from, and where it finds the third-party filesystem jars every plugin may need. All three
     // travel as system properties rather than through the startup script because the values are BE

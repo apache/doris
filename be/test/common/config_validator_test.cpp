@@ -87,7 +87,7 @@ TEST_F(ConfigValidatorTest, Validator) {
 }
 
 TEST_F(ConfigValidatorTest, GroupCommitPlanMode) {
-    const auto old_value = config::group_commit_stream_load_plan_mode;
+    const std::string old_value = config::group_commit_stream_load_plan_mode.get();
     const char* key = "group_commit_stream_load_plan_mode";
     EXPECT_TRUE(init_from_conf("group_commit_stream_load_plan_mode = master\n"));
     EXPECT_EQ(config::get_group_commit_stream_load_plan_mode(), GroupCommitPlanMode::MASTER);
@@ -106,15 +106,15 @@ TEST_F(ConfigValidatorTest, GroupCommitPlanMode) {
 TEST_F(ConfigValidatorTest, LookupConnectionCacheBlockPoolSize) {
     test::expect_config_change(config::lookup_connection_cache_block_pool_size);
     EXPECT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "1").ok());
-    EXPECT_EQ(config::get_lookup_connection_cache_block_pool_size(), 1);
+    EXPECT_EQ(config::lookup_connection_cache_block_pool_size.load(), 1);
     EXPECT_FALSE(config::set_config("lookup_connection_cache_block_pool_size", "0").ok());
     EXPECT_FALSE(config::set_config("lookup_connection_cache_block_pool_size", "-1").ok());
-    EXPECT_EQ(config::get_lookup_connection_cache_block_pool_size(), 1);
+    EXPECT_EQ(config::lookup_connection_cache_block_pool_size.load(), 1);
 
     EXPECT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "32").ok());
-    EXPECT_EQ(config::get_lookup_connection_cache_block_pool_size(), 32);
+    EXPECT_EQ(config::lookup_connection_cache_block_pool_size.load(), 32);
     EXPECT_FALSE(config::set_config("lookup_connection_cache_block_pool_size", "33").ok());
-    EXPECT_EQ(config::get_lookup_connection_cache_block_pool_size(), 32);
+    EXPECT_EQ(config::lookup_connection_cache_block_pool_size.load(), 32);
 }
 
 } // namespace doris

@@ -307,7 +307,7 @@ struct TestStringMinData : AggregateFunctionMinData<SingleValueDataString> {
     void change_if_better(const IColumn& column, size_t row_num, Arena& arena) {
         ++added;
         if constexpr (fail_add) {
-            const auto old_probability = config::mem_alloc_fault_probability;
+            const auto old_probability = config::mem_alloc_fault_probability.load();
             Defer restore {[&]() {
                 test::set_config(config::mem_alloc_fault_probability, old_probability);
             }};

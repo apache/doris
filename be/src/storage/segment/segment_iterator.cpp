@@ -981,7 +981,7 @@ Status SegmentIterator::_get_row_ranges_by_column_conditions() {
         return Status::OK();
     }
 
-    const double candidate_ratio = config::get_inverted_index_candidate_pushdown_ratio();
+    const double candidate_ratio = config::inverted_index_candidate_pushdown_ratio.load();
     const bool prune_before_index =
             _index_query_context != nullptr && _opts.runtime_state != nullptr &&
             _opts.runtime_state->query_options().enable_inverted_index_query &&
@@ -1546,7 +1546,7 @@ void SegmentIterator::_refresh_candidate_pushdown() {
         return;
     }
     // Validate the snapshot before converting the row threshold to an integer.
-    double candidate_ratio = config::get_inverted_index_candidate_pushdown_ratio();
+    double candidate_ratio = config::inverted_index_candidate_pushdown_ratio.load();
     if (!std::isfinite(candidate_ratio) || candidate_ratio <= 0 || candidate_ratio > 1) {
         return;
     }

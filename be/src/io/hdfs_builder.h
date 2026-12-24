@@ -86,6 +86,7 @@ private:
     std::string hadoop_user;
     std::string hdfs_kerberos_keytab;
     std::string hdfs_kerberos_principal;
+    std::string hdfs_kerberos_krb5_conf;
     std::unordered_map<std::string, std::string> hdfs_conf;
 };
 

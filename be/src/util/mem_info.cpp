@@ -182,10 +182,10 @@ void MemInfo::refresh_proc_meminfo() {
         }
         _s_soft_mem_limit.store(int64_t(_s_mem_limit * config::soft_mem_limit_frac));
 
-        _s_process_minor_gc_size.store(ParseUtil::parse_mem_spec(config::process_minor_gc_size, -1,
-                                                                 _s_mem_limit, &is_percent));
-        _s_process_full_gc_size.store(ParseUtil::parse_mem_spec(config::process_full_gc_size, -1,
-                                                                _s_mem_limit, &is_percent));
+        _s_process_minor_gc_size.store(ParseUtil::parse_mem_spec(
+                config::process_minor_gc_size.get(), -1, _s_mem_limit, &is_percent));
+        _s_process_full_gc_size.store(ParseUtil::parse_mem_spec(config::process_full_gc_size.get(),
+                                                                -1, _s_mem_limit, &is_percent));
     }
 
     // 3. refresh process available memory

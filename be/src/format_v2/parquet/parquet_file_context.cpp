@@ -799,9 +799,9 @@ std::optional<ParquetLocalReadAhead> ParquetFileContext::local_read_ahead_budget
         return std::nullopt;
     }
     const auto group_limit =
-            static_cast<size_t>(std::max(0, config::parquet_rowgroup_max_buffer_mb)) << 20;
-    const auto column_limit = static_cast<size_t>(std::max(0, config::parquet_column_max_buffer_mb))
-                              << 20;
+            static_cast<size_t>(std::max(0, config::parquet_rowgroup_max_buffer_mb.load())) << 20;
+    const auto column_limit =
+            static_cast<size_t>(std::max(0, config::parquet_column_max_buffer_mb.load())) << 20;
     // Local streams bypass the merge reader but still honor its configured speculative I/O cap.
     // Reads for an individual page can exceed the cap when the decoder needs the page in full.
     const size_t slice_limit = merge_read_slice_size < 0 ? io::MergeRangeFileReader::READ_SLICE_SIZE
@@ -846,7 +846,8 @@ bool ParquetFileContext::set_native_random_access_ranges(
                                           ? io::MergeRangeFileReader::READ_SLICE_SIZE
                                           : cast_set<size_t>(merge_read_slice_size);
         const size_t group_limit =
-                static_cast<size_t>(std::max(0, config::parquet_rowgroup_max_buffer_mb)) << 20;
+                static_cast<size_t>(std::max(0, config::parquet_rowgroup_max_buffer_mb.load()))
+                << 20;
         // Use the shared buffer only when it can replace several adjacent physical reads
         // with one slice. Otherwise local streams can read directly into their own buffers.
         if (native_ranges.size() < 2 ||

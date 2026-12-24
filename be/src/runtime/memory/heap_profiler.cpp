@@ -118,13 +118,8 @@ bool HeapProfiler::check_enable_heap_profiler() {
 }
 
 std::string HeapProfiler::dump_heap_profile() {
-    std::string profile_dir;
-    {
-        // A configuration update can replace this string during a dump.
-        // Copy it under the update lock. Use the same directory for both file operations.
-        std::lock_guard<std::mutex> lock(*config::get_mutable_string_config_lock());
-        profile_dir = config::jeprofile_dir;
-    }
+    // Snapshot once so both file operations use the same directory.
+    const std::string profile_dir = config::jeprofile_dir.get();
     if (!profile_dir.empty()) {
         auto st = io::global_local_filesystem()->create_directory(profile_dir);
         if (!st.ok()) {

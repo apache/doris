@@ -499,7 +499,7 @@ bool Compaction::should_compress_rowid_conversion() const {
     // Compare in rows to avoid overflowing rows * 8: at threshold 16, two rows
     // stay dense and a third selects compression, even if all three are deleted.
     uint64_t remaining_rows =
-            cast_set<uint64_t>(config::compressed_rowid_conversion_threshold_bytes) /
+            cast_set<uint64_t>(config::compressed_rowid_conversion_threshold_bytes.load()) /
             sizeof(RowIdConversion::RowIdPair);
     for (const auto& rowset : _data_input_rowsets) {
         uint64_t rows = cast_set<uint64_t>(rowset->num_rows());

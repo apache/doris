@@ -171,7 +171,7 @@ void RuntimeState::release_external_file_report_reservation(size_t reserved_byte
 }
 
 size_t RuntimeState::coordinator_thrift_message_limit() const {
-    int32_t effective_thrift_limit = std::max(config::thrift_max_message_size, 0);
+    int32_t effective_thrift_limit = std::max(config::thrift_max_message_size.load(), 0);
     if (_query_options.__isset.coordinator_thrift_max_message_size &&
         _query_options.coordinator_thrift_max_message_size > 0) {
         // An older FE omits this field; otherwise the receiver's smaller limit is authoritative.

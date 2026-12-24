@@ -107,7 +107,7 @@ Status ObjStorageFileWriter::_create_multi_upload_request() {
 }
 
 void ObjStorageFileWriter::_wait_until_finish(std::string_view task_name) {
-    auto timeout_duration = config::s3_file_writer_log_interval_second;
+    auto timeout_duration = config::s3_file_writer_log_interval_second.load();
     auto msg = fmt::format(
             "{} multipart upload already takes {} seconds, bucket={}, key={}, upload_id={}",
             task_name, timeout_duration, _obj_storage_path_opts.bucket,

@@ -300,8 +300,12 @@ public:
     }
 
 private:
+    static bool is_meta_service_endpoint_list(const std::string& ms_endpoint) {
+        return ms_endpoint.find(',') != std::string::npos;
+    }
+
     static bool is_meta_service_endpoint_list() {
-        return config::meta_service_endpoint.find(',') != std::string::npos;
+        return is_meta_service_endpoint_list(config::meta_service_endpoint.get());
     }
 
     /**
@@ -353,13 +357,14 @@ private:
 
         const char* load_balancer_name = nullptr;
         std::string endpoint;
-        if (is_meta_service_endpoint_list()) {
-            endpoint = fmt::format("list://{}", config::meta_service_endpoint);
+        const std::string ms_endpoint = config::meta_service_endpoint.get();
+        if (is_meta_service_endpoint_list(ms_endpoint)) {
+            endpoint = fmt::format("list://{}", ms_endpoint);
             load_balancer_name = "random";
         } else {
             std::string ip;
             uint16_t port;
-            Status s = get_meta_service_ip_and_port(&ip, &port);
+            Status s = get_meta_service_ip_and_port(ms_endpoint, &ip, &port);
             if (!s.ok()) {
                 LOG(WARNING) << "fail to get meta service ip and port: " << s;
                 return s;
@@ -378,11 +383,11 @@ private:
         return Status::OK();
     }
 
-    static Status get_meta_service_ip_and_port(std::string* ip, uint16_t* port) {
+    static Status get_meta_service_ip_and_port(const std::string& ms_endpoint, std::string* ip,
+                                               uint16_t* port) {
         std::string parsed_host;
-        if (!parse_endpoint(config::meta_service_endpoint, &parsed_host, port)) {
-            return Status::InvalidArgument("invalid meta service endpoint: {}",
-                                           config::meta_service_endpoint);
+        if (!parse_endpoint(ms_endpoint, &parsed_host, port)) {
+            return Status::InvalidArgument("invalid meta service endpoint: {}", ms_endpoint);
         }
         if (is_valid_ip(parsed_host)) {
             *ip = std::move(parsed_host);
@@ -392,7 +397,7 @@ private:
     }
 
     bool is_idle_timeout(long now) {
-        auto idle_timeout_ms = config::meta_service_idle_connection_timeout_ms;
+        int64_t idle_timeout_ms = config::meta_service_idle_connection_timeout_ms;
         // idle timeout only works without list endpoint.
         return !is_meta_service_endpoint_list() && idle_timeout_ms > 0 &&
                _last_access_at_ms.load(std::memory_order_relaxed) + idle_timeout_ms < now;
@@ -648,7 +653,7 @@ Status CloudMetaMgr::get_tablet_meta(int64_t tablet_id, TabletMetaSharedPtr* tab
                                       tablet_meta);
     GetTabletRequest req;
     GetTabletResponse resp;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_tablet_id(tablet_id);
     Status st =
             retry_rpc(MetaServiceRPC::GET_TABLET_META, req, &resp, &MetaService_Stub::get_tablet,
@@ -785,7 +790,7 @@ Status CloudMetaMgr::sync_tablet_rowsets_unlocked(CloudTablet* tablet,
         int64_t tablet_id = tablet->tablet_id();
         int64_t table_id = tablet->table_id();
         int64_t index_id = tablet->index_id();
-        req.set_cloud_unique_id(config::cloud_unique_id);
+        req.set_cloud_unique_id(config::cloud_unique_id.get());
         auto* idx = req.mutable_idx();
         idx->set_tablet_id(tablet_id);
         idx->set_table_id(table_id);
@@ -908,7 +913,7 @@ Status CloudMetaMgr::sync_tablet_rowsets_unlocked(CloudTablet* tablet,
                             DBUG_BLOCK);
             DeleteBitmap delete_bitmap(tablet_id);
             int64_t old_max_version = req.start_version() - 1;
-            auto read_version = config::delete_bitmap_store_read_version;
+            auto read_version = config::delete_bitmap_store_read_version.load();
             auto st = sync_tablet_delete_bitmap(tablet, old_max_version, resp.rowset_meta(),
                                                 resp.stats(), req.idx(), &delete_bitmap,
                                                 options.full_sync, sync_stats, read_version, false);
@@ -1140,7 +1145,7 @@ Status CloudMetaMgr::_get_delete_bitmap_from_ms_by_batch(GetDeleteBitmapRequest&
         GetDeleteBitmapRequest cur_req;
         GetDeleteBitmapResponse cur_res;
 
-        cur_req.set_cloud_unique_id(config::cloud_unique_id);
+        cur_req.set_cloud_unique_id(config::cloud_unique_id.get());
         cur_req.set_tablet_id(req.tablet_id());
         cur_req.set_base_compaction_cnt(req.base_compaction_cnt());
         cur_req.set_cumulative_compaction_cnt(req.cumulative_compaction_cnt());
@@ -1225,7 +1230,7 @@ Status CloudMetaMgr::sync_tablet_delete_bitmap(CloudTablet* tablet, int64_t old_
     // first time, so set a relatively long timeout time.
     GetDeleteBitmapRequest req;
     GetDeleteBitmapResponse res;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_tablet_id(tablet->tablet_id());
     req.set_base_compaction_cnt(stats.base_compaction_cnt());
     req.set_cumulative_compaction_cnt(stats.cumulative_compaction_cnt());
@@ -1554,7 +1559,7 @@ Status CloudMetaMgr::prepare_rowset(const RowsetMeta& rs_meta, const std::string
     }
     CreateRowsetRequest req;
     CreateRowsetResponse resp;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_txn_id(rs_meta.txn_id());
     req.set_tablet_job_id(job_id);
 
@@ -1591,7 +1596,7 @@ Status CloudMetaMgr::do_commit_rowset(RowsetMeta& rs_meta, const std::string& jo
     check_table_size_correctness(rs_meta);
     CreateRowsetRequest req;
     CreateRowsetResponse resp;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_txn_id(rs_meta.txn_id());
     req.set_tablet_job_id(job_id);
 
@@ -1624,8 +1629,8 @@ Status CloudMetaMgr::do_commit_rowset(RowsetMeta& rs_meta, const std::string& jo
         timeout_ms = std::min(
                 std::max(static_cast<int64_t>(static_cast<double>(rs_meta.total_disk_size()) /
                                               (speed_mbps * 1024 * 1024) * safety_factor * 1000),
-                         config::warm_up_rowset_sync_wait_min_timeout_ms),
-                config::warm_up_rowset_sync_wait_max_timeout_ms);
+                         config::warm_up_rowset_sync_wait_min_timeout_ms.load()),
+                config::warm_up_rowset_sync_wait_max_timeout_ms.load());
         LOG(INFO) << "warm up rowset: " << rs_meta.version() << ", job_id: " << job_id
                   << ", with timeout: " << timeout_ms << " ms";
     }
@@ -1670,7 +1675,7 @@ Status CloudMetaMgr::do_update_tmp_rowset(const RowsetMeta& rs_meta, int64_t tab
                << ", rowset_id: " << rs_meta.rowset_id();
     CreateRowsetRequest req;
     CreateRowsetResponse resp;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
 
     // Variant schema maybe updated, so we need to update the schema as well.
     // The updated rowset meta after `rowset->merge_rowset_meta` in `BaseTablet::update_delete_bitmap`
@@ -1774,7 +1779,7 @@ Status CloudMetaMgr::commit_txn(const StreamLoadContext& ctx, bool is_2pc) {
     }
     CommitTxnRequest req;
     CommitTxnResponse res;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_db_id(ctx.db_id);
     req.set_txn_id(ctx.txn_id);
     req.set_is_2pc(is_2pc);
@@ -1808,7 +1813,7 @@ Status CloudMetaMgr::abort_txn(const StreamLoadContext& ctx) {
     }
     AbortTxnRequest req;
     AbortTxnResponse res;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_reason(std::string(ctx.status.status().msg().substr(0, 1024)));
     if (ctx.txn_id > 0) {
         req.set_txn_id(ctx.txn_id);
@@ -1837,7 +1842,7 @@ Status CloudMetaMgr::precommit_txn(const StreamLoadContext& ctx) {
     }
     PrecommitTxnRequest req;
     PrecommitTxnResponse res;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_db_id(ctx.db_id);
     req.set_txn_id(ctx.txn_id);
     return retry_rpc(MetaServiceRPC::PRECOMMIT_TXN, req, &res, &MetaService_Stub::precommit_txn,
@@ -1851,7 +1856,7 @@ Status CloudMetaMgr::prepare_restore_job(const TabletMetaPB& tablet_meta) {
     VLOG_DEBUG << "prepare restore job, tablet_id: " << tablet_meta.tablet_id();
     RestoreJobRequest req;
     RestoreJobResponse resp;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_tablet_id(tablet_meta.tablet_id());
     req.set_expiration(config::snapshot_expire_time_sec);
     req.set_action(RestoreJobRequest::PREPARE);
@@ -1869,7 +1874,7 @@ Status CloudMetaMgr::commit_restore_job(const int64_t tablet_id) {
     VLOG_DEBUG << "commit restore job, tablet_id: " << tablet_id;
     RestoreJobRequest req;
     RestoreJobResponse resp;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_tablet_id(tablet_id);
     req.set_action(RestoreJobRequest::COMMIT);
     req.set_store_version(config::delete_bitmap_store_write_version);
@@ -1887,7 +1892,7 @@ Status CloudMetaMgr::finish_restore_job(const int64_t tablet_id, bool is_complet
                << ", is_completed: " << is_completed;
     RestoreJobRequest req;
     RestoreJobResponse resp;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_tablet_id(tablet_id);
     req.set_action(is_completed ? RestoreJobRequest::COMPLETE : RestoreJobRequest::ABORT);
 
@@ -1902,7 +1907,7 @@ Status CloudMetaMgr::finish_restore_job(const int64_t tablet_id, bool is_complet
 Status CloudMetaMgr::get_storage_vault_info(StorageVaultInfos* vault_infos, bool* is_vault_mode) {
     GetObjStoreInfoRequest req;
     GetObjStoreInfoResponse resp;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     Status s = retry_rpc(MetaServiceRPC::GET_OBJ_STORE_INFO, req, &resp,
                          &MetaService_Stub::get_obj_store_info,
                          {
@@ -1941,7 +1946,7 @@ Status CloudMetaMgr::prepare_tablet_job(const TabletJobInfoPB& job, StartTabletJ
 
     StartTabletJobRequest req;
     req.mutable_job()->CopyFrom(job);
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     return retry_rpc(MetaServiceRPC::START_TABLET_JOB, req, res,
                      &MetaService_Stub::start_tablet_job,
                      {
@@ -1960,7 +1965,7 @@ Status CloudMetaMgr::commit_tablet_job(const TabletJobInfoPB& job, FinishTabletJ
     FinishTabletJobRequest req;
     req.mutable_job()->CopyFrom(job);
     req.set_action(FinishTabletJobRequest::COMMIT);
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     auto st = retry_rpc(MetaServiceRPC::FINISH_TABLET_JOB, req, res,
                         &MetaService_Stub::finish_tablet_job,
                         {
@@ -1988,7 +1993,7 @@ Status CloudMetaMgr::abort_tablet_job(const TabletJobInfoPB& job) {
     FinishTabletJobResponse res;
     req.mutable_job()->CopyFrom(job);
     req.set_action(FinishTabletJobRequest::ABORT);
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     return retry_rpc(MetaServiceRPC::FINISH_TABLET_JOB, req, &res,
                      &MetaService_Stub::finish_tablet_job,
                      {
@@ -2003,7 +2008,7 @@ Status CloudMetaMgr::lease_tablet_job(const TabletJobInfoPB& job) {
     FinishTabletJobResponse res;
     req.mutable_job()->CopyFrom(job);
     req.set_action(FinishTabletJobRequest::LEASE);
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     return retry_rpc(MetaServiceRPC::FINISH_TABLET_JOB, req, &res,
                      &MetaService_Stub::finish_tablet_job,
                      {
@@ -2097,7 +2102,7 @@ Status CloudMetaMgr::update_delete_bitmap(const CloudTablet& tablet, int64_t loc
     }
     UpdateDeleteBitmapRequest req;
     UpdateDeleteBitmapResponse res;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_table_id(tablet.table_id());
     req.set_partition_id(tablet.partition_id());
     req.set_tablet_id(tablet.tablet_id());
@@ -2234,7 +2239,7 @@ Status CloudMetaMgr::cloud_update_delete_bitmap_without_lock(
               << ", delete_bitmap size: " << delete_bitmap->delete_bitmap.size();
     UpdateDeleteBitmapRequest req;
     UpdateDeleteBitmapResponse res;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_table_id(tablet.table_id());
     req.set_partition_id(tablet.partition_id());
     req.set_tablet_id(tablet.tablet_id());
@@ -2311,7 +2316,7 @@ Status CloudMetaMgr::get_delete_bitmap_update_lock(const CloudTablet& tablet, in
                << ",lock_id:" << lock_id;
     GetDeleteBitmapUpdateLockRequest req;
     GetDeleteBitmapUpdateLockResponse res;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_table_id(tablet.table_id());
     req.set_lock_id(lock_id);
     req.set_initiator(initiator);
@@ -2388,7 +2393,7 @@ void CloudMetaMgr::remove_delete_bitmap_update_lock(int64_t table_id, int64_t lo
               << ",lock_id:" << lock_id << ",initiator:" << initiator << ",tablet_id:" << tablet_id;
     RemoveDeleteBitmapUpdateLockRequest req;
     RemoveDeleteBitmapUpdateLockResponse res;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_table_id(table_id);
     req.set_tablet_id(tablet_id);
     req.set_lock_id(lock_id);
@@ -2675,7 +2680,7 @@ Status CloudMetaMgr::create_empty_rowset_for_hole(CloudTablet* tablet, int64_t v
 Status CloudMetaMgr::list_snapshot(std::vector<SnapshotInfoPB>& snapshots) {
     ListSnapshotRequest req;
     ListSnapshotResponse res;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_include_aborted(true);
     RETURN_IF_ERROR(retry_rpc(MetaServiceRPC::LIST_SNAPSHOTS, req, &res,
                               &MetaService_Stub::list_snapshot,
@@ -2694,7 +2699,7 @@ Status CloudMetaMgr::get_snapshot_properties(SnapshotSwitchStatus& switch_status
                                              int64_t& snapshot_interval_seconds) {
     GetInstanceRequest req;
     GetInstanceResponse res;
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     RETURN_IF_ERROR(retry_rpc(MetaServiceRPC::GET_INSTANCE, req, &res,
                               &MetaService_Stub::get_instance,
                               {
@@ -2724,7 +2729,7 @@ Status CloudMetaMgr::update_packed_file_info(const std::string& packed_file_path
     cloud::UpdatePackedFileInfoResponse resp;
 
     // Set required fields
-    req.set_cloud_unique_id(config::cloud_unique_id);
+    req.set_cloud_unique_id(config::cloud_unique_id.get());
     req.set_packed_file_path(packed_file_path);
     *req.mutable_packed_file_info() = packed_file_info;
 
@@ -2743,7 +2748,7 @@ Status CloudMetaMgr::get_cluster_status(
         std::string* my_cluster_id) {
     GetClusterStatusRequest req;
     GetClusterStatusResponse resp;
-    req.add_cloud_unique_ids(config::cloud_unique_id);
+    req.add_cloud_unique_ids(config::cloud_unique_id.get());
 
     Status s = retry_rpc(MetaServiceRPC::GET_CLUSTER_STATUS, req, &resp,
                          &MetaService_Stub::get_cluster_status,

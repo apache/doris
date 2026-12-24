@@ -647,16 +647,11 @@ TEST_F(AnnOmpThreadBudgetTest, ConfigurationRejectsInvalidReservations) {
     EXPECT_FALSE(field.valmutable);
     const auto& validate = config::RegisterConfValidator::_s_field_validator->at(
             "ann_index_build_threads_per_task");
-    // The test feeds the validator values it rejects, which only a direct write gets into the
-    // field; test::set_config() would refuse them.
-    test::expect_config_change(config::ann_index_build_threads_per_task);
-    for (int value : {-2, 0}) {
-        config::ann_index_build_threads_per_task = value;
-        EXPECT_FALSE(validate()) << value;
+    for (int32_t value : {-2, 0}) {
+        EXPECT_FALSE(validate(&value)) << value;
     }
-    for (int value : {-1, 1, 4}) {
-        config::ann_index_build_threads_per_task = value;
-        EXPECT_TRUE(validate()) << value;
+    for (int32_t value : {-1, 1, 4}) {
+        EXPECT_TRUE(validate(&value)) << value;
     }
 }
 

@@ -320,7 +320,7 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
                               .build(&_obj_storage_file_system_thread_pool));
     // Give every race slot an S3 thread; a smaller pool queues S3 legs behind each other.
     const int peer_race_s3_max_threads =
-            std::max(config::max_peer_race_s3_thread_num, config::max_concurrent_peer_races);
+            std::max(config::max_peer_race_s3_thread_num, config::max_concurrent_peer_races.load());
     LOG(INFO) << "PeerRaceS3ThreadPool max_threads=" << peer_race_s3_max_threads
               << ", max_peer_race_s3_thread_num=" << config::max_peer_race_s3_thread_num
               << ", max_concurrent_peer_races=" << config::max_concurrent_peer_races;
@@ -350,7 +350,7 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     if (config::is_cloud_mode()) {
         io::PartialBlockWritebackOptions options {
                 .block_size = cast_set<size_t>(config::file_cache_each_block_size),
-                .worker_count = cast_set<size_t>(config::hole_fill_workers_per_be),
+                .worker_count = cast_set<size_t>(config::hole_fill_workers_per_be.load()),
                 .remote_read_thread_count = config::hole_fill_remote_read_threads_per_be,
                 .merge_delay_ms = config::hole_fill_merge_delay_ms,
                 .max_pending_bytes = cast_set<size_t>(config::hole_fill_max_pending_bytes_per_be),
@@ -413,7 +413,7 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     _write_cooldown_meta_executors = std::make_unique<WriteCooldownMetaExecutors>();
 
     _spill_file_mgr = new SpillFileManager(spill_store_paths);
-    _kerberos_ticket_mgr = new kerberos::KerberosTicketMgr(config::kerberos_ccache_path);
+    _kerberos_ticket_mgr = new kerberos::KerberosTicketMgr(config::kerberos_ccache_path.get());
     _hdfs_mgr = new io::HdfsMgr();
     _backend_client_cache->init_metrics("backend");
     _frontend_client_cache->init_metrics("frontend");
@@ -573,7 +573,7 @@ void ExecEnv::init_file_cache_factory(std::vector<doris::CachePath>& cache_paths
                 "The config file_cache_each_block_size {} must less than or equal to config "
                 "s3_write_buffer_size {} and config::s3_write_buffer_size % "
                 "config::file_cache_each_block_size must be zero",
-                config::file_cache_each_block_size, config::s3_write_buffer_size);
+                config::file_cache_each_block_size, config::s3_write_buffer_size.load());
         exit(-1);
     }
     Status rest = doris::parse_conf_cache_paths(doris::config::file_cache_path, cache_paths);

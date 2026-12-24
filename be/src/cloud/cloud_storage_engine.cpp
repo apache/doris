@@ -829,7 +829,8 @@ std::vector<CloudTabletSPtr> CloudStorageEngine::_generate_cloud_compaction_task
         // We need to reserve at least one thread for cumulative compaction,
         // because base compactions may take too long to complete, which may
         // leads to "too many rowsets" error.
-        int base_n = std::min(config::max_base_compaction_task_num_per_disk, thread_per_disk - 1) -
+        int base_n = std::min(config::max_base_compaction_task_num_per_disk.load(),
+                              thread_per_disk - 1) -
                      num_base;
         n = std::min(base_n, n);
     }
