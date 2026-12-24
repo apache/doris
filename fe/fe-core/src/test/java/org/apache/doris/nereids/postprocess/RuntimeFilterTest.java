@@ -1389,6 +1389,30 @@ public class RuntimeFilterTest extends SSBTestBase {
     }
 
     @Test
+    public void testDecoupledRuntimeFilterWithProjectedSource() {
+        boolean oldDecoupled = connectContext.getSessionVariable().enableDecoupledRuntimeFilter;
+        long oldMinRows = connectContext.getSessionVariable().minDecoupledRfTargetRows;
+        connectContext.getSessionVariable().enableDecoupledRuntimeFilter = true;
+        connectContext.getSessionVariable().minDecoupledRfTargetRows = 0;
+        try {
+            String sql = "select * from (select %s as p from lineorder "
+                    + "join [broadcast] customer on lo_custkey = c_custkey where c_region = 'ASIA') t "
+                    + "join [broadcast] supplier on p = s_suppkey where s_region = 'ASIA'";
+            List<RuntimeFilter> deterministic = getRuntimeFilters(String.format(sql, "c_custkey + 1")).get();
+            Assertions.assertTrue(deterministic.stream().anyMatch(rf -> rf.getExprOrder() == -1
+                    && rf.getTargetSlot().getName().equals("s_suppkey")));
+
+            List<RuntimeFilter> nondeterministic = getRuntimeFilters(String.format(sql,
+                    "cast(rand() * c_custkey as int)")).get();
+            Assertions.assertTrue(nondeterministic.stream().noneMatch(rf -> rf.getExprOrder() == -1),
+                    () -> "Unexpected decoupled filter: " + nondeterministic);
+        } finally {
+            connectContext.getSessionVariable().enableDecoupledRuntimeFilter = oldDecoupled;
+            connectContext.getSessionVariable().minDecoupledRfTargetRows = oldMinRows;
+        }
+    }
+
+    @Test
     public void testDecoupledRuntimeFilter() {
         connectContext.getSessionVariable().enableDecoupledRuntimeFilter = true;
         // join1(c_custkey=s_suppkey) probe=join2(lo_custkey=c_custkey)
