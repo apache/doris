@@ -190,6 +190,10 @@ struct MethodBase<HashMap> : public MethodBaseInner<HashMap> {
     }
 };
 
+// Returns false when the batch buffer exceeds the limit and the caller must serialize by row.
+bool try_batch_serialize_keys(const ColumnRawPtrs& columns, uint32_t rows, StringRef* keys,
+                              Arena& arena, size_t limit);
+
 template <typename TData>
 struct MethodSerialized : public MethodBase<TData> {
     using Base = MethodBase<TData>;
@@ -235,30 +239,11 @@ struct MethodSerialized : public MethodBase<TData> {
         input_arena.clear();
         input_keys.resize(num_rows);
 
-        size_t max_one_row_byte_size = 0;
-        for (const auto& column : key_columns) {
-            max_one_row_byte_size += column->get_max_row_byte_size();
-        }
-        size_t total_bytes = max_one_row_byte_size * num_rows;
-        if (total_bytes > config::pre_serialize_keys_limit_bytes) {
-            // reach mem limit, don't serialize in batch
-            size_t keys_size = key_columns.size();
+        if (!try_batch_serialize_keys(key_columns, num_rows, input_keys.data(), input_arena,
+                                      config::pre_serialize_keys_limit_bytes)) {
             for (size_t i = 0; i < num_rows; ++i) {
-                input_keys[i] =
-                        serialize_keys_to_pool_contiguous(i, keys_size, key_columns, input_arena);
-            }
-        } else {
-            auto* serialized_key_buffer =
-                    reinterpret_cast<uint8_t*>(input_arena.alloc(total_bytes));
-
-            for (size_t i = 0; i < num_rows; ++i) {
-                input_keys[i].data =
-                        reinterpret_cast<char*>(serialized_key_buffer + i * max_one_row_byte_size);
-                input_keys[i].size = 0;
-            }
-
-            for (const auto& column : key_columns) {
-                column->serialize(input_keys.data(), num_rows);
+                input_keys[i] = serialize_keys_to_pool_contiguous(i, key_columns.size(),
+                                                                  key_columns, input_arena);
             }
         }
         Base::keys = input_keys.data();
