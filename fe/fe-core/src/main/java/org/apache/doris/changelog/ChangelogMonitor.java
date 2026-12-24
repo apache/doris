@@ -38,6 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -55,7 +56,8 @@ public class ChangelogMonitor extends MasterDaemon {
         List<ChangelogMonitorSnapshot.StreamHealth> collect(Env env, LongSupplier wallClockMs,
                 LongSupplier nanoClock, StreamPendingAgeTracker tracker,
                 Map<Long, ChangelogMonitorSnapshot.StreamHealth> previousByStreamId,
-                Consumer<ChangelogMonitorSnapshot.StreamHealth> onStreamSampled);
+                Consumer<ChangelogMonitorSnapshot.StreamHealth> onStreamSampled,
+                BooleanSupplier cancelled);
     }
 
     private final Env env;
@@ -207,10 +209,14 @@ public class ChangelogMonitor extends MasterDaemon {
         }
         List<ChangelogMonitorSnapshot.StreamHealth> pendingPublish = new ArrayList<>(STREAM_PUBLISH_BATCH_SIZE);
         long[] lastPublishNanos = {nanoClock.getAsLong()};
+        BooleanSupplier cancelled = () -> current != state || !isActive();
         try {
             List<ChangelogMonitorSnapshot.StreamHealth> streamHealths = streamCollector.collect(
                     env, wallClockMs, nanoClock, current.pendingAgeTracker, priorHealths,
                     sampled -> {
+                        if (cancelled.getAsBoolean()) {
+                            return;
+                        }
                         pendingPublish.add(sampled);
                         long now = nanoClock.getAsLong();
                         if (pendingPublish.size() >= STREAM_PUBLISH_BATCH_SIZE
@@ -219,9 +225,12 @@ public class ChangelogMonitor extends MasterDaemon {
                             pendingPublish.clear();
                             lastPublishNanos[0] = now;
                         }
-                    });
+                    }, cancelled);
+            if (cancelled.getAsBoolean()) {
+                return;
+            }
             synchronized (current.publishLock) {
-                if (current != state) {
+                if (current != state || !isActive()) {
                     return;
                 }
                 ChangelogMonitorSnapshot next = new ChangelogMonitorSnapshot(
@@ -230,6 +239,9 @@ public class ChangelogMonitor extends MasterDaemon {
                 current.snapshot = next;
             }
         } catch (RuntimeException e) {
+            if (cancelled.getAsBoolean()) {
+                return;
+            }
             LOG.warn("Failed to collect OLAP stream monitoring health; preserving prior stream snapshot", e);
             handleStreamFailure(current);
         }
@@ -313,7 +325,8 @@ public class ChangelogMonitor extends MasterDaemon {
         boolean streamFailed = false;
         try {
             streamHealths = streamCollector.collect(
-                    env, wallClockMs, nanoClock, current.pendingAgeTracker, current.lastStreamHealths, null);
+                    env, wallClockMs, nanoClock, current.pendingAgeTracker, current.lastStreamHealths,
+                    null, () -> current != state || !isActive());
         } catch (RuntimeException e) {
             LOG.warn("Failed to collect OLAP stream monitoring health; preserving prior stream snapshot", e);
             streamFailed = true;

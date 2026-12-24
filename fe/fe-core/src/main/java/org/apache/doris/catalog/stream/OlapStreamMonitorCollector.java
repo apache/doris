@@ -52,6 +52,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -102,7 +103,14 @@ public final class OlapStreamMonitorCollector {
             StreamPendingAgeTracker tracker, Map<Long, StreamHealth> previousByStreamId,
             Consumer<StreamHealth> onStreamSampled) {
         return collect(env, wallClockMs, nanoClock, tracker, previousByStreamId,
-                CloudTableStreamReadStateHelper::getReadStates, onStreamSampled);
+                CloudTableStreamReadStateHelper::getReadStates, onStreamSampled, () -> false);
+    }
+
+    public static List<StreamHealth> collectIncremental(Env env, LongSupplier wallClockMs, LongSupplier nanoClock,
+            StreamPendingAgeTracker tracker, Map<Long, StreamHealth> previousByStreamId,
+            Consumer<StreamHealth> onStreamSampled, BooleanSupplier cancelled) {
+        return collect(env, wallClockMs, nanoClock, tracker, previousByStreamId,
+                CloudTableStreamReadStateHelper::getReadStates, onStreamSampled, cancelled);
     }
 
     public static List<StreamHealth> collect(Env env, long sampleTimeMs, StreamPendingAgeTracker tracker,
@@ -121,6 +129,17 @@ public final class OlapStreamMonitorCollector {
     public static List<StreamHealth> collect(Env env, LongSupplier wallClockMs, LongSupplier nanoClock,
             StreamPendingAgeTracker tracker, Map<Long, StreamHealth> previousByStreamId,
             CloudStateFetcher cloudFetcher, Consumer<StreamHealth> onStreamSampled) {
+        return collect(env, wallClockMs, nanoClock, tracker, previousByStreamId,
+                cloudFetcher, onStreamSampled, () -> false);
+    }
+
+    public static List<StreamHealth> collect(Env env, LongSupplier wallClockMs, LongSupplier nanoClock,
+            StreamPendingAgeTracker tracker, Map<Long, StreamHealth> previousByStreamId,
+            CloudStateFetcher cloudFetcher, Consumer<StreamHealth> onStreamSampled, BooleanSupplier cancelled) {
+        BooleanSupplier isCancelled = cancelled != null ? cancelled : () -> false;
+        if (isCancelled.getAsBoolean()) {
+            return List.of();
+        }
         TableStreamManager manager = env.getTableStreamManager();
         if (manager == null) {
             return List.of();
@@ -132,11 +151,13 @@ public final class OlapStreamMonitorCollector {
         }
         StreamPendingAgeTracker.Round ageRound = tracker.beginRound();
         List<StreamHealth> results = Config.isCloudMode()
-                ? collectCloud(env, dbStreamMap, wallClockMs, nanoClock, ageRound, previousByStreamId,
-                        cloudFetcher, onStreamSampled)
+                ? collectCloud(env, dbStreamMap, wallClockMs, nanoClock, tracker, ageRound, previousByStreamId,
+                        cloudFetcher, onStreamSampled, isCancelled)
                 : collectLocal(env, dbStreamMap, wallClockMs, nanoClock, ageRound, previousByStreamId,
-                        onStreamSampled);
-        ageRound.commit();
+                        onStreamSampled, isCancelled);
+        if (!isCancelled.getAsBoolean()) {
+            ageRound.commit();
+        }
         return results;
     }
 
@@ -217,9 +238,13 @@ public final class OlapStreamMonitorCollector {
 
     private static List<StreamHealth> collectLocal(Env env, Map<Long, Set<Long>> dbStreamMap,
             LongSupplier wallClockMs, LongSupplier nanoClock, StreamPendingAgeTracker.Round ageRound,
-            Map<Long, StreamHealth> previousByStreamId, Consumer<StreamHealth> onStreamSampled) {
+            Map<Long, StreamHealth> previousByStreamId, Consumer<StreamHealth> onStreamSampled,
+            BooleanSupplier cancelled) {
         List<StreamHealth> results = new ArrayList<>();
         for (Map.Entry<Long, Set<Long>> entry : dbStreamMap.entrySet()) {
+            if (cancelled.getAsBoolean()) {
+                return results;
+            }
             Optional<Database> dbOpt = env.getInternalCatalog().getDb(entry.getKey());
             if (dbOpt.isEmpty()) {
                 continue;
@@ -227,6 +252,9 @@ public final class OlapStreamMonitorCollector {
             Database db = dbOpt.get();
             String dbName = db.getFullName();
             for (Long tableId : entry.getValue()) {
+                if (cancelled.getAsBoolean()) {
+                    return results;
+                }
                 Optional<Table> tableOpt = db.getTable(tableId);
                 if (tableOpt.isEmpty() || !(tableOpt.get() instanceof OlapTableStream stream)) {
                     continue;
@@ -343,13 +371,16 @@ public final class OlapStreamMonitorCollector {
     }
 
     private static List<StreamHealth> collectCloud(Env env, Map<Long, Set<Long>> dbStreamMap,
-            LongSupplier wallClockMs, LongSupplier nanoClock, StreamPendingAgeTracker.Round ageRound,
-            Map<Long, StreamHealth> previousByStreamId, CloudStateFetcher cloudFetcher,
-            Consumer<StreamHealth> onStreamSampled) {
+            LongSupplier wallClockMs, LongSupplier nanoClock, StreamPendingAgeTracker tracker,
+            StreamPendingAgeTracker.Round ageRound, Map<Long, StreamHealth> previousByStreamId,
+            CloudStateFetcher cloudFetcher, Consumer<StreamHealth> onStreamSampled, BooleanSupplier cancelled) {
         List<StreamHealth> results = new ArrayList<>();
         Map<Cloud.TableStreamIdentityPB, CloudStreamMetadata> cloudTargets = new LinkedHashMap<>();
 
         for (Map.Entry<Long, Set<Long>> entry : dbStreamMap.entrySet()) {
+            if (cancelled.getAsBoolean()) {
+                return results;
+            }
             Optional<Database> dbOpt = env.getInternalCatalog().getDb(entry.getKey());
             if (dbOpt.isEmpty()) {
                 continue;
@@ -357,6 +388,9 @@ public final class OlapStreamMonitorCollector {
             Database db = dbOpt.get();
             String dbName = db.getFullName();
             for (Long tableId : entry.getValue()) {
+                if (cancelled.getAsBoolean()) {
+                    return results;
+                }
                 Optional<Table> tableOpt = db.getTable(tableId);
                 if (tableOpt.isEmpty() || !(tableOpt.get() instanceof OlapTableStream stream)) {
                     continue;
@@ -424,14 +458,20 @@ public final class OlapStreamMonitorCollector {
             }
         }
 
-        if (cloudTargets.isEmpty()) {
+        if (cloudTargets.isEmpty() || cancelled.getAsBoolean()) {
             return results;
         }
 
         Map<Cloud.TableStreamIdentityPB, CloudFetchResult> fetchedStates =
-                fetchCloudStatesChunked(env, cloudTargets, wallClockMs, nanoClock, cloudFetcher);
+                fetchCloudStatesChunked(env, cloudTargets, tracker, wallClockMs, nanoClock, cloudFetcher, cancelled);
+        if (cancelled.getAsBoolean()) {
+            return results;
+        }
 
         for (Map.Entry<Cloud.TableStreamIdentityPB, CloudStreamMetadata> entry : cloudTargets.entrySet()) {
+            if (cancelled.getAsBoolean()) {
+                return results;
+            }
             CloudStreamMetadata meta = entry.getValue();
             CloudFetchResult fetchResult = fetchedStates.get(entry.getKey());
             if (fetchResult == null || fetchResult.partitionSamples == null) {
@@ -494,9 +534,26 @@ public final class OlapStreamMonitorCollector {
 
     private static Map<Cloud.TableStreamIdentityPB, CloudFetchResult> fetchCloudStatesChunked(
             Env env, Map<Cloud.TableStreamIdentityPB, CloudStreamMetadata> targets,
-            LongSupplier wallClockMs, LongSupplier nanoClock, CloudStateFetcher cloudFetcher) {
+            StreamPendingAgeTracker tracker, LongSupplier wallClockMs, LongSupplier nanoClock,
+            CloudStateFetcher cloudFetcher, BooleanSupplier cancelled) {
         int maxPartitionsPerBatch = Math.max(1, Config.cloud_table_stream_create_partition_batch_size);
-        List<Map<Cloud.TableStreamIdentityPB, Set<Long>>> chunks = buildBoundedChunks(targets, maxPartitionsPerBatch);
+        List<Map.Entry<Cloud.TableStreamIdentityPB, CloudStreamMetadata>> orderedEntries =
+                new ArrayList<>(targets.entrySet());
+        int targetCount = orderedEntries.size();
+        int startOffset = Math.floorMod(tracker.getNextCloudStreamIndex(), targetCount);
+        Map<Cloud.TableStreamIdentityPB, CloudStreamMetadata> rotatedTargets;
+        if (startOffset == 0) {
+            rotatedTargets = targets;
+        } else {
+            rotatedTargets = new LinkedHashMap<>(targetCount * 2);
+            for (int i = 0; i < targetCount; i++) {
+                Map.Entry<Cloud.TableStreamIdentityPB, CloudStreamMetadata> e =
+                        orderedEntries.get((startOffset + i) % targetCount);
+                rotatedTargets.put(e.getKey(), e.getValue());
+            }
+        }
+        List<Map<Cloud.TableStreamIdentityPB, Set<Long>>> chunks =
+                buildBoundedChunks(rotatedTargets, maxPartitionsPerBatch);
 
         long fallbackBudgetNanos = Math.min(TimeUnit.MILLISECONDS.toNanos(MAX_FALLBACK_BUDGET_MS),
                 Math.max(TimeUnit.SECONDS.toNanos(1), ChangelogMonitor.getSnapshotExpireNanos() / 3));
@@ -505,16 +562,44 @@ public final class OlapStreamMonitorCollector {
         long[] fallbackElapsedNanos = {0L};
         Set<Cloud.TableStreamIdentityPB> failedStreams = new HashSet<>();
 
-        Map<Cloud.TableStreamIdentityPB, CloudFetchResult> fetched = new LinkedHashMap<>(targets.size() * 2);
+        Map<Cloud.TableStreamIdentityPB, CloudFetchResult> fetched = new LinkedHashMap<>(targetCount * 2);
+        boolean stoppedEarly = false;
+        Cloud.TableStreamIdentityPB resumeAtStream = null;
         for (Map<Cloud.TableStreamIdentityPB, Set<Long>> chunk : chunks) {
+            if (cancelled.getAsBoolean()) {
+                return fetched;
+            }
             // Skip remaining slices of a wide single stream whose earlier slice already failed.
             if (chunk.size() == 1 && failedStreams.contains(chunk.keySet().iterator().next())) {
                 continue;
             }
             boolean stopRound = fetchCloudChunk(env, chunk, targets, wallClockMs, nanoClock,
-                    fallbackBudgetNanos, fallbackElapsedNanos, failedStreams, cloudFetcher, fetched);
+                    fallbackBudgetNanos, fallbackElapsedNanos, failedStreams, cloudFetcher, fetched, cancelled);
             if (stopRound) {
+                stoppedEarly = true;
+                for (Cloud.TableStreamIdentityPB id : chunk.keySet()) {
+                    if (!fetched.containsKey(id)) {
+                        resumeAtStream = id;
+                        break;
+                    }
+                }
                 break;
+            }
+        }
+        if (!cancelled.getAsBoolean()) {
+            if (stoppedEarly) {
+                int nextOffset = (startOffset + 1) % targetCount;
+                if (resumeAtStream != null) {
+                    for (int i = 0; i < targetCount; i++) {
+                        if (orderedEntries.get(i).getKey().equals(resumeAtStream)) {
+                            nextOffset = (i == startOffset) ? (startOffset + 1) % targetCount : i;
+                            break;
+                        }
+                    }
+                }
+                tracker.setNextCloudStreamIndex(nextOffset);
+            } else {
+                tracker.setNextCloudStreamIndex(0);
             }
         }
         return fetched;
@@ -584,13 +669,17 @@ public final class OlapStreamMonitorCollector {
         }
     }
 
-    /** Returns true when remaining chunks in this round should be aborted (service outage or budget exhausted). */
+    /** Returns true when remaining chunks in this round should be aborted (service outage, budget, or cancellation). */
     private static boolean fetchCloudChunk(Env env, Map<Cloud.TableStreamIdentityPB, Set<Long>> chunk,
             Map<Cloud.TableStreamIdentityPB, CloudStreamMetadata> allTargets,
             LongSupplier wallClockMs, LongSupplier nanoClock,
             long fallbackBudgetNanos, long[] fallbackElapsedNanos,
             Set<Cloud.TableStreamIdentityPB> failedStreams,
-            CloudStateFetcher cloudFetcher, Map<Cloud.TableStreamIdentityPB, CloudFetchResult> output) {
+            CloudStateFetcher cloudFetcher, Map<Cloud.TableStreamIdentityPB, CloudFetchResult> output,
+            BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean()) {
+            return true;
+        }
         try {
             Map<Pair<Long, Long>, Long> preRefTsos = getSafePreRefTsos(env, chunk.keySet());
             long preWallMs = wallClockMs.getAsLong();
@@ -630,6 +719,9 @@ public final class OlapStreamMonitorCollector {
                     chunk.size(), e);
         }
         for (Map.Entry<Cloud.TableStreamIdentityPB, Set<Long>> entry : chunk.entrySet()) {
+            if (cancelled.getAsBoolean()) {
+                return true;
+            }
             if (fallbackElapsedNanos[0] >= fallbackBudgetNanos) {
                 LOG.warn("Cloud Table Stream per-stream fallback budget exhausted; stopping remaining chunks");
                 return true;

@@ -53,6 +53,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
@@ -837,5 +838,124 @@ class OlapStreamMonitorCollectorTest {
                         cutoffTso, true, null, null, endTso, 0L, nowMs, nowNanos, expireNanos, null);
         Assertions.assertEquals(-1.0, noSnapshot.pendingAgeSeconds(), 1e-6);
         Assertions.assertEquals(Reason.NO_BASELINE_OFFSET, noSnapshot.resumeResult().reason());
+    }
+
+    @Test
+    void rotatesCloudStartPositionAfterRateLimitingAndStopsOnCancellation() {
+        String previousCloudId = Config.cloud_unique_id;
+        int previousBatchSize = Config.cloud_table_stream_create_partition_batch_size;
+        try {
+            Config.cloud_unique_id = "cloud_cluster_1";
+            Config.cloud_table_stream_create_partition_batch_size = 1;
+
+            Env env = Mockito.mock(Env.class);
+            InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+            TableStreamManager manager = Mockito.mock(TableStreamManager.class);
+            TSOService tsoService = Mockito.mock(TSOService.class);
+            Database db = Mockito.mock(Database.class);
+            Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+            Mockito.when(env.getTableStreamManager()).thenReturn(manager);
+            Mockito.when(env.getTSOService()).thenReturn(tsoService);
+            Mockito.when(catalog.getDb(1L)).thenReturn(Optional.of(db));
+            Mockito.when(db.getId()).thenReturn(1L);
+            Mockito.when(db.getFullName()).thenReturn("test_db");
+
+            long nowMs = 200_000L;
+            long refTso = TSOTimestamp.composePhysicalTimestamp(nowMs);
+            Mockito.when(tsoService.getStatusSnapshot())
+                    .thenReturn(new TSOService.TSOStatusSnapshot(true, refTso, nowMs, refTso));
+            stubLiveCommittedTsos(tsoService, () -> refTso);
+
+            OlapTable base = Mockito.mock(OlapTable.class);
+            Mockito.when(base.getId()).thenReturn(50L);
+            Mockito.when(base.hasChangelog()).thenReturn(true);
+            Mockito.when(base.hasChangelogTtl()).thenReturn(false);
+            Mockito.when(base.tryReadLock(Mockito.anyLong(), Mockito.any())).thenReturn(true);
+            Partition p1 = Mockito.mock(Partition.class);
+            Mockito.when(p1.getId()).thenReturn(10L);
+            Mockito.when(p1.getName()).thenReturn("p1");
+            Mockito.when(base.getPartitions()).thenReturn(List.of(p1));
+
+            LinkedHashSet<Long> streamIds = new LinkedHashSet<>(List.of(101L, 102L, 103L));
+            Mockito.when(manager.copyDbStreamMap()).thenReturn(Map.of(1L, streamIds));
+            for (long sid : streamIds) {
+                OlapTableStream stream = Mockito.mock(OlapTableStream.class);
+                Mockito.when(stream.getId()).thenReturn(sid);
+                Mockito.when(stream.getName()).thenReturn("s_" + sid);
+                Mockito.when(stream.getBaseTableNullableQuiet()).thenReturn(base);
+                TableStreamBaseTableInfo info = Mockito.mock(TableStreamBaseTableInfo.class);
+                Mockito.when(info.getDbId()).thenReturn(1L);
+                Mockito.when(info.getTableId()).thenReturn(50L);
+                Mockito.when(stream.getBaseTableInfo()).thenReturn(info);
+                Mockito.when(stream.tryReadLock(Mockito.anyLong(), Mockito.any())).thenReturn(true);
+                Mockito.when(db.getTable(sid)).thenReturn(Optional.of(stream));
+            }
+
+            // Two-round test with fixed allowance of 1 RPC per round before MAX_QPS_LIMIT:
+            // Round 1 samples s_101, Round 2 rotates to s_102, Round 3 rotates to s_103.
+            StreamPendingAgeTracker tracker = new StreamPendingAgeTracker();
+            AtomicInteger allowance = new AtomicInteger();
+            OlapStreamMonitorCollector.CloudStateFetcher limitedFetcher = req -> {
+                if (allowance.getAndDecrement() <= 0) {
+                    throw new CloudTableStreamReadStateHelper.MetaServiceStatusException(
+                            Cloud.MetaServiceCode.MAX_QPS_LIMIT, "rate limited");
+                }
+                Cloud.TableStreamIdentityPB id = req.keySet().iterator().next();
+                return Map.of(id, Map.of(10L, Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                        .setPartitionId(10L)
+                        .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                        .setOffsetTso(refTso)
+                        .setEndTso(refTso)
+                        .setVisibleVersion(2)
+                        .build()));
+            };
+
+            allowance.set(1);
+            List<StreamHealth> r1 = OlapStreamMonitorCollector.collect(env, nowMs, tracker, Map.of(), limitedFetcher);
+            Map<Long, StreamHealth> r1Map = new HashMap<>();
+            r1.forEach(h -> r1Map.put(h.streamId(), h));
+            Assertions.assertTrue(r1Map.get(101L).sampledSuccessfully());
+            Assertions.assertFalse(r1Map.get(102L).sampledSuccessfully());
+            Assertions.assertFalse(r1Map.get(103L).sampledSuccessfully());
+
+            allowance.set(1);
+            List<StreamHealth> r2 = OlapStreamMonitorCollector.collect(
+                    env, nowMs + 1000L, tracker, Map.of(), limitedFetcher);
+            Map<Long, StreamHealth> r2Map = new HashMap<>();
+            r2.forEach(h -> r2Map.put(h.streamId(), h));
+            Assertions.assertFalse(r2Map.get(101L).sampledSuccessfully());
+            Assertions.assertTrue(r2Map.get(102L).sampledSuccessfully());
+            Assertions.assertFalse(r2Map.get(103L).sampledSuccessfully());
+
+            allowance.set(1);
+            List<StreamHealth> r3 = OlapStreamMonitorCollector.collect(
+                    env, nowMs + 2000L, tracker, Map.of(), limitedFetcher);
+            Map<Long, StreamHealth> r3Map = new HashMap<>();
+            r3.forEach(h -> r3Map.put(h.streamId(), h));
+            Assertions.assertFalse(r3Map.get(101L).sampledSuccessfully());
+            Assertions.assertFalse(r3Map.get(102L).sampledSuccessfully());
+            Assertions.assertTrue(r3Map.get(103L).sampledSuccessfully());
+
+            // Mid-round cancellation stops before issuing subsequent Cloud RPCs.
+            AtomicBoolean cancelled = new AtomicBoolean(false);
+            AtomicInteger rpcCount = new AtomicInteger(0);
+            OlapStreamMonitorCollector.collect(env, () -> nowMs + 3000L, () -> TimeUnit.MILLISECONDS.toNanos(nowMs),
+                    new StreamPendingAgeTracker(), Map.of(), req -> {
+                        rpcCount.incrementAndGet();
+                        cancelled.set(true);
+                        Cloud.TableStreamIdentityPB id = req.keySet().iterator().next();
+                        return Map.of(id, Map.of(10L, Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                                .setPartitionId(10L)
+                                .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                                .setOffsetTso(refTso)
+                                .setEndTso(refTso)
+                                .setVisibleVersion(2)
+                                .build()));
+                    }, null, cancelled::get);
+            Assertions.assertEquals(1, rpcCount.get());
+        } finally {
+            Config.cloud_unique_id = previousCloudId;
+            Config.cloud_table_stream_create_partition_batch_size = previousBatchSize;
+        }
     }
 }

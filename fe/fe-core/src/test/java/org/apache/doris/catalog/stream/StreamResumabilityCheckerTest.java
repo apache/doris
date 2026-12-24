@@ -18,16 +18,22 @@
 package org.apache.doris.catalog.stream;
 
 import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.stream.StreamResumabilityChecker.Reason;
 import org.apache.doris.catalog.stream.StreamResumabilityChecker.Result;
 import org.apache.doris.catalog.stream.StreamResumabilityChecker.Status;
 import org.apache.doris.changelog.ChangelogUtils;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.tso.TSOTimestamp;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+
+import java.util.List;
 
 class StreamResumabilityCheckerTest {
     @Test
@@ -250,5 +256,44 @@ class StreamResumabilityCheckerTest {
         OlapTable dupBase = Mockito.mock(OlapTable.class);
         Mockito.when(spoofedStream.getName()).thenReturn("__doris_ivm_stream_example");
         Assertions.assertFalse(StreamResumabilityChecker.isIvmStream(spoofedStream, dupBase));
+    }
+
+    @Test
+    void resolvesBaseDatabaseByStableIdDuringDatabaseRename() {
+        long mvId = 8801L;
+        long baseDbId = 42L;
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(catalog.getName()).thenReturn("internal");
+
+        Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mvDb.getCatalog()).thenReturn(catalog);
+        MTMV ivmMv = Mockito.mock(MTMV.class);
+        Mockito.when(ivmMv.isIvm()).thenReturn(true);
+        Mockito.when(mvDb.getTableNullable(mvId)).thenReturn(ivmMv);
+
+        Database baseDb = Mockito.mock(Database.class);
+        Mockito.when(baseDb.getCatalog()).thenReturn(catalog);
+        Mockito.when(baseDb.getFullName()).thenReturn("base_db");
+        Mockito.when(catalog.getDbNullable(baseDbId)).thenReturn(baseDb);
+
+        // Simulate concurrent InternalCatalog.renameDatabase(): baseTable.getDatabase() returns null
+        // while the catalog map still resolves the database by its immutable ID.
+        OlapTable baseTable = Mockito.mock(OlapTable.class);
+        Mockito.when(baseTable.getName()).thenReturn("base_tbl");
+        Mockito.when(baseTable.getDatabase()).thenReturn(null);
+
+        OlapTableStream ivmStream = Mockito.mock(OlapTableStream.class);
+        String expectedName = IvmUtil.streamName(mvId, List.of("internal", "base_db", "base_tbl"));
+        Mockito.when(ivmStream.getName()).thenReturn(expectedName);
+        Mockito.when(ivmStream.getDatabase()).thenReturn(mvDb);
+        TableStreamBaseTableInfo baseInfo = Mockito.mock(TableStreamBaseTableInfo.class);
+        Mockito.when(baseInfo.getDbId()).thenReturn(baseDbId);
+        Mockito.when(ivmStream.getBaseTableInfo()).thenReturn(baseInfo);
+
+        Assertions.assertTrue(StreamResumabilityChecker.isIvmStream(ivmStream, baseTable));
+
+        // If the base database is also gone by ID, returns false cleanly without NPE.
+        Mockito.when(catalog.getDbNullable(baseDbId)).thenReturn(null);
+        Assertions.assertFalse(StreamResumabilityChecker.isIvmStream(ivmStream, baseTable));
     }
 }

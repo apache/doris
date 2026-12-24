@@ -24,6 +24,7 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.stream.OlapTableStream;
+import org.apache.doris.catalog.stream.StreamResumabilityChecker;
 import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase;
@@ -43,6 +44,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 class ChangelogMonitorTest {
     @Test
@@ -377,7 +379,7 @@ class ChangelogMonitorTest {
         CountDownLatch releaseStream = new CountDownLatch(1);
         CountDownLatch streamFinished = new CountDownLatch(1);
         java.util.concurrent.atomic.AtomicLong clockNanos = new java.util.concurrent.atomic.AtomicLong(0L);
-        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, onSampled) -> {
+        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, onSampled, cancelled) -> {
             streamStarted.countDown();
             ChangelogMonitorSnapshot.StreamHealth earlyHealth = new ChangelogMonitorSnapshot.StreamHealth(
                     "sales", "s_early", 299L, true, 1_000L, 1_000_000_000L, 0.0,
@@ -441,6 +443,75 @@ class ChangelogMonitorTest {
             Assertions.assertEquals(250L, snap3.ivmRefreshes().get(0).values().lastRefreshDurationMs());
         } finally {
             releaseStream.countDown();
+            Config.enable_changelog_monitor = enabled;
+            Config.changelog_monitor_interval_seconds = interval;
+        }
+    }
+
+    @Test
+    void disableOrResetSignalsCancellationToInFlightStreamRound() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getDbs()).thenReturn(List.of());
+
+        CountDownLatch round1Started = new CountDownLatch(1);
+        CountDownLatch releaseRound1 = new CountDownLatch(1);
+        CountDownLatch round1ExitedEarly = new CountDownLatch(1);
+        CountDownLatch round2Finished = new CountDownLatch(1);
+        AtomicInteger roundCounter = new AtomicInteger(0);
+
+        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, onSampled, cancelled) -> {
+            int round = roundCounter.incrementAndGet();
+            if (round == 1) {
+                round1Started.countDown();
+                try {
+                    releaseRound1.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                if (cancelled.getAsBoolean()) {
+                    round1ExitedEarly.countDown();
+                    return List.of();
+                }
+            }
+            ChangelogMonitorSnapshot.StreamHealth health = new ChangelogMonitorSnapshot.StreamHealth(
+                    "db", "s_fresh", 401L, true, wall.getAsLong(), nano.getAsLong(), 0.0,
+                    StreamResumabilityChecker.Result.resumable(), Map.of());
+            round2Finished.countDown();
+            return List.of(health);
+        });
+
+        boolean enabled = Config.enable_changelog_monitor;
+        int interval = Config.changelog_monitor_interval_seconds;
+        try {
+            Config.enable_changelog_monitor = true;
+            Config.changelog_monitor_interval_seconds = 1;
+
+            monitor.sampleAsyncStream(0L, () -> 1_000L, () -> 0L);
+            Assertions.assertTrue(round1Started.await(5, TimeUnit.SECONDS));
+
+            // Disable & reset while round 1 is in flight, then re-enable.
+            Config.enable_changelog_monitor = false;
+            monitor.reset();
+            releaseRound1.countDown();
+            Assertions.assertTrue(round1ExitedEarly.await(5, TimeUnit.SECONDS));
+
+            Config.enable_changelog_monitor = true;
+            monitor.sampleAsyncStream(TimeUnit.SECONDS.toNanos(2), () -> 2_000L,
+                    () -> TimeUnit.SECONDS.toNanos(2));
+            Assertions.assertTrue(round2Finished.await(5, TimeUnit.SECONDS));
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (System.currentTimeMillis() < deadline
+                    && (monitor.getSnapshot() == null || monitor.getSnapshot().findStreamHealth(401L) == null)) {
+                Thread.sleep(20);
+            }
+            Assertions.assertNotNull(monitor.getSnapshot());
+            Assertions.assertNotNull(monitor.getSnapshot().findStreamHealth(401L));
+        } finally {
+            releaseRound1.countDown();
             Config.enable_changelog_monitor = enabled;
             Config.changelog_monitor_interval_seconds = interval;
         }

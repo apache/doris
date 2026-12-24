@@ -28,6 +28,8 @@ import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.tso.TSOTimestamp;
 
+import java.util.List;
+
 /**
  * Shared checkpoint resumability rules for OLAP table streams, used by both the scan rewrite path
  * and stream monitoring / consumption diagnostics.
@@ -148,7 +150,20 @@ public final class StreamResumabilityChecker {
         if (!(candidate instanceof MTMV mv) || !mv.isIvm()) {
             return false;
         }
-        return streamName.equals(IvmUtil.streamName(mvId, baseTable.getFullQualifiers()));
+        // Resolve the base database by its stable ID first so a concurrent renameDatabase() cannot
+        // cause baseTable.getDatabase() to return null and throw NPE from getFullQualifiers().
+        DatabaseIf<?> baseDb = null;
+        if (stream.getBaseTableInfo() != null && internalDb.getCatalog() != null) {
+            baseDb = internalDb.getCatalog().getDbNullable(stream.getBaseTableInfo().getDbId());
+        }
+        if (baseDb == null) {
+            baseDb = baseTable.getDatabase();
+        }
+        if (baseDb == null || baseDb.getCatalog() == null || baseTable.getName() == null) {
+            return false;
+        }
+        List<String> qualifiers = List.of(baseDb.getCatalog().getName(), baseDb.getFullName(), baseTable.getName());
+        return streamName.equals(IvmUtil.streamName(mvId, qualifiers));
     }
 
     /**

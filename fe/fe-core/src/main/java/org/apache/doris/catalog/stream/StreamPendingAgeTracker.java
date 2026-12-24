@@ -45,6 +45,8 @@ public final class StreamPendingAgeTracker {
 
     // Outer key: streamId, inner key: partitionId.
     private Map<Long, Map<Long, PendingAnchor>> anchorsByStream = new HashMap<>();
+    // Starting stream index for the next Cloud chunked fetch round after rate-limit / budget truncation.
+    private int nextCloudStreamIndex;
 
     /** Begin building the next round's active anchor map; dropped streams/partitions are naturally GC'd. */
     public Round beginRound() {
@@ -57,6 +59,15 @@ public final class StreamPendingAgeTracker {
 
     public void clear() {
         anchorsByStream = new HashMap<>();
+        nextCloudStreamIndex = 0;
+    }
+
+    public int getNextCloudStreamIndex() {
+        return nextCloudStreamIndex;
+    }
+
+    public void setNextCloudStreamIndex(int nextCloudStreamIndex) {
+        this.nextCloudStreamIndex = Math.max(0, nextCloudStreamIndex);
     }
 
     /** Drop caught-up observations after a round-level failure while retaining already-lagging anchors. */
