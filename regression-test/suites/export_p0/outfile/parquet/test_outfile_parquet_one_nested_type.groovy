@@ -231,7 +231,7 @@ suite("test_outfile_parquet_one_nested_type", "p0") {
         def nestedFile = parquetFile(outfile_url)
         qt_select_load5 "SELECT * FROM ${nestedFile} ORDER BY user_id"
 
-        // Compare file-local lambda filters with the source table, including a match after NULLs.
+        // Compare file scan lambda filters with the source table, including a match after NULLs.
         ["array_contains(array_map(e -> e.i_info, ss_info), 2)",
          "array_contains(array_map(e -> e.s_info, ss_info), 'doris-nereids-5')"].each { predicate ->
             check_sqls_result_equal(
@@ -242,21 +242,25 @@ suite("test_outfile_parquet_one_nested_type", "p0") {
     }
 
     // Both rows share a Parquet batch. Selecting id=1 first would hide the length error at id=0.
-    create_table(export_table_name, "id INT, a ARRAY<INT>, b ARRAY<INT>, c ARRAY<INT>")
+    create_table(export_table_name,
+        "id INT, a ARRAY<INT>, b ARRAY<INT>, c ARRAY<INT>, items ARRAY<STRUCT<i_info:INT, s_info:STRING>>")
     sql """INSERT INTO ${export_table_name} VALUES
-           (0, 'first', 0, [1], [2, 3], [2]),
-           (1, 'second', 1, [3], [2], [2])"""
+           (0, 'first', 0, [1], [2, 3], [2], [{1, 'one'}]),
+           (1, 'second', 1, [3], [2], [2], [{3, 'three'}])"""
     def arraysFile = parquetFile(outfile_to_S3())
-    def scanArrays = { rhs ->
-        """SELECT /*+ SET_VAR(enable_file_scanner_v2=true) */ id FROM ${arraysFile}
-           WHERE array_contains(array_map((x, y) -> x > y, a, ${rhs}), TRUE) AND id = 1
-           ORDER BY id"""
+    // The field access keeps the lambda in Scanner even if id can be filtered in the file.
+    ["x > y, a", "x.i_info > y, items"].each { bodyAndInput ->
+        def scanArrays = { rhs ->
+            """SELECT /*+ SET_VAR(enable_file_scanner_v2=true) */ id FROM ${arraysFile}
+               WHERE array_contains(array_map((x, y) -> ${bodyAndInput}, ${rhs}), TRUE) AND id = 1
+               ORDER BY id"""
+        }
+        test {
+            sql scanArrays("b")
+            exception "in array map function, the input column size are not equal completely"
+        }
+        check_sqls_result_equal(scanArrays("c"), "SELECT id FROM ${export_table_name} WHERE id = 1 ORDER BY id")
     }
-    test {
-        sql scanArrays("b")
-        exception "in array map function, the input column size are not equal completely"
-    }
-    check_sqls_result_equal(scanArrays("c"), "SELECT id FROM ${export_table_name} WHERE id = 1 ORDER BY id")
 
     // 6. test NOT NULL ARRAY_STRUCT
     try {

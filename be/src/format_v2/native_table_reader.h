@@ -77,6 +77,8 @@ struct TableFilter {
     VExprContextSPtr conjunct;
     std::vector<GlobalIndex> global_indices;
     bool metadata_pruning_safe = true;
+    // Retain the inputs for materialization, but evaluate the predicate only in Scanner.
+    bool scanner_only = false;
 };
 
 struct ScanTask {

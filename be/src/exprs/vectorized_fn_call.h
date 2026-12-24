@@ -55,7 +55,11 @@ public:
             : VExpr(tag, other),
               _function(other._function),
               _expr_name(other._expr_name),
-              _function_name(other._function_name) {}
+              _function_name(other._function_name) {
+        // FRAGMENT_LOCAL freezes this result before scanners clone the tree. Re-evaluating
+        // the call could give the file reader and Scanner different predicate bounds.
+        _constant_col = other._constant_col;
+    }
 
     Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
                                size_t count, ColumnPtr& result_column) const override;

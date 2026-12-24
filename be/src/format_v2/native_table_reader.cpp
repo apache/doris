@@ -700,7 +700,12 @@ bool contains_runtime_filter(const VExprContextSPtrs& conjuncts) {
     });
 }
 
-void collect_global_indices(const VExprSPtr& expr, std::set<GlobalIndex>* global_indices) {
+struct PredicateInputs {
+    std::set<GlobalIndex> global_indices;
+    bool has_lambda = false;
+};
+
+void collect_predicate_inputs(const VExprSPtr& expr, PredicateInputs* inputs) {
     if (expr == nullptr) {
         return;
     }
@@ -708,37 +713,19 @@ void collect_global_indices(const VExprSPtr& expr, std::set<GlobalIndex>* global
         // RuntimeFilterExpr wraps a real predicate expression but its own thrift node can still
         // look like SLOT_REF. Collect indices from the wrapped predicate; do not cast the wrapper
         // itself to VSlotRef.
-        collect_global_indices(expr->get_impl(), global_indices);
+        collect_predicate_inputs(expr->get_impl(), inputs);
         return;
     }
     if (expr->is_slot_ref()) {
         const auto* slot_ref = assert_cast<const VSlotRef*>(expr.get());
         DORIS_CHECK(slot_ref->column_id() >= 0);
-        global_indices->insert(GlobalIndex(cast_set<size_t>(slot_ref->column_id())));
+        inputs->global_indices.insert(GlobalIndex(cast_set<size_t>(slot_ref->column_id())));
+    } else if (expr->node_type() == TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR) {
+        inputs->has_lambda = true;
     }
     for (const auto& child : expr->children()) {
-        collect_global_indices(child, global_indices);
+        collect_predicate_inputs(child, inputs);
     }
-}
-
-Status build_table_filters_from_conjunct(const VExprContextSPtr& conjunct, RuntimeState* state,
-                                         std::vector<TableFilter>* table_filters) {
-    if (conjunct == nullptr) {
-        return Status::OK();
-    }
-    std::set<GlobalIndex> global_indices;
-    collect_global_indices(conjunct->root(), &global_indices);
-    if (!global_indices.empty()) {
-        TableFilter table_filter;
-        VExprSPtr filter_root;
-        RETURN_IF_ERROR(clone_table_expr_tree(conjunct->root(), &filter_root));
-        table_filter.conjunct = VExprContext::create_shared(std::move(filter_root));
-        for (const auto global_index : global_indices) {
-            table_filter.global_indices.push_back(global_index);
-        }
-        table_filters->push_back(std::move(table_filter));
-    }
-    return Status::OK();
 }
 
 Status parse_deletion_vector(const char* buf, size_t buffer_size, DeleteFileDesc::Format format,
@@ -1173,6 +1160,7 @@ Status NativeTableReader::_build_table_filters_from_conjuncts() {
     _table_filters.clear();
     _constant_pruning_safe_filter_count = 0;
     bool in_safe_prefix = true;
+    bool has_lambda = false;
     for (const auto& conjunct : _conjuncts) {
         DORIS_CHECK(conjunct != nullptr);
         DORIS_CHECK(conjunct->root() != nullptr);
@@ -1185,17 +1173,28 @@ Status NativeTableReader::_build_table_filters_from_conjuncts() {
         if (in_safe_prefix && !_is_safe_to_pre_execute(conjunct)) {
             in_safe_prefix = false;
         }
-        const size_t first_new_filter = _table_filters.size();
-        RETURN_IF_ERROR(
-                build_table_filters_from_conjunct(conjunct, _runtime_state, &_table_filters));
-        for (size_t filter_idx = first_new_filter; filter_idx < _table_filters.size();
-             ++filter_idx) {
-            // Preserve the original conjunct-order fence even when the unsafe expression itself
-            // had no slot and therefore produced no TableFilter entry.
-            _table_filters[filter_idx].metadata_pruning_safe = in_safe_prefix;
+        PredicateInputs inputs;
+        collect_predicate_inputs(conjunct->root(), &inputs);
+        has_lambda |= inputs.has_lambda;
+        if (inputs.global_indices.empty()) {
+            continue;
         }
+        VExprSPtr filter_root;
+        RETURN_IF_ERROR(clone_table_expr_tree(conjunct->root(), &filter_root));
+        auto& filter = _table_filters.emplace_back();
+        filter.conjunct = VExprContext::create_shared(std::move(filter_root));
+        filter.global_indices.assign(inputs.global_indices.begin(), inputs.global_indices.end());
+        filter.metadata_pruning_safe = in_safe_prefix;
         if (in_safe_prefix) {
             _constant_pruning_safe_filter_count = _table_filters.size();
+        }
+    }
+    // An independent file predicate (including a dictionary filter) could remove rows
+    // before array_map checks input lengths. Keep the entire batch for Scanner even when
+    // the lambda itself has no slots or cannot be localized to the file schema.
+    if (has_lambda) {
+        for (auto& filter : _table_filters) {
+            filter.scanner_only = true;
         }
     }
     return Status::OK();
@@ -1945,8 +1944,9 @@ Status TableReaderRuntime::_evaluate_partition_prune_conjuncts(const VExprContex
         if (!_is_safe_to_pre_execute(conjunct)) {
             break;
         }
-        std::set<GlobalIndex> global_indices;
-        collect_global_indices(conjunct->root(), &global_indices);
+        PredicateInputs inputs;
+        collect_predicate_inputs(conjunct->root(), &inputs);
+        const auto& global_indices = inputs.global_indices;
         if (global_indices.empty()) {
             continue;
         }

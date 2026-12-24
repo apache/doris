@@ -3109,6 +3109,9 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
     std::vector<bool> localized_table_filters(table_filters.size(), false);
     for (size_t table_filter_idx = 0; table_filter_idx < table_filters.size(); ++table_filter_idx) {
         const auto& table_filter = table_filters[table_filter_idx];
+        if (table_filter.scanner_only) {
+            continue;
+        }
         if (table_filter.conjunct != nullptr && table_filter.conjunct->root() != nullptr) {
             const auto root = table_filter.conjunct->root();
             const auto impl = root->get_impl();
