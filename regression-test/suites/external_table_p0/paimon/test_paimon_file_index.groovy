@@ -25,6 +25,13 @@ suite("test_paimon_file_index", "p0,external") {
 
     spark_paimon_multi """
         CREATE DATABASE IF NOT EXISTS paimon.file_index_db;
+        DROP TABLE IF EXISTS paimon.file_index_db.idx_zero;
+        CREATE TABLE paimon.file_index_db.idx_zero (d DOUBLE, payload INT)
+            USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet',
+                'file-index.bloom-filter.columns'='d', 'file-index.in-manifest-threshold'='0 B');
+        INSERT INTO paimon.file_index_db.idx_zero
+            SELECT /*+ COALESCE(1) */ CAST(d AS DOUBLE), payload
+            FROM VALUES ('-1.0', 1), ('-0.0', 2), ('1.0', 3) AS t(d, payload);
         DROP TABLE IF EXISTS paimon.file_index_db.idx_bitmap;
         CREATE TABLE paimon.file_index_db.idx_bitmap (id INT, payload INT)
             USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet', 'deletion-vectors.enabled'='true',
@@ -100,12 +107,19 @@ suite("test_paimon_file_index", "p0,external") {
     qt_unindexed "SELECT payload FROM idx_bitmap WHERE payload >= 30 ORDER BY payload"
     qt_or "SELECT payload FROM idx_bitmap WHERE id = 5 OR payload = 30 ORDER BY payload"
 
+    qt_zero "SELECT payload FROM idx_zero WHERE d = 0.0"
+    qt_zero_in "SELECT payload FROM idx_zero WHERE d IN (0.0, 0.5) ORDER BY payload"
+
     // Only the read option changes. The files and the deletion vector stay the same.
     spark_paimon_multi """
+        ALTER TABLE paimon.file_index_db.idx_zero SET TBLPROPERTIES ('file-index.read.enabled'='false');
         ALTER TABLE paimon.file_index_db.idx_bitmap SET TBLPROPERTIES ('file-index.read.enabled'='false');
         ALTER TABLE paimon.file_index_db.idx_range SET TBLPROPERTIES ('file-index.read.enabled'='false');
         ALTER TABLE paimon.file_index_db.idx_bloom SET TBLPROPERTIES ('file-index.read.enabled'='false');
     """
+    sql "REFRESH TABLE idx_zero"
+    qt_zero_disabled "SELECT payload FROM idx_zero WHERE d = 0.0"
+    qt_zero_in_disabled "SELECT payload FROM idx_zero WHERE d IN (0.0, 0.5) ORDER BY payload"
     sql "REFRESH TABLE idx_bitmap"
     explain {
         sql "SELECT payload FROM idx_bitmap WHERE id = 5"

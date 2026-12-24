@@ -131,6 +131,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -187,23 +188,6 @@ public class PaimonScanPlanProviderTest {
                     Collections.singletonList(predicates.equal(1, 5)));
             Assertions.assertFalse(added.canSkip(split, file));
 
-            // Fail only the optional schema lookup while the sidecar is still readable.
-            org.apache.paimon.fs.Path schemaPath = table.schemaManager().toSchemaPath(file.schemaId());
-            String schemaJson = table.fileIO().readFileUtf8(schemaPath);
-            table.fileIO().delete(schemaPath, false);
-            try {
-                PaimonFileIndexPruner missingSchema = new PaimonFileIndexPruner(evolved,
-                        Collections.singletonList(predicates.equal(0, 5)));
-                Assertions.assertTrue(missingSchema.registerNativeFile(file));
-                Assertions.assertFalse(missingSchema.canSkip(split, file));
-                Map<String, String> metrics = new HashMap<>();
-                missingSchema.appendMetrics(metrics);
-                Assertions.assertEquals("1", metrics.get("file_index_read_failures"));
-                Assertions.assertEquals("1", metrics.get("native_files_after_file_index"));
-            } finally {
-                table.fileIO().overwriteFileUtf8(schemaPath, schemaJson);
-            }
-
             org.apache.paimon.fs.Path sidecar = table.store().pathFactory().createDataFilePathFactory(
                     split.partition(), split.bucket()).toAlignedPath(file.extraFiles().get(0), file);
             try (java.io.OutputStream stream = table.fileIO().newOutputStream(sidecar, true)) {
@@ -222,23 +206,8 @@ public class PaimonScanPlanProviderTest {
     public void standaloneIndexProfileTracksNativeFiles(@TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
-            catalog.createDatabase("db", false);
-            Identifier id = Identifier.create("db", "indexed");
-            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
-                    .option("bucket", "-1").option("file.format", "parquet").option("write-only", "true")
-                    .option("file-index.bitmap.columns", "id")
-                    .option("file-index.in-manifest-threshold", "0 B").build(), false);
-            Table table = catalog.getTable(id);
-            for (int middle : new int[] {3, 5}) {
-                BatchWriteBuilder builder = table.newBatchWriteBuilder();
-                try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
-                    write.write(GenericRow.of(1));
-                    write.write(GenericRow.of(middle));
-                    write.write(GenericRow.of(9));
-                    commit.commit(write.prepareCommit());
-                }
-            }
-            Map<String, String> enabled = planIndexedScan(table, 1);
+            Table table = createIndexedFiles(catalog);
+            Map<String, String> enabled = planIndexedScan(table, 1, null);
             Assertions.assertEquals("2", enabled.get("file_index_evaluated_files"));
             Assertions.assertEquals("1", enabled.get("file_index_skipped_files"));
             Assertions.assertEquals("0", enabled.get("file_index_read_failures"));
@@ -246,16 +215,100 @@ public class PaimonScanPlanProviderTest {
             Assertions.assertTrue(Long.parseLong(enabled.get("file_index_evaluation_us")) >= 0);
 
             Map<String, String> disabled = planIndexedScan(
-                    table.copy(Collections.singletonMap("file-index.read.enabled", "false")), 2);
+                    table.copy(Collections.singletonMap("file-index.read.enabled", "false")), 2, null);
             Assertions.assertTrue(disabled.keySet().stream().noneMatch(key -> key.contains("file_index")));
         }
     }
 
-    private static Map<String, String> planIndexedScan(Table table, int expectedRanges) {
+    @Test
+    public void optionalIndexAuthenticationFailureKeepsFilesButPropagatesCancellation(@TempDir Path warehouse)
+            throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            Table table = createIndexedFiles(catalog);
+            // Table load and SDK planning succeed. Fail before entering the first index callback.
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            context.failAuthOnInvocation = 3;
+            context.authFailure = new RuntimeException(new javax.security.auth.login.LoginException("renewal"));
+            Map<String, String> failed = planIndexedScan(table, 2, context);
+            Assertions.assertEquals("1", failed.get("file_index_read_failures"));
+            Assertions.assertEquals("0", failed.get("file_index_evaluated_files"));
+            Assertions.assertEquals(3, context.authCount);
+
+            RecordingConnectorContext cancelled = new RecordingConnectorContext();
+            cancelled.failAuthOnInvocation = 3;
+            CancellationException cancellation = new CancellationException();
+            cancelled.authFailure = new RuntimeException(new IOException(cancellation));
+            Assertions.assertSame(cancellation, Assertions.assertThrows(CancellationException.class,
+                    () -> planIndexedScan(table, 2, cancelled)));
+        }
+    }
+
+    @Test
+    public void failedIndexSchemaIsRetriedOnlyOnTheNextScan(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            Table table = createIndexedFiles(catalog);
+            Identifier id = Identifier.create("db", table.name());
+            // Both files use the same historical schema. Restore it between probes to detect a retry.
+            catalog.alterTable(id, SchemaChange.addColumn("extra", DataTypes.INT()), false);
+            FileStoreTable evolved = (FileStoreTable) catalog.getTable(id);
+            List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+            DataSplit first = (DataSplit) splits.get(0);
+            DataSplit last = (DataSplit) splits.get(splits.size() - 1);
+            DataFileMeta file = first.dataFiles().get(0);
+            DataFileMeta other = last.dataFiles().get(last.dataFiles().size() - 1);
+            Assertions.assertNotEquals(file.fileName(), other.fileName());
+            PredicateBuilder predicates = new PredicateBuilder(evolved.rowType());
+            PaimonFileIndexPruner missing = new PaimonFileIndexPruner(evolved,
+                    Collections.singletonList(predicates.equal(0, 4)));
+            org.apache.paimon.fs.Path schema = evolved.schemaManager().toSchemaPath(file.schemaId());
+            String json = table.fileIO().readFileUtf8(schema);
+            table.fileIO().delete(schema, false);
+            try {
+                Assertions.assertTrue(missing.registerNativeFile(file));
+                Assertions.assertFalse(missing.canSkip(first, file));
+            } finally {
+                table.fileIO().overwriteFileUtf8(schema, json);
+            }
+            Assertions.assertFalse(missing.registerNativeFile(other));
+            Map<String, String> metrics = new HashMap<>();
+            missing.appendMetrics(metrics);
+            Assertions.assertEquals("1", metrics.get("file_index_read_failures"));
+            Assertions.assertEquals("2", metrics.get("native_files_after_file_index"));
+            PaimonFileIndexPruner fresh = new PaimonFileIndexPruner(evolved,
+                    Collections.singletonList(predicates.equal(0, 4)));
+            Assertions.assertTrue(fresh.registerNativeFile(other));
+            Assertions.assertTrue(fresh.canSkip(last, other));
+        }
+    }
+
+    private static Table createIndexedFiles(Catalog catalog) throws Exception {
+        catalog.createDatabase("db", false);
+        Identifier id = Identifier.create("db", "indexed");
+        catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                .option("bucket", "-1").option("file.format", "parquet").option("write-only", "true")
+                .option("file-index.bitmap.columns", "id")
+                .option("file-index.in-manifest-threshold", "0 B").build(), false);
+        Table table = catalog.getTable(id);
+        for (int middle : new int[] {3, 5}) {
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(1));
+                write.write(GenericRow.of(middle));
+                write.write(GenericRow.of(9));
+                commit.commit(write.prepareCommit());
+            }
+        }
+        return table;
+    }
+
+    private static Map<String, String> planIndexedScan(Table table, int expectedRanges,
+            RecordingConnectorContext context) {
         RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
         ops.table = table;
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+                PaimonCatalogProperties.of(Collections.emptyMap()), ops, context);
         ConnectorSession session = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
         PaimonTableHandle handle = new PaimonTableHandle("db", table.name(),
                 Collections.emptyList(), Collections.emptyList());

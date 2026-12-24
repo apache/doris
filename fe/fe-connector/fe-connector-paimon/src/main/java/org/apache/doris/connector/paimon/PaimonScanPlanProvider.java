@@ -64,6 +64,7 @@ import org.apache.doris.thrift.schema.external.TStructField;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.CoreOptions;
@@ -140,6 +141,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import javax.security.auth.login.LoginException;
 
 /**
  * Scan plan provider for Paimon tables.
@@ -1292,12 +1294,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     List<RawFile> rawFiles = optRawFiles.get();
                     for (int i = 0; i < rawFiles.size(); i++) {
                         // convertToRawFiles preserves dataFiles order. Keep i unchanged for the DV below.
-                        if (pruner != null) {
-                            DataFileMeta meta = dataSplit.dataFiles().get(i);
-                            if (pruner.registerNativeFile(meta)
-                                    && withSchemaHistoryAuthentication(() -> pruner.canSkip(dataSplit, meta))) {
-                                continue;
-                            }
+                        if (pruner != null && canSkipByFileIndex(pruner, dataSplit, dataSplit.dataFiles().get(i))) {
+                            continue;
                         }
                         RawFile file = rawFiles.get(i);
                         long nativeCoarseSize = coarseSplitSizeForRawFile(file.path(), defaultFileFormat,
@@ -1747,6 +1745,25 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 memoKey, () -> new ConcurrentHashMap<>());
         return history.computeIfAbsent(new PaimonTableResolutionKey(handle, effectiveScanOptions(handle)),
                 ignored -> lookup.get());
+    }
+
+    private boolean canSkipByFileIndex(PaimonFileIndexPruner pruner, DataSplit split, DataFileMeta file) {
+        if (!pruner.registerNativeFile(file)) {
+            return false;
+        }
+        try {
+            return withSchemaHistoryAuthentication(() -> pruner.canSkip(split, file));
+        } catch (RuntimeException e) {
+            PaimonFileIndexPruner.propagateCancellation(e);
+            if (ExceptionUtils.indexOfType(e, IOException.class) < 0
+                    && ExceptionUtils.indexOfType(e, LoginException.class) < 0) {
+                throw e;
+            }
+            // Credential renewal can fail before the optional index callback starts.
+            pruner.disableIndexRead();
+            LOG.debug("Cannot authenticate Paimon index reads for this scan", e);
+            return false;
+        }
     }
 
     private <T> T withSchemaHistoryAuthentication(Supplier<T> action) {

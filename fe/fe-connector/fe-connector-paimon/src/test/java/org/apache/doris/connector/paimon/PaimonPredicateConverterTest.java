@@ -71,6 +71,28 @@ public class PaimonPredicateConverterTest {
     }
 
     @Test
+    public void signedZeroEqualityRemainsResidualWithoutLosingSafeConjuncts() {
+        RowType rowType = RowType.builder().field("d", DataTypes.DOUBLE()).build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+        ConnectorColumnRef d = new ConnectorColumnRef("d", ConnectorType.of("DOUBLE"));
+        ConnectorComparison nonzero = new ConnectorComparison(
+                ConnectorComparison.Operator.EQ, d, ConnectorLiteral.ofDouble(1.0));
+        for (double value : new double[] {0.0, -0.0}) {
+            ConnectorLiteral zero = ConnectorLiteral.ofDouble(value);
+            ConnectorComparison eq = new ConnectorComparison(ConnectorComparison.Operator.EQ, d, zero);
+            Assertions.assertTrue(converter.convert(eq).isEmpty());
+            Assertions.assertTrue(converter.convert(new ConnectorComparison(
+                    ConnectorComparison.Operator.EQ_FOR_NULL, d, zero)).isEmpty());
+            Assertions.assertTrue(converter.convert(new ConnectorIn(
+                    d, Arrays.asList(ConnectorLiteral.ofDouble(1.0), zero), false)).isEmpty());
+            Assertions.assertTrue(converter.convert(new ConnectorOr(Arrays.asList(nonzero, eq))).isEmpty());
+            Predicate safe = single(converter.convert(new ConnectorAnd(Arrays.asList(nonzero, eq))));
+            Assertions.assertTrue(safe.test(GenericRow.of(1.0)));
+            Assertions.assertFalse(safe.test(GenericRow.of(0.0)));
+        }
+    }
+
+    @Test
     public void ntzPushedWithUtcSemantics() {
         RowType rowType = RowType.builder().field("ts", DataTypes.TIMESTAMP()).build();
         LocalDateTime literal = LocalDateTime.of(2021, 3, 14, 1, 59, 26);

@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.io.DataFileMeta;
@@ -35,6 +36,8 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 
 /** Per-scan evaluation of standalone Paimon indexes before native file splitting. */
@@ -44,6 +47,8 @@ final class PaimonFileIndexPruner {
     private final FileStoreTable table;
     private final List<Predicate> predicates;
     private final Map<Long, SchemaFilter> filters = new HashMap<>();
+    private final Set<Long> failedSchemas = new HashSet<>();
+    private boolean indexReadDisabled;
     private int nativeFiles;
     private int evaluated;
     private int skipped;
@@ -58,8 +63,26 @@ final class PaimonFileIndexPruner {
     /** Count the file once before sub-splitting and return whether it needs an authenticated index read. */
     boolean registerNativeFile(DataFileMeta file) {
         nativeFiles++;
-        return file.embeddedIndex() == null && file.extraFiles().stream()
-                .anyMatch(name -> name.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX));
+        return !indexReadDisabled && file.embeddedIndex() == null && !failedSchemas.contains(file.schemaId())
+                && file.extraFiles().stream().anyMatch(name -> name.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX));
+    }
+
+    void disableIndexRead() {
+        indexReadDisabled = true;
+        failures++;
+    }
+
+    static void propagateCancellation(Exception failure) {
+        CancellationException cancelled = ExceptionUtils.throwableOfType(failure, CancellationException.class);
+        if (cancelled != null) {
+            throw cancelled;
+        }
+        if (ExceptionUtils.indexOfType(failure, InterruptedException.class) >= 0) {
+            Thread.currentThread().interrupt();
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            throw new CancellationException("Paimon index read interrupted");
+        }
     }
 
     boolean canSkip(DataSplit split, DataFileMeta file) {
@@ -67,6 +90,8 @@ final class PaimonFileIndexPruner {
         try {
             filter = filters.computeIfAbsent(file.schemaId(), this::mapFilter);
         } catch (RuntimeException e) {
+            propagateCancellation(e);
+            failedSchemas.add(file.schemaId());
             // This additional schema read is only needed for pruning, not for the native scan.
             failures++;
             LOG.debug("Cannot load Paimon schema {} for file index {}", file.schemaId(), file.fileName(), e);
@@ -88,6 +113,7 @@ final class PaimonFileIndexPruner {
                 return true;
             }
         } catch (IOException | RuntimeException e) {
+            propagateCancellation(e);
             // Paimon 2.1 wraps index header/decoder failures in RuntimeException. The native
             // reader can still scan the data file and apply the full predicate without the index.
             failures++;

@@ -177,6 +177,11 @@ public class PaimonPredicateConverter {
         switch (cmp.getOperator()) {
             case EQ:
             case EQ_FOR_NULL:
+                // Bloom indexes hash the IEEE bits. Doris equality matches both signs of zero,
+                // so a single probe cannot rule out the file. Keep the comparison as a residual.
+                if (isDoubleZero(value)) {
+                    return null;
+                }
                 // Against a NON-null literal, `col <=> v` and `col = v` have identical result sets:
                 // <=> yields false (never unknown) when col is null, and Paimon's Equal likewise never
                 // matches nulls. Translating this to IS NULL - as the port from fe-core did - is not a
@@ -196,6 +201,10 @@ public class PaimonPredicateConverter {
             default:
                 return null;
         }
+    }
+
+    private static boolean isDoubleZero(Object value) {
+        return value instanceof Double && (Double) value == 0.0d;
     }
 
     private Predicate convertIn(ConnectorIn in) {
@@ -218,7 +227,7 @@ public class PaimonPredicateConverter {
                 return null;
             }
             Object v = convertLiteralValue((ConnectorLiteral) item, dataType);
-            if (v == null) {
+            if (v == null || (!in.isNegated() && isDoubleZero(v))) {
                 return null;
             }
             values.add(v);

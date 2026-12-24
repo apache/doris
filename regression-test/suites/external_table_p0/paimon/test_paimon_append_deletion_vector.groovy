@@ -28,6 +28,13 @@ suite("test_paimon_append_deletion_vector", "p0,external") {
         DROP TABLE IF EXISTS paimon.append_dv_db.dv_parquet;
         DROP TABLE IF EXISTS paimon.append_dv_db.dv_orc;
         DROP TABLE IF EXISTS paimon.append_dv_db.no_dv;
+        DROP TABLE IF EXISTS paimon.append_dv_db.dv_groups;
+        CREATE TABLE paimon.append_dv_db.dv_groups (id BIGINT)
+            USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet',
+                'parquet.block.size'='65536', 'deletion-vectors.enabled'='true');
+        INSERT INTO paimon.append_dv_db.dv_groups
+            SELECT /*+ COALESCE(1) */ id FROM range(262144);
+        DELETE FROM paimon.append_dv_db.dv_groups WHERE id = 262142;
         CREATE TABLE paimon.append_dv_db.dv_parquet (id INT, payload INT)
             USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet',
                 'deletion-vectors.enabled'='true', 'deletion-vectors.bitmap64'='false');
@@ -98,9 +105,18 @@ suite("test_paimon_append_deletion_vector", "p0,external") {
         contains "pushdown agg=COUNT (4)"
     }
     qt_parquet_rows "SELECT id, payload FROM dv_parquet ORDER BY id"
-    // Split the file with deleted rows. Each range must use file-relative DV positions.
-    qt_parquet_split """SELECT /*+ SET_VAR(file_split_size=256, file_split_size_on_fe=0) */ id, payload
-                        FROM dv_parquet ORDER BY id"""
+    // One file with 64 KiB row groups. The deleted position is in the last group.
+    def splitQuery = """SELECT /*+ SET_VAR(file_split_size=131072, file_split_size_on_fe=0) */ id
+                        FROM dv_groups WHERE id >= 262140 ORDER BY id"""
+    explain {
+        verbose true
+        sql splitQuery
+        check { plan ->
+            def counts = plan.findAll(/deleteSplitNum=(\d+)/) { match, count -> count.toInteger() }
+            return counts.sum(0) > 1
+        }
+    }
+    qt_parquet_split splitQuery
     qt_parquet_count "SELECT count(*) FROM dv_parquet"
     qt_parquet_nullable "SELECT count(payload) FROM dv_parquet"
     qt_parquet_mixed "SELECT count(*), min(id) FROM dv_parquet"
