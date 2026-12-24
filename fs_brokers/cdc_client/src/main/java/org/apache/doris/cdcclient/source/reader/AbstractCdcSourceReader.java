@@ -97,7 +97,15 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
 
     protected Class<?> resolveSplitKeyClass(
             TableId tableId, Column splitColumn, JobBaseConfig jobConfig) {
-        String key = tableId.identifier() + "." + splitColumn.name();
+        // The class depends only on the column type. Each probe opens a connection, so jobs with
+        // thousands of tables must not probe every table.
+        String key =
+                String.join(
+                        ":",
+                        splitColumn.typeName(),
+                        String.valueOf(splitColumn.nativeType()),
+                        String.valueOf(splitColumn.length()),
+                        String.valueOf(splitColumn.scale()));
         return splitKeyClassCache.computeIfAbsent(
                 key, k -> probeSplitKeyClass(tableId, splitColumn, jobConfig));
     }
