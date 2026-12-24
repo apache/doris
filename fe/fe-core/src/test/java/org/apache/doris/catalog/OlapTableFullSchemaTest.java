@@ -148,7 +148,9 @@ public class OlapTableFullSchemaTest {
 
         HashDistributionInfo rebuiltPartition = (HashDistributionInfo) partition.getDistributionInfo();
         Assertions.assertEquals(1, rebuiltPartition.getDistributionColumns().size());
+        Assertions.assertEquals(Column.IVM_ROW_ID_COL, rebuiltPartition.getDistributionColumns().get(0).getName());
         Assertions.assertEquals(10, rebuiltPartition.getDistributionColumns().get(0).getUniqueId());
+        Assertions.assertTrue(rebuiltDefault.sameDistributionColumns(rebuiltPartition));
     }
 
     private static OlapTable createTable() {

@@ -16,6 +16,9 @@
 // under the License.
 
 suite("test_ivm_random_distribution_schema_change") {
+    sql """SET enable_materialized_view_rewrite = false"""
+    sql """SET enable_dml_materialized_view_rewrite = false"""
+
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_rand_sc_det_mv"""
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_rand_sc_agg_mv"""
     sql """DROP TABLE IF EXISTS ivm_rand_sc_src"""
@@ -73,10 +76,16 @@ suite("test_ivm_random_distribution_schema_change") {
     assertEquals("FINISHED", getAlterColumnFinalState("ivm_rand_sc_det_mv"))
 
     // Inverted index on RANDOM-distributed detail IVM (exercises updateBaseIndexSchema / rebuildDistributionInfo).
-    sql """
-        CREATE INDEX idx_inv ON ivm_rand_sc_det_mv (grp) USING INVERTED
-    """
-    assertEquals("FINISHED", getAlterColumnFinalState("ivm_rand_sc_det_mv"))
+    // Enable enable_add_index_for_new_data for this statement so cloud mode also takes the light path.
+    try {
+        sql """SET enable_add_index_for_new_data = true"""
+        sql """
+            CREATE INDEX idx_inv ON ivm_rand_sc_det_mv (grp) USING INVERTED
+        """
+        assertEquals("FINISHED", getAlterColumnFinalState("ivm_rand_sc_det_mv"))
+    } finally {
+        sql """SET enable_add_index_for_new_data = false"""
+    }
 
     // Heavy schema change: modify bloom_filter_columns on RANDOM-distributed aggregate IVM.
     sql """
@@ -94,6 +103,26 @@ suite("test_ivm_random_distribution_schema_change") {
 
     sql """REFRESH MATERIALIZED VIEW ivm_rand_sc_agg_mv INCREMENTAL"""
     waitingMTMVTaskFinishedByMvName("ivm_rand_sc_agg_mv")
+
+    def detTasks = sql_return_maparray """
+        SELECT Status, IvmRefreshMethod
+        FROM tasks('type' = 'mv')
+        WHERE MvDatabaseName = '${context.dbName}' AND MvName = 'ivm_rand_sc_det_mv'
+        ORDER BY CreateTime DESC LIMIT 1
+    """
+    assertEquals(1, detTasks.size())
+    assertEquals("SUCCESS", detTasks[0].Status)
+    assertEquals("INCREMENTAL", detTasks[0].IvmRefreshMethod)
+
+    def aggTasks = sql_return_maparray """
+        SELECT Status, IvmRefreshMethod
+        FROM tasks('type' = 'mv')
+        WHERE MvDatabaseName = '${context.dbName}' AND MvName = 'ivm_rand_sc_agg_mv'
+        ORDER BY CreateTime DESC LIMIT 1
+    """
+    assertEquals(1, aggTasks.size())
+    assertEquals("SUCCESS", aggTasks[0].Status)
+    assertEquals("INCREMENTAL", aggTasks[0].IvmRefreshMethod)
 
     def detInfos = sql_return_maparray """
         SELECT State, RefreshState, SyncWithBaseTables
@@ -123,6 +152,7 @@ suite("test_ivm_random_distribution_schema_change") {
     order_qt_mv_agg """SELECT grp, cnt, sv FROM ivm_rand_sc_agg_mv"""
 
     sql """SET enable_materialized_view_rewrite = true"""
+    mv_rewrite_success("SELECT grp, COUNT(*), SUM(v) FROM ivm_rand_sc_src GROUP BY grp", "ivm_rand_sc_agg_mv")
     order_qt_rewrite_detail """SELECT id, grp, txt, v FROM ivm_rand_sc_src"""
     order_qt_rewrite_agg """SELECT grp, COUNT(*), SUM(v) FROM ivm_rand_sc_src GROUP BY grp"""
 }
