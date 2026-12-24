@@ -38,6 +38,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/vcolumn_ref.h"
 #include "exprs/vexpr_context.h"
@@ -736,6 +737,42 @@ static const ColumnInt32& get_int_array_values(const ColumnPtr& result) {
     const auto& result_array = assert_cast<const ColumnArray&>(*result);
     const auto& nullable_values = assert_cast<const ColumnNullable&>(*result_array.get_data_ptr());
     return assert_cast<const ColumnInt32&>(nullable_values.get_nested_column());
+}
+
+TEST(ArrayMapFunctionTest, DeepClonePreservesStructLambdaArgument) {
+    auto item_type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {std::make_shared<DataTypeInt32>(), std::make_shared<DataTypeString>()},
+            Strings {"price", "description"}));
+    auto array_type = std::make_shared<DataTypeArray>(item_type);
+    auto root = VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(array_type, 2));
+    auto lambda = VLambdaFunctionExpr::create_shared(make_lambda_expr_node(item_type, {"e"}));
+    auto ref = VColumnRef::create_shared(make_column_ref_node(0, "e", item_type));
+    lambda->add_child(ref);
+    root->add_child(lambda);
+    root->add_child(VSlotRef::create_shared(0, 0, -1, array_type, "items"));
+    VExprContext context(root);
+    ASSERT_NO_FATAL_FAILURE(open_expr(root, &context));
+
+    VExprSPtr cloned;
+    auto status = root->deep_clone(&cloned);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_EQ(cloned->get_num_children(), 2);
+    EXPECT_TRUE(cloned->data_type()->equals(*array_type));
+    auto* cloned_lambda = dynamic_cast<VLambdaFunctionExpr*>(cloned->get_child(0).get());
+    ASSERT_NE(cloned_lambda, nullptr);
+    EXPECT_NE(cloned_lambda, lambda.get());
+    EXPECT_TRUE(cloned_lambda->has_argument_names());
+    EXPECT_EQ(cloned_lambda->argument_names(), lambda->argument_names());
+    ASSERT_EQ(cloned_lambda->get_num_children(), 1);
+    auto* cloned_ref = dynamic_cast<VColumnRef*>(cloned_lambda->get_child(0).get());
+    ASSERT_NE(cloned_ref, nullptr);
+    EXPECT_NE(cloned_ref, ref.get());
+    EXPECT_TRUE(cloned_ref->data_type()->equals(*item_type));
+    EXPECT_EQ(cloned_ref->get_gap(), ref->get_gap());
+
+    VExprContext cloned_context(cloned);
+    ASSERT_NO_FATAL_FAILURE(open_expr(cloned, &cloned_context));
+    EXPECT_EQ(cloned->expr_name(), root->expr_name());
 }
 
 TEST(ArrayMapFunctionTest, IdentityLambdaSharesNestedInputColumn) {

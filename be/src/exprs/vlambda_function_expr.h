@@ -34,6 +34,12 @@ public:
               _argument_names(node.lambda_argument_names) {}
     ~VLambdaFunctionExpr() override = default;
 
+    Status clone_node(VExprSPtr* cloned_expr) const override {
+        DORIS_CHECK(cloned_expr != nullptr);
+        *cloned_expr = VLambdaFunctionExpr::create_shared(*this);
+        return Status::OK();
+    }
+
     Status prepare(RuntimeState* state, const RowDescriptor& desc, VExprContext* context) override {
         RETURN_IF_ERROR_OR_PREPARED(VExpr::prepare(state, desc, context));
         // Fix _data_type to match the lambda body's actual return type.

@@ -36,6 +36,15 @@ public:
 
     const std::string& expr_name() const override { return _expr_name; }
 
+    Status clone_node(VExprSPtr* cloned_expr) const override {
+        DORIS_CHECK(cloned_expr != nullptr);
+        auto cloned = VLambdaFunctionCallExpr::create_shared(*this);
+        // prepare() binds a new function to the cloned children for this file.
+        cloned->_lambda_function.reset();
+        *cloned_expr = std::move(cloned);
+        return Status::OK();
+    }
+
     Status prepare(RuntimeState* state, const RowDescriptor& desc, VExprContext* context) override {
         RETURN_IF_ERROR_OR_PREPARED(VExpr::prepare(state, desc, context));
 
