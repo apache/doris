@@ -42,6 +42,7 @@ import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -154,6 +155,48 @@ public class PluginDrivenScanNodeCompatibilityTest {
         Assertions.assertTrue(PluginDrivenScanNode.projectsComputeVariant(tuple));
         Assertions.assertTrue(tuple.getSlots().get(0).getType().toThrift()
                 .types.get(1).scalar_type.variant_is_v2);
+    }
+
+    @Test
+    public void deferredVariantUsesTheSameBackendChecksAsTheScanTuple() throws UserException {
+        TableIf table = Mockito.mock(TableIf.class);
+        PlanTranslatorContext context = new PlanTranslatorContext();
+        TupleDescriptor tuple = context.generateTupleDesc();
+        context.createSlotDesc(tuple, SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                new Column("id", Type.INT), Collections.emptyList()));
+        PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
+        Deencapsulation.setField(node, "desc", tuple);
+        Deencapsulation.setField(node, "scanContext",
+                ScanContext.builder().beExecVersion(VARIANT_EXEC_VERSION - 1).build());
+        Backend backend = oldBackend();
+        List<Backend> backends = Collections.singletonList(backend);
+        node.checkVariantBackendCompatibilityForCurrentScan(backends);
+
+        // A late struct can retain its original column metadata after pruning the Variant field.
+        StructType full = new StructType(new StructField("label", Type.STRING),
+                new StructField("payload", new ConnectorComputeVariantType()));
+        StructType pruned = new StructType(new StructField("label", Type.STRING));
+        SlotReference info = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                new Column("info", full), Collections.emptyList());
+        node.setTopnLazyMaterializedFileSlots(Collections.singletonList(
+                info.withNullableAndDataType(true, DataType.fromCatalogType(pruned))));
+        node.checkVariantBackendCompatibilityForCurrentScan(backends);
+
+        // CAST(v AS STRING) runs above the fetch, so it is the type of v that crosses the BE boundary.
+        SlotReference v = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                new Column("v", new ConnectorComputeVariantType()), Collections.emptyList());
+        node.setTopnLazyMaterializedFileSlots(Collections.singletonList(v));
+        UserException version = Assertions.assertThrows(UserException.class,
+                () -> node.checkVariantBackendCompatibilityForCurrentScan(backends));
+        Assertions.assertTrue(version.getMessage().contains("execution version"));
+
+        Deencapsulation.setField(node, "scanContext",
+                ScanContext.builder().beExecVersion(VARIANT_EXEC_VERSION).build());
+        node.checkVariantBackendCompatibilityForCurrentScan(backends);
+        backend.setSmoothUpgradeSrc(true);
+        UserException upgrade = Assertions.assertThrows(UserException.class,
+                () -> node.checkVariantBackendCompatibilityForCurrentScan(backends));
+        Assertions.assertTrue(upgrade.getMessage().contains("smooth upgrade source"));
     }
 
     @Test

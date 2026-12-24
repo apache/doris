@@ -89,6 +89,8 @@ import org.apache.doris.datasource.split.SplitTaskCleanup;
 import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
@@ -230,6 +232,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     // The columns Top-N lazy materialization fetches after this scan; see setTopnLazyMaterializedColumns.
     private List<String> topnLazyMaterializedColumns = Collections.emptyList();
+    // Only file scans need the second phase's projection in their connector column handles.
+    // Search TVFs use a separate connector fetch contract and receive just the names.
+    private List<SlotReference> topnLazyFileSlots;
 
     // COUNT(*) providers can promise metadata-only execution before planning, but TABLESAMPLE and
     // routing decisions may invalidate that promise. Keep these plans synchronous and fence their
@@ -257,15 +262,14 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     @Override
     protected void doInitialize() throws UserException {
-        super.doInitialize();
-        // Pin before projection pruning so every later connector decision uses this scan's snapshot.
-        // The Variant compatibility fence itself runs in finalize, after Nereids prunes scan slots.
+        // initSchemaParams asks the provider for path keys, whose names depend on the scan's schema.
         pinMvccSnapshot();
+        super.doInitialize();
     }
 
     void checkVariantBackendCompatibilityForCurrentScan(Iterable<Backend> backends)
             throws UserException {
-        boolean projectsVariant = projectsComputeVariant(desc);
+        boolean projectsVariant = projectsComputeVariant();
         if (projectsVariant && isTableLevelCountStarPushdown()
                 && conjuncts.isEmpty()) {
             // Only the finalized ranges prove that sampling and batch routing did not turn a
@@ -274,6 +278,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             return;
         }
         checkVariantBackendCompatibility(projectsVariant, backends, scanContext.getBeExecVersion());
+    }
+
+    private boolean projectsComputeVariant() {
+        return projectsComputeVariant(desc) || topnLazyFileSlots != null && topnLazyFileSlots.stream()
+                .anyMatch(slot -> containsComputeVariant(slot.getDataType().toCatalogDataType()));
     }
 
     static boolean projectsComputeVariant(TupleDescriptor tuple) {
@@ -1605,6 +1614,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                     boundColumns.add(slot.getColumn());
                 }
             }
+            if (topnLazyFileSlots != null) {
+                for (SlotReference slot : topnLazyFileSlots) {
+                    boundColumns.add(slot.getOriginalColumn().get());
+                }
+            }
             assertBoundColumnsResolveInPinnedSchema(boundColumns,
                     ((PluginDrivenMvccSnapshot) snapshot.get()).getPinnedSchema(),
                     getTargetTable());
@@ -1746,6 +1760,16 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      */
     public void setTopnLazyMaterializedColumns(List<String> columns) {
         this.topnLazyMaterializedColumns = Collections.unmodifiableList(new ArrayList<>(columns));
+    }
+
+    /**
+     * The row-ID fetch runs on the original scan backend. Its types and field paths therefore participate
+     * in reader admission, even though these slots must stay out of the first-phase tuple.
+     */
+    public void setTopnLazyMaterializedFileSlots(List<Slot> slots) {
+        topnLazyFileSlots = slots.stream().map(SlotReference.class::cast).collect(Collectors.toList());
+        topnLazyMaterializedColumns = topnLazyFileSlots.stream()
+                .map(slot -> slot.getOriginalColumn().get().getName()).collect(Collectors.toList());
     }
 
     /**
@@ -2045,7 +2069,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
         if (variantCompatibilityDeferred) {
             checkVariantBackendCompatibility(
-                    plannedScanDecodesVariant(projectsComputeVariant(desc), countPushdown, ranges),
+                    plannedScanDecodesVariant(projectsComputeVariant(), countPushdown, ranges),
                     backendPolicy.getBackends(), scanContext.getBeExecVersion());
         }
 
@@ -3070,21 +3094,32 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                     .map(Column::getName).collect(Collectors.toSet());
         }
         List<ConnectorColumnHandle> selected = new ArrayList<>();
-        for (org.apache.doris.analysis.SlotDescriptor slot : desc.getSlots()) {
+        for (SlotDescriptor slot : desc.getSlots()) {
             if (slot.getColumn() != null) {
-                String name = slot.getColumn().getName();
-                ConnectorColumnHandle ch = allHandles.get(name);
-                if (ch != null) {
-                    selected.add(withProjectedFieldIds(ch, slot));
-                } else if (requiresPinnedColumnHandle(slot.getColumn(), pinnedNames)) {
-                    throw new UserException("Column '" + name + "' of table "
-                            + getTargetTable().getName() + " resolves in the pinned time-travel schema"
-                            + " but has no connector column handle; refusing to silently drop it"
-                            + " (would crash BE on a schema-evolution field-id mismatch).");
-                }
+                addProjectedColumn(selected, allHandles, pinnedNames, slot.getColumn(), slot.getAllAccessPaths());
+            }
+        }
+        if (topnLazyFileSlots != null) {
+            for (SlotReference slot : topnLazyFileSlots) {
+                addProjectedColumn(selected, allHandles, pinnedNames, slot.getOriginalColumn().get(),
+                        slot.getAllAccessPaths().orElse(Collections.emptyList()));
             }
         }
         return selected;
+    }
+
+    private void addProjectedColumn(List<ConnectorColumnHandle> selected,
+            Map<String, ConnectorColumnHandle> allHandles, Set<String> pinnedNames,
+            Column column, List<ColumnAccessPath> accessPaths) throws UserException {
+        ConnectorColumnHandle handle = allHandles.get(column.getName());
+        if (handle != null) {
+            selected.add(withProjectedFieldIds(handle, column, accessPaths));
+        } else if (requiresPinnedColumnHandle(column, pinnedNames)) {
+            throw new UserException("Column '" + column.getName() + "' of table "
+                    + getTargetTable().getName() + " resolves in the pinned time-travel schema"
+                    + " but has no connector column handle; refusing to silently drop it"
+                    + " (would crash BE on a schema-evolution field-id mismatch).");
+        }
     }
 
     static boolean requiresPinnedColumnHandle(Column column, Set<String> pinnedNames) {
@@ -3093,13 +3128,13 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         return pinnedNames.contains(column.getName()) && !column.isReservedPassthrough();
     }
 
-    static ConnectorColumnHandle withProjectedFieldIds(
-            ConnectorColumnHandle handle, SlotDescriptor slot) {
+    static ConnectorColumnHandle withProjectedFieldIds(ConnectorColumnHandle handle, Column column,
+            List<ColumnAccessPath> accessPaths) {
         Set<Integer> projectedFieldIds = new HashSet<>();
         boolean hasNestedProjection = false;
-        for (ColumnAccessPath accessPath : slot.getAllAccessPaths()) {
+        for (ColumnAccessPath accessPath : accessPaths) {
             hasNestedProjection |= accessPath.getPath().size() > 1;
-            collectProjectedFieldIds(accessPath.getPath(), slot.getColumn(), projectedFieldIds);
+            collectProjectedFieldIds(accessPath.getPath(), column, projectedFieldIds);
         }
         return projectedFieldIds.isEmpty() && !hasNestedProjection
                 ? handle : handle.withProjectedFieldIds(projectedFieldIds);

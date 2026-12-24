@@ -22,6 +22,8 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.datasource.mvcc.MvccUtil;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.processor.post.PlanPostProcessor;
@@ -36,13 +38,17 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.nereids.trees.plans.algebra.Relation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.tablefunction.ExternalFileTableValuedFunction;
+import org.apache.doris.tablefunction.TableValuedFunctionIf;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.BiMap;
@@ -147,20 +153,18 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         Map<Slot, MaterializeSource> materializeMap = new HashMap<>();
         List<Slot> materializedSlots = new ArrayList<>();
         Set<Slot> requiredMaterializedSlots = new HashSet<>();
-        collectProjectExprInputSlots(topN.child(), requiredMaterializedSlots);
+        collectProjectAndScanInputs(topN.child(), requiredMaterializedSlots);
         collectRequiredAliasSources(topN, requiredMaterializedSlots);
 
         /*
-         * requiredMaterializedSlots only records slots consumed by Project/final-projection expressions inside the
-         * TopN subtree. Other mandatory slots, such as TopN order keys or Filter predicates, are rejected by
-         * MaterializeProbeVisitor while tracing each output slot from TopN down to the source relation:
+         * Only dependencies of this TopN and its subtree require early materialization. The global
+         * operative slots also include inputs of expressions already pulled above the TopN.
+         * MaterializeProbeVisitor traces each output slot down to the source relation:
          *
          *   Project(b) -> TopN(order by id) -> Filter(a > 0) -> Scan(id, a, b, c)
          *
          * For id, the probe stops at TopN because id is in TopN.getInputSlots(); for a, it stops at Filter because
          * a is in Filter.getInputSlots(). Both return Optional.empty() and are appended to materializedSlots below.
-         * Therefore an empty requiredMaterializedSlots set does not mean every scan column can be delayed; it only
-         * means no extra Project/final-projection input must be forced materialized by this local safety check.
          *
          * The probe only protects the slots the operators reference directly, so the columns those slots read
          * through identity aliases are protected by collectRequiredAliasSources above.
@@ -292,21 +296,36 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         return requiredOutputSlots;
     }
 
-    private void collectProjectExprInputSlots(Plan plan, Set<Slot> requiredMaterializedSlots) {
+    @VisibleForTesting
+    static void collectProjectAndScanInputs(Plan plan, Set<Slot> requiredMaterializedSlots) {
         if (plan instanceof PhysicalProject) {
             PhysicalProject<?> project = (PhysicalProject<?>) plan;
             for (NamedExpression projectExpr : project.getProjects()) {
-                if (projectExpr instanceof SlotReference) {
-                    continue;
-                }
-                if (projectExpr instanceof Alias && ((Alias) projectExpr).child() instanceof SlotReference) {
-                    SlotReference childSlot = (SlotReference) ((Alias) projectExpr).child();
-                    if (!childSlot.getOriginalColumn().isPresent()) {
-                        requiredMaterializedSlots.addAll(project.getInputSlots());
-                    }
+                if (projectExpr instanceof SlotReference
+                        || projectExpr instanceof Alias && projectExpr.child(0) instanceof SlotReference) {
                     continue;
                 }
                 requiredMaterializedSlots.addAll(projectExpr.getInputSlots());
+            }
+        } else if (plan instanceof PhysicalFileScan
+                && ((PhysicalFileScan) plan).getTable() instanceof PluginDrivenExternalTable) {
+            PhysicalFileScan scan = (PhysicalFileScan) plan;
+            PluginDrivenExternalTable table = (PluginDrivenExternalTable) scan.getTable();
+            if (table.supportsTopNLazyMaterialize()) {
+                Optional<Set<String>> keys = table.getKnownPathPartitionKeys(
+                        MvccUtil.getSnapshotFromContext(table, scan.getTableSnapshot(), scan.getScanParams()));
+                if (keys.isPresent()) {
+                    collectPathSlots(scan, keys.get(), requiredMaterializedSlots);
+                } else {
+                    // A provider that only names keys during scan translation cannot yet prove a safe fetch.
+                    requiredMaterializedSlots.addAll(scan.getOutput());
+                }
+            }
+        } else if (plan instanceof PhysicalTVFRelation) {
+            TableValuedFunctionIf function = ((PhysicalTVFRelation) plan).getFunction().getCatalogFunction();
+            if (function instanceof ExternalFileTableValuedFunction) {
+                List<String> keys = ((ExternalFileTableValuedFunction) function).getPathPartitionKeys();
+                collectPathSlots(plan, new HashSet<>(keys), requiredMaterializedSlots);
             }
         } else if (plan instanceof PhysicalCatalogRelation) {
             PhysicalCatalogRelation relation = (PhysicalCatalogRelation) plan;
@@ -325,15 +344,27 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
                     }
                 }
             }
-            for (Slot slot : plan.getOutput()) {
-                if (slot instanceof SlotReference && !((SlotReference) slot).getOriginalColumn().isPresent()) {
-                    requiredMaterializedSlots.addAll(plan.getOutputSet());
-                    break;
+            if (plan instanceof PhysicalOlapScan) {
+                // A virtual expression is evaluated inside the scan and is absent from its getExpressions().
+                // Keep both its result and its inputs, including references to other virtual columns.
+                for (NamedExpression column : ((PhysicalOlapScan) plan).getVirtualColumns()) {
+                    requiredMaterializedSlots.add(column.toSlot());
+                    requiredMaterializedSlots.addAll(column.getInputSlots());
                 }
             }
         }
         for (Plan child : plan.children()) {
-            collectProjectExprInputSlots(child, requiredMaterializedSlots);
+            collectProjectAndScanInputs(child, requiredMaterializedSlots);
+        }
+    }
+
+    private static void collectPathSlots(Plan scan, Set<String> pathKeys, Set<Slot> requiredMaterializedSlots) {
+        // Different splits can share a file and row ID but supply different partition values.
+        for (Slot slot : scan.getOutput()) {
+            Optional<Column> column = ((SlotReference) slot).getOriginalColumn();
+            if (column.isPresent() && pathKeys.contains(column.get().getName())) {
+                requiredMaterializedSlots.add(slot);
+            }
         }
     }
 
@@ -375,7 +406,7 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
      * </pre>
      *
      * where probing the outer output {@code y} resolves to {@code body}. Project expressions are handled by
-     * {@link #collectProjectExprInputSlots}, which knows that a transparent {@code Alias(Slot)} output may
+     * {@link #collectProjectAndScanInputs}, which knows that a transparent {@code Alias(Slot)} output may
      * still be fetched lazily.
      *
      * <p>A set operation is a boundary: {@link MaterializeProbeVisitor} never reports a lazy source for a
@@ -411,7 +442,7 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
                 }
             }
         } else if (!(plan instanceof PhysicalProject)) {
-            // Project expressions are covered by collectProjectExprInputSlots, which keeps the input of a
+            // Project expressions are covered by collectProjectAndScanInputs, which keeps the input of a
             // transparent Alias(Slot) lazy because that alias output may still be fetched later.
             consumedSlots.addAll(plan.getInputSlots());
         }

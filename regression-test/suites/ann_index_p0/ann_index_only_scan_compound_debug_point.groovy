@@ -123,48 +123,51 @@ suite("ann_index_only_scan_compound_debug_point", "nonConcurrent") {
         GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
     }
 
+    // With three MATCH hits, LIMIT 2 lets ANN prune one. Neither column should be read by the scan.
+    try {
+        GetDebugPoint().enableDebugPointForAllBEs(
+                "segment_iterator._read_columns_by_index", [column_name: "embedding,comment"])
+        qt_lazy_match_ann """
+            select id, comment
+            from ann_index_only_scan_compound_debug_point
+            where comment match_any 'people'
+            order by l2_distance_approximate(embedding, ${v})
+            limit 2;
+        """
+    } finally {
+        GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
+    }
+
     try {
         GetDebugPoint().enableDebugPointForAllBEs(
                 "segment_iterator._read_columns_by_index", [column_name: "comment"])
 
-        sql """
-            select id
+        def matchOnly = """
             from ann_index_only_scan_compound_debug_point
             where comment match_any 'people'
             order by l2_distance_approximate(embedding, ${v})
             limit 5;
         """
-
-        sql """
-            select id
+        def matchWithRange = """
             from ann_index_only_scan_compound_debug_point
             where comment match_any 'people'
-              and l2_distance_approximate(embedding, ${v}) < 200.0
+              and l2_distance_approximate(embedding, ${v}) < 150.0
             order by l2_distance_approximate(embedding, ${v})
             limit 5;
         """
+        sql "select id ${matchOnly}"
+        sql "select id ${matchWithRange}"
 
-        test {
-            sql """
-                select id, comment
-                from ann_index_only_scan_compound_debug_point
-                where comment match_any 'people'
-                order by l2_distance_approximate(embedding, ${v})
-                limit 5;
-            """
-            exception "does not need to read data"
-        }
+        // MATCH uses the inverted index. TopN can fetch the projected comment later by row ID.
+        qt_lazy_match "select id, comment ${matchOnly}"
+        qt_lazy_match_with_range "select id, comment ${matchWithRange}"
 
-        test {
-            sql """
-                select id, comment
-                from ann_index_only_scan_compound_debug_point
-                where comment match_any 'people'
-                  and l2_distance_approximate(embedding, ${v}) < 200.0
-                order by l2_distance_approximate(embedding, ${v})
-                limit 5;
-            """
-            exception "does not need to read data"
+        // Without late fetch the scan must read comment for the output and hit the debug point.
+        for (String query : [matchOnly, matchWithRange]) {
+            test {
+                sql "select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ id, comment ${query}"
+                exception "does not need to read data"
+            }
         }
     } finally {
         GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")

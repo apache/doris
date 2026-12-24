@@ -166,7 +166,7 @@ suite("test_iceberg_file_metadata_columns", "p0,external,iceberg,external_docker
 
         // Compare against an eager scan: file paths depend on the writer, and metadata slots
         // pruned from phase one must still be synthesized during the row-id fetch.
-        for (String projection : ["`_file`", "`_pos`", "`_file`, `_pos`",
+        for (String projection : ["upper(payload)", "`_pos` + 1", "`_file`", "`_pos`", "`_file`, `_pos`",
                                   "id, payload, `_file`, `_pos`"]) {
             String query = "select ${projection} from ${tableName} order by id limit 3"
             sql "set topn_lazy_materialization_threshold = -1"
@@ -177,6 +177,20 @@ suite("test_iceberg_file_metadata_columns", "p0,external,iceberg,external_docker
                 contains "VMaterializeNode"
             }
             assertEquals(eagerRows, sql(query))
+        }
+
+        explain {
+            sql "select id, batch + 1 from ${tableName} order by id limit 3"
+            notContains("VMaterializeNode")
+        }
+        explain {
+            sql "select id, batch + 1, upper(payload) from ${tableName} order by id limit 3"
+            contains("column_descs_lists[[`payload` text NULL]]")
+        }
+        test {
+            sql """select /*+ SET_VAR(force_jni_scanner=true) */ id, `_pos` + 1
+                   from ${tableName} order by id limit 3"""
+            exception "Iceberg metadata columns are only supported by FileScannerV2"
         }
 
     }

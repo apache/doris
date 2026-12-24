@@ -713,6 +713,11 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     @Override
+    public Optional<List<String>> getPathPartitionKeys(ConnectorSession session, ConnectorTableHandle handle) {
+        return Optional.of(((HiveTableHandle) handle).getPartitionKeyNames());
+    }
+
+    @Override
     public Map<String, String> getScanNodeProperties(
             ConnectorSession session,
             ConnectorTableHandle handle,

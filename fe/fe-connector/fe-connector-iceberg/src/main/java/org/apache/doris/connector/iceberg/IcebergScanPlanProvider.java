@@ -424,6 +424,16 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     @Override
+    public Optional<List<String>> getPathPartitionKeys(ConnectorSession session, ConnectorTableHandle handle) {
+        IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
+        if (iceHandle.isSystemTable()) {
+            return Optional.of(Collections.emptyList());
+        }
+        Table table = resolveTable(session, iceHandle);
+        return Optional.of(IcebergPartitionUtils.getIdentityPartitionColumns(table, pinnedSchema(table, iceHandle)));
+    }
+
+    @Override
     public boolean supportsFileCache() {
         // iceberg data files are read by BE's native parquet/orc/avro readers, so the BE file cache applies.
         return true;
