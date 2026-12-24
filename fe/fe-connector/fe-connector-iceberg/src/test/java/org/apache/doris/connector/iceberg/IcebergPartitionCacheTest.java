@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Unit tests for {@link IcebergPartitionCache} (PERF-02). Mirrors {@link IcebergTableCacheTest} but keys by
- * {@code (TableIdentifier, snapshotId, metadataFileLocation)} and stores the raw partition list. Covers within-TTL
+ * {@code (TableIdentifier, snapshotId, metadataVersion)} and stores the raw partition list. Covers within-TTL
  * stability, the {@code ttl <= 0} disable, invalidation, and exception propagation.
  */
 public class IcebergPartitionCacheTest {

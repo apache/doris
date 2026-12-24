@@ -36,7 +36,7 @@ import java.util.function.Supplier;
 
 /**
  * Per-catalog cache of an iceberg table's raw partition list (PERF-02), keyed by {@code (TableIdentifier,
- * snapshotId, metadataFileLocation)}. Restores the partition-info half of the legacy
+ * snapshotId, metadataVersion)}. Restores the partition-info half of the legacy
  * {@code IcebergExternalMetaCache} that the SPI
  * cutover dropped: the analysis-phase PARTITIONS metadata-table scan
  * ({@link IcebergPartitionUtils#loadRawPartitionsUncached}, which the iceberg SDK materializes by reading EVERY
@@ -45,8 +45,8 @@ import java.util.function.Supplier;
  * {@code listPartitions} for {@code selectedPartitionNum}, {@code listPartitionNames} for SHOW PARTITIONS) all
  * funnel through it, so they share a single scan per metadata generation.
  *
- * <p><b>Metadata-generation-keyed.</b> The metadata file identifies both schema/spec evolution and the
- * snapshot history that Iceberg uses to attribute live partition rows to their origin.
+ * <p><b>Metadata-generation-keyed.</b> The table UUID identifies the table across recreation. Its metadata file
+ * identifies schema/spec evolution and the snapshot history used to attribute live partition rows.
  *
  * <p>The cached value is pure metadata and carries no {@code FileIO} or credentials. {@link IcebergConnector}
  * disables sharing for REST catalogs whose authorization depends on the user session.
@@ -64,12 +64,12 @@ final class IcebergPartitionCache {
     static final class Key {
         final TableIdentifier id;
         final long snapshotId;
-        final String metadataFileLocation;
+        final String metadataVersion;
 
-        Key(TableIdentifier id, long snapshotId, String metadataFileLocation) {
+        Key(TableIdentifier id, long snapshotId, String metadataVersion) {
             this.id = id;
             this.snapshotId = snapshotId;
-            this.metadataFileLocation = Objects.requireNonNull(metadataFileLocation, "metadataFileLocation");
+            this.metadataVersion = Objects.requireNonNull(metadataVersion, "metadataVersion");
         }
 
         @Override
@@ -82,13 +82,13 @@ final class IcebergPartitionCache {
             }
             Key that = (Key) o;
             return snapshotId == that.snapshotId
-                    && metadataFileLocation.equals(that.metadataFileLocation)
+                    && metadataVersion.equals(that.metadataVersion)
                     && Objects.equals(id, that.id);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(id, snapshotId, metadataFileLocation);
+            return Objects.hash(id, snapshotId, metadataVersion);
         }
     }
 

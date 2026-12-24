@@ -68,6 +68,7 @@ import org.apache.iceberg.io.SupportsStorageCredentials;
 import org.apache.iceberg.rest.DorisRESTSessionCatalog;
 import org.apache.iceberg.rest.HTTPClient;
 import org.apache.iceberg.rest.RESTCatalog;
+import org.apache.iceberg.rest.RESTCatalogProperties;
 import org.apache.iceberg.rest.RESTSessionCatalog;
 import org.apache.iceberg.rest.RESTUtil;
 import org.apache.iceberg.util.ThreadPools;
@@ -395,9 +396,23 @@ public class IcebergConnector implements Connector {
 
     @Override
     public ConnectorMetadata getMetadata(ConnectorSession session) {
-        return new IcebergConnectorMetadata(newCatalogBackedOps(session), catalogProps, context,
+        IcebergCatalogOps ops = newCatalogBackedOps(session);
+        return new IcebergConnectorMetadata(ops, catalogProps, context,
                 latestSnapshotCache, tableCache, partitionCache, commentCache,
-                mvccPartitionViewCache, listPartitionsViewCache, catalogResourceTracker);
+                mvccPartitionViewCache, listPartitionsViewCache, catalogResourceTracker, !usesLiveSnapshotHistory());
+    }
+
+    private boolean usesLiveSnapshotHistory() {
+        // In REFS mode, the SDK can fill snapshot history with a later live ALL response.
+        // Use the initialized catalog's effective config, which includes server overrides.
+        BaseViewSessionCatalog sessionCatalog = restSessionCatalog;
+        if (sessionCatalog != null) {
+            return "refs".equalsIgnoreCase(
+                    sessionCatalog.properties().get(RESTCatalogProperties.SNAPSHOT_LOADING_MODE));
+        }
+        Catalog catalog = icebergCatalog;
+        return catalog instanceof RESTCatalog && "refs".equalsIgnoreCase(
+                ((RESTCatalog) catalog).properties().get(RESTCatalogProperties.SNAPSHOT_LOADING_MODE));
     }
 
     /**

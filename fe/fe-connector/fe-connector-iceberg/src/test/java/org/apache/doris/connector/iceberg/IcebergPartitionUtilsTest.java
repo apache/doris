@@ -77,7 +77,7 @@ public class IcebergPartitionUtilsTest {
         TableIdentifier id = TableIdentifier.of("db1", "t");
         IcebergPartitionCache cache = new IcebergPartitionCache(3600, 10);
         IcebergPartitionCache.Key key = new IcebergPartitionCache.Key(id, table.currentSnapshot().snapshotId(),
-                IcebergSnapshotTableOperations.publishedMetadata(table).orElseThrow().metadataFileLocation());
+                IcebergSnapshotTableOperations.partitionMetadataVersion(table).orElseThrow());
         cache.getOrLoad(key, () -> Arrays.asList(
                 new IcebergPartitionUtils.IcebergRawPartition("ts_day=100", Collections.singletonList("ts"),
                         Collections.singletonList("100"), Collections.singletonList("day"),

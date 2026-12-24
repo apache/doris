@@ -39,7 +39,6 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.CloseableIterable;
@@ -757,7 +756,7 @@ final class IcebergPartitionUtils {
 
     /**
      * Cache-aware overload (PERF-02): {@code id} + {@code cache} route the PARTITIONS scan through the
-     * per-catalog {@link IcebergPartitionCache} keyed by table, snapshot and published metadata file.
+     * per-catalog {@link IcebergPartitionCache} keyed by table, snapshot and published metadata version.
      */
     static ConnectorMvccPartitionView buildMvccPartitionView(Table table, long pinnedSnapshotId,
             TableIdentifier id, IcebergPartitionCache cache) {
@@ -1011,13 +1010,29 @@ final class IcebergPartitionUtils {
         return allFields.size() == 1;
     }
 
+    static boolean hasRenamedPartitionFields(Table table) {
+        Map<Integer, PartitionSpec> specs = table.specs();
+        if (specs.size() < 2) {
+            return false;
+        }
+        Map<Integer, String> namesByFieldId = new HashMap<>();
+        for (PartitionSpec spec : specs.values()) {
+            for (PartitionField field : spec.fields()) {
+                String previous = namesByFieldId.putIfAbsent(field.fieldId(), field.name());
+                if (previous != null && !previous.equals(field.name())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static List<IcebergRawPartition> loadRawPartitions(TableIdentifier id, Table table, long snapshotId,
             IcebergPartitionCache cache) {
         if (cache != null && cache.isEnabled()) {
-            Optional<TableMetadata> metadata = IcebergSnapshotTableOperations.publishedMetadata(table);
-            if (metadata.isPresent()) {
-                IcebergPartitionCache.Key key = new IcebergPartitionCache.Key(
-                        id, snapshotId, metadata.get().metadataFileLocation());
+            Optional<String> version = IcebergSnapshotTableOperations.partitionMetadataVersion(table);
+            if (version.isPresent()) {
+                IcebergPartitionCache.Key key = new IcebergPartitionCache.Key(id, snapshotId, version.get());
                 return cache.getOrLoad(key, () -> Collections.unmodifiableList(
                         loadRawPartitionsUncached(table, snapshotId)));
             }

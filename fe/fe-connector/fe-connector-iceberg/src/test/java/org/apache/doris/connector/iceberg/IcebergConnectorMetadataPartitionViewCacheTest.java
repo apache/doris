@@ -29,6 +29,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFiles;
@@ -43,6 +44,7 @@ import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
@@ -51,8 +53,10 @@ import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -228,6 +232,67 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertNotEquals(firstVersion, md.getPartitionViewVersion(next, first).orElseThrow());
         Assertions.assertFalse(md.getPartitionViewVersion(null, first).isPresent());
         Assertions.assertEquals(f.s2, f.table.currentSnapshot().snapshotId());
+    }
+
+    @Test
+    public void recreatedHadoopTableDoesNotReusePartitionList(@TempDir Path warehouse) throws IOException {
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "region", Types.StringType.get()));
+        try (HadoopCatalog catalog = new HadoopCatalog(new Configuration(), warehouse.toUri().toString())) {
+            catalog.createNamespace(Namespace.of("db1"));
+            PartitionSpec firstSpec = PartitionSpec.builderFor(schema).identity("id").build();
+            Table first = catalog.createTable(id, schema, firstSpec);
+            first.newAppend().appendFile(dayFile(firstSpec, "s3://b/old.parquet", "id=10")).commit();
+            first.updateSpec().addField("region").commit();
+
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.table = catalog.loadTable(id);
+            TableMetadata firstMetadata = ((BaseTable) ops.table).operations().current();
+            IcebergConnectorMetadata md = metadataWithListCache(ops, listCache());
+            Assertions.assertEquals("10", md.listPartitions(null, handle(), Optional.empty())
+                    .get(0).getPartitionValues().get("id"));
+
+            Assertions.assertTrue(catalog.dropTable(id, false));
+            PartitionSpec secondSpec = PartitionSpec.builderFor(schema).identity("id").identity("region").build();
+            Table second = catalog.createTable(id, schema, secondSpec);
+            second.newAppend().appendFile(dayFile(secondSpec, "s3://b/new.parquet", "id=20/region=west")).commit();
+            second.updateProperties().set("fixture", "recreated").commit();
+            ops.table = catalog.loadTable(id);
+            TableMetadata secondMetadata = ((BaseTable) ops.table).operations().current();
+            Assertions.assertEquals(firstMetadata.metadataFileLocation(), secondMetadata.metadataFileLocation());
+            Assertions.assertNotEquals(firstMetadata.uuid(), secondMetadata.uuid());
+            Assertions.assertEquals("20", md.listPartitions(null, handle(), Optional.empty())
+                    .get(0).getPartitionValues().get("id"));
+        }
+    }
+
+    @Test
+    public void renamedPartitionFieldDoesNotAdvertisePartitionViewVersion() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        PartitionSpec month = PartitionSpec.builderFor(PARTITIONED_SCHEMA).month("ts", "period").build();
+        Table table = catalog.createTable(id, PARTITIONED_SCHEMA, month);
+        table.updateSpec().renameField("period", "old_period").commit();
+        PartitionSpec renamedMonth = table.spec();
+        table.updateSpec().removeField("old_period").addField("period", Expressions.day("ts")).commit();
+        table.newFastAppend()
+                .appendFile(dayFile(month, "s3://b/month.parquet", "period=648"))
+                .appendFile(dayFile(renamedMonth, "s3://b/renamed.parquet", "old_period=648"))
+                .appendFile(dayFile(table.spec(), "s3://b/day.parquet", "period=1971-10-11"))
+                .commit();
+
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = catalog.loadTable(id);
+        IcebergConnectorMetadata md = metadataWithMvccCache(ops, mvccCache());
+        IcebergTableHandle pinned = handle().withSnapshot(table.currentSnapshot().snapshotId(), null,
+                table.schema().schemaId());
+        IcebergStatementScopeTest.ScopeSession scope = new IcebergStatementScopeTest.ScopeSession(
+                1L, "renamed-partition-field", new TestStatementScope());
+        Assertions.assertTrue(md.getPartitionViewVersion(scope, pinned).isEmpty());
+        Assertions.assertFalse(md.getMvccPartitionView(scope, pinned).orElseThrow().getPartitions().isEmpty());
     }
 
     @Test

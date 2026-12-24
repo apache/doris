@@ -155,7 +155,7 @@ final class IcebergCacheSizeEstimator {
 
     static long estimatePartitionKey(Key key) {
         long bytes = add(PARTITION_KEY_SHALLOW_BYTES, estimateTableIdentifier(key.id));
-        bytes = add(bytes, JvmSizeUtils.stringSize(key.metadataFileLocation));
+        bytes = add(bytes, JvmSizeUtils.stringSize(key.metadataVersion));
         return Math.max(bytes, ReflectiveObjectSizeEstimator.estimate(key));
     }
 

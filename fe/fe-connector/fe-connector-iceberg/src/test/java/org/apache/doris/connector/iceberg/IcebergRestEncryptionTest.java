@@ -18,7 +18,9 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.spi.ConnectorContext;
+import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.thrift.TFileFormatType;
@@ -253,6 +255,38 @@ class IcebergRestEncryptionTest {
                 Assertions.assertEquals(2, IcebergPuffinStatistics.read(loaded, loaded.currentSnapshot())
                         .columnNdvs().get(1).ndv());
                 Assertions.assertEquals(0, fixture.allSnapshotRequests.get());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void partitionViewVersionUsesEffectiveRestSnapshotMode(boolean serverRefsOnly) throws Exception {
+        try (InMemoryCatalog storage = new InMemoryCatalog()) {
+            storage.initialize("fixture", Map.of());
+            storage.createNamespace(ID.namespace());
+            Table table = storage.createTable(ID,
+                    new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
+                    PartitionSpec.unpartitioned());
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("s3://fixture/part.parquet")
+                    .withFormat("parquet").withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+            TableMetadata published = ((BaseTable) table).operations().current();
+            try (Fixture fixture = new Fixture(false, published, false,
+                    new RecordingConnectorContext(), true, false, serverRefsOnly)) {
+                IcebergStatementScopeTest.ScopeSession session = new IcebergStatementScopeTest.ScopeSession(
+                        1L, "partition-view-version", new TestStatementScope());
+                IcebergTableHandle handle = new IcebergTableHandle("db", ID.name()).withSnapshot(
+                        table.currentSnapshot().snapshotId(), null, table.schema().schemaId());
+                ConnectorMetadata metadata = fixture.connector.getMetadata(session);
+                Assertions.assertEquals(!serverRefsOnly,
+                        metadata.getPartitionViewVersion(session, handle).isPresent());
+                ConnectorMvccPartitionView first = metadata.getMvccPartitionView(session, handle).orElseThrow();
+                ConnectorMvccPartitionView second = metadata.getMvccPartitionView(session, handle).orElseThrow();
+                if (serverRefsOnly) {
+                    Assertions.assertNotSame(first, second);
+                } else {
+                    Assertions.assertSame(first, second);
+                }
             }
         }
     }
@@ -524,6 +558,11 @@ class IcebergRestEncryptionTest {
 
         private Fixture(boolean tableConfig, TableMetadata initialMetadata, boolean configuredKms,
                 ConnectorContext context, boolean etags, boolean refsOnly) throws Exception {
+            this(tableConfig, initialMetadata, configuredKms, context, etags, refsOnly, false);
+        }
+
+        private Fixture(boolean tableConfig, TableMetadata initialMetadata, boolean configuredKms,
+                ConnectorContext context, boolean etags, boolean refsOnly, boolean serverRefsOnly) throws Exception {
             this.tableConfig = tableConfig;
             metadata = new AtomicReference<>(initialMetadata);
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -538,8 +577,9 @@ class IcebergRestEncryptionTest {
                     }
                     byte[] body;
                     if (exchange.getRequestURI().getPath().equals("/v1/config")) {
-                        body = "{\"defaults\":{},\"overrides\":{\"fixture.kms.scope\":\"catalog\"}}"
-                                .getBytes(StandardCharsets.UTF_8);
+                        String snapshotOverride = serverRefsOnly ? ",\"snapshot-loading-mode\":\"refs\"" : "";
+                        body = ("{\"defaults\":{},\"overrides\":{\"fixture.kms.scope\":\"catalog\""
+                                + snapshotOverride + "}}").getBytes(StandardCharsets.UTF_8);
                     } else {
                         TableMetadata responseMetadata = metadata.get();
                         if ("snapshots=refs".equals(exchange.getRequestURI().getQuery())) {

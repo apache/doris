@@ -89,7 +89,6 @@ import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
@@ -224,12 +223,13 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     // PERF-06: cross-query DERIVED partition-view cache A (generic ConnectorMetadataCache), injected by the
     // owning IcebergConnector; null = no cross-query derived layer (the convenience ctors used by
     // direct-construction tests pass null; a session=user catalog also passes null). Layered ABOVE partitionCache
-    // (raw rows): a hit skips the derived-view BUILD, keyed by (db, table, snapshotId, schemaId). Two typed fields
+    // (raw rows): a hit skips the derived-view build for the snapshot and published metadata version. Two fields
     // because getMvccPartitionView and listPartitions return different derived types. Consumed by
     // getMvccPartitionView / listPartitions respectively.
     private final ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache;
     private final ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache;
     private final IcebergCatalogResourceTracker resourceTracker;
+    private final boolean stablePartitionHistory;
 
     public IcebergConnectorMetadata(IcebergCatalogOps catalogOps, IcebergCatalogProperties catalogProps,
             ConnectorContext context) {
@@ -268,7 +268,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * Full ctor used by {@link IcebergConnector#getMetadata}, adding the PERF-06 derived partition-view caches
      * (cache A): {@code mvccPartitionViewCache} memoizes {@link #getMvccPartitionView}'s built RANGE view and
      * {@code listPartitionsViewCache} memoizes {@link #listPartitions}'s built partition-info list, each keyed by
-     * {@code (db, table, snapshotId, schemaId)}. Both {@code null} for a session=user catalog / the convenience
+     * table, snapshot and published metadata version. Both {@code null} for a session=user catalog / the convenience
      * ctors (no cross-query derived layer -> compute directly every call).
      */
     public IcebergConnectorMetadata(IcebergCatalogOps catalogOps, IcebergCatalogProperties catalogProps,
@@ -278,7 +278,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache) {
         this(catalogOps, catalogProps, context, latestSnapshotCache, tableCache, partitionCache, commentCache,
-                mvccPartitionViewCache, listPartitionsViewCache, null);
+                mvccPartitionViewCache, listPartitionsViewCache, null, true);
     }
 
     IcebergConnectorMetadata(IcebergCatalogOps catalogOps, IcebergCatalogProperties catalogProps,
@@ -287,18 +287,19 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             IcebergCommentCache commentCache,
             ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache,
-            IcebergCatalogResourceTracker resourceTracker) {
+            IcebergCatalogResourceTracker resourceTracker, boolean stablePartitionHistory) {
         this.catalogOps = catalogOps;
         this.catalogProps = catalogProps;
         this.properties = catalogProps.getRaw();
         this.context = context;
         this.latestSnapshotCache = latestSnapshotCache;
         this.tableCache = tableCache;
-        this.partitionCache = partitionCache;
+        this.partitionCache = stablePartitionHistory ? partitionCache : null;
         this.commentCache = commentCache;
-        this.mvccPartitionViewCache = mvccPartitionViewCache;
-        this.listPartitionsViewCache = listPartitionsViewCache;
+        this.mvccPartitionViewCache = stablePartitionHistory ? mvccPartitionViewCache : null;
+        this.listPartitionsViewCache = stablePartitionHistory ? listPartitionsViewCache : null;
         this.resourceTracker = resourceTracker;
+        this.stablePartitionHistory = stablePartitionHistory;
     }
 
     // ========== ConnectorSchemaOps ==========
@@ -2914,12 +2915,12 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
         // Spec evolution and snapshot expiry can change PARTITIONS rows while the data snapshot stays fixed.
         // Fence reuse on the published metadata file used by the partition view version.
-        Optional<TableMetadata> metadata = IcebergSnapshotTableOperations.publishedMetadata(table);
-        if (metadata.isEmpty()) {
+        Optional<String> version = IcebergSnapshotTableOperations.partitionMetadataVersion(table);
+        if (version.isEmpty()) {
             return loader.get();
         }
         ConnectorTableKey key = new ConnectorTableKey(handle.getDbName(), handle.getTableName(),
-                handle.getSnapshotId(), handle.getSchemaId(), metadata.get().metadataFileLocation());
+                handle.getSnapshotId(), handle.getSchemaId(), version.get());
         return cache.get(key, loader);
     }
 
@@ -2959,15 +2960,18 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     @Override
     public Optional<String> getPartitionViewVersion(ConnectorSession session, ConnectorTableHandle handle) {
         IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
-        if (!iceHandle.hasSnapshotPin() || session == null
+        if (!stablePartitionHistory || !iceHandle.hasSnapshotPin() || session == null
                 || session.getStatementScope() == ConnectorStatementScope.NONE) {
-            // Without a statement-frozen table, metadata could change between version lookup and listing.
+            // The view needs both a frozen table and the snapshot history belonging to its metadata file.
             return Optional.empty();
         }
         try {
             return executeAuthenticated(() -> {
                 Table table = resolveTableForRead(session, iceHandle);
-                return metadataVersion(table, iceHandle);
+                // PARTITIONS can pick either spec's name when equal-origin manifests share a field ID.
+                return IcebergSnapshotTableOperations.partitionMetadataVersion(table)
+                        .filter(version -> !IcebergPartitionUtils.hasRenamedPartitionFields(table))
+                        .map(version -> version + ":" + iceHandle.getSnapshotId() + ":" + iceHandle.getSchemaId());
             });
         } catch (Exception e) {
             throw IcebergExceptionUtils.wrapTableLoadFailure(iceHandle, e,

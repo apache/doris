@@ -63,6 +63,13 @@ final class IcebergSnapshotTableOperations implements TableOperations {
         return metadata.metadataFileLocation() == null ? Optional.empty() : Optional.of(metadata);
     }
 
+    static Optional<String> partitionMetadataVersion(Table table) {
+        // A location can be reused after a Hadoop table is dropped and recreated.
+        return publishedMetadata(table)
+                .filter(metadata -> metadata.uuid() != null)
+                .map(metadata -> metadata.uuid() + ":" + metadata.metadataFileLocation());
+    }
+
     static Table v4ReadTable(Table table) {
         if (!(table instanceof BaseTable)) {
             return table;
