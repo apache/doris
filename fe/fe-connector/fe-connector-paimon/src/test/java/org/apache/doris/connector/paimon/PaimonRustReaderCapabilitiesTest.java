@@ -55,6 +55,21 @@ public class PaimonRustReaderCapabilitiesTest {
     public void aggregateFunctionMustAcceptTheValueType() {
         assertAggregate("collect", DataTypes.ARRAY(DataTypes.INT()), true);
         assertAggregate("collect", DataTypes.INT(), false);
+        assertAggregate("collect", DataTypes.ARRAY(DataTypes.STRING()), true);
+        assertAggregate("merge_map", DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()), true);
+        assertAggregate("merge_map_with_keytime", DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()), false);
+        DataType row = DataTypes.ROW(DataTypes.FIELD(2, "value", DataTypes.INT()),
+                DataTypes.FIELD(3, "ts", DataTypes.BIGINT()));
+        assertAggregate("merge_map_with_keytime", DataTypes.MAP(DataTypes.INT(), row), true);
+        for (String function : Arrays.asList("nested_update", "nested_partial_update")) {
+            assertAggregate(function, DataTypes.ARRAY(row), true);
+            assertAggregate(function, DataTypes.ARRAY(DataTypes.INT()), false);
+        }
+        for (String function : Arrays.asList("hll_sketch", "theta_sketch", "rbm32", "rbm64")) {
+            assertAggregate(function, DataTypes.BYTES(), true);
+            assertAggregate(function, DataTypes.STRING(), false);
+        }
+        assertAggregate("min", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), true);
         assertAggregate("max", DataTypes.ARRAY(DataTypes.INT()), false);
         assertAggregate("max", DataTypes.INT(), true);
         assertAggregate("bool_and", DataTypes.BOOLEAN(), true);

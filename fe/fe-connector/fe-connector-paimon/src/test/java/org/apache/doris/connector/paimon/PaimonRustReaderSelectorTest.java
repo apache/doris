@@ -74,17 +74,19 @@ public class PaimonRustReaderSelectorTest {
                 true, false, false).canRead(split));
         Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
                 false, true, false).canRead(split));
-        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
+        Assertions.assertTrue(selector(enabledSession(), true, table, Collections.emptyMap(),
                 false, false, true).canRead(split));
+        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
+                false, false, true).canRead(split(file("data.orc", table.schema().id(), null))));
     }
 
     @Test
-    public void nonDefaultScanModeUsesJni() throws Exception {
+    public void latestFullConsumesThePinnedSplit() throws Exception {
         FileStoreTable table = table(fileLocation("latest-full"),
                 Collections.singletonMap(CoreOptions.SCAN_MODE.key(), "latest-full"), DataTypes.INT());
         DataSplit split = split(file("data.parquet", table.schema().id(), null));
 
-        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.emptyMap(),
+        Assertions.assertTrue(selector(enabledSession(), true, table, Collections.emptyMap(),
                 false, false, false).canRead(split));
     }
 
@@ -147,7 +149,7 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
-    public void orcTimestampLtzAndExternalFilesUseJni() throws Exception {
+    public void orcTimestampLtzAndCrossFilesystemFilesUseJni() throws Exception {
         FileStoreTable table = table(fileLocation("timestamp-ltz"), Collections.emptyMap(),
                 DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3));
         PaimonRustReaderSelector selector = selector(enabledSession(), true, table,
@@ -160,13 +162,27 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
+    public void externalPathsMustShareTheTableFileSystem() throws Exception {
+        FileStoreTable table = table(fileLocation("external"), Collections.emptyMap(), DataTypes.INT());
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
+                false, false, false);
+        long id = table.schema().id();
+        DataFileMeta external = file("a.parquet", id, fileLocation("other") + "a.parquet");
+        Assertions.assertTrue(reader.canRead(split(file("data.parquet", id, null), external)));
+        for (String path : List.of("s3://other/a.parquet", "file://other/a.parquet",
+                "invalid uri", "relative/a.parquet")) {
+            Assertions.assertFalse(reader.canRead(split(external, file("b.parquet", id, path))), path);
+        }
+    }
+
+    @Test
     public void unsupportedMergeOptionsAreRejectedByEngine() {
         Map<String, String> options = new HashMap<>();
-        options.put("fields.v.distinct", "true");
+        options.put("fields.v.ignore-delete", "true");
         Assertions.assertTrue(PaimonRustReaderSelector.hasRustUnsupportedMergeOption(
                 options, CoreOptions.MergeEngine.PARTIAL_UPDATE));
         Assertions.assertTrue(PaimonRustReaderSelector.hasRustUnsupportedMergeOption(
-                Collections.singletonMap("ignore-delete", "true"), CoreOptions.MergeEngine.AGGREGATE));
+                Collections.singletonMap("fields.v.sequence-group", "v"), CoreOptions.MergeEngine.AGGREGATE));
         Assertions.assertFalse(PaimonRustReaderSelector.hasRustUnsupportedMergeOption(
                 Collections.singletonMap("partial-update.ignore-delete", "true"),
                 CoreOptions.MergeEngine.PARTIAL_UPDATE));
@@ -216,7 +232,11 @@ public class PaimonRustReaderSelectorTest {
         PaimonRustReaderSelector selector = selector(enabledSession(), true, table,
                 Collections.emptyMap(),
                 false, false, false);
-        Assertions.assertTrue(selector.canRead(split(file("data.parquet", table.schema().id(), null))));
+        DataFileMeta data = file("data.parquet", table.schema().id(), null);
+        Assertions.assertTrue(selector.canRead(split(data)));
+        DataFileMeta[] files = {data, data, data, data, data};
+        Assertions.assertFalse(selector.canRead(split(files)));
+        Assertions.assertTrue(selector.canRead(split(true, files)));
     }
 
     @Test
@@ -280,13 +300,36 @@ public class PaimonRustReaderSelectorTest {
                 Collections.emptyList(), externalPath, null, Collections.emptyList());
     }
 
+    @Test
+    public void incrementalReadsUseOnlyStreamingDataSplits() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("incremental-between", "1,2");
+        options.put("incremental-between-scan-mode", "delta");
+        FileStoreTable table = table(fileLocation("delta"), options, DataTypes.INT());
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
+                false, true, false);
+        DataFileMeta file = file("data.parquet", table.schema().id(), null);
+        Assertions.assertTrue(reader.canRead(split(true, file)));
+        Assertions.assertFalse(reader.canRead(split(file)));
+        Assertions.assertFalse(reader.canPlanVectorSearch());
+        TableSchema schema = PaimonScanParams.withoutTimeTravelSelectors(table.schema());
+        Assertions.assertFalse(schema.options().containsKey("incremental-between"));
+        Assertions.assertFalse(schema.options().containsKey("incremental-between-scan-mode"));
+        Assertions.assertEquals("1,2", table.schema().options().get("incremental-between"));
+    }
+
     private static DataSplit split(DataFileMeta... files) {
+        return split(false, files);
+    }
+
+    private static DataSplit split(boolean streaming, DataFileMeta... files) {
         return DataSplit.builder()
                 .withSnapshot(1)
                 .withPartition(BinaryRow.EMPTY_ROW)
                 .withBucket(0)
                 .withBucketPath("bucket-0")
                 .withDataFiles(Arrays.asList(files))
+                .isStreaming(streaming)
                 .rawConvertible(true)
                 .build();
     }

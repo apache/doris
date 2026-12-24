@@ -408,6 +408,8 @@ enum TPaimonReaderType {
     // Deprecated wire value kept during rolling upgrades. New plans never emit it.
     PAIMON_CPP = 2,
     PAIMON_RUST = 3,
+    // Audit scans must retain winning retract rows and emit rowkind.
+    PAIMON_RUST_AUDIT = 4,
 }
 
 // Reserved for Paimon primary-key vector search. Keep wire values aligned with branch-4.2.

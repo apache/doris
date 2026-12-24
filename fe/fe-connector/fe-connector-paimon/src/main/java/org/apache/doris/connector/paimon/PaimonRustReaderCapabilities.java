@@ -47,13 +47,16 @@ import java.util.concurrent.ConcurrentHashMap;
 final class PaimonRustReaderCapabilities {
     private static final Set<String> SUPPORTED_AGGREGATE_NAMES = ImmutableSet.of(
             "sum", "product", "min", "max", "last_value", "first_value", "last_non_null_value",
-            "first_non_null_value", "first_not_null_value", "bool_and", "bool_or", "listagg", "collect");
+            "first_non_null_value", "first_not_null_value", "bool_and", "bool_or", "listagg", "collect",
+            "merge_map", "merge_map_with_keytime", "nested_update", "nested_partial_update",
+            "rbm32", "rbm64", "hll_sketch", "theta_sketch", "primary-key");
     // Sort-merge holds input batches while an output batch is incomplete. Bound the entire
     // merge, including a repeated key spanning batches, independently of read.batch-size.
     private static final int MAX_MERGE_FILES = 4;
     private static final int MAX_MERGE_ROWS = 1024;
     private static final long MAX_MERGE_BYTES = 1024 * 1024;
     private final boolean requiresReduction;
+    private final boolean deletionVectors;
     private final FileStoreTable table;
     private final TableSchema schema;
     private final boolean tableCompatible;
@@ -63,6 +66,7 @@ final class PaimonRustReaderCapabilities {
         this.table = table;
         this.schema = table.schema();
         CoreOptions.MergeEngine engine = table.coreOptions().mergeEngine();
+        deletionVectors = table.coreOptions().deletionVectorsEnabled();
         requiresReduction = engine == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || engine == CoreOptions.MergeEngine.AGGREGATE;
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
@@ -75,7 +79,11 @@ final class PaimonRustReaderCapabilities {
             return false;
         }
         boolean primaryKey = !schema.primaryKeys().isEmpty();
-        boolean merge = primaryKey && (requiresReduction || split.dataFiles().size() > 1);
+        // Mirror TableRead::read_pk. Streaming files and materialized DV splits bypass
+        // sort-merge entirely. Even a single non-raw file can retain batches during reduction.
+        boolean merge = primaryKey && !split.isStreaming() && (deletionVectors
+                ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
+                : requiresReduction || !split.rawConvertible());
         if (merge && split.dataFiles().size() > MAX_MERGE_FILES) {
             return false;
         }
@@ -90,8 +98,9 @@ final class PaimonRustReaderCapabilities {
                 remainingRows -= file.rowCount();
                 remainingBytes -= file.fileSize();
             }
-            // Old files may omit the retract count. Never assume that such a file is insert-only.
-            if (primaryKey && file.deleteRowCount().orElse(-1L) != 0L) {
+            // A raw snapshot cannot discard tombstones. A streaming read must return
+            // the events themselves, and a bounded KV merge reconciles them by key.
+            if (primaryKey && !merge && !split.isStreaming() && file.deleteRowCount().orElse(-1L) != 0L) {
                 return false;
             }
             if (file.schemaId() != schema.id() && !compatibleFileSchemas.computeIfAbsent(
@@ -244,7 +253,11 @@ final class PaimonRustReaderCapabilities {
                 return false;
             }
         }
+        // Aggregation assigns last_value to sequence fields before applying defaults.
         Set<String> sequenceFields = new HashSet<>();
+        if (engine == CoreOptions.MergeEngine.AGGREGATE) {
+            sequenceFields.addAll(new CoreOptions(options).sequenceField());
+        }
         if (engine == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
             for (String key : options.keySet()) {
                 if (key.startsWith("fields.") && key.endsWith(".sequence-group")) {
@@ -282,20 +295,38 @@ final class PaimonRustReaderCapabilities {
             case "product":
                 return integerWidth(root) != 0 || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE;
             case "collect":
-                return type instanceof ArrayType
-                        && integerWidth(((ArrayType) type).getElementType().getTypeRoot()) != 0;
+                return type instanceof ArrayType;
+            case "merge_map":
+                return type instanceof MapType;
+            case "merge_map_with_keytime":
+                if (!(type instanceof MapType)) {
+                    return false;
+                }
+                DataType value = ((MapType) type).getValueType();
+                return value instanceof RowType && ((RowType) value).getFieldCount() >= 2;
+            case "nested_update":
+            case "nested_partial_update":
+                return type instanceof ArrayType && ((ArrayType) type).getElementType() instanceof RowType;
+            case "rbm32":
+            case "rbm64":
+            case "hll_sketch":
+            case "theta_sketch":
+                return root == DataTypeRoot.VARBINARY;
             case "min":
             case "max":
                 return integerWidth(root) != 0 || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
                         || root == DataTypeRoot.DECIMAL || root == DataTypeRoot.DATE
                         || root == DataTypeRoot.TIME_WITHOUT_TIME_ZONE
                         || root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
-                        || root == DataTypeRoot.CHAR || root == DataTypeRoot.VARCHAR;
+                        || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE
+                        || root == DataTypeRoot.BOOLEAN || root == DataTypeRoot.BINARY
+                        || root == DataTypeRoot.VARBINARY || root == DataTypeRoot.CHAR || root == DataTypeRoot.VARCHAR;
             case "bool_and":
             case "bool_or":
                 return root == DataTypeRoot.BOOLEAN;
             case "listagg":
                 return type instanceof VarCharType && ((VarCharType) type).getLength() == Integer.MAX_VALUE;
+            case "primary-key":
             case "last_value":
             case "first_value":
             case "last_non_null_value":

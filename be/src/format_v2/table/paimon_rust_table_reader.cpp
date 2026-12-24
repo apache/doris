@@ -178,6 +178,15 @@ std::string paimon_field_key(const std::string& name) {
     return key;
 }
 
+bool is_audit_range(const TFileRangeDesc& range) {
+    const auto& params = range.table_format_params.paimon_params;
+    return params.__isset.reader_type && params.reader_type == TPaimonReaderType::PAIMON_RUST_AUDIT;
+}
+
+bool is_audit_column(const std::string& name) {
+    return to_lower(name) == "rowkind" || to_lower(name) == "_sequence_number";
+}
+
 // Keep the SDK field objects (IDs, nullability and physical types) but order each ROW by
 // the actual output slot. Reading all of ROW(a,b) into a slot pruned to b would decode a.
 using PaimonFields = std::unordered_map<std::string, rapidjson::Value*>;
@@ -636,7 +645,8 @@ Status PaimonRustTableReader::_validate_rust_split(const TFileRangeDesc& range) 
                 "mismatch");
     }
     const auto& params = range.table_format_params.paimon_params;
-    if (params.__isset.reader_type && params.reader_type != TPaimonReaderType::PAIMON_RUST) {
+    if (params.__isset.reader_type && params.reader_type != TPaimonReaderType::PAIMON_RUST &&
+        params.reader_type != TPaimonReaderType::PAIMON_RUST_AUDIT) {
         return Status::InternalError(
                 "invalid reader_type for paimon rust reader, possibly caused by FE/BE protocol "
                 "mismatch");
@@ -849,8 +859,17 @@ Status PaimonRustTableReader::_open_split_reader() {
             return !column.is_partition_key && contains_paimon_row(column.type);
         })) {
         if (_handles->read_type_json.empty()) {
-            RETURN_IF_ERROR(build_read_type_json(_scan_params->paimon_table_desc.schema_json,
-                                                 _projected_columns, &_handles->read_type_json));
+            if (is_audit_range(_current_range)) {
+                // The audit API prepends its own system fields to the physical projection.
+                auto physical = _projected_columns;
+                std::erase_if(physical, [](const auto& c) { return is_audit_column(c.name); });
+                RETURN_IF_ERROR(build_read_type_json(_scan_params->paimon_table_desc.schema_json,
+                                                     physical, &_handles->read_type_json));
+            } else {
+                RETURN_IF_ERROR(build_read_type_json(_scan_params->paimon_table_desc.schema_json,
+                                                     _projected_columns,
+                                                     &_handles->read_type_json));
+            }
         }
         projection_error = paimon_read_builder_with_read_type_json(
                 _handles->read_builder.get(), _handles->read_type_json.c_str());
@@ -866,7 +885,11 @@ Status PaimonRustTableReader::_open_split_reader() {
     }
 
     // Convert the scanner conjuncts into a paimon-rust filter and apply it.
-    RETURN_IF_ERROR(_apply_predicate());
+    // A pre-merge value filter can resurrect a stale version in the audit log.
+    // Doris still evaluates the residual conjuncts on the final audit rows.
+    if (!is_audit_range(_current_range)) {
+        RETURN_IF_ERROR(_apply_predicate());
+    }
 
     // Read only the FE-planned split, using Paimon's shared DataSplit serialization.
     paimon_result_plan plan_res = paimon_plan_from_split_bytes(
@@ -895,7 +918,9 @@ Status PaimonRustTableReader::_open_arrow_reader(size_t num_splits) {
     }
     _handles->table_read.reset(read_res.read);
 
-    paimon_result_record_batch_reader rdr_res = paimon_table_read_to_arrow(
+    auto read_arrow = is_audit_range(_current_range) ? paimon_table_read_to_audit_log_arrow
+                                                     : paimon_table_read_to_arrow;
+    paimon_result_record_batch_reader rdr_res = read_arrow(
             _handles->table_read.get(), _handles->plan.get(), /*offset=*/0, /*length=*/num_splits);
     if (rdr_res.error != nullptr) {
         return Status::InternalError("paimon-rust open arrow reader failed: {}",
@@ -1469,6 +1494,9 @@ std::vector<std::string> PaimonRustTableReader::_build_read_columns() const {
     columns.reserve(_projected_columns.size());
     for (const auto& column : _projected_columns) {
         if (column.is_partition_key) {
+            continue;
+        }
+        if (is_audit_range(_current_range) && is_audit_column(column.name)) {
             continue;
         }
         // The PK-vector search distance is reader-produced and auto-appended by

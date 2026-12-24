@@ -72,6 +72,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
@@ -1118,10 +1119,12 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
         boolean incrementalRead = pinnedOptions.containsKey("incremental-between")
                 || pinnedOptions.containsKey("incremental-between-timestamp");
-        PaimonRustReaderSelector rustReaderSelector = table instanceof FileStoreTable
-                && !requiresMetadataColumns && !hasBlobProjection
+        boolean audit = "audit_log".equals(paimonHandle.getSysTableName());
+        FileStoreTable source = backendsSupportRust && !requiresMetadataColumns && !hasBlobProjection
+                ? rustSource(session, table, paimonHandle) : null;
+        PaimonRustReaderSelector rustReaderSelector = source != null
                 ? new PaimonRustReaderSelector(session, backendsSupportRust,
-                        (FileStoreTable) table, backendStorageProperties(),
+                        source, backendStorageProperties(),
                         usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection)
                 : null;
 
@@ -1142,7 +1145,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // file-splitting targetSplitSize below — named weightDenominator to make a positional swap impossible.
         long weightDenominator = resolveSplitWeightDenominator(session);
 
-        // Non-DataSplit → always JNI
+        // Only a resolved index has concrete row ranges. Deferred index queries still need the Java evaluator.
         for (Split split : nonDataSplits) {
             if (ignoreJni) {
                 // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:401).
@@ -1150,6 +1153,17 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
             if (requiresMetadataColumns) {
                 validateMetadataColumnReader(true, false);
+            }
+            if (!audit && split instanceof IndexedSplit && rustReaderSelector != null) {
+                IndexedSplit indexed = (IndexedSplit) split;
+                DataSplit data = indexed.dataSplit();
+                if (rustReaderSelector.canRead(data)) {
+                    // Serializing just the underlying files would discard the index's row selection.
+                    ranges.add(buildRustScanRange(data, defaultFileFormat,
+                            getPartitionInfoMap(table, data.partition(), session.getTimeZone()),
+                            weightDenominator, indexed::serialize, false));
+                    continue;
+                }
             }
             ranges.add(buildJniScanRange(split, defaultFileFormat,
                     Collections.emptyMap(), false, weightDenominator));
@@ -1246,7 +1260,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             if (hasBlobProjection && nativeEligible) {
                 nativeEligible = optRawFiles.get().stream().allMatch(file -> file.path().endsWith(".parquet"));
             }
-            boolean rustEligible = rustReaderSelector != null && rustReaderSelector.canRead(dataSplit);
+            boolean rustEligible = rustReaderSelector != null && !(audit && dataSplit.isStreaming())
+                    && rustReaderSelector.canRead(dataSplit);
             boolean legacyOrcTimestamp = false;
             if (nativeEligible && containsTimestampType(rowType) && (!rustEligible || aggregatePushdown)) {
                 FileStoreTable splitTable = legacyOrcSplitTable((FileStoreTable) legacyOrcSchemaTable.get(), dataSplit);
@@ -1265,7 +1280,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     continue;
                 }
                 ranges.add(buildRustScanRange(dataSplit,
-                        defaultFileFormat, partitionValues, weightDenominator));
+                        defaultFileFormat, partitionValues, weightDenominator, dataSplit::serialize, audit));
                 continue;
             }
             if (nativeEligible && !legacyOrcTimestamp) {
@@ -1353,6 +1368,34 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // Match Paimon's PrimaryKeyTableRawFileSplitReadProvider eligibility, not convertToRawFiles().
         return table.primaryKeys().isEmpty()
                 || split.dataFiles().stream().allMatch(file -> file.deleteRowCount().isPresent());
+    }
+
+    private FileStoreTable rustSource(ConnectorSession session, Table table, PaimonTableHandle handle) {
+        if (session == null || isForceJniScannerEnabled(session)
+                || !Boolean.parseBoolean(session.getSessionProperties().get("enable_paimon_rust_reader"))) {
+            return null;
+        }
+        if (!handle.isSystemTable()) {
+            return table instanceof FileStoreTable ? (FileStoreTable) table : null;
+        }
+        boolean audit = "audit_log".equals(handle.getSysTableName());
+        if (!audit && !"ro".equals(handle.getSysTableName())) {
+            return null;
+        }
+        Table source = withSchemaHistoryAuthentication(() -> resolveTimestampHistoryTable(table, handle));
+        if (!(source instanceof FileStoreTable)) {
+            return null;
+        }
+        FileStoreTable base = (FileStoreTable) source;
+        // The C audit entry point accepts current-state merge groups only. Java owns
+        // incremental row kinds and the overlapping groups of first-row and DV scans.
+        if (audit && (handle.getScanOptions().containsKey("incremental-between")
+                || handle.getScanOptions().containsKey("incremental-between-timestamp")
+                || base.coreOptions().deletionVectorsEnabled()
+                || base.coreOptions().mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW)) {
+            return null;
+        }
+        return base;
     }
 
     private static boolean usesFallbackRead(Table scanTable, PaimonTableHandle handle) {
@@ -1648,8 +1691,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }
 
         // Offline metadata callers have no session and cannot select a Rust split.
-        if (table instanceof FileStoreTable && session != null && Boolean.parseBoolean(
-                session.getSessionProperties().get("enable_paimon_rust_reader"))) {
+        FileStoreTable source = rustSource(session, table, paimonHandle);
+        if (source != null) {
             Map<String, String> storageOptions = new LinkedHashMap<>(backendOptions);
             String locationPrefix = ScanNodePropertyKeys.LOCATION_PREFIX;
             props.forEach((key, value) -> {
@@ -1657,7 +1700,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     storageOptions.put(key.substring(locationPrefix.length()), value);
                 }
             });
-            TPaimonTableDesc descriptor = PaimonTableDescriptor.describeForScan((FileStoreTable) table,
+            TPaimonTableDesc descriptor = PaimonTableDescriptor.describeForScan(source,
                     paimonHandle.getDatabaseName(), paimonHandle.getTableName(), storageOptions);
             try {
                 props.put("paimon.table_descriptor", Base64.getEncoder().encodeToString(
@@ -2234,10 +2277,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private PaimonScanRange buildRustScanRange(DataSplit split, String defaultFileFormat,
-            Map<String, String> partitionValues, long weightDenominator) {
-        return new PaimonScanRange.Builder()
+            Map<String, String> partitionValues, long weightDenominator, SplitEncoder encoder, boolean audit) {
+        String payload = encodeRustSplit(encoder);
+        PaimonScanRange.Builder builder = new PaimonScanRange.Builder();
+        return (audit ? builder.rustAuditSplit(payload) : builder.rustSplit(payload))
                 .fileFormat(dataSplitFileFormat(split, defaultFileFormat))
-                .rustSplit(encodeDataSplit(split))
                 .partitionValues(partitionValues)
                 .selfSplitWeight(computeSplitWeight(split))
                 .targetSplitSize(weightDenominator)
@@ -3527,7 +3571,16 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         return encodeObjectToString(split);
     }
 
+    @FunctionalInterface
+    private interface SplitEncoder {
+        void serialize(DataOutputViewStreamWrapper output) throws IOException;
+    }
+
     static String encodeDataSplit(DataSplit split) {
+        return encodeRustSplit(split::serialize);
+    }
+
+    private static String encodeRustSplit(SplitEncoder split) {
         try {
             ByteArrayOutputStream output = new ByteArrayOutputStream();
             split.serialize(new DataOutputViewStreamWrapper(output));

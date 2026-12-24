@@ -99,6 +99,44 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             }
         }
 
+        sql """CREATE TABLE events (id INT, v INT) ENGINE=paimon
+            PROPERTIES ('bucket'='-1', 'file.format'='parquet')"""
+        sql "INSERT INTO events VALUES (1,11)"
+        def start = sql("SELECT MAX(snapshot_id) FROM events\$snapshots")[0][0]
+        sql "INSERT INTO events VALUES (2,22)"
+        def end = sql("SELECT MAX(snapshot_id) FROM events\$snapshots")[0][0]
+        sql "INSERT INTO events VALUES (3,33)"
+        check("""select id,v from events@incr('startSnapshotId'=${start}, 'endSnapshotId'=${end},
+                'incrementalBetweenScanMode'='delta')""", [[2,22]], true)
+        check("select id,v from events\$ro order by id", [[1,11],[2,22],[3,33]], true)
+        check("select rowkind from events\$audit_log", [["+I"],["+I"],["+I"]], true)
+
+        createPk("audit_values", "v INT, op STRING", ", 'rowkind.field'='op'")
+        sql "INSERT INTO audit_values VALUES (1,11,'+I'), (2,22,'+I')"
+        sql "INSERT INTO audit_values VALUES (1,33,'+I'), (2,22,'-D')"
+        check("select id,v from audit_values", [[1,33]], true)
+        check("select rowkind,id,v from audit_values\$audit_log order by id", [["+I",1,33],["-D",2,22]], true)
+        check("select id from audit_values\$audit_log where rowkind='-D'", [[2]], true)
+        check("select id from audit_values\$audit_log where v=11", [], true)
+        check("select id from audit_values\$audit_log where rowkind='-D'", [[2]], false, true)
+
+        sql """CREATE TABLE variant_values (id INT, payload VARIANT) ENGINE=paimon
+            PROPERTIES ('bucket'='-1', 'file.format'='parquet')"""
+        sql """INSERT INTO variant_values VALUES (1,parse_to_variant('{"n":7}')), (2,CAST(NULL AS VARIANT))"""
+        check("select id,cast(payload['n'] as int) from variant_values order by id", [[1,7],[2,null]], true)
+        check("select id from variant_values where payload is null", [[2]], true)
+
+        ["aggregation", "partial-update"].eachWithIndex { engine, i ->
+            def extra = i == 0 ? ", 'fields.v.aggregate-function'='sum'" : ""
+            sql """CREATE TABLE mor_${i} (id INT NOT NULL, v INT) ENGINE=paimon
+                PROPERTIES ('primary-key'='id','bucket'='1','file.format'='parquet','write-only'='true',
+                'merge-engine'='${engine}', 'deletion-vectors.enabled'='true',
+                'deletion-vectors.merge-on-read'='true' ${extra})"""
+            sql "INSERT INTO mor_${i} VALUES (1,10)"
+            sql "INSERT INTO mor_${i} VALUES (1,3)"
+            check("select id,v from mor_${i}", [[1,i == 0 ? 13 : 3]], true)
+        }
+
         createPk("branch_values", "v INT", "")
         sql "INSERT INTO branch_values VALUES (1,11)"
         spark_paimon """CALL paimon.sys.create_tag(table => '${database}.branch_values', tag => 'audit_tag')"""
@@ -389,7 +427,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                 + "'fields.v.aggregate-function'='sum', 'rowkind.field'='kind'")
         sql "INSERT INTO retract_sum VALUES (1,10.0,'+I')"
         sql "INSERT INTO retract_sum VALUES (1,3.0,'-D')"
-        check("select id,v from retract_sum", [[1,7.0]], false)
+        check("select id,v from retract_sum", [[1,7.0]], true)
 
         createPk("deleted_prefix", "v STRING, kind STRING", ", 'rowkind.field'='kind'")
         sql """INSERT INTO deleted_prefix SELECT number, repeat('x',128), '+I'

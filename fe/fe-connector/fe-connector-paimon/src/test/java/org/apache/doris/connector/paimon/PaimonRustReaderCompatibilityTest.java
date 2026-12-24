@@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
@@ -492,7 +493,7 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
-    public void testPersistedAggregateInsertsAndRetractsFallback() throws Exception {
+    public void testPersistedAggregateInsertsAndRetracts() throws Exception {
         for (RowKind kind : Arrays.asList(RowKind.DELETE, RowKind.UPDATE_BEFORE)) {
             FileStoreTable table = table(DataTypes.DOUBLE(), aggregate("sum"));
             commit(table, GenericRow.of(1, 10.0));
@@ -500,8 +501,57 @@ public class PaimonRustReaderCompatibilityTest {
             commit(table, GenericRow.of(1, 3.0));
             assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(13.0));
             commit(table, GenericRow.ofKind(kind, 1, 3.0));
-            assertRead(table, false, row -> row.getDouble(1), Collections.singletonList(10.0));
+            assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(10.0));
         }
+    }
+
+    @Test
+    public void testBoundedDeletesAndMergeOnRead() throws Exception {
+        FileStoreTable deleted = table(DataTypes.INT(), Collections.emptyMap());
+        commit(deleted, GenericRow.of(1, 11), GenericRow.of(2, 22));
+        commit(deleted, GenericRow.ofKind(RowKind.DELETE, 1, 11));
+        assertRead(deleted, true, row -> row.getInt(1), Collections.singletonList(22));
+        for (String engine : Arrays.asList("aggregation", "partial-update")) {
+            Map<String, String> options = new HashMap<>();
+            options.put("merge-engine", engine);
+            options.put("deletion-vectors.enabled", "true");
+            options.put("deletion-vectors.merge-on-read", "true");
+            if (engine.equals("aggregation")) {
+                options.put("fields.v.aggregate-function", "sum");
+            }
+            FileStoreTable table = table(DataTypes.INT(), options);
+            commit(table, GenericRow.of(1, 10));
+            commit(table, GenericRow.of(1, 3));
+            assertRead(table, true, row -> row.getInt(1),
+                    Collections.singletonList(engine.equals("aggregation") ? 13 : 3));
+        }
+    }
+
+    @Test
+    public void testCollectDistinctLimitAndMergeMap() throws Exception {
+        FileStoreTable collect = table(DataTypes.ARRAY(DataTypes.STRING()), ImmutableMap.of(
+                "merge-engine", "aggregation", "fields.v.aggregate-function", "collect",
+                "fields.v.distinct", "true", "fields.v.count-limit", "2"));
+        for (String value : Arrays.asList("a", "b", "b")) {
+            commit(collect, GenericRow.of(1, new GenericArray(new BinaryString[] {BinaryString.fromString(value)})));
+        }
+        assertRead(collect, true, row -> row.getArray(1).size(), Collections.singletonList(2));
+        FileStoreTable map = table(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()), aggregate("merge_map"));
+        commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 11))));
+        commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 33, 2, 22))));
+        assertRead(map, true, row -> row.getMap(1).size(), Collections.singletonList(2));
+    }
+
+    @Test
+    public void testPersistedBooleanAndUnsignedBinaryOrdering() throws Exception {
+        FileStoreTable bool = table(DataTypes.BOOLEAN(), aggregate("min"));
+        commit(bool, GenericRow.of(1, true));
+        commit(bool, GenericRow.of(1, false));
+        assertRead(bool, true, row -> row.getBoolean(1), Collections.singletonList(false));
+        FileStoreTable binary = table(DataTypes.BYTES(), aggregate("max"));
+        commit(binary, GenericRow.of(1, new byte[] {127}));
+        commit(binary, GenericRow.of(1, new byte[] {-1}));
+        assertRead(binary, true, row -> row.getBinary(1)[0], Collections.singletonList((byte) -1));
     }
 
     @Test

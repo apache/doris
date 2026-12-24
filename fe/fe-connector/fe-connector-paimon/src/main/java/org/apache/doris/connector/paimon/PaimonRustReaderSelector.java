@@ -22,7 +22,6 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.io.DataFileMeta;
-import org.apache.paimon.rest.RESTTokenFileIO;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
@@ -33,10 +32,12 @@ import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 
+import java.net.URI;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
@@ -62,6 +63,9 @@ final class PaimonRustReaderSelector {
     private final PaimonRustReaderCapabilities capabilities;
     private final Map<String, String> backendStorageProperties;
     private final boolean scanCompatible;
+    private final boolean incrementalRead;
+    private final boolean projectedVariant;
+    private final boolean deduplicateIgnoreDelete;
     private final boolean partialUpdateOrAggregateWithDeletionVectors;
     private final boolean deletionVectorsMergeOnRead;
 
@@ -70,6 +74,8 @@ final class PaimonRustReaderSelector {
             Map<String, String> backendStorageProperties, boolean usesFallbackRead,
             boolean incrementalRead, boolean projectedVariant) {
         this.table = table;
+        this.incrementalRead = incrementalRead;
+        this.projectedVariant = projectedVariant;
         this.backendStorageProperties = backendStorageProperties;
         CoreOptions options = table.coreOptions();
         CoreOptions.MergeEngine mergeEngine = options.mergeEngine();
@@ -85,22 +91,21 @@ final class PaimonRustReaderSelector {
                 session.getSessionProperties().get(ENABLE_PAIMON_RUST_READER));
         boolean forceJniScanner = session != null && "true".equalsIgnoreCase(
                 session.getSessionProperties().get(FORCE_JNI_SCANNER));
-        boolean restTokenTable = table.fileIO() instanceof RESTTokenFileIO;
+        boolean restTokenTable = PaimonTableDescriptor.usesRestDataToken(table);
         boolean unsupportedMergeOption = (mergeEngine == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || mergeEngine == CoreOptions.MergeEngine.AGGREGATE)
                 && hasRustUnsupportedMergeOption(schema.options(), mergeEngine);
-        boolean deduplicateIgnoreDelete = mergeEngine == CoreOptions.MergeEngine.DEDUPLICATE
+        deduplicateIgnoreDelete = mergeEngine == CoreOptions.MergeEngine.DEDUPLICATE
                 && options.ignoreDelete();
         String scanMode = PaimonScanParams.withoutTimeTravelSelectors(schema)
                 .options().get(CoreOptions.SCAN_MODE.key());
-        boolean scanModeSupported = scanMode == null || "default".equalsIgnoreCase(scanMode);
+        boolean scanModeSupported = scanMode == null || "default".equalsIgnoreCase(scanMode)
+                || "latest".equalsIgnoreCase(scanMode) || "latest-full".equalsIgnoreCase(scanMode);
 
         scanCompatible = enabled && !forceJniScanner
                 && backendsSupportRust
-                && !usesFallbackRead && !incrementalRead && !projectedVariant
+                && !usesFallbackRead
                 && !options.queryAuthEnabled() && !restTokenTable
-                && !(partialUpdateOrAggregateWithDeletionVectors && deletionVectorsMergeOnRead)
-                && !deduplicateIgnoreDelete
                 && !unsupportedMergeOption && scanModeSupported
                 && isRustVerifiedLocationScheme(location)
                 && (!isHdfsLocationScheme(location)
@@ -110,18 +115,25 @@ final class PaimonRustReaderSelector {
     }
 
     boolean canPlanVectorSearch() {
-        return scanCompatible;
+        return scanCompatible && !incrementalRead && !projectedVariant && !deduplicateIgnoreDelete;
     }
 
     boolean canRead(DataSplit split) {
-        if (!scanCompatible || splitHasExternalFiles(split)) {
+        // Delta and changelog scans pin streaming files. Diff scans need both snapshots.
+        if (!scanCompatible || (incrementalRead && !split.isStreaming()) || !canOpenFiles(split)) {
             return false;
         }
-        if (splitHasOrcFile(split) && table.schema().fields().stream()
-                .anyMatch(field -> containsTimestampLtz(field.type()))) {
+        // With no persisted retracts the write-time ignore-delete filter cannot
+        // change the result. Historical files may predate that table option.
+        if (deduplicateIgnoreDelete && split.dataFiles().stream()
+                .anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L)) {
             return false;
         }
-        if (partialUpdateOrAggregateWithDeletionVectors && !deletionVectorsMergeOnRead
+        if (splitHasOrcFile(split) && (projectedVariant || table.schema().fields().stream()
+                .anyMatch(field -> containsTimestampLtz(field.type())))) {
+            return false;
+        }
+        if (!split.isStreaming() && partialUpdateOrAggregateWithDeletionVectors && !deletionVectorsMergeOnRead
                 && !isFullyMaterializedPkDvSplit(split)) {
             return false;
         }
@@ -151,6 +163,27 @@ final class PaimonRustReaderSelector {
             }
         }
         return false;
+    }
+
+    private boolean canOpenFiles(DataSplit split) {
+        // A split shares one FileIO and one credential set. A different bucket or
+        // filesystem may require its own provider even for the same URI scheme.
+        for (DataFileMeta file : split.dataFiles()) {
+            if (file.externalPath().isPresent()) {
+                URI location = table.location().toUri();
+                try {
+                    URI external = URI.create(file.externalPath().get());
+                    if (!external.isAbsolute() || external.isOpaque()
+                            || !Objects.equals(location.getScheme(), external.getScheme())
+                            || !Objects.equals(location.getRawAuthority(), external.getRawAuthority())) {
+                        return false;
+                    }
+                } catch (IllegalArgumentException e) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     static boolean splitHasExternalFiles(DataSplit split) {
@@ -244,30 +277,15 @@ final class PaimonRustReaderSelector {
     }
 
     private static boolean isUnsupportedPartialUpdateOption(String key) {
-        return (key.endsWith(".ignore-delete")
-                && !"ignore-delete".equals(key)
-                && !"partial-update.ignore-delete".equals(key))
-                || "partial-update.remove-record-on-delete".equals(key)
-                || "partial-update.remove-record-on-sequence-group".equals(key)
-                || hasFieldOptionSuffix(key, ".ignore-retract")
-                || hasFieldOptionSuffix(key, ".distinct")
-                || hasFieldOptionSuffix(key, ".nested-key")
-                || hasFieldOptionSuffix(key, ".count-limit");
+        return key.endsWith(".ignore-delete") && !"partial-update.ignore-delete".equals(key);
     }
 
     private static boolean isUnsupportedAggregationOption(String key) {
-        return "ignore-delete".equals(key)
-                || key.endsWith(".ignore-delete")
-                || "aggregation.remove-record-on-delete".equals(key)
-                || hasFieldOptionSuffix(key, ".sequence-group")
-                || hasFieldOptionSuffix(key, ".ignore-retract")
-                || hasFieldOptionSuffix(key, ".distinct")
-                || hasFieldOptionSuffix(key, ".nested-key")
-                || hasFieldOptionSuffix(key, ".count-limit");
-    }
-
-    private static boolean hasFieldOptionSuffix(String key, String suffix) {
-        return key.startsWith("fields.") && key.endsWith(suffix);
+        // Global delete filters are applied at write time. Aggregation uses
+        // per-field ignore-retract and reserves sequence groups for partial update.
+        return (key.endsWith(".ignore-delete") && !"partial-update.ignore-delete".equals(key)
+                && !"first-row.ignore-delete".equals(key) && !"deduplicate.ignore-delete".equals(key))
+                || (key.startsWith("fields.") && key.endsWith(".sequence-group"));
     }
 
     private static boolean isCredentialProviderTranslatable(
