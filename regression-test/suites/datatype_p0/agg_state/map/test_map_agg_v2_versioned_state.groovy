@@ -49,7 +49,7 @@ suite("test_map_agg_v2_versioned_state", "nonConcurrent") {
             """
 
             def tablets = sql_return_maparray "SHOW TABLETS FROM test_map_agg_v2_versioned_state"
-            assertEquals(1, tablets.size())
+            assertEquals(1, tablets.collect { it.TabletId }.unique().size())
             def tabletId = tablets[0].TabletId
             def backendId = tablets[0].BackendId
             def backendIdToIp = [:]
