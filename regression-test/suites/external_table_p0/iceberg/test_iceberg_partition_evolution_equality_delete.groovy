@@ -109,6 +109,10 @@ public class AppendEvolutionEqualityDelete {
         props.put("s3.path-style-access", "true");
         props.put("s3.region", "us-east-1");
         Catalog catalog = CatalogUtil.buildIcebergCatalog("demo", props, null);
+        if (args.length == 1) {
+            MappingReadFixtures.create(catalog, args[0]);
+            return;
+        }
         Table table = catalog.loadTable(TableIdentifier.of(args[0], args[1]));
         if (!table.spec().isUnpartitioned()) {
             throw new IllegalStateException("Equality-delete checkpoints must use an unpartitioned spec");
@@ -136,6 +140,10 @@ public class AppendEvolutionEqualityDelete {
     }
 }
 '''
+    String encodedFixture = new File(context.file.parentFile, "fixtures/MappingReadFixtures.java")
+            .bytes.encodeBase64().toString()
+    String fixtureDir = "/tmp/iceberg_reads_${UUID.randomUUID()}"
+    def previousCache = sql("select @@enable_sql_cache")[0][0]
     String encodedJava = javaSource.getBytes("UTF-8").encodeBase64().toString()
 
     sql """drop catalog if exists ${catalogName}"""
@@ -154,9 +162,10 @@ public class AppendEvolutionEqualityDelete {
 
     try {
         runInSparkContainer(
-                "echo ${encodedJava} | base64 -d >/tmp/AppendEvolutionEqualityDelete.java && "
-                        + "javac -cp \"/opt/spark/jars/*\" "
-                        + "/tmp/AppendEvolutionEqualityDelete.java")
+                "mkdir -p ${fixtureDir} && cd ${fixtureDir} && " +
+                "echo ${encodedJava} | base64 -d >AppendEvolutionEqualityDelete.java && " +
+                "echo ${encodedFixture} | base64 -d >MappingReadFixtures.java && " +
+                "javac -cp \"/opt/spark/jars/*\" AppendEvolutionEqualityDelete.java MappingReadFixtures.java")
         spark_iceberg_multi """
             create database if not exists demo.${dbName};
             drop table if exists demo.${dbName}.${tableName};
@@ -190,7 +199,7 @@ public class AppendEvolutionEqualityDelete {
         // Scenario PE-EQ01: an equality delete written under the original unpartitioned spec
         // must remain effective after later partition specs are added.
         runInSparkContainer(
-                "java -cp \"/tmp:/opt/spark/jars/*\" AppendEvolutionEqualityDelete "
+                "java -cp \"${fixtureDir}:/opt/spark/jars/*\" AppendEvolutionEqualityDelete "
                         + "${dbName} ${tableName} id 2")
         String firstDeleteSnapshot = latestSnapshotId()
 
@@ -235,10 +244,10 @@ public class AppendEvolutionEqualityDelete {
             alter table demo.${dbName}.${tableName} drop partition field truncate(2, code);
         """
         runInSparkContainer(
-                "java -cp \"/tmp:/opt/spark/jars/*\" AppendEvolutionEqualityDelete "
+                "java -cp \"${fixtureDir}:/opt/spark/jars/*\" AppendEvolutionEqualityDelete "
                         + "${dbName} ${tableName} id 6")
         runInSparkContainer(
-                "java -cp \"/tmp:/opt/spark/jars/*\" AppendEvolutionEqualityDelete "
+                "java -cp \"${fixtureDir}:/opt/spark/jars/*\" AppendEvolutionEqualityDelete "
                         + "${dbName} ${tableName} id 8")
         String finalSnapshot = latestSnapshotId()
         sql """
@@ -295,8 +304,91 @@ public class AppendEvolutionEqualityDelete {
         """)
         assertEquals(3, equalityFiles.size(),
                 "${tableName} must contain all three equality-delete files")
+
+        sql "set enable_sql_cache = false"
+        // The partition sources are absent from the data files. Projecting the keys must
+        // not change the rows surviving the single-key and composite equality deletes.
+        sql "set enable_file_scanner_v2 = true"
+        runInSparkContainer("java -cp \"${fixtureDir}:/opt/spark/jars/*\" AppendEvolutionEqualityDelete ${dbName}")
+        sql "refresh catalog ${catalogName}"
+        spark_iceberg "refresh table demo.${dbName}.identity_only"
+        def beforeDeletes = spark_iceberg("""
+            select snapshot_id from demo.${dbName}.identity_only.snapshots
+            where operation = 'append'
+        """)[0][0]
+        def identityQueries = [
+                "select rid from identity_only order by rid",
+                "select part_key, rid, `zone,key`, zone, `key` from identity_only order by rid",
+                "select rid from identity_only where part_key is null order by rid",
+                "select rid from identity_only where part_key = 13 order by rid",
+                "select count(*), count(part_key), sum(rid) from identity_only",
+                "select rid, part_key, `zone,key` from identity_only for version as of ${beforeDeletes} order by rid"
+        ]
+        def expected = identityQueries.collect { statement ->
+            spark_iceberg(statement.replace("from identity_only", "from demo.${dbName}.identity_only")
+                    .replace("for version as of", "version as of"))
+        }
+        check_sqls_result_equal "select rid from identity_only order by rid", "select 3 union all select 4 order by 1"
+        def compareKeys = {
+            identityQueries.eachWithIndex { statement, index ->
+                assertSparkDorisResultEquals(expected[index], sql(statement))
+            }
+        }
+        compareKeys()
+        sql """alter table identity_only set ('schema.name-mapping.default'=
+            '[{"field-id":1,"names":["rid"]},{"field-id":2,"names":["zone,key"]}]')"""
+        sql "refresh table identity_only"
+        compareKeys()
+
+        // Row 1 predates field IDs. Row 2 is a native Parquet file and must ignore each alias change.
+        ["parquet", "orc"].each { format ->
+            String source = "imported_${format}"
+            String sparkSource = "demo.${dbName}.${source}"
+            def compareImported = {
+                // The engines cache metadata independently, even when a property change keeps the snapshot ID.
+                spark_iceberg "refresh table ${sparkSource}"
+                sql "refresh table ${source}"
+                def rows = spark_iceberg("select rid, score, metric from ${sparkSource} order by rid")
+                assertSparkDorisResultEquals(rows, sql("select rid, score, metric from ${source} order by rid"))
+                assertSparkDorisResultEquals(rows.collect { [it[2], it[1]] },
+                        sql("select metric, score from ${source} order by rid"))
+                assertSparkDorisResultEquals(rows.findAll { it[1] == null }.collect { [it[0]] },
+                        sql("select rid from ${source} where score is null order by rid"))
+                assertSparkDorisResultEquals(rows.findAll { it[1]?.toString() == "39" }.collect { [it[0]] },
+                        sql("select rid from ${source} where score = 39 order by rid"))
+            }
+            // The fields in the imported row are reordered. Parquet alone starts with positional IDs.
+            compareImported()
+            ["Legacy", "legacy", null].each { alias ->
+                String field = alias == null ? "" : """,{"field-id":2,"names":["${alias}"]}"""
+                sql """alter table ${source} set ('schema.name-mapping.default'=
+                    '[{"field-id":1,"names":["rid"]},{"field-id":3,"names":["metric"]}${field}]')"""
+                compareImported()
+            }
+            spark_iceberg "alter table ${sparkSource} unset tblproperties ('schema.name-mapping.default')"
+            compareImported()
+
+            // Both the imported alias and the ID-bearing file belong to the renamed column.
+            // The newly added column with its old spelling can only have values in the last file.
+            spark_iceberg_multi """
+                alter table ${sparkSource} rename column score to retained_score;
+                alter table ${sparkSource} add column score int;
+                insert into ${sparkSource} values (3, 73, 74, 75);
+                alter table ${sparkSource} set tblproperties ('schema.name-mapping.default'=
+                    '[{"field-id":1,"names":["rid"]},{"field-id":2,"names":["Legacy"]},
+                      {"field-id":3,"names":["metric"]},{"field-id":4,"names":["score"]}]');
+            """
+            sql "refresh table ${source}"
+            assertSparkDorisResultEquals(
+                    spark_iceberg("select rid, retained_score, metric, score from ${sparkSource} order by rid"),
+                    sql("select rid, retained_score, metric, score from ${source} order by rid"))
+            check_sqls_result_equal "select rid from ${source} where score is not null order by rid",
+                    "select rid from ${source} where rid = 3 order by rid"
+        }
     } finally {
+        sql "set enable_sql_cache = '${previousCache}'"
         sql """set enable_file_scanner_v2=true"""
         sql """drop catalog if exists ${catalogName}"""
+        runInSparkContainer("rm -f ${fixtureDir}/*.class ${fixtureDir}/*.java && if [ -d ${fixtureDir} ]; then rmdir ${fixtureDir}; fi")
     }
 }

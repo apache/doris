@@ -277,7 +277,62 @@ suite("test_iceberg_partition_evolution_format_scanner",
             queries.eachWithIndex { statement, idx ->
                 assertEquals(baseline[idx], sql(statement))
             }
-            spark_iceberg "drop table if exists ${qualified}"
+
+            // The numeric names collide with sibling IDs. Read the complete objects as well
+            // as individual leaves so that pruning cannot conceal a bad whole-struct binding.
+            String numeric = "numeric_fields_${format}"
+            String sparkTable = "demo.${dbName}.${numeric}"
+            spark_iceberg_multi """
+                drop table if exists ${sparkTable};
+                create table ${sparkTable} (
+                    rid int,
+                    payload struct<original:int, `5`:int, `007`:int>,
+                    items array<struct<original:int, `9`:int>>,
+                    attrs map<string, struct<original:int, `13`:int>>
+                ) using iceberg tblproperties ('format-version'='2', 'write.format.default'='${format}');
+                insert into ${sparkTable} values
+                    (1, named_struct('original', 11, '5', 12, '007', 13),
+                        array(named_struct('original', 21, '9', 22)),
+                        map('x', named_struct('original', 31, '13', 32))),
+                    (2, null, array(), map()),
+                    (3, null, null, null);
+            """
+            def compareNumeric = {
+                sql "refresh catalog ${catalogName}"
+                def expected = spark_iceberg("""
+                    select rid, to_json(payload, map('ignoreNullFields', 'false')), to_json(items), to_json(attrs)
+                    from ${sparkTable} order by rid
+                """)
+                def objects = { rows ->
+                    rows.collect { row ->
+                        row.drop(1).collect { value ->
+                            value == null ? null : new groovy.json.JsonSlurper().parseText(value.toString())
+                        }
+                    }
+                }
+                def full = objects(expected)
+                assertEquals(full, objects(sql("select rid, payload, items, attrs from ${numeric} order by rid")))
+                def leaves = full.collect { payload, items, attrs ->
+                    [payload?.get('5'), payload?.get('007'), items ? items[0]['9'] : null, attrs?.get('x')?.get('13')]
+                }
+                assertSparkDorisResultEquals(leaves, sql("""
+                    select struct_element(payload, '5'), struct_element(payload, '007'),
+                           struct_element(element_at(items, 1), '9'), struct_element(element_at(attrs, 'x'), '13')
+                    from ${numeric} order by rid
+                """))
+                assertSparkDorisResultEquals(
+                        spark_iceberg("select rid from ${sparkTable} where payload.`5` is null order by rid"),
+                        sql("select rid from ${numeric} where struct_element(payload, '5') is null order by rid"))
+            }
+            compareNumeric()
+            // Reusing the spelling must not resurrect the old child's value.
+            spark_iceberg_multi """
+                alter table ${sparkTable} drop column payload.`5`;
+                alter table ${sparkTable} add column payload.`5` int;
+                insert into ${sparkTable} values
+                    (4, named_struct('original', 41, '007', 42, '5', 43), null, null);
+            """
+            compareNumeric()
         }
     } finally {
         savedOptions.each { name, value -> sql "set ${name} = '${value}'" }
