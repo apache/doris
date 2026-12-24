@@ -40,10 +40,13 @@ suite("agg_scalar_empty_input") {
     // the base table and the rewritten plan is the one the optimizer picks. k = 9999 matches nothing,
     // and k = 1 holds v = 1, 101, ... 1901.
     sql """INSERT INTO scalar_agg_empty_base SELECT number % 100, number FROM numbers("number" = "2000")"""
-    sql """ANALYZE TABLE scalar_agg_empty_base WITH SYNC"""
-    // Fix the base row count for the cost comparison before the first tablet report.
+    // Supply the base row count and the statistics for filters on k and v before the first tablet report.
     sql """ALTER TABLE scalar_agg_empty_base MODIFY COLUMN k SET STATS
-           ('row_count'='2000', 'ndv'='100', 'num_nulls'='0', 'min_value'='0', 'max_value'='99', 'data_size'='8000')"""
+           ('row_count'='2000', 'ndv'='100', 'num_nulls'='0',
+            'min_value'='0', 'max_value'='99', 'data_size'='8000')"""
+    sql """ALTER TABLE scalar_agg_empty_base MODIFY COLUMN v SET STATS
+           ('row_count'='2000', 'ndv'='2000', 'num_nulls'='0',
+            'min_value'='0', 'max_value'='1999', 'data_size'='8000')"""
 
     def mvSql = """select k, count(*) as cnt, sum(v) as s, min(v) as mn, max(v) as mx """ +
             """from scalar_agg_empty_base group by k"""
