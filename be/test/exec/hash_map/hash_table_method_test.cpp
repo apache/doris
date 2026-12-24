@@ -117,6 +117,58 @@ TEST(HashTableMethodTest, FixedKeysPreserveSharedPayload) {
     EXPECT_EQ(probe->get_int(0), 55);
 }
 
+static void check_decoded_key_columns(const MutableColumns& output, const ColumnRawPtrs& columns,
+                                      const std::vector<size_t>& order, uint32_t rows) {
+    for (size_t j = 0; j < columns.size(); ++j) {
+        ASSERT_EQ(output[j]->size(), rows + 1);
+        EXPECT_EQ(output[j]->compare_at(0, 1, *columns[j], 1), 0);
+        for (size_t i = 0; i < rows; ++i) {
+            EXPECT_EQ(output[j]->compare_at(i + 1, order[i % order.size()], *columns[j], 1), 0);
+        }
+    }
+}
+
+TEST(HashTableMethodTest, DeserializeKeyChunksPreserveRowsAndCursors) {
+    auto ids = ColumnHelper::create_column<DataTypeInt64>({10, 20, 30, 40, 50, 60});
+    auto minutes = ColumnHelper::create_column<DataTypeInt8>({0, 1, 2, 3, 4, 5});
+    auto phrases = ColumnHelper::create_column<DataTypeString>(
+            {"", "x", std::string("a\0b", 3), "end", std::string(2025, 'q'), ""});
+    const ColumnRawPtrs columns {ids.get(), minutes.get(), phrases.get()};
+    MethodSerialized<AggregatedDataWithStringKey> method;
+    Arena arena;
+    std::vector<StringRef> encoded;
+    for (size_t i = 0; i < ids->size(); ++i) {
+        encoded.push_back(
+                method.serialize_keys_to_pool_contiguous(i, columns.size(), columns, arena));
+    }
+
+    // Hash table iteration can return keys in a different order from their arena allocation.
+    const std::vector<size_t> order {3, 0, 4, 1, 5, 2};
+    // Check both sides of the 1024-row boundary and a partial third chunk.
+    for (uint32_t rows : {0U, 1U, 1023U, 1024U, 1025U, 2049U}) {
+        SCOPED_TRACE(rows);
+        MutableColumns output;
+        for (const auto* column : columns) {
+            output.push_back(column->clone_empty());
+            output.back()->insert_from(*column, 1);
+        }
+        std::vector<StringRef> keys;
+        for (size_t i = 0; i < rows; ++i) {
+            keys.push_back(encoded[order[i % order.size()]]);
+        }
+        keys.push_back(encoded[0]); // Unused slot in the last output batch.
+        method.insert_keys_into_columns(keys, output, rows);
+        check_decoded_key_columns(output, columns, order, rows);
+        for (size_t i = 0; i < rows; ++i) {
+            const auto& key = encoded[order[i % order.size()]];
+            EXPECT_EQ(keys[i].data, key.data + key.size);
+            EXPECT_EQ(keys[i].size, 0);
+        }
+        EXPECT_EQ(keys[rows].data, encoded[0].data);
+        EXPECT_EQ(keys[rows].size, encoded[0].size);
+    }
+}
+
 TEST(HashTableMethodTest, testMethodSerialized) {
     MethodSerialized<StringHashMap<IColumn::ColumnIndex>> method;
 

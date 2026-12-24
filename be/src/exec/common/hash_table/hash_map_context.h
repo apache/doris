@@ -286,8 +286,16 @@ struct MethodSerialized : public MethodBase<TData> {
 
     void insert_keys_into_columns(std::vector<StringRef>& input_keys, MutableColumns& key_columns,
                                   const uint32_t num_rows) override {
-        for (auto& column : key_columns) {
-            column->deserialize(input_keys.data(), num_rows);
+        // Hash table iteration can scatter keys across the arena. Decode all fields of
+        // each chunk while its keys are still hot. A single column has no reuse.
+        constexpr uint32_t chunk_rows = 1024;
+        const auto chunk_size = key_columns.size() > 1 ? chunk_rows : num_rows;
+        for (uint32_t offset = 0; offset < num_rows;) {
+            const auto rows = std::min(chunk_size, num_rows - offset);
+            for (auto& column : key_columns) {
+                column->deserialize(input_keys.data() + offset, rows);
+            }
+            offset += rows;
         }
     }
 };
