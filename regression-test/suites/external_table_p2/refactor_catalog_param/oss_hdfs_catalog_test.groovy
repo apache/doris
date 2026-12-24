@@ -104,18 +104,14 @@ suite("oss_hdfs_catalog_test", "p2,external") {
                 ${catalogProperties}
             );
         """
-        sql """
-            switch ${catalog_name};
-        """
-
-        def queryResult = sql """
-            SELECT count(1) FROM ${queryTable};
-        """
-        assert queryResult[0][0] == expectedCount.toInteger()
-
-        sql """
-            DROP CATALOG IF EXISTS ${catalog_name};
-        """
+        try {
+            sql "SWITCH ${catalog_name}"
+            def queryResult = sql "SELECT count(1) FROM ${queryTable}"
+            assert queryResult[0][0] == expectedCount.toInteger()
+        } finally {
+            sql "SWITCH internal"
+            sql "DROP CATALOG IF EXISTS ${catalog_name}"
+        }
     }
 
     /****************OSS_HDFS*******************/
@@ -167,31 +163,33 @@ suite("oss_hdfs_catalog_test", "p2,external") {
         'warehouse' = 'oss://${oss_hdfs_bucket}/ci/paimon-oss-hdfs/${runId}',
     """
     String paimonWriter = "paimon_oss_hdfs_writer_${runId}"
-    sql """
-        CREATE CATALOG ${paimonWriter} PROPERTIES (
-            ${paimonFileSystemProperties + new_oss_hdfs_storage_properties}
-        )
-    """
-    try {
+    withPaimonFixtures { onCleanup ->
+        sql """
+            CREATE CATALOG ${paimonWriter} PROPERTIES (
+                ${paimonFileSystemProperties + new_oss_hdfs_storage_properties}
+            )
+        """
+        onCleanup "DROP CATALOG ${paimonWriter}"
         sql "CREATE DATABASE ${paimonWriter}.paimon_oss_hdfs"
+        onCleanup "DROP DATABASE IF EXISTS ${paimonWriter}.paimon_oss_hdfs"
         sql """
             CREATE TABLE ${paimonWriter}.paimon_oss_hdfs.external_test_table (id INT, label STRING)
             ENGINE=paimon PROPERTIES ("bucket" = "-1")
         """
+        onCleanup "DROP TABLE IF EXISTS ${paimonWriter}.paimon_oss_hdfs.external_test_table"
         sql "INSERT INTO ${paimonWriter}.paimon_oss_hdfs.external_test_table VALUES (1, 'oss-hdfs')"
-    } finally {
-        sql "DROP CATALOG ${paimonWriter}"
-    }
+        onCleanup "SET force_jni_scanner=false"
 
-    def paimonReaders = [
-        legacy: old_oss_hdfs_storage_properties,
-        enabled: usingOSSHDFSProps + old_oss_hdfs_storage_properties,
-        explicit: new_oss_hdfs_storage_properties,
-    ]
-    paimonReaders.each { variant, storageProperties ->
-        for (boolean forceJniScanner : [true, false]) {
-            testQuery("paimon_oss_hdfs_${variant}_${runId}", paimonFileSystemProperties + storageProperties,
-                    "paimon_oss_hdfs.external_test_table", "1", forceJniScanner)
+        def paimonReaders = [
+            legacy: old_oss_hdfs_storage_properties,
+            enabled: usingOSSHDFSProps + old_oss_hdfs_storage_properties,
+            explicit: new_oss_hdfs_storage_properties,
+        ]
+        paimonReaders.each { variant, storageProperties ->
+            for (boolean forceJniScanner : [true, false]) {
+                testQuery("paimon_oss_hdfs_${variant}_${runId}", paimonFileSystemProperties + storageProperties,
+                        "paimon_oss_hdfs.external_test_table", "1", forceJniScanner)
+            }
         }
     }
 
@@ -247,7 +245,7 @@ suite("oss_hdfs_catalog_test", "p2,external") {
                   'warehouse' = 'oss://${oss_hdfs_parent_path}/iceberg-hms-oss-hdfs-warehouse/',
     """
     testQueryAndInsert(iceberg_hms_type_prop  + warehouse + old_oss_hdfs_storage_properties, "iceberg_hms_on_oss_hdfs_old",null)
-    testQueryAndInsert(iceberg_hms_type_prop  + oss_hdfs_endpoint + warehouse + old_oss_hdfs_storage_properties, "iceberg_hms_on_oss_hdfs_old",null)
+    testQueryAndInsert(iceberg_hms_type_prop + usingOSSHDFSProps + warehouse + old_oss_hdfs_storage_properties, "iceberg_hms_on_oss_hdfs_old",null)
 
     testQueryAndInsert(iceberg_hms_type_prop  + warehouse + new_oss_hdfs_storage_properties , "iceberg_hms_on_oss_hdfs_new",null)
     

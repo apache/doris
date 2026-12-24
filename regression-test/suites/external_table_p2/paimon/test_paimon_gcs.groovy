@@ -44,25 +44,25 @@ suite("test_paimon_gcs", "p2,external") {
     }
 
     String writer = "paimon_gcs_writer_${runId}"
-    createCatalog(writer, "gs", true)
-    try {
+    withPaimonFixtures { onCleanup ->
+        createCatalog(writer, "gs", true)
+        onCleanup "DROP CATALOG ${writer}"
         sql "CREATE DATABASE ${writer}.gcs_db"
+        onCleanup "DROP DATABASE IF EXISTS ${writer}.gcs_db"
         sql """
             CREATE TABLE ${writer}.gcs_db.gcs_fixture (id INT, label STRING)
             ENGINE=paimon PROPERTIES ("bucket" = "-1")
         """
+        onCleanup "DROP TABLE IF EXISTS ${writer}.gcs_db.gcs_fixture"
         sql "INSERT INTO ${writer}.gcs_db.gcs_fixture VALUES (1, 'one'), (2, 'two')"
         sql "INSERT INTO ${writer}.gcs_db.gcs_fixture VALUES (3, 'three')"
-    } finally {
-        sql "DROP CATALOG ${writer}"
-    }
 
-    for (String propertyPrefix : ["gs", "s3"]) {
-        for (boolean withRegion : [false, true]) {
-            String tag = propertyPrefix + (withRegion ? "_with_region" : "_without_region")
-            String catalog = "paimon_gcs_${tag}_${runId}"
-            createCatalog(catalog, propertyPrefix, withRegion)
-            try {
+        for (String propertyPrefix : ["gs", "s3"]) {
+            for (boolean withRegion : [false, true]) {
+                String tag = propertyPrefix + (withRegion ? "_with_region" : "_without_region")
+                String catalog = "paimon_gcs_${tag}_${runId}"
+                createCatalog(catalog, propertyPrefix, withRegion)
+                onCleanup "DROP CATALOG ${catalog}"
                 "order_qt_${tag}" "SELECT id, label FROM ${catalog}.gcs_db.gcs_fixture"
                 "order_qt_${tag}_snapshot_1" """
                     SELECT id, label FROM ${catalog}.gcs_db.gcs_fixture FOR VERSION AS OF 1
@@ -74,8 +74,6 @@ suite("test_paimon_gcs", "p2,external") {
                 "order_qt_${tag}_snapshots" """
                     SELECT snapshot_id, total_record_count FROM ${catalog}.gcs_db.gcs_fixture\$snapshots
                 """
-            } finally {
-                sql "DROP CATALOG ${catalog}"
             }
         }
     }

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.StorageConfig
+
 suite("test_outfile_s3_storage", "p2,external") {
     String enabled = context.config.otherConfigs.get("enableRefactorParamsTest")
     if (enabled == null || enabled.equalsIgnoreCase("false")) {
@@ -23,9 +25,9 @@ suite("test_outfile_s3_storage", "p2,external") {
     def export_table_name = "test_outfile_s3_storage"
 
     def s3_tvf = {bucket, s3_endpoint, region, ak, sk, path ->
-        // http schema
+        String base = StorageConfig.fixtureUrl("S3", bucket, s3_endpoint, "http")
         order_qt_s3_tvf_1_http """ SELECT * FROM S3 (
-            "uri" = "http://${bucket}.${s3_endpoint}${path}0.parquet",
+            "uri" = "${base}${path}0.parquet",
             "s3.access_key"= "${ak}",
             "s3.secret_key" = "${sk}",
             "format" = "parquet",
@@ -70,8 +72,8 @@ suite("test_outfile_s3_storage", "p2,external") {
      *****************************      TEST AWS      *****************************************************
      *******************************************************************************************************/
     try {
-        ak = context.config.otherConfigs.get("awsAccessKey")
-        sk = context.config.otherConfigs.get("awsSecretKey")
+        ak = requireConf("awsAccessKey")
+        sk = requireConf("awsSecretKey")
         s3_endpoint = requireConf("awsEndpoint")
         region = requireConf("awsRegion")
         bucket = requireConf("awsBucket")
@@ -115,8 +117,8 @@ suite("test_outfile_s3_storage", "p2,external") {
      *****************************      TEST COS & COSN    *************************************************
      *******************************************************************************************************/
     try {
-        ak = context.config.otherConfigs.get("cosAccessKey")
-        sk = context.config.otherConfigs.get("cosSecretKey")
+        ak = requireConf("cosAccessKey")
+        sk = requireConf("cosSecretKey")
         s3_endpoint = requireConf("cosEndpoint")
         region = requireConf("cosRegion");
         bucket = requireConf("cosBucket")
@@ -160,8 +162,8 @@ suite("test_outfile_s3_storage", "p2,external") {
      *****************************      TEST OSS    ********************************************************
      *******************************************************************************************************/
     try {
-        ak = context.config.otherConfigs.get("ossAccessKey")
-        sk = context.config.otherConfigs.get("ossSecretKey")
+        ak = requireConf("ossAccessKey")
+        sk = requireConf("ossSecretKey")
         s3_endpoint = requireConf("ossEndpoint")
         region = requireConf("ossRegion")
         bucket = requireConf("ossBucket");

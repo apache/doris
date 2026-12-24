@@ -42,10 +42,17 @@ hive_download_verified() (
     mkdir -p "$(dirname "$target")" || exit 1
     tmp=$(mktemp "$target.tmp.XXXXXXXX") || exit 1
     trap 'rm -f "$tmp"' EXIT
+    local source_type=url
+    if [[ ${1:-} == --local ]]; then
+        source_type=file
+        shift
+    fi
     for url; do
-        echo "Downloading Hive fixture ${target##*/}" >&2
-        if ! curl -fsSL --retry 2 --connect-timeout 10 --max-time 1800 -o "$tmp" "$url"; then
-            continue
+        if [[ $source_type == file ]]; then
+            cp -- "$url" "$tmp" || continue
+        else
+            echo "Downloading Hive fixture ${target##*/}" >&2
+            curl -fsSL --retry 2 --connect-timeout 10 --max-time 1800 -o "$tmp" "$url" || continue
         fi
         if [[ $(hive_sha256 "$tmp") == "$expected" ]]; then
             chmod 0444 "$tmp" && mv -f "$tmp" "$target"
@@ -73,7 +80,7 @@ hive_download_fixture() {
     local target=$1 sha=$2 prefix=$3 object=$4
     local staged="${HIVE_FIXTURE_ARTIFACT_DIR:-}/$object"
     if [[ -n ${HIVE_FIXTURE_ARTIFACT_DIR:-} && -f $staged ]]; then
-        hive_download_verified "$target" "$sha" "file://$staged"
+        hive_download_verified "$target" "$sha" --local "$staged"
     elif [[ -n $prefix ]]; then
         hive_download_verified "$target" "$sha" "${prefix%/}/$object"
     else

@@ -105,26 +105,24 @@ suite("azure_blob_all_test", "p2,external") {
         }
 
         String writer = "paimon_azure_${protocol}_writer_${runId}"
-        createPaimonCatalog(writer)
-        try {
+        withPaimonFixtures { onCleanup ->
+            createPaimonCatalog(writer)
+            onCleanup "DROP CATALOG ${writer}"
             sql "CREATE DATABASE ${writer}.paimon_azure"
+            onCleanup "DROP DATABASE IF EXISTS ${writer}.paimon_azure"
             sql """
                 CREATE TABLE ${writer}.paimon_azure.external_test_table (id INT, label STRING)
                 ENGINE=paimon PROPERTIES ("bucket" = "-1")
             """
+            onCleanup "DROP TABLE IF EXISTS ${writer}.paimon_azure.external_test_table"
             sql "INSERT INTO ${writer}.paimon_azure.external_test_table VALUES (1, 'one'), (2, 'two')"
-        } finally {
-            sql "DROP CATALOG ${writer}"
-        }
 
-        String reader = "paimon_azure_${protocol}_reader_${runId}"
-        createPaimonCatalog(reader)
-        try {
+            String reader = "paimon_azure_${protocol}_reader_${runId}"
+            createPaimonCatalog(reader)
+            onCleanup "DROP CATALOG ${reader}"
             "order_qt_paimon_${protocol}" """
                 SELECT id, label FROM ${reader}.paimon_azure.external_test_table
             """
-        } finally {
-            sql "DROP CATALOG ${reader}"
         }
     }
 }

@@ -31,18 +31,21 @@ suite("test_paimon_hms_catalog_write", "p2,external") {
     String appendTable = "test_paimon_hms_write_append"
     String primaryKeyTable = "test_paimon_hms_write_pk"
 
-    sql """
-        CREATE CATALOG `${catalogName}` PROPERTIES (
-            'type' = 'paimon',
-            'paimon.catalog.type' = 'hms',
-            'hive.metastore.uris' = 'thrift://${externalEnvIp}:${hmsPort}',
-            'warehouse' = 'hdfs://${externalEnvIp}:${hdfsPort}/user/hive/warehouse/ci/paimon-hms/${runId}',
-            'fs.defaultFS' = 'hdfs://${externalEnvIp}:${hdfsPort}'
-        )
-    """
-    try {
+    withPaimonFixtures { onCleanup ->
+        sql """
+            CREATE CATALOG `${catalogName}` PROPERTIES (
+                'type' = 'paimon',
+                'paimon.catalog.type' = 'hms',
+                'hive.metastore.uris' = 'thrift://${externalEnvIp}:${hmsPort}',
+                'warehouse' = 'hdfs://${externalEnvIp}:${hdfsPort}/user/hive/warehouse/ci/paimon-hms/${runId}',
+                'fs.defaultFS' = 'hdfs://${externalEnvIp}:${hdfsPort}'
+            )
+        """
+        onCleanup "DROP CATALOG ${catalogName}"
         sql """SWITCH `${catalogName}`"""
+        onCleanup "SWITCH internal"
         sql """CREATE DATABASE `${dbName}`"""
+        onCleanup "DROP DATABASE IF EXISTS ${catalogName}.${dbName}"
         sql """USE `${dbName}`"""
 
         sql """
@@ -54,6 +57,7 @@ suite("test_paimon_hms_catalog_write", "p2,external") {
             ) ENGINE=paimon
             PARTITION BY (region) ()
         """
+        onCleanup "DROP TABLE IF EXISTS ${catalogName}.${dbName}.${appendTable}"
         sql """
             INSERT INTO `${appendTable}` VALUES
                 (1, 'alice', 95.5, 'east'),
@@ -91,6 +95,7 @@ suite("test_paimon_hms_catalog_write", "p2,external") {
                 'bucket-key' = 'user_id'
             )
         """
+        onCleanup "DROP TABLE IF EXISTS ${catalogName}.${dbName}.${primaryKeyTable}"
         sql """
             INSERT INTO `${primaryKeyTable}` VALUES
                 (1, 100, 'click', 1.0),
@@ -103,8 +108,5 @@ suite("test_paimon_hms_catalog_write", "p2,external") {
             FROM `${primaryKeyTable}`
             ORDER BY user_id, event_time
         """
-    } finally {
-        sql "SWITCH internal"
-        sql "DROP CATALOG `${catalogName}`"
     }
 }

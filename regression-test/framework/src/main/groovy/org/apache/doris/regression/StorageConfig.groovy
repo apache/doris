@@ -34,6 +34,32 @@ final class StorageConfig {
         return url.contains("://") ? url : "${defaultScheme}://${url}".toString()
     }
 
+    static String endpointAuthority(String endpoint) {
+        URI url = URI.create(endpointUrl(endpoint))
+        if (!url.rawAuthority || url.rawUserInfo != null || url.rawPath || url.rawQuery != null || url.rawFragment != null) {
+            throw new IllegalArgumentException("Storage endpoint must be a host with optional scheme and port")
+        }
+        return url.rawAuthority
+    }
+
+    // Migrate the legacy generic profile once so every consumer sees the same Blob URL.
+    static void normalizeAzureEndpoint(Properties properties) {
+        if (!"azure".equalsIgnoreCase(configured(properties, "s3Provider"))) {
+            return
+        }
+        String endpoint = configured(properties, "s3Endpoint")
+        if (endpoint == "azure-endpoint") {
+            String account = configured(properties, "ak")
+            if (account == null) {
+                throw new IllegalArgumentException("Missing regression config: ak")
+            }
+            endpoint = "${account}.blob.core.windows.net"
+        }
+        if (endpoint != null) {
+            properties.setProperty("s3Endpoint", endpointUrl(endpoint))
+        }
+    }
+
     static String fixtureUrl(String provider, String bucket, String endpoint, String defaultScheme) {
         String url = endpointUrl(endpoint, defaultScheme)
         if (provider.equalsIgnoreCase("azure")) {
