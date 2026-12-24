@@ -104,13 +104,12 @@ suite("oss_hdfs_catalog_test", "p2,external") {
                 ${catalogProperties}
             );
         """
-        try {
+        withPaimonFixtures { onCleanup ->
+            onCleanup "DROP CATALOG IF EXISTS ${catalog_name}"
             sql "SWITCH ${catalog_name}"
+            onCleanup "SWITCH internal"
             def queryResult = sql "SELECT count(1) FROM ${queryTable}"
             assert queryResult[0][0] == expectedCount.toInteger()
-        } finally {
-            sql "SWITCH internal"
-            sql "DROP CATALOG IF EXISTS ${catalog_name}"
         }
     }
 

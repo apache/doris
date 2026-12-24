@@ -42,6 +42,12 @@ final class StorageConfig {
         return url.rawAuthority
     }
 
+    // OSS can infer a regional endpoint only from an unqualified Aliyun host.
+    // For a port or custom host, pass the configured endpoint instead of falling back to the internal network.
+    static String ossTvfEndpointKey(String authority) {
+        return authority ==~ /(?:s3\.)?oss-[a-z0-9-]+\.aliyuncs\.com/ ? "" : "s3.endpoint"
+    }
+
     // Migrate the legacy generic profile once so every consumer sees the same Blob URL.
     static void normalizeAzureEndpoint(Properties properties) {
         if (!"azure".equalsIgnoreCase(configured(properties, "s3Provider"))) {

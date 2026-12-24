@@ -174,24 +174,25 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
         sk = requireConf("ossSecretKey")
         s3_endpoint = requireConf("ossEndpoint")
         String authority = StorageConfig.endpointAuthority(s3_endpoint)
+        String endpointKey = StorageConfig.ossTvfEndpointKey(authority)
         region = requireConf("ossRegion")
         bucket = requireConf("ossBucket");
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
-        s3_tvf("http://${bucket}.${authority}", "", "s3.access_key", "s3.secret_key", "region", "false");
-        s3_tvf("http://${bucket}.${authority}", "", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "region", "false");
-        s3_tvf("http://${bucket}.${authority}", "", "s3.access_key", "s3.secret_key", "s3.region", "false");
-        s3_tvf("oss://${bucket}.${s3_endpoint}", "", "s3.access_key", "s3.secret_key", "s3.region", "false");
-        s3_tvf("s3://${bucket}.${s3_endpoint}", "", "s3.access_key", "s3.secret_key", "s3.region", "false");
+        s3_tvf("http://${bucket}.${authority}", endpointKey, "s3.access_key", "s3.secret_key", "region", "false");
+        s3_tvf("http://${bucket}.${authority}", endpointKey, "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "region", "false");
+        s3_tvf("http://${bucket}.${authority}", endpointKey, "s3.access_key", "s3.secret_key", "s3.region", "false");
+        s3_tvf("oss://${bucket}.${authority}", "s3.endpoint", "s3.access_key", "s3.secret_key", "s3.region", "false");
+        s3_tvf("s3://${bucket}.${authority}", "s3.endpoint", "s3.access_key", "s3.secret_key", "s3.region", "false");
         shouldFail {
             // it's OSS 
-            s3_tvf("http://${bucket}.${authority}", "", "s3.access_key", "cos.secret_key", "region", "false");
+            s3_tvf("http://${bucket}.${authority}", endpointKey, "s3.access_key", "cos.secret_key", "region", "false");
         }
-        s3_tvf("http://${bucket}.${authority}", "", "s3.access_key", "s3.secret_key", "region", "false");
-        //endpoint field is no valid, so we extract the endpoint from uri
-        s3_tvf("http://${bucket}.${authority}", "cos.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
+        s3_tvf("http://${bucket}.${authority}", endpointKey, "s3.access_key", "s3.secret_key", "region", "false");
+        // An unrelated COS key must not prevent inference on regional OSS hosts.
+        s3_tvf("http://${bucket}.${authority}", endpointKey ?: "cos.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
         s3_tvf("http://${bucket}.${authority}", "s3.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
 
         // TODO(ftw): Note this case

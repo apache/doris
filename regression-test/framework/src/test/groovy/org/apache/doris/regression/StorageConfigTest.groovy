@@ -56,6 +56,15 @@ class StorageConfigTest {
     }
 
     @Test
+    void ossTvfInfersOnlyRegionalHostsWithoutPorts() {
+        assertEquals("", StorageConfig.ossTvfEndpointKey("oss-cn-beijing.aliyuncs.com"))
+        assertEquals("", StorageConfig.ossTvfEndpointKey("oss-cn-beijing-internal.aliyuncs.com"))
+        assertEquals("s3.endpoint", StorageConfig.ossTvfEndpointKey("oss-cn-beijing.aliyuncs.com:443"))
+        assertEquals("s3.endpoint", StorageConfig.ossTvfEndpointKey("storage.example.test:9000"))
+        assertEquals("s3.endpoint", StorageConfig.ossTvfEndpointKey("storage.example.test"))
+    }
+
+    @Test
     void legacyAzureProfileMigratesToTheAccountEndpoint() {
         File conf = new File(configDirectory, "regression-conf.groovy")
         conf.text = """

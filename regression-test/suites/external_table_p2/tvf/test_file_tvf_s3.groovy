@@ -123,15 +123,16 @@ suite("test_file_tvf_s3", "p2") {
         sk = requireConf("ossSecretKey")
         s3_endpoint = requireConf("ossEndpoint")
         String authority = StorageConfig.endpointAuthority(s3_endpoint)
+        String endpointKey = StorageConfig.ossTvfEndpointKey(authority)
         region = requireConf("ossRegion")
         bucket = requireConf("ossBucket");
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
-        file_s3_tvf("http://${bucket}.${authority}", "", "s3.access_key" , "s3.secret_key", "region", "false");
-        file_s3_tvf("http://${bucket}.${authority}", "", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
-        file_s3_tvf("http://${bucket}.${authority}", "", "s3.access_key" , "s3.secret_key", "s3.region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", endpointKey, "s3.access_key" , "s3.secret_key", "region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", endpointKey, "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", endpointKey, "s3.access_key" , "s3.secret_key", "s3.region", "false");
         file_s3_tvf("http://${bucket}.${authority}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
 
         file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");

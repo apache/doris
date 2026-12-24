@@ -28,6 +28,7 @@ suite("test_outfile_s3_storage", "p2,external") {
         String base = StorageConfig.fixtureUrl("S3", bucket, s3_endpoint, "http")
         order_qt_s3_tvf_1_http """ SELECT * FROM S3 (
             "uri" = "${base}${path}0.parquet",
+            "s3.endpoint" = "${s3_endpoint}",
             "s3.access_key"= "${ak}",
             "s3.secret_key" = "${sk}",
             "format" = "parquet",

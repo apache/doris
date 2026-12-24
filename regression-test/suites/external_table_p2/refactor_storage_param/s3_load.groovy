@@ -80,7 +80,7 @@ suite("refactor_storage_param_s3_load", "p2,external") {
     def outfile_path = outfile_to_S3(bucket, endpoint, region, ak, sk);
     def filePath = outfile_path.replace("s3://${bucket}", "")
 
-    def s3Load = { String objFilePath, String objBucket, String objEndpointName, String objEndpoint, String objRegionName, String objRegion, String objAkName, String objAk, String objSkName, String objSk, String usePathStyle ->
+    def s3Load = { String objFilePath, String objBucket, String objEndpointName, String objEndpoint, String objRegionName, String objRegion, String objAkName, String objAk, String objSkName, String objSk, String usePathStyle, String expectedError = null ->
 
         def dataCountResult = sql """
             SELECT count(*) FROM ${s3table}
@@ -115,10 +115,18 @@ suite("refactor_storage_param_s3_load", "p2,external") {
            show load where label = '${label}'
            """
             if (loadResult.get(0).get(2) == 'CANCELLED' || loadResult.get(0).get(2) == 'FAILED') {
+                if (expectedError != null) {
+                    assertTrue(loadResult[0][7].contains(expectedError), "Unexpected LOAD error: ${loadResult[0][7]}")
+                    return true
+                }
                 println("load failed: " + loadResult.get(0))
                 throw new RuntimeException("load failed"+ loadResult.get(0))
             }
-            return loadResult.get(0).get(2) == 'FINISHED'
+            if (loadResult[0][2] == 'FINISHED') {
+                assertNull(expectedError, "LOAD succeeded for an invalid path")
+                return true
+            }
+            return false
         })
 
     }
@@ -218,10 +226,9 @@ suite("refactor_storage_param_s3_load", "p2,external") {
     shouldFail {
         s3Load("https://${bucket}${filePath}", bucket, "", endpoint, "cos.region", region, "cos.access_key", "", "cos.secret_key", sk, "false")
     }
-    shouldFail {
-        s3Load("https://${bucket}/${authority}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region, "cos.access_key", ak, "obs.secret_key", sk, "")
-
-    }
+    // Moving the endpoint into the object key must fail during file discovery, after credential validation.
+    s3Load("https://${bucket}/${authority}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region,
+            "cos.access_key", ak, "cos.secret_key", sk, "", "No source files found in the specified paths")
     shouldFail {
         s3Load("https://${bucket}/${authority}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "true")
     }
