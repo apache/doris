@@ -34,9 +34,11 @@ import org.apache.doris.connector.iceberg.IcebergRestEncryptionFileIO;
 import org.apache.doris.connector.iceberg.IcebergVendedCredentials;
 
 import java.lang.ref.WeakReference;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -46,6 +48,11 @@ import java.util.function.Supplier;
  * The protected factory returns package-private RESTTableOperations, so it must be overridden here.
  */
 public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
+    // A table can outlive its catalog delegate. Weak keys preserve the creating delegate's mode
+    // without retaining the operations, its client or its FileIO.
+    private static final Map<RESTTableOperations, Boolean> REFS_MODE_BY_OPERATIONS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
     private final Function<RESTSessionCatalog, FileIO> catalogFileIO;
     private final IcebergVendedCredentials vendedCredentials;
 
@@ -58,6 +65,18 @@ public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
         super(clientBuilder, null);
         this.catalogFileIO = catalogFileIO;
         this.vendedCredentials = vendedCredentials;
+    }
+
+    public static boolean hasLiveSnapshotHistory(TableOperations operations) {
+        // An unmarked REST table does not expose its original snapshot loading mode.
+        return operations instanceof RESTTableOperations
+                && !Boolean.FALSE.equals(REFS_MODE_BY_OPERATIONS.get(operations));
+    }
+
+    private RESTTableOperations rememberSnapshotMode(RESTTableOperations operations) {
+        REFS_MODE_BY_OPERATIONS.put(operations,
+                "refs".equalsIgnoreCase(properties().get(RESTCatalogProperties.SNAPSHOT_LOADING_MODE)));
+        return operations;
     }
 
     @Override
@@ -134,15 +153,15 @@ public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
                     });
         }
         if (!encrypted) {
-            return super.newTableOps(client, path, readHeaders, mutationHeaders, io, metadata,
-                    endpoints, readQueryParams);
+            return rememberSnapshotMode(super.newTableOps(client, path, readHeaders, mutationHeaders, io, metadata,
+                    endpoints, readQueryParams));
         }
         Objects.requireNonNull(shared, "REST catalog FileIO ownership");
         // SDK 304 suppliers share snapshots whose manifest descriptors retain decrypted keys across statements.
         TableMetadata privateMetadata = metadata.formatVersion() == 3
                 ? DorisReadTableMetadata.copy(metadata) : metadata;
-        return new EncryptedTableOperations(client, path, readHeaders, mutationHeaders, io,
-                privateMetadata, endpoints, readQueryParams, io != shared);
+        return rememberSnapshotMode(new EncryptedTableOperations(client, path, readHeaders, mutationHeaders, io,
+                privateMetadata, endpoints, readQueryParams, io != shared));
     }
 
     private static final class EncryptedTableOperations extends RESTTableOperations {

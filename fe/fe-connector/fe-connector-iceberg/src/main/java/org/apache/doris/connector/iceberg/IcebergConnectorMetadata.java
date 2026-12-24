@@ -229,7 +229,6 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     private final ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache;
     private final ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache;
     private final IcebergCatalogResourceTracker resourceTracker;
-    private final boolean stablePartitionHistory;
 
     public IcebergConnectorMetadata(IcebergCatalogOps catalogOps, IcebergCatalogProperties catalogProps,
             ConnectorContext context) {
@@ -278,7 +277,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache) {
         this(catalogOps, catalogProps, context, latestSnapshotCache, tableCache, partitionCache, commentCache,
-                mvccPartitionViewCache, listPartitionsViewCache, null, true);
+                mvccPartitionViewCache, listPartitionsViewCache, null);
     }
 
     IcebergConnectorMetadata(IcebergCatalogOps catalogOps, IcebergCatalogProperties catalogProps,
@@ -287,19 +286,18 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             IcebergCommentCache commentCache,
             ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache,
-            IcebergCatalogResourceTracker resourceTracker, boolean stablePartitionHistory) {
+            IcebergCatalogResourceTracker resourceTracker) {
         this.catalogOps = catalogOps;
         this.catalogProps = catalogProps;
         this.properties = catalogProps.getRaw();
         this.context = context;
         this.latestSnapshotCache = latestSnapshotCache;
         this.tableCache = tableCache;
-        this.partitionCache = stablePartitionHistory ? partitionCache : null;
+        this.partitionCache = partitionCache;
         this.commentCache = commentCache;
-        this.mvccPartitionViewCache = stablePartitionHistory ? mvccPartitionViewCache : null;
-        this.listPartitionsViewCache = stablePartitionHistory ? listPartitionsViewCache : null;
+        this.mvccPartitionViewCache = mvccPartitionViewCache;
+        this.listPartitionsViewCache = listPartitionsViewCache;
         this.resourceTracker = resourceTracker;
-        this.stablePartitionHistory = stablePartitionHistory;
     }
 
     // ========== ConnectorSchemaOps ==========
@@ -2960,7 +2958,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     @Override
     public Optional<String> getPartitionViewVersion(ConnectorSession session, ConnectorTableHandle handle) {
         IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
-        if (!stablePartitionHistory || !iceHandle.hasSnapshotPin() || session == null
+        if (!iceHandle.hasSnapshotPin() || session == null
                 || session.getStatementScope() == ConnectorStatementScope.NONE) {
             // The view needs both a frozen table and the snapshot history belonging to its metadata file.
             return Optional.empty();

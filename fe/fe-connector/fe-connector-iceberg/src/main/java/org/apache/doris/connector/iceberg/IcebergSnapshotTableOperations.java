@@ -29,6 +29,7 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
+import org.apache.iceberg.rest.DorisRESTSessionCatalog;
 import org.apache.iceberg.util.ByteBuffers;
 
 import java.nio.ByteBuffer;
@@ -66,8 +67,19 @@ final class IcebergSnapshotTableOperations implements TableOperations {
     static Optional<String> partitionMetadataVersion(Table table) {
         // A location can be reused after a Hadoop table is dropped and recreated.
         return publishedMetadata(table)
-                .filter(metadata -> metadata.uuid() != null)
+                .filter(metadata -> metadata.uuid() != null && !DorisRESTSessionCatalog.hasLiveSnapshotHistory(
+                        sourceOperations(((BaseTable) table).operations())))
                 .map(metadata -> metadata.uuid() + ":" + metadata.metadataFileLocation());
+    }
+
+    private static TableOperations sourceOperations(TableOperations operations) {
+        if (operations instanceof IcebergSnapshotTableOperations) {
+            return sourceOperations(((IcebergSnapshotTableOperations) operations).delegate);
+        }
+        if (operations instanceof IcebergAuthenticatedTableOperations) {
+            return sourceOperations(((IcebergAuthenticatedTableOperations) operations).delegate());
+        }
+        return operations;
     }
 
     static Table v4ReadTable(Table table) {
