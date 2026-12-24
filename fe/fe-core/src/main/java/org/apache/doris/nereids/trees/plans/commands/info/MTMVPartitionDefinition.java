@@ -168,6 +168,13 @@ public class MTMVPartitionDefinition {
                     return false;
                 }
                 matchedExpectedUnit = true;
+            } else if (info.getPartitionExpression().isPresent()
+                    && info.getPartitionExpression().get() instanceof DateTrunc) {
+                Optional<String> rawUnit = PartitionIncrementMaintainer.extractDateTruncUnit(
+                        (DateTrunc) info.getPartitionExpression().get());
+                if (rawUnit != null && rawUnit.isPresent() && expectedUnit.equalsIgnoreCase(rawUnit.get())) {
+                    matchedExpectedUnit = true;
+                }
             }
         }
         return matchedExpectedUnit;

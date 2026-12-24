@@ -70,6 +70,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -208,11 +209,12 @@ public class MaterializedViewUtils {
     /**
      * Check that each partition expression has at most one date_trunc, all tracked base partition
      * columns with date_trunc use the same time unit, and multiple references to the same base table
-     * agree on whether and how they truncate.
+     * agree on the physical partition column as well as whether and how they truncate.
      */
     private static boolean checkPartitionRefExpression(Collection<RelatedTableColumnInfo> refExpressions) {
         String expectedDateTruncUnit = null;
         Map<BaseTableInfo, Optional<String>> originalTableUnits = new HashMap<>();
+        Map<BaseTableInfo, String> tablePartitionColumns = new HashMap<>();
         for (RelatedTableColumnInfo tableColumnInfo : refExpressions) {
             Optional<String> unit = PartitionIncrementMaintainer.extractDateTruncUnit(tableColumnInfo);
             if (unit == null) {
@@ -228,9 +230,17 @@ public class MaterializedViewUtils {
                     return false;
                 }
             }
-            if (tableColumnInfo.isOriginalPartition()) {
-                BaseTableInfo tableInfo = tableColumnInfo.getTableInfo();
-                if (tableInfo != null) {
+            BaseTableInfo tableInfo = tableColumnInfo.getTableInfo();
+            if (tableInfo != null) {
+                String columnStr = tableColumnInfo.getColumnStr();
+                if (columnStr != null) {
+                    String normalizedCol = columnStr.toLowerCase(Locale.ROOT);
+                    String previousCol = tablePartitionColumns.putIfAbsent(tableInfo, normalizedCol);
+                    if (previousCol != null && !previousCol.equals(normalizedCol)) {
+                        return false;
+                    }
+                }
+                if (tableColumnInfo.isOriginalPartition()) {
                     Optional<String> previousUnit = originalTableUnits.putIfAbsent(tableInfo, unit);
                     if (previousUnit != null && !previousUnit.equals(unit)) {
                         return false;

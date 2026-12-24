@@ -26,8 +26,12 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
+import org.apache.doris.nereids.rules.exploration.mv.PartitionIncrementMaintainer.PartitionIncrementCheckContext;
+import org.apache.doris.nereids.rules.exploration.mv.RelatedTableInfo.RelatedTableColumnInfo;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.MTMVPartitionDefinition;
+import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.utframe.TestWithFeService;
@@ -423,6 +427,127 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
         Assertions.assertTrue(reanalyzedExpr.contains("'month'"),
                 "Expected month rollup expression after reanalysis, got: " + reanalyzedExpr);
         Assertions.assertEquals(2, analyzed.getPctInfos().size());
+    }
+
+    @Test
+    void testRejectMultiColumnListPartitionMismatchAcrossUnion() throws Exception {
+        createTable("CREATE TABLE list_two_col_src (d1 INT NOT NULL, d2 INT NOT NULL, v INT) "
+                + "DUPLICATE KEY(d1, d2) PARTITION BY LIST(d1, d2) "
+                + "(PARTITION p1 VALUES IN (('1', '2')), PARTITION p2 VALUES IN (('2', '1'))) "
+                + "DISTRIBUTED BY HASH(d1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        Assertions.assertThrows(Exception.class,
+                () -> createPartitionedMv("list_two_col_mv", "q",
+                        "SELECT d1 AS q, v FROM list_two_col_src WHERE v = 10 "
+                                + "UNION ALL SELECT d2 AS q, v FROM list_two_col_src WHERE v = 20"));
+    }
+
+    @Test
+    void testRejectSharedCteUnionWithSecondTrackedOutputMismatch() throws Exception {
+        createDateSource("cte_multi_out_t");
+        createDateSource("cte_multi_out_u");
+        boolean prevDisableJoinReorder = connectContext.getSessionVariable().isDisableJoinReorder();
+        connectContext.getSessionVariable().setDisableJoinReorder(true);
+        try {
+            Assertions.assertThrows(Exception.class,
+                    () -> createPartitionedMv("cte_multi_out_mv", "dt",
+                            "WITH c AS ("
+                                    + "SELECT dt, date_trunc(dt, 'hour') AS k, v FROM cte_multi_out_t "
+                                    + "UNION ALL SELECT dt, date_trunc(dt, 'day') AS k, v FROM cte_multi_out_u) "
+                                    + "SELECT a.dt, b.v FROM c a JOIN c b ON a.dt = b.k"));
+        } finally {
+            connectContext.getSessionVariable().setDisableJoinReorder(prevDisableJoinReorder);
+        }
+    }
+
+    @Test
+    void testRejectFailedUnionInvalidatingEarlierSameTableScan() throws Exception {
+        createDateSource("failed_union_t");
+        createTable("CREATE TABLE failed_union_x (dt DATETIME NOT NULL, v VARCHAR(10)) "
+                + "DUPLICATE KEY(dt) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        boolean prevDisableJoinReorder = connectContext.getSessionVariable().isDisableJoinReorder();
+        connectContext.getSessionVariable().setDisableJoinReorder(true);
+        try {
+            Assertions.assertThrows(Exception.class,
+                    () -> createPartitionedMv("failed_union_mv", "dt",
+                            "SELECT a.dt, u.v FROM failed_union_t a JOIN ("
+                                    + "SELECT date_trunc(dt, 'day') AS k, v FROM failed_union_t "
+                                    + "UNION ALL SELECT dt AS k, v FROM failed_union_x) u ON a.dt = u.k"));
+        } finally {
+            connectContext.getSessionVariable().setDisableJoinReorder(prevDisableJoinReorder);
+        }
+    }
+
+    @Test
+    void testRepeatedScanPreservesRequiredDayRollup() throws Exception {
+        createDateSource("repeat_rollup_t");
+        MTMV mv = createPartitionedMv("repeat_rollup_mv", "q",
+                "SELECT a.dt AS q, u.v FROM repeat_rollup_t a JOIN ("
+                        + "SELECT date_trunc(dt, 'day') AS k, v FROM repeat_rollup_t WHERE v = '1' "
+                        + "UNION ALL SELECT date_trunc(dt, 'day') AS k, v FROM repeat_rollup_t WHERE v = '2'"
+                        + ") u ON a.dt = u.k");
+        String createdExpr = mv.getMvPartitionInfo().getExpr()
+                .accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE);
+        Assertions.assertTrue(createdExpr.contains("'day'"),
+                "Expected day rollup expression, got: " + createdExpr);
+    }
+
+    @Test
+    void testNestedUnionWithInnerJoinDerivedKeyPasses() throws Exception {
+        createDateSource("nested_u_a");
+        createDateSource("nested_u_b");
+        createDateSource("nested_u_c");
+        createDateSource("nested_u_d");
+        MTMV mv = createPartitionedMv("nested_u_mv", "q",
+                "SELECT a.dt AS q, u.v FROM nested_u_a a JOIN ("
+                        + "SELECT b.k, c.v FROM (SELECT date_trunc(dt, 'day') AS k FROM nested_u_b) b "
+                        + "JOIN nested_u_c c ON b.k = c.dt "
+                        + "UNION ALL SELECT date_trunc(d.dt, 'day') AS k, d.v FROM nested_u_d d"
+                        + ") u ON a.dt = u.k");
+        Assertions.assertEquals(4, mv.getMvPartitionInfo().getPctInfos().size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testReanalyzeDateV2DayIdentityWithoutMergeRule(boolean unitFirst) throws Exception {
+        String suffix = String.valueOf(unitFirst);
+        String tbl = "datev2_nomerge_t_" + suffix;
+        String view = "datev2_nomerge_v_" + suffix;
+        createTable("CREATE TABLE " + tbl + " (d DATE NOT NULL, v VARCHAR(10)) "
+                + "DUPLICATE KEY(d) PARTITION BY RANGE(d) "
+                + "(PARTITION p1 VALUES [('2024-01-01'), ('2024-01-02'))) "
+                + "DISTRIBUTED BY HASH(d) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        String expr = unitFirst ? "date_trunc('day', d)" : "date_trunc(d, 'day')";
+        createView("CREATE VIEW " + view + " AS SELECT " + expr + " AS q, v FROM " + tbl);
+        MTMV mv = createPartitionedMv("datev2_nomerge_mv_" + suffix, "q", "SELECT q, v FROM " + view);
+        executeNereidsSql("ALTER VIEW " + view + " AS SELECT " + expr + " AS q, v FROM " + tbl);
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, true))
+                .getMvPartitionInfo();
+        Assertions.assertEquals("q", analyzed.getPartitionCol());
+        Assertions.assertEquals(1, analyzed.getPctInfos().size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testPutPartitionAndRefExpressionPreservesOriginalProvenance(boolean originalFirst) {
+        SlotReference slot = new SlotReference("dt", DateTimeV2Type.SYSTEM_DEFAULT);
+        PartitionIncrementCheckContext ctx = new PartitionIncrementCheckContext(
+                slot, null, java.util.Collections.emptyMap(), null,
+                PlanChecker.from(connectContext).analyze("SELECT 1").getCascadesContext(), false);
+        ctx.getPartitionAndRefExpressionMap().clear();
+        RelatedTableColumnInfo original = RelatedTableColumnInfo.of(slot, null, true, false);
+        RelatedTableColumnInfo derived = RelatedTableColumnInfo.of(slot, null, false, true);
+        derived.setReachRelationCheck(true);
+        if (originalFirst) {
+            Assertions.assertTrue(ctx.putPartitionAndRefExpression(slot, original));
+            Assertions.assertTrue(ctx.putPartitionAndRefExpression(slot, derived));
+        } else {
+            Assertions.assertTrue(ctx.putPartitionAndRefExpression(slot, derived));
+            Assertions.assertTrue(ctx.putPartitionAndRefExpression(slot, original));
+        }
+        RelatedTableColumnInfo merged = ctx.getPartitionAndRefExpressionMap().get(slot);
+        Assertions.assertTrue(merged.isOriginalPartition());
+        Assertions.assertTrue(merged.isFromTablePartitionColumn());
+        Assertions.assertTrue(merged.isReachRelationCheck());
     }
 
     private void createDateSource(String table) throws Exception {

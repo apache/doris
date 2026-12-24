@@ -119,98 +119,120 @@ public class PartitionIncrementMaintainer {
         public Void visitLogicalUnion(LogicalUnion union, PartitionIncrementCheckContext context) {
             Set<NamedExpression> checkingNamedExpressionSet = new HashSet<>(
                     context.getPartitionAndRefExpressionMap().keySet());
-            int index = -1;
+            List<Integer> matchedIndices = new ArrayList<>();
             List<Slot> output = union.getOutput();
             for (int j = 0; j < output.size(); j++) {
                 if (checkingNamedExpressionSet.contains(output.get(j))) {
-                    index = j;
-                    break;
+                    matchedIndices.add(j);
                 }
             }
-            if (index == -1) {
+            if (matchedIndices.isEmpty()) {
                 context.addFailReason("union all output doesn't contain the target partition");
                 context.collectFailedTableSet(union);
                 return null;
             }
             List<Plan> children = union.children();
-            List<PartitionIncrementCheckContext> childrenContextList = new ArrayList<>();
-            Slot unionSlotToCheck = output.get(index);
-            RelatedTableColumnInfo unionSlotInfo = context.getPartitionAndRefExpressionMap().get(unionSlotToCheck);
-            for (int i = 0; i < children.size(); i++) {
-                List<SlotReference> regularChildOutput = union.getRegularChildOutput(i);
-                SlotReference childMvPartitionSlot = regularChildOutput.get(index);
-                Optional<Expression> childPartitionExpression = replace(childMvPartitionSlot, unionSlotToCheck,
-                        unionSlotInfo.getPartitionExpression());
-                PartitionIncrementCheckContext childContext = new PartitionIncrementCheckContext(childMvPartitionSlot,
-                        childPartitionExpression.orElse(null), context.getProducerCteIdToPlanMap(),
-                        children.get(i), context.getCascadesContext(), unionSlotInfo.isOriginalPartition());
-                children.get(i).accept(this, childContext);
-                childrenContextList.add(childContext);
-            }
-            boolean allReachRelationCheck = true;
-            boolean allIsFromTablePartitionColumn = true;
-            Optional<String> expectedUnionUnit = null;
-            for (PartitionIncrementCheckContext childContext : childrenContextList) {
-                if (childContext.isFailFast()) {
-                    context.addFailReason(String.format(
-                            "union all child partition increment check failed, fail reason is %s",
-                            childContext.getFailReasons()));
-                    context.setFailFast(true);
-                    return null;
+            for (int index : matchedIndices) {
+                List<PartitionIncrementCheckContext> childrenContextList = new ArrayList<>();
+                Slot unionSlotToCheck = output.get(index);
+                RelatedTableColumnInfo unionSlotInfo = context.getPartitionAndRefExpressionMap().get(unionSlotToCheck);
+                for (int i = 0; i < children.size(); i++) {
+                    List<SlotReference> regularChildOutput = union.getRegularChildOutput(i);
+                    SlotReference childMvPartitionSlot = regularChildOutput.get(index);
+                    Optional<Expression> childPartitionExpression = replace(childMvPartitionSlot, unionSlotToCheck,
+                            unionSlotInfo.getPartitionExpression());
+                    // Use arm-local original provenance so each arm distinguishes its own projected
+                    // output path from extra join-derived keys even when this UNION is nested under a join.
+                    PartitionIncrementCheckContext childContext = new PartitionIncrementCheckContext(
+                            childMvPartitionSlot,
+                            childPartitionExpression.orElse(null), context.getProducerCteIdToPlanMap(),
+                            children.get(i), context.getCascadesContext(), true);
+                    children.get(i).accept(this, childContext);
+                    childrenContextList.add(childContext);
                 }
-                boolean childAnyIsFromTablePartitionColumn = false;
-                boolean childAnyReachRelationCheck = false;
-                List<Optional<String>> originalUnits = new ArrayList<>();
-                List<Optional<String>> derivedUnits = new ArrayList<>();
-                for (RelatedTableColumnInfo tableColumnInfo : childContext.getPartitionAndRefExpressionMap().values()) {
-                    if (tableColumnInfo.isReachRelationCheck()) {
-                        childAnyReachRelationCheck = true;
-                    }
-                    if (tableColumnInfo.isFromTablePartitionColumn()) {
-                        childAnyIsFromTablePartitionColumn = true;
-                        Optional<String> unit = extractDateTruncUnit(tableColumnInfo);
-                        if (unit == null) {
-                            context.addFailReason("union all child partition expression has invalid date_trunc");
-                            context.setFailFast(true);
-                            return null;
-                        }
-                        if (tableColumnInfo.isOriginalPartition()) {
-                            originalUnits.add(unit);
-                        } else {
-                            derivedUnits.add(unit);
-                        }
-                    }
-                }
-                List<Optional<String>> armUnits = originalUnits.isEmpty() ? derivedUnits : originalUnits;
-                for (Optional<String> unit : armUnits) {
-                    if (expectedUnionUnit == null) {
-                        expectedUnionUnit = unit;
-                    } else if (!expectedUnionUnit.equals(unit)) {
+                boolean allReachRelationCheck = true;
+                boolean allIsFromTablePartitionColumn = true;
+                Optional<String> expectedUnionUnit = null;
+                for (PartitionIncrementCheckContext childContext : childrenContextList) {
+                    if (childContext.isFailFast()) {
                         context.addFailReason(String.format(
-                                "union all child partition date_trunc units do not match: %s vs %s",
-                                expectedUnionUnit.orElse("none"), unit.orElse("none")));
+                                "union all child partition increment check failed, fail reason is %s",
+                                childContext.getFailReasons()));
                         context.setFailFast(true);
                         return null;
                     }
-                }
-                if (!childAnyReachRelationCheck) {
-                    context.addFailReason(String.format(
-                            "union all output doesn't match the partition increment check, fail reason is %s",
-                            childContext.getFailReasons()));
-                    allReachRelationCheck = false;
-                    break;
-                }
-                allIsFromTablePartitionColumn = allIsFromTablePartitionColumn && childAnyIsFromTablePartitionColumn;
-            }
-            if (allReachRelationCheck && allIsFromTablePartitionColumn) {
-                for (PartitionIncrementCheckContext childContext : childrenContextList) {
-                    if (!context.putAllPartitionAndRefExpressions(childContext.getPartitionAndRefExpressionMap())) {
-                        return null;
+                    boolean childAnyIsFromTablePartitionColumn = false;
+                    boolean childAnyReachRelationCheck = false;
+                    List<Optional<String>> originalUnits = new ArrayList<>();
+                    List<Optional<String>> derivedUnits = new ArrayList<>();
+                    for (RelatedTableColumnInfo tableColumnInfo
+                            : childContext.getPartitionAndRefExpressionMap().values()) {
+                        if (tableColumnInfo.isReachRelationCheck()) {
+                            childAnyReachRelationCheck = true;
+                        }
+                        if (tableColumnInfo.isFromTablePartitionColumn()) {
+                            childAnyIsFromTablePartitionColumn = true;
+                            Optional<String> unit = extractDateTruncUnit(tableColumnInfo);
+                            if (unit == null) {
+                                context.addFailReason("union all child partition expression has invalid date_trunc");
+                                context.setFailFast(true);
+                                return null;
+                            }
+                            if (tableColumnInfo.isOriginalPartition()) {
+                                originalUnits.add(unit);
+                            } else {
+                                derivedUnits.add(unit);
+                            }
+                        }
                     }
+                    List<Optional<String>> armUnits = originalUnits.isEmpty() ? derivedUnits : originalUnits;
+                    for (Optional<String> unit : armUnits) {
+                        if (expectedUnionUnit == null) {
+                            expectedUnionUnit = unit;
+                        } else if (!expectedUnionUnit.equals(unit)) {
+                            context.addFailReason(String.format(
+                                    "union all child partition date_trunc units do not match: %s vs %s",
+                                    expectedUnionUnit.orElse("none"), unit.orElse("none")));
+                            context.setFailFast(true);
+                            return null;
+                        }
+                    }
+                    if (!childAnyReachRelationCheck) {
+                        context.addFailReason(String.format(
+                                "union all output doesn't match the partition increment check, fail reason is %s",
+                                childContext.getFailReasons()));
+                        allReachRelationCheck = false;
+                        break;
+                    }
+                    allIsFromTablePartitionColumn = allIsFromTablePartitionColumn && childAnyIsFromTablePartitionColumn;
                 }
-            } else {
-                context.collectFailedTableSet(union);
-                context.addFailReason("not union all output pass partition increment check");
+                if (allReachRelationCheck && allIsFromTablePartitionColumn) {
+                    boolean unionIsOriginal = unionSlotInfo.isOriginalPartition();
+                    for (PartitionIncrementCheckContext childContext : childrenContextList) {
+                        Map<NamedExpression, RelatedTableColumnInfo> childEntries
+                                = childContext.getPartitionAndRefExpressionMap();
+                        if (!unionIsOriginal) {
+                            Map<NamedExpression, RelatedTableColumnInfo> demoted = new HashMap<>();
+                            for (Entry<NamedExpression, RelatedTableColumnInfo> entry : childEntries.entrySet()) {
+                                RelatedTableColumnInfo info = entry.getValue();
+                                RelatedTableColumnInfo copy = RelatedTableColumnInfo.of(
+                                        info.getPartitionNamedExpression(),
+                                        info.getPartitionExpression().orElse(null),
+                                        false,
+                                        info.isFromTablePartitionColumn());
+                                copy.setReachRelationCheck(info.isReachRelationCheck());
+                                demoted.put(entry.getKey(), copy);
+                            }
+                            childEntries = demoted;
+                        }
+                        if (!context.putAllPartitionAndRefExpressions(childEntries)) {
+                            return null;
+                        }
+                    }
+                } else {
+                    context.collectFailedTableSet(union);
+                    context.addFailReason("not union all output pass partition increment check");
+                }
             }
             return null;
         }
@@ -783,8 +805,13 @@ public class PartitionIncrementMaintainer {
         Set<DataType> dataTypeSet = new HashSet<>();
         List<RelatedTableColumnInfo> checkedTableColumnInfos = new ArrayList<>();
         boolean anyIsFromTablePartitionColumn = false;
+        // Reconcile failed tables collected after earlier scans were visited so table eligibility
+        // does not depend on join/plan traversal order.
+        Set<BaseTableInfo> failedTableSet = checkContext.getShouldFailCatalogRelation().stream()
+                .map(catalog -> new BaseTableInfo(catalog.getTable()))
+                .collect(Collectors.toSet());
         // if predicate use isReachRelationCheck, this also need to check isFromTablePartitionColumn
-        Set<BaseTableInfo> checkedTableSet = new HashSet<>();
+        Map<BaseTableInfo, Integer> checkedTableIndexMap = new HashMap<>();
         for (Map.Entry<NamedExpression, RelatedTableColumnInfo> entry
                 : checkContext.getPartitionAndRefExpressionMap().entrySet()) {
             NamedExpression partitionColumn = entry.getKey();
@@ -792,17 +819,28 @@ public class PartitionIncrementMaintainer {
             if (!partitionColumn.isColumnFromTable() || tableColumnInfo.getColumn() == null) {
                 continue;
             }
+            BaseTableInfo tableInfo = tableColumnInfo.getTableInfo();
+            if (tableInfo != null && failedTableSet.contains(tableInfo)) {
+                continue;
+            }
             dataTypeSet.add(partitionColumn.getDataType());
             if (dataTypeSet.size() > 1) {
                 return null;
             }
-            if (checkedTableSet.contains(tableColumnInfo.getTableInfo())) {
-                // remove duplicate table info
-                continue;
-            }
             if (predicate.test(tableColumnInfo)) {
-                checkedTableColumnInfos.add(tableColumnInfo);
-                checkedTableSet.add(tableColumnInfo.getTableInfo());
+                Integer existingIndex = checkedTableIndexMap.get(tableInfo);
+                if (existingIndex != null) {
+                    // Prefer an entry carrying an effective date_trunc rollup over a bare entry for the same table.
+                    Optional<String> existingUnit = extractDateTruncUnit(checkedTableColumnInfos.get(existingIndex));
+                    Optional<String> candidateUnit = extractDateTruncUnit(tableColumnInfo);
+                    if ((existingUnit == null || !existingUnit.isPresent())
+                            && candidateUnit != null && candidateUnit.isPresent()) {
+                        checkedTableColumnInfos.set(existingIndex, tableColumnInfo);
+                    }
+                } else {
+                    checkedTableIndexMap.put(tableInfo, checkedTableColumnInfos.size());
+                    checkedTableColumnInfos.add(tableColumnInfo);
+                }
             }
             anyIsFromTablePartitionColumn
                     = anyIsFromTablePartitionColumn || tableColumnInfo.isFromTablePartitionColumn();
