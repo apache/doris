@@ -40,31 +40,52 @@ public abstract class FractionalLiteral extends NumericLiteral {
     }
 
     @Override
+    protected void checkNumericOverflow(DataType targetType) {
+        if (!targetType.isIntegralType() || getValue() instanceof BigDecimal) {
+            super.checkNumericOverflow(targetType);
+            return;
+        }
+        double floating = ((Number) getValue()).doubleValue();
+        if (!Double.isFinite(floating)) {
+            throw integralCastException(targetType);
+        }
+        boolean overflow = targetType.isBigIntType()
+                ? !fitsBigInt(floating) : numericOverflow(new BigDecimal(floating), targetType);
+        if (overflow) {
+            throw integralCastException(targetType);
+        }
+    }
+
+    private static boolean fitsBigInt(double floating) {
+        // Java saturates out-of-range casts. The positive bound is exclusive.
+        return floating >= -0x1p63 && floating < 0x1p63;
+    }
+
+    private CastException integralCastException(DataType targetType) {
+        return new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
+    }
+
+    @Override
     protected Expression uncheckedCastTo(DataType targetType) throws AnalysisException {
         if (this.dataType.equals(targetType)) {
             return this;
         }
         if (targetType.isIntegralType()) {
             Object value = getValue();
-            // finite == true means the value is neither NaN nor infinite.
-            boolean isFinite = value instanceof Float && Float.isFinite((Float) value)
-                    || value instanceof Double && Double.isFinite((Double) value)
-                    || value instanceof BigDecimal;
-            if (!isFinite) {
-                throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
-            }
-            if (targetType.isBigIntType() && !(value instanceof BigDecimal)) {
+            if (!(value instanceof BigDecimal)) {
                 double floating = ((Number) value).doubleValue();
-                // Java saturates out-of-range casts. The positive bound is exclusive.
-                if (floating >= -0x1p63 && floating < 0x1p63) {
+                if (!Double.isFinite(floating)) {
+                    throw integralCastException(targetType);
+                }
+                if (targetType.isBigIntType() && fitsBigInt(floating)) {
                     return new BigIntLiteral((long) floating);
                 }
             }
-            // Truncate the stored value, since a floating-point string can represent a nearby decimal.
+            // Use the stored value rather than a nearby decimal that prints the same float.
             BigDecimal decimal = value instanceof BigDecimal
                     ? (BigDecimal) value : new BigDecimal(((Number) value).doubleValue());
             if (numericOverflow(decimal, targetType)) {
-                throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
+                throw integralCastException(targetType);
             }
             BigDecimal intValue = decimal.setScale(0, RoundingMode.DOWN);
             if (targetType.isTinyIntType()) {
