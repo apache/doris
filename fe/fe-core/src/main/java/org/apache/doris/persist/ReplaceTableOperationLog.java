@@ -42,6 +42,14 @@ public class ReplaceTableOperationLog implements Writable {
     private boolean swapTable;
     @SerializedName(value = "isForce")
     private boolean isForce = true; // older version it was force. so keep same.
+    @SerializedName(value = "origTblVersion")
+    private long origTblVersion = 0L;
+    @SerializedName(value = "origTblVersionTime")
+    private long origTblVersionTime = 0L;
+    @SerializedName(value = "newTblVersion")
+    private long newTblVersion = 0L;
+    @SerializedName(value = "newTblVersionTime")
+    private long newTblVersionTime = 0L;
 
     public ReplaceTableOperationLog(long dbId, long origTblId,
             String origTblName, long newTblId, String newTblName,
@@ -81,6 +89,32 @@ public class ReplaceTableOperationLog implements Writable {
 
     public boolean isForce() {
         return isForce;
+    }
+
+    public void setOrigTblVersion(long origTblVersion, long origTblVersionTime) {
+        this.origTblVersion = origTblVersion;
+        this.origTblVersionTime = origTblVersionTime;
+    }
+
+    public long getOrigTblVersion() {
+        return origTblVersion;
+    }
+
+    public long getOrigTblVersionTime() {
+        return origTblVersionTime;
+    }
+
+    public void setNewTblVersion(long newTblVersion, long newTblVersionTime) {
+        this.newTblVersion = newTblVersion;
+        this.newTblVersionTime = newTblVersionTime;
+    }
+
+    public long getNewTblVersion() {
+        return newTblVersion;
+    }
+
+    public long getNewTblVersionTime() {
+        return newTblVersionTime;
     }
 
     public String toJson() {

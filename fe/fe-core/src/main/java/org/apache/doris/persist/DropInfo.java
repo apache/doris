@@ -50,6 +50,10 @@ public class DropInfo implements Writable {
     private boolean forceDrop = false;
     @SerializedName(value = "recycleTime")
     private long recycleTime = 0;
+    @SerializedName(value = "tableVersion")
+    private long tableVersion = 0L;
+    @SerializedName(value = "tableVersionTime")
+    private long tableVersionTime = 0L;
 
     public DropInfo() {
     }
@@ -119,6 +123,19 @@ public class DropInfo implements Writable {
 
     public Long getRecycleTime() {
         return this.recycleTime;
+    }
+
+    public void setTableVersion(long tableVersion, long tableVersionTime) {
+        this.tableVersion = tableVersion;
+        this.tableVersionTime = tableVersionTime;
+    }
+
+    public long getTableVersion() {
+        return this.tableVersion;
+    }
+
+    public long getTableVersionTime() {
+        return this.tableVersionTime;
     }
 
     @Override

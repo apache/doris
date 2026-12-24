@@ -119,6 +119,12 @@ public abstract class AlterJobV2 implements Writable {
     @SerializedName(value = "queryGlobals")
     protected TQueryGlobals queryGlobals = new TQueryGlobals();
 
+    @SerializedName(value = "tableVersion")
+    protected long tableVersion = 0L;
+
+    @SerializedName(value = "tableVersionTime")
+    protected long tableVersionTime = 0L;
+
     // for show alter table command, master fe change the job state to FINISHED before writing edit log.
     // We set showJobState to FINISHED after writing edit log. otherwise, query to non master fe may read
     // data before schema change finished.
@@ -217,6 +223,14 @@ public abstract class AlterJobV2 implements Writable {
 
     public long getFinishedTimeMs() {
         return finishedTimeMs;
+    }
+
+    public long getTableVersion() {
+        return tableVersion;
+    }
+
+    public long getTableVersionTime() {
+        return tableVersionTime;
     }
 
     public void setFinishedTimeMs(long finishedTimeMs) {
