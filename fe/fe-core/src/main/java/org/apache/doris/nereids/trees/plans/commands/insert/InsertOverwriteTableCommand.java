@@ -268,7 +268,9 @@ public class InsertOverwriteTableCommand extends Command
                                 targetTable.getName(), requiredPriv)) {
                     ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR,
                             isInternalMvRefresh ? "CREATE" : "LOAD",
-                            currentCtx.getQualifiedUser(), currentCtx.getRemoteIP(),
+                            currentCtx.getQualifiedUser(),
+                            currentCtx.getRemoteIP() != null ? currentCtx.getRemoteIP()
+                                    : currentCtx.getCurrentUserIdentity().getHost(),
                             ((OlapTable) targetTable).getQualifiedDbName() + ": " + targetTable.getName());
                 }
             }

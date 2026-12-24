@@ -420,12 +420,10 @@ public class MTMVTask extends AbstractTask {
             // refresh fallback: incompatible MV definitions must fail directly.
             ensureQueryUsableIfNeeded(tableIfs);
             failureStage = IvmRefreshFailureStage.OTHER.name();
-            // Preflight the owner's CREATE grant and explicit compute group before any partition
+            // Preflight the owner's CREATE grant and resource bindings before any partition
             // sync or durable rebuild marks so a denied refresh leaves MV partition epochs untouched.
             checkOwnerCreatePrivilege(ctx);
-            if (Config.isCloudMode()) {
-                checkComputeGroupBeforeTask(ctx, declaredComputeGroup);
-            }
+            preflightComputeAndWorkloadGroups(ctx, declaredComputeGroup);
             RefreshRequest request = resolveRefreshRequest();
             failureStage = IvmRefreshFailureStage.PARTITION_SYNC_FAILED.name();
             try {
@@ -1714,8 +1712,7 @@ public class MTMVTask extends AbstractTask {
     }
 
     private void checkOwnerCreatePrivilege(ConnectContext ctx) throws JobException {
-        if (ctx == null || ctx.getCurrentUserIdentity() == null
-                || ctx.getCurrentUserIdentity().isSystemUser()) {
+        if (ctx == null || ctx.getCurrentUserIdentity() == null) {
             return;
         }
         String mvDbName = mtmv.getQualifiedDbName();
@@ -1734,11 +1731,28 @@ public class MTMVTask extends AbstractTask {
         }
     }
 
+    private void preflightComputeAndWorkloadGroups(ConnectContext ctx, Optional<String> declaredComputeGroup)
+            throws UserException {
+        if (ctx == null || ctx.getCurrentUserIdentity() == null) {
+            return;
+        }
+        if (Config.isCloudMode()) {
+            checkComputeGroupBeforeTask(ctx, declaredComputeGroup);
+            String boundCluster = ctx.getCloudCluster(false);
+            if (!Strings.isNullOrEmpty(boundCluster)) {
+                ((org.apache.doris.cloud.catalog.CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(boundCluster);
+            }
+        }
+        if (Config.enable_workload_group && Env.getCurrentEnv().getWorkloadGroupMgr() != null) {
+            Env.getCurrentEnv().getWorkloadGroupMgr().getWorkloadGroup(ctx);
+        }
+    }
+
     private void reconcileIvmStreams(ConnectContext ctx) throws JobException {
         try {
             Database mvDb = (Database) mtmv.getDatabase();
             // Verify the MV owner can write to the MV before repairing its hidden internal streams.
-            // Base-table SELECT privilege is verified per base table below (and again during refresh).
+            // Base-table SELECT privilege is verified per direct base table below (and again during refresh).
             if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
                     InternalCatalog.INTERNAL_CATALOG_NAME, mvDb.getFullName(), mtmv.getName(),
                     PrivPredicate.CREATE)) {
@@ -1746,7 +1760,7 @@ public class MTMVTask extends AbstractTask {
                         PrivPredicate.CREATE.getPrivs().toString(), mtmv.getName());
             }
             Set<TableNameInfo> excluded = mtmv.getExcludedTriggerTables();
-            for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
+            for (BaseTableInfo baseTableInfo : relation.getBaseTablesOneLevelAndFromView()) {
                 OlapTable baseTable = (OlapTable) MTMVUtil.getTable(baseTableInfo);
                 if (MTMVPartitionUtil.isTableExcluded(excluded,
                         new TableNameInfo(baseTable.getFullQualifiers()))) {
@@ -1761,21 +1775,7 @@ public class MTMVTask extends AbstractTask {
                     ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
                             PrivPredicate.SELECT.getPrivs().toString(), baseTableInfo.getTableName());
                 }
-                // Hidden internal stream names (__DORIS_INTERNAL_STREAM_...) are not directly granted
-                // to MV owners; create them under an internal ADMIN context once owner MV CREATE and
-                // base-table SELECT privileges have been checked, and restore the caller thread-local.
-                ConnectContext prevCtx = ConnectContext.get();
-                try {
-                    ConnectContext internalStreamCtx = MTMVPlanUtil.createMTMVContext(
-                            mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, UserIdentity.ADMIN);
-                    CreateMTMVCommand.createTableStream(internalStreamCtx, mvDb, mtmv, baseTable);
-                } finally {
-                    if (prevCtx != null) {
-                        prevCtx.setThreadLocalInfo();
-                    } else {
-                        ConnectContext.remove();
-                    }
-                }
+                CreateMTMVCommand.createTableStream(ctx, mvDb, mtmv, baseTable);
             }
         } catch (UserException e) {
             throw new JobException("Failed to reconcile IVM streams for mv=" + mtmv.getName(), e);

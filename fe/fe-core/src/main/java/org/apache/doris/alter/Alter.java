@@ -97,6 +97,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.ReplaceTableOp;
 import org.apache.doris.persist.AlterMTMV;
 import org.apache.doris.persist.AlterViewInfo;
 import org.apache.doris.persist.BatchModifyPartitionsInfo;
+import org.apache.doris.persist.DropInfo;
 import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.ModifyCommentOperationLog;
 import org.apache.doris.persist.ModifyPartitionInfo;
@@ -1595,6 +1596,10 @@ public class Alter {
                     Env.getCurrentEnv().unprotectDropTable(db, table, true, isReplay, 0L);
                 } finally {
                     table.writeUnlock();
+                }
+                if (!isReplay) {
+                    Env.getCurrentEnv().getEditLog().logDropTable(
+                            new DropInfo(db.getId(), table.getId(), streamName, false, true, 0L));
                 }
                 LOG.info("dropped IVM stream {}", streamName);
             }

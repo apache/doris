@@ -1813,15 +1813,24 @@ public class MTMV extends OlapTable {
 
     protected MTMVCache createRewriteCache(ConnectContext currentContext, boolean needLock,
             boolean addSessionVarGuard) {
+        // Build rewrite cache under ADMIN so non-table auth checks (DB UDFs, AI resources, TVFs)
+        // and cloud cluster resolution never block on or diverge due to owner privilege changes;
+        // pass getOwner() strictly for FoldConstantRuleOnFE identity-expression evaluation.
         ConnectContext cacheCtx = MTMVPlanUtil.createMTMVContext(
-                this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE);
-        // Evaluate identity-dependent expressions (e.g. CURRENT_USER()) under the MV owner so
-        // the cached definition matches the materialized rows, while skipping privilege checks so
-        // owner privilege changes do not break transparent rewrite for other authorized queries.
-        cacheCtx.setSkipAuth(true);
+                this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE, UserIdentity.ADMIN);
+        if (Config.isCloudMode() && currentContext != null) {
+            try {
+                String callerCluster = currentContext.getCloudCluster(false);
+                if (!StringUtils.isEmpty(callerCluster)) {
+                    cacheCtx.setCloudCluster(callerCluster);
+                }
+            } catch (Exception e) {
+                LOG.debug("Failed to inherit caller cloud cluster for rewrite cache, mv={}", name, e);
+            }
+        }
         return MTMVCache.from(this.getQuerySql(),
                 cacheCtx,
-                true, needLock, currentContext, addSessionVarGuard);
+                true, needLock, currentContext, addSessionVarGuard, this.getOwner());
     }
 
     /**

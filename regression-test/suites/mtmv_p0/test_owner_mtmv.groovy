@@ -60,6 +60,9 @@ suite("test_owner_mtmv") {
             sql """GRANT USAGE_PRIV ON COMPUTE GROUP '${cg}' TO '${ownerUser}'@'%';"""
             sql """SET PROPERTY FOR '${ownerUser}' 'default_compute_group' = '${cg}';"""
         }
+        if (enableStoragevault()) {
+            sql """GRANT USAGE_PRIV ON STORAGE VAULT '%' TO '${ownerUser}'@'%';"""
+        }
     }
 
     connect(ownerUser, pwd, context.config.jdbcUrl) {
@@ -140,6 +143,9 @@ suite("test_owner_mtmv") {
             def cg = currentCluster.Name
             sql """GRANT USAGE_PRIV ON COMPUTE GROUP '${cg}' TO '${rpOwnerUser}'@'%';"""
             sql """SET PROPERTY FOR '${rpOwnerUser}' 'default_compute_group' = '${cg}';"""
+        }
+        if (enableStoragevault()) {
+            sql """GRANT USAGE_PRIV ON STORAGE VAULT '%' TO '${rpOwnerUser}'@'%';"""
         }
     }
     sql """

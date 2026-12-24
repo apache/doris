@@ -174,7 +174,7 @@ public class MTMVPlanUtil {
     }
 
     /**
-     * Checks that the MV owner still exists before running a refresh or dry-run.
+     * Checks that the MV owner exists before creating, refreshing, or dry-running an MV.
      * Supports both local accounts and LDAP-authenticated accounts.
      */
     public static void checkOwnerExists(UserIdentity owner) throws UserException {
