@@ -26,6 +26,7 @@
 #include <parquet/encryption/encryption.h>
 
 #include <algorithm>
+#include <any>
 #include <array>
 #include <avro/Compiler.hh>
 #include <avro/DataFile.hh>
@@ -70,6 +71,7 @@
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/value/uuid_value.h"
+#include "cpp/sync_point.h"
 #include "exec/common/endian.h"
 #include "exec/scan/access_path_parser.h"
 #include "exprs/runtime_filter_expr.h"
@@ -1805,17 +1807,22 @@ void init_iceberg_reader(doris::format::iceberg::IcebergTableReader* reader,
                          const std::vector<ColumnDefinition>& projected_columns,
                          TFileScanRangeParams* scan_params,
                          const std::shared_ptr<io::IOContext>& io_ctx, RuntimeState* state,
-                         RuntimeProfile* profile, FileFormat file_format = FileFormat::PARQUET) {
-    ASSERT_TRUE(reader->init({
-                                     .projected_columns = projected_columns,
-                                     .conjuncts = {},
-                                     .format = file_format,
-                                     .scan_params = scan_params,
-                                     .io_ctx = io_ctx,
-                                     .runtime_state = state,
-                                     .scanner_profile = profile,
-                             })
-                        .ok());
+                         RuntimeProfile* profile, FileFormat file_format = FileFormat::PARQUET,
+                         bool count_star_projection_only = false) {
+    const auto status = reader->init({
+            .projected_columns = projected_columns,
+            .conjuncts = {},
+            .format = file_format,
+            .scan_params = scan_params,
+            .io_ctx = io_ctx,
+            .runtime_state = state,
+            .scanner_profile = profile,
+            .push_down_count_columns = count_star_projection_only
+                                               ? std::make_optional<std::vector<GlobalIndex>>()
+                                               : std::nullopt,
+            .count_star_projection_only = count_star_projection_only,
+    });
+    ASSERT_TRUE(status.ok()) << status;
 }
 
 ColumnDefinition make_authoritatively_name_mapped_table_column(int32_t id, std::string name,
@@ -10022,6 +10029,42 @@ void verify_encrypted_delete_combination(const std::filesystem::path& directory,
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST(IcebergEncryptionTest, CountStarPropagatesParquetPageReadFailure) {
+    test::ScopedTempDirectory directory("iceberg-count");
+    const auto path = (directory.path() / "data.parquet").string();
+    const auto key = synthetic_delete_key('d');
+    ASSERT_NO_FATAL_FAILURE(
+            write_single_int_parquet_file(path, "id", {1, 2}, 1, delete_writer_encryption(key)));
+    auto split = build_split_options(path);
+    split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}, 3));
+    split.current_range.table_format_params.iceberg_params.__set_encryption_info(key);
+    auto params = make_local_parquet_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET_PME);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encrypted_parquet_count");
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+    iceberg::IcebergTableReader reader;
+    ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, columns, &params,
+                                                std::make_shared<io::IOContext>(), &state, &profile,
+                                                split.current_split_format,
+                                                /*count_star_projection_only=*/true));
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    bool eof = false;
+    const auto opened = reader.create_next_reader(&eof);
+    ASSERT_TRUE(opened.ok()) << opened;
+    ASSERT_FALSE(eof);
+    EXPECT_FALSE(reader._file_scan_request->is_count_star_placeholder(LocalColumnId(0)));
+    ASSERT_TRUE(
+            reader.refresh_conjuncts({}, std::nullopt, /*all_runtime_filters_applied=*/true).ok());
+    // Fail the page read only after the footer has opened successfully.
+    ScopedDebugPoint fail_read("LocalFileReader::read_at_impl.io_error");
+    auto block = build_table_block(columns);
+    const auto status = reader.get_block(&block, &eof);
+    EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST(IcebergEncryptionTest, DataPositionAndEqualityDeletesUseIndependentKeysAcrossSplits) {
     test::ScopedTempDirectory directory("iceberg-encrypted-deletes");
     for (bool data : {false, true}) {
@@ -11508,6 +11551,67 @@ TEST(IcebergAvroEncryptionTest, IndependentDataAndDeleteKeysPreserveHiddenEquali
                 }
             }
             EXPECT_EQ(surviving, (std::vector<char> {'A', 'D'}));
+        }
+        ASSERT_TRUE(reader.close().ok());
+    }
+}
+
+TEST(IcebergAvroEncryptionTest, PhysicalCountSkipsUnusedPayloadAndAppliesEncryptedDeletes) {
+    for (const bool filters_ready : {true, false}) {
+        SCOPED_TRACE(filters_ready);
+        ShardedKVCache cache(1);
+        auto split = encrypted_avro_split(4, &cache);
+        split.all_runtime_filters_applied = filters_ready;
+        auto params = encrypted_avro_scan_params();
+        params.__set_format_type(TFileFormatType::FORMAT_AVRO_ENCRYPTED);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("encrypted_avro_count");
+        const std::vector<ColumnDefinition> columns {
+                make_table_column(2, "payload", std::make_shared<DataTypeString>())};
+        iceberg::IcebergTableReader reader;
+        ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, columns, &params,
+                                                    std::make_shared<io::IOContext>(), &state,
+                                                    &profile, split.current_split_format,
+                                                    /*count_star_projection_only=*/true));
+        const auto prepared = reader.prepare_split(split);
+        ASSERT_TRUE(prepared.ok()) << prepared;
+        EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
+
+        // Deletes have already opened. Inspect the data decoder before output defaults can hide
+        // an unnecessary payload allocation.
+        ::avro::NodePtr projection;
+        auto* sync = SyncPoint::get_instance();
+        SyncPoint::CallbackGuard guard;
+        sync->set_call_back(
+                "AvroContainerReader::projected_schema",
+                [&](auto&& args) { projection = std::any_cast<::avro::NodePtr>(args.front()); },
+                &guard);
+        Defer restore([sync, enabled = sync->get_enable()] {
+            if (!enabled) {
+                sync->disable_processing();
+            }
+        });
+        sync->enable_processing();
+
+        bool eof = false;
+        size_t rows = 0;
+        while (!eof) {
+            auto block = build_table_block(columns);
+            const auto status = reader.get_block(&block, &eof);
+            ASSERT_TRUE(status.ok()) << status;
+            rows += block.rows();
+            for (size_t i = 0; i < block.rows(); ++i) {
+                const auto& payload = block.get_by_position(0).column;
+                const auto size = payload->is_null_at(i) ? 0 : payload->get_data_at(i).size;
+                EXPECT_EQ(size, filters_ready ? 0 : 384 * 1024);
+            }
+        }
+        EXPECT_EQ(rows, 2);
+        ASSERT_NE(projection, nullptr);
+        ASSERT_EQ(projection->leaves(), filters_ready ? 1U : 2U);
+        EXPECT_EQ(projection->nameAt(0), "id");
+        if (!filters_ready) {
+            EXPECT_EQ(projection->nameAt(1), "payload");
         }
         ASSERT_TRUE(reader.close().ok());
     }

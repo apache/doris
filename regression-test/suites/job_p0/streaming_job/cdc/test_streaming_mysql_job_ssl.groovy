@@ -16,14 +16,7 @@
 // under the License.
 
 
-import com.sun.net.httpserver.HttpExchange
-import com.sun.net.httpserver.HttpHandler
-import com.sun.net.httpserver.HttpServer
 import org.awaitility.Awaitility
-
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.URI
 
 import static java.util.concurrent.TimeUnit.SECONDS
 
@@ -63,36 +56,7 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
             // ignore
         }
 
-        byte[] caBytes = new File(context.dataPath, "root.crt").bytes
-        String certificateHost = context.config.otherConfigs.get("httpTvfHost")?.trim()
-        if (!certificateHost) {
-            certificateHost = InetAddress.getLocalHost().getHostAddress()
-        }
-        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
-        server.createContext("/root.crt", { HttpExchange exchange ->
-            try {
-                if (exchange.requestURI.path != "/root.crt") {
-                    exchange.sendResponseHeaders(404, -1)
-                    return
-                }
-                if (exchange.requestMethod != "HEAD" && exchange.requestMethod != "GET") {
-                    exchange.sendResponseHeaders(405, -1)
-                    return
-                }
-                exchange.responseHeaders.set("Content-Length", Integer.toString(caBytes.length))
-                boolean head = exchange.requestMethod == "HEAD"
-                exchange.sendResponseHeaders(200, head ? -1 : caBytes.length)
-                if (!head) {
-                    exchange.responseBody.withCloseable { output -> output.write(caBytes) }
-                }
-            } finally {
-                exchange.close()
-            }
-        } as HttpHandler)
-        String certificateUrl = new URI("http", null, certificateHost, server.address.port,
-                "/root.crt", null, null).toString()
-        server.start()
-        try {
+        withCdcCertificateUrl("mysql") { certificateUrl ->
             sql """CREATE FILE "mysql_ca.pem"
                 IN ${currentDb}
                 PROPERTIES
@@ -101,8 +65,6 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
                     "catalog" = "streaming_job"
                 )
             """
-        } finally {
-            server.stop(0)
         }
 
         sql """CREATE JOB ${jobName}

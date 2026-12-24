@@ -238,8 +238,8 @@ import prebake as p
 import shutil, os
 root = Path.cwd()
 paths = [s for s in p.input_files(root) if s.startswith("scripts/") and s != "scripts/init-warehouse.sh"]
-assert len(paths) == 939
-assert p.file_hash(root, paths).hexdigest() == "b6d2650604da4dfdd2619b5fff0b9c13e0bd5038a3728c0d59673274db854c4f"
+assert len(paths) == 964
+assert p.file_hash(root, paths).hexdigest() == "cb1864209a72202f8ed5f9743c87ae437af0cd884786e3e5cad68ed7debb7654"
 other = Path(os.environ["sandbox"]) / "reverse"
 for name in reversed(p.input_files(root)):
     (other / name).parent.mkdir(parents=True, exist_ok=True)

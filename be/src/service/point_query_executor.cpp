@@ -352,7 +352,7 @@ void PointQueryExecutor::_init_remote_scan_cache_write_limiter() {
             query_options.file_cache_query_limit_bytes >= 0 &&
             query_options.query_type == TQueryType::SELECT;
     if (initialize_remote_scan_cache_write_limiter) {
-        _remote_scan_cache_write_limiter = std::make_unique<io::RemoteScanCacheWriteLimiter>(
+        _remote_scan_cache_write_limiter = std::make_shared<io::RemoteScanCacheWriteLimiter>(
                 _reusable->runtime_state()->query_id(), query_options.file_cache_query_limit_bytes);
     }
 }
@@ -562,7 +562,7 @@ Status PointQueryExecutor::_lookup_row_key() {
     io::IOContext io_ctx;
     io_ctx.reader_type = ReaderType::READER_QUERY;
     io_ctx.file_cache_stats = &_profile_metrics.read_stats.file_cache_stats;
-    io_ctx.remote_scan_cache_write_limiter = _remote_scan_cache_write_limiter.get();
+    io_ctx.remote_scan_cache_write_limiter = _remote_scan_cache_write_limiter;
     std::vector<std::unique_ptr<SegmentCacheHandle>> segment_caches(specified_rowsets.size());
     // A cached partial row (e.g. only v) has no row location for reading k or the delete sign.
     const bool use_row_cache =
@@ -624,7 +624,7 @@ Status PointQueryExecutor::_lookup_row_data() {
                 io::IOContext io_ctx;
                 io_ctx.reader_type = ReaderType::READER_QUERY;
                 io_ctx.file_cache_stats = &_profile_metrics.read_stats.file_cache_stats;
-                io_ctx.remote_scan_cache_write_limiter = _remote_scan_cache_write_limiter.get();
+                io_ctx.remote_scan_cache_write_limiter = _remote_scan_cache_write_limiter;
                 RETURN_IF_ERROR(_tablet->lookup_row_data(
                         _row_read_ctxs[i]._primary_key, _row_read_ctxs[i]._row_location.value(),
                         _row_read_ctxs[i]._segment, *(_row_read_ctxs[i]._rowset_ptr),
@@ -654,7 +654,7 @@ Status PointQueryExecutor::_lookup_row_data() {
                 io::IOContext io_ctx;
                 io_ctx.reader_type = ReaderType::READER_QUERY;
                 io_ctx.file_cache_stats = &_read_stats.file_cache_stats;
-                io_ctx.remote_scan_cache_write_limiter = _remote_scan_cache_write_limiter.get();
+                io_ctx.remote_scan_cache_write_limiter = _remote_scan_cache_write_limiter;
                 {
                     SCOPED_TIMER(&_profile_metrics.load_segment_data_stage_ns);
                     RETURN_IF_ERROR(SegmentLoader::instance()->load_segments(

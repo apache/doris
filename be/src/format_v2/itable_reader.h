@@ -71,6 +71,9 @@ struct TableReadOptions {
     // semantic argument field, while an explicit empty vector means COUNT(*)/COUNT(1). Keeping
     // those states separate prevents a rolling-upgrade plan from being reinterpreted by a new BE.
     const std::optional<std::vector<GlobalIndex>> push_down_count_columns = std::nullopt;
+    // A protected COUNT(*) still reads physical rows to authenticate data and delete files.
+    // Keep its argument-free projection separate from permission to use metadata aggregates.
+    const bool count_star_projection_only = false;
     // Initial digest of predicates available during scanner open. Scanner-driven splits override it
     // with SplitReadOptions::condition_cache_digest after collecting late-arrival runtime filters.
     // A zero digest disables condition cache.

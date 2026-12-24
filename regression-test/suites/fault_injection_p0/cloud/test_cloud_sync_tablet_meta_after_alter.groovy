@@ -85,7 +85,7 @@ suite("test_cloud_sync_tablet_meta_after_alter", "nonConcurrent") {
     def getCompactionPolicy = { String currentTableName ->
         def tablets = sql_return_maparray("""show tablets from ${currentTableName};""")
         assertEquals(1, tablets.size())
-        def (code, out, err) = curl("GET", tablets[0].CompactionStatus)
+        def (code, out, err) = opsGet(tablets[0].CompactionStatus)
         assertEquals(0, code)
         def tabletJson = parseJson(out.trim())
         return tabletJson["compaction policy"]

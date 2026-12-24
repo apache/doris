@@ -21,6 +21,7 @@ import org.apache.doris.connector.cache.ConnectorTableKey;
 import org.apache.doris.connector.cache.JvmSizeUtils;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimate;
 import org.apache.doris.connector.cache.ReflectiveObjectSizeEstimator;
+import org.apache.doris.connector.iceberg.IcebergLatestSnapshotCache.CachedSnapshot;
 import org.apache.doris.connector.iceberg.IcebergPartitionCache.CachedPartitions;
 import org.apache.doris.connector.iceberg.IcebergPartitionCache.Key;
 import org.apache.doris.connector.iceberg.IcebergPartitionUtils.IcebergRawPartition;
@@ -28,6 +29,8 @@ import org.apache.doris.connector.iceberg.IcebergTableCache.TableOwner;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
 
 import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.ContentFile;
@@ -103,6 +106,16 @@ final class IcebergCacheSizeEstimator {
         return value.sizeEstimate.isComplete()
                 ? MetaCacheSizeEstimate.complete(add(estimateTableIdentifier(key), value.sizeEstimate.getBytes()))
                 : value.sizeEstimate;
+    }
+
+    static MetaCacheSizeEstimate estimateLatestSnapshot(TableIdentifier key, CachedSnapshot pin) {
+        // Each NDV has a fixed-size key and value. Reflectively visiting both exhausts the budget on wide tables.
+        Map<Integer, ColumnNdv> ndvs = pin.statistics.columnNdvs();
+        long bytes = add(estimateTableIdentifier(key), JvmSizeUtils.instanceSize(CachedSnapshot.class));
+        bytes = add(bytes, JvmSizeUtils.instanceSize(ConnectorSnapshotStatistics.class));
+        bytes = add(bytes, estimateIntegerIndexMap(ndvs));
+        bytes = add(bytes, multiply(ndvs.size(), JvmSizeUtils.instanceSize(ColumnNdv.class)));
+        return MetaCacheSizeEstimate.complete(bytes);
     }
 
     static long estimateTable(Table table) {

@@ -43,7 +43,7 @@ suite("test_partition_cloud_inverted_index_storage_format_rollout", "p0, docker"
                     "SHOW TABLETS FROM ${tableName} PARTITION(${partitionName})")
             assertTrue(!tablets.isEmpty())
             def baseTabletMetas = tablets.collect { tablet ->
-                Http.GET(tablet.MetaUrl, true, false)
+                Http.opsGet(tablet.MetaUrl, true, false)
             }.findAll { tabletMeta ->
                 tabletMeta.schema.index?.any { index -> index.index_type == "INVERTED" }
             }
@@ -57,7 +57,7 @@ suite("test_partition_cloud_inverted_index_storage_format_rollout", "p0, docker"
             def tablets = sql_return_maparray("SHOW TABLETS FROM ${tableName} PARTITION(${partitionName})")
             assertTrue(!tablets.isEmpty())
             def baseTabletMetas = tablets.collect { tablet ->
-                Http.GET(tablet.MetaUrl, true, false)
+                Http.opsGet(tablet.MetaUrl, true, false)
             }.findAll { tabletMeta ->
                 tabletMeta.schema.index?.any { index -> index.index_type == "INVERTED" }
             }
