@@ -100,7 +100,13 @@ public abstract class FractionalLiteral extends NumericLiteral {
                 return new LargeIntLiteral(intValue.toBigInteger());
             }
         } else if (targetType.isDateLikeType()) {
-            BigDecimal decimal = new BigDecimal(getValue().toString());
+            Object value = getValue();
+            boolean floatingToTimestampNs = targetType.isTimeStampNsType() && dataType.isFloatLikeType();
+            if (floatingToTimestampNs && !Double.isFinite(((Number) value).doubleValue())) {
+                throw new CastException(String.format("%s can't cast to %s in strict mode.", value, targetType));
+            }
+            // TIMESTAMP_NS uses BE's shortest decimal representation, regardless of the FE JDK.
+            BigDecimal decimal = new BigDecimal(floatingToTimestampNs ? castValueToString() : value.toString());
             long longValue = integralValueToLong(decimal.toBigInteger());
             if (!validCastToDate(longValue)) {
                 throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));

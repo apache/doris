@@ -99,11 +99,8 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
-import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StringType;
-import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -593,10 +590,6 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         if (child.isNullLiteral()) {
             return new NullLiteral(dataType);
         }
-        // Use BE's floating-point decimal rendering for TIMESTAMP_NS, also inside containers.
-        if (hasFloatingPointToTimestampNsCast(child.getDataType(), dataType)) {
-            return cast;
-        }
         //TODO : use DateTimeChecker to Improve performance.
         // if (child instanceof StringLikeLiteral && dataType instanceof DateLikeType) {
         //     String dateStr = ((StringLikeLiteral) child).getStringValue();
@@ -630,26 +623,6 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         } catch (Throwable t) {
             return cast;
         }
-    }
-
-    private static boolean hasFloatingPointToTimestampNsCast(DataType source, DataType target) {
-        if (source instanceof ArrayType sourceArray && target instanceof ArrayType targetArray) {
-            return hasFloatingPointToTimestampNsCast(sourceArray.getItemType(), targetArray.getItemType());
-        }
-        if (source instanceof MapType sourceMap && target instanceof MapType targetMap) {
-            return hasFloatingPointToTimestampNsCast(sourceMap.getKeyType(), targetMap.getKeyType())
-                    || hasFloatingPointToTimestampNsCast(sourceMap.getValueType(), targetMap.getValueType());
-        }
-        if (source instanceof StructType sourceStruct && target instanceof StructType targetStruct) {
-            // CheckCast has already verified that the struct arities agree.
-            for (int i = 0; i < sourceStruct.getFields().size(); i++) {
-                if (hasFloatingPointToTimestampNsCast(sourceStruct.getFields().get(i).getDataType(),
-                        targetStruct.getFields().get(i).getDataType())) {
-                    return true;
-                }
-            }
-        }
-        return source.isFloatLikeType() && target.isTimeStampNsType();
     }
 
     @Override
