@@ -60,7 +60,7 @@ fi
 
 while read -r object sha; do
     [[ -n "$object" && "$object" != \#* ]] || continue
-    hive_download_verified "$jars/${object##*/}" "$sha" "${prefix%/}/$object"
+    hive_download_fixture "$jars/${object##*/}" "$sha" "$prefix" "$object"
 done <"$manifest"
 
 if [[ -n "${HIVE_FIXTURE_URL_PREFIX:-}" ]]; then
