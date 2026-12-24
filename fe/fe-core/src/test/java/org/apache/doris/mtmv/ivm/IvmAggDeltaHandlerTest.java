@@ -17,10 +17,16 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -33,11 +39,13 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
@@ -54,8 +62,11 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -914,6 +925,72 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 "same-named identity keys must map to distinct delta key slots");
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(0).getExprId()));
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(1).getExprId()));
+    }
+
+    @Test
+    void testArrayAggDeltaRefreshesStructFieldNullabilityFromStreamScan() {
+        // Non-key NOT NULL column (nn) becomes nullable=true on incremental stream scan,
+        // while key NOT NULL column (id) stays nullable=false. Both ArrayFilter return types
+        // must match the struct field nullability produced by the refreshed delta aggregate.
+        List<Column> columns = ImmutableList.of(
+                new Column("id", Type.INT, true, AggregateType.NONE, false, null, ""),
+                new Column("nn", Type.INT, false, AggregateType.NONE, false, null, ""));
+        OlapTable table = new OlapTable(50L, "t_arr_nn", columns, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        table.setIndexMeta(-1L, table.getName(), table.getFullSchema(), 0, 0, (short) 1,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        Partition partition = new Partition(5001L, "p1",
+                new MaterializedIndex(table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL),
+                new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        partition.setVisibleVersionAndTime(Partition.PARTITION_INIT_VERSION + 1, 50010L, 50010L);
+        partition.setNextVersion(Partition.PARTITION_INIT_VERSION + 2);
+        table.addPartition(partition);
+        table.setEnableUniqueKeyMergeOnWrite(true);
+        enableChangelog(table);
+        table.setQualifiedDbName("test_db");
+        registerTestStreams(table);
+        LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
+                ImmutableList.of("test_db"));
+        Slot idKeySlot = scan.getOutput().get(0);
+        Slot nonKeySlot = scan.getOutput().get(1);
+        Assertions.assertFalse(idKeySlot.nullable());
+        Assertions.assertFalse(nonKeySlot.nullable());
+
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idKeySlot),
+                ImmutableList.of(
+                        idKeySlot,
+                        new Alias(new ArrayAgg(nonKeySlot), "arr_non_key"),
+                        new Alias(new ArrayAgg(idKeySlot), "arr_key")),
+                true, Optional.empty(), scan);
+
+        AggRewriteResult result = rewriteAgg(agg);
+        LogicalProject<?> deltaTop = getDeltaTopProject(result);
+
+        List<ArrayFilter> filters = new ArrayList<>();
+        for (NamedExpression proj : deltaTop.getProjects()) {
+            proj.foreach(expr -> {
+                if (expr instanceof ArrayFilter) {
+                    filters.add((ArrayFilter) expr);
+                }
+            });
+        }
+        // Two targets (arr_non_key, arr_key) * two polarity sides (insert, delete) = 4 ArrayFilters.
+        Assertions.assertEquals(4, filters.size());
+        // First two filters belong to target 0 (arr_non_key): col2 must be nullable=true.
+        for (int i = 0; i < 2; i++) {
+            StructType pairStruct = (StructType) ((ArrayType) filters.get(i).getDataType()).getItemType();
+            Assertions.assertFalse(pairStruct.getField("col1").isNullable());
+            Assertions.assertTrue(pairStruct.getField("col2").isNullable(),
+                    "non-key NOT NULL column widened by stream scan must have nullable col2 in ArrayFilter");
+        }
+        // Next two filters belong to target 1 (arr_key): col2 stays nullable=false.
+        for (int i = 2; i < 4; i++) {
+            StructType pairStruct = (StructType) ((ArrayType) filters.get(i).getDataType()).getItemType();
+            Assertions.assertFalse(pairStruct.getField("col1").isNullable());
+            Assertions.assertFalse(pairStruct.getField("col2").isNullable(),
+                    "key NOT NULL column must stay non-nullable col2 in ArrayFilter");
+        }
     }
 
     private static final class AggRewriteResult {

@@ -30,6 +30,7 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
@@ -37,8 +38,11 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
@@ -233,7 +237,10 @@ class IvmAggDeltaHandler {
                     target, dmlFactorSlot, deltaAggOutputs, aggExpressionBuilder, emittedDeltaNames);
         }
 
-        LogicalAggregate<?> deltaAgg = withDeltaAggregateOutput(normalizedAgg, deltaAggOutputs, newAggChild);
+        List<NamedExpression> refreshedDeltaAggOutputs = refreshDeltaOutputsFromChild(
+                deltaAggOutputs, newAggChild);
+        LogicalAggregate<?> deltaAgg = withDeltaAggregateOutput(
+                normalizedAgg, refreshedDeltaAggOutputs, newAggChild);
         List<NamedExpression> topOutputs = new ArrayList<>();
         Alias rowIdAlias = new Alias(
                 IvmUtil.buildRowIdHash(deltaAgg.getOutput().subList(0, groupKeySize)), Column.IVM_ROW_ID_COL);
@@ -506,6 +513,45 @@ class IvmAggDeltaHandler {
         Expression filter = new Not(new And(new IsNull(mvGroupCount),
                 new LessThanEqual(deltaGroupCount(delta), new BigIntLiteral(0))));
         return new LogicalFilter<>(ImmutableSet.of(filter), join);
+    }
+
+    /**
+     * Refreshes slot references inside delta aggregate outputs against {@code newAggChild}'s actual
+     * output slots and recomputes cached signatures for {@link CreateStruct} / {@link ArrayAgg}.
+     *
+     * <p>Incremental stream scans widen non-key columns to {@code nullable=true} (matching the
+     * changelog storage layout), whereas {@code IvmAggTarget.getExprArgs()} retains slots captured
+     * from the base scan at normalize time. Rebuilding {@code CreateStruct} and {@code ArrayAgg}
+     * from refreshed inputs ensures downstream {@code ArrayFilter} / {@code ArrayMap} return types
+     * match the struct field nullability produced by BE.
+     */
+    private List<NamedExpression> refreshDeltaOutputsFromChild(
+            List<NamedExpression> deltaAggOutputs, Plan newAggChild) {
+        Map<ExprId, Slot> childSlotsByExprId = new LinkedHashMap<>();
+        for (Slot childSlot : newAggChild.getOutput()) {
+            childSlotsByExprId.put(childSlot.getExprId(), childSlot);
+        }
+        List<NamedExpression> refreshed = new ArrayList<>(deltaAggOutputs.size());
+        for (NamedExpression output : deltaAggOutputs) {
+            refreshed.add((NamedExpression) output.rewriteUp(expr -> {
+                if (expr instanceof SlotReference) {
+                    SlotReference slotRef = (SlotReference) expr;
+                    Slot childSlot = childSlotsByExprId.get(slotRef.getExprId());
+                    if (childSlot != null && (slotRef.nullable() != childSlot.nullable()
+                            || !slotRef.getDataType().equals(childSlot.getDataType()))) {
+                        return slotRef.withNullableAndDataType(childSlot.nullable(), childSlot.getDataType());
+                    }
+                } else if (expr instanceof CreateStruct) {
+                    CreateStruct struct = (CreateStruct) expr;
+                    return new CreateStruct(struct.children().toArray(new Expression[0]));
+                } else if (expr instanceof ArrayAgg) {
+                    ArrayAgg arrayAgg = (ArrayAgg) expr;
+                    return new ArrayAgg(arrayAgg.isDistinct(), arrayAgg.child(0));
+                }
+                return expr;
+            }));
+        }
+        return refreshed;
     }
 
     private LogicalAggregate<?> withDeltaAggregateOutput(LogicalAggregate<?> normalizedAgg,
