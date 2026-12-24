@@ -45,11 +45,13 @@ public abstract class AbstractVendedCredentialsProvider {
             T tableObject) {
 
         Map<String, String> rawVendedCredentials;
+        boolean required = false;
         try {
             if (!isVendedCredentialsEnabled(metastoreProperties) || tableObject == null) {
                 return null;
             }
 
+            required = requiresVendedCredentials(tableObject);
             // 1. Extract original vendored credentials from table objects (such as oss.xxx, s3.xxx format)
             rawVendedCredentials = extractRawVendedCredentials(tableObject);
             if (rawVendedCredentials == null || rawVendedCredentials.isEmpty()) {
@@ -57,8 +59,7 @@ public abstract class AbstractVendedCredentialsProvider {
             }
 
         } catch (Exception e) {
-            LOG.warn("Failed to get vended credentials, returning null", e);
-            return null;
+            return handleFailure(required, e);
         }
         // Null filtering must not erase an explicitly unusable credential and select the catalog identity.
         CredentialUtils.validateVendedCredentialPresence(rawVendedCredentials);
@@ -84,10 +85,21 @@ public abstract class AbstractVendedCredentialsProvider {
             return vendedPropertiesMap;
 
         } catch (Exception e) {
-            LOG.warn("Failed to get vended credentials, returning null", e);
-            // Return null on failure, Fallback is handled by Factory
-            return null;
+            return handleFailure(required, e);
         }
+    }
+
+    private static Map<StorageProperties.Type, StorageProperties> handleFailure(boolean required, Exception e) {
+        // A rejected refresh must not switch to the catalog identity during extraction or conversion.
+        if (required) {
+            throw new IllegalStateException("Failed to resolve vended storage credentials", e);
+        }
+        LOG.warn("Failed to get vended credentials, returning null", e);
+        return null;
+    }
+
+    protected boolean requiresVendedCredentials(Object table) {
+        return false;
     }
 
     /**
