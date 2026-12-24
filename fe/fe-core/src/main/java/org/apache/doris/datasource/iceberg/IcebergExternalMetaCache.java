@@ -403,7 +403,8 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
         Table retainedTable = tableValue.getRetainedIcebergTable();
         Optional<IcebergSnapshotEntryKey> optionalKey =
                 IcebergSnapshotEntryKey.tryCreate(nameMapping, retainedTable);
-        if (IcebergUtils.useSessionCatalog(dorisTable) || !optionalKey.isPresent()) {
+        if (IcebergUtils.useSessionCatalog(dorisTable) || retainedTable.io() instanceof VendedS3FileIO
+                || !optionalKey.isPresent()) {
             boolean isolateForQueries = tableValue.isQueryIsolationPrepared();
             return executeForGeneration(tableValue, nameMapping.getCtlId(),
                     authenticator -> loadSnapshotProjection(
@@ -814,18 +815,21 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
 
     private IcebergTableCacheValue.Lease borrow(NameMapping nameMapping) {
         SessionContext sessionContext = SessionContext.current();
-        if (sessionContext.getDelegatedCredential().isPresent()) {
-            CatalogIf<?> catalog = getCatalog(nameMapping.getCtlId());
-            if (catalog instanceof IcebergUserSessionCatalog
-                    && ((IcebergUserSessionCatalog) catalog).useSessionCatalog(sessionContext)) {
-                // A user's REST table must never enter the catalog-wide table cache. Keep the
-                // existing statement/generation lease lifetime for this privately loaded value.
-                IcebergTableCacheValue value = loadTableCacheValue(nameMapping, sessionContext);
-                IcebergTableCacheValue.Lease lease = value.tryAcquire();
-                value.releaseCacheReference();
-                value.releaseLoaderReference();
-                return java.util.Objects.requireNonNull(lease);
-            }
+        CatalogIf<?> catalog = getCatalog(nameMapping.getCtlId());
+        boolean delegated = sessionContext.getDelegatedCredential().isPresent()
+                && catalog instanceof IcebergUserSessionCatalog
+                && ((IcebergUserSessionCatalog) catalog).useSessionCatalog(sessionContext);
+        boolean vended = catalog instanceof IcebergRestExternalCatalog
+                && ((IcebergRestExternalCatalog) catalog).isVendedCredentialsEnabled();
+        if (delegated || vended) {
+            // A live REST table carries its session. Re-enter the SDK on the next statement so a
+            // rejected session can be replaced, while retaining one lease throughout this statement.
+            IcebergTableCacheValue value = loadTableCacheValue(nameMapping,
+                    delegated ? sessionContext : SessionContext.empty());
+            IcebergTableCacheValue.Lease lease = value.tryAcquire();
+            value.releaseCacheReference();
+            value.releaseLoaderReference();
+            return java.util.Objects.requireNonNull(lease);
         }
         MetaCacheEntry<NameMapping, IcebergTableCacheValue> entry = tableEntry.get(nameMapping.getCtlId());
         while (true) {

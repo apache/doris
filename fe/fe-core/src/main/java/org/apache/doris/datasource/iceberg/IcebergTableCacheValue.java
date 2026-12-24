@@ -358,6 +358,10 @@ public class IcebergTableCacheValue {
         if (left == null || right == null || left.getClass() != right.getClass()) {
             return false;
         }
+        // A renewable FileIO also carries a table-specific REST session that properties cannot identify.
+        if (left instanceof VendedS3FileIO) {
+            return false;
+        }
         try {
             // Vended credentials live in the FileIO properties / storage credentials; equal
             // configuration means equal credentials even across catalog reload instances.

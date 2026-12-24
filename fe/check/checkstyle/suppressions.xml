@@ -73,6 +73,8 @@ under the License.
     <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisDataTableScan\.java" checks="ImportControl"/>
     <!-- Access package-private live manifest entries; all other style checks remain enabled. -->
     <suppress files="org[\\/]apache[\\/]iceberg[\\/]ManifestReaderAccess\.java" checks="ImportControl"/>
+    <!-- RESTTableOperations and RESTTableCache require Iceberg package access. -->
+    <suppress files="org[\\/]apache[\\/]iceberg[\\/]rest[\\/]DorisRESTSessionCatalog\.java" checks="ImportControl"/>
     <!-- ignore iceberg delete file index copied from iceberg/DeleteFileIndex.java -->
     <suppress files="org[\\/]apache[\\/]iceberg[\\/]DeleteFileIndex\.java" checks="[a-zA-Z0-9]*"/>
 
