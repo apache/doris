@@ -18,9 +18,7 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.spi.ConnectorContext;
-import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
-import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.thrift.TFileFormatType;
@@ -260,49 +258,6 @@ class IcebergRestEncryptionTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"false,false", "true,false", "true,true"})
-    void partitionViewVersionUsesEffectiveRestSnapshotMode(boolean serverRefsOnly, boolean rebuildClient)
-            throws Exception {
-        try (InMemoryCatalog storage = new InMemoryCatalog()) {
-            storage.initialize("fixture", Map.of());
-            storage.createNamespace(ID.namespace());
-            Table table = storage.createTable(ID,
-                    new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
-                    PartitionSpec.unpartitioned());
-            table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("s3://fixture/part.parquet")
-                    .withFormat("parquet").withFileSizeInBytes(100).withRecordCount(1).build()).commit();
-            TableMetadata published = ((BaseTable) table).operations().current();
-            try (Fixture fixture = new Fixture(false, published, false,
-                    new RecordingConnectorContext(), true, false, serverRefsOnly && !rebuildClient)) {
-                TestStatementScope statementScope = new TestStatementScope();
-                try {
-                    IcebergStatementScopeTest.ScopeSession session = new IcebergStatementScopeTest.ScopeSession(
-                            1L, "partition-view-version", statementScope);
-                    IcebergTableHandle handle = new IcebergTableHandle("db", ID.name()).withSnapshot(
-                            table.currentSnapshot().snapshotId(), null, table.schema().schemaId());
-                    ConnectorMetadata metadata = fixture.connector.getMetadata(session);
-                    if (rebuildClient) {
-                        fixture.serverRefsOnly.set(true);
-                        fixture.rejectNextTableLoad.set(true);
-                    }
-                    Assertions.assertEquals(!serverRefsOnly,
-                            metadata.getPartitionViewVersion(session, handle).isPresent());
-                    Assertions.assertEquals(rebuildClient ? 2 : 1, fixture.configRequests.get());
-                    ConnectorMvccPartitionView first = metadata.getMvccPartitionView(session, handle).orElseThrow();
-                    ConnectorMvccPartitionView second = metadata.getMvccPartitionView(session, handle).orElseThrow();
-                    if (serverRefsOnly) {
-                        Assertions.assertNotSame(first, second);
-                    } else {
-                        Assertions.assertSame(first, second);
-                    }
-                } finally {
-                    statementScope.closeAll();
-                }
-            }
-        }
-    }
-
-    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void conditionalLoadsIsolateSnapshotsAndPreserveLazyHistoryAndMetadata(boolean refsOnly) throws Exception {
         FixtureKms.denied.set(false);
@@ -530,9 +485,6 @@ class IcebergRestEncryptionTest {
         private final boolean tableConfig;
         private final AtomicInteger notModifiedResponses = new AtomicInteger();
         private final AtomicInteger allSnapshotRequests = new AtomicInteger();
-        private final AtomicInteger configRequests = new AtomicInteger();
-        private final AtomicBoolean serverRefsOnly = new AtomicBoolean();
-        private final AtomicBoolean rejectNextTableLoad = new AtomicBoolean();
 
         private Fixture(boolean tableConfig) throws Exception {
             this(tableConfig, emptyEncryptedMetadata());
@@ -572,13 +524,7 @@ class IcebergRestEncryptionTest {
 
         private Fixture(boolean tableConfig, TableMetadata initialMetadata, boolean configuredKms,
                 ConnectorContext context, boolean etags, boolean refsOnly) throws Exception {
-            this(tableConfig, initialMetadata, configuredKms, context, etags, refsOnly, false);
-        }
-
-        private Fixture(boolean tableConfig, TableMetadata initialMetadata, boolean configuredKms,
-                ConnectorContext context, boolean etags, boolean refsOnly, boolean serverRefsOnly) throws Exception {
             this.tableConfig = tableConfig;
-            this.serverRefsOnly.set(serverRefsOnly);
             metadata = new AtomicReference<>(initialMetadata);
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/v1/", exchange -> {
@@ -591,17 +537,9 @@ class IcebergRestEncryptionTest {
                         return;
                     }
                     byte[] body;
-                    int status = 200;
                     if (exchange.getRequestURI().getPath().equals("/v1/config")) {
-                        configRequests.incrementAndGet();
-                        String snapshotOverride = this.serverRefsOnly.get()
-                                ? ",\"snapshot-loading-mode\":\"refs\"" : "";
-                        body = ("{\"defaults\":{},\"overrides\":{\"fixture.kms.scope\":\"catalog\""
-                                + snapshotOverride + "}}").getBytes(StandardCharsets.UTF_8);
-                    } else if (rejectNextTableLoad.compareAndSet(true, false)) {
-                        status = 401;
-                        body = ("{\"error\":{\"message\":\"fixture catalog credentials expired\","
-                                + "\"type\":\"NotAuthorizedException\",\"code\":401}}").getBytes(StandardCharsets.UTF_8);
+                        body = "{\"defaults\":{},\"overrides\":{\"fixture.kms.scope\":\"catalog\"}}"
+                                .getBytes(StandardCharsets.UTF_8);
                     } else {
                         TableMetadata responseMetadata = metadata.get();
                         if ("snapshots=refs".equals(exchange.getRequestURI().getQuery())) {
@@ -635,7 +573,7 @@ class IcebergRestEncryptionTest {
                         }
                     }
                     exchange.getResponseHeaders().set("Content-Type", "application/json");
-                    exchange.sendResponseHeaders(status, body.length);
+                    exchange.sendResponseHeaders(200, body.length);
                     exchange.getResponseBody().write(body);
                 }
             });

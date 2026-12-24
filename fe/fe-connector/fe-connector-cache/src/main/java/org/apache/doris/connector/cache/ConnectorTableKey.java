@@ -21,7 +21,7 @@ import java.util.Objects;
 
 /**
  * Immutable cache key for {@link ConnectorMetadataCache}:
- * {@code (db, table, snapshotId, schemaId, metadataGeneration, metadataVersion)}.
+ * {@code (db, table, snapshotId, schemaId, metadataGeneration)}.
  *
  * <p>Engine-agnostic (external-partition-derived-cache design doc §5, "cache A"): a table's derived partition
  * view is a pure function of its identity plus the MVCC coordinate it was read at, so pinning that coordinate
@@ -29,7 +29,7 @@ import java.util.Objects;
  * hit. Non-MVCC engines (hive) or engines without a separate schema version pass {@code snapshotId = -1} /
  * {@code schemaId = -1}; the key still holds them, it just means "unversioned" for that axis. Connectors whose
  * derived view depends on another independently evolving metadata generation may use
- * {@code metadataGeneration} or a stable string {@code metadataVersion}.
+ * {@code metadataGeneration}; other connectors leave it at {@code -1} through the four-argument constructor.
  *
  * <p>{@link #matches} / {@link #matchesDb} back {@link ConnectorMetadataCache#invalidateTable} /
  * {@link ConnectorMetadataCache#invalidateDb}, which must drop every metadata generation of a (db, table) or
@@ -42,28 +42,17 @@ public final class ConnectorTableKey {
     private final long snapshotId;
     private final long schemaId;
     private final long metadataGeneration;
-    private final String metadataVersion;
 
     public ConnectorTableKey(String db, String table, long snapshotId, long schemaId) {
         this(db, table, snapshotId, schemaId, -1L);
     }
 
     public ConnectorTableKey(String db, String table, long snapshotId, long schemaId, long metadataGeneration) {
-        this(db, table, snapshotId, schemaId, metadataGeneration, null);
-    }
-
-    public ConnectorTableKey(String db, String table, long snapshotId, long schemaId, String metadataVersion) {
-        this(db, table, snapshotId, schemaId, -1L, Objects.requireNonNull(metadataVersion, "metadataVersion"));
-    }
-
-    private ConnectorTableKey(String db, String table, long snapshotId, long schemaId,
-            long metadataGeneration, String metadataVersion) {
         this.db = db;
         this.table = table;
         this.snapshotId = snapshotId;
         this.schemaId = schemaId;
         this.metadataGeneration = metadataGeneration;
-        this.metadataVersion = metadataVersion;
     }
 
     public String getDb() {
@@ -84,10 +73,6 @@ public final class ConnectorTableKey {
 
     public long getMetadataGeneration() {
         return metadataGeneration;
-    }
-
-    public String getMetadataVersion() {
-        return metadataVersion;
     }
 
     /** Whether this key belongs to the given (db, table), regardless of its metadata coordinates. */
@@ -112,14 +97,13 @@ public final class ConnectorTableKey {
         return snapshotId == that.snapshotId
                 && schemaId == that.schemaId
                 && metadataGeneration == that.metadataGeneration
-                && Objects.equals(metadataVersion, that.metadataVersion)
                 && Objects.equals(db, that.db)
                 && Objects.equals(table, that.table);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(db, table, snapshotId, schemaId, metadataGeneration, metadataVersion);
+        return Objects.hash(db, table, snapshotId, schemaId, metadataGeneration);
     }
 
     @Override

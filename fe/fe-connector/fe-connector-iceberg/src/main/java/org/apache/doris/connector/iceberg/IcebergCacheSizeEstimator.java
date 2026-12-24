@@ -154,9 +154,8 @@ final class IcebergCacheSizeEstimator {
     }
 
     static long estimatePartitionKey(Key key) {
-        long bytes = add(PARTITION_KEY_SHALLOW_BYTES, estimateTableIdentifier(key.id));
-        bytes = add(bytes, JvmSizeUtils.stringSize(key.metadataVersion));
-        return Math.max(bytes, ReflectiveObjectSizeEstimator.estimate(key));
+        return Math.max(add(PARTITION_KEY_SHALLOW_BYTES, estimateTableIdentifier(key.id)),
+                ReflectiveObjectSizeEstimator.estimate(key));
     }
 
     static long estimatePartitions(List<IcebergRawPartition> partitions) {
@@ -229,8 +228,7 @@ final class IcebergCacheSizeEstimator {
     private static long estimateConnectorTableKey(ConnectorTableKey key) {
         long bytes = CONNECTOR_TABLE_KEY_SHALLOW_BYTES;
         bytes = add(bytes, JvmSizeUtils.stringSize(key.getDb()));
-        bytes = add(bytes, JvmSizeUtils.stringSize(key.getTable()));
-        return add(bytes, JvmSizeUtils.stringSize(key.getMetadataVersion()));
+        return add(bytes, JvmSizeUtils.stringSize(key.getTable()));
     }
 
     private static long estimateConnectorPartitionStructure(ConnectorPartitionInfo partition) {

@@ -29,7 +29,6 @@ import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
-import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFiles;
@@ -44,7 +43,6 @@ import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expressions;
-import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
@@ -53,10 +51,8 @@ import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -71,9 +67,10 @@ import java.util.stream.Collectors;
  * {@link IcebergConnectorMetadata#listPartitions}. Uses the real {@link InMemoryCatalog} +
  * {@link RecordingIcebergCatalogOps} harness (no Mockito, no docker): the cache sits ABOVE the per-query build,
  * whose first step is {@code resolveTableForRead -> catalogOps.loadTable} (logged as {@code loadTable:db1.t1}).
- * Each lookup resolves the published metadata generation because spec evolution and expiry can preserve snapshot
- * and schema IDs. Object identity proves a derived-cache hit, and load counts prove generation checks still happen.
- * The partition math itself is covered by {@link IcebergPartitionUtilsTest}.
+ * The spec generation must be read before each lookup because an external spec-only commit changes neither the
+ * snapshot nor schema id; object identity therefore proves a derived-cache hit while load counts prove generation
+ * checks still happen. The raw partition cache (PERF-02) is passed null throughout, so object identity comes
+ * directly from cache A. The partition math/merge parity itself is covered by {@link IcebergPartitionUtilsTest}.
  */
 public class IcebergConnectorMetadataPartitionViewCacheTest {
 
@@ -235,68 +232,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
-    public void recreatedHadoopTableDoesNotReusePartitionList(@TempDir Path warehouse) throws IOException {
-        TableIdentifier id = TableIdentifier.of("db1", "t1");
-        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
-                Types.NestedField.optional(2, "region", Types.StringType.get()));
-        try (HadoopCatalog catalog = new HadoopCatalog(new Configuration(), warehouse.toUri().toString())) {
-            catalog.createNamespace(Namespace.of("db1"));
-            PartitionSpec firstSpec = PartitionSpec.builderFor(schema).identity("id").build();
-            Table first = catalog.createTable(id, schema, firstSpec);
-            first.newAppend().appendFile(dayFile(firstSpec, "s3://b/old.parquet", "id=10")).commit();
-            first.updateSpec().addField("region").commit();
-
-            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
-            ops.table = catalog.loadTable(id);
-            TableMetadata firstMetadata = ((BaseTable) ops.table).operations().current();
-            IcebergConnectorMetadata md = metadataWithListCache(ops, listCache());
-            Assertions.assertEquals("10", md.listPartitions(null, handle(), Optional.empty())
-                    .get(0).getPartitionValues().get("id"));
-
-            Assertions.assertTrue(catalog.dropTable(id, false));
-            PartitionSpec secondSpec = PartitionSpec.builderFor(schema).identity("id").identity("region").build();
-            Table second = catalog.createTable(id, schema, secondSpec);
-            second.newAppend().appendFile(dayFile(secondSpec, "s3://b/new.parquet", "id=20/region=west")).commit();
-            second.updateProperties().set("fixture", "recreated").commit();
-            ops.table = catalog.loadTable(id);
-            TableMetadata secondMetadata = ((BaseTable) ops.table).operations().current();
-            Assertions.assertEquals(firstMetadata.metadataFileLocation(), secondMetadata.metadataFileLocation());
-            Assertions.assertNotEquals(firstMetadata.uuid(), secondMetadata.uuid());
-            Assertions.assertEquals("20", md.listPartitions(null, handle(), Optional.empty())
-                    .get(0).getPartitionValues().get("id"));
-        }
-    }
-
-    @Test
-    public void renamedPartitionFieldDoesNotAdvertisePartitionViewVersion() {
-        InMemoryCatalog catalog = new InMemoryCatalog();
-        catalog.initialize("test", Collections.emptyMap());
-        catalog.createNamespace(Namespace.of("db1"));
-        TableIdentifier id = TableIdentifier.of("db1", "t1");
-        PartitionSpec month = PartitionSpec.builderFor(PARTITIONED_SCHEMA).month("ts", "period").build();
-        Table table = catalog.createTable(id, PARTITIONED_SCHEMA, month);
-        table.updateSpec().renameField("period", "old_period").commit();
-        PartitionSpec renamedMonth = table.spec();
-        table.updateSpec().removeField("old_period").addField("period", Expressions.day("ts")).commit();
-        table.newFastAppend()
-                .appendFile(dayFile(month, "s3://b/month.parquet", "period=648"))
-                .appendFile(dayFile(renamedMonth, "s3://b/renamed.parquet", "old_period=648"))
-                .appendFile(dayFile(table.spec(), "s3://b/day.parquet", "period=1971-10-11"))
-                .commit();
-
-        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
-        ops.table = catalog.loadTable(id);
-        IcebergConnectorMetadata md = metadataWithMvccCache(ops, mvccCache());
-        IcebergTableHandle pinned = handle().withSnapshot(table.currentSnapshot().snapshotId(), null,
-                table.schema().schemaId());
-        IcebergStatementScopeTest.ScopeSession scope = new IcebergStatementScopeTest.ScopeSession(
-                1L, "renamed-partition-field", new TestStatementScope());
-        Assertions.assertTrue(md.getPartitionViewVersion(scope, pinned).isEmpty());
-        Assertions.assertFalse(md.getMvccPartitionView(scope, pinned).orElseThrow().getPartitions().isEmpty());
-    }
-
-    @Test
-    public void snapshotExpiryChangesBothPartitionCacheKeys() {
+    public void mixedSpecsHaveUnknownBoundsAcrossCacheEviction() {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Collections.emptyMap());
         catalog.createNamespace(Namespace.of("db1"));
@@ -328,8 +264,11 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         String beforeVersion = md.getPartitionViewVersion(before, pinned).orElseThrow();
         ConnectorMvccPartitionView beforeView = md.getMvccPartitionView(before, pinned).orElseThrow();
         Assertions.assertEquals(1, beforeView.getPartitions().size());
-        ConnectorMvccPartition beforePartition = beforeView.getPartitions().get(0);
-        Assertions.assertEquals(110, beforePartition.getRowCount());
+        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, beforeView.getPartitions().get(0).getRowCount());
+        // A historical snapshot whose manifests all belong to spec 0 still has a proven bound.
+        IcebergTableHandle historical = handle().withSnapshot(origin, null, schemaId);
+        Assertions.assertEquals(100, IcebergPartitionUtils.buildMvccPartitionView(ops.table,
+                historical.getSnapshotId()).getPartitions().get(0).getRowCount());
         Assertions.assertEquals(1, raw.loadCountForTest());
 
         table.expireSnapshots().expireSnapshotId(origin).cleanExpiredFiles(false).commit();
@@ -347,10 +286,9 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         ConnectorMvccPartitionView warm = md.getMvccPartitionView(after, pinned).orElseThrow();
         Assertions.assertEquals(1, warm.getPartitions().size());
         ConnectorMvccPartition warmPartition = warm.getPartitions().get(0);
-        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, warmPartition.getRowCount(),
-                "the new metadata generation must not reuse either cache's pre-expiry counts");
-        Assertions.assertSame(warm, md.getMvccPartitionView(after, pinned).orElseThrow());
-        Assertions.assertEquals(2, raw.loadCountForTest());
+        Assertions.assertSame(beforeView, warm);
+        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, warmPartition.getRowCount());
+        Assertions.assertEquals(1, raw.loadCountForTest());
 
         derived.invalidateTable("db1", "t1");
         raw.invalidate(id);
@@ -387,8 +325,6 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
                 () -> md.getMvccPartitionView(session, pinned));
         Assertions.assertTrue(ExceptionUtils.getThrowableList(error).contains(closeFailure), error::toString);
         Assertions.assertEquals(0, raw.size());
-        Assertions.assertTrue(error.getMessage().contains(
-                "Failed to get Iceberg table " + f.table.name() + " partition info"), error::toString);
 
         ConnectorMvccPartitionView recovered = md.getMvccPartitionView(session, pinned).orElseThrow();
         Assertions.assertEquals(version, md.getPartitionViewVersion(session, pinned).orElseThrow());
@@ -539,8 +475,9 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
 
     @Test
     public void getMvccPartitionViewCachesDerivedViewAcrossQueries() {
-        // A repeated query on the same metadata generation skips the derived rebuild. Resolving the live table
-        // is still required to detect spec-only commits that do not change snapshot/schema IDs.
+        // WHY: cache A must memoize the BUILT MVCC view keyed by snapshot/schema/spec generation, so a repeated
+        // query on the same generation skips the derived rebuild. Resolving the live table is still required to
+        // detect spec-only commits that do not change snapshot/schema ids.
         TwoSnap f = twoSnapshotTable();
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.table = f.table;
@@ -554,7 +491,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(mvccNames(first), mvccNames(second), "the cached view is returned verbatim");
         Assertions.assertSame(first.orElseThrow(), second.orElseThrow(),
                 "a cache hit must return the same derived view instance");
-        Assertions.assertEquals(2, loadCount(ops), "each lookup must resolve the live metadata generation");
+        Assertions.assertEquals(2, loadCount(ops), "each lookup must resolve the live spec generation");
     }
 
     @Test
@@ -734,7 +671,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(names,
                 second.stream().map(ConnectorPartitionInfo::getPartitionName).collect(Collectors.toList()));
         Assertions.assertSame(first, second, "a cache hit must return the same derived list instance");
-        Assertions.assertEquals(2, loadCount(ops), "each lookup must resolve the live metadata generation");
+        Assertions.assertEquals(2, loadCount(ops), "each lookup must resolve the live spec generation");
     }
 
     @Test

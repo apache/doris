@@ -29,12 +29,10 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
-import org.apache.iceberg.rest.DorisRESTSessionCatalog;
 import org.apache.iceberg.util.ByteBuffers;
 
 import java.nio.ByteBuffer;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.function.Supplier;
 
 /** Read-only operations that retain one immutable Iceberg metadata generation. */
@@ -53,33 +51,6 @@ final class IcebergSnapshotTableOperations implements TableOperations {
         this.readIO = readIO;
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.metadata = Objects.requireNonNull(metadata, "metadata");
-    }
-
-    /** The published metadata generation shared by the partition view token and caches. */
-    static Optional<TableMetadata> publishedMetadata(Table table) {
-        if (!(table instanceof BaseTable)) {
-            return Optional.empty();
-        }
-        TableMetadata metadata = ((BaseTable) table).operations().current();
-        return metadata.metadataFileLocation() == null ? Optional.empty() : Optional.of(metadata);
-    }
-
-    static Optional<String> partitionMetadataVersion(Table table) {
-        // A location can be reused after a Hadoop table is dropped and recreated.
-        return publishedMetadata(table)
-                .filter(metadata -> metadata.uuid() != null && !DorisRESTSessionCatalog.hasLiveSnapshotHistory(
-                        sourceOperations(((BaseTable) table).operations())))
-                .map(metadata -> metadata.uuid() + ":" + metadata.metadataFileLocation());
-    }
-
-    private static TableOperations sourceOperations(TableOperations operations) {
-        if (operations instanceof IcebergSnapshotTableOperations) {
-            return sourceOperations(((IcebergSnapshotTableOperations) operations).delegate);
-        }
-        if (operations instanceof IcebergAuthenticatedTableOperations) {
-            return sourceOperations(((IcebergAuthenticatedTableOperations) operations).delegate());
-        }
-        return operations;
     }
 
     static Table v4ReadTable(Table table) {
