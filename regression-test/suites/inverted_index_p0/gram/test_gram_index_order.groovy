@@ -29,32 +29,15 @@ import org.apache.doris.regression.action.ProfileAction
 //      is docs-only by default -- made a valid query fail.
 suite("test_gram_index_order", "p0") {
     sql "SET enable_segment_limit_pushdown=true"
-    def sparseTok = "gram_order_sparse_tok"
-    def sparseAna = "gram_order_sparse"
-    def positionalAna = "gram_order_positional"
+    def runId = UUID.randomUUID().toString().replace("-", "")
+    def sparseTok = "gram_order_sparse_tok_${runId}"
+    def sparseAna = "gram_order_sparse_${runId}"
+    def positionalAna = "gram_order_positional_${runId}"
     def likeTbl = "t_gram_order_like"
     def gramPhraseTbl = "t_gram_order_phrase_gram"
     def englishPhraseTbl = "t_gram_order_phrase_english"
     def gramOnlyTbl = "t_gram_order_search_gram"
 
-    // An analyzer reaches BE asynchronously over the heartbeat; wait until BE can use it.
-    def waitAnalyzerInstalled = { String name ->
-        def deadline = System.currentTimeMillis() + 180_000
-        Exception lastNotFound = null
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                sql """SELECT TOKENIZE('probe', '\"analyzer\"=\"${name}\"')"""
-                return
-            } catch (Exception e) {
-                if (!e.message.contains("Policy not found")) {
-                    throw e
-                }
-                lastNotFound = e
-                sleep(1000)
-            }
-        }
-        throw new IllegalStateException("analyzer ${name} was not installed on BE", lastNotFound)
-    }
     def idsOf = { String query ->
         return sql(query).collect { it[0] as Integer }.sort()
     }
@@ -77,12 +60,20 @@ suite("test_gram_index_order", "p0") {
     // index, so the profile assertion below would see nothing pruned.
     sql "SET enable_function_pushdown=false"
 
-    [likeTbl, gramPhraseTbl, englishPhraseTbl].each { sql "DROP TABLE IF EXISTS ${it}" }
-    try_sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${sparseAna}"
-    try_sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${positionalAna}"
-    try_sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${sparseTok}"
+    def dropTables = {
+        [likeTbl, gramPhraseTbl, englishPhraseTbl, gramOnlyTbl].each { sql "DROP TABLE IF EXISTS ${it}" }
+    }
+    def cleanup = {
+        dropTables()
+        sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${sparseAna}"
+        sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${positionalAna}"
+        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${sparseTok}"
+    }
+    onFail { cleanup() }
+
+    dropTables()
     sql """
-        CREATE INVERTED INDEX TOKENIZER IF NOT EXISTS ${sparseTok}
+        CREATE INVERTED INDEX TOKENIZER ${sparseTok}
         PROPERTIES (
             "type" = "ngram",
             "mode" = "sparse",
@@ -92,15 +83,15 @@ suite("test_gram_index_order", "p0") {
         )
     """
     sql """
-        CREATE INVERTED INDEX ANALYZER IF NOT EXISTS ${sparseAna}
+        CREATE INVERTED INDEX ANALYZER ${sparseAna}
         PROPERTIES ("tokenizer" = "${sparseTok}")
     """
     sql """
-        CREATE INVERTED INDEX ANALYZER IF NOT EXISTS ${positionalAna}
+        CREATE INVERTED INDEX ANALYZER ${positionalAna}
         PROPERTIES ("tokenizer" = "standard")
     """
-    waitAnalyzerInstalled(sparseAna)
-    waitAnalyzerInstalled(positionalAna)
+    waitAnalyzerReady(sparseAna)
+    waitAnalyzerReady(positionalAna)
 
     // 1) An ordinary english index declared first, so it holds the lower index id.
     sql """
@@ -220,7 +211,6 @@ suite("test_gram_index_order", "p0") {
     // rows. A binding that lands on a gram index is refused with a clear error; one that lands on
     // an ordinary tokenized index -- the english index declared first above -- keeps working.
     sql "SET enable_inverted_index_query=true"
-    sql "DROP TABLE IF EXISTS ${gramOnlyTbl}"
     sql """
         CREATE TABLE ${gramOnlyTbl} (
             id INT,
@@ -244,10 +234,5 @@ suite("test_gram_index_order", "p0") {
     assertEquals([10], idsOf("SELECT id FROM ${likeTbl} WHERE search('msg:deadline')".toString()))
 
     sql "SET enable_inverted_index_query=true"
-    // The policies live cluster-wide and the cluster is shared, so a suite that leaves
-    // its own behind eats into the instance-wide policy limit for everyone else.
-    [likeTbl, gramPhraseTbl, englishPhraseTbl, gramOnlyTbl].each { sql "DROP TABLE IF EXISTS ${it}" }
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${sparseAna}"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${positionalAna}"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${sparseTok}"
+    cleanup()
 }
