@@ -20,6 +20,7 @@
 
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "common/config.h"
@@ -175,6 +176,8 @@ FileCacheSettings get_file_cache_settings(size_t capacity, size_t max_query_cach
                                           size_t ttl_percent = DEFAULT_TTL_PERCENT,
                                           const std::string& storage = "disk");
 
+struct QueryFileCacheContext;
+
 struct CacheContext {
     CacheContext(const IOContext* io_context) {
         if (io_context->expiration_time != 0) {
@@ -209,7 +212,9 @@ struct CacheContext {
     ReadStatistics* stats {nullptr};
     bool is_warmup {false};
     int64_t tablet_id {0};
-    RemoteScanCacheWriteLimiter* remote_scan_cache_write_limiter = nullptr;
+    std::shared_ptr<RemoteScanCacheWriteLimiter> remote_scan_cache_write_limiter {};
+    // Background writes retain the destination cache's policy after query unregistration.
+    std::shared_ptr<QueryFileCacheContext> query_file_cache_context {};
     bool admit_cache_write_by_remote_scan_limiter {false};
 };
 

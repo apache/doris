@@ -299,7 +299,7 @@ struct IOContext {
     // the sole place that turns it into a file_cache_miss_policy -- keeping CLucene
     // index reads and data reads on the normal write-back path.
     bool inverted_index_snii_read_no_write_file_cache = false;
-    RemoteScanCacheWriteLimiter* remote_scan_cache_write_limiter = nullptr; // Ref
+    std::shared_ptr<RemoteScanCacheWriteLimiter> remote_scan_cache_write_limiter {};
     // Scanner-local ingestion counters shared by physical decoding and load materialization.
     int64_t load_filtered_rows = 0;
     int64_t load_unselected_rows = 0;

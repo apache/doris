@@ -142,6 +142,27 @@ private:
     std::atomic<size_t> _size {0};
 };
 
+// A query's eviction records for one cache. All accesses use that cache's mutex.
+struct QueryFileCacheContext {
+    LRUQueue lru_queue;
+    std::unordered_map<AccessKeyAndOffset, LRUQueue::Iterator, KeyAndOffsetHash> records;
+
+    QueryFileCacheContext(size_t max_cache_size) : lru_queue(max_cache_size, 0, 0) {}
+
+    void remove(const UInt128Wrapper& hash, size_t offset, std::lock_guard<std::mutex>& cache_lock);
+
+    void reserve(const UInt128Wrapper& hash, size_t offset, size_t size,
+                 std::lock_guard<std::mutex>& cache_lock);
+
+    size_t get_max_cache_size() const { return lru_queue.get_max_size(); }
+
+    size_t get_cache_size(std::lock_guard<std::mutex>& cache_lock) const {
+        return lru_queue.get_capacity(cache_lock);
+    }
+
+    LRUQueue& queue() { return lru_queue; }
+};
+
 // The BlockFileCache is responsible for the management of the blocks
 // The current strategies are lru and ttl.
 
@@ -364,43 +385,9 @@ public:
         return _need_update_lru_blocks.size();
     }
 
-    using AccessRecord =
-            std::unordered_map<AccessKeyAndOffset, LRUQueue::Iterator, KeyAndOffsetHash>;
-
-    /// Used to track and control the cache access of each query.
-    /// Through it, we can realize the processing of different queries by the cache layer.
-    struct QueryFileCacheContext {
-        LRUQueue lru_queue;
-        AccessRecord records;
-
-        QueryFileCacheContext(size_t max_cache_size) : lru_queue(max_cache_size, 0, 0) {}
-
-        void remove(const UInt128Wrapper& hash, size_t offset,
-                    std::lock_guard<std::mutex>& cache_lock);
-
-        void reserve(const UInt128Wrapper& hash, size_t offset, size_t size,
-                     std::lock_guard<std::mutex>& cache_lock);
-
-        size_t get_max_cache_size() const { return lru_queue.get_max_size(); }
-
-        size_t get_cache_size(std::lock_guard<std::mutex>& cache_lock) const {
-            return lru_queue.get_capacity(cache_lock);
-        }
-
-        LRUQueue& queue() { return lru_queue; }
-    };
-
     using QueryFileCacheContextPtr = std::shared_ptr<QueryFileCacheContext>;
-    using QueryFileCacheContextMap = std::unordered_map<TUniqueId, QueryFileCacheContextPtr>;
 
-    QueryFileCacheContextPtr get_query_context(const TUniqueId& query_id,
-                                               std::lock_guard<std::mutex>&);
-
-    void remove_query_context(const TUniqueId& query_id);
-
-    QueryFileCacheContextPtr get_or_set_query_context(const TUniqueId& query_id,
-                                                      std::lock_guard<std::mutex>& cache_lock,
-                                                      int file_cache_query_limit_percent);
+    QueryFileCacheContextPtr capture_query_context(const TUniqueId& query_id);
 
     /// Save a query context information, and adopt different cache policies
     /// for different queries through the context cache layer.
@@ -413,15 +400,12 @@ public:
         QueryFileCacheContextHolder(const QueryFileCacheContextHolder&) = delete;
 
         ~QueryFileCacheContextHolder() {
-            /// If only the query_map and the current holder hold the context_query,
-            /// the query has been completed and the query_context is released.
             if (context) {
-                context.reset();
                 mgr->remove_query_context(query_id);
             }
         }
 
-        const TUniqueId& query_id;
+        const TUniqueId query_id;
         BlockFileCache* mgr = nullptr;
         QueryFileCacheContextPtr context;
     };
@@ -617,7 +601,15 @@ private:
     using FileBlocksByOffset = std::map<size_t, FileBlockCell>;
     using CachedFiles = std::unordered_map<UInt128Wrapper, FileBlocksByOffset, KeyHash>;
     CachedFiles _files;
-    QueryFileCacheContextMap _query_map;
+    struct QueryContextRegistration {
+        QueryFileCacheContextPtr context;
+        // Async tasks own the context separately from query registrations.
+        size_t holders = 0;
+    };
+    QueryFileCacheContextPtr get_query_context(const TUniqueId& query_id,
+                                               std::lock_guard<std::mutex>& cache_lock);
+    void remove_query_context(const TUniqueId& query_id);
+    std::unordered_map<TUniqueId, QueryContextRegistration> _query_map;
     size_t _cur_cache_size = 0;
     size_t _cur_ttl_size = 0;
     std::multimap<uint64_t, UInt128Wrapper> _time_to_key;

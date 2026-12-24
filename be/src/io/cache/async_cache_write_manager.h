@@ -40,6 +40,8 @@ class BlockFileCache;
 class AsyncCacheWriteEpochRegistry;
 class InflightWriteBufferIndex;
 
+struct QueryFileCacheContext;
+
 /// Cache admission attributes captured on the query thread and replayed by a write worker.
 struct CacheAdmissionContext {
     /// Query identity used by per-query cache admission and accounting.
@@ -48,9 +50,12 @@ struct CacheAdmissionContext {
     int64_t expiration_time {0};
     int64_t tablet_id {0};
     bool is_warmup {false};
+    std::shared_ptr<RemoteScanCacheWriteLimiter> remote_scan_cache_write_limiter {};
+    std::shared_ptr<QueryFileCacheContext> query_file_cache_context {};
 
     /// Capture only the cache-admission fields that remain valid after the query thread returns.
-    static CacheAdmissionContext from_cache_context(const CacheContext& context, int64_t tablet_id);
+    static CacheAdmissionContext from_cache_context(const CacheContext& context, int64_t tablet_id,
+                                                    BlockFileCache& cache);
 
     /// Recreate the worker-local cache context and attach its temporary statistics sink.
     CacheContext to_cache_context(ReadStatistics* stats) const;
