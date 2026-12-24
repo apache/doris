@@ -140,18 +140,29 @@ TEST(VLiteralDigestTest, NestedUnsupportedColumnsDisableDigest) {
 }
 
 TEST(VLiteralDigestTest, AggStateDigestUsesSerializedColumn) {
+    auto null_state = [](const char* name, const DataTypePtr& input, const DataTypePtr& result,
+                         int exec_version) {
+        auto type = std::make_shared<DataTypeAggState>(DataTypes {input}, false, name, exec_version,
+                                                       result);
+        return VLiteral::create_shared(make_nullable(type), Field());
+    };
+
+    // Legacy SUM and BITMAP_INTERSECT use ColumnFixedLengthObject and ColumnBitmap.
+    // Both switch to a hashable ColumnString when the state carries a presence flag.
+    constexpr int legacy = AGG_STATE_PRESENCE_VERSION - 1;
     const auto version = BeExecVersionManager::get_newest_version();
-    auto sum_type =
-            std::make_shared<DataTypeAggState>(DataTypes {std::make_shared<DataTypeInt32>()}, false,
-                                               "sum", version, std::make_shared<DataTypeInt64>());
-    auto sum_null = VLiteral::create_shared(make_nullable(sum_type), Field());
-    EXPECT_EQ(sum_null->get_digest(42), 0);
+    auto int_type = std::make_shared<DataTypeInt32>();
+    auto bigint_type = std::make_shared<DataTypeInt64>();
+    EXPECT_EQ(null_state("sum", int_type, bigint_type, legacy)->get_digest(42), 0);
+    EXPECT_NE(null_state("sum", int_type, bigint_type, version)->get_digest(42), 0);
+
+    auto bitmap = DataTypeFactory::instance().create_data_type(TYPE_BITMAP, false);
+    EXPECT_EQ(null_state("bitmap_intersect", bitmap, bitmap, legacy)->get_digest(42), 0);
+    EXPECT_NE(null_state("bitmap_intersect", bitmap, bitmap, version)->get_digest(42), 0);
 
     // HLL aggregate states serialize as ColumnString, unlike direct HLL literals.
     auto hll_type = DataTypeFactory::instance().create_data_type(TYPE_HLL, false);
-    auto hll_state_type = std::make_shared<DataTypeAggState>(DataTypes {hll_type}, false,
-                                                             "hll_union", version, hll_type);
-    auto hll_state_null = VLiteral::create_shared(make_nullable(hll_state_type), Field());
+    auto hll_state_null = null_state("hll_union", hll_type, hll_type, version);
     EXPECT_NE(hll_state_null->get_digest(42), 0);
     EXPECT_EQ(hll_state_null->get_digest(42), hll_state_null->get_digest(42));
 }
