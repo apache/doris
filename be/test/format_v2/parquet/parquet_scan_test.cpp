@@ -4164,6 +4164,71 @@ TEST_F(ParquetScanTest, ProjectedMultiPageStringComparisonUsesRawValueDirectPath
     EXPECT_EQ(counter_value(profile, "RawValuePredicateDirectRows"), 64);
 }
 
+TEST_F(ParquetScanTest, ProjectedDeltaByteArrayPreservesEmptyStrings) {
+    // The first row group has no payload bytes. The third mixes empty and non-empty values.
+    auto table = arrow::Table::Make(
+            arrow::schema({arrow::field("text", arrow::utf8(), true),
+                           arrow::field("id", arrow::utf8(), false)}),
+            {build_nullable_string_array({"", std::nullopt, "a", "ab", "", "b", "zz"}),
+             build_string_array({"0", "null", "1", "2", "3", "4", "5"})});
+
+    auto check = [&](const VExprContextSPtr& conjunct,
+                     const std::vector<std::string>& expected_ids) {
+        RuntimeProfile profile("profile");
+        auto reader = create_reader(0, -1, &profile);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        format::FileScanRequestBuilder builder(request.get());
+        ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(0)).ok());
+        ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(1)).ok());
+        ASSERT_TRUE(conjunct->prepare(&state, RowDescriptor()).ok());
+        ASSERT_TRUE(conjunct->open(&state).ok());
+        Defer close([&] { conjunct->close(); });
+        request->conjuncts.push_back(conjunct);
+        ASSERT_TRUE(reader->open(request).ok());
+
+        std::vector<std::string> ids;
+        bool eof = false;
+        while (!eof) {
+            Block block = build_file_block(schema);
+            size_t rows = 0;
+            auto status = reader->get_block(&block, &rows, &eof);
+            ASSERT_TRUE(status.ok()) << status;
+            const auto& text = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+            EXPECT_EQ(text.get_null_map_data(), IColumn::Filter(rows, 0));
+            // Scanner rechecks the predicate on the projected values.
+            ASSERT_TRUE(
+                    VExprContext::filter_block(request->conjuncts, &block, block.columns()).ok());
+            const auto& id = string_data_column(*block.get_by_position(1).column);
+            for (size_t row = 0; row < block.rows(); ++row) {
+                ids.push_back(id.get_data_at(row).to_string());
+            }
+        }
+        EXPECT_EQ(ids, expected_ids);
+        EXPECT_EQ(counter_value(profile, "RawValuePredicateDirectRows"), table->num_rows());
+    };
+
+    for (const auto encoding :
+         {::parquet::Encoding::DELTA_BYTE_ARRAY, ::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY}) {
+        SCOPED_TRACE(encoding);
+        _file_path = (_test_dir / (std::to_string(encoding) + ".parquet")).string();
+        ASSERT_NO_FATAL_FAILURE(write_table(_file_path, table, 2, false, false, false, encoding));
+        ASSERT_NO_FATAL_FAILURE(
+                check(create_string_function_conjunct(0, "lt", TExprOpcode::LT, "n"),
+                      {"0", "1", "2", "3", "4"}));
+        ASSERT_NO_FATAL_FAILURE(check(create_string_function_conjunct(0, "ge", TExprOpcode::GE, ""),
+                                      {"0", "1", "2", "3", "4", "5"}));
+        ASSERT_NO_FATAL_FAILURE(
+                check(create_string_in_conjunct(0, {"", "a"}, false), {"0", "1", "3"}));
+        ASSERT_NO_FATAL_FAILURE(
+                check(create_string_function_conjunct(0, "ne", TExprOpcode::NE, "n"),
+                      {"0", "1", "2", "3", "4", "5"}));
+    }
+}
+
 TEST_F(ParquetScanTest, FragmentedMultiPageStringOrReusesRawMasks) {
     write_multi_page_string_pair_parquet_file(_file_path);
     RuntimeProfile profile("profile");

@@ -92,7 +92,8 @@ Status DeltaLengthByteArrayDecoder::_get_internal(Slice* buffer, int max_values,
         return Status::Corruption("Parquet delta lengths require {} bytes, only {} remain",
                                   data_size, _bit_reader->bytes_left());
     }
-    _buffered_data.resize(data_size);
+    // Even an all-empty batch needs a non-null address for its values and delta suffixes.
+    _buffered_data.resize(std::max<int64_t>(1, data_size));
     char* data_ptr = _buffered_data.data();
     for (int64_t j = 0; j < data_size; j++) {
         if (!_bit_reader->GetValue(8, data_ptr + j)) {
@@ -154,7 +155,8 @@ Status DeltaByteArrayDecoder::_get_internal(Slice* buffer, int max_values, int* 
         }
         preceding_value_size = reconstructed_size;
     }
-    _buffered_data.resize(data_size);
+    // Keep the reconstruction destination valid for zero-byte copies in an all-empty batch.
+    _buffered_data.resize(std::max<int64_t>(1, data_size));
 
     std::string_view prefix {_last_value};
 

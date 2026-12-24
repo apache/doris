@@ -393,8 +393,9 @@ public:
         size_t byte_offset = 0;
         for (size_t output = 0; output < _selected_value_sizes.size(); ++output) {
             const size_t value_size = _selected_value_sizes[output];
+            // ColumnNullable treats a null data pointer as SQL NULL, even for a zero-length value.
             const char* value_data =
-                    value_size == 0 ? nullptr : _selected_binary_values.data() + byte_offset;
+                    value_size == 0 ? "" : _selected_binary_values.data() + byte_offset;
             _string_refs[output] = StringRef(value_data, value_size);
             byte_offset += value_size;
         }
