@@ -125,7 +125,7 @@ Status create_agg_state_finalize_function(const std::string& function_name,
                                      function_name);
     }
     const auto& nested = agg_state->get_nested_function();
-    auto expected_type = nested->get_return_type();
+    auto expected_type = agg_state->get_finalized_type();
     if (argument_types[0]->is_nullable()) {
         expected_type = make_nullable(expected_type);
     }

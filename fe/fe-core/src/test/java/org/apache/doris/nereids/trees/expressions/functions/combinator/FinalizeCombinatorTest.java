@@ -74,10 +74,10 @@ class FinalizeCombinatorTest {
     }
 
     @Test
-    void testNonNullableStateUsesNestedResultType() {
+    void testNonNullableInputCanStillProduceAnEmptyState() {
         SlotReference value = new SlotReference("v", IntegerType.INSTANCE, false);
         StateCombinator state = StateCombinator.create(new Avg(value));
-        Assertions.assertFalse(build("avg_finalize", state).nullable());
+        Assertions.assertTrue(build("avg_finalize", state).nullable());
     }
 
     @Test

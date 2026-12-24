@@ -47,6 +47,9 @@ constexpr inline int SUPPORT_LANCE_ROW_LOCATION_VERSION = 20;
 // Version 21 unifies the native protocol for unary and variadic nullable aggregation.
 constexpr inline int USE_UNIFIED_NULLABLE_AGGREGATION_VERSION = 21;
 
+// SUM and BITMAP_INTERSECT can now distinguish an empty state from zero or an empty bitmap.
+constexpr inline int AGG_STATE_PRESENCE_VERSION = 22;
+
 class BeExecVersionManager {
 public:
     BeExecVersionManager() = delete;

@@ -20,6 +20,7 @@ package org.apache.doris.nereids.types;
 import org.apache.doris.catalog.BuiltinAggregateFunctions;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.Config;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
@@ -71,6 +72,7 @@ public class AggStateType extends DataType {
     private final List<DataType> subTypes;
     private final List<Boolean> subTypeNullables;
     private final boolean returnNullable;
+    private final boolean hasPresenceFlag;
     // Effective nested result type, or null for an unbound declaration.
     private final DataType resultType;
     // Legacy columns omit the result type in their catalog and wire representations.
@@ -91,12 +93,14 @@ public class AggStateType extends DataType {
     /** Constructor retaining the producer's result signature. */
     public AggStateType(String functionName, List<DataType> subTypes,
             List<Boolean> subTypeNullables, boolean returnNullable, DataType resultType) {
-        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, false);
+        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, false,
+                org.apache.doris.catalog.AggStateType.usesPresenceFlag(functionName, subTypeNullables));
     }
 
     private AggStateType(String functionName, List<DataType> subTypes, List<Boolean> subTypeNullables,
             boolean returnNullable, DataType resultType,
-            boolean resultTypeInferredFromLegacy) {
+            boolean resultTypeInferredFromLegacy, boolean hasPresenceFlag) {
+        this.hasPresenceFlag = hasPresenceFlag;
         this.resultType = resultType;
         this.resultTypeInferredFromLegacy = resultTypeInferredFromLegacy;
         // be only supports lowercase function names
@@ -148,13 +152,14 @@ public class AggStateType extends DataType {
                 .collect(Collectors.toList());
         if (catalogType.getResultType() != null) {
             return new AggStateType(catalogType.getFunctionName(), inputs, catalogType.getSubTypeNullables(),
-                    catalogType.getResultIsNullable(), fromCatalogType(catalogType.getResultType()));
+                    catalogType.getResultIsNullable(), fromCatalogType(catalogType.getResultType()),
+                    false, catalogType.hasPresenceFlag());
         }
         AggStateType legacy = new AggStateType(catalogType.getFunctionName(), inputs,
                 catalogType.getSubTypeNullables(), catalogType.getResultIsNullable());
         DataType inferred = legacy.getResultType(legacy.bindNestedAggregate(inputs));
         return new AggStateType(legacy.functionName, inputs, legacy.subTypeNullables, legacy.returnNullable,
-                inferred, true);
+                inferred, true, catalogType.hasPresenceFlag());
     }
 
     private AggregateFunction bindNestedAggregate(List<DataType> argumentTypes) {
@@ -197,11 +202,22 @@ public class AggStateType extends DataType {
         return functionName;
     }
 
+    /** A serialized state can have no inputs even in a nonempty group. */
+    public boolean nullableOnEmpty() {
+        if (hasPresenceFlag) {
+            return returnNullable;
+        }
+        return Config.be_exec_version >= Config.AGG_STATE_PRESENCE_VERSION && returnNullable
+                && ("avg".equals(functionName) || "min".equals(functionName) || "max".equals(functionName)
+                    || "any_value".equals(functionName) || "group_concat".equals(functionName));
+    }
+
     @Override
     public Type toCatalogDataType() {
         List<Type> types = subTypes.stream().map(DataType::toCatalogDataType).collect(Collectors.toList());
         return new org.apache.doris.catalog.AggStateType(functionName, returnNullable, types, subTypeNullables,
-                resultTypeInferredFromLegacy || resultType == null ? null : resultType.toCatalogDataType());
+                resultTypeInferredFromLegacy || resultType == null ? null : resultType.toCatalogDataType(),
+                hasPresenceFlag);
     }
 
     @Override
@@ -209,7 +225,7 @@ public class AggStateType extends DataType {
         return new AggStateType(functionName,
                 subTypes.stream().map(DataType::conversion).collect(Collectors.toList()),
                 subTypeNullables, returnNullable,
-                resultType == null ? null : resultType.conversion(), resultTypeInferredFromLegacy);
+                resultType == null ? null : resultType.conversion(), resultTypeInferredFromLegacy, hasPresenceFlag);
     }
 
     @Override
@@ -229,6 +245,11 @@ public class AggStateType extends DataType {
         }
 
         AggStateType rhs = (AggStateType) o;
+        return hasPresenceFlag == rhs.hasPresenceFlag && sameSignature(rhs);
+    }
+
+    /** Copies across the v22 format boundary preserve the nested aggregate signature. */
+    public boolean sameSignature(AggStateType rhs) {
         return returnNullable == rhs.returnNullable
                 && Objects.equals(resultType, rhs.resultType)
                 && functionName.equals(rhs.functionName)
@@ -238,7 +259,8 @@ public class AggStateType extends DataType {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), subTypes, subTypeNullables, functionName, resultType, returnNullable);
+        return Objects.hash(super.hashCode(), subTypes, subTypeNullables, functionName, resultType,
+                returnNullable, hasPresenceFlag);
     }
 
     @Override

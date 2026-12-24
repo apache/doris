@@ -420,6 +420,12 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         if (originalType.equals(targetType)) {
             return true;
         }
+        // A stored v21 state and a v22 producer can have the same SQL signature
+        // but need an explicit conversion of their presence flag.
+        if (originalType instanceof AggStateType && targetType instanceof AggStateType
+                && ((AggStateType) originalType).sameSignature((AggStateType) targetType)) {
+            return true;
+        }
         // for plan, we will first add a cast on AggStateType, and then apply a rule to remove cast if could be.
         // so here, we should only check function name and parameters list size.
         if (looseAggState && originalType instanceof AggStateType && targetType instanceof AggStateType) {

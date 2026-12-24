@@ -68,6 +68,7 @@ struct AggregateFunctionBitmapUnionOp;
 class IAggregateFunction;
 using AggregateFunctionPtr = std::shared_ptr<IAggregateFunction>;
 
+AggregateFunctionPtr make_agg_state_with_presence(AggregateFunctionPtr function);
 AggregateFunctionPtr make_agg_state_compatible_function(AggregateFunctionPtr function);
 AggregateFunctionPtr make_nullable_wire_compatible_function(AggregateFunctionPtr function,
                                                             int be_exec_version,
@@ -310,6 +311,13 @@ public:
     virtual MutableColumnPtr create_serialize_column() const { return ColumnString::create(); }
 
     virtual DataTypePtr get_serialized_type() const { return std::make_shared<DataTypeString>(); }
+
+    // A group containing one serialized empty state still has one row. Only consumers
+    // of AGG_STATE need this distinction when the raw aggregate returns a non-nullable type.
+    virtual bool has_agg_state_value(ConstAggregateDataPtr place) const { return true; }
+
+    void insert_agg_state_result(ConstAggregateDataPtr place, IColumn& to,
+                                 bool wrap_nullable) const;
 
     // AGG_STATE persists the historical nullable flag + nested byte stream, independently
     // of the native intermediate column used by query execution.

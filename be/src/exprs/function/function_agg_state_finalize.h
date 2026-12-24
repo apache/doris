@@ -57,8 +57,9 @@ public:
                 block.get_by_position(arguments[0]).column->convert_to_full_column_if_const();
         const auto* nullable = check_and_get_column<ColumnNullable>(*input);
         const auto& states = nullable ? nullable->get_nested_column() : *input;
-        auto output = _agg_function->get_return_type()->create_column();
-        _agg_function->check_result_column_type(*output);
+        const bool wrap_nullable =
+                _return_type->is_nullable() && !_agg_function->get_return_type()->is_nullable();
+        auto output = _return_type->create_column();
         output->reserve(input_rows_count);
         // Keep the reusable state storage separate from its per-row variable-length data.
         Arena state_arena;
@@ -68,7 +69,7 @@ public:
         auto finalize_row = [&](size_t row) {
             // Serialized states can use native columns as well as strings.
             _agg_function->deserialize_from_column_row(place, states, row, arena);
-            _agg_function->insert_result_into(place, *output);
+            _agg_function->insert_agg_state_result(place, *output, wrap_nullable);
         };
         auto finalize_rows = [&]<bool is_trivial>() {
             for (size_t row = 0; row < input_rows_count; ++row) {
@@ -94,11 +95,7 @@ public:
         } else {
             finalize_rows.template operator()<false>();
         }
-        ColumnPtr result_column = std::move(output);
-        if (_return_type->is_nullable()) {
-            result_column = wrap_in_nullable(result_column, block, arguments, input_rows_count);
-        }
-        block.replace_by_position(result, std::move(result_column));
+        block.replace_by_position(result, std::move(output));
         return Status::OK();
     }
 

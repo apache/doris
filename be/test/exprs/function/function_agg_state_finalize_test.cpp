@@ -69,9 +69,9 @@ protected:
     }
 
     static ColumnPtr finalize(const DataTypePtr& type, const ColumnPtr& states) {
-        auto nested = assert_cast<const DataTypeAggState*>(remove_nullable(type).get())
-                              ->get_nested_function();
-        auto result_type = nested->get_return_type();
+        const auto* state = assert_cast<const DataTypeAggState*>(remove_nullable(type).get());
+        auto nested = state->get_nested_function();
+        auto result_type = state->get_finalized_type();
         if (type->is_nullable()) {
             result_type = make_nullable(result_type);
         }
@@ -299,7 +299,9 @@ TEST_F(FunctionAggStateFinalizeTest, FinalizesEachRowIndependently) {
                  *states);
     ColumnPtr serialized = std::move(states);
     auto result = finalize(type, serialized);
-    const auto& values = assert_cast<const ColumnFloat64&>(*result).get_data();
+    const auto& nullable = assert_cast<const ColumnNullable&>(*result);
+    ASSERT_FALSE(nullable.has_null());
+    const auto& values = assert_cast<const ColumnFloat64&>(nullable.get_nested_column()).get_data();
     ASSERT_EQ(values.size(), 2);
     EXPECT_DOUBLE_EQ(values[0], 2);
     EXPECT_DOUBLE_EQ(values[1], 10);
@@ -315,17 +317,18 @@ TEST_F(FunctionAggStateFinalizeTest, EmptyNonNullableAvgMatchesMerge) {
     ColumnPtr serialized = std::move(states);
     auto result = finalize(type, serialized);
     auto nested = type->get_nested_function();
-    auto merge = AggregateStateMerge::create(nested, {type}, nested->get_return_type());
+    auto merge = AggregateStateMerge::create(nested, {type}, type->get_finalized_type());
     Arena arena;
     auto* place = arena.aligned_alloc(merge->size_of_data(), merge->align_of_data());
     merge->create(place);
     DEFER(merge->destroy(place));
     const IColumn* columns[] = {serialized.get()};
     merge->add(place, columns, 0, arena);
-    auto expected = nested->get_return_type()->create_column();
+    auto expected = merge->get_return_type()->create_column();
     merge->check_result_column_type(*expected);
     merge->insert_result_into(place, *expected);
-    EXPECT_EQ(result->compare_at(0, 0, *expected, 1), 0);
+    EXPECT_TRUE(result->is_null_at(0));
+    EXPECT_TRUE(expected->is_null_at(0));
 }
 
 TEST_F(FunctionAggStateFinalizeTest, TrivialStatesResetAcrossOuterNulls) {
@@ -346,8 +349,7 @@ TEST_F(FunctionAggStateFinalizeTest, TrivialStatesResetAcrossOuterNulls) {
     ASSERT_EQ(result->size(), 5);
     EXPECT_EQ(values.get_int(0), 6);
     EXPECT_TRUE(result->is_null_at(1));
-    EXPECT_FALSE(result->is_null_at(2));
-    EXPECT_EQ(values.get_int(2), 0);
+    EXPECT_TRUE(result->is_null_at(2));
     EXPECT_EQ(values.get_int(3), -7);
     EXPECT_EQ(values.get_int(4), 10);
 
@@ -368,25 +370,83 @@ TEST_F(FunctionAggStateFinalizeTest, NativeSerializedColumnsAndEmptyCount) {
         append_state(type->get_nested_function(), ColumnHelper::create_column<DataTypeInt64>({}),
                      *states);
         auto result = finalize(type, std::move(states));
-        EXPECT_EQ(result->get_int(0), name == std::string("count") ? 2
-                                      : name == std::string("sum") ? 6
-                                      : name == std::string("min") ? 2
-                                                                   : 4);
-        // Empty non-nullable states have the existing aggregate's identity value.
-        auto expected = type->get_nested_function()->get_return_type()->create_column();
-        Arena arena;
-        auto function = type->get_nested_function();
-        auto* place = arena.aligned_alloc(function->size_of_data(), function->align_of_data());
-        function->create(place);
-        DEFER(function->destroy(place));
-        function->check_result_column_type(*expected);
-        function->insert_result_into(place, *expected);
-        EXPECT_EQ(result->compare_at(1, 0, *expected, 1), 0);
+        if (name == std::string("count")) {
+            EXPECT_EQ(result->get_int(0), 2);
+            EXPECT_EQ(result->get_int(1), 0);
+        } else {
+            const auto& values = assert_cast<const ColumnNullable&>(*result);
+            EXPECT_FALSE(values.is_null_at(0));
+            EXPECT_EQ(values.get_nested_column().get_int(0), name == std::string("sum")   ? 6
+                                                             : name == std::string("min") ? 2
+                                                                                          : 4);
+            EXPECT_TRUE(values.is_null_at(1));
+        }
     }
 }
 
-// GTest assertion macros inflate complexity in this table-driven check.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_F(FunctionAggStateFinalizeTest, SumPresenceAndLegacyConversion) {
+    auto number = std::make_shared<DataTypeInt64>();
+    auto type = state_type("sum", number);
+    auto legacy = std::make_shared<DataTypeAggState>(DataTypes {number}, true, "sum",
+                                                     AGG_STATE_PRESENCE_VERSION - 1, number);
+    ASSERT_FALSE(type->equals(*legacy));
+    auto states = type->create_column();
+    auto fn = type->get_nested_function();
+    append_state(fn, ColumnHelper::create_column<DataTypeInt64>({}), *states);
+    append_state(fn, ColumnHelper::create_column<DataTypeInt64>({0}), *states);
+    append_state(fn, ColumnHelper::create_column<DataTypeInt64>({-5, 5}), *states);
+    append_state(fn, ColumnHelper::create_column<DataTypeInt64>({7}), *states);
+    ColumnPtr serialized = std::move(states);
+    auto result = finalize(type, serialized);
+    const auto& values = assert_cast<const ColumnNullable&>(*result);
+    EXPECT_TRUE(values.is_null_at(0));
+    for (size_t i : {1, 2, 3}) {
+        EXPECT_FALSE(values.is_null_at(i));
+        EXPECT_EQ(values.get_nested_column().get_int(i), i == 3 ? 7 : 0);
+    }
+
+    // Once downgraded, neither a legacy reader nor an upgrade can recover emptiness.
+    auto old = type->convert_presence(*legacy, *serialized, nullptr);
+    auto upgraded = legacy->convert_presence(*type, *old, nullptr);
+    auto old_result = finalize(legacy, std::move(old));
+    auto new_result = finalize(type, std::move(upgraded));
+    for (size_t i = 0; i < serialized->size(); ++i) {
+        EXPECT_EQ(old_result->get_int(i), i == 3 ? 7 : 0);
+        EXPECT_FALSE(new_result->is_null_at(i));
+        EXPECT_EQ(assert_cast<const ColumnNullable&>(*new_result).get_nested_column().get_int(i),
+                  old_result->get_int(i));
+    }
+}
+
+TEST_F(FunctionAggStateFinalizeTest, IntersectSkipsMissingButNotEmptyBitmaps) {
+    auto type = state_type("bitmap_intersect", std::make_shared<DataTypeBitMap>(), false);
+    auto fn = type->get_nested_function();
+    for (bool empty_bitmap : {false, true}) {
+        auto states = type->create_column();
+        auto partial = ColumnBitmap::create();
+        if (empty_bitmap) {
+            partial->insert_value(BitmapValue());
+        }
+        append_state(fn, std::move(partial), *states);
+        auto data = ColumnBitmap::create();
+        data->insert_value(BitmapValue(7));
+        append_state(fn, std::move(data), *states);
+        Arena arena;
+        auto* place = arena.aligned_alloc(fn->size_of_data(), fn->align_of_data());
+        fn->create(place);
+        DEFER(fn->destroy(place));
+        // Restore the left operand before adding the next partial. A deserialized
+        // empty bitmap must not be treated as the first call to add().
+        fn->deserialize_from_column_row(place, *states, 0, arena);
+        fn->deserialize_and_merge_from_column_range(place, *states, 1, 1, arena);
+        auto united = type->create_column();
+        fn->serialize_without_key_to_column(place, *united);
+        auto result = finalize(type, std::move(united));
+        const auto& bitmap = assert_cast<const ColumnBitmap&>(*result).get_data()[0];
+        EXPECT_EQ(bitmap.contains(7), !empty_bitmap);
+    }
+}
+
 TEST_F(FunctionAggStateFinalizeTest, NullableInputsAndEmptyStates) {
     for (const auto& name : {"avg", "sum", "min", "max", "count"}) {
         SCOPED_TRACE(name);

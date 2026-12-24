@@ -44,16 +44,27 @@ public class AggStateType extends Type {
     @SerializedName(value = "functionName")
     private String functionName;
 
+    // Absent in older images. A table keeps its encoding when the cluster version advances.
+    @SerializedName(value = "hasPresenceFlag")
+    private boolean hasPresenceFlag;
+
     @SerializedName(value = "resultType")
     private Type resultType;
 
     public AggStateType(String functionName, Boolean resultIsNullable, List<Type> subTypes,
             List<Boolean> subTypeNullables) {
-        this(functionName, resultIsNullable, subTypes, subTypeNullables, null);
+        this(functionName, resultIsNullable, subTypes, subTypeNullables, null, false);
     }
 
     public AggStateType(String functionName, Boolean resultIsNullable, List<Type> subTypes,
             List<Boolean> subTypeNullables, Type resultType) {
+        this(functionName, resultIsNullable, subTypes, subTypeNullables, resultType,
+                usesPresenceFlag(functionName, subTypeNullables));
+    }
+
+    public AggStateType(String functionName, Boolean resultIsNullable, List<Type> subTypes,
+            List<Boolean> subTypeNullables, Type resultType, boolean hasPresenceFlag) {
+        this.hasPresenceFlag = hasPresenceFlag;
         this.resultType = resultType;
         Objects.requireNonNull(subTypes, "subTypes should not be null");
         Objects.requireNonNull(subTypeNullables, "subTypeNullables should not be null");
@@ -65,6 +76,29 @@ public class AggStateType extends Type {
         this.subTypes = subTypes;
         this.subTypeNullables = subTypeNullables;
         this.resultIsNullable = resultIsNullable;
+    }
+
+    /** Only these layouts lacked a way to represent an empty state. */
+    public static boolean usesPresenceFlag(String name, List<Boolean> nullables) {
+        return Config.be_exec_version >= Config.AGG_STATE_PRESENCE_VERSION
+                && ("bitmap_intersect".equals(name)
+                    || ("sum".equals(name) && nullables.size() == 1 && !nullables.get(0)));
+    }
+
+    public boolean hasPresenceFlag() {
+        return hasPresenceFlag;
+    }
+
+    public int getBeExecVersion() {
+        // Never send a newly stored flag to a legacy reader, even if the cluster
+        // temporarily lowers the execution version during a rolling upgrade.
+        if (hasPresenceFlag) {
+            return Math.max(Config.be_exec_version, Config.AGG_STATE_PRESENCE_VERSION);
+        }
+        if (usesPresenceFlag(functionName, subTypeNullables)) {
+            return Config.AGG_STATE_PRESENCE_VERSION - 1;
+        }
+        return Config.be_exec_version;
     }
 
     /** Saved result signature, or null for legacy states without result metadata. */
@@ -135,7 +169,7 @@ public class AggStateType extends Type {
         signature.setSubTypes(types);
         signature.setResultIsNullable(resultIsNullable);
         signature.setFunctionName(functionName);
-        signature.setBeExecVersion(Config.be_exec_version);
+        signature.setBeExecVersion(getBeExecVersion());
         // Old catalog images omit the signature; retain that marker for the BE legacy reader.
         if (resultType != null) {
             signature.setResultType(resultType.toThrift());
@@ -148,7 +182,8 @@ public class AggStateType extends Type {
             return false;
         }
         AggStateType other = (AggStateType) o;
-        return Objects.equals(functionName, other.functionName)
+        return hasPresenceFlag == other.hasPresenceFlag
+                && Objects.equals(functionName, other.functionName)
                 && Objects.equals(resultIsNullable, other.resultIsNullable)
                 && Objects.equals(resultType, other.resultType)
                 && subTypes.equals(other.subTypes)
@@ -158,7 +193,7 @@ public class AggStateType extends Type {
     @Override
     public int hashCode() {
         // Some nested catalog types implement structural equality without a structural hash code.
-        return Objects.hash(functionName, resultIsNullable, subTypeNullables);
+        return Objects.hash(functionName, resultIsNullable, subTypeNullables, hasPresenceFlag);
     }
 
     public PrimitiveType getPrimitiveType() {

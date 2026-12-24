@@ -182,16 +182,17 @@ protected:
                                             nested, nested->get_argument_types(), state_type)
                                   : nested;
             auto checked = std::make_shared<ScratchCheckingAggregateFunction>(
-                    reader, DataTypes {state_type}, state_type);
+                    reader, state_type, DataTypes {state_type});
             EXPECT_EQ(checked->needs_deserialize_and_merge_scratch(),
                       nested->needs_deserialize_and_merge_scratch());
             EXPECT_EQ(checked->deserialize_and_merge_scratch_size(inputs[0]->size()),
                       nested->deserialize_and_merge_scratch_size(inputs[0]->size()));
             for (bool merge : {false, true}) {
                 SCOPED_TRACE(merge ? "merge" : "union");
+                // The scratch probe forwards UNION's state output even in the MERGE test.
                 auto function =
                         merge ? AggregateStateMerge::create(checked, {state_type},
-                                                            nested->get_return_type())
+                                                            checked->get_return_type())
                               : AggregateStateUnion::create(checked, {state_type}, state_type);
                 check_batches(function, nested, *states, false);
                 check_batches(function, nested, *states, true);

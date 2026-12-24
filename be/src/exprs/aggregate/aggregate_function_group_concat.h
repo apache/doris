@@ -176,6 +176,10 @@ public:
         this->data(place).read(buf);
     }
 
+    bool has_agg_state_value(ConstAggregateDataPtr place) const override {
+        return this->data(place).inited;
+    }
+
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
         const auto result = this->data(place).get();
         assert_cast<ColumnString&, TypeCheckOnRelease::DISABLE>(to).insert_data(result.data,

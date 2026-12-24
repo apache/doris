@@ -24,11 +24,12 @@ const static std::string AGG_MERGE_SUFFIX = "_merge";
 
 class AggregateStateMerge : public AggregateStateUnion {
 public:
+    AggregateStateMerge(AggregateFunctionPtr function, DataTypePtr return_type,
+                        const DataTypes& argument_types_)
+            : AggregateStateUnion(std::move(function), std::move(return_type), argument_types_),
+              _wrap_nullable(_return_type->is_nullable() &&
+                             !_function->get_return_type()->is_nullable()) {}
     using AggregateStateUnion::create;
-
-    AggregateStateMerge(AggregateFunctionPtr function, const DataTypes& argument_types_,
-                        const DataTypePtr& return_type)
-            : AggregateStateUnion(function, argument_types_, return_type) {}
 
     static AggregateFunctionPtr create(AggregateFunctionPtr function,
                                        const DataTypes& argument_types_,
@@ -37,7 +38,7 @@ public:
         if (function == nullptr) {
             return nullptr;
         }
-        return std::make_shared<AggregateStateMerge>(function, argument_types_, return_type);
+        return std::make_shared<AggregateStateMerge>(function, return_type, argument_types_);
     }
 
     void set_version(const int version_) override {
@@ -47,11 +48,12 @@ public:
 
     String get_name() const override { return _function->get_name() + AGG_MERGE_SUFFIX; }
 
-    DataTypePtr get_return_type() const override { return _function->get_return_type(); }
-
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
-        _function->insert_result_into(place, to);
+        _function->insert_agg_state_result(place, to, _wrap_nullable);
     }
+
+private:
+    const bool _wrap_nullable;
 };
 
 } // namespace doris

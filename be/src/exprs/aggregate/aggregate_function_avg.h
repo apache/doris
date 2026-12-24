@@ -242,6 +242,10 @@ public:
         this->data(place).read(buf);
     }
 
+    bool has_agg_state_value(ConstAggregateDataPtr place) const override {
+        return this->data(place).count != 0;
+    }
+
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
         auto& column = assert_cast<ColVecResult&, TypeCheckOnRelease::DISABLE>(to);
         if constexpr (is_decimal(T)) {

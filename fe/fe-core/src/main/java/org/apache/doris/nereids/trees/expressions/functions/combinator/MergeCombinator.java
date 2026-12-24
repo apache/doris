@@ -97,7 +97,7 @@ public class MergeCombinator extends AggregateFunction
 
     @Override
     public boolean nullable() {
-        return nested.nullable();
+        return nested.nullable() || inputType.nullableOnEmpty();
     }
 
     @Override

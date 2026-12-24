@@ -316,6 +316,23 @@ WrapperType prepare_remove_nullable(const CastOptions& options, const DataTypePt
 // NOLINTNEXTLINE(readability-function-size)
 WrapperType prepare_impl(const CastOptions& options, const DataTypePtr& origin_from_type,
                          const DataTypePtr& origin_to_type) {
+    // Inserts into an older table and copies into a new table cross the v22
+    // boundary. Do this before unwrapping AGG_STATE into its physical column.
+    const auto* source = typeid_cast<const DataTypeAggState*>(origin_from_type.get());
+    const auto* target = typeid_cast<const DataTypeAggState*>(origin_to_type.get());
+    if (source && target && source->has_presence_flag() != target->has_presence_flag()) {
+        if (!source->same_signature(*target)) {
+            return create_unsupport_wrapper(source->get_name(), target->get_name());
+        }
+        return [origin_from_type, origin_to_type](RuntimeState*, const ColumnWithTypeAndName& src,
+                                                  ColumnWithTypeAndName& dst, size_t,
+                                                  const NullMap::value_type* parent_null_map) {
+            const auto& from = assert_cast<const DataTypeAggState&>(*origin_from_type);
+            const auto& to = assert_cast<const DataTypeAggState&>(*origin_to_type);
+            dst.column = from.convert_presence(to, *src.column, parent_null_map);
+            return Status::OK();
+        };
+    }
     auto to_type = get_serialized_type(origin_to_type);
     auto from_type = get_serialized_type(origin_from_type);
     if (from_type->equals(*to_type)) {

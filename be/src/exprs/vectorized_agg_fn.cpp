@@ -35,6 +35,7 @@
 #include "core/block/materialize_block.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "exec/common/util.hpp"
 #include "exprs/aggregate/aggregate_function_ai_agg.h"
 #include "exprs/aggregate/aggregate_function_java_udaf.h"
@@ -45,6 +46,7 @@
 #include "exprs/aggregate/aggregate_function_state_combine.h"
 #include "exprs/aggregate/aggregate_function_state_merge.h"
 #include "exprs/aggregate/aggregate_function_state_union.h"
+#include "exprs/aggregate/helpers.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "util/defer_op.h"
@@ -59,14 +61,6 @@ class IColumn;
 } // namespace doris
 
 namespace doris {
-
-template <class FunctionType>
-AggregateFunctionPtr get_agg_state_function(const DataTypes& argument_types,
-                                            DataTypePtr return_type) {
-    return FunctionType::create(
-            assert_cast<const DataTypeAggState*>(argument_types[0].get())->get_nested_function(),
-            argument_types, return_type);
-}
 
 AggFnEvaluator::AggFnEvaluator(const TExprNode& desc, const bool without_key,
                                const bool is_window_function)
@@ -215,40 +209,39 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                 return Status::InternalError("Agg state Function must input 1 argument but get {}",
                                              argument_types.size());
             }
-            if (argument_types[0]->is_nullable()) {
-                return Status::InternalError("Agg state function input type must be not nullable");
-            }
-            if (argument_types[0]->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
+            const auto input = remove_nullable(argument_types[0]);
+            if (input->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
                 return Status::InternalError(
                         "Agg state function input type must be agg_state but get {}",
                         argument_types[0]->get_family_name());
             }
 
-            std::string type_function_name =
-                    assert_cast<const DataTypeAggState*>(argument_types[0].get())
-                            ->get_function_name();
+            const auto* state_type = assert_cast<const DataTypeAggState*>(input.get());
+            const auto nested = state_type->get_nested_function();
+            const auto type_function_name = state_type->get_function_name();
+            const AggregateFunctionAttr attr {.is_window_function = _is_window_function,
+                                              .column_names = {},
+                                              .be_exec_version = state->be_exec_version()};
+            // Skip null-extended rows before decoding their payload. UNION always serializes
+            // the nested state, including an initial state when every row was skipped.
             if (type_function_name + AGG_UNION_SUFFIX == _fn.name.function_name) {
-                if (_data_type->is_nullable()) {
-                    return Status::InternalError(
-                            "Union function return type must be not nullable, real={}",
-                            _data_type->get_name());
+                if (!input->equals(*_data_type)) {
+                    return Status::InternalError("Union function expects {}, but gets {}",
+                                                 input->get_name(), _data_type->get_name());
                 }
-                if (_data_type->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
-                    return Status::InternalError(
-                            "Union function return type must be AGG_STATE, real={}",
-                            _data_type->get_name());
-                }
-                _function = get_agg_state_function<AggregateStateUnion>(argument_types, _data_type);
+                _function = creator_without_type::create_unary_arguments<AggregateStateUnion>(
+                        argument_types, false, attr, nested, input);
             } else if (type_function_name + AGG_MERGE_SUFFIX == _fn.name.function_name) {
-                auto type = assert_cast<const DataTypeAggState*>(argument_types[0].get())
-                                    ->get_nested_function()
-                                    ->get_return_type();
+                // The inner state decides whether its inputs were empty, even when every
+                // outer row is non-NULL. The unary adapter only skips SQL NULL states.
+                const auto type = state_type->get_finalized_type();
+                _function = creator_without_type::create_unary_arguments<AggregateStateMerge>(
+                        argument_types, false, attr, nested, type);
                 if (!type->equals(*_data_type)) {
                     return Status::InternalError("{}'s expect return type is {}, but input {}",
                                                  argument_types[0]->get_name(), type->get_name(),
                                                  _data_type->get_name());
                 }
-                _function = get_agg_state_function<AggregateStateMerge>(argument_types, _data_type);
             } else {
                 return Status::InternalError("{} not match function {}",
                                              argument_types[0]->get_name(), _fn.name.function_name);

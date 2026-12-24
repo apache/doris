@@ -189,6 +189,41 @@ class DecimalAggregateStateTest {
     }
 
     @Test
+    void testStatePresenceSurvivesCatalogAndVersionChanges() throws Exception {
+        MemoTestUtils.createConnectContext();
+        int version = Config.be_exec_version;
+        try {
+            for (String signature : ImmutableList.of("sum(bigint not null)", "bitmap_intersect(bitmap not null)")) {
+                Config.be_exec_version = Config.AGG_STATE_PRESENCE_VERSION - 1;
+                String sql = "agg_state<" + signature + ">";
+                AggStateType old = analyzeState(sql);
+                Type catalog = old.toCatalogDataType();
+                Config.be_exec_version = Config.AGG_STATE_PRESENCE_VERSION;
+                AggStateType stored = (AggStateType) DataType.fromCatalogType(catalog);
+                AggStateType current = analyzeState(sql);
+                Assertions.assertNotEquals(current, stored);
+                Assertions.assertTrue(stored.sameSignature(current));
+                Assertions.assertEquals(old, stored);
+                Assertions.assertEquals(current, DataType.fromCatalogType(current.toCatalogDataType()));
+                for (AggStateType state : ImmutableList.of(stored, current)) {
+                    Type roundTrip = GsonUtils.GSON.fromJson(
+                            GsonUtils.GSON.toJson(state.toCatalogDataType(), Type.class), Type.class);
+                    int expected = state == stored ? Config.AGG_STATE_PRESENCE_VERSION - 1
+                            : Config.AGG_STATE_PRESENCE_VERSION;
+                    Column column = new Column("s", roundTrip, false, AggregateType.GENERIC, false, null, "");
+                    Assertions.assertEquals(expected, roundTrip.toThrift().getTypes().get(0)
+                            .getAggState().getBeExecVersion());
+                    Assertions.assertEquals(expected, ColumnToThrift.toThrift(column).getBeExecVersion());
+                    Assertions.assertEquals(expected, ColumnToProtobuf.toPb(column, ImmutableSet.of(),
+                            ImmutableList.of()).getBeExecVersion());
+                }
+            }
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
+    @Test
     void testLegacyCatalogStateSurvivesUpgrade() throws Exception {
         ConnectContext context = MemoTestUtils.createConnectContext();
         int version = Config.be_exec_version;

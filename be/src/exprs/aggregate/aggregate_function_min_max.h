@@ -194,6 +194,10 @@ public:
         this->data(place).read(buf, _data_type, IAggregateFunction::version, arena);
     }
 
+    bool has_agg_state_value(ConstAggregateDataPtr place) const override {
+        return this->data(place).has();
+    }
+
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
         this->data(place).insert_result_into(to);
     }
