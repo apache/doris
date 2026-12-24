@@ -178,7 +178,7 @@ TYPED_TEST(SniiBkdAdapterTypesTest, AdapterPreservesValueToRowAssociation) {
         }
     }
     std::unique_ptr<BkdReader> reader;
-    assert_ok(BkdReader::open(&file, sections, &reader));
+    assert_ok(BkdReader::open(&file, sections, static_cast<uint32_t>(values.size()), &reader));
 
     // The width the adapter walked the array with IS the width recorded in the
     // header; if they could differ, everything below would still be consistent
