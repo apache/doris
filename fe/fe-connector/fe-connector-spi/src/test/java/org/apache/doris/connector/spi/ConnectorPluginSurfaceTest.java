@@ -99,8 +99,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 54 adds snapshot-scoped optimizer estimates.
-        Assertions.assertEquals("54.0", version.getProperty("api.version"));
+        // Major 55 adds snapshot-scoped range partition row estimates.
+        Assertions.assertEquals("55.0", version.getProperty("api.version"));
     }
 
     @Test
@@ -163,6 +163,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorType.class,
             ConnectorTableSchema.class,
             ConnectorTableSchema.Delegation.class,
+            org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
             ConnectorSnapshotStatistics.class,
             ColumnNdv.class,
