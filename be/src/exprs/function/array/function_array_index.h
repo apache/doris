@@ -136,6 +136,9 @@ public:
             std::vector<segment_v2::IndexIterator*> iterators, uint32_t num_rows,
             const InvertedIndexAnalyzerCtx* analyzer_ctx,
             segment_v2::InvertedIndexResultBitmap& bitmap_result) const override {
+        if constexpr (!std::is_same_v<ConcreteAction, ArrayContainsAction>) {
+            return Status::OK();
+        }
         DCHECK(arguments.size() == 1);
         DCHECK(data_type_with_names.size() == 1);
         DCHECK(iterators.size() == 1);

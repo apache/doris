@@ -15,12 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <string>
+#include "exprs/function/array/function_array_index.h"
 
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/column/column_const.h"
 #include "core/data_type/data_type_number.h"
 #include "core/field.h"
 #include "core/types.h"
 #include "exprs/function/function_test_util.h"
+#include "storage/index/index_iterator.h"
+#include "storage/index/inverted/inverted_index_reader.h"
 
 namespace doris {
 
@@ -244,6 +251,93 @@ TEST(function_array_index_test, const_arguments) {
         DataSet data_set = {{{vec, Int32(1)}, Int64(2)}};
         static_cast<void>(check_function<DataTypeInt64, true>("countequal", input_types, data_set));
     }
+}
+
+class MockArrayIndexReader : public segment_v2::InvertedIndexReader {
+public:
+    MockArrayIndexReader(const TabletIndex& index_meta)
+            : segment_v2::InvertedIndexReader(&index_meta, nullptr) {}
+    ~MockArrayIndexReader() override = default;
+    segment_v2::InvertedIndexReaderType type() override {
+        return segment_v2::InvertedIndexReaderType::BKD;
+    }
+    Status query(const segment_v2::IndexQueryContextPtr& context, const std::string& column_name,
+                 const Field& query_value, segment_v2::InvertedIndexQueryType query_type,
+                 std::shared_ptr<roaring::Roaring>& bit_map,
+                 const InvertedIndexAnalyzerCtx* analyzer_ctx = nullptr) override {
+        return Status::OK();
+    }
+    Status try_query(const segment_v2::IndexQueryContextPtr& context,
+                     const std::string& column_name, const Field& query_value,
+                     segment_v2::InvertedIndexQueryType query_type, size_t* count) override {
+        return Status::OK();
+    }
+    Status new_iterator(std::unique_ptr<segment_v2::IndexIterator>* iterator) override {
+        return Status::OK();
+    }
+};
+
+class MockArrayIndexIterator : public segment_v2::IndexIterator {
+public:
+    MockArrayIndexIterator(std::shared_ptr<MockArrayIndexReader> reader) : _reader(reader) {}
+    ~MockArrayIndexIterator() override = default;
+    segment_v2::IndexReaderPtr get_reader(segment_v2::IndexReaderType reader_type) const override {
+        if (std::holds_alternative<segment_v2::InvertedIndexReaderType>(reader_type)) {
+            if (std::get<segment_v2::InvertedIndexReaderType>(reader_type) ==
+                segment_v2::InvertedIndexReaderType::BKD) {
+                return _reader;
+            }
+        }
+        return nullptr;
+    }
+    Status read_from_index(const segment_v2::IndexParam& param) override {
+        queried = true;
+        std::get<segment_v2::InvertedIndexParam*>(param)->roaring->add(0);
+        return Status::OK();
+    }
+    Status read_null_bitmap(segment_v2::InvertedIndexQueryCacheHandle* cache_handle) override {
+        return Status::OK();
+    }
+    Result<bool> has_null() override { return false; }
+
+    bool queried = false;
+
+private:
+    std::shared_ptr<MockArrayIndexReader> _reader;
+};
+
+template <typename Function>
+void check_evaluate_inverted_index(bool expect_index_used) {
+    Function func;
+    auto value_col = ColumnInt64::create();
+    value_col->insert_value(9000000000LL);
+    ColumnsWithTypeAndName arguments = {{ColumnConst::create(std::move(value_col), 1),
+                                         std::make_shared<DataTypeInt64>(), "value"}};
+    std::vector<IndexFieldNameAndTypePair> data_type_with_names = {
+            {"a", std::make_shared<DataTypeInt64>()}};
+
+    TabletIndex index_meta;
+    auto reader = std::make_shared<MockArrayIndexReader>(index_meta);
+    auto iter = std::make_unique<MockArrayIndexIterator>(reader);
+    std::vector<segment_v2::IndexIterator*> iterators = {iter.get()};
+
+    segment_v2::InvertedIndexResultBitmap bitmap_result;
+    auto status = func.evaluate_inverted_index(arguments, data_type_with_names, iterators, 1,
+                                               nullptr, bitmap_result);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(iter->queried, expect_index_used);
+    if (expect_index_used) {
+        ASSERT_NE(bitmap_result.get_data_bitmap(), nullptr);
+        EXPECT_TRUE(bitmap_result.get_data_bitmap()->contains(0));
+    } else {
+        EXPECT_TRUE(bitmap_result.is_empty());
+    }
+}
+
+TEST(function_array_index_test, evaluate_inverted_index) {
+    check_evaluate_inverted_index<FunctionArrayIndex<ArrayContainsAction>>(true);
+    check_evaluate_inverted_index<FunctionArrayIndex<ArrayPositionAction>>(false);
+    check_evaluate_inverted_index<FunctionArrayIndex<ArrayCountEqual>>(false);
 }
 
 } // namespace doris
