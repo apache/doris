@@ -479,6 +479,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         LOG.info("begin drop database[{}], is force : {}", dbName, force);
 
         List<Function> forceDroppedFunctions = Collections.emptyList();
+        List<BaseTableInfo> droppedOlapTableInfos = Collections.emptyList();
         // 1. check if database exists
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
@@ -534,6 +535,15 @@ public class InternalCatalog implements CatalogIf<Database> {
                     if (force) {
                         forceDroppedFunctions = db.getFunctions();
                     }
+                    // Snapshot BaseTableInfo for OlapTables before db is removed from catalog, because
+                    // Table.getDatabase() resolves via fullNameToDb and returns null after dropDb removes it.
+                    List<BaseTableInfo> olapTableInfos = new ArrayList<>();
+                    for (Table table : tableList) {
+                        if (table instanceof OlapTable) {
+                            olapTableInfos.add(new BaseTableInfo(table));
+                        }
+                    }
+                    droppedOlapTableInfos = olapTableInfos;
                     unprotectDropDb(db, force, false, 0);
                 } finally {
                     MetaLockUtils.writeUnlockTables(tableList);
@@ -558,6 +568,9 @@ public class InternalCatalog implements CatalogIf<Database> {
         }
 
         FunctionUtil.submitCleanUdfCacheTasks(forceDroppedFunctions);
+        for (BaseTableInfo tableInfo : droppedOlapTableInfos) {
+            Env.getCurrentEnv().getMtmvService().dropTable(tableInfo);
+        }
         LOG.info("finish drop database[{}], is force : {}", dbName, force);
     }
 

@@ -85,6 +85,15 @@ public interface MTMVHookService {
     void dropTable(Table table);
 
     /**
+     * Triggered when baseTable is dropped using a pre-captured table descriptor (for example,
+     * after the parent database has already been removed from the catalog during DROP DATABASE).
+     *
+     * @param baseTableInfo pre-captured table descriptor
+     */
+    default void dropTable(BaseTableInfo baseTableInfo) {
+    }
+
+    /**
      * Triggered when baseTable is altered
      *
      * @param oldTableInfo info before alter

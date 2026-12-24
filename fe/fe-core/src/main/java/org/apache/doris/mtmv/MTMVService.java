@@ -128,6 +128,14 @@ public class MTMVService implements EventListener {
         }
     }
 
+    public void dropTable(BaseTableInfo baseTableInfo) {
+        Objects.requireNonNull(baseTableInfo, "baseTableInfo can not be null");
+        LOG.info("dropTable, table: {}", baseTableInfo);
+        for (MTMVHookService mtmvHookService : hooks.values()) {
+            mtmvHookService.dropTable(baseTableInfo);
+        }
+    }
+
     public void alterTable(BaseTableInfo oldTableInfo, Optional<BaseTableInfo> newTableInfo, boolean isReplace,
             MTMVHookService.QueryJudgedChange queryJudgedChange) {
         Objects.requireNonNull(oldTableInfo, "oldTableInfo can not be null");

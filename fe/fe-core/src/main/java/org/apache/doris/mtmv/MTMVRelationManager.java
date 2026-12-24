@@ -388,12 +388,17 @@ public class MTMVRelationManager implements MTMVHookService {
      */
     @Override
     public void dropTable(Table table) {
+        dropTable(new BaseTableInfo(table));
+    }
+
+    @Override
+    public void dropTable(BaseTableInfo baseTableInfo) {
         // The message below names the table and what became of it, which is what an MV that reads it has to
         // know; the query check would replace that with the weaker "the query is no longer analyzable",
         // because a dropped table is the one change whose query is gone beyond doubt. What the two record
         // is the same state either way. Unlike a rename it stays an invalidation: the table is gone for
         // good, so the state is not something a later alter can make obsolete.
-        processBaseTableChange(new BaseTableInfo(table), "The base table has been deleted:", null);
+        processBaseTableChange(baseTableInfo, "The base table has been deleted:", null);
     }
 
     /**

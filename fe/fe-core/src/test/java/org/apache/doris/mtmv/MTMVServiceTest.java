@@ -231,4 +231,19 @@ public class MTMVServiceTest {
             Mockito.verify(jobManager, Mockito.times(1)).onCommit(downstream2);
         }
     }
+
+    @Test
+    public void testDropTableByBaseTableInfoDispatchesToHooks() {
+        MTMVRelationManager relationManager = Mockito.mock(MTMVRelationManager.class);
+        MTMVJobManager jobManager = Mockito.mock(MTMVJobManager.class);
+        MTMVService service = new MTMVService(relationManager, jobManager);
+
+        MTMV baseTable = mockMv(InternalCatalog.INTERNAL_CATALOG_ID, 10L, 100L, "db_src", "t_base",
+                RefreshTrigger.MANUAL);
+        BaseTableInfo tableInfo = new BaseTableInfo(baseTable);
+
+        service.dropTable(tableInfo);
+        Mockito.verify(relationManager, Mockito.times(1)).dropTable(tableInfo);
+        Mockito.verify(jobManager, Mockito.times(1)).dropTable(tableInfo);
+    }
 }
