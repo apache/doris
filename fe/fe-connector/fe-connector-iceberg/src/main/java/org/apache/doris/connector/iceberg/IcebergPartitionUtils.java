@@ -28,7 +28,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.base.Preconditions;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.PartitionData;
@@ -43,6 +45,7 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types.NestedField;
@@ -1010,14 +1013,20 @@ final class IcebergPartitionUtils {
         for (int i = 0; i < unifiedPartitionType.fields().size(); i++) {
             partitionFieldOrdinals.put(unifiedPartitionType.fields().get(i).fieldId(), i);
         }
-        Table partitionsTable = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.PARTITIONS);
+        Table partitionsTable = partitionsTableWithPinnedSnapshot(table, snapshotId);
         TableScan scan = partitionsTable.newScan().useSnapshot(snapshotId);
+        Snapshot scanSnapshot = scan.snapshot();
         List<IcebergRawPartition> partitions = new ArrayList<>();
         try (CloseableIterable<FileScanTask> scanTasks = scan.planFiles()) {
-            // PARTITIONS has already opened this manifest list. It falls back to spec ID 0 when an
-            // origin snapshot expires. Only spec-0 manifests prove the same attribution in both cases.
-            boolean stableAttribution = scan.snapshot().allManifests(partitionsTable.io()).stream()
-                    .allMatch(manifest -> manifest.partitionSpecId() == 0);
+            // Reuse the list that PARTITIONS already read. With an expired origin snapshot, PARTITIONS
+            // falls back to spec 0. Legacy v1 manifest paths can also synthesize spec 0, and fast append
+            // can carry those descriptors into a list without file counts. Neither form proves attribution.
+            boolean stableAttribution = scanSnapshot.manifestListLocation() != null
+                    && scanSnapshot.allManifests(partitionsTable.io()).stream().allMatch(
+                            manifest -> manifest.partitionSpecId() == 0
+                                    && manifest.addedFilesCount() != null
+                                    && manifest.existingFilesCount() != null
+                                    && manifest.deletedFilesCount() != null);
             for (FileScanTask task : scanTasks) {
                 CloseableIterable<StructLike> rows = task.asDataTask().rows();
                 for (StructLike row : rows) {
@@ -1038,6 +1047,28 @@ final class IcebergPartitionUtils {
             throw new UncheckedIOException("Failed to get Iceberg table " + table.name() + " partition info", e);
         }
         return partitions;
+    }
+
+    private static Table partitionsTableWithPinnedSnapshot(Table table, long snapshotId) {
+        Preconditions.checkArgument(table instanceof HasTableOperations,
+                "Cannot create metadata table for non-data table: %s", table);
+        BaseTable base = table instanceof BaseTable ? (BaseTable) table
+                : new BaseTable(((HasTableOperations) table).operations(), table.name());
+        Snapshot snapshot = base.snapshot(snapshotId);
+        // REST REFS can replace the snapshot objects when PARTITIONS resolves file origins.
+        // Keep the planned snapshot object fixed while leaving the origin lookups on the original table.
+        BaseTable pinned = new BaseTable(base.operations(), base.name(), base.reporter(), base.labels()) {
+            @Override
+            public Snapshot snapshot(long id) {
+                return id == snapshotId ? snapshot : base.snapshot(id);
+            }
+
+            @Override
+            public FileIO io() {
+                return base.io();
+            }
+        };
+        return MetadataTableUtils.createMetadataTableInstance(pinned, MetadataTableType.PARTITIONS);
     }
 
     private static IcebergRawPartition generateRawPartition(

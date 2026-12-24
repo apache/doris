@@ -28,18 +28,23 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expressions;
@@ -49,6 +54,7 @@ import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.JsonUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -59,6 +65,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 /**
@@ -232,6 +240,89 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
+    public void legacyV1ManifestPathsDoNotProveSpecAttribution() throws IOException {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        PartitionSpec day = PartitionSpec.builderFor(PARTITIONED_SCHEMA).day("ts").build();
+        Table table = catalog.createTable(id, PARTITIONED_SCHEMA, day, Map.of(TableProperties.FORMAT_VERSION, "1"));
+        table.updateSpec().renameField("ts_day", "renamed_day").commit();
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/legacy.parquet", "renamed_day=2024-01-02"))
+                .commit();
+
+        Snapshot origin = table.currentSnapshot();
+        ManifestFile manifest = origin.dataManifests(table.io()).get(0);
+        Assertions.assertEquals(1, manifest.partitionSpecId());
+        TableOperations operations = ((HasTableOperations) table).operations();
+        TableMetadata published = operations.current();
+        ObjectNode metadata = (ObjectNode) JsonUtil.mapper().readTree(TableMetadataParser.toJson(published));
+        ObjectNode snapshot = (ObjectNode) metadata.get("snapshots").get(0);
+        snapshot.remove("manifest-list");
+        snapshot.putArray("manifests").add(manifest.path());
+        operations.commit(published, TableMetadataParser.fromJson(metadata));
+        table.refresh();
+        Assertions.assertNull(table.currentSnapshot().manifestListLocation());
+
+        ConnectorMvccPartitionView embedded = IcebergPartitionUtils.buildMvccPartitionView(table, origin.snapshotId());
+
+        // Fast append carries the legacy path-only descriptor forward into a real v1 manifest list.
+        table.updateSpec().renameField("renamed_day", "ts_day").commit();
+        Assertions.assertEquals(0, table.spec().specId());
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/current.parquet", "ts_day=2024-02-01")).commit();
+        Snapshot current = table.currentSnapshot();
+        Assertions.assertNotNull(current.manifestListLocation());
+        ManifestFile inherited = current.dataManifests(table.io()).stream()
+                .filter(file -> file.path().equals(manifest.path())).findFirst().orElseThrow();
+        Assertions.assertEquals(0, inherited.partitionSpecId());
+        Assertions.assertNull(inherited.existingFilesCount());
+        ConnectorMvccPartitionView listed = IcebergPartitionUtils.buildMvccPartitionView(table, current.snapshotId());
+
+        Assertions.assertAll(
+                () -> Assertions.assertEquals(List.of("ts_day=19724"), mvccNames(Optional.of(embedded))),
+                () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN),
+                        embedded.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList()),
+                () -> Assertions.assertEquals(List.of("ts_day=19724", "ts_day=19754"), mvccNames(Optional.of(listed))),
+                () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
+                        listed.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList()));
+    }
+
+    @Test
+    public void refsOnlyPartitionScanReusesTheManifestListAfterLoadingHistory() {
+        TwoSnap f = twoSnapshotTable();
+        TableMetadata published = ((HasTableOperations) f.table).operations().current();
+        String metadataJson = TableMetadataParser.toJson(published);
+        TableMetadata full = TableMetadataParser.fromJson(metadataJson);
+        List<Snapshot> allSnapshots = full.snapshots();
+        AtomicInteger opens = new AtomicInteger();
+        AtomicInteger historyLoads = new AtomicInteger();
+        TableMetadata refsOnly = TableMetadata.buildFrom(TableMetadata.buildFrom(published)
+                        .suppressHistoricalSnapshots().build())
+                .withMetadataLocation(published.metadataFileLocation())
+                .setSnapshotsSupplier(() -> {
+                    Assertions.assertEquals(1, opens.get(), "the current list has already been opened by PARTITIONS");
+                    historyLoads.incrementAndGet();
+                    return allSnapshots;
+                })
+                .discardChanges()
+                .build();
+
+        Snapshot beforePlanning = refsOnly.currentSnapshot();
+        FileIO io = withInputStreamHook(f.table.io(), beforePlanning.manifestListLocation(), stream -> {
+            opens.incrementAndGet();
+            return stream;
+        });
+        Table table = new BaseTable(new StaticTableOperations(refsOnly, io), f.table.name());
+        ConnectorMvccPartitionView view = IcebergPartitionUtils.buildMvccPartitionView(table, f.s2);
+
+        Assertions.assertEquals(1, historyLoads.get(), "live S1 files must trigger history loading");
+        Assertions.assertNotSame(beforePlanning, table.snapshot(f.s2), "history loading replaces the snapshot object");
+        Assertions.assertEquals(1, opens.get(), "use the list already read by PARTITIONS");
+        Assertions.assertEquals(List.of(1L, 1L),
+                view.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList());
+    }
+
+    @Test
     public void mixedSpecsHaveUnknownBoundsAcrossCacheEviction() {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Collections.emptyMap());
@@ -246,7 +337,8 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
         table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("s3://b/month.parquet")
                 .withFileSizeInBytes(100).withRecordCount(10).withPartitionPath("ts_month=648")
-                .withFormat(FileFormat.PARQUET).build()).commit();
+                .withFormat(FileFormat.PARQUET).build())
+                .appendFile(dayFile(table.spec(), "s3://b/february.parquet", "ts_month=649")).commit();
 
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.table = catalog.loadTable(id);
@@ -263,8 +355,10 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
                 1L, "before-expiry", new TestStatementScope());
         String beforeVersion = md.getPartitionViewVersion(before, pinned).orElseThrow();
         ConnectorMvccPartitionView beforeView = md.getMvccPartitionView(before, pinned).orElseThrow();
-        Assertions.assertEquals(1, beforeView.getPartitions().size());
-        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, beforeView.getPartitions().get(0).getRowCount());
+        Assertions.assertEquals(List.of("ts_month=648", "ts_month=649"), mvccNames(Optional.of(beforeView)));
+        // February does not overlap the day range. Its count independently tests the manifest proof.
+        Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
+                beforeView.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList());
         // A historical snapshot whose manifests all belong to spec 0 still has a proven bound.
         IcebergTableHandle historical = handle().withSnapshot(origin, null, schemaId);
         Assertions.assertEquals(100, IcebergPartitionUtils.buildMvccPartitionView(ops.table,
@@ -284,23 +378,21 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertSame(beforeView, md.getMvccPartitionView(before, pinned).orElseThrow());
 
         ConnectorMvccPartitionView warm = md.getMvccPartitionView(after, pinned).orElseThrow();
-        Assertions.assertEquals(1, warm.getPartitions().size());
-        ConnectorMvccPartition warmPartition = warm.getPartitions().get(0);
         Assertions.assertSame(beforeView, warm);
-        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, warmPartition.getRowCount());
         Assertions.assertEquals(1, raw.loadCountForTest());
 
         derived.invalidateTable("db1", "t1");
         raw.invalidate(id);
         ConnectorMvccPartitionView cold = md.getMvccPartitionView(after, pinned).orElseThrow();
         Assertions.assertEquals(afterVersion, md.getPartitionViewVersion(after, pinned).orElseThrow());
-        Assertions.assertEquals(1, cold.getPartitions().size());
-        ConnectorMvccPartition coldPartition = cold.getPartitions().get(0);
-        Assertions.assertEquals(warmPartition.getName(), coldPartition.getName());
-        Assertions.assertEquals(warmPartition.getLowerBound(), coldPartition.getLowerBound());
-        Assertions.assertEquals(warmPartition.getUpperBound(), coldPartition.getUpperBound());
-        Assertions.assertEquals(warmPartition.getFreshnessValue(), coldPartition.getFreshnessValue());
-        Assertions.assertEquals(warmPartition.getRowCount(), coldPartition.getRowCount());
+        Assertions.assertEquals(mvccNames(Optional.of(warm)), mvccNames(Optional.of(cold)));
+        for (int i = 0; i < warm.getPartitions().size(); i++) {
+            ConnectorMvccPartition warmPartition = warm.getPartitions().get(i);
+            ConnectorMvccPartition coldPartition = cold.getPartitions().get(i);
+            Assertions.assertEquals(warmPartition.getLowerBound(), coldPartition.getLowerBound());
+            Assertions.assertEquals(warmPartition.getUpperBound(), coldPartition.getUpperBound());
+            Assertions.assertEquals(warmPartition.getRowCount(), coldPartition.getRowCount());
+        }
     }
 
     @Test
@@ -336,6 +428,39 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
 
     private static FileIO manifestCloseFailingIO(FileIO delegate, String manifest, AtomicBoolean failOnce,
             IOException closeFailure) {
+        return withInputStreamHook(delegate, manifest, stream -> new SeekableInputStream() {
+            @Override
+            public int read() throws IOException {
+                return stream.read();
+            }
+
+            @Override
+            public int read(byte[] bytes, int offset, int length) throws IOException {
+                return stream.read(bytes, offset, length);
+            }
+
+            @Override
+            public long getPos() throws IOException {
+                return stream.getPos();
+            }
+
+            @Override
+            public void seek(long position) throws IOException {
+                stream.seek(position);
+            }
+
+            @Override
+            public void close() throws IOException {
+                stream.close();
+                if (failOnce.compareAndSet(true, false)) {
+                    throw closeFailure;
+                }
+            }
+        });
+    }
+
+    private static FileIO withInputStreamHook(FileIO delegate, String observedPath,
+            UnaryOperator<SeekableInputStream> hook) {
         return new FileIO() {
             @Override
             public Map<String, String> properties() {
@@ -345,7 +470,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
             @Override
             public InputFile newInputFile(String path) {
                 InputFile input = delegate.newInputFile(path);
-                if (!manifest.equals(path)) {
+                if (!observedPath.equals(path)) {
                     return input;
                 }
                 return new InputFile() {
@@ -366,36 +491,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
 
                     @Override
                     public SeekableInputStream newStream() {
-                        SeekableInputStream stream = input.newStream();
-                        return new SeekableInputStream() {
-                            @Override
-                            public int read() throws IOException {
-                                return stream.read();
-                            }
-
-                            @Override
-                            public int read(byte[] bytes, int offset, int length) throws IOException {
-                                return stream.read(bytes, offset, length);
-                            }
-
-                            @Override
-                            public long getPos() throws IOException {
-                                return stream.getPos();
-                            }
-
-                            @Override
-                            public void seek(long position) throws IOException {
-                                stream.seek(position);
-                            }
-
-                            @Override
-                            public void close() throws IOException {
-                                stream.close();
-                                if (failOnce.compareAndSet(true, false)) {
-                                    throw closeFailure;
-                                }
-                            }
-                        };
+                        return hook.apply(input.newStream());
                     }
                 };
             }
