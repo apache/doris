@@ -48,9 +48,29 @@ suite('test_load_channel_profile') {
         assertNotNull(master, "Cannot locate the master FE")
         def profileAction = new ProfileAction(context,
                 new InetSocketAddress(master.Host.toString(), master.HttpPort.toString().toInteger()))
-        def profile = profileAction.getProfileBySql(marker)
-        assertTrue(["TabletsChannel", "DeltaWriter", "MemTableWriter"].any { profile.contains(it) },
-                "Missing load channel details for ${marker}")
+        // The FE can mark a profile complete before merging the load channels.
+        // Wait for this INSERT's writer details, even if the profile has already spilled.
+        String profileId
+        awaitUntil(30, 0.5) {
+            if (!profileId) {
+                def row = profileAction.getProfileList().find {
+                    it["Task Type"] == "LOAD" && it["Sql Statement"]?.contains(marker)
+                }
+                profileId = row?.get("Profile ID")
+                if (!profileId) {
+                    return false
+                }
+                logger.info("Checking load channel profile ${profileId} for ${marker}")
+            }
+
+            // The BE pads each half of the load ID to 16 hex digits.
+            def loadId = profileId.split("-").collect { it.padLeft(16, "0") }.join("-")
+            def profile = profileAction.getProfile(profileId)
+            return profile.split(/(?m)^ *LoadChannel load_id=/).any { channel ->
+                channel.startsWith("${loadId} ") &&
+                        (channel =~ /(?m)^ +(TabletsChannel|DeltaWriter|MemTableWriter) /).find()
+            }
+        }
     } finally {
         sql "set enable_profile=false;"
     }
