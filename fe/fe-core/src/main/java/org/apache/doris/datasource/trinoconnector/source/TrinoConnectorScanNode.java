@@ -115,19 +115,21 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
     protected void convertPredicate() {
         if (conjuncts.isEmpty()) {
             constraint = Constraint.alwaysTrue();
+            return;
         }
         TupleDomain<ColumnHandle> summary = TupleDomain.all();
         TrinoConnectorPredicateConverter trinoConnectorPredicateConverter = new TrinoConnectorPredicateConverter(
                 source.getTargetTable().getColumnHandleMap(),
                 source.getTargetTable().getColumnMetadataMap());
-        try {
-            for (int i = 0; i < conjuncts.size(); ++i) {
+        for (int i = 0; i < conjuncts.size(); ++i) {
+            try {
                 summary = summary.intersect(
                         trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(conjuncts.get(i)));
+            } catch (AnalysisException e) {
+                LOG.debug("Trino predicate is not eligible for pushdown: {}", e.getMessage());
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to convert a predicate to a Trino tuple domain", e);
             }
-        } catch (AnalysisException e) {
-            LOG.warn("Can not convert Expr to trino tuple domain, exception: {}", e.getMessage());
-            summary = TupleDomain.all();
         }
         constraint = new Constraint(summary);
     }
@@ -169,8 +171,9 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
             source.setTrinoConnectorTableHandle(filterResult.get().getHandle());
         }
 
-        // push down limit
-        if (hasLimit()) {
+        // A Trino filter may be only an approximation of a Doris conjunct. Applying a source LIMIT
+        // before Doris evaluates the remaining predicate can discard matching rows.
+        if (shouldApplyLimit(getLimit(), !conjuncts.isEmpty())) {
             long limit = getLimit();
             Optional<LimitApplicationResult<ConnectorTableHandle>> limitResult
                     = connectorMetadata.applyLimit(connectorSession, source.getTrinoConnectorTableHandle(), limit);
@@ -200,6 +203,10 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
         if (projectionResult.isPresent()) {
             source.setTrinoConnectorTableHandle(projectionResult.get().getHandle());
         }
+    }
+
+    static boolean shouldApplyLimit(long limit, boolean hasConjuncts) {
+        return limit > 0 && !hasConjuncts;
     }
 
     private SplitSource getTrinoSplitSource(Connector connector, Session session, ConnectorTableHandle table,
