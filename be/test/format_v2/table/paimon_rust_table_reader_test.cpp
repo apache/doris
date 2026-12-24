@@ -48,6 +48,7 @@
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
+#include "exprs/vslot_ref.h"
 #include "format_v2/column_data.h"
 #include "format_v2/table/paimon_rust_predicate_converter.h"
 #include "gen_cpp/PlanNodes_types.h"
@@ -142,6 +143,35 @@ protected:
                              .scanner_profile = nullptr,
                              .push_down_agg_type = TPushAggOp::type::COUNT,
                              .push_down_count_columns = std::move(count_columns)});
+    }
+
+    void prepare_batch_size_split(SplitReadOptions& options) {
+        const auto fixture = std::filesystem::path("be/test/exec/test_data/paimon_rust_batch_size");
+        const auto read_file = [](const std::filesystem::path& path) {
+            std::ifstream input(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(input),
+                               std::istreambuf_iterator<char>());
+        };
+        auto split = read_file(fixture / "split.bin");
+        const auto placeholder = split.find("__BUCKET__");
+        ASSERT_NE(placeholder, std::string::npos);
+        ASSERT_GE(placeholder, 2);
+        const auto bucket = std::filesystem::canonical(fixture / "bucket-0").string();
+        ASSERT_LT(bucket.size(), 65536);
+        // The Java DataSplit fixture uses a neutral bucket path, encoded with writeUTF.
+        const std::string length = {static_cast<char>(bucket.size() >> 8),
+                                    static_cast<char>(bucket.size() & 0xff)};
+        split.replace(placeholder - 2, 2 + std::string("__BUCKET__").size(), length + bucket);
+        std::string encoded;
+        base64_encode(split, &encoded);
+        options.current_range = make_rust_range();
+        options.current_split_format = FileFormat::JNI;
+        options.all_runtime_filters_applied = true;
+        auto& params = options.current_range.table_format_params.paimon_params;
+        _scan_params.paimon_table_desc.__set_table_path(
+                std::filesystem::canonical(fixture).string());
+        _scan_params.paimon_table_desc.__set_schema_json(read_file(fixture / "schema/schema-0"));
+        params.__set_paimon_split(encoded);
     }
 
     TFileScanRangeParams _scan_params;
@@ -332,7 +362,7 @@ TEST_F(PaimonRustTableReaderTest, AuditReadsRowKindWithoutPhysicalColumns) {
 
 TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
     SplitReadOptions options;
-    ASSERT_NO_FATAL_FAILURE(load_batch_fixture(options));
+    ASSERT_NO_FATAL_FAILURE(prepare_batch_size_split(options));
     const auto value_column = make_column("v", std::make_shared<DataTypeString>());
     PaimonRustTableReader reader;
     ASSERT_TRUE(reader.init({.projected_columns = {_projected_column, value_column},
@@ -836,31 +866,54 @@ TEST_F(PaimonRustTableReaderTest, TableLevelCountDisabledByConjuncts) {
             << get_block_status;
 }
 
-TEST_F(PaimonRustTableReaderTest, LambdaDisablesPredicatePushdownButStillBlocksMetadataCount) {
-    PaimonRustTableReader reader;
-    ASSERT_TRUE(init_reader_with_count(&reader, std::vector<GlobalIndex> {}).ok());
-    const auto type = std::make_shared<DataTypeUInt8>();
-    auto first = VExprContext::create_shared(
-            VLiteral::create_shared(type, Field::create_field<TYPE_BOOLEAN>(true)));
-    ASSERT_TRUE(reader.refresh_conjuncts({first}).ok());
-    EXPECT_TRUE(reader._can_filter_rows());
-
-    TExprNode node;
-    node.__set_node_type(TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR);
-    node.__set_type(type->to_thrift());
-    VExprSPtr lambda;
-    ASSERT_TRUE(VExpr::create_expr(node, lambda).ok());
+TEST_F(PaimonRustTableReaderTest, LambdaKeepsConvertiblePrefixOutOfRustReader) {
     SplitReadOptions options;
-    options.current_range = make_rust_range();
-    options.current_split_format = FileFormat::JNI;
-    options.all_runtime_filters_applied = true;
-    options.current_range.table_format_params.__set_table_level_row_count(5);
+    ASSERT_NO_FATAL_FAILURE(prepare_batch_size_split(options));
+    options.current_range.table_format_params.__set_table_level_row_count(65);
+    RuntimeProfile profile("lambda_rust_pushdown");
+    PaimonRustTableReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = {_projected_column},
+                             .conjuncts = {},
+                             .format = FileFormat::JNI,
+                             .scan_params = &_scan_params,
+                             .io_ctx = nullptr,
+                             .runtime_state = _runtime_state.get(),
+                             .scanner_profile = &profile,
+                             .push_down_agg_type = TPushAggOp::type::COUNT,
+                             .push_down_count_columns = std::vector<GlobalIndex> {}})
+                        .ok());
+
+    TFunctionName name;
+    name.__set_function_name("eq");
+    TFunction fn;
+    fn.__set_name(name);
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::BINARY_PRED);
+    node.__set_opcode(TExprOpcode::EQ);
+    node.__set_fn(fn);
+    node.__set_type(std::make_shared<DataTypeUInt8>()->to_thrift());
+    VExprSPtr eq;
+    ASSERT_TRUE(VExpr::create_expr(node, eq).ok());
+    eq->add_child(VSlotRef::create_shared(0, 0, 0, _projected_column.type, "k"));
+    eq->add_child(VLiteral::create_shared(std::make_shared<DataTypeInt32>(),
+                                          Field::create_field<TYPE_INT>(1)));
+    auto first = VExprContext::create_shared(eq);
+    TExprNode call;
+    call.__set_node_type(TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR);
+    call.__set_type(node.type);
+    VExprSPtr lambda;
+    ASSERT_TRUE(VExpr::create_expr(call, lambda).ok());
     options.conjuncts = VExprContextSPtrs {first, VExprContext::create_shared(lambda)};
-    // The dummy split must reach physical open, as in TableLevelCountDisabledByConjuncts.
-    EXPECT_FALSE(reader.prepare_split(options).ok());
-    EXPECT_FALSE(reader._can_filter_rows());
-    EXPECT_FALSE(reader.TEST_conjuncts_empty());
+    ASSERT_TRUE(reader.prepare_split(options).ok());
     EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
+    EXPECT_EQ(reader._rust_predicates_applied->value(), 0);
+    ASSERT_TRUE(reader.abort_split().ok());
+
+    // The same k = 1 is convertible when the lambda is absent.
+    options.conjuncts = VExprContextSPtrs {first};
+    ASSERT_TRUE(reader.prepare_split(options).ok());
+    EXPECT_EQ(reader._rust_predicates_applied->value(), 1);
+    ASSERT_TRUE(reader.close().ok());
 }
 
 TEST_F(PaimonRustTableReaderTest, FailedSplitOpenIsIncludedInRustTotalTime) {

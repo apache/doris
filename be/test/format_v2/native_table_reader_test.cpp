@@ -2153,8 +2153,10 @@ TEST(NativeTableReaderTest, NestedLambdaKeepsEarlierFileFilterOnScanner) {
                              .scanner_profile = nullptr})
                         .ok());
     SplitReadOptions split;
+    split.current_split_format = FileFormat::ORC;
     split.current_range.__set_path("fake-table-reader-input");
     ASSERT_TRUE(reader.prepare_split(split).ok());
+    EXPECT_EQ(reader._format, FileFormat::ORC);
     Block block = build_table_block(columns);
     bool eos = false;
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());

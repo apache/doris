@@ -22,6 +22,7 @@
 #include "core/block/block.h"
 #include "core/data_type/data_type_file.h"
 #include "format_v2/paimon/paimon_file_column_builder.h"
+#include "format_v2/predicate_snapshot.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "util/string_util.h"
@@ -102,7 +103,11 @@ Status PaimonJniReader::build_scanner_params(std::map<std::string, std::string>*
     const auto* paimon_predicate = get_paimon_predicate(_scan_params, paimon_params);
     DORIS_CHECK(paimon_predicate != nullptr);
     (*params)[PAIMON_SPLIT] = paimon_params.paimon_split;
-    (*params)[PAIMON_PREDICATE] = *paimon_predicate;
+    // Java executes this optional copy before producing a block. Scanner still owns
+    // the full query filters, including the rows needed to validate lambda inputs.
+    if (!_predicate_snapshot->scanner_only()) {
+        (*params)[PAIMON_PREDICATE] = *paimon_predicate;
+    }
     (*params)[SERIALIZED_TABLE] = _scan_params->serialized_table;
     // if old Version FE not have set it, generate uuid in BE, so no need to compatible
     (*params)[SERIALIZED_TABLE_CACHE_KEY] =
