@@ -2432,7 +2432,7 @@ Status NativeTableReader::_build_file_scan_request(FileScanRequest* file_request
     return Status::OK();
 }
 
-static bool contains_empty_struct(const DataTypePtr& type) {
+bool NativeTableReader::contains_empty_struct(const DataTypePtr& type) {
     const auto nested = remove_nullable(type);
     switch (nested->get_primitive_type()) {
     case TYPE_STRUCT: {

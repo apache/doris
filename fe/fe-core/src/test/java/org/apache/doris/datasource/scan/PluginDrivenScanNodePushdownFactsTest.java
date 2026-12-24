@@ -178,10 +178,19 @@ public class PluginDrivenScanNodePushdownFactsTest {
             ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
             PluginDrivenScanNode node = nativeNode(provider, Mockito.mock(ConnectorTableHandle.class), Map.of());
             Mockito.doReturn(format).when(node).getFileFormatType();
-            Map<String, String> storage = Map.of("AWS_ACCESS_KEY", "example-access",
+            Map<String, String> storage = new HashMap<>(Map.of(
+                    "AWS_ACCESS_KEY", "example-access",
                     "AWS_SECRET_KEY", "example-secret", "AWS_TOKEN", "example-token",
-                    "fs.s3a.access.key", "example-alias", "dfs.nameservices", "warehouse",
-                    "fs.defaultFS", "hdfs://warehouse", "hadoop.username", "reader");
+                    "fs.s3a.access.key", "example-alias",
+                    "fs.defaultFS", "hdfs://warehouse", "hadoop.username", "reader"));
+            for (String alias : List.of("s3a.access.key", "cos.secret_key", "OBS.secret_key", "oss.access_key",
+                    "gs.credential_provider_type", "gs.impersonation_service_account")) {
+                storage.put(alias, "example-alias");
+            }
+            Map<String, String> expectedHadoopConf = Map.of("dfs.nameservices", "warehouse",
+                    "fs.oss.impl", "example", "oss.hdfs.enabled", "true",
+                    "fs.gs.impl", "example", "fs.azure.impl", "example");
+            storage.putAll(expectedHadoopConf);
             Mockito.doAnswer(invocation -> {
                 TFileScanRangeParams params = invocation.getArgument(0);
                 params.putToProperties("reader.setting", "schema");
@@ -194,9 +203,9 @@ public class PluginDrivenScanNodePushdownFactsTest {
             THdfsParams publishedHdfs = node.params.getHdfsParams().deepCopy();
             Assertions.assertEquals("hdfs://warehouse", publishedHdfs.getFsName());
             Assertions.assertEquals("reader", publishedHdfs.getUser());
-            Assertions.assertEquals(1, publishedHdfs.getHdfsConfSize());
-            Assertions.assertEquals("dfs.nameservices", publishedHdfs.getHdfsConf().get(0).getKey());
-            Assertions.assertEquals("warehouse", publishedHdfs.getHdfsConf().get(0).getValue());
+            Map<String, String> actualHadoopConf = new HashMap<>();
+            publishedHdfs.getHdfsConf().forEach(entry -> actualHadoopConf.put(entry.getKey(), entry.getValue()));
+            Assertions.assertEquals(expectedHadoopConf, actualHadoopConf);
             Map<String, String> publishedProperties = Map.copyOf(node.params.getProperties());
             Method setStorage = FileQueryScanNode.class.getDeclaredMethod("setLocationPropertiesIfNecessary",
                     Backend.class, TFileType.class, Map.class);

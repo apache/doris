@@ -32,8 +32,7 @@ class ValidSchema;
 
 namespace doris {
 class RuntimeProfile;
-class RuntimeState;
-} // namespace doris
+}
 
 namespace doris::io {
 struct IOContext;
@@ -50,7 +49,7 @@ public:
     AvroContainerReader(io::FileReaderSPtr file, std::shared_ptr<io::IOContext> io_context,
                         Reserve reserve, Checkpoint checkpoint, Workspace workspace,
                         RuntimeProfile* profile, bool iceberg_compatible = false,
-                        bool hive_compatible = false, RuntimeState* state = nullptr);
+                        bool hive_compatible = false);
     ~AvroContainerReader();
     const ::avro::ValidSchema& dataSchema() const;
     std::optional<std::string> metadata(const std::string& key) const;

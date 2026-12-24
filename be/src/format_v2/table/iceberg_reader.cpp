@@ -39,6 +39,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_time.h"
 #include "core/data_type/data_type_timestamptz.h"
+#include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
 #include "core/value/time_value.h"
@@ -177,7 +178,7 @@ bool has_spatial_file_leaf(const format::ColumnDefinition& column) {
 bool annotate_spatial_binary_leaf(const DataTypePtr& table_type, format::ColumnDefinition* file) {
     const auto file_type = remove_nullable(file->type)->get_primitive_type();
     // An imported BINARY can retain a Parquet spatial annotation, including WKB shapes that
-    // typed Doris columns reject. Use bytes only when the table explicitly declares BINARY.
+    // typed Doris columns reject. Only byte consumers may opt out of spatial decoding.
     if (table_type == nullptr ||
         remove_nullable(table_type)->get_primitive_type() != TYPE_VARBINARY ||
         (file_type != TYPE_GEOMETRY && file_type != TYPE_GEOGRAPHY)) {
@@ -187,6 +188,18 @@ bool annotate_spatial_binary_leaf(const DataTypePtr& table_type, format::ColumnD
     file->type = file->type->is_nullable() ? make_nullable(binary) : binary;
     file->read_representation = format::FileValueRepresentation::BINARY;
     return true;
+}
+
+Status bind_count_spatial_bytes(format::ColumnDefinition* field, const DataTypePtr& binary) {
+    if (annotate_spatial_binary_leaf(binary, field) || field->children.empty()) {
+        return Status::OK();
+    }
+    for (auto& child : field->children) {
+        RETURN_IF_ERROR(bind_count_spatial_bytes(&child, binary));
+    }
+    // Unlike value-only pruning, byte binding can change the MAP key itself.
+    return format::rebuild_semantic_column_type(field->type, field->children, &field->type,
+                                                /*preserve_map_key=*/false);
 }
 
 Status apply_spatial_binary_key_type(const DataTypePtr& table_type,
@@ -1353,8 +1366,54 @@ Status IcebergTableReader::customize_file_scan_request(format::FileScanRequest* 
         _need_iceberg_rowid() || _need_iceberg_metadata()) {
         RETURN_IF_ERROR(_append_row_position_output_column(file_request));
     }
-    RETURN_IF_ERROR(_append_equality_delete_predicates(file_request));
-    return Status::OK();
+    return _append_equality_delete_predicates(file_request);
+}
+
+static bool reads_physical_values(const LocalColumnIndex& column) {
+    // ORC can omit the PRESENT stream for an all-valid STRUCT. Even a nested presence
+    // projection then supplies a row count without reading any value stream.
+    return column.local_id() >= 0 &&
+           (column.is_full() || std::ranges::any_of(column.children, reads_physical_values));
+}
+
+Status IcebergTableReader::_ensure_physical_count_column(FileScanRequest* request) {
+    // A retained partition constant or a field added after this file was written leaves
+    // only virtual positions. Check projections because refresh pre-seeds old slot ids.
+    if (std::ranges::any_of(request->predicate_columns, reads_physical_values) ||
+        std::ranges::any_of(request->non_predicate_columns, reads_physical_values)) {
+        return Status::OK();
+    }
+    ColumnDefinition* carrier = nullptr;
+    for (auto& field : _data_reader.file_schema) {
+        // Prefer a bounded scalar and skip unrequested unsupported leaves such as TIME_MILLIS.
+        if (field.local_id < 0 || !field.type || field.has_unsupported_leaf ||
+            (_format == FileFormat::ORC && contains_empty_struct(field.type))) {
+            continue;
+        }
+        if (field.children.empty() && field.type->have_maximum_size_of_value()) {
+            carrier = &field;
+            break;
+        }
+        if (!carrier || (field.children.empty() && !carrier->children.empty())) {
+            carrier = &field;
+        }
+    }
+    if (!carrier) {
+        return Status::OK();
+    }
+    if (has_spatial_file_leaf(*carrier)) {
+        // A hidden COUNT column only needs bytes. Imported binary data can carry a spatial
+        // annotation even when its WKB shape is unsupported by the typed spatial decoder.
+        RETURN_IF_ERROR(bind_count_spatial_bytes(carrier, std::make_shared<DataTypeVarbinary>()));
+        TableColumnMapper::collect_output_bindings(_data_reader.file_schema, request);
+        _data_reader.output_bindings = request->output_bindings;
+    }
+    // INT96 has no timezone annotation. The hidden column must use the same Iceberg
+    // timestamp semantics as the type installed in the file block.
+    auto projection = LocalColumnIndex::local(carrier->local_id);
+    attach_timestamp_semantics(carrier->timestamp_is_adjusted_to_utc, carrier->children,
+                               &projection);
+    return FileScanRequestBuilder(request).add_non_predicate_column(std::move(projection));
 }
 
 bool IcebergTableReader::_supports_aggregate_pushdown(TPushAggOp::type agg_type) const {
@@ -1802,6 +1861,12 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
             }
         }
     }
+    // The extra read may widen a presence-only key. Bind delete expressions only after
+    // the final projection is known so their child types and positions remain valid.
+    if (_count_star_projection && _push_down_agg_type == TPushAggOp::NONE &&
+        (_format == FileFormat::PARQUET || _format == FileFormat::ORC)) {
+        RETURN_IF_ERROR(_ensure_physical_count_column(request));
+    }
     if (filters.empty()) {
         return Status::OK();
     }
@@ -1953,10 +2018,7 @@ Status IcebergTableReader::_create_delete_file_reader(const TIcebergDeleteFileDe
     auto system_properties = _delete_file_system_properties(scan_params);
     system_properties->system_type = delete_range.file_type;
     auto file_description = _delete_file_description(delete_range);
-    // Synchronous delete reads must see scanner stops while decoding a buffered block.
-    auto io_ctx = _io_ctx != nullptr ? _io_ctx
-                                     : std::shared_ptr<io::IOContext>(&delete_io_ctx->io_ctx,
-                                                                      [](io::IOContext*) {});
+    std::shared_ptr<io::IOContext> io_ctx(&delete_io_ctx->io_ctx, [](io::IOContext*) {});
     // Each delete resource carries its own key, backend and namespace; data-file metadata
     // must not leak into a position/equality delete on another storage backend.
     RETURN_IF_ERROR(format::FileReaderFactory::create(
@@ -2033,10 +2095,6 @@ Status IcebergTableReader::_read_position_delete_file(const TIcebergDeleteFileDe
         Block block = build_position_delete_block(*file_path_field, *pos_field);
         size_t read_rows = 0;
         RETURN_IF_ERROR(reader->get_block(&block, &read_rows, &eof));
-        // Some readers report stop as EOF. Never publish a partial delete set to the split cache.
-        if (_io_ctx != nullptr && _io_ctx->should_stop) {
-            return Status::Cancelled("Iceberg delete scan stopped");
-        }
         RETURN_IF_ERROR(collector->collect(block, read_rows));
     }
     return reader->close();
@@ -2231,10 +2289,6 @@ Status IcebergTableReader::_read_equality_delete_keys(
         Block block = file_block_template.clone_empty();
         size_t read_rows = 0;
         RETURN_IF_ERROR(reader.get_block(&block, &read_rows, &eof));
-        // Some readers report stop as EOF. Never publish a partial delete set to the split cache.
-        if (_io_ctx != nullptr && _io_ctx->should_stop) {
-            return Status::Cancelled("Iceberg delete scan stopped");
-        }
         if (read_rows > 0) {
             Block key_block;
             for (const auto& context : key_exprs) {

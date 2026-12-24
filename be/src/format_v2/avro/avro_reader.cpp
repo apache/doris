@@ -1244,7 +1244,7 @@ Status AvroReader::init(RuntimeState* state) {
                     Impl::checkpoint_callback(_impl.get(), datum, before);
                 },
                 &Impl::reserve_workspace, _profile, _impl->iceberg_compatible,
-                _impl->hive_compatible, state);
+                _impl->hive_compatible);
         if (_impl->hive_compatible) {
             RETURN_IF_ERROR(init_hive_temporal_policy(*_impl->reader, *_system_properties,
                                                       &_impl->temporal));

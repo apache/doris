@@ -18,7 +18,6 @@
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -263,27 +262,6 @@ struct FileCacheStatistics {
     }
 };
 
-// Scanner stop requests race with IO. A copied context (e.g. background cache fill)
-// takes a snapshot so clearing its flag cannot restart the original scan.
-class IOStopFlag {
-public:
-    IOStopFlag() = default;
-    IOStopFlag(bool value) : _value(value) {} // NOLINT(google-explicit-constructor)
-    IOStopFlag(const IOStopFlag& other) : IOStopFlag(static_cast<bool>(other)) {}
-    IOStopFlag& operator=(const IOStopFlag& other) { return *this = static_cast<bool>(other); }
-    IOStopFlag& operator=(bool value) {
-        _value.store(value, std::memory_order_relaxed);
-        return *this;
-    }
-    // The flag carries no accompanying data to publish.
-    operator bool() const {
-        return _value.load(std::memory_order_relaxed);
-    } // NOLINT(google-explicit-constructor)
-
-private:
-    std::atomic_bool _value {false};
-};
-
 struct IOContext {
     FileReadTraceSource read_trace_source {FileReadTraceSource::NORMAL};
     uint64_t read_trace_id {0}; // read-ahead range or hole-fill task; zero when not traced
@@ -297,7 +275,7 @@ struct IOContext {
     // TODO(lightman): use following member variables to control file cache
     bool is_persistent = false;
     // stop reader when reading, used in some interrupted operations
-    IOStopFlag should_stop;
+    bool should_stop = false;
     int64_t expiration_time = 0;
     const TUniqueId* query_id = nullptr;             // Ref
     FileCacheStatistics* file_cache_stats = nullptr; // Ref

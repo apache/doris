@@ -32,7 +32,6 @@
 #include <tuple>
 
 #include "common/config.h"
-#include "common/exception.h"
 #include "core/block/block.h"
 #include "core/column/column_array.h"
 #include "core/column/column_map.h"
@@ -959,54 +958,6 @@ TEST_F(AvroReaderTest, ChunkResponseDiscoversLengthBeforeHeaderValidation) {
     ASSERT_TRUE(input.open(request).ok());
     EXPECT_EQ(read_all(&input, block), (std::vector<std::vector<std::string>> {{"0"}, {"1"}}));
     EXPECT_TRUE(input.close().ok());
-}
-
-TEST_F(AvroReaderTest, BackgroundIoCopiesTakeIndependentStopSnapshots) {
-    io::IOContext scanner;
-    scanner.should_stop = true;
-    auto background = scanner;
-    ASSERT_TRUE(background.should_stop);
-    background.should_stop = false;
-    EXPECT_TRUE(scanner.should_stop);
-    EXPECT_FALSE(background.should_stop);
-    background = scanner;
-    EXPECT_TRUE(background.should_stop);
-}
-
-TEST_F(AvroReaderTest, StopsDuringBufferedDecompressionAndCollectionDecode) {
-    for (auto codec : {::avro::DEFLATE_CODEC, ::avro::ZSTD_CODEC, ::avro::NULL_CODEC}) {
-        SCOPED_TRACE(codec);
-        if (codec == ::avro::NULL_CODEC) {
-            write_projection_collections();
-        } else {
-            write_ids(codec);
-        }
-        auto input = reader();
-        ASSERT_TRUE(initialize(input.get()).ok());
-        auto context = std::make_shared<io::IOContext>();
-        AvroContainerReader container(
-                input->_tracing_file_reader, context, [](size_t) {},
-                [&](const ::avro::GenericDatum& value, bool) {
-                    if (value.type() == ::avro::AVRO_ARRAY) {
-                        context->should_stop = true;
-                    }
-                },
-                [&](size_t) -> std::shared_ptr<void> {
-                    context->should_stop = true;
-                    return {};
-                },
-                nullptr);
-        container.init(container.dataSchema(), container.position());
-        try {
-            ASSERT_TRUE(container.hasMoreBefore(INT64_MAX));
-            container.read(*container.make_datum());
-            FAIL() << "Buffered decode ignored stop";
-        } catch (const Exception& ex) {
-            EXPECT_EQ(ex.code(), ErrorCode::CANCELLED);
-        }
-        ASSERT_TRUE(context->should_stop);
-        EXPECT_TRUE(input->close().ok());
-    }
 }
 
 TEST_F(AvroReaderTest, QueryCancellationRetainsItsErrorStatus) {

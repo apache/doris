@@ -51,6 +51,7 @@ struct LoadProjection {
     size_t index = 0;
     DataTypePtr type;
     std::vector<LoadProjection> children;
+    bool normalize_map = false;
 
     ColumnPtr apply(const ColumnPtr& input) const {
         if (!type) {
@@ -78,7 +79,9 @@ struct LoadProjection {
             auto projected =
                     ColumnMap::create(map.get_keys_ptr(), children[0].apply(map.get_values_ptr()),
                                       map.get_offsets_ptr());
-            THROW_IF_ERROR(projected->deduplicate_keys());
+            if (normalize_map) {
+                THROW_IF_ERROR(projected->deduplicate_keys());
+            }
             return projected;
         }
         default: {
@@ -142,11 +145,15 @@ bool plan_load_shape(const DataTypePtr& from, const DataTypePtr& to, LoadProject
             !plan_load_shape(a.get_value_type(), b.get_value_type(), value)) {
             return false;
         }
-        // An identity cast also bypasses the recursive text cast. Keep every path to a
-        // MAP so the typed view can apply last-key-wins without changing a raw alias.
-        plan.type =
+        // A non-identity MAP cast already deduplicates keys. Only normalize here when
+        // the projected type bypasses that cast, including after field reordering.
+        auto projected =
                 value.type ? std::make_shared<DataTypeMap>(a.get_key_type(), value.type) : source;
-        plan.children.push_back(std::move(value));
+        plan.normalize_map = projected->equals(*target);
+        if (plan.normalize_map || value.type) {
+            plan.type = std::move(projected);
+            plan.children.push_back(std::move(value));
+        }
         break;
     }
     case TYPE_STRUCT:

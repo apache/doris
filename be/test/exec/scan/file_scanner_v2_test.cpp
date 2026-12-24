@@ -1124,6 +1124,35 @@ TEST_F(AvroLoadSourceTest, ReorderedStructRetainsBytesAndIndependentAliases) {
               R"({"blob":0xAB00, "n":42})");
 }
 
+TEST_F(AvroLoadSourceTest, WidenedMapKeepsLastValueWithoutChangingRawAlias) {
+    const auto path = (temp.path() / "widen_map.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"map","values":"int"}},
+                {"name":"payload","type":"string"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& entries =
+                datum.value<::avro::GenericRecord>().fieldAt(0).value<::avro::GenericMap>().value();
+        entries.emplace_back("k", ::avro::GenericDatum(int32_t {1}));
+        entries.emplace_back("k", ::avro::GenericDatum(int32_t {2}));
+        writer.write(datum);
+        writer.close();
+    }
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    const auto map = make_nullable(
+            std::make_shared<DataTypeMap>(text, make_nullable(std::make_shared<DataTypeInt64>())));
+    Block output;
+    const auto status =
+            read_load_destinations(path, {map, text}, {.raw_source_position = 1}, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    const auto entries = (*output.get_by_position(0).column)[0].get<TYPE_MAP>();
+    ASSERT_EQ(entries[1].get<TYPE_ARRAY>().size(), 1);
+    EXPECT_EQ(entries[1].get<TYPE_ARRAY>()[0].get<TYPE_BIGINT>(), 2);
+    EXPECT_EQ(output.get_by_position(1).column->get_data_at(0).to_string(), R"({"k":1, "k":2})");
+}
+
 TEST_F(AvroLoadSourceTest, ReorderedStructKeepsLastMapValueWithoutChangingRawAlias) {
     const auto path = (temp.path() / "reorder_map.avro").string();
     const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",

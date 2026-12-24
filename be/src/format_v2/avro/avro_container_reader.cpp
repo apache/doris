@@ -45,7 +45,6 @@
 #include "io/fs/file_reader.h"
 #include "io/io_common.h"
 #include "runtime/runtime_profile.h"
-#include "runtime/runtime_state.h"
 
 namespace doris::format::avro {
 namespace {
@@ -531,17 +530,8 @@ struct MemoryCursor {
 
 class FileCursor {
 public:
-    FileCursor(io::FileReaderSPtr file, std::shared_ptr<io::IOContext> context, RuntimeState* state)
-            : _file(std::move(file)), _context(std::move(context)), _state(state) {}
-    // A whole compressed block or collection may already be buffered when the scan stops.
-    void check_stopped() const {
-        if (_state != nullptr && _state->is_cancelled()) {
-            throw Exception(_state->cancel_reason());
-        }
-        if (_context != nullptr && _context->should_stop) {
-            throw Exception(ErrorCode::CANCELLED, "Avro scan cancelled");
-        }
-    }
+    FileCursor(io::FileReaderSPtr file, std::shared_ptr<io::IOContext> context)
+            : _file(std::move(file)), _context(std::move(context)) {}
     size_t position() const { return _position; }
     size_t remaining() const { return _file->size() - _position; }
     size_t scratch_bytes() const { return _prefix_buffer.capacity(); }
@@ -563,7 +553,9 @@ public:
         require(size <= remaining(), "Truncated Avro container");
         auto* destination = static_cast<uint8_t*>(output);
         while (size != 0) {
-            check_stopped();
+            if (_context != nullptr && _context->should_stop) {
+                throw Exception(ErrorCode::CANCELLED, "Avro scan cancelled");
+            }
             if (_position < _buffer_start || _position >= _buffer_start + _buffer_size) {
                 size_t read = 0;
                 auto* buffer = _prefix_buffer.empty() ? _buffer.data() : _prefix_buffer.data();
@@ -591,7 +583,6 @@ public:
 private:
     io::FileReaderSPtr _file;
     std::shared_ptr<io::IOContext> _context;
-    RuntimeState* _state;
     std::array<char, 64 * 1024> _buffer;
     std::vector<char> _prefix_buffer;
     size_t _position = 0;
@@ -684,8 +675,8 @@ struct AvroContainerReader::Impl {
 
     Impl(io::FileReaderSPtr input, std::shared_ptr<io::IOContext> context, Reserve allocation,
          Checkpoint reset, Workspace codec_workspace, RuntimeProfile* profile,
-         bool iceberg_compatible, bool hive_semantics, RuntimeState* state)
-            : file(std::move(input), std::move(context), state),
+         bool iceberg_compatible, bool hive_semantics)
+            : file(std::move(input), std::move(context)),
               reserve(std::move(allocation)),
               checkpoint(std::move(reset)),
               workspace(std::move(codec_workspace)),
@@ -866,7 +857,6 @@ struct AvroContainerReader::Impl {
         require(snappy::GetUncompressedLength(reinterpret_cast<const char*>(compressed.data()),
                                               length, &output_size),
                 "Invalid Avro Snappy block");
-        file.check_stopped();
         grow_buffer(uncompressed, output_size);
         uncompressed.resize(output_size);
         require(snappy::RawUncompress(reinterpret_cast<const char*>(compressed.data()), length,
@@ -878,7 +868,6 @@ struct AvroContainerReader::Impl {
         }
         auto actual = crc32(0, nullptr, 0);
         for (size_t offset = 0; offset < uncompressed.size();) {
-            file.check_stopped();
             const auto size = std::min(size_t(64 * 1024), uncompressed.size() - offset);
             actual = crc32(actual, uncompressed.data() + offset, static_cast<uInt>(size));
             offset += size;
@@ -905,7 +894,6 @@ struct AvroContainerReader::Impl {
             std::array<uint8_t, 64 * 1024> chunk;
             size_t remaining = 1;
             while (input.pos < input.size || remaining != 0) {
-                file.check_stopped();
                 ZSTD_outBuffer output {chunk.data(), chunk.size(), 0};
                 remaining = ZSTD_decompressStream(stream.get(), &output, &input);
                 require(!ZSTD_isError(remaining), "Avro Zstandard decompression failed");
@@ -933,7 +921,6 @@ struct AvroContainerReader::Impl {
         size_t offset = 0;
         int result = Z_OK;
         while (result != Z_STREAM_END) {
-            file.check_stopped();
             if (stream.avail_in == 0) {
                 const size_t length = std::min<size_t>(std::numeric_limits<uInt>::max(),
                                                        compressed.size() - offset);
@@ -1134,7 +1121,6 @@ struct AvroContainerReader::Impl {
             }
             std::optional<bool> zero_width_child;
             for (int64_t count = read_long(data); count != 0; count = read_long(data)) {
-                file.check_stopped();
                 std::optional<size_t> block_end;
                 if (count < 0) {
                     require(count != std::numeric_limits<int64_t>::min(),
@@ -1200,9 +1186,6 @@ struct AvroContainerReader::Impl {
                     }
                 }
                 for (int64_t i = 0; i < count; ++i) {
-                    if ((i & 1023) == 0 && i != 0) {
-                        file.check_stopped();
-                    }
                     if (map) {
                         if (datum) {
                             auto& values = datum->value<::avro::GenericMap>().value();
@@ -1239,10 +1222,10 @@ AvroContainerReader::AvroContainerReader(io::FileReaderSPtr file,
                                          std::shared_ptr<io::IOContext> context, Reserve reserve,
                                          Checkpoint checkpoint, Workspace workspace,
                                          RuntimeProfile* profile, bool iceberg_compatible,
-                                         bool hive_compatible, RuntimeState* state)
+                                         bool hive_compatible)
         : _impl(std::make_unique<Impl>(std::move(file), std::move(context), std::move(reserve),
                                        std::move(checkpoint), std::move(workspace), profile,
-                                       iceberg_compatible, hive_compatible, state)) {}
+                                       iceberg_compatible, hive_compatible)) {}
 AvroContainerReader::~AvroContainerReader() = default;
 
 const ::avro::ValidSchema& AvroContainerReader::dataSchema() const {

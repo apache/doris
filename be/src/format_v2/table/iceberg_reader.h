@@ -239,6 +239,7 @@ private:
             EqualityDeleteColumnPath* data_path, bool* complete_path) const;
     Status _find_equality_delete_table_field(const EqualityDeleteKey& key,
                                              format::ColumnDefinition* table_field) const;
+    Status _ensure_physical_count_column(format::FileScanRequest* request);
     void _append_equality_delete_row_count_carrier(format::FileScanRequest* request);
     std::string _delete_file_cache_key(const char* prefix, const std::string& path) const;
 

@@ -262,6 +262,9 @@ struct ColumnDefinition {
     std::optional<bool> decoded_nullable = std::nullopt;
     // Distinguish an empty predicate projection from the absence of predicate metadata.
     bool has_predicate_access_paths = false;
+    // A reader can expose a logical leaf in get_schema() even when it cannot decode it.
+    // Exclude its ancestors from optional full-column reads without blocking partial projections.
+    bool has_unsupported_leaf = false;
     DataTypePtr type;
     // Semantic nested children for this schema node.
     //
