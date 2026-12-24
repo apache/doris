@@ -113,7 +113,7 @@ bool ChangelogMinDeltaBlockIterator::_group_values_unchanged(ChangelogOp first_o
             _projected_compare_modes[i] != changelog::ProjectedMinDeltaCompareMode::DEFAULT) {
             if (!changelog::projected_min_delta_special_equal(
                         *before_column, *_group_columns[after_col_idx], last_row,
-                        _projected_compare_modes[i])) {
+                        _projected_compare_modes[i], _read_schema->data_type(after_col_idx))) {
                 return false;
             }
             continue;

@@ -260,42 +260,64 @@ TEST(ChangelogBlockIteratorUnitTest, MinDeltaAllSkippedReturnsEmptyEof) {
 // (empty value pairs) while conservatively retaining DELETE -> APPEND.
 TEST(ChangelogBlockIteratorUnitTest, MinDeltaProjectedKeyOnlySkipsUpdateAndKeepsDeleteInsert) {
     auto tablet_schema = make_changelog_schema();
-    auto read_schema = make_changelog_read_schema(*tablet_schema, {});
+    auto full_read_schema = make_changelog_read_schema(*tablet_schema);
+
+    // Build a genuinely key-only read schema containing only (k, TSO, LSN, OP), with no value
+    // or BEFORE columns projected.
+    std::vector<TabletColumnPtr> key_only_cols = {
+            tablet_schema->columns()[0],
+            tablet_schema->columns()[3],
+            tablet_schema->columns()[4],
+            tablet_schema->columns()[5],
+    };
+    auto key_only_read_schema = std::make_shared<ReadSchema>(key_only_cols);
+    ASSERT_TRUE(key_only_read_schema
+                        ->init_from_tablet_schema(*tablet_schema,
+                                                  /*merge_by_seq_map=*/false)
+                        .ok());
+    ASSERT_TRUE(key_only_read_schema->init_changelog_column_mappings(*tablet_schema, {}).ok());
+    ASSERT_TRUE(key_only_read_schema->changelog_value_pairs_complete());
+    ASSERT_TRUE(key_only_read_schema->changelog_value_column_pairs().empty());
 
     const auto A = static_cast<int64_t>(ChangelogOp::APPEND);
     const auto U = static_cast<int64_t>(ChangelogOp::UPDATE);
     const auto D = static_cast<int64_t>(ChangelogOp::DELETE);
-    const std::vector<std::vector<Row>> batches = {
-            {{1, 10, 10, 1, 1, U}, {2, kNull, 20, 2, 2, D}, {2, 20, kNull, 3, 3, A}},
-    };
 
-    // Full MIN_DELTA (projected_min_delta=false): emits both key=1 and key=2.
+    // Full MIN_DELTA (projected_min_delta=false) with non-key value change 10 -> 11: emits both
+    // key=1 UPDATE and key=2 DELETE+APPEND (4 rows total).
     {
-        auto input = std::make_unique<FakeBlockInput>(read_schema, batches);
-        ChangelogMinDeltaBlockIterator iter(std::move(input), BlockBatchLimit(16), read_schema,
+        const std::vector<std::vector<Row>> full_batches = {
+                {{1, 11, 10, 1, 1, U}, {2, kNull, 20, 2, 2, D}, {2, 20, kNull, 3, 3, A}},
+        };
+        auto input = std::make_unique<FakeBlockInput>(full_read_schema, full_batches);
+        ChangelogMinDeltaBlockIterator iter(std::move(input), BlockBatchLimit(16), full_read_schema,
                                             /*projected_min_delta=*/false);
-        Block block = read_schema->create_read_block();
+        Block block = full_read_schema->create_read_block();
         bool eof = false;
         ASSERT_TRUE(iter.next_block(&block, &eof).ok());
         EXPECT_FALSE(eof);
         EXPECT_EQ(block.rows(), 4U);
     }
 
-    // Projected MIN_DELTA (projected_min_delta=true): skips key=1 UPDATE, keeps key=2 DELETE+APPEND.
+    // Projected MIN_DELTA (projected_min_delta=true) on the key-only schema: skips key=1 UPDATE,
+    // keeps key=2 DELETE+APPEND (2 rows total).
     {
-        auto input = std::make_unique<FakeBlockInput>(read_schema, batches);
-        ChangelogMinDeltaBlockIterator iter(std::move(input), BlockBatchLimit(16), read_schema,
-                                            /*projected_min_delta=*/true);
-        Block block = read_schema->create_read_block();
+        const std::vector<std::vector<Row>> key_only_batches = {
+                {{1, 1, 1, U}, {2, 2, 2, D}, {2, 3, 3, A}},
+        };
+        auto input = std::make_unique<FakeBlockInput>(key_only_read_schema, key_only_batches);
+        ChangelogMinDeltaBlockIterator iter(std::move(input), BlockBatchLimit(16),
+                                            key_only_read_schema, /*projected_min_delta=*/true);
+        Block block = key_only_read_schema->create_read_block();
         bool eof = false;
         ASSERT_TRUE(iter.next_block(&block, &eof).ok());
         EXPECT_FALSE(eof);
         auto out = rows_of(block);
         ASSERT_EQ(out.size(), 2U);
         EXPECT_EQ(out[0][0], 2);
-        EXPECT_EQ(out[0][5], static_cast<int64_t>(changelog::StreamChangeOp::UPDATE_BEFORE));
+        EXPECT_EQ(out[0][3], static_cast<int64_t>(changelog::StreamChangeOp::UPDATE_BEFORE));
         EXPECT_EQ(out[1][0], 2);
-        EXPECT_EQ(out[1][5], static_cast<int64_t>(changelog::StreamChangeOp::UPDATE_AFTER));
+        EXPECT_EQ(out[1][3], static_cast<int64_t>(changelog::StreamChangeOp::UPDATE_AFTER));
     }
 }
 

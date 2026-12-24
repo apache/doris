@@ -138,7 +138,8 @@ bool BlockReader::_min_delta_values_equal(ChangelogOp first_op, size_t last_row)
                     changelog::ProjectedMinDeltaCompareMode::DEFAULT) {
             if (!changelog::projected_min_delta_special_equal(
                         *_stored_data_columns[before_idx], *_stored_data_columns[after_idx],
-                        last_row, _projected_min_delta_compare_modes[i])) {
+                        last_row, _projected_min_delta_compare_modes[i],
+                        _read_schema->data_type(after_idx))) {
                 return false;
             }
             continue;

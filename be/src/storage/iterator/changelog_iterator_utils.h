@@ -58,6 +58,7 @@ enum class ProjectedMinDeltaCompareMode : uint8_t {
     DEFAULT,
     BITWISE_FLOAT,
     BITWISE_DOUBLE,
+    BITWISE_COMPLEX,
     CONSERVATIVE,
 };
 
@@ -65,7 +66,8 @@ std::vector<ProjectedMinDeltaCompareMode> resolve_projected_min_delta_compare_mo
         const ReadSchema& read_schema);
 
 bool projected_min_delta_special_equal(const IColumn& before_col, const IColumn& after_col,
-                                       size_t after_row, ProjectedMinDeltaCompareMode mode);
+                                       size_t after_row, ProjectedMinDeltaCompareMode mode,
+                                       const DataTypePtr& data_type);
 
 // Steps over a BlockIterator, reading its first Block lazily on first use and caching the
 // adaptive output row limit once per input Block.

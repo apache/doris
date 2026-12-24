@@ -28,6 +28,7 @@ import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.rules.Rule;
@@ -42,6 +43,23 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DictGet;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DictGetMany;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FromMicrosecond;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FromMillisecond;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FromSecond;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FromUnixtime;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.HourFromUnixtime;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MicroSecondTimestamp;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MicrosecondFromUnixtime;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MilliSecondTimestamp;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MinuteFromUnixtime;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.SecondFromUnixtime;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.SecondTimestamp;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ToIso8601;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.UnixTimestamp;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
@@ -54,6 +72,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.tso.TSOTimestamp;
 
@@ -62,6 +81,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -192,7 +212,7 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
         // still refresh the volatile output.
         if (isIncremental && streamScanType == BaseTableStream.StreamScanType.MIN_DELTA
                 && cascadesContext.getStatementContext().isIvmMTMVRewrite()
-                && !isNondeterministicIvmRefresh(cascadesContext)) {
+                && !shouldKeepFullMinDelta(cascadesContext)) {
             scanParams.put(OlapScanNode.OLAP_PROJECTED_MIN_DELTA, "true");
         }
         LogicalOlapScan newScan = new LogicalOlapScan(cascadesContext.getStatementContext().getNextRelationId(),
@@ -524,18 +544,67 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                 children);
     }
 
-    private boolean isNondeterministicIvmRefresh(CascadesContext cascadesContext) {
+    private boolean shouldKeepFullMinDelta(CascadesContext cascadesContext) {
         if (cascadesContext.getStatementContext().hasNondeterministic()) {
             return true;
         }
-        return cascadesContext.getStatementContext().getIvmRewriteContext()
+        boolean keepByMtmvProps = cascadesContext.getStatementContext().getIvmRewriteContext()
                 .map(ctx -> ctx.getMtmv() != null
                         && ((ctx.getMtmv().getMvProperties() != null
                                 && Boolean.parseBoolean(ctx.getMtmv().getMvProperties().get(
-                                        org.apache.doris.common.util.PropertyAnalyzer
-                                                .PROPERTIES_ENABLE_NONDETERMINISTIC_FUNCTION)))
-                                || !org.apache.commons.collections4.CollectionUtils.isEmpty(
-                                        ctx.getMtmv().getExcludedTriggerTables())))
+                                        PropertyAnalyzer.PROPERTIES_ENABLE_NONDETERMINISTIC_FUNCTION)))
+                                || !CollectionUtils.isEmpty(ctx.getMtmv().getExcludedTriggerTables())))
                 .orElse(false);
+        if (keepByMtmvProps) {
+            return true;
+        }
+        Plan plan = cascadesContext.getRewritePlan();
+        if (plan == null) {
+            return false;
+        }
+        boolean[] keepFull = {false};
+        plan.foreach(node -> {
+            if (keepFull[0]) {
+                return;
+            }
+            for (Expression expr : node.getExpressions()) {
+                if (expr.anyMatch(NormalizeOlapTableStreamScan::expressionRequiresFullMinDelta)) {
+                    keepFull[0] = true;
+                    return;
+                }
+            }
+        });
+        return keepFull[0];
+    }
+
+    private static boolean expressionRequiresFullMinDelta(Object obj) {
+        if (!(obj instanceof Expression)) {
+            return false;
+        }
+        Expression expr = (Expression) obj;
+        // Dictionary lookups depend on external dictionary versions outside the fact table's columns.
+        if (expr instanceof DictGet || expr instanceof DictGetMany) {
+            return true;
+        }
+        // Execution-timezone-dependent expressions can change output when global timezone changes
+        // between baseline and incremental refreshes even if projected columns are unchanged.
+        if (expr instanceof FromUnixtime || expr instanceof UnixTimestamp
+                || expr instanceof FromSecond || expr instanceof FromMillisecond
+                || expr instanceof FromMicrosecond || expr instanceof HourFromUnixtime
+                || expr instanceof MinuteFromUnixtime || expr instanceof SecondFromUnixtime
+                || expr instanceof MicrosecondFromUnixtime || expr instanceof SecondTimestamp
+                || expr instanceof MilliSecondTimestamp || expr instanceof MicroSecondTimestamp
+                || expr instanceof ToIso8601 || expr.getDataType() instanceof TimeStampTzType) {
+            return true;
+        }
+        // Bitwise float comparison in projected MIN_DELTA can emit signed-zero flips (+0.0 -> -0.0)
+        // that full MIN_DELTA suppresses; for floating-point SUM/AVG, re-emitting an unchanged +Inf
+        // in another column produces (-Inf + +Inf = NaN).
+        if ((expr instanceof Sum || expr instanceof Avg)
+                && !expr.children().isEmpty()
+                && expr.child(0).getDataType().isFloatLikeType()) {
+            return true;
+        }
+        return false;
     }
 }
