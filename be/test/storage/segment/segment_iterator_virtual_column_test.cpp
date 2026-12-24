@@ -411,7 +411,7 @@ TEST(SegmentIteratorVirtualColumnTest, ShareAcrossConjunctsAndOutputOnlyWithinOn
     }
 }
 
-TEST(SegmentIteratorVirtualColumnTest, ReevaluateWhenFilterOrLimitChangesRows) {
+TEST(SegmentIteratorVirtualColumnTest, ReuseFilteredFullColumnUnlessLimitTruncatesOutput) {
     auto schema = make_tablet_schema();
     auto segment = std::make_shared<Segment>(0, RowsetId(), schema, InvertedIndexFileInfo());
     auto read_schema = std::make_shared<::doris::ReadSchema>(schema->columns());
@@ -422,8 +422,7 @@ TEST(SegmentIteratorVirtualColumnTest, ReevaluateWhenFilterOrLimitChangesRows) {
         options.read_limit = use_limit ? 1 : 0;
         SegmentIterator iter(segment, read_schema, options);
         // Two rows suffice. Either the predicate removes row 1 or the limit does.
-        // Both predicates may use the same result. The projection must compute
-        // its own result because a one-row batch can select a different algorithm.
+        // Only the predicate mask is available when preparing the cached column.
         auto expr = std::make_shared<CountingVirtualColumn>();
         expr->keep_all = use_limit;
         auto ref = make_counting_virtual_ref(expr);
@@ -438,7 +437,7 @@ TEST(SegmentIteratorVirtualColumnTest, ReevaluateWhenFilterOrLimitChangesRows) {
         ASSERT_TRUE(iter._apply_read_limit_to_selected_rows(&block, iter._selected_size).ok());
         ASSERT_EQ(iter._selected_size, 1);
         ASSERT_TRUE(iter._materialization_of_virtual_column(&block).ok());
-        EXPECT_EQ(expr->calls, 2);
+        EXPECT_EQ(expr->calls, use_limit ? 2 : 1);
         ASSERT_EQ(block.rows(), 1);
         EXPECT_TRUE(block.get_by_position(0).column->get_bool(0));
     }
@@ -529,16 +528,53 @@ TEST(SegmentIteratorVirtualColumnTest, SubsetHandoffRequiresExactSurvivors) {
             ASSERT_TRUE(ctx->root()->execute_column(ctx.get(), &block, &selector, 2, result).ok());
         }
         EXPECT_FALSE(cache.lookup(0, nullptr, 4, result));
-        // The full entry must not hide a subset with exactly the surviving rows.
-        cache.store(0, nullptr, ColumnUInt8::create(4, 0));
+        // A full entry must not hide a subset with exactly the surviving rows.
+        if (match) {
+            cache.store(0, nullptr, ColumnUInt8::create(4, 0));
+        }
         IColumn::Filter filter {static_cast<uint8_t>(match), static_cast<uint8_t>(!match), 0, 1};
-        cache.retain_matching_columns(filter, 2);
+        cache.prepare_output_columns(filter, 2);
         EXPECT_EQ(block.rows(), 0);
         cache.publish_columns(block);
         ASSERT_EQ(block.rows(), match ? 2 : 0);
     }
     EXPECT_TRUE(block.get_by_position(0).column->get_bool(0));
     EXPECT_FALSE(block.get_by_position(0).column->get_bool(1));
+}
+
+TEST(SegmentIteratorVirtualColumnTest, CompactFullResultInOrderWithoutMutatingOtherReaders) {
+    for (bool shared : {false, true}) {
+        SCOPED_TRACE(shared);
+        Block block;
+        block.insert({ColumnNothing::create(0), std::make_shared<DataTypeInt64>(), "v"});
+        VirtualColumnCache cache(&block, 4);
+        auto values = ColumnInt64::create();
+        for (int value : {10, 20, 30, 40}) {
+            values->insert_value(value);
+        }
+        ColumnPtr full = std::move(values);
+        const auto address = reinterpret_cast<uintptr_t>(full.get());
+        cache.store(0, nullptr, full);
+        if (!shared) {
+            full.reset();
+        }
+        Selector other = {3, 1};
+        cache.store(0, &other, ColumnInt64::create(2, 0));
+        cache.prepare_output_columns({0, 1, 0, 1}, 2);
+        ASSERT_EQ(block.rows(), 0);
+        cache.publish_columns(block);
+        const auto& result = block.get_by_position(0).column;
+        ASSERT_EQ(result->size(), 2);
+        EXPECT_EQ(result->get_int(0), 20);
+        EXPECT_EQ(result->get_int(1), 40);
+        if (shared) {
+            ASSERT_EQ(full->size(), 4);
+            EXPECT_EQ(full->get_int(0), 10);
+            EXPECT_EQ(full->get_int(2), 30);
+        } else {
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(result.get()), address);
+        }
+    }
 }
 
 TEST(SegmentIteratorVirtualColumnTest, ReleaseSharedNullMapBeforeFilteringStrings) {
@@ -591,14 +627,21 @@ TEST(SegmentIteratorVirtualColumnTest, ReleaseSharedNullMapBeforeFilteringString
         ASSERT_EQ(iter._selected_size, 1);
         EXPECT_EQ(ascii->calls, 1);
 
-        // The two-row result cannot serve the single survivor. Both the
-        // ordinary and the dependent slot must release it before compaction.
+        // Compact the ASCII result or release it for a dependent slot before filtering s.
         const auto& input = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
         const auto& data = assert_cast<const ColumnString&>(input.get_nested_column());
         ASSERT_EQ(input.size(), 1);
         EXPECT_FALSE(input.is_null_at(0));
         EXPECT_EQ(data.get_data_at(0).to_string(), "a");
         EXPECT_EQ(reinterpret_cast<uintptr_t>(data.get_chars().data()), address);
+        if (!nested) {
+            ASSERT_TRUE(iter._materialization_of_virtual_column(&block).ok());
+            EXPECT_EQ(ascii->calls, 1);
+            const auto& code = block.get_by_position(0).column;
+            ASSERT_EQ(code->size(), 1);
+            EXPECT_FALSE(code->is_null_at(0));
+            EXPECT_EQ(assert_cast<const ColumnNullable&>(*code).get_nested_column().get_int(0), 97);
+        }
     }
 }
 
@@ -790,11 +833,10 @@ TEST(SegmentIteratorVirtualColumnTest, KeepConstantsCompactUntilFinalRowCount) {
             ASSERT_TRUE(is_column_const(*result));
             ASSERT_EQ(result->size(), subset ? 2 : 3);
         }
-        // Both forms match the output rows here. Exercise the constant
-        // representation independently of the iterator's read-limit guard.
-        IColumn::Filter filter {1, static_cast<uint8_t>(!subset), 1};
-        iter._selected_size = subset ? 2 : 3;
-        cache.retain_matching_columns(filter, iter._selected_size);
+        // Compact the full constant or transfer the matching subset without expansion.
+        IColumn::Filter filter {1, 0, 1};
+        iter._selected_size = 2;
+        cache.prepare_output_columns(filter, iter._selected_size);
         cache.publish_columns(block);
         const auto& column = block.get_by_position(0).column;
         ASSERT_TRUE(is_column_const(*column));

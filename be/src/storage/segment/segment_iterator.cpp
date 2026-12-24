@@ -3576,15 +3576,14 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
     selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
     if (cache) {
-        // Release unused results before filtering the input columns. Even a small
-        // result can share a NULL map and force a copy of a large string column.
+        // Compact results and release shared buffers before filtering the input columns.
         // Nested slots require projection order. A read limit can still remove
         // rows from either end of the batch. Neither case can use these results.
         if (selected_size == 0 || _has_nested_virtual_columns ||
             (_opts.read_limit != 0 && _rows_returned + selected_size > _opts.read_limit)) {
             cache.reset();
         } else {
-            cache->retain_matching_columns(filter, selected_size);
+            RETURN_IF_CATCH_EXCEPTION(cache->prepare_output_columns(filter, selected_size));
         }
     }
     RETURN_IF_CATCH_EXCEPTION(

@@ -56,9 +56,9 @@ namespace {
 //   trim(lower(name)) can share the conversion. In trim(my_udf(name)), the UDF makes
 //   the entire definition ineligible even though trim itself passes.
 //
-// Reuse requires the same rows in the same order. For example, IF can
-// return a constant after filtering. This can change argument validation
-// in its parent function. A full result cannot replace that evaluation.
+// Within predicates, reuse requires the same rows in the same order. A branch
+// may need a constant argument that a gathered vector cannot supply. Once all
+// predicates finish, the scan can filter a full result for the output slot.
 bool supports_virtual_column_reuse(const VExpr& expr) {
     if (expr.is_virtual_slot_ref()) {
         return assert_cast<const VirtualSlotRef&>(expr).can_reuse_column();

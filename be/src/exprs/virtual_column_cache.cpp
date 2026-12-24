@@ -96,7 +96,7 @@ void VirtualColumnCache::store(int cid, const IColumn::Selector* selector,
     _remaining_bytes -= bytes;
 }
 
-void VirtualColumnCache::retain_matching_columns(const IColumn::Filter& filter, size_t survivors) {
+void VirtualColumnCache::prepare_output_columns(const IColumn::Filter& filter, size_t survivors) {
     DCHECK_EQ(filter.size(), _rows);
     DCHECK_GT(survivors, 0);
     DorisVector<uint32_t> selected;
@@ -105,7 +105,7 @@ void VirtualColumnCache::retain_matching_columns(const IColumn::Filter& filter, 
             entry.subsets.clear();
             continue;
         }
-        entry.result.reset();
+        auto full = std::move(entry.result);
         for (auto& subset : entry.subsets) {
             if (subset.rows.size() != survivors) {
                 continue;
@@ -126,6 +126,17 @@ void VirtualColumnCache::retain_matching_columns(const IColumn::Filter& filter, 
             }
         }
         entry.subsets.clear();
+        if (!entry.result && full) {
+            // Filter before compacting the inputs. For example, ASCII(s) can share the
+            // NULL map of s. Copy the small result first so s can be filtered in place.
+            if (full->is_exclusive()) {
+                full->assert_mutable()->filter(filter);
+                entry.result = std::move(full);
+            } else {
+                entry.result = full->filter(filter, survivors);
+            }
+            DCHECK_EQ(entry.result->size(), survivors);
+        }
     }
 }
 

@@ -88,17 +88,12 @@ public:
     void store(int cid, const IColumn::Selector* selector, const ColumnPtr& result);
 
     // Call this once after the last predicate and before Block compaction.
-    // Do not call lookup() or store() again. Release unused results now.
-    // For example, ASCII(s) can share the NULL map of s. If the cache keeps
-    // that map, filtering s must copy the string buffer, even for one deletion.
-    //
-    // Keep a full result only if all input rows survived. Filtering the result
-    // can hide an error or change a value. For example, IF can return a constant
-    // pattern for the remaining rows and change how SPLIT_BY_REGEXP handles it.
-    //
-    // A subset must match the survivors in order. For filter [1, 0, 1],
-    // [0, 2] matches. [2, 0] and [0, 1] do not. Leave the placeholder on a miss.
-    void retain_matching_columns(const IColumn::Filter& filter, size_t survivors);
+    // Do not call lookup() or store() again. Prefer an already matching result.
+    // For filter [1, 0, 1], a selector [0, 2] matches. [2, 0] and [0, 1] do not.
+    // Otherwise compact the full result with the same mask as the input columns.
+    // This assumes that each row's value and validation are independent of the
+    // other rows in the batch. Leave the placeholder if neither result exists.
+    void prepare_output_columns(const IColumn::Filter& filter, size_t survivors);
 
     // After compaction, replace only the placeholders with a matching result.
     // Transfer constants without expansion. The scan expands them at materialization.
@@ -111,7 +106,7 @@ private:
         ColumnPtr column;
     };
     struct Entry {
-        // During filtering, this is the full result. After retain_matching_columns(),
+        // During filtering, this is the full result. After prepare_output_columns(),
         // it is the result for the surviving rows, or null if no result matched.
         ColumnPtr result;
         DorisVector<Subset> subsets;
