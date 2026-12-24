@@ -216,6 +216,82 @@ else:
         self.assertIn("fromJSON(needs.resolve-event.outputs.head_shas)", source)
 
 
+class ApprovalLabelRelayTest(unittest.TestCase):
+    script = step_script("approve-label.yml", '"Resolve the pull request of the triggering review run"')
+
+    def resolve(self, *, title="Review PRR_node on PR 42", linked=(), review=None,
+                branch_pages=(), commit_pulls=(), api_status=0):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "event").write_text(json.dumps({"workflow_run": {
+                "display_title": title, "head_branch": "topic", "head_sha": HEAD,
+                "pull_requests": [{"number": n, "base": {"repo": {"id": 123}}} for n in linked]}}))
+            (root / "review").write_text(json.dumps({"data": {"node": review}}))
+            (root / "branches").write_text("\n".join(json.dumps({"data": {"repository": {
+                "pullRequests": {"nodes": page}}}}) for page in branch_pages))
+            (root / "commits").write_text(json.dumps(commit_pulls))
+            (root / "output").touch()
+            gh = root / "gh"
+            gh.write_text("""#!/bin/sh
+case "$*" in
+  "api graphql -f id=PRR_node "*) cat "$RUNNER_TEMP/review" ;;
+  "api graphql --paginate "*) cat "$RUNNER_TEMP/branches" ;;
+  "api --paginate repos/apache/doris/commits/"*) cat "$RUNNER_TEMP/commits" ;;
+  *) exit 99 ;;
+esac
+exit "$API_STATUS"
+""")
+            gh.chmod(0o700)
+            env = {**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                   "RUNNER_TEMP": directory, "GITHUB_REPOSITORY": "apache/doris",
+                   "GITHUB_REPOSITORY_ID": "123", "GITHUB_EVENT_PATH": str(root / "event"),
+                   "GITHUB_OUTPUT": str(root / "output"), "API_STATUS": str(api_status)}
+            result = subprocess.run(["bash", "-e", "-c", self.script], env=env,
+                                    capture_output=True, text=True)
+            return result.returncode, (root / "output").read_text().strip()
+
+    def test_trigger_publishes_review_identity(self):
+        source = (WORKFLOWS / "approve-label-trigger.yml").read_text()
+        self.assertIn("run-name: Review ${{ github.event.review.node_id }} on PR ${{ github.event.pull_request.number }}", source)
+
+    def test_fork_review_and_stale_head(self):
+        pr = {"number": 42, "repository": {"nameWithOwner": "apache/doris"},
+              "headRefName": "topic", "headRefOid": HEAD}
+        # A comment may refer to a revision older than the run's head.
+        review = {"pullRequest": pr, "commit": {"oid": BEFORE}}
+        self.assertEqual(self.resolve(review=review), (0, "pr=42"))
+        pr["headRefOid"] = CURRENT
+        self.assertEqual(self.resolve(review=review, linked=[42]), (0, "pr=42"))
+        review["commit"]["oid"] = HEAD
+        self.assertEqual(self.resolve(review=review), (0, "pr=42"))
+
+    def test_unverified_review_cannot_select_a_pr(self):
+        pr = {"number": 42, "repository": {"nameWithOwner": "apache/doris"},
+              "headRefName": "topic", "headRefOid": HEAD}
+        for override in ({"number": 43}, {"repository": {"nameWithOwner": "fork/doris"}},
+                         {"headRefName": "other"}, {"headRefOid": CURRENT}):
+            with self.subTest(override=override):
+                code, output = self.resolve(review={"pullRequest": {**pr, **override}, "commit": {"oid": BEFORE}})
+                self.assertNotEqual(code, 0)
+                self.assertEqual(output, "")
+        for kwargs in ({"linked": [43]}, {"api_status": 1}):
+            code, output = self.resolve(review={"pullRequest": pr, "commit": {"oid": HEAD}}, **kwargs)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(output, "")
+
+    def test_legacy_branch_lookup_and_commit_association(self):
+        candidate = {"number": 42, "headRefOid": HEAD}
+        self.assertEqual(self.resolve(title="Old title", linked=[42]), (0, "pr=42"))
+        self.assertEqual(self.resolve(title="Old title", branch_pages=[[], [candidate]]), (0, "pr=42"))
+        old_pr = {"number": 42, "head": {"ref": "topic"}, "base": {"repo": {"id": 123}}}
+        self.assertEqual(self.resolve(title="Old title", branch_pages=[[]], commit_pulls=[old_pr]), (0, "pr=42"))
+        for kwargs in ({"branch_pages": [[candidate], [{**candidate, "number": 43}]]},
+                       {"linked": [42, 43]}, {"branch_pages": [[]]}):
+            code, output = self.resolve(title="Old title", **kwargs)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(output, "")
+
+
 class CodeStyleLargeFileTest(unittest.TestCase):
     def run_check(self, files, objects):
         script = step_script("code-style.yml", "Warn about large added files")

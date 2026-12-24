@@ -22,8 +22,8 @@
 #include <memory>
 #include <vector>
 
-#include "format_v2/file_reader.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/materialized_reader_util.h"
+#include "format_v2/native_table_reader.h"
 
 struct _bson_t;
 struct _mongoc_collection_t;
@@ -108,11 +108,12 @@ public:
     Status close() override;
 
 private:
+    FileBlockProjector::Plan _projection_plan;
     // Attribute native transport time to the common FileReader I/O hierarchy as well as Mongo timers.
     void _init_profile() override;
     // Append whole rows until the row/BSON-byte budget is reached, then evaluate localized filters.
     // SerDes roll back partial cells; this method also rolls back earlier columns in a failed row.
-    Status _read_block(Block* block, size_t* rows, bool* eof);
+    Status _read_rows(Block* block, size_t* rows, bool* eof);
     Status _open_stream();
     const TFileRangeDesc _range;
     const std::vector<SlotDescriptor*> _slots;
@@ -137,8 +138,8 @@ private:
     RuntimeProfile::Counter* _bytes_read = nullptr;
 };
 
-// TableReader integration retains generic split orchestration and final table-block materialization.
-class MongoReader final : public TableReader {
+// NativeTableReader integration retains generic split orchestration and final table-block materialization.
+class MongoReader final : public NativeTableReader {
 public:
     explicit MongoReader(MongoStreamFactory factory = {});
     Status prepare_split(const SplitReadOptions& options) override;

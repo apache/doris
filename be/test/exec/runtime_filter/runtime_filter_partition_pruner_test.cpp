@@ -44,7 +44,8 @@ namespace doris {
 
 class IdentityWrapperExpr final : public VExpr {
 public:
-    explicit IdentityWrapperExpr(DataTypePtr type) : VExpr(std::move(type), false) {}
+    explicit IdentityWrapperExpr(DataTypePtr type)
+            : VExpr(std::move(type), TExprNodeType::FUNCTION_CALL) {}
 
     const std::string& expr_name() const override { return _expr_name; }
 

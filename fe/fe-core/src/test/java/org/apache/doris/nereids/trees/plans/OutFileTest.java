@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.plans;
 
+import org.apache.doris.common.Config;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
@@ -37,6 +38,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
 import java.util.Map;
@@ -73,7 +75,7 @@ public class OutFileTest extends TestWithFeService implements PlanPatternMatchSu
 
     @Test
     public void testWriteOutFile() throws Exception {
-        String sql = "select * from T1 join T2 on T1.id = T2.id into outfile 'file://~/result.csv'\n"
+        String sql = "select * from T1 join T2 on T1.id = T2.id into outfile 'hdfs://nn/results/output_'\n"
                 + " format as csv\n"
                 + " properties (\n"
                 + "    \"column_separator\" = \",\",\n"
@@ -85,11 +87,31 @@ public class OutFileTest extends TestWithFeService implements PlanPatternMatchSu
                 .contains("FILE SINK"));
     }
 
-    @Test
-    public void testHdfsOutFileCarriesDefaultFs() throws Exception {
-        // The BE connects with the fs.defaultFS extracted from the outfile path; losing it makes
-        // the BE-side hdfs client fail with "Expected authority at index 7: hdfs://".
-        String sql = "select * from T1 into outfile 'hdfs://127.0.0.1:8020/tmp/outfile_test_'\n"
+    @ParameterizedTest
+    @ValueSource(strings = {"", " properties ('broker.name'='broker')"})
+    public void rejectsLocalOutfileWithLegacyOptionEnabled(String properties) {
+        boolean previous = Config.enable_outfile_to_local;
+        try {
+            Config.enable_outfile_to_local = true;
+            Exception error = Assertions.assertThrows(Exception.class, () -> getOutputFragment(
+                    "select * from T1 into outfile 'file:///tmp/export_'" + properties));
+            Assertions.assertTrue(error.getMessage().contains("local disk"), error.getMessage());
+        } finally {
+            Config.enable_outfile_to_local = previous;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "hdfs://127.0.0.1:8020", "webhdfs://127.0.0.1:9870", "swebhdfs://127.0.0.1:9871",
+            "abfs://exports@account.dfs.core.windows.net", "abfss://exports@account.dfs.core.windows.net",
+            "wasb://exports@account.blob.core.windows.net", "wasbs://exports@account.blob.core.windows.net",
+            "gs://export-bucket", "obs://export-bucket", "s3a://export-bucket", "ftp://127.0.0.1:21"
+    })
+    public void testHadoopOutFileCarriesDefaultFs(String defaultFs) throws Exception {
+        // The BE connects with the fs.defaultFS extracted from the outfile URI.
+        String path = defaultFs + "/tmp/outfile_test_";
+        String sql = "select * from T1 into outfile '" + path + "'\n"
                 + " format as csv\n"
                 + " properties (\"hadoop.username\" = \"doris\")";
         PlanFragment fragment = getOutputFragment(sql);
@@ -97,8 +119,8 @@ public class OutFileTest extends TestWithFeService implements PlanPatternMatchSu
         Field field = ResultFileSink.class.getDeclaredField("fileSinkOptions");
         field.setAccessible(true);
         TResultFileSinkOptions sinkOptions = (TResultFileSinkOptions) field.get(fragment.getSink());
-        Assertions.assertEquals("hdfs://127.0.0.1:8020/tmp/outfile_test_", sinkOptions.getFilePath());
-        Assertions.assertEquals("hdfs://127.0.0.1:8020", sinkOptions.getBrokerProperties().get("fs.defaultFS"));
+        Assertions.assertEquals(path, sinkOptions.getFilePath());
+        Assertions.assertEquals(defaultFs, sinkOptions.getBrokerProperties().get("fs.defaultFS"));
     }
 
     @Test

@@ -27,6 +27,7 @@ import org.apache.doris.mysql.authenticate.password.NativePassword;
 import org.apache.doris.mysql.authenticate.password.NativePasswordResolver;
 import org.apache.doris.mysql.authenticate.password.Password;
 import org.apache.doris.mysql.authenticate.password.PasswordResolver;
+import org.apache.doris.mysql.privilege.AuthenticationProtocol;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.Lists;
@@ -51,12 +52,19 @@ public class DefaultAuthenticator implements Authenticator {
         }
         Password password = request.getPassword();
         List<UserIdentity> currentUserIdentity = Lists.newArrayList();
+        AuthenticationProtocol protocol = AuthenticationProtocol.MYSQL;
+        if (Boolean.TRUE.equals(request.getProperties().get("proxyProtocol"))) {
+            protocol = AuthenticationProtocol.PROXIED_MYSQL;
+        }
+        boolean passwordResetRequired;
         try {
             if (CredentialType.CLEAR_TEXT_PASSWORD.equals(request.getCredentialType())
                     && password instanceof ClearPassword) {
                 checkPlainPassword(request, (ClearPassword) password, currentUserIdentity);
+                passwordResetRequired = false;
             } else if (password instanceof NativePassword) {
-                checkNativePassword(request, (NativePassword) password, currentUserIdentity);
+                passwordResetRequired = checkNativePassword(
+                        request, (NativePassword) password, currentUserIdentity, protocol);
             } else {
                 return AuthenticateResponse.failedResponse;
             }
@@ -70,7 +78,9 @@ public class DefaultAuthenticator implements Authenticator {
             }
             return AuthenticateResponse.failedResponse;
         }
-        return new AuthenticateResponse(true, currentUserIdentity.get(0));
+        AuthenticateResponse response = new AuthenticateResponse(true, currentUserIdentity.get(0));
+        response.setPasswordResetRequired(passwordResetRequired);
+        return response;
     }
 
     private void checkPlainPassword(AuthenticateRequest request, ClearPassword clearPassword,
@@ -84,15 +94,15 @@ public class DefaultAuthenticator implements Authenticator {
         }
     }
 
-    private void checkNativePassword(AuthenticateRequest request, NativePassword nativePassword,
-            List<UserIdentity> currentUserIdentity) throws AuthenticationException {
+    private boolean checkNativePassword(AuthenticateRequest request, NativePassword nativePassword,
+            List<UserIdentity> currentUserIdentity, AuthenticationProtocol protocol) throws AuthenticationException {
         if (request.getUserIdentity() != null) {
-            Env.getCurrentEnv().getAuth().checkPasswordForUserIdentity(request.getUserIdentity(),
-                    nativePassword.getRemotePasswd(), nativePassword.getRandomString(), currentUserIdentity);
-        } else {
-            Env.getCurrentEnv().getAuth().checkPassword(request.getUserName(), request.getRemoteIp(),
-                    nativePassword.getRemotePasswd(), nativePassword.getRandomString(), currentUserIdentity);
+            return Env.getCurrentEnv().getAuth().checkPasswordForUserIdentity(request.getUserIdentity(),
+                    request.getRemoteIp(), nativePassword.getRemotePasswd(), nativePassword.getRandomString(),
+                    currentUserIdentity, protocol);
         }
+        return Env.getCurrentEnv().getAuth().checkPassword(request.getUserName(), request.getRemoteIp(),
+                nativePassword.getRemotePasswd(), nativePassword.getRandomString(), currentUserIdentity, protocol);
     }
 
     @Override

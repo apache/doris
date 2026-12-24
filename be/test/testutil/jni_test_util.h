@@ -26,6 +26,7 @@
 
 #include "common/config.h"
 #include "runtime/thread_context.h"
+#include "testutil/test_config.h"
 #include "util/jni-util.h"
 
 namespace doris {
@@ -52,8 +53,8 @@ protected:
         // BE_TEST skips several allocator checks on context-free threads. Address tracking
         // still requires ThreadContext, so enable it to catch a tracking scratch allocator.
         const bool old_tracking = config::crash_in_memory_tracker_inaccurate;
-        config::crash_in_memory_tracker_inaccurate = true;
-        DEFER(config::crash_in_memory_tracker_inaccurate = old_tracking);
+        test::set_config(config::crash_in_memory_tracker_inaccurate, true);
+        DEFER(test::set_config(config::crash_in_memory_tracker_inaccurate, old_tracking));
         std::thread callback([&]() {
             ASSERT_FALSE(pthread_context_ptr_init);
             ASSERT_EQ(nullptr, thread_context_ptr);

@@ -249,12 +249,15 @@ TEST_F(CdcClientMgrTest, StopDoesNotSignalANonChildPid) {
 
     // The launcher reports its background helper's PID and exits. The helper keeps the report and
     // phase pipes open but is no longer this process's child when the launcher has been reaped.
+    // Preserve the phase pipe on fd 3 before the shell redirects an asynchronous job's stdin
+    // to /dev/null. The helper redirects its stdin back to the pipe explicitly.
     pid_t launcher = 0;
-    char* const argv[] = {const_cast<char*>("sh"), const_cast<char*>("-c"),
-                          const_cast<char*>("sh -c 'trap \"printf S >&2\" TERM; printf R >&2; "
-                                            "while IFS= read -r phase; do printf A >&2; done' "
-                                            "<&0 >/dev/null & echo $!"),
-                          nullptr};
+    char* const argv[] = {
+            const_cast<char*>("sh"), const_cast<char*>("-c"),
+            const_cast<char*>("exec 3<&0; sh -c 'trap \"printf S >&2\" TERM; printf R >&2; "
+                              "while IFS= read -r phase; do printf A >&2; done' "
+                              "<&3 3<&- >/dev/null & echo $!"),
+            nullptr};
     char* const envp[] = {const_cast<char*>("PATH=/bin:/usr/bin"), nullptr};
     ASSERT_EQ(posix_spawn(&launcher, "/bin/sh", &actions, &attr, argv, envp), 0);
     ASSERT_GT(launcher, 0);

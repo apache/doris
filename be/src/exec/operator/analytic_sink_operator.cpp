@@ -516,7 +516,7 @@ void AnalyticSinkLocalState::_refresh_buffer_and_dependency_state(Block* block) 
         _dependency->block();
     }
     // buffer have push data, could signal the source to read
-    _dependency->set_ready_to_read();
+    _shared_state->set_ready_to_read();
 }
 
 void AnalyticSinkLocalState::_reset_state_for_next_partition() {
@@ -1007,7 +1007,7 @@ Status AnalyticSinkLocalState::_seal_spill_batch(RuntimeState* state) {
         LockGuard lock(_shared_state->buffer_mutex);
         _shared_state->spill_batches.push(std::move(batch));
     }
-    _dependency->set_ready_to_read();
+    _shared_state->set_ready_to_read();
     COUNTER_UPDATE(spilled ? _spilled_partitions : _in_memory_partitions, partition_count);
 
     _batch_store.reset();
@@ -1033,7 +1033,7 @@ Status AnalyticSinkLocalState::_finish_spill_sink_call(RuntimeState* state, bool
         }
         LockGuard lock(_shared_state->sink_eos_lock);
         _shared_state->sink_eos = true;
-        _dependency->set_ready_to_read();
+        _shared_state->set_ready_to_read();
     } else {
         LockGuard lock(_shared_state->buffer_mutex);
         if (!_shared_state->spill_batches.empty()) {
@@ -1327,7 +1327,7 @@ Status AnalyticSinkOperatorX::sink_impl(doris::RuntimeState* state, Block* input
     if (local_state._input_eos) {
         LockGuard lc(local_state._shared_state->sink_eos_lock);
         local_state._shared_state->sink_eos = true;
-        local_state._dependency->set_ready_to_read(); // ready for source to read
+        local_state._shared_state->set_ready_to_read(); // ready for source to read
     }
     return Status::OK();
 }

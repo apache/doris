@@ -22,6 +22,8 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <optional>
+#include <string>
 #include <unordered_set>
 
 #include "cloud/cloud_storage_engine.h"
@@ -56,6 +58,8 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
+#include "util/jsonb_writer.h"
 #include "util/thrift_util.h"
 
 namespace doris {
@@ -306,6 +310,83 @@ std::shared_ptr<TabletSchema> ReusableTestHelper::tablet_schema = []() {
     schema->append_column(delete_sign);
     return schema;
 }();
+
+TEST(ReusableTest, RowStoreUsesLiteralDefaultsOnlyForMissingUids) {
+    TabletSchema schema;
+    TabletColumn delete_sign(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_REPLACE,
+                             FieldType::OLAP_FIELD_TYPE_TINYINT);
+    delete_sign.set_name(DELETE_SIGN);
+    delete_sign.set_unique_id(0);
+    schema.append_column(delete_sign);
+    TabletColumn row_store(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                           FieldType::OLAP_FIELD_TYPE_STRING);
+    row_store.set_name(BeConsts::ROW_STORE_COL);
+    row_store.set_unique_id(1);
+    schema.append_column(row_store);
+
+    TDescriptorTableBuilder descriptors;
+    TTupleDescriptorBuilder tuple;
+    auto add_string = [&](int uid, const char* name, const std::optional<std::string>& value,
+                          PrimitiveType type = TYPE_VARCHAR) {
+        auto slot = TSlotDescriptorBuilder().type(type).column_name(name).nullable(true).build();
+        slot.slotType.types[0].scalar_type.__set_len(30);
+        slot.__set_col_unique_id(uid);
+        if (value.has_value()) {
+            slot.__set_col_default_value(*value);
+        }
+        tuple.add_slot(slot);
+    };
+    // Both rows lack UID 3. Use a value longer than the inline string buffer so the
+    // second append also checks that the first result did not consume the slot's bytes.
+    constexpr char quoted_default[] = R"("persistent string value")";
+    add_string(2, "empty_s", "");
+    add_string(3, "quoted_s", quoted_default);
+    add_string(4, "marker_s", R"(\N)");
+    add_string(5, "no_default", std::nullopt);
+    // Give both slots the same three bytes. A byte after the NUL distinguishes cutting
+    // CHAR at the first NUL from trimming only trailing padding. VARCHAR must keep all
+    // three bytes, so passing the default as a NUL-terminated C string would lose data.
+    const std::string embedded_nul("a\0b", 3);
+    add_string(6, "char_s", embedded_nul, TYPE_CHAR);
+    add_string(7, "varchar_s", embedded_nul);
+    tuple.build(&descriptors);
+    Reusable reusable;
+    ASSERT_TRUE(
+            reusable.init(descriptors.desc_tbl(), {}, TQueryOptions(), "+08:00", "", schema).ok());
+    auto block = reusable.get_block();
+    auto guard = block->mutate_columns_scoped();
+    auto& columns = guard.mutable_columns();
+
+    JsonbWriter old_row;
+    old_row.writeStartObject();
+    old_row.writeEndObject();
+    ASSERT_TRUE(reusable.append_row_store(Slice(old_row.getOutput()->getBuffer(),
+                                                old_row.getOutput()->getSize()),
+                                          columns)
+                        .ok());
+    // UID 2 has a zero-length literal. Passing nullptr to insert_data would mark it
+    // as SQL NULL, which is only correct for the absent default (UID 5) here.
+    EXPECT_FALSE(columns[0]->is_null_at(0));
+    EXPECT_EQ("", columns[0]->get_data_at(0).to_string());
+    EXPECT_EQ(quoted_default, columns[1]->get_data_at(0).to_string());
+    EXPECT_EQ(R"(\N)", columns[2]->get_data_at(0).to_string());
+    EXPECT_TRUE(columns[3]->is_null_at(0));
+    EXPECT_EQ("a", columns[4]->get_data_at(0).to_string());
+    EXPECT_EQ(embedded_nul, columns[5]->get_data_at(0).to_string());
+
+    // A row written between two schema changes can contain NULL for some of the new columns.
+    JsonbWriter newer_row;
+    newer_row.writeStartObject();
+    newer_row.writeKey(2);
+    newer_row.writeNull();
+    newer_row.writeEndObject();
+    ASSERT_TRUE(reusable.append_row_store(Slice(newer_row.getOutput()->getBuffer(),
+                                                newer_row.getOutput()->getSize()),
+                                          columns)
+                        .ok());
+    EXPECT_TRUE(columns[0]->is_null_at(1));
+    EXPECT_EQ(quoted_default, columns[1]->get_data_at(1).to_string());
+}
 
 // Point queries only run on merge-on-write unique key tables, whose tablet schema always has the
 // hidden delete sign column. Reusable::init() looks that column up: for the block layout when the
@@ -605,10 +686,6 @@ TEST_F(LookupConnectionCacheTest, PQTestEntryLifetime) {
 class PointQuerySegmentReuseTest : public testing::TestWithParam<bool> {
 protected:
     void SetUp() override {
-        _saved_disable_row_cache = config::disable_storage_row_cache;
-        _saved_disable_segment_cache = config::disable_segment_cache;
-        config::disable_storage_row_cache = true;
-        config::disable_segment_cache = false;
         auto* env = ExecEnv::GetInstance();
         _saved_cache_manager = env->get_cache_manager();
         _cache_manager.reset(CacheManager::create_global_instance());
@@ -642,8 +719,6 @@ protected:
         _segment_loader.reset();
         env->set_cache_manager(_saved_cache_manager);
         _cache_manager.reset();
-        config::disable_storage_row_cache = _saved_disable_row_cache;
-        config::disable_segment_cache = _saved_disable_segment_cache;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
@@ -857,11 +932,14 @@ protected:
     CacheManager* _saved_cache_manager = nullptr;
     RowCache* _saved_row_cache = nullptr;
     SegmentLoader* _saved_segment_loader = nullptr;
-    bool _saved_disable_row_cache = true;
-    bool _saved_disable_segment_cache = false;
 };
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): gtest assertions expand to branches; keep the key/data lifetime checks together.
+DORIS_TEST_SUITE_CONFIG(PointQuerySegmentReuseTest) {
+    config::disable_storage_row_cache = true;
+    config::disable_segment_cache = false;
+}
+
 TEST_P(PointQuerySegmentReuseTest, ReuseAfterKeyLookupAndCacheEviction) {
     ASSERT_EQ(Status::OK(), create_tablet());
     std::vector<std::weak_ptr<segment_v2::Segment>> retained_segments;
@@ -914,7 +992,7 @@ TEST_P(PointQuerySegmentReuseTest, ReuseAfterKeyLookupAndCacheEviction) {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): compare cold and cached execution using the same request and expected result.
 TEST_P(PointQuerySegmentReuseTest, LookupUpAndRowCacheHit) {
     ASSERT_EQ(Status::OK(), create_tablet());
-    config::disable_storage_row_cache = false;
+    test::set_config(config::disable_storage_row_cache, false);
     // MySQL text rows: length-prefixed cells, with 0xfb for SQL NULL.
     const std::vector<std::string> expected_rows {"\00230\003300\0043000", "\00210\003100\0041000",
                                                   "\00240\003400\0044000", "\00211\003110\373"};
@@ -999,7 +1077,7 @@ TEST_P(PointQuerySegmentReuseTest, PartialRowStoreProjectionKeepsBlockRowsAligne
 
 TEST_P(PointQuerySegmentReuseTest, PartialRowStoreBypassesIncompleteRowCache) {
     ASSERT_EQ(Status::OK(), create_tablet(true));
-    config::disable_storage_row_cache = false;
+    test::set_config(config::disable_storage_row_cache, false);
     for (bool preloaded : {false, true}) {
         PointQueryExecutor executor;
         ASSERT_EQ(Status::OK(), prepare_executor(&executor, {10}, {0, 1, 4}, {0, 1}));

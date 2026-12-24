@@ -221,7 +221,7 @@ Status build_nested_children_from_access_node(format::ColumnDefinition* column,
 //     struct children item and quantity.
 //   - MAP<STRING, STRUCT<full_name, age>> should create semantic children key/value directly, then
 //     expand the value struct children full_name and age. Do not introduce a physical entries
-//     wrapper here: ColumnMapper and TableReader treat MAP children as [key, value].
+//     wrapper here: ColumnMapper and NativeTableReader treat MAP children as [key, value].
 Status build_all_nested_children_from_schema(format::ColumnDefinition* column,
                                              const DataTypePtr& type, const std::string& path,
                                              const format::ColumnDefinition* schema_column,
@@ -376,7 +376,7 @@ Status build_map_children_from_access_node(format::ColumnDefinition* column,
         // A key-only MAP projection is not independently materializable yet. FileScannerV2 can
         // describe a projection such as `m.KEYS`, but the downstream file block -> table block path
         // still builds a ColumnMap from key column + value column + offsets. If the value child is
-        // omitted here, TableReader/ColumnMapper cannot reconstruct a valid table MAP column even
+        // omitted here, NativeTableReader/ColumnMapper cannot reconstruct a valid table MAP column even
         // though the query only needs keys.
         //
         // Example:
@@ -439,6 +439,10 @@ Status build_nested_children_from_access_node(format::ColumnDefinition* column,
     }
 
     switch (nested_type->get_primitive_type()) {
+    case TYPE_FILE:
+        // FILE has a fixed six-child schema. Keep the whole value in the scan projection;
+        // element_at selects its public field after the reader materializes the FILE column.
+        return Status::OK();
     case TYPE_STRUCT:
         return build_struct_children_from_access_node(
                 column, assert_cast<const DataTypeStruct&>(*nested_type), node, path, schema_column,

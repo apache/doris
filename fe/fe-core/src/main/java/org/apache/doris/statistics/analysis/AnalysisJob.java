@@ -203,7 +203,7 @@ public class AnalysisJob {
     }
 
     public void deregisterJob() {
-        analysisManager.removeJob(jobInfo.jobId);
+        analysisManager.removeJob(jobInfo);
         for (BaseAnalysisTask task : queryingTask) {
             task.info.jobColumns.clear();
             if (task.info.partitionNames != null) {

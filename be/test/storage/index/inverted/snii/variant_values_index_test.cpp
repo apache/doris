@@ -52,6 +52,7 @@
 #include "storage/index/inverted/snii/snii_query_oracle.h"
 #include "storage/segment/column_reader.h"
 #include "testutil/index_storage_test_util.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::segment_v2 {
@@ -259,8 +260,10 @@ TEST_P(VariantValuesSegmentTestWithFormat, ValuesIndexExistsOnlyInSniiSegments) 
                                 .ok());
             EXPECT_TRUE(exists);
         } else {
-            // The container is empty, which counts as missing index data.
+            // An empty V2/V3 container has no index data, so it reads as a missing index. The
+            // message tells it apart from a missing file, which returns the same code.
             EXPECT_TRUE(init_status.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>()) << init_status;
+            EXPECT_NE(init_status.to_string().find(" is empty"), std::string::npos) << init_status;
             int64_t size = -1;
             ASSERT_TRUE(fs->file_size(file->get_index_file_path(meta), &size).ok());
             EXPECT_EQ(size, 0);
@@ -272,9 +275,7 @@ TEST_P(VariantValuesSegmentTestWithFormat, ValuesIndexExistsOnlyInSniiSegments) 
     }
     auto next = write_rowset(spec);
     ASSERT_TRUE(next.has_value()) << next.error();
-    const bool old_vertical_variant = config::enable_vertical_compact_variant_subcolumns;
-    config::enable_vertical_compact_variant_subcolumns = true;
-    DEFER({ config::enable_vertical_compact_variant_subcolumns = old_vertical_variant; });
+    test::set_config(config::enable_vertical_compact_variant_subcolumns, true);
     FullCompaction compaction(*storage_engine(), tablet());
     compaction._input_rowsets = {*rowset, *next};
     ASSERT_TRUE(compaction.CompactionMixin::execute_compact().ok());

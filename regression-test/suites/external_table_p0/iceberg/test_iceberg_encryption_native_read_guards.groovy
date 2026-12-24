@@ -18,10 +18,12 @@
 import groovy.json.JsonSlurper
 
 suite("test_iceberg_encryption_native_read_guards", "p0,external,nonConcurrent") {
-    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergTest"))
-            || !"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergEncryptionNativeRead"))) {
+    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergEncryptionNativeRead"))) {
         return
     }
+    assertTrue("true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergTest")),
+            "Enabled native encryption regression requires enableIcebergTest=true")
+    withIcebergEncryptionCluster { String fixtureJdbcUrl ->
     String host = context.config.otherConfigs.get("externalEnvIp")
     String hms = context.config.otherConfigs.get("iceberg_encryption_metastore_port")
     String fixturePort = context.config.otherConfigs.get("iceberg_encryption_fixture_port")
@@ -132,5 +134,6 @@ suite("test_iceberg_encryption_native_read_guards", "p0,external,nonConcurrent")
         for (int index = 0; index < variables.size(); index++) {
             sql "SET ${variables[index]}=${previous[0][index]}"
         }
+    }
     }
 }

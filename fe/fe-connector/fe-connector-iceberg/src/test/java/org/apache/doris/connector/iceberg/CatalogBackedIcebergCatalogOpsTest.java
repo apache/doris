@@ -20,6 +20,7 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.iceberg.IcebergCatalogOps.CatalogBackedIcebergCatalogOps;
 import org.apache.doris.connector.spi.DorisConnectorException;
 
+import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -476,6 +477,21 @@ public class CatalogBackedIcebergCatalogOpsTest {
         Assertions.assertTrue(exists, "a dotted db name must resolve to the multi-level table identifier");
         Assertions.assertEquals(TableIdentifier.of(Namespace.of("a", "b"), "t1"), catalog.lastTableExistsId,
                 "tableExists must build the identifier from the split namespace");
+    }
+
+    @Test
+    public void hmsLockEnabledReadsTheConfigurationOfTheHiveCatalog() {
+        // WHY: ALTER VIEW ... DIALECT refuses a catalog whose commits skip Iceberg's metastore lock, so the answer must
+        // come from the configuration HiveCatalog gives its view operations, with Iceberg's default (the lock on).
+        // MUTATION: a constant true, or a default of false -> red.
+        DorisHiveCatalog catalog = new DorisHiveCatalog();
+        catalog.setConf(new Configuration(false));
+        Assertions.assertTrue(new CatalogBackedIcebergCatalogOps(catalog).hmsLockEnabled());
+
+        Configuration withoutLock = new Configuration(false);
+        withoutLock.setBoolean("iceberg.engine.hive.lock-enabled", false);
+        catalog.setConf(withoutLock);
+        Assertions.assertFalse(new CatalogBackedIcebergCatalogOps(catalog).hmsLockEnabled());
     }
 
     private static class FailingNamespaceCatalog extends FakeIcebergCatalog {

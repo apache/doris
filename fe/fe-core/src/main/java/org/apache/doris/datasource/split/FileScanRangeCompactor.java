@@ -17,11 +17,16 @@
 
 package org.apache.doris.datasource.split;
 
+import org.apache.doris.thrift.TExternalScanRange;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TQueryOptions;
+import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TScanRangeParams;
+
+import org.apache.thrift.TBase;
+import org.apache.thrift.TFieldIdEnum;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -54,7 +59,8 @@ public final class FileScanRangeCompactor {
                     && canMerge(previousFiles, files)) {
                 if (!copied) {
                     // Keep compaction local to this response; leave the dequeued entries unchanged.
-                    previous = new TScanRangeLocations(previous);
+                    previous = shallowCopy(previous, new TScanRangeLocations(), TScanRangeLocations._Fields.values());
+                    previous.setScanRange(copyRangeList(previous.getScanRange()));
                     previousFiles = previous.getScanRange().getExtScanRange().getFileScanRange();
                     compacted.set(compacted.size() - 1, previous);
                     copied = true;
@@ -112,7 +118,8 @@ public final class FileScanRangeCompactor {
                     && previous.getVolumeId() == current.getVolumeId()
                     && canMerge(previousFiles, files)) {
                 if (groupSize == 1) {
-                    previous = new TScanRangeParams(previous);
+                    previous = shallowCopy(previous, new TScanRangeParams(), TScanRangeParams._Fields.values());
+                    previous.setScanRange(copyRangeList(previous.getScanRange()));
                     previousFiles = previous.getScanRange().getExtScanRange().getFileScanRange();
                     compacted.set(compacted.size() - 1, previous);
                 }
@@ -132,5 +139,25 @@ public final class FileScanRangeCompactor {
         // A split-source reference is a distinct stream, not a list of file ranges to concatenate.
         return !left.isSetSplitSource() && !right.isSetSplitSource()
                 && Objects.equals(left.getParams(), right.getParams());
+    }
+
+    private static TScanRange copyRangeList(TScanRange original) {
+        TExternalScanRange external = original.getExtScanRange();
+        TFileScanRange files = external.getFileScanRange();
+        TFileScanRange copy = shallowCopy(files, new TFileScanRange(), TFileScanRange._Fields.values());
+        // Only this list is mutated. Deep-copying its immutable descriptors rematerializes shared file keys.
+        copy.setRanges(new ArrayList<>(files.getRanges()));
+        TExternalScanRange externalCopy = shallowCopy(external, new TExternalScanRange(),
+                TExternalScanRange._Fields.values()).setFileScanRange(copy);
+        return shallowCopy(original, new TScanRange(), TScanRange._Fields.values()).setExtScanRange(externalCopy);
+    }
+
+    private static <T extends TBase<T, F>, F extends TFieldIdEnum> T shallowCopy(T original, T copy, F[] fields) {
+        for (F field : fields) {
+            if (original.isSet(field)) {
+                copy.setFieldValue(field, original.getFieldValue(field));
+            }
+        }
+        return copy;
     }
 }

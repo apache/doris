@@ -421,6 +421,8 @@ struct TQueryOptions {
   180: optional i32 max_file_scanners_concurrency = 0;
   181: optional i32 min_file_scanners_concurrency = 0;
   182: optional i32 ivf_nprobe = 32;
+  // Deprecated: retained for pre-version-21 nullable intermediate column compatibility.
+  // New execution always uses V2; never reuse field id 183.
   183: optional bool enable_aggregate_function_null_v2 = false;
 
   184: optional i32 cte_max_recursion_depth;
@@ -496,12 +498,7 @@ struct TQueryOptions {
   // Default 8MB. Sent by FE session variable preferred_block_size_bytes.
   218: optional i64 preferred_block_size_bytes = 8388608
 
-  // ANN search falls back to exact vector distance evaluation when candidate rows
-  // before ANN search are less than this value. 0 disables the absolute threshold.
-  219: optional i64 ann_index_candidate_rows_threshold = 0
-
-  // Candidate row ratio threshold against segment rows. Existing default is 0.3.
-  220: optional double ann_index_candidate_rows_percent_threshold = 0.3
+  // 219 and 220 are reserved for the retired ANN candidate row count and ratio thresholds.
 
   // enable plan local exchange node in fe
   223: optional bool enable_local_shuffle_planner;
@@ -572,6 +569,13 @@ struct TQueryOptions {
   1007: optional bool enable_file_cache_io_adaptor = false;
   // Session-scoped scan read-ahead; absent fields from older FEs keep it disabled.
   1008: optional bool enable_query_read_ahead = false;
+  // Fraction of IVF lists to probe per segment (0, 1]: nprobe = ceil(ratio * nlist of that segment).
+  // 0 keeps the absolute ivf_nprobe. Segments built with adaptive nlist differ in nlist, so a
+  // ratio keeps the probed fraction (and recall) consistent across segment sizes.
+  1009: optional double ivf_nprobe_ratio = 0.0;
+  // Inclusive per-segment budget for exact evaluation (candidate rows * vector dimension).
+  // Zero disables this fallback.
+  1010: optional i64 ann_index_max_distance_computations = 2048000;
 }
 
 
@@ -814,6 +818,9 @@ struct TPipelineFragmentParams {
   44: optional list<i32> topn_filter_source_node_ids
   45: optional map<string, TAIResource> ai_resources
   46: optional bool need_notify_close
+
+  // 47: optional map<string, Types.TS3Resource> s3_resources // Used by branch-4.1.
+  48: optional map<i32, PlanNodes.TBlobReadResource> blob_read_resources
 
   // For cloud
   1000: optional bool is_mow_table;

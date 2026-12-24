@@ -20,12 +20,17 @@ package org.apache.doris.connector.paimon;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TPaimonBlobFileDesc;
 import org.apache.doris.thrift.TPaimonDeletionFileDesc;
 import org.apache.doris.thrift.TPaimonFileDesc;
 import org.apache.doris.thrift.TPaimonReaderType;
+import org.apache.doris.thrift.TPaimonVectorPayload;
+import org.apache.doris.thrift.TPaimonVectorPayloadType;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -52,6 +57,7 @@ public class PaimonScanRange implements ConnectorScanRange {
     private static final long serialVersionUID = 1L;
 
     private final String path;
+    private final String vectorIdentity;
     private final long start;
     private final long length;
     private final long fileSize;
@@ -63,15 +69,25 @@ public class PaimonScanRange implements ConnectorScanRange {
     // FileSplit proportional weight. -1 = not provided (SPI sentinel). Separate from the file-splitting
     // granularity used to slice native files.
     private final long targetSplitSize;
+    private final List<TPaimonBlobFileDesc> blobFiles;
+    private final long anchorFirstRowId;
+    private final long anchorRowCount;
+    private final List<Integer> blobDescriptorFieldIds;
 
     private PaimonScanRange(Builder builder) {
         this.path = builder.path;
+        this.vectorIdentity = builder.vectorIdentity;
         this.start = builder.start;
         this.length = builder.length;
         this.fileSize = builder.fileSize;
         this.fileFormat = builder.fileFormat;
         this.selfSplitWeight = builder.selfSplitWeight;
         this.targetSplitSize = builder.targetSplitSize;
+        this.blobFiles = builder.blobFiles == null ? null
+                : Collections.unmodifiableList(new ArrayList<>(builder.blobFiles));
+        this.anchorFirstRowId = builder.anchorFirstRowId;
+        this.anchorRowCount = builder.anchorRowCount;
+        this.blobDescriptorFieldIds = Collections.unmodifiableList(new ArrayList<>(builder.blobDescriptorFieldIds));
         this.partitionValues = builder.partitionValues != null
                 ? Collections.unmodifiableMap(builder.partitionValues)
                 : Collections.emptyMap();
@@ -80,6 +96,9 @@ public class PaimonScanRange implements ConnectorScanRange {
         if (builder.paimonSplit != null) {
             props.put("paimon.split", builder.paimonSplit);
             props.put("paimon.reader_type", builder.readerType.name());
+        }
+        if (builder.vectorPayload != null) {
+            props.put("paimon.vector_payload", builder.vectorPayload);
         }
         if (builder.schemaId != null) {
             props.put("paimon.schema_id", String.valueOf(builder.schemaId));
@@ -128,6 +147,9 @@ public class PaimonScanRange implements ConnectorScanRange {
 
     @Override
     public String getSplitIdentity() {
+        if (vectorIdentity != null) {
+            return vectorIdentity;
+        }
         return path != null ? path : properties.getOrDefault("paimon.split", "paimon");
     }
 
@@ -225,6 +247,12 @@ public class PaimonScanRange implements ConnectorScanRange {
             rangeDesc.setFormatType(TFileFormatType.FORMAT_JNI);
             fileDesc.setReaderType(TPaimonReaderType.valueOf(props.get("paimon.reader_type")));
             fileDesc.setPaimonSplit(paimonSplitVal);
+            String vectorPayload = props.get("paimon.vector_payload");
+            if (vectorPayload != null) {
+                fileDesc.setVectorPayload(new TPaimonVectorPayload()
+                        .setPayloadType(TPaimonVectorPayloadType.BUCKET_SPLIT_BYTES)
+                        .setBytes(ByteBuffer.wrap(Base64.getDecoder().decode(vectorPayload))));
+            }
             String weightStr = props.get("paimon.self_split_weight");
             if (weightStr != null) {
                 rangeDesc.setSelfSplitWeight(Long.parseLong(weightStr));
@@ -249,6 +277,14 @@ public class PaimonScanRange implements ConnectorScanRange {
             }
         }
 
+        if (blobFiles != null) {
+            fileDesc.setBlobFiles(blobFiles);
+            fileDesc.setAnchorFirstRowId(anchorFirstRowId);
+            fileDesc.setAnchorRowCount(anchorRowCount);
+        }
+        if (!blobDescriptorFieldIds.isEmpty()) {
+            fileDesc.setBlobDescriptorFieldIds(blobDescriptorFieldIds);
+        }
         fileDesc.setFileFormat(getFileFormat());
 
         // Deletion file
@@ -318,9 +354,15 @@ public class PaimonScanRange implements ConnectorScanRange {
 
         // JNI reader fields
         private String paimonSplit;
+        private String vectorPayload;
+        private String vectorIdentity;
         private TPaimonReaderType readerType = TPaimonReaderType.PAIMON_JNI;
 
         // Native reader fields
+        private List<TPaimonBlobFileDesc> blobFiles;
+        private long anchorFirstRowId;
+        private long anchorRowCount;
+        private List<Integer> blobDescriptorFieldIds = Collections.emptyList();
         private Long schemaId;
         private String originalFilePath;
         private String deletionFilePath;
@@ -381,6 +423,27 @@ public class PaimonScanRange implements ConnectorScanRange {
         public Builder rustSplit(String paimonSplit) {
             this.paimonSplit = paimonSplit;
             this.readerType = TPaimonReaderType.PAIMON_RUST;
+            return this;
+        }
+
+        /** A preplanned PK-vector bucket uses Rust exclusively; it has no JNI fallback. */
+        public Builder vectorSplit(byte[] payload, String identity) {
+            // An old BE sees the empty DataSplit and fails rather than reading unfiltered rows.
+            rustSplit("");
+            this.vectorPayload = Base64.getEncoder().encodeToString(payload);
+            this.vectorIdentity = identity;
+            return this;
+        }
+
+        public Builder blobFiles(List<TPaimonBlobFileDesc> files, long firstRowId, long rowCount) {
+            this.blobFiles = files;
+            this.anchorFirstRowId = firstRowId;
+            this.anchorRowCount = rowCount;
+            return this;
+        }
+
+        public Builder blobDescriptorFieldIds(List<Integer> ids) {
+            this.blobDescriptorFieldIds = ids;
             return this;
         }
 

@@ -30,9 +30,31 @@
 #include "exec/sink/vtablet_block_convertor.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/mock/mock_descriptors.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 
 namespace doris {
+
+DORIS_TEST_CONFIG(GroupCommitBlockSinkTest, AsyncEosAfterInternalCancellation) {
+    config::group_commit_wal_sync_before_ack = false;
+}
+
+TEST(GroupCommitBlockSinkTest, AsyncEosAfterInternalCancellation) {
+    RowDescriptor row_desc;
+    std::vector<TExpr> expressions;
+    GroupCommitBlockSinkOperatorX sink(0, row_desc, expressions);
+    RuntimeState state;
+    GroupCommitBlockSinkLocalState local(&sink, &state);
+    std::string label = "async_eos";
+    auto queue = std::make_shared<LoadBlockQueue>(
+            UniqueId(), label, 1, 0, 1, std::make_shared<std::atomic_size_t>(0), false, 60000, 1);
+    local._load_block_queue = queue;
+    local._group_commit_mode = TGroupCommitMode::ASYNC_MODE;
+    const UniqueId id(0, 1);
+    ASSERT_TRUE(queue->add_load_id(id, std::make_shared<Dependency>(0, 0, label)).ok());
+    queue->cancel(Status::Cancelled("internal load cancelled after append"));
+    EXPECT_TRUE(local._finish_load(id).ok());
+    EXPECT_FALSE(queue->contain_load_id(id));
+}
 
 class GroupCommitAnnValidationTest : public testing::Test {
 protected:
@@ -72,15 +94,13 @@ TEST_F(GroupCommitAnnValidationTest, ValidateEveryRowAndEveryBlock) {
         EXPECT_NE(status.to_string().find("row: 1"), std::string::npos);
     }
     Block sparse {array_column({0, 3, 0, 3, 0}, "vec")};
-    const bool previous = config::enable_ann_index_empty_array;
-    Defer restore([&] { config::enable_ann_index_empty_array = previous; });
-    config::enable_ann_index_empty_array = false;
+    test::set_config(config::enable_ann_index_empty_array, false);
     auto status = sink._validate_ann_vectors(sparse);
     EXPECT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("enable_ann_index_empty_array=true"), std::string::npos);
-    config::enable_ann_index_empty_array = true;
+    test::set_config(config::enable_ann_index_empty_array, true);
     EXPECT_TRUE(sink._validate_ann_vectors(sparse).ok());
-    config::enable_ann_index_empty_array = false;
+    test::set_config(config::enable_ann_index_empty_array, false);
     EXPECT_FALSE(sink._validate_ann_vectors(sparse).ok());
     // An empty retained batch can occur after ordinary load filtering.
     Block empty {array_column({}, "vec")};
@@ -121,10 +141,8 @@ TEST_F(GroupCommitAnnValidationTest, ConstantAndNullableWrappers) {
 }
 
 TEST_F(GroupCommitAnnValidationTest, RejectNullElementsOnlyInIndexedColumns) {
-    const bool previous = config::enable_ann_index_empty_array;
-    Defer restore([&] { config::enable_ann_index_empty_array = previous; });
     for (bool allow_empty : {false, true}) {
-        config::enable_ann_index_empty_array = allow_empty;
+        test::set_config(config::enable_ann_index_empty_array, allow_empty);
         sink._ann_columns = {{1, 3, "vec"}, {2, 2, "vec2"}};
         Block valid {array_column({3, 3}, "ordinary_array", {1, 4}), array_column({3, 3}, "vec"),
                      array_column({2, 2}, "vec2")};
@@ -145,7 +163,7 @@ TEST_F(GroupCommitAnnValidationTest, RejectNullElementsOnlyInIndexedColumns) {
         ASSERT_FALSE(status.ok());
         EXPECT_NE(status.to_string().find("Column: vec2, row: 1"), std::string::npos);
     }
-    config::enable_ann_index_empty_array = true;
+    test::set_config(config::enable_ann_index_empty_array, true);
     sink._ann_columns = {{0, 3, "vec"}};
     Block sparse {array_column({0, 3, 0, 3, 0}, "vec", {4})};
     auto status = sink._validate_ann_vectors(sparse);

@@ -36,7 +36,9 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/primitive_type.h"
+#include "core/data_type/primitive_type_thrift.h"
 #include "runtime/descriptors.h"
+#include "storage/tablet/tablet_schema_thrift.h"
 
 namespace doris {
 
@@ -112,8 +114,8 @@ void set_type_from_data_type(const DataTypePtr& data_type, TabletColumn* column)
     default:
         break;
     }
-    column->set_length(cast_set<int32_t>(
-            TabletColumn::get_field_length_by_type(to_thrift(primitive_type), string_length)));
+    column->set_length(
+            cast_set<int32_t>(get_field_length_by_type(to_thrift(primitive_type), string_length)));
 }
 
 } // namespace
@@ -348,8 +350,10 @@ TabletColumn ReadSchema::tablet_column_from_slot(const SlotDescriptor& slot) {
     column.set_name(slot.col_name());
     column.set_unique_id(slot.col_unique_id());
     set_type_from_data_type(slot.type(), &column);
-    if (!slot.col_default_value().empty()) {
-        column.set_default_value(slot.col_default_value());
+    // Before the next load, the slot is the only source of a newly added column's
+    // default. DEFAULT '' must set the tablet column's presence bit too.
+    if (slot.col_default_value().has_value()) {
+        column.set_default_value(*slot.col_default_value());
     }
     return column;
 }

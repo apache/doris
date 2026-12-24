@@ -17,6 +17,7 @@
 
 #include "io/fs/read_io_trace.h"
 
+#include <gen_cpp/Types_types.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -29,6 +30,7 @@
 #include "io/fs/read_io_trace_test_util.h"
 #include "io/io_common.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/time.h"
@@ -132,14 +134,12 @@ TEST_F(ReadIOTraceWriterTest, ByteThresholdWakesWriterBeforeInterval) {
 }
 
 TEST_F(ReadIOTraceWriterTest, IntervalFlushesSmallBatchEvenAfterTracingIsDisabled) {
-    const bool enabled = config::enable_read_io_trace;
-    Defer restore {[&] { config::enable_read_io_trace = enabled; }};
     ReadIOTraceWriter writer(_directory, 1024 * 1024, 20ms);
     CountDownLatch flushed(1);
     observe_flush(&writer, &flushed);
     Defer stop {[&] { writer.stop(); }};
     writer.append("{\"index\":1}");
-    config::enable_read_io_trace = false;
+    test::set_config(config::enable_read_io_trace, false);
     ASSERT_TRUE(flushed.wait_for(5s));
     writer.stop();
     const auto result = records();
@@ -195,7 +195,7 @@ TEST_F(ReadIOTraceWriterTest, ReportsRealFileErrorAndRecovers) {
 
 TEST(ReadIOTraceTest, DisabledTracingEmitsNothingAndAllocatesNoIdentity) {
     ReadIOTraceCapture capture;
-    config::enable_read_io_trace = false;
+    test::set_config(config::enable_read_io_trace, false);
     EXPECT_EQ(ReadIOTrace::next_id(), 0);
     ReadIOTrace::record({.event = "test"});
     EXPECT_TRUE(capture.events("test").empty());
@@ -228,9 +228,9 @@ TEST(ReadIOTraceTest, EscapesIdentityAndCanBeReenabled) {
     EXPECT_EQ(events[0]["id"].GetUint64(), id);
     EXPECT_EQ(events[0]["parent_id"].GetUint64(), 123);
     EXPECT_EQ(events[0]["time_ns"].GetInt64(), 456);
-    config::enable_read_io_trace = false;
+    test::set_config(config::enable_read_io_trace, false);
     ReadIOTrace::record({.event = "test"});
-    config::enable_read_io_trace = true;
+    test::set_config(config::enable_read_io_trace, true);
     ReadIOTrace::record({.event = "test"});
     EXPECT_EQ(capture.events("test").size(), 2);
 }

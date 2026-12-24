@@ -303,7 +303,7 @@ public:
     std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_full_compaction();
     std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_changelog_compaction(
             std::optional<int64_t> changelog_ttl_cutoff_tso = std::nullopt);
-    std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_build_inverted_index(
+    Result<std::vector<RowsetSharedPtr>> pick_candidate_rowsets_to_build_inverted_index(
             const std::set<int64_t>& alter_index_uids, bool is_drop_op);
 
     // used for single compaction to get the local versions

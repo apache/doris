@@ -18,7 +18,11 @@
 #include "format_v2/parquet/reader/native/common.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 #include "core/types.h"
 #include "util/simd/bits.h"
@@ -244,37 +248,68 @@ Status ColumnSelectVector::init(const std::vector<uint16_t>& run_length_null_map
 
     if (_has_filter) {
         _data_map.resize(num_values);
+        const auto* filter = filter_map->filter_map_data();
+        size_t num_read = 0;
+        if (skipped_indices == nullptr) {
+            DCHECK_LE(filter_map_index + num_values, filter_map->filter_map_size());
+        }
         for (const auto run_length : run_length_null_map) {
-            if (is_null) {
-                _num_nulls += run_length;
-                for (size_t i = 0; i < run_length; ++i) {
-                    _data_map[map_index++] = FILTERED_NULL;
+            _num_nulls += is_null ? run_length : 0;
+            auto* run_data = _data_map.data() + map_index;
+            if (skipped_indices == nullptr) {
+                // A definition-level run has constant nullness, so its filter bytes can produce
+                // the final read types without initializing and rescanning the data map.
+                const auto null_bit = static_cast<uint8_t>(is_null);
+                size_t i = 0;
+#ifdef __AVX2__
+                // A long definition run needs one population count per vector, not a
+                // widened 64-bit addition for every byte in the physical row mask.
+                const auto reject_bit = _mm256_set1_epi8(FILTERED_CONTENT);
+                const auto null_bits = _mm256_set1_epi8(null_bit);
+                for (; i + 32 <= run_length; i += 32) {
+                    const auto flags = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                            filter + filter_map_index + map_index + i));
+                    const auto rejected = _mm256_cmpeq_epi8(flags, _mm256_setzero_si256());
+                    const auto types =
+                            _mm256_or_si256(null_bits, _mm256_and_si256(rejected, reject_bit));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(run_data + i), types);
+                    num_read += 32 - std::popcount(
+                                             static_cast<uint32_t>(_mm256_movemask_epi8(rejected)));
                 }
+#endif
+                // A scalar run fits in uint16_t, including on builds without AVX2.
+                uint16_t tail_kept = 0;
+                for (; i < run_length; ++i) {
+                    const bool keep = filter[filter_map_index + map_index + i] != 0;
+                    run_data[i] = static_cast<DataReadType>(null_bit +
+                                                            (keep ? CONTENT : FILTERED_CONTENT));
+                    tail_kept += keep;
+                }
+                num_read += tail_kept;
             } else {
-                for (size_t i = 0; i < run_length; ++i) {
-                    _data_map[map_index++] = FILTERED_CONTENT;
-                }
+                std::fill_n(run_data, run_length, is_null ? FILTERED_NULL : FILTERED_CONTENT);
             }
+            map_index += run_length;
             is_null = !is_null;
         }
 
-        size_t num_read = 0;
-        size_t source_index = 0;
-        size_t valid_count = 0;
-        while (valid_count < num_values) {
-            DCHECK_LT(filter_map_index + source_index, filter_map->filter_map_size());
-            if (skipped_indices != nullptr &&
-                skipped_indices->contains(filter_map_index + source_index)) {
+        if (skipped_indices != nullptr) {
+            size_t source_index = 0;
+            size_t valid_count = 0;
+            while (valid_count < num_values) {
+                DCHECK_LT(filter_map_index + source_index, filter_map->filter_map_size());
+                if (skipped_indices->contains(filter_map_index + source_index)) {
+                    ++source_index;
+                    continue;
+                }
+                if (filter[filter_map_index + source_index] != 0) {
+                    _data_map[valid_count] =
+                            _data_map[valid_count] == FILTERED_NULL ? NULL_DATA : CONTENT;
+                    ++num_read;
+                }
+                ++valid_count;
                 ++source_index;
-                continue;
             }
-            if (filter_map->filter_map_data()[filter_map_index + source_index] != 0) {
-                _data_map[valid_count] =
-                        _data_map[valid_count] == FILTERED_NULL ? NULL_DATA : CONTENT;
-                ++num_read;
-            }
-            ++valid_count;
-            ++source_index;
         }
         _num_filtered = num_values - num_read;
 
@@ -319,6 +354,119 @@ Status ColumnSelectVector::init(const std::vector<uint16_t>& run_length_null_map
         }
     }
     return Status::OK();
+}
+
+#if defined(__x86_64__)
+// The output prefix can overlap the input, so load each group before compressing it.
+__attribute__((target("avx512f"), noinline)) static size_t compact_dictionary_ids_avx512(
+        uint32_t* ids, const ColumnSelectVector::DataReadType* data_map, size_t count) {
+    size_t read = 0;
+    size_t kept = 0;
+    for (; count - read >= 16; read += 16) {
+        const auto flags = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data_map + read));
+        const auto keep = static_cast<uint16_t>(
+                _mm_movemask_epi8(_mm_cmpeq_epi8(flags, _mm_setzero_si128())));
+        if (keep != 0) {
+            const auto group = _mm512_loadu_si512(ids + read);
+            _mm512_mask_compressstoreu_epi32(ids + kept, keep, group);
+            kept += std::popcount(keep);
+        }
+    }
+    for (; read < count; ++read) {
+        ids[kept] = ids[read];
+        kept += data_map[read] == ColumnSelectVector::CONTENT;
+    }
+    return kept;
+}
+#endif
+
+size_t ColumnSelectVector::compact_non_null_indices(std::span<uint32_t> indices) {
+    DCHECK(_has_filter);
+    DCHECK_EQ(_num_nulls, 0);
+    DCHECK_EQ(_read_index, 0);
+    DCHECK_EQ(indices.size(), _num_values);
+    _read_index = _num_values;
+    if (_num_filtered == 0) {
+        return _num_values;
+    }
+#if defined(__x86_64__)
+    static_assert(CONTENT == 0);
+    if (indices.size() >= 16 && __builtin_cpu_supports("avx512f")) {
+        const size_t kept =
+                compact_dictionary_ids_avx512(indices.data(), _data_map.data(), indices.size());
+        DCHECK_EQ(kept, _num_values - _num_filtered);
+        return kept;
+    }
+#endif
+    size_t kept = 0;
+    for (size_t i = 0; i < indices.size(); ++i) {
+        indices[kept] = indices[i];
+        kept += _data_map[i] == CONTENT;
+    }
+    DCHECK_EQ(kept, _num_values - _num_filtered);
+    return kept;
+}
+
+ParquetSelection ColumnSelectVector::consume_filtered_non_null_selection() {
+    ParquetSelection selection;
+    consume_filtered_non_null_selection(selection);
+    return selection;
+}
+
+void ColumnSelectVector::consume_filtered_non_null_selection(ParquetSelection& selection) {
+    DCHECK(_has_filter);
+    DCHECK_EQ(_num_nulls, 0);
+    DCHECK_EQ(_read_index, 0);
+    selection.total_values = _num_values;
+    selection.selected_values = _num_values - _num_filtered;
+    selection.ranges.clear();
+    _read_index = _num_values;
+    if (selection.selected_values == 0) {
+        return;
+    }
+    if (_num_filtered == 0) {
+        selection.ranges.push_back({.first = 0, .count = _num_values});
+        return;
+    }
+
+    const auto append = [&selection](size_t first, size_t count) {
+        if (!selection.ranges.empty() &&
+            selection.ranges.back().first + selection.ranges.back().count == first) {
+            selection.ranges.back().count += count;
+        } else {
+            selection.ranges.push_back({.first = first, .count = count});
+        }
+    };
+    size_t row = 0;
+#ifdef __AVX2__
+    // With no definition-level NULLs, the mask positions already are decoder offsets.
+    for (; _num_values - row >= 32; row += 32) {
+        const auto data =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(_data_map.data() + row));
+        const auto keep = static_cast<uint32_t>(
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(data, _mm256_setzero_si256())));
+        // Pair run starts and ends without a dependent variable shift per range.
+        uint32_t starts = keep & ~(keep << 1);
+        uint32_t ends = keep & ~(keep >> 1);
+        while (starts != 0) {
+            const auto first = std::countr_zero(starts);
+            append(row + first, static_cast<size_t>(std::countr_zero(ends) - first + 1));
+            starts &= starts - 1;
+            ends &= ends - 1;
+        }
+    }
+#endif
+    while (row < _num_values) {
+        if (_data_map[row] != CONTENT) {
+            ++row;
+            continue;
+        }
+        const size_t first = row++;
+        while (row < _num_values && _data_map[row] == CONTENT) {
+            ++row;
+        }
+        append(first, row - first);
+    }
 }
 
 void ColumnSelectVector::reset(bool has_filter) {

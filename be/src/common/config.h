@@ -105,6 +105,9 @@ namespace config {
 // Dir of custom config file
 DECLARE_String(custom_config_dir);
 
+// Operations HTTP token for node-local http_token rotation endpoints.
+DECLARE_String(http_token);
+
 // Dir of jdbc drivers
 DECLARE_String(jdbc_drivers_dir);
 
@@ -400,6 +403,12 @@ DECLARE_mInt32(dns_cache_max_consecutive_failures);
 // Set <= 0 to disable the negative cache.
 DECLARE_mInt32(dns_cache_negative_ttl_seconds);
 
+// DNS cache: seconds between two background lookups of every cached hostname. A hostname
+// whose connections start failing is also looked up again right away (at most once per
+// second), so this only bounds how long an IP that nobody has failed to reach yet can stay
+// stale. A new value takes effect after the current interval ends.
+DECLARE_mInt32(dns_cache_refresh_interval_seconds);
+
 // deprecated, use env var LOG_DIR in be.conf
 DECLARE_String(sys_log_dir);
 // for udf
@@ -570,6 +579,8 @@ DECLARE_Bool(enable_low_cardinality_cache_code);
 // so that each output block stays close to preferred_block_size_bytes.
 // When false, the fixed batch_size row behaviour is preserved.
 DECLARE_mBool(enable_adaptive_batch_size);
+// Read through BlockReader's BlockIterator implementations instead of VCollectIterator.
+DECLARE_mBool(enable_new_block_iterator);
 
 // be policy
 // whether check compaction checksum
@@ -929,14 +940,6 @@ DECLARE_mInt32(max_consumer_num_per_group);
 // this should be larger than FE config 'max_routine_load_task_num_per_be' (default 5)
 DECLARE_Int32(max_routine_load_thread_pool_size);
 
-// max external scan cache batch count, means cache max_memory_cache_batch_count * batch_size row
-// default is 20, batch_size's default value is 1024 means 20 * 1024 rows will be cached
-DECLARE_mInt32(max_memory_sink_batch_count);
-
-// This configuration is used for the context gc thread schedule period
-// note: unit is minute, default is 5min
-DECLARE_mInt32(scan_context_gc_interval_min);
-
 // es scroll keep-alive
 DECLARE_String(es_scroll_keepalive);
 
@@ -1294,7 +1297,8 @@ DECLARE_String(python_conda_root_path);
 DECLARE_String(python_venv_root_path);
 // python interpreter paths used by venv, e.g. /usr/bin/python3.7:/usr/bin/python3.6
 DECLARE_String(python_venv_interpreter_paths);
-// max python processes in global shared pool, each version can have up to this many processes
+// Maximum total number of Python UDF processes across all function pools on this BE.
+// Values <= 0 use the CPU core count as the default.
 DECLARE_mInt32(max_python_process_num);
 // Memory limit in bytes for all Python UDF processes; warning is logged when exceeded
 DECLARE_mInt64(python_udf_processes_memory_limit_bytes);
@@ -1395,9 +1399,14 @@ DECLARE_mInt64(file_cache_background_block_lru_update_queue_max_size);
 DECLARE_mBool(enable_file_cache_async_touch_on_get_or_set);
 DECLARE_mBool(enable_reader_dryrun_when_download_file_cache);
 DECLARE_mInt64(file_cache_background_monitor_interval_ms);
-DECLARE_mInt64(file_cache_background_ttl_gc_interval_ms);
-DECLARE_mInt64(file_cache_background_ttl_info_update_interval_ms);
-DECLARE_mInt64(file_cache_background_tablet_id_flush_interval_ms);
+// How long a tablet's file cache TTL policy may go without being confirmed from its meta before
+// it is fetched again. Loaded tablets confirm it on every meta sync.
+DECLARE_mInt64(file_cache_tablet_policy_refresh_interval_s);
+// The most tablet policies fetched per second.
+DECLARE_mInt64(file_cache_tablet_policy_refresh_batch);
+// The queue sweep moves blocks between the TTL queue and their class queue when their tablet's
+// TTL changed or ran out. Each cache path scans at most this many blocks per one-second round.
+DECLARE_mInt64(file_cache_queue_sweep_batch_blocks);
 DECLARE_Int32(file_cache_downloader_thread_num_min);
 DECLARE_Int32(file_cache_downloader_thread_num_max);
 // used to persist lru information before be reboot and load the info back
@@ -1533,6 +1542,10 @@ DECLARE_mInt32(snii_inline_read_max_segments);
 // Bigger blocks -> better per-block zstd on the dict region, larger cold
 // fetch+decompress unit per dict-block miss. Write side only.
 DECLARE_mInt32(snii_target_dict_block_bytes);
+// Write the SNII DICT gram summary, which lets a wildcard or regexp expansion skip the
+// dictionary blocks without the literal it must find. Write side only; segments without
+// one are walked in full.
+DECLARE_mBool(snii_dict_gram_summary);
 // Maximum process-memory share for SNII index builds. Above this share, writers with reclaimable posting arenas receive spill requests; zero disables the share trigger but keeps process-pressure backstops.
 DECLARE_mInt32(snii_index_build_max_memory_limit_percent);
 // Minimum reclaimable posting-arena size for a forced spill. Smaller requests remain pending.
@@ -1559,9 +1572,18 @@ DECLARE_mBool(inverted_index_ram_dir_enable);
 DECLARE_mBool(inverted_index_ram_dir_enable_when_base_compaction);
 // Norms cost one byte per segment row, including rows that hold no value for the field. A segment
 // holds one index per variant path, so writing norms for them costs rows * paths bytes. Turn this on
-// to leave norms out of every index on a variant path, whatever its "norms" property says; BM25
-// scoring (score()) on those indexes then fails.
+// to omit norms by default on variant paths; an explicit index "norms" property takes precedence.
+// BM25 scoring (score()) on analyzed indexes written without norms then fails.
 DECLARE_mBool(inverted_index_skip_norms_for_variant);
+// This setting affects only new writes to V3 inverted indexes on VARIANT paths. When enabled,
+// only rows that hold the path need a norm byte. Scores stay the same.
+// Sparse norms can save space when few rows contain the path. When most rows contain it,
+// the bitmap can make sparse norms larger than dense norms.
+// Turning it off does not rewrite existing indexes. BEs that support sparse norms use the
+// on-disk flag to read them even with the setting off. Older BEs without sparse norms support
+// see no norms for the field. MATCH still works, but score() fails. Enable only after all BEs
+// have been upgraded to support sparse norms.
+DECLARE_mBool(inverted_index_sparse_norms_for_variant);
 // use num_broadcast_buffer blocks as buffer to do broadcast
 DECLARE_Int32(num_broadcast_buffer);
 
@@ -1737,6 +1759,10 @@ DECLARE_mInt32(group_commit_queue_mem_limit);
 // group_commit_wal_max_disk_limit=1024 or group_commit_wal_max_disk_limit=10% can be automatically identified.
 DECLARE_mString(group_commit_wal_max_disk_limit);
 DECLARE_Bool(group_commit_wait_replay_wal_finish);
+// Startup flag: at EOS, require async loads to wait for local WAL sync before ACK (default off).
+DECLARE_Bool(group_commit_wal_sync_before_ack);
+// Positive startup limit for WAL sync workers shared across all WALs on a BE (default 8).
+DECLARE_Int32(group_commit_wal_sync_max_threads);
 // Max WAL count for one table before rejecting async group commit loads. 0 means no limit.
 DECLARE_mInt32(group_commit_max_wal_num_per_table);
 // Max time(ms) to wait for creating group commit plan fragment. 0 means no timeout.
@@ -2133,6 +2159,8 @@ DECLARE_Int32(ann_index_build_threads_per_task);
 DECLARE_mInt32(max_segment_partial_column_cache_size);
 // Minimum segment rows required to persist an ANN index.
 DECLARE_mInt64(ann_index_build_min_segment_rows);
+// Maximum number of inverted lists derived from ivf_cluster_rows for one ANN segment.
+DECLARE_mInt32(ann_index_ivf_max_nlist);
 DECLARE_mBool(enable_ann_index_empty_array);
 
 DECLARE_mBool(enable_prefill_output_dbm_agg_cache_after_compaction);
@@ -2287,6 +2315,17 @@ std::vector<std::vector<std::string>> get_config_info();
 Status set_fuzzy_configs();
 
 void update_config(const std::string& field, const std::string& value);
+
+void set_base_conf_path(const std::string& conf_path);
+std::string get_base_conf_path();
+void set_custom_conf_path(const std::string& conf_path);
+std::string get_custom_conf_path();
+
+// Read a single string config from the effective BE config files (be.conf overlaid by
+// be_custom.conf if present) without reloading unrelated in-memory configs.
+Status read_effective_string_config(const std::string& key, std::string* value, bool* found,
+                                    const std::string& base_conf_path = "",
+                                    const std::string& custom_conf_path = "");
 
 } // namespace config
 } // namespace doris

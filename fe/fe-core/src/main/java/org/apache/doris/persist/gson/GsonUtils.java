@@ -138,7 +138,6 @@ import org.apache.doris.cloud.catalog.CloudReplica;
 import org.apache.doris.cloud.catalog.CloudTablet;
 import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.cloud.load.CloudBrokerLoadJob;
-import org.apache.doris.cloud.load.CopyJob;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.RangeUtils;
 import org.apache.doris.datasource.CatalogIf;
@@ -629,7 +628,6 @@ public class GsonUtils {
                     .registerSubtype(BrokerLoadJob.class, BrokerLoadJob.class.getSimpleName())
                     .registerSubtype(BulkLoadJob.class, BulkLoadJob.class.getSimpleName())
                     .registerSubtype(CloudBrokerLoadJob.class, CloudBrokerLoadJob.class.getSimpleName())
-                    .registerSubtype(CopyJob.class, CopyJob.class.getSimpleName())
                     .registerSubtype(InsertLoadJob.class, InsertLoadJob.class.getSimpleName())
                     .registerSubtype(SparkLoadJob.class, SparkLoadJob.class.getSimpleName())
                     .registerSubtype(IngestionLoadJob.class, IngestionLoadJob.class.getSimpleName());

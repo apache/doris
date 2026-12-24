@@ -29,7 +29,7 @@ suite("create_table_use_policy_by_hdfs") {
         endPoint = endPoint.substring(i + 1)
         httpTest {
             endpoint endPoint
-            uri metaUri
+            opsUri metaUri
             op "get"
             check check_func
         }

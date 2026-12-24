@@ -33,7 +33,7 @@ suite("test_variant_values_index_add_drop", "p0,nonConcurrent") {
     }
     def rowsets = {
         sql_return_maparray("SHOW TABLETS FROM vvi_add_drop").collectMany { tablet ->
-            def (code, out, err) = curl("GET", tablet.MetaUrl + "?byte_to_base64=true&include_cloud_rowsets=true")
+            def (code, out, err) = opsGet(tablet.MetaUrl + "?byte_to_base64=true&include_cloud_rowsets=true")
             assertEquals(0, code, err)
             parseJson(out).rs_metas
         }

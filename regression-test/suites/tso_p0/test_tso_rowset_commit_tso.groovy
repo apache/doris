@@ -19,7 +19,7 @@ import org.apache.doris.regression.util.Http
 
 suite("test_tso_rowset_commit_tso", "nonConcurrent") {
     def url = String.format("http://%s/api/tso", context.config.feHttpAddress)
-    def tsoResp = Http.GET(url, true, true)
+    def tsoResp = Http.opsGet(url, true, true)
     if (tsoResp.code != 0) {
         logger.info("tso api not available, skip test_tso_rowset_commit_tso")
         return

@@ -17,6 +17,7 @@
 
 #include "format_v2/lance/lance_session_manager.h"
 
+#include <arrow/c/abi.h>
 #include <lance/lance.h>
 
 #include <algorithm>

@@ -39,6 +39,29 @@ class MongoSchemaTest {
     }
 
     @Test
+    void explicitUuidRequiresStandardBinarySubtypeIncludingNestedDefaults() {
+        String manifest = "{\"sample.records\":{\"columns\":["
+                + "{\"name\":\"u\",\"path\":[\"u\"],\"doris_type\":\"UUID\",\"bson_types\":[\"binData\"]},"
+                + "{\"name\":\"a\",\"path\":[\"a\"],\"doris_type\":\"ARRAY<UUID>\"},"
+                + "{\"name\":\"s\",\"path\":[\"s\"],\"doris_type\":\"STRUCT<u:UUID>\"}]}}";
+        MongoSchema schema = MongoSchema.resolve("sample.records", collection("{}"),
+                MongoCatalogProperties.of(Map.of("mongodb.uri", "mongodb://localhost:27017",
+                        "mongodb.schema", manifest)));
+        Assertions.assertEquals(ConnectorType.of("UUID"), schema.getColumns().get(0).getType());
+        Assertions.assertEquals(4, schema.getBindings().get(0).toDocument().getInteger("subtype"));
+        for (int index : List.of(1, 2)) {
+            Document child = schema.getBindings().get(index).toDocument().getList("children", Document.class).get(0);
+            Assertions.assertEquals(4, child.getInteger("subtype"));
+        }
+        String legacy = manifest.replace("\"name\":\"u\"", "\"name\":\"u\",\"subtype\":3");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> MongoSchema.resolve("sample.records",
+                collection("{}"), MongoCatalogProperties.of(Map.of("mongodb.uri", "mongodb://localhost:27017",
+                        "mongodb.schema", legacy))));
+        Assertions.assertEquals(ConnectorType.of("JSONB"),
+                resolve("validator", collection("{v:{bsonType:'binData'}}")).getColumns().get(0).getType());
+    }
+
+    @Test
     void mapsValidatorWithoutPromisingHistoricalNonNullValues() {
         MongoSchema schema = resolve("validator", collection("{_id:{bsonType:'objectId'},"
                 + "sequence:{bsonType:['int','long','null']},label:{bsonType:'string'}}"));
