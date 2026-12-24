@@ -178,7 +178,7 @@ public class PaimonScanPlanProviderTest {
             PredicateBuilder predicates = new PredicateBuilder(evolved.rowType());
             PaimonFileIndexPruner renamed = new PaimonFileIndexPruner(evolved,
                     Collections.singletonList(predicates.equal(0, 5)));
-            Assertions.assertTrue(renamed.registerNativeFile(file));
+            Assertions.assertTrue(renamed.shouldEvaluateFileIndex(file));
             Assertions.assertTrue(renamed.canSkip(split, file));
             PaimonFileIndexPruner match = new PaimonFileIndexPruner(evolved,
                     Collections.singletonList(predicates.equal(0, 1)));
@@ -266,19 +266,19 @@ public class PaimonScanPlanProviderTest {
             String json = table.fileIO().readFileUtf8(schema);
             table.fileIO().delete(schema, false);
             try {
-                Assertions.assertTrue(missing.registerNativeFile(file));
+                Assertions.assertTrue(missing.shouldEvaluateFileIndex(file));
                 Assertions.assertFalse(missing.canSkip(first, file));
             } finally {
                 table.fileIO().overwriteFileUtf8(schema, json);
             }
-            Assertions.assertFalse(missing.registerNativeFile(other));
+            Assertions.assertFalse(missing.shouldEvaluateFileIndex(other));
             Map<String, String> metrics = new HashMap<>();
             missing.appendMetrics(metrics);
             Assertions.assertEquals("1", metrics.get("file_index_read_failures"));
             Assertions.assertEquals("2", metrics.get("native_files_after_file_index"));
             PaimonFileIndexPruner fresh = new PaimonFileIndexPruner(evolved,
                     Collections.singletonList(predicates.equal(0, 4)));
-            Assertions.assertTrue(fresh.registerNativeFile(other));
+            Assertions.assertTrue(fresh.shouldEvaluateFileIndex(other));
             Assertions.assertTrue(fresh.canSkip(last, other));
         }
     }

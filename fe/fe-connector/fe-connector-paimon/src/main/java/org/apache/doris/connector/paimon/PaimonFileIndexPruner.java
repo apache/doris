@@ -61,7 +61,7 @@ final class PaimonFileIndexPruner {
     }
 
     /** Count the file once before sub-splitting and return whether it needs an authenticated index read. */
-    boolean registerNativeFile(DataFileMeta file) {
+    boolean shouldEvaluateFileIndex(DataFileMeta file) {
         nativeFiles++;
         return !indexReadDisabled && file.embeddedIndex() == null && !failedSchemas.contains(file.schemaId())
                 && file.extraFiles().stream().anyMatch(name -> name.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX));

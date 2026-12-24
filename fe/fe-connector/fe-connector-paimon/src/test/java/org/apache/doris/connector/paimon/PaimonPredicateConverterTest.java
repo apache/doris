@@ -93,6 +93,28 @@ public class PaimonPredicateConverterTest {
     }
 
     @Test
+    public void signedZeroInclusiveBoundsRemainResidual() {
+        RowType rowType = RowType.builder().field("d", DataTypes.DOUBLE()).build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+        ConnectorColumnRef d = new ConnectorColumnRef("d", ConnectorType.of("DOUBLE"));
+        for (double value : new double[] {0.0, -0.0}) {
+            ConnectorLiteral zero = ConnectorLiteral.ofDouble(value);
+            Assertions.assertTrue(converter.convert(new ConnectorComparison(
+                    ConnectorComparison.Operator.GE, d, zero)).isEmpty());
+            Assertions.assertTrue(converter.convert(new ConnectorComparison(
+                    ConnectorComparison.Operator.LE, d, zero)).isEmpty());
+            Assertions.assertEquals(1, converter.convert(new ConnectorComparison(
+                    ConnectorComparison.Operator.GT, d, zero)).size());
+            Assertions.assertEquals(1, converter.convert(new ConnectorComparison(
+                    ConnectorComparison.Operator.LT, d, zero)).size());
+        }
+        Assertions.assertEquals(1, converter.convert(new ConnectorComparison(
+                ConnectorComparison.Operator.GE, d, ConnectorLiteral.ofDouble(-1.0))).size());
+        Assertions.assertEquals(1, converter.convert(new ConnectorComparison(
+                ConnectorComparison.Operator.LE, d, ConnectorLiteral.ofDouble(1.0))).size());
+    }
+
+    @Test
     public void ntzPushedWithUtcSemantics() {
         RowType rowType = RowType.builder().field("ts", DataTypes.TIMESTAMP()).build();
         LocalDateTime literal = LocalDateTime.of(2021, 3, 14, 1, 59, 26);

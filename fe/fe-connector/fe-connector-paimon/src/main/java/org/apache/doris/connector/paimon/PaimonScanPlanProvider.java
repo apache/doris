@@ -1748,7 +1748,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private boolean canSkipByFileIndex(PaimonFileIndexPruner pruner, DataSplit split, DataFileMeta file) {
-        if (!pruner.registerNativeFile(file)) {
+        if (!pruner.shouldEvaluateFileIndex(file)) {
             return false;
         }
         try {

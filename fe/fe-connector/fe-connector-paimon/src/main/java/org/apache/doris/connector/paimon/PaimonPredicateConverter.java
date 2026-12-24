@@ -174,11 +174,11 @@ public class PaimonPredicateConverter {
             }
             return null;
         }
+        // Paimon orders -0.0 before +0.0 and hashes their bits separately. Doris treats them as
+        // equal, so equality and inclusive bounds at zero must stay with the BE.
         switch (cmp.getOperator()) {
             case EQ:
             case EQ_FOR_NULL:
-                // Bloom indexes hash the IEEE bits. Doris equality matches both signs of zero,
-                // so a single probe cannot rule out the file. Keep the comparison as a residual.
                 if (isDoubleZero(value)) {
                     return null;
                 }
@@ -193,11 +193,11 @@ public class PaimonPredicateConverter {
             case LT:
                 return builder.lessThan(idx, value);
             case LE:
-                return builder.lessOrEqual(idx, value);
+                return isDoubleZero(value) ? null : builder.lessOrEqual(idx, value);
             case GT:
                 return builder.greaterThan(idx, value);
             case GE:
-                return builder.greaterOrEqual(idx, value);
+                return isDoubleZero(value) ? null : builder.greaterOrEqual(idx, value);
             default:
                 return null;
         }
