@@ -17,9 +17,11 @@
 
 #include "exec/sink/writer/paimon/ffi_paimon_write_backend.h"
 
+#include <arrow/array.h>
 #include <arrow/c/bridge.h>
 #include <arrow/record_batch.h>
 #include <arrow/type.h>
+#include <fmt/format.h>
 #include <paimon_rust/paimon.h>
 
 #include <algorithm>
@@ -89,7 +91,8 @@ struct RustHandleDeleter {
 template <typename T, void (*Free)(T*)>
 using RustHandle = std::unique_ptr<T, RustHandleDeleter<T, Free>>;
 
-Status rust_status(paimon_error* error, const char* operation) {
+Status rust_status(paimon_error* error, const char* operation,
+                   const arrow::RecordBatch* batch = nullptr) {
     if (error == nullptr) {
         return Status::OK();
     }
@@ -99,9 +102,21 @@ Status rust_status(paimon_error* error, const char* operation) {
         return Status::Error<ErrorCode::QUERY_MEMORY_EXCEEDED>(
                 "Paimon Rust {} exhausted its resource budget", operation);
     }
-    // SDK errors may include storage options. Do not copy credential values into query errors.
-    return Status::InternalError("Paimon Rust {} failed, SDK error code={}", operation,
-                                 error->code);
+    auto status = Status::InternalError("Paimon Rust {} failed, SDK error code={}", operation,
+                                        error->code);
+    // SDK messages may contain storage credentials. Reconstruct NOT NULL violations
+    // from the exported table schema and the batch's top-level SQL nulls only.
+    if (error->code == 4 && batch != nullptr) {
+        for (int i = 0; i < batch->num_columns(); ++i) {
+            const auto& field = batch->schema()->field(i);
+            if (!field->nullable() && batch->column(i)->null_count() > 0) {
+                status.append(
+                        fmt::format(". Cannot write null to non-null column({})", field->name()));
+                break;
+            }
+        }
+    }
+    return status;
 }
 
 void append_big_endian(std::string& output, uint32_t value) {
@@ -307,7 +322,7 @@ public:
                 SCOPED_TIMER(_write_timer);
                 Status status = rust_status(
                         paimon_table_write_write_arrow_batch(_writer.get(), &array, &schema),
-                        "write");
+                        "write", batch.get());
                 RETURN_IF_ERROR(status);
             }
             COUNTER_UPDATE(_input_batches, 1);

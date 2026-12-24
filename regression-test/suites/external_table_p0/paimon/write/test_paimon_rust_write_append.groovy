@@ -243,8 +243,12 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                 sql("SELECT CAST(CAST(ts AS DATETIMEV2(6)) AS STRING) FROM t_ltz ORDER BY id"))
         sql "SET time_zone='${originalTimeZone}'"
 
-        sql """INSERT INTO t_index_types VALUES
-            (1,true,0.5,'1969-12-31','1969-12-31 23:59:59.999999'), (2,false,-1.5,'2020-02-02',NULL)"""
+        // INSERT ... VALUES skips profile collection even when enable_profile is set.
+        sql """INSERT INTO t_index_types
+            SELECT 1, true, CAST(0.5 AS DOUBLE), DATE '1969-12-31',
+                   CAST('1969-12-31 23:59:59.999999' AS DATETIMEV2(6))
+            UNION ALL
+            SELECT 2, false, CAST(-1.5 AS DOUBLE), DATE '2020-02-02', CAST(NULL AS DATETIMEV2(6))"""
         checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
         ["active", "ts"].each { checkIndex("t_index_types", it, "bitmap", 2) }
         ["v", "d"].each { checkIndex("t_index_types", it, "bloom-filter", 2) }

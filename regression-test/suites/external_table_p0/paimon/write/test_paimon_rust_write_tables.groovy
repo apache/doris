@@ -148,9 +148,10 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             assertEquals(sql("SELECT 1, ${name == 't_mor' ? 13 : 3}"), sql("SELECT id, v FROM ${name}"))
             compareWithSpark(name)
         }
-        sql "INSERT INTO t_kind VALUES (1,10,'+I'), (2,20,'+I')"
+        // StmtExecutor skips INSERT ... VALUES profiles, so checkWriter needs INSERT ... SELECT.
+        sql "INSERT INTO t_kind SELECT 1,10,'+I' UNION ALL SELECT 2,20,'+I'"
         checkWriter()
-        sql "INSERT INTO t_kind VALUES (1,11,'+U'), (2,20,'-D')"
+        sql "INSERT INTO t_kind SELECT 1,11,'+U' UNION ALL SELECT 2,20,'-D'"
         checkWriter()
         assertEquals(sql("SELECT 1, 11, '+U'"), sql("SELECT id, v, op FROM t_kind"))
         compareWithSpark("t_kind")
@@ -165,7 +166,10 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         }
         compareWithSpark("t_pending")
 
-        sql """INSERT INTO t_vector VALUES (1,NULL), (2,array(CAST(1.5 AS FLOAT),CAST(-3.5 AS FLOAT)))"""
+        sql """INSERT INTO t_vector
+            SELECT 1, CAST(NULL AS ARRAY<FLOAT>)
+            UNION ALL
+            SELECT 2, array(CAST(1.5 AS FLOAT), CAST(-3.5 AS FLOAT))"""
         checkWriter()
         assertEquals([[1]], sql("SELECT id FROM t_vector WHERE embedding IS NULL"))
         assertEquals([[2]], sql("SELECT id FROM t_vector WHERE embedding[1]=1.5 AND embedding[2]=-3.5"))
@@ -175,9 +179,10 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         }
         assertEquals([[1],[2]], sql("SELECT id FROM t_vector ORDER BY id"))
 
-        sql """INSERT INTO t_variant VALUES
-            (1,parse_to_variant('{"n":7}'),array(parse_to_variant('{"n":8}'),CAST(NULL AS VARIANT))),
-            (2,CAST(NULL AS VARIANT),NULL)"""
+        sql """INSERT INTO t_variant
+            SELECT 1, parse_to_variant('{"n":7}'), array(parse_to_variant('{"n":8}'), CAST(NULL AS VARIANT))
+            UNION ALL
+            SELECT 2, CAST(NULL AS VARIANT), CAST(NULL AS ARRAY<VARIANT>)"""
         checkWriter()
         assertEquals([[1,7],[2,null]], sql("SELECT id, CAST(v['n'] AS INT) FROM t_variant ORDER BY id"))
         assertEquals([[2]], sql("SELECT id FROM t_variant WHERE v IS NULL AND items IS NULL"))

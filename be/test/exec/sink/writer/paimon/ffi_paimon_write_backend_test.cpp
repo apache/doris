@@ -34,6 +34,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_variant_v2.h"
 #include "exec/common/endian.h"
 #include "exec/sink/writer/paimon/jni_paimon_write_backend.h"
 #include "runtime/exec_env.h"
@@ -539,6 +540,31 @@ TEST_F(FfiPaimonWriteBackendTest, UncompressedOrcReleasesPreparedFilesOnAbort) {
         }
     }
     EXPECT_TRUE(found_orc);
+    ASSERT_TRUE(_writer->abort().ok());
+    EXPECT_EQ(file_count(), 0);
+}
+
+TEST_F(FfiPaimonWriteBackendTest, ReportsNullInRequiredVariantColumn) {
+    _sink.__set_column_names({"payload"});
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,"fields":[{"id":0,"name":"payload","type":"VARIANT NOT NULL"}],
+        "highestFieldId":0,"partitionKeys":[],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"parquet"},"timeMillis":0
+    })");
+    auto opened = open();
+    ASSERT_TRUE(opened.ok()) << opened;
+    auto type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto data = type->create_column();
+    data->insert_default();
+    Block block({{std::move(data), type, "payload"}});
+    auto status = write(block);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("Paimon Rust write failed, SDK error code=4"),
+              std::string::npos)
+            << status;
+    EXPECT_NE(status.to_string().find("Cannot write null to non-null column(payload)"),
+              std::string::npos)
+            << status;
     ASSERT_TRUE(_writer->abort().ok());
     EXPECT_EQ(file_count(), 0);
 }
