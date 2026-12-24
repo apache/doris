@@ -309,21 +309,7 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
 
         // We ensure that the rowCount remains unchanged in order to make the cost of each plan comparable.
         if (groupExpression.getOwnerGroup().getStatistics() == null) {
-            Statistics inputStats = newStats;
-            Statistics otherInputStats = null;
-            if (plan instanceof Join && ((Join) plan).getJoinType().isSemiOrAntiJoin()) {
-                // The output omits the matching side, but the predicates still reference both inputs.
-                inputStats = groupExpression.childStatistics(0);
-                otherInputStats = groupExpression.childStatistics(1);
-            }
-            boolean isReliable = true;
-            for (Expression expression : plan.getExpressions()) {
-                if (inputStats.isInputSlotsUnknown(expression.getInputSlots(), otherInputStats)) {
-                    isReliable = false;
-                    break;
-                }
-            }
-            groupExpression.getOwnerGroup().setStatsReliable(isReliable);
+            groupExpression.getOwnerGroup().setStatsReliable(isStatsReliable(plan));
             groupExpression.getOwnerGroup().setStatistics(newStats);
         } else {
             // the reason why we update col stats here.
@@ -348,6 +334,36 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         StatsCalculator statsCalculator = new StatsCalculator(groupExpression, false,
                 Collections.emptyMap(), context);
         statsCalculator.estimate();
+    }
+
+    private boolean isStatsReliable(Plan plan) {
+        // Only equality keys drive the unknown-statistics fallback for join reordering and costing.
+        List<? extends Expression> expressions = plan instanceof Join
+                ? ((Join) plan).getEqualPredicates() : plan.getExpressions();
+        int arity = groupExpression.arity();
+        if (arity == 0 || expressions.isEmpty()) {
+            return true;
+        }
+
+        // Output slots may be renamed by projections or dropped by semi and anti joins.
+        Statistics inputStats;
+        Statistics otherInputStats = arity == 2 ? groupExpression.childStatistics(1) : null;
+        if (arity <= 2) {
+            inputStats = groupExpression.childStatistics(0);
+        } else {
+            // Index the inputs once for variadic set operations instead of scanning every child per slot.
+            StatisticsBuilder inputs = new StatisticsBuilder();
+            for (Group child : groupExpression.children()) {
+                inputs.putColumnStatistics(child.getStatistics().columnStatistics());
+            }
+            inputStats = inputs.build();
+        }
+        for (Expression expression : expressions) {
+            if (inputStats.isInputSlotsUnknown(expression.getInputSlots(), otherInputStats)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override

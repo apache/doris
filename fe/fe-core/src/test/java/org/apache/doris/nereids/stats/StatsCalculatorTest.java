@@ -31,16 +31,20 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.hint.DistributeHint;
+import org.apache.doris.nereids.jobs.cascades.OptimizeGroupJob;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
@@ -59,6 +63,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.IntegerType;
@@ -790,6 +795,103 @@ public class StatsCalculatorTest {
         Assertions.assertEquals(10, output.getRowCount());
         Assertions.assertEquals(ImmutableSet.of(a), output.columnStatistics().keySet());
         Mockito.verifyNoInteractions(discarded);
+    }
+
+    @Test
+    public void testProjectReliabilityUsesInputSlot() {
+        SlotReference input = new SlotReference("a", IntegerType.INSTANCE);
+        Group child = newFakeGroup();
+        child.setStatistics(new Statistics(100, ImmutableMap.of(input, ColumnStatistic.UNKNOWN)));
+        Alias output = new Alias(input, "b");
+        LogicalProject<GroupPlan> project = new LogicalProject<>(ImmutableList.of(output), new GroupPlan(child));
+        GroupExpression expression = new GroupExpression(project, ImmutableList.of(child));
+        Group owner = new Group(null, expression, null);
+        StatsCalculator.estimate(expression, null);
+
+        Assertions.assertEquals(ImmutableSet.of(output.toSlot()), owner.getStatistics().columnStatistics().keySet());
+        Assertions.assertFalse(owner.isStatsReliable());
+    }
+
+    @Test
+    public void testExceptReliabilityUsesAllInputs() {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        SlotReference c = new SlotReference("c", IntegerType.INSTANCE);
+        ColumnStatistic known = new ColumnStatisticBuilder(100).setNdv(10).build();
+        Group first = newFakeGroup();
+        Group second = newFakeGroup();
+        Group third = newFakeGroup();
+        first.setStatistics(new Statistics(100, ImmutableMap.of(a, known)));
+        second.setStatistics(new Statistics(100, ImmutableMap.of(b, known)));
+        third.setStatistics(new Statistics(100, ImmutableMap.of(c, ColumnStatistic.UNKNOWN)));
+        LogicalExcept except = new LogicalExcept(Qualifier.DISTINCT, ImmutableList.of(a),
+                ImmutableList.of(ImmutableList.of(a), ImmutableList.of(b), ImmutableList.of(c)),
+                ImmutableList.of(new GroupPlan(first), new GroupPlan(second), new GroupPlan(third)));
+        GroupExpression expression = new GroupExpression(except, ImmutableList.of(first, second, third));
+        Group owner = new Group(null, expression, null);
+        StatsCalculator.estimate(expression, null);
+
+        Assertions.assertFalse(owner.isStatsReliable());
+    }
+
+    @Test
+    public void testSemiJoinCommutesWithUnknownResidual() {
+        LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(1, "l", 0);
+        LogicalOlapScan right = PlanConstructor.newLogicalOlapScan(2, "r", 0);
+        EqualTo key = new EqualTo(left.getOutput().get(0), right.getOutput().get(0));
+        LessThan residual = new LessThan(left.getOutput().get(1), right.getOutput().get(1));
+        LogicalJoin<Plan, Plan> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
+                ImmutableList.of(key), ImmutableList.of(residual), left, right, JoinReorderContext.EMPTY);
+        ConnectContext previousContext = ConnectContext.get();
+        try {
+            CascadesContext context = MemoTestUtils.createCascadesContext(join);
+            Group root = context.getMemo().getRoot();
+            GroupExpression expression = root.getLogicalExpression();
+            // Model two join clusters. LEFT_ZIG_ZAG cannot commute them even when the left input is smaller.
+            expression.child(0).setStatistics(new Statistics(10_000, 2, ImmutableMap.of(
+                    key.left(), new ColumnStatisticBuilder(10_000).setNdv(100).build(),
+                    residual.left(), ColumnStatistic.UNKNOWN)));
+            expression.child(1).setStatistics(new Statistics(10_000_000, 2, ImmutableMap.of(
+                    key.right(), new ColumnStatisticBuilder(10_000_000).setNdv(100).build(),
+                    residual.right(), ColumnStatistic.UNKNOWN)));
+            StatsCalculator.estimate(expression, context);
+            context.pushJob(new OptimizeGroupJob(root, context.getCurrentJobContext()));
+            context.getJobScheduler().executeJobPool(context);
+
+            Assertions.assertTrue(root.getLogicalExpressions().stream().anyMatch(candidate ->
+                    ((LogicalJoin<?, ?>) candidate.getPlan()).getJoinType().isRightSemiJoin()
+                            && candidate.child(1) == expression.child(0)));
+        } finally {
+            ConnectContext.remove();
+            if (previousContext != null) {
+                previousContext.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testJoinReliabilityIgnoresNonEqualityPredicates() {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        Group left = newFakeGroup();
+        Group right = newFakeGroup();
+        left.setStatistics(new Statistics(100, ImmutableMap.of(a, ColumnStatistic.UNKNOWN)));
+        right.setStatistics(new Statistics(100, ImmutableMap.of(b, ColumnStatistic.UNKNOWN)));
+        LogicalJoin<GroupPlan, GroupPlan> join = new LogicalJoin<>(JoinType.INNER_JOIN,
+                ImmutableList.of(), ImmutableList.of(new LessThan(a, b)),
+                new GroupPlan(left), new GroupPlan(right), JoinReorderContext.EMPTY);
+        GroupExpression expression = new GroupExpression(join, ImmutableList.of(left, right));
+        Group owner = new Group(null, expression, null);
+        StatsCalculator.estimate(expression, null);
+
+        Assertions.assertTrue(owner.isStatsReliable());
+
+        LogicalJoin<Plan, Plan> withEquality = join.withJoinConjuncts(
+                ImmutableList.of(new NullSafeEqual(a, b)), join.getOtherJoinConjuncts(), JoinReorderContext.EMPTY);
+        GroupExpression withKey = new GroupExpression(withEquality, ImmutableList.of(left, right));
+        Group keyedOwner = new Group(null, withKey, null);
+        StatsCalculator.estimate(withKey, null);
+        Assertions.assertFalse(keyedOwner.isStatsReliable());
     }
 
     @Test
