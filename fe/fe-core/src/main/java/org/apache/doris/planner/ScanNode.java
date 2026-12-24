@@ -73,6 +73,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -80,7 +81,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 
 /**
  * Representation of the common elements of all scan nodes.
@@ -676,12 +676,18 @@ public abstract class ScanNode extends PlanNode implements SplitGenerator {
     // In cloud mode, meta read lock is not enough to keep a snapshot of the partition versions.
     // After all scan node are collected, it is possible to gain a snapshot of the partition version.
     public static void setVisibleVersionForOlapScanNodes(List<ScanNode> scanNodes) throws UserException {
+        setVisibleVersionForOlapScanNodes(scanNodes, Collections.emptyMap());
+    }
+
+    public static void setVisibleVersionForOlapScanNodes(
+            List<ScanNode> scanNodes, Map<Long, Long> pinnedPartitionVersions) throws UserException {
         if (Config.isNotCloudMode()) {
             return;
         }
 
         List<CloudPartition> partitions = new ArrayList<>();
         Set<Long> partitionSet = new HashSet<>();
+        Map<Long, Long> visibleVersionMap = Maps.newHashMap();
         boolean hasIncrementalRead = false;
         for (ScanNode node : scanNodes) {
             if (!(node instanceof OlapScanNode)) {
@@ -698,6 +704,10 @@ public abstract class ScanNode extends PlanNode implements SplitGenerator {
                 hasIncrementalRead = true;
             }
             for (Long id : scanNode.getSelectedPartitionIds()) {
+                if (pinnedPartitionVersions != null && pinnedPartitionVersions.containsKey(id)) {
+                    visibleVersionMap.put(id, pinnedPartitionVersions.get(id));
+                    continue;
+                }
                 if (!partitionSet.contains(id)) {
                     partitionSet.add(id);
                     partitions.add((CloudPartition) table.getPartition(id));
@@ -705,7 +715,6 @@ public abstract class ScanNode extends PlanNode implements SplitGenerator {
             }
         }
 
-        Map<Long, Long> visibleVersionMap = Maps.newHashMap();
         if (!partitions.isEmpty()) {
             List<Long> versions;
             try {
@@ -733,9 +742,9 @@ public abstract class ScanNode extends PlanNode implements SplitGenerator {
             }
 
             // ATTN: the table ids are ignored here because the both id are allocated from a same id generator.
-            visibleVersionMap = IntStream.range(0, versions.size())
-                    .boxed()
-                    .collect(Collectors.toMap(i -> partitions.get(i).getId(), versions::get));
+            for (int i = 0; i < versions.size(); i++) {
+                visibleVersionMap.put(partitions.get(i).getId(), versions.get(i));
+            }
         }
 
         for (ScanNode node : scanNodes) {

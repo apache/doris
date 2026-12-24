@@ -18,7 +18,11 @@
 package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
@@ -29,8 +33,10 @@ import org.apache.doris.transaction.TransactionEntry;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -51,7 +57,8 @@ public class PruneEmptyPartition extends OneRewriteRuleFactory {
             LogicalOlapScan scan = ctx.root;
             OlapTable table = scan.getTable();
             List<Long> partitionIdsToPrune = scan.getSelectedPartitionIds();
-            List<Long> ids = table.selectNonEmptyPartitionIds(partitionIdsToPrune, scan.getStreamReadMode());
+            List<Long> ids = selectNonEmptyPartitionIds(table, scan, partitionIdsToPrune,
+                    ctx.statementContext == null ? null : ctx.statementContext.getCloudPartitionVersionSnapshots());
             if (ctx.connectContext != null && ctx.connectContext.isTxnModel()) {
                 // In transaction load, need to add empty partitions which have invisible data of sub transactions
                 selectNonEmptyPartitionIdsForTxnLoad(ctx.connectContext.getTxnEntry(), table, scan.getSelectedIndexId(),
@@ -74,6 +81,41 @@ public class PruneEmptyPartition extends OneRewriteRuleFactory {
             }
             return scan.withSelectedPartitionIds(ids);
         }).toRule(RuleType.PRUNE_EMPTY_PARTITION);
+    }
+
+    private static List<Long> selectNonEmptyPartitionIds(OlapTable table, LogicalOlapScan scan,
+            List<Long> partitionIdsToPrune, Map<Long, Pair<Long, Long>> pinnedCloudVersions) {
+        if (Config.isNotCloudMode()
+                || pinnedCloudVersions == null
+                || pinnedCloudVersions.isEmpty()
+                || table instanceof OlapTableStreamWrapper
+                || (table instanceof OlapTableWrapper && ((OlapTableWrapper) table).hasFixedVisibleVersions())) {
+            return table.selectNonEmptyPartitionIds(partitionIdsToPrune, scan.getStreamReadMode());
+        }
+        List<Long> unpinned = new ArrayList<>();
+        for (Long partitionId : partitionIdsToPrune) {
+            if (!pinnedCloudVersions.containsKey(partitionId)) {
+                unpinned.add(partitionId);
+            }
+        }
+        if (unpinned.size() == partitionIdsToPrune.size()) {
+            return table.selectNonEmptyPartitionIds(partitionIdsToPrune, scan.getStreamReadMode());
+        }
+        Set<Long> unpinnedNonEmpty = unpinned.isEmpty()
+                ? new HashSet<>()
+                : new HashSet<>(table.selectNonEmptyPartitionIds(unpinned, scan.getStreamReadMode()));
+        List<Long> result = new ArrayList<>(partitionIdsToPrune.size());
+        for (Long partitionId : partitionIdsToPrune) {
+            Pair<Long, Long> pinned = pinnedCloudVersions.get(partitionId);
+            if (pinned != null) {
+                if (pinned.first > Partition.PARTITION_INIT_VERSION) {
+                    result.add(partitionId);
+                }
+            } else if (unpinnedNonEmpty.contains(partitionId)) {
+                result.add(partitionId);
+            }
+        }
+        return result;
     }
 
     private void selectNonEmptyPartitionIdsForTxnLoad(TransactionEntry txnEntry, OlapTable table, long indexId,
