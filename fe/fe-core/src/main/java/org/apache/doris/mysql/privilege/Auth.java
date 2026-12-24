@@ -30,8 +30,6 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.InfoSchemaDb;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.cloud.datasource.CloudInternalCatalog;
-import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.AuthorizationException;
@@ -91,8 +89,8 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
-
 
 public class Auth implements Writable {
     private static final Logger LOG = LogManager.getLogger(Auth.class);
@@ -163,6 +161,14 @@ public class Auth implements Writable {
         return passwdPolicyManager;
     }
 
+    public boolean isSecureInitialization() {
+        return userManager.isSecureInitialization();
+    }
+
+    public void setSecureInitialization() {
+        userManager.setSecureInitialization();
+    }
+
     public boolean doesRoleExist(String qualifiedRole) {
         return roleManager.getRole(qualifiedRole) != null;
     }
@@ -189,21 +195,20 @@ public class Auth implements Writable {
      * check password, if matched, save the userIdentity in matched entry.
      * the following auth checking should use userIdentity saved in currentUser.
      */
-    public void checkPassword(String remoteUser, String remoteHost, byte[] remotePasswd, byte[] randomString,
-            List<UserIdentity> currentUser) throws AuthenticationException {
-        if ((ROOT_USER.equals(remoteUser) || ADMIN_USER.equals(remoteUser)) && Config.skip_localhost_auth_check
-                && "127.0.0.1".equals(remoteHost)) {
+    public boolean checkPassword(String remoteUser, String remoteHost, byte[] remotePasswd, byte[] randomString,
+            List<UserIdentity> currentUser, AuthenticationProtocol protocol) throws AuthenticationException {
+        if (BootstrapAuthPolicy.isRecoveryLogin(remoteUser, remoteHost, protocol, isSecureInitialization())) {
             // in case user forget password.
             if (remoteUser.equals(ROOT_USER)) {
                 currentUser.add(UserIdentity.ROOT);
             } else {
                 currentUser.add(UserIdentity.ADMIN);
             }
-            return;
+            return false;
         }
         readLock();
         try {
-            userManager.checkPassword(remoteUser, remoteHost, remotePasswd, randomString, currentUser);
+            return userManager.checkPassword(remoteUser, remoteHost, remotePasswd, randomString, currentUser, protocol);
         } finally {
             readUnlock();
         }
@@ -258,12 +263,17 @@ public class Auth implements Writable {
                 checkAccountLocked(currentUser.get(0));
             }
         } else {
-            readLock();
-            try {
-                userManager.checkPlainPassword(remoteUser, remoteHost, remotePasswd, currentUser);
-            } finally {
-                readUnlock();
-            }
+            checkLocalPlainPassword(remoteUser, remoteHost, remotePasswd, currentUser);
+        }
+    }
+
+    public void checkLocalPlainPassword(String remoteUser, String remoteHost, String remotePasswd,
+            List<UserIdentity> currentUser) throws AuthenticationException {
+        readLock();
+        try {
+            userManager.checkPlainPassword(remoteUser, remoteHost, remotePasswd, currentUser);
+        } finally {
+            readUnlock();
         }
     }
 
@@ -286,11 +296,35 @@ public class Auth implements Writable {
         }
     }
 
-    public void checkPasswordForUserIdentity(UserIdentity userIdentity, byte[] remotePasswd, byte[] randomString,
-            List<UserIdentity> currentUser) throws AuthenticationException {
+    public boolean checkPasswordForUserIdentity(UserIdentity userIdentity, String remoteHost,
+            byte[] remotePasswd, byte[] randomString, List<UserIdentity> currentUser,
+            AuthenticationProtocol protocol) throws AuthenticationException {
         readLock();
         try {
-            userManager.checkPasswordForUserIdentity(userIdentity, remotePasswd, randomString, currentUser);
+            return userManager.checkPasswordForUserIdentity(userIdentity, remoteHost, remotePasswd,
+                    randomString, currentUser, protocol);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    public boolean checkBootstrapAuthentication(UserIdentity identity, String remoteHost,
+            AuthenticationProtocol protocol) throws AuthenticationException {
+        if (!identity.isSystemUser()) {
+            return false;
+        }
+        if (BootstrapAuthPolicy.isRecoveryLogin(identity.getQualifiedUser(), remoteHost, protocol,
+                isSecureInitialization())) {
+            return false;
+        }
+        readLock();
+        try {
+            User user = userManager.getUserByUserIdentity(identity);
+            // Temporary identities supplied by external authentication have no local password.
+            if (user == null) {
+                return false;
+            }
+            return BootstrapAuthPolicy.check(user, isSecureInitialization(), remoteHost, protocol, false);
         } finally {
             readUnlock();
         }
@@ -532,6 +566,11 @@ public class Auth implements Writable {
 
     // ==== Table ====
     protected boolean checkTblPriv(UserIdentity currentUser, String ctl, String db, String tbl, PrivPredicate wanted) {
+        return checkTblPriv(currentUser, ctl, db, tbl, wanted, null);
+    }
+
+    boolean checkTblPriv(UserIdentity currentUser, String ctl, String db, String tbl, PrivPredicate wanted,
+            UnaryOperator<String> tableNameKey) {
         if (wanted.getPrivs().containsNodePriv()) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("should check NODE priv in GLOBAL level. user: {}, db: {}, tbl: {}", currentUser, db, tbl);
@@ -543,7 +582,9 @@ public class Auth implements Writable {
             Set<Role> roles = getRolesByUserWithLdap(currentUser);
             PrivBitSet savedPrivs = PrivBitSet.of();
             for (Role role : roles) {
-                if (role.checkTblPriv(ctl, db, tbl, wanted, savedPrivs)) {
+                boolean allowed = tableNameKey == null ? role.checkTblPriv(ctl, db, tbl, wanted, savedPrivs)
+                        : role.checkTblPriv(ctl, db, tbl, wanted, savedPrivs, tableNameKey);
+                if (allowed) {
                     return true;
                 }
             }
@@ -781,8 +822,6 @@ public class Auth implements Writable {
     private void dropUserInternal(UserIdentity userIdent, boolean ignoreIfNonExists, boolean isReplay)
             throws DdlException {
         writeLock();
-        String mysqlUserName = userIdent.getUser();
-        String toDropMysqlUserId;
         try {
             // check if user exists
             if (!doesUserExist(userIdent)) {
@@ -794,9 +833,6 @@ public class Auth implements Writable {
                 throw new DdlException(String.format("User `%s`@`%s` does not exist.",
                         userIdent.getQualifiedUser(), userIdent.getHost()));
             }
-            // must get user id before drop user
-            toDropMysqlUserId = Env.getCurrentEnv().getAuth().getUserId(mysqlUserName);
-
             // drop default role
             roleManager.removeDefaultRole(userIdent);
             // drop user role
@@ -814,38 +850,6 @@ public class Auth implements Writable {
             LOG.info("finished to drop user: {}, is replay: {}", userIdent.getQualifiedUser(), isReplay);
         } finally {
             writeUnlock();
-        }
-
-        if (Config.isNotCloudMode()) {
-            LOG.info("run in non-cloud mode, does not need notify Ms");
-            return;
-        }
-
-        String reason = String.format("drop user notify to meta service, userName [%s], userId [%s]",
-                mysqlUserName, toDropMysqlUserId);
-        LOG.info(reason);
-        int retryTime = 0;
-        // if notify ms failed, at least wait 5 mins, default 1 day
-        int maxRetryTimes = Config.drop_user_notify_ms_max_times > 300 ? Config.drop_user_notify_ms_max_times : 300;
-        while (retryTime < maxRetryTimes) {
-            try {
-                ((CloudInternalCatalog) Env.getCurrentInternalCatalog()).dropStage(Cloud.StagePB.StageType.INTERNAL,
-                        mysqlUserName, toDropMysqlUserId, null, reason, true);
-                break;
-            } catch (DdlException e) {
-                LOG.warn("drop user failed, try again, user: [{}-{}], retryTimes: {}",
-                        mysqlUserName, toDropMysqlUserId, retryTime);
-            }
-            try {
-                Thread.sleep(1000);
-                ++retryTime;
-            } catch (InterruptedException e) {
-                LOG.info("InterruptedException: ", e);
-            }
-        }
-        if (retryTime >= Config.drop_user_notify_ms_max_times) {
-            LOG.warn("drop user failed, tried {} times, but still failed, plz check",
-                    Config.drop_user_notify_ms_max_times);
         }
     }
 
@@ -2023,28 +2027,105 @@ public class Auth implements Writable {
         }
     }
 
-    public void setInitialRootPassword(String initialRootPassword) {
-        // Skip set root password if `initial_root_password` set to empty string
+    public static byte[] parseInitialRootPassword(String initialRootPassword) throws AnalysisException {
+        if (StringUtils.isEmpty(initialRootPassword)) {
+            return new byte[0];
+        }
+        try {
+            return MysqlPassword.checkPassword(initialRootPassword);
+        } catch (AnalysisException e) {
+            // The configured value can be plaintext. Never include it in errors or exception causes.
+            throw new AnalysisException("initial_root_password must be a two-stage SHA-1 hash");
+        }
+    }
+
+    public void setInitialRootPassword(String initialRootPassword) throws DdlException {
         if (StringUtils.isEmpty(initialRootPassword)) {
             return;
         }
-        byte[] scramble;
+        writeLock();
         try {
-            scramble = MysqlPassword.checkPassword(initialRootPassword);
-        } catch (AnalysisException e) {
-            // Skip set root password if `initial_root_password` is not valid 2-staged SHA-1 encrypted
-            // Do not echo the configured value: this branch is reached precisely when it is not a
-            // 2-staged SHA-1 hash, which usually means a plaintext password was configured.
-            LOG.warn("initial_root_password is not valid 2-staged SHA-1 encrypted, ignore it");
+            if (!hasEmptyPassword(UserIdentity.ROOT)) {
+                return;
+            }
+            byte[] scramble;
+            try {
+                scramble = parseInitialRootPassword(initialRootPassword);
+            } catch (AnalysisException e) {
+                // Invalid input may be plaintext: preserve neither the value nor its original exception.
+                throw new DdlException("initial_root_password must be a two-stage SHA-1 hash");
+            }
+            setPasswordInternal(UserIdentity.ROOT, scramble, null, true, false, false);
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    public boolean hasEmptyPassword(UserIdentity identity) {
+        readLock();
+        try {
+            User user = Preconditions.checkNotNull(userManager.getUserByUserIdentity(identity),
+                    "Missing account: %s", identity);
+            return user.getPassword().getPassword().length == 0;
+        } finally {
+            readUnlock();
+        }
+    }
+
+    public void afterPasswordChange(ConnectContext ctx, UserIdentity identity, byte[] password) {
+        if (!identity.equals(ctx.getCurrentUserIdentity())) {
             return;
         }
-        UserIdentity rootUser = new UserIdentity(ROOT_USER, "%");
-        rootUser.setIsAnalyzed();
-        try {
-            setPasswordInternal(rootUser, scramble, null, false, false, false);
-        } catch (DdlException e) {
-            LOG.warn("Fail to set initial root password, ignore it", e);
+        if (password != null && password.length != 0) {
+            ctx.setPasswordResetRequired(false);
         }
+        if (!identity.equals(UserIdentity.ROOT) || !hasEmptyPassword(UserIdentity.ADMIN)) {
+            return;
+        }
+        String message = "admin has no password and the legacy empty-password login policy is enabled. ";
+        if (isSecureInitialization() && !Config.allow_empty_password_for_root_admin) {
+            message = "admin has no password and cannot log in with a password. ";
+            if (Config.skip_localhost_auth_check) {
+                message = "admin has no password; local recovery login is enabled. ";
+            }
+        }
+        ctx.getState().setOk(0, 0, message + "Run ALTER USER 'admin' IDENTIFIED BY '...' if you need it.");
+    }
+
+    public void logBootstrapAuthenticationState() {
+        if (Config.allow_empty_password_for_root_admin) {
+            logAuthenticationWarning("allow_empty_password_for_root_admin is enabled; intended only for tests");
+        }
+        if (Config.skip_localhost_auth_check) {
+            logAuthenticationWarning("skip_localhost_auth_check is enabled; "
+                    + "local root/admin password checks are skipped");
+        }
+        for (UserIdentity identity : List.of(UserIdentity.ROOT, UserIdentity.ADMIN)) {
+            if (!hasEmptyPassword(identity)) {
+                continue;
+            }
+            String name = identity.getQualifiedUser();
+            if (!isSecureInitialization() || Config.allow_empty_password_for_root_admin) {
+                logAuthenticationWarning("user '" + name + "' has an empty password and accepts password logins "
+                        + "from any host unless locked");
+                continue;
+            }
+            if (Config.skip_localhost_auth_check) {
+                logAuthenticationWarning("user '" + name + "' has an empty password; local MySQL recovery is enabled");
+                continue;
+            }
+            if (identity.equals(UserIdentity.ROOT)) {
+                logAuthenticationWarning("root has no password; only local MySQL bootstrap login is allowed "
+                        + "until one is set");
+                continue;
+            }
+            LOG.info("admin has no password and cannot authenticate with it; root can enable admin with ALTER USER");
+        }
+    }
+
+    private void logAuthenticationWarning(String message) {
+        LOG.warn("SECURITY WARNING: {}", message);
+        org.apache.doris.common.LogUtils.stdout("SECURITY WARNING: " + message);
     }
 
     public List<List<String>> getRoleInfo() {

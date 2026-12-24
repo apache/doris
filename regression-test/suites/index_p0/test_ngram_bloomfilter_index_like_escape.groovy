@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.Http
 import groovy.json.JsonSlurper
 
 suite("test_ngram_bloomfilter_index_like_escape") {
@@ -117,7 +118,8 @@ suite("test_ngram_bloomfilter_index_like_escape") {
         }
         assertTrue(profileId != "", "no profile found for token ${token}")
         Thread.sleep(800)
-        def profile = httpGet(base + "/api/profile/text/?query_id=${profileId}").toString()
+        def profile = Http.opsGet(base + "/api/profile/text/?query_id=${profileId}", false, false,
+                context.config.feHttpUser, context.config.feHttpPassword).toString()
         int total = 0
         boolean seen = false
         for (def line : profile.split("\n")) {

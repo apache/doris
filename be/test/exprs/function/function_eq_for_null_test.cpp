@@ -32,6 +32,7 @@
 #include "exprs/function/function.h"
 #include "exprs/function/function_helpers.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
 #include "gtest/gtest_pred_impl.h"
 

@@ -750,7 +750,7 @@ Status CloudCumulativeCompaction::pick_rowsets_to_compact() {
             cast_set<double>(doris::GlobalMemoryArbitrator::process_memory_usage());
     bool memory_usage_high =
             process_memory_usage > cast_set<double>(MemInfo::soft_mem_limit()) * 0.8;
-    if (cloud_tablet()->last_compaction_status.is<ErrorCode::MEM_LIMIT_EXCEEDED>() ||
+    if (cloud_tablet()->last_compaction_status.status().is<ErrorCode::MEM_LIMIT_EXCEEDED>() ||
         memory_usage_high) {
         max_score = std::max(config::cumulative_compaction_max_deltas /
                                      config::cumulative_compaction_max_deltas_factor,

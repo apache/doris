@@ -36,6 +36,7 @@ import org.apache.doris.thrift.TExternalScanRange;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -61,6 +62,7 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -286,6 +288,8 @@ class PluginDrivenScanNodePartitionBatchTest {
         }).when(fixture.provider).planScanForPartitionBatch(Mockito.any(), Mockito.any(), Mockito.any());
         fixture.start(100, 1, 2);
         fixture.executor.runUntilIdle();
+        // Queued producers close on a separate executor after cancellation.
+        fixture.assignment.getTerminationFuture().get(5, TimeUnit.SECONDS);
         Assertions.assertEquals(Collections.singletonList(Collections.singletonList("0")), fixture.loaded);
         Assertions.assertEquals(2, fixture.finished.get());
     }
@@ -321,10 +325,12 @@ class PluginDrivenScanNodePartitionBatchTest {
                         TFileScanRange files = new TFileScanRange().setParams(new TFileScanRangeParams())
                                 .setRanges(Collections.singletonList(
                                         new TFileRangeDesc().setPath("file-" + split.getStart())));
+                        // Wire-size accounting requires the same complete location as a real assignment.
                         return new TScanRangeLocations().setScanRange(new TScanRange().setExtScanRange(
                                 new TExternalScanRange().setFileScanRange(files)))
                                 .setLocations(Collections.singletonList(
-                                        new TScanRangeLocation().setBackendId(split.getStart())));
+                                        new TScanRangeLocation().setBackendId(split.getStart())
+                                                .setServer(new TNetworkAddress("127.0.0.1", 9050))));
                     },
                     Collections.emptyMap(), Collections.emptyList(), true, batchSize, queueCapacity);
             node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);

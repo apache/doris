@@ -143,7 +143,7 @@ suite("test_index_disk_usage_tvf", "p0,external") {
     sql """
         CREATE TABLE index_disk_usage_variant (
             k INT NOT NULL,
-            v VARIANT<'msg' : STRING, PROPERTIES("variant_enable_doc_mode" = "false")>,
+            v VARIANT<'msg' : STRING, PROPERTIES("variant_enable_doc_mode" = "false", "variant_max_subcolumns_count" = "2048", "variant_doc_materialization_min_rows" = "0")>,
             INDEX idx_v (v) USING INVERTED PROPERTIES("parser" = "english")
         )
         DUPLICATE KEY(k)

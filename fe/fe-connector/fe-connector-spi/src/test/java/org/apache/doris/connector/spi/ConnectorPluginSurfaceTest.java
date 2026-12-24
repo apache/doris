@@ -19,9 +19,18 @@ package org.apache.doris.connector.spi;
 
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
+import org.apache.doris.connector.spi.search.ConnectorSearch;
+import org.apache.doris.connector.spi.search.ConnectorSearchFilter;
+import org.apache.doris.connector.spi.search.ConnectorSearchFunction;
+import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
+import org.apache.doris.connector.spi.search.ConnectorSearchOps;
+import org.apache.doris.connector.spi.search.ConnectorSearchRequest;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.connector.spi.write.ConnectorRowLevelDmlRequest;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
@@ -36,9 +45,11 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.TreeSet;
 
@@ -88,8 +99,30 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 35 adds coarse-split targets and BE refinement after API 34 path partition keys.
-        Assertions.assertEquals("35.0", version.getProperty("api.version"));
+        // Major 54 adds snapshot-scoped optimizer estimates.
+        Assertions.assertEquals("54.0", version.getProperty("api.version"));
+    }
+
+    @Test
+    public void snapshotStatisticsKeepPublicConstructionAndFieldIdLookup() throws ReflectiveOperationException {
+        Class<ConnectorSnapshotStatistics> type = ConnectorSnapshotStatistics.class;
+        type.getConstructor(long.class, Map.class);
+        ColumnNdv.class.getConstructor(long.class, long.class);
+        Field empty = type.getField("EMPTY");
+        Assertions.assertEquals(type, empty.getType());
+        Assertions.assertTrue(Modifier.isStatic(empty.getModifiers()) && Modifier.isFinal(empty.getModifiers()));
+        Assertions.assertEquals(new ConnectorSnapshotStatistics(-1, Map.of()), empty.get(null));
+
+        // Erased signatures cannot detect a change from stable integer field IDs to names.
+        ParameterizedType map = (ParameterizedType) type.getMethod("columnNdvs").getGenericReturnType();
+        Assertions.assertEquals(Map.class, map.getRawType());
+        Assertions.assertArrayEquals(new Class<?>[] {Integer.class, ColumnNdv.class}, map.getActualTypeArguments());
+    }
+
+    @Test
+    public void connectorViewDefinitionKeepsBothPublicConstructors() throws NoSuchMethodException {
+        ConnectorViewDefinition.class.getConstructor(String.class, String.class, List.class);
+        ConnectorViewDefinition.class.getConstructor(String.class, String.class, List.class, String.class);
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -98,24 +131,51 @@ public class ConnectorPluginSurfaceTest {
             DiagnosticException.class,
             ConnectorTableNotFoundException.class,
             ConnectorProvider.class,
+            ConnectorFileSource.class,
+            ConnectorFileSourceOps.class,
+            ConnectorSearchOps.class,
+            ConnectorSearchRequest.class,
+            ConnectorSearch.class,
+            ConnectorSearchFilter.class,
+            ConnectorSearchFunction.class,
+            org.apache.doris.connector.spi.index.ConnectorIndexOps.class,
+            org.apache.doris.connector.spi.index.ConnectorIndex.class,
+            org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps.class,
+            org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction.class,
             ConnectorSecuritySurface.class,
             ConnectorContext.class,
+            ConnectorStorageContext.class,
             ConnectorSession.class,
             ConnectorStatementScope.class,
             ConnectorStatementScopes.class,
             Connector.class,
+            SiblingConnector.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.Builder.class,
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
+            ConnectorViewOps.class,
+            ConnectorViewDefinition.class,
+            ConnectorViewMetadata.class,
+            ConnectorViewMetadata.Representation.class,
+            ConnectorViewMetadata.Version.class,
+            ConnectorViewDialectChange.class,
+            ConnectorType.class,
             ConnectorTableSchema.class,
+            ConnectorTableSchema.Delegation.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
+            ConnectorSnapshotStatistics.class,
+            ColumnNdv.class,
             org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.Builder.class,
             ConnectorScanPlanProvider.class,
             org.apache.doris.connector.spi.scan.ConnectorScanRange.class,
             ConnectorScanRequest.class,
+            ConnectorVectorSearch.class,
             ConnectorScanRequest.Builder.class,
             org.apache.doris.connector.spi.scan.ConnectorScanContext.class,
             ConnectorWriteHandle.class,
+            org.apache.doris.connector.spi.handle.ConnectorTransaction.class,
             ConnectorChangelogMode.class,
             ConnectorRowLevelDmlRequest.class,
             org.apache.doris.connector.spi.write.ConnectorWriteDistribution.class,
@@ -128,6 +188,10 @@ public class ConnectorPluginSurfaceTest {
     /** Public enum constants linked directly by connector plugin bytecode. */
     private static final List<Class<? extends Enum<?>>> FROZEN_ENUM_TYPES =
             Arrays.asList(ConnectorCapability.class, ConnectorTaskScheduler.Stage.class,
+                    ConnectorSearchFunction.class, ConnectorSearchLazyMaterialization.class,
+                    ConnectorSearchFilter.Placement.class,
+                    ConnectorViewMetadata.Kind.class,
+                    ConnectorViewDialectChange.Operation.class,
                     org.apache.doris.connector.spi.write.ConnectorRowChangeStyle.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.Mode.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.WriterAssignment.class);
@@ -173,7 +237,8 @@ public class ConnectorPluginSurfaceTest {
         }
         for (Class<?> frozen : FROZEN_TYPES) {
             for (Method m : frozen.getMethods()) {
-                if (m.isSynthetic() || m.getDeclaringClass() == Object.class) {
+                // What every class or every enum has is no part of the plugin API.
+                if (m.isSynthetic() || m.getDeclaringClass() == Object.class || m.getDeclaringClass() == Enum.class) {
                     continue;
                 }
                 StringBuilder sb = new StringBuilder(frozen.getName()).append('#')

@@ -152,6 +152,15 @@ Status OlapScanLocalState::_init_profile() {
     _tablets_pruned_by_tso_counter =
             ADD_COUNTER(custom_profile(), "TabletsPrunedByTso", TUnit::UNIT);
     _process_conjunct_timer = ADD_TIMER(custom_profile(), "ProcessConjunctTime");
+    // Match FileCacheProfileReporter so realtime bytes retain their level-1 hierarchy.
+    static const char* cache_profile = "FileCache";
+    ADD_TIMER(_segment_profile, cache_profile);
+    _bytes_scanned_from_cache = ADD_CHILD_COUNTER_WITH_LEVEL(
+            _segment_profile, "BytesScannedFromCache", TUnit::BYTES, cache_profile, 1);
+    _bytes_scanned_from_remote = ADD_CHILD_COUNTER_WITH_LEVEL(
+            _segment_profile, "BytesScannedFromRemote", TUnit::BYTES, cache_profile, 1);
+    _bytes_write_into_cache = ADD_CHILD_COUNTER_WITH_LEVEL(_segment_profile, "BytesWriteIntoCache",
+                                                           TUnit::BYTES, cache_profile, 1);
     _read_compressed_counter = ADD_COUNTER(_segment_profile, "CompressedBytesRead", TUnit::BYTES);
     _read_uncompressed_counter =
             ADD_COUNTER(_segment_profile, "UncompressedBytesRead", TUnit::BYTES);
@@ -1007,8 +1016,8 @@ Status OlapScanLocalState::_sync_cloud_tablets(RuntimeState* state) {
                     }
                     Defer defer([&] {
                         if (_pending_tablets_num.fetch_sub(1) == 1) {
-                            _cloud_tablet_dependency->set_ready();
                             _sync_cloud_tablets_watcher.stop();
+                            _cloud_tablet_dependency->set_ready();
                         }
                     });
                     auto tablet =
@@ -1043,8 +1052,7 @@ Status OlapScanLocalState::prepare(RuntimeState* state) {
     _read_sources.resize(_scan_ranges.size());
 
     if (config::is_cloud_mode()) {
-        if (!_cloud_tablet_dependency ||
-            _cloud_tablet_dependency->is_blocked_by(nullptr) != nullptr) {
+        if (!_cloud_tablet_dependency || !_cloud_tablet_dependency->ready()) {
             // Remote tablet still in-flight.
             return Status::OK();
         }

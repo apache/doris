@@ -34,10 +34,18 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
+#include "core/column/column_file.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "core/data_type/data_type_file.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "json2pb/json_to_pb.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "storage/data_dir.h"
 #include "storage/options.h"
 #include "storage/rowset/rowset_meta.h"
@@ -47,6 +55,7 @@
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "testutil/column_helper.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
@@ -286,7 +295,7 @@ TEST_F(QueryCacheTest, insert_and_lookup) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});
-        query_cache->insert(cache_key, 42, result, {1, 2, 3}, 1);
+        EXPECT_TRUE(query_cache->insert(cache_key, 42, result, {1, 2, 3}, 1).ok());
     }
 
     {
@@ -309,6 +318,230 @@ TEST_F(QueryCacheTest, insert_and_lookup) {
         EXPECT_EQ(handle2.get_cache_slot_orders()->size(), 3);
         EXPECT_EQ(handle2.get_cache_version(), 42);
     }
+}
+
+DORIS_TEST_CONFIG(QueryCacheTest, PruneAllSwitchesToQueryCacheMemTracker) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(QueryCacheTest, PruneAllSwitchesToQueryCacheMemTracker) {
+    auto cache = std::make_unique<QueryCache>(1024 * 1024, 1);
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto baseline = cache_tracker->consumption();
+    auto other_tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "unrelated-prune");
+
+    {
+        CacheResult input;
+        input.push_back(std::make_unique<Block>());
+        auto col = ColumnString::create();
+        const std::string payload(65536, 'p');
+        col->insert_data(payload.data(), payload.size());
+        input.back()->insert({std::move(col), std::make_shared<DataTypeString>(), "s"});
+        EXPECT_TRUE(cache->insert("prune-all-key", 1, input, {0}, 65536).ok());
+    }
+    EXPECT_GT(cache_tracker->consumption(), baseline);
+
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(other_tracker);
+        cache->prune_all(true);
+    }
+    EXPECT_EQ(0, other_tracker->consumption());
+    EXPECT_EQ(baseline, cache_tracker->consumption());
+}
+
+TEST_F(QueryCacheTest, SkipOversizedShardEntryPreservesLruKHistory) {
+    auto cache = std::make_unique<QueryCache>(24 * 1024, 1);
+    auto make_small_result = []() {
+        CacheResult result;
+        result.push_back(std::make_unique<Block>(ColumnHelper::create_block<DataTypeInt64>({1})));
+        return result;
+    };
+
+    {
+        auto filler = make_small_result();
+        EXPECT_TRUE(cache->insert("filler", 1, filler, {0}, 10 * 1024).ok());
+    }
+    {
+        auto warm = make_small_result();
+        EXPECT_TRUE(cache->insert("warm", 1, warm, {0}, 16 * 1024).ok());
+    }
+    QueryCacheHandle handle;
+    // Free resident entries under the cache limiter that charged them, also on early exit.
+    Defer prune_entries {[&] {
+        handle = QueryCacheHandle();
+        cache->prune_all(true);
+    }};
+    ASSERT_FALSE(cache->lookup("warm", 1, &handle));
+
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto previous_limit = cache_tracker->limit();
+    Defer restore_limit {[&] { cache_tracker->set_limit(previous_limit); }};
+    {
+        CacheResult oversized;
+        oversized.push_back(std::make_unique<Block>());
+        auto col = ColumnString::create();
+        const std::string payload(32 * 1024, 'o');
+        col->insert_data(payload.data(), payload.size());
+        oversized.back()->insert({std::move(col), std::make_shared<DataTypeString>(), "s"});
+        // Must skip before staging the 32 KiB block; a tight limit verifies no copy occurs.
+        cache_tracker->set_limit(cache_tracker->consumption() + 4096);
+        EXPECT_TRUE(cache->insert("oversized", 1, oversized, {0}, 32 * 1024).ok());
+        cache_tracker->set_limit(previous_limit);
+    }
+    EXPECT_FALSE(cache->lookup("oversized", 1, &handle));
+
+    // Second insert of warm must still find its visit history and admit the entry.
+    {
+        auto warm = make_small_result();
+        EXPECT_TRUE(cache->insert("warm", 1, warm, {0}, 16 * 1024).ok());
+    }
+    EXPECT_TRUE(cache->lookup("warm", 1, &handle));
+}
+
+DORIS_TEST_CONFIG(QueryCacheTest, InsertOomReturnsErrorInsteadOfCrashing) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(QueryCacheTest, InsertOomReturnsErrorInsteadOfCrashing) {
+    auto cache = std::make_unique<QueryCache>(1024 * 1024, 1);
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto baseline = cache_tracker->consumption();
+    const auto previous_limit = cache_tracker->limit();
+    Defer restore_limit {[&] { cache_tracker->set_limit(previous_limit); }};
+
+    auto make_large_result = []() {
+        CacheResult result;
+        result.push_back(std::make_unique<Block>());
+        auto col = ColumnString::create();
+        const std::string payload(65536, 'm');
+        col->insert_data(payload.data(), payload.size());
+        result.back()->insert({std::move(col), std::make_shared<DataTypeString>(), "s"});
+        return result;
+    };
+
+    // The entry fits the shard, but copying it exceeds the query cache tracker limit.
+    // insert() returns MEM_LIMIT_EXCEEDED instead of crashing on DORIS_CHECK.
+    {
+        auto input = make_large_result();
+        cache_tracker->set_limit(baseline + 4096);
+        Status st;
+        std::thread writer([&] {
+            ScopedInitThreadContext init_ctx;
+            st = cache->insert("oom-entry", 1, input, {0}, 65536);
+        });
+        writer.join();
+        cache_tracker->set_limit(previous_limit);
+        EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, st.code()) << st;
+        QueryCacheHandle handle;
+        EXPECT_FALSE(cache->lookup("oom-entry", 1, &handle));
+        EXPECT_EQ(baseline, cache_tracker->consumption());
+    }
+}
+
+TEST_F(QueryCacheTest, FilePayloadInsertLookupOwnsAllChildren) {
+    // Keep both versioned payloads within one shard's budget so LRU-K admission
+    // does not mask the value-ownership and replacement checks below.
+    std::unique_ptr<QueryCache> cache(QueryCache::create_global_cache(1024 * 1024, 1));
+    const auto type = make_nullable(std::make_shared<DataTypeFile>());
+    const std::string bytes = std::string("\0\xff\x80", 3) + std::string(4096, 'q');
+    auto column = type->create_column();
+    File value {Field::create_field<TYPE_STRING>("s3://bucket/a%2Fb?versionId=cache"),
+                Field::create_field<TYPE_BIGINT>(7),
+                Field::create_field<TYPE_BIGINT>(4099),
+                Field::create_field<TYPE_STRING>("application/octet-stream"),
+                Field::create_field<TYPE_STRING>("ETAG:cache"),
+                Field::create_field<TYPE_VARBINARY>(StringView(bytes))};
+    column->insert(Field::create_field<TYPE_FILE>(value));
+    value[5] = Field::create_field<TYPE_VARBINARY>(StringView());
+    column->insert(Field::create_field<TYPE_FILE>(value));
+    for (size_t child = 1; child < value.size(); ++child) {
+        value[child] = Field();
+    }
+    column->insert(Field::create_field<TYPE_FILE>(value));
+    column->insert_default();
+
+    auto expect_payload = [&](const Block& block) {
+        ASSERT_EQ(block.rows(), 4);
+        ASSERT_EQ(block.columns(), 1);
+        ASSERT_TRUE(block.get_by_position(0).type->equals(*type));
+        const auto& nullable = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+        const auto& file = assert_cast<const ColumnFile&>(nullable.get_nested_column());
+        ASSERT_EQ(file.get_columns().size(), 6);
+        EXPECT_TRUE(nullable.is_null_at(3));
+        for (size_t row = 0; row < 3; ++row) {
+            ASSERT_FALSE(nullable.is_null_at(row));
+            const auto actual = file[row];
+            ASSERT_EQ(actual.get_type(), TYPE_FILE);
+            const auto& fields = actual.get<TYPE_FILE>();
+            ASSERT_EQ(fields.size(), 6);
+            EXPECT_EQ(fields[0].get<TYPE_STRING>(), "s3://bucket/a%2Fb?versionId=cache");
+            if (row == 2) {
+                for (size_t child = 1; child < fields.size(); ++child) {
+                    EXPECT_TRUE(fields[child].is_null());
+                }
+            } else {
+                EXPECT_EQ(fields[1].get<TYPE_BIGINT>(), 7);
+                EXPECT_EQ(fields[2].get<TYPE_BIGINT>(), 4099);
+                EXPECT_EQ(fields[3].get<TYPE_STRING>(), "application/octet-stream");
+                EXPECT_EQ(fields[4].get<TYPE_STRING>(), "ETAG:cache");
+                ASSERT_FALSE(fields[5].is_null());
+                EXPECT_EQ(fields[5].get<TYPE_VARBINARY>().to_string_ref().to_string(),
+                          row == 0 ? bytes : std::string());
+            }
+        }
+    };
+
+    CacheResult input;
+    input.emplace_back(std::make_unique<Block>());
+    input.back()->insert({std::move(column), type, "f"});
+    EXPECT_TRUE(
+            cache->insert("file-payload", 42, input, {17}, input.back()->allocated_bytes()).ok());
+    QueryCacheHandle handle;
+    ASSERT_TRUE(cache->lookup("file-payload", 42, &handle));
+    ASSERT_EQ(handle.get_cache_result()->size(), 1);
+    EXPECT_EQ(*handle.get_cache_slot_orders(), (std::vector<int> {17}));
+    EXPECT_EQ(handle.get_cache_total_rows(), 4);
+    const auto& original = assert_cast<const ColumnFile&>(
+            assert_cast<const ColumnNullable&>(*input.front()->get_by_position(0).column)
+                    .get_nested_column());
+    const auto& cached = assert_cast<const ColumnFile&>(
+            assert_cast<const ColumnNullable&>(
+                    *handle.get_cache_result()->front()->get_by_position(0).column)
+                    .get_nested_column());
+    for (size_t child = 0; child < 6; ++child) {
+        EXPECT_NE(&original.get_column(child), &cached.get_column(child));
+    }
+    EXPECT_NE(original.get_column(5).get_data_at(0).data, cached.get_column(5).get_data_at(0).data);
+    // Reuse the producer's block and release its storage before another lookup.
+    input.front()->clear_column_data(1);
+    input.front()->get_by_position(0).column->assert_mutable()->insert_default();
+    input.clear();
+    expect_payload(*handle.get_cache_result()->front());
+    {
+        QueryCacheHandle again;
+        ASSERT_TRUE(cache->lookup("file-payload", 42, &again));
+        expect_payload(*again.get_cache_result()->front());
+    }
+    QueryCacheHandle wrong_version;
+    EXPECT_FALSE(cache->lookup("file-payload", 43, &wrong_version));
+
+    CacheResult replacement;
+    replacement.emplace_back(std::make_unique<Block>());
+    auto null_column = type->create_column();
+    null_column->insert_default();
+    replacement.back()->insert({std::move(null_column), type, "f"});
+    EXPECT_TRUE(cache->insert("file-payload", 43, replacement, {17},
+                              replacement.back()->allocated_bytes())
+                        .ok());
+    replacement.clear();
+    // Replacement must not invalidate a pinned old entry's FILE children/inline arena.
+    QueryCacheHandle pinned(std::move(handle));
+    expect_payload(*pinned.get_cache_result()->front());
+    QueryCacheHandle latest;
+    ASSERT_TRUE(cache->lookup("file-payload", 43, &latest));
+    EXPECT_EQ(latest.get_cache_total_rows(), 1);
+    EXPECT_TRUE(latest.get_cache_result()->front()->get_by_position(0).column->is_null_at(0));
 }
 
 // ./run-be-ut.sh --run --filter=DataQueueTest.*
@@ -342,7 +575,7 @@ void insert_entry(QueryCache* cache, const std::string& cache_key, int64_t versi
     CacheResult result;
     result.push_back(std::make_unique<Block>());
     *result.back() = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3});
-    cache->insert(cache_key, version, result, {0}, 1, delta_count);
+    EXPECT_TRUE(cache->insert(cache_key, version, result, {0}, 1, delta_count).ok());
 }
 
 } // namespace
@@ -598,10 +831,10 @@ TEST_F(QueryCacheTest, runtime_decision_stale_incremental_cloud_mode) {
 
     // Incremental merge only supports local storage for now.
     std::string saved_deploy_mode = config::deploy_mode;
-    config::deploy_mode = "cloud";
+    test::set_config(config::deploy_mode, "cloud");
     QueryCacheRuntime runtime(cache_param, cache.get());
     auto decision = runtime.get_or_make_decision(scan_ranges);
-    config::deploy_mode = saved_deploy_mode;
+    test::set_config(config::deploy_mode, saved_deploy_mode);
 
     EXPECT_EQ(decision->mode, QueryCacheInstanceDecision::Mode::MISS);
     EXPECT_TRUE(decision->key_valid);
@@ -1023,12 +1256,12 @@ TEST_F(QueryCacheIncrementalTest, fallback_on_capture_error) {
     // The storage debug point simulates such a failure, e.g. a rowset object
     // missing for a found path.
     create_tablet(TKeysType::DUP_KEYS, false, {{0, 50}, {51, 100}});
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params("Tablet::capture_consistent_versions.inject_failure",
                                              {{"tablet_id", "-2"}});
     auto decision = make_stale_decision();
     DebugPoints::instance()->remove("Tablet::capture_consistent_versions.inject_failure");
-    config::enable_debug_points = false;
+    test::set_config(config::enable_debug_points, false);
     EXPECT_EQ(decision->mode, QueryCacheInstanceDecision::Mode::MISS);
     EXPECT_TRUE(decision->key_valid);
     EXPECT_EQ(decision->incremental_fallback_reason, "delta versions not capturable");

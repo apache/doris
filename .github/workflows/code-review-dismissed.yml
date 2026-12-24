@@ -1,0 +1,17 @@
+name: Code Review Dismissal
+run-name: Dismiss review ${{ github.event.review.id }} on PR ${{ github.event.pull_request.number }}
+
+on:
+  pull_request_review:
+    types: [dismissed]
+
+# Fork PRs may lack the repository variable that identifies the review bot.
+# Forward every dismissal. The default-branch workflow verifies the reviewer,
+# the dismissed review and the actor's permissions before writing a status.
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo 'Requesting a code review status update.'

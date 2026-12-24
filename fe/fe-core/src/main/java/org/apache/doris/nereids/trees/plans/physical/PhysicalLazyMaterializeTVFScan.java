@@ -46,7 +46,8 @@ public class PhysicalLazyMaterializeTVFScan extends PhysicalTVFRelation {
      * PhysicalLazyMaterializeTVFScan
      */
     public PhysicalLazyMaterializeTVFScan(PhysicalTVFRelation scan, SlotReference rowId, List<Slot> lazySlots) {
-        super(scan.getRelationId(), scan.getFunction(), scan.getOperativeSlots(), scan.getLogicalProperties());
+        super(scan.getRelationId(), scan.getFunction(), scan.getOperativeSlots(), scan.getLogicalProperties(),
+                scan.getSearchPrefilter());
         this.scan = scan;
         this.rowId = rowId;
         this.lazySlots = lazySlots;
@@ -57,6 +58,11 @@ public class PhysicalLazyMaterializeTVFScan extends PhysicalTVFRelation {
         PhysicalTVFRelation copiedScan = (PhysicalTVFRelation) copyPlan.apply(scan);
         return AbstractPlan.copyWithSameId(this, () -> new PhysicalLazyMaterializeTVFScan(
                 copiedScan, rowId, lazySlots));
+    }
+
+    /** The columns fetched by row id after the TopN instead of being read by this scan. */
+    public List<Slot> getLazySlots() {
+        return lazySlots;
     }
 
     @Override
@@ -100,7 +106,7 @@ public class PhysicalLazyMaterializeTVFScan extends PhysicalTVFRelation {
     public PhysicalPlan withPhysicalPropertiesAndStats(PhysicalProperties physicalProperties,
             Statistics statistics) {
         PhysicalTVFRelation tvfRelation = new PhysicalTVFRelation(relationId, function, operativeSlots,
-                Optional.empty(), getLogicalProperties(), physicalProperties, statistics);
+                Optional.empty(), getLogicalProperties(), physicalProperties, statistics, searchPrefilter);
         return AbstractPlan.copyWithSameId(this, () ->
                 new PhysicalLazyMaterializeTVFScan(tvfRelation, rowId, lazySlots));
     }
@@ -108,7 +114,7 @@ public class PhysicalLazyMaterializeTVFScan extends PhysicalTVFRelation {
     @Override
     public PhysicalLazyMaterializeTVFScan withGroupExpression(Optional<GroupExpression> groupExpression) {
         PhysicalTVFRelation tvfRelation = new PhysicalTVFRelation(relationId, function, operativeSlots,
-                groupExpression, getLogicalProperties(), physicalProperties, statistics);
+                groupExpression, getLogicalProperties(), physicalProperties, statistics, searchPrefilter);
         return AbstractPlan.copyWithSameId(this, () ->
                 new PhysicalLazyMaterializeTVFScan(tvfRelation, rowId, lazySlots));
     }
@@ -117,7 +123,7 @@ public class PhysicalLazyMaterializeTVFScan extends PhysicalTVFRelation {
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
         PhysicalTVFRelation tvfRelation = new PhysicalTVFRelation(relationId, function, operativeSlots,
-                groupExpression, logicalProperties.get(), physicalProperties, statistics);
+                groupExpression, logicalProperties.get(), physicalProperties, statistics, searchPrefilter);
         return AbstractPlan.copyWithSameId(this, () ->
                 new PhysicalLazyMaterializeTVFScan(tvfRelation, rowId, lazySlots));
     }

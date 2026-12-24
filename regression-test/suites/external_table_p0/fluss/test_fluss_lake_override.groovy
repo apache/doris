@@ -109,6 +109,16 @@ suite("test_fluss_lake_override", "p0,external") {
     """
     order_qt_flavor_only_lake """select count(*) from ${flavorCatalog}.fluss_test.lake_log\$lake"""
 
+    // The translated metastore is gateway-owned; a nested option must not switch the sibling to JDBC.
+    sql """alter catalog ${flavorCatalog} set properties (
+        "fluss.lake.paimon.paimon.catalog.type" = "jdbc")"""
+    test {
+        sql """select * from ${flavorCatalog}.fluss_test.lake_log\$lake"""
+        exception "Lake option 'paimon.catalog.type' is reserved"
+    }
+    sql """alter catalog ${flavorCatalog} set properties (
+        "fluss.lake.paimon.paimon.catalog.type" = "")"""
+
     // --- an override that is wrong has to be wrong on both paths --------------
     // A warehouse that holds no such table, which is a location nothing could have
     // written -- so if either read still succeeds, that read never saw the override.

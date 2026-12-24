@@ -38,6 +38,7 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -51,6 +52,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 /**
  * Split planning and the scan-level parameters, from metadata a statement has already read. The catalog
@@ -61,12 +64,18 @@ class LanceScanPlanProviderTest {
     private static final String URI = "s3://warehouse/lance/all_types.lance";
     private static final Schema SCHEMA = new Schema(Arrays.asList(
             Field.nullable("id", new ArrowType.Int(32, true)),
-            Field.nullable("null_col", ArrowType.Null.INSTANCE)));
+            Field.nullable("null_col", ArrowType.Null.INSTANCE),
+            Field.nullable("uuid_col", org.apache.arrow.vector.extension.UuidType.INSTANCE)));
 
     private final LanceTestSession session = new LanceTestSession();
     private final LanceTableHandle handle = new LanceTableHandle("default", "all_types").withVersion(3);
 
     private LanceScanPlanProvider provider(Map<String, String> backendStorageProperties) {
+        return provider(backendStorageProperties, LancePredicateConverter::new);
+    }
+
+    private LanceScanPlanProvider provider(Map<String, String> backendStorageProperties,
+            Function<Schema, LancePredicateConverter> converters) {
         Map<String, String> properties = new HashMap<>();
         properties.put("type", "lance");
         properties.put("warehouse", "s3://warehouse/lance");
@@ -77,7 +86,7 @@ class LanceScanPlanProviderTest {
                 () -> {
                     throw new AssertionError("the statement already read this version; nothing may read it again");
                 });
-        return new LanceScanPlanProvider(unopenable, "filesystem", () -> backendStorageProperties);
+        return new LanceScanPlanProvider(unopenable, "filesystem", () -> backendStorageProperties, converters);
     }
 
     private void readInThisStatement(LanceTableMetadata metadata) {
@@ -85,7 +94,83 @@ class LanceScanPlanProviderTest {
     }
 
     private static LanceTableMetadata metadata(Map<String, String> storageOptions, LanceFragmentInfo... fragments) {
-        return new LanceTableMetadata(new LanceTableAccess(URI, storageOptions), 3, SCHEMA, Arrays.asList(fragments));
+        return new LanceTableMetadata(new LanceTableAccess(URI, storageOptions, false), 3, SCHEMA,
+                Arrays.asList(fragments), Collections.emptyList());
+    }
+
+    @Test
+    void declaresOnlyProjectedBlobColumnsWithPinnedIdentity() {
+        Field blob = new Field("Image", new FieldType(true,
+                ArrowType.Struct.INSTANCE, null,
+                Collections.singletonMap("ARROW:extension:name", "lance.blob.v2")), Arrays.asList(
+                        Field.nullable("kind", new ArrowType.Int(8, false)),
+                        Field.nullable("size", new ArrowType.Int(64, false)),
+                        Field.nullable("blob_id", new ArrowType.Int(32, false)),
+                        Field.nullable("blob_uri", ArrowType.Utf8.INSTANCE)));
+        Schema schema = new Schema(Arrays.asList(Field.nullable("id", new ArrowType.Int(32, true)), blob));
+        LanceTableMetadata metadata = new LanceTableMetadata(new LanceTableAccess(URI,
+                Collections.singletonMap("aws_endpoint", "http://minio:9000"), false), 3, schema,
+                Collections.singletonList(new LanceFragmentInfo(0, 1, 1)),
+                Arrays.asList("s3://warehouse/base", "oss://warehouse/base", "hdfs://namenode/base"));
+        readInThisStatement(metadata);
+        LanceScanPlanProvider provider = provider(Collections.emptyMap());
+        TFileScanRangeParams params = new TFileScanRangeParams();
+        Map<String, String> blobProperties = provider.getScanNodePropertiesResult(session, handle,
+                Collections.singletonList(new NamedColumnHandle("IMAGE")), Optional.empty()).getProperties();
+        Assertions.assertEquals("Additional Lance types",
+                blobProperties.get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
+        provider.populateScanLevelParams(params, blobProperties);
+        Assertions.assertEquals(URI, params.getLanceScanParams().getDatasetUri());
+        Assertions.assertEquals(3, params.getLanceScanParams().getVersion());
+        Assertions.assertEquals(Collections.singleton("Image"), params.getBlobReadResources().keySet());
+        Assertions.assertEquals(org.apache.doris.thrift.TBlobReadProvider.LANCE,
+                params.getBlobReadResources().get("Image").getProvider());
+        Assertions.assertEquals("Image", params.getBlobReadResources().get("Image").getLanceResource().getColumnName());
+        Assertions.assertEquals(3, params.getBlobReadResources().get("Image").getLanceResource().getVersion());
+        Assertions.assertEquals("http://minio:9000", params.getBlobReadResources().get("Image")
+                .getLanceResource().getStorageOptions().get("aws_endpoint"));
+        Map<String, String> plainProperties = provider.getScanNodePropertiesResult(session, handle,
+                Collections.singletonList(new NamedColumnHandle("id")), Optional.empty()).getProperties();
+        Assertions.assertFalse(plainProperties.containsKey(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
+        provider.populateScanLevelParams(params, plainProperties);
+        Assertions.assertFalse(params.isSetBlobReadResources());
+    }
+
+    @Test
+    void rejectsLocalBlobRootsDuringScanPlanning() {
+        for (String root : Arrays.asList("/tmp/assets.lance", "file:///tmp/assets.lance",
+                "FILE:///tmp/assets.lance", "memory://assets.lance")) {
+            assertBlobStorageRejected(root, Collections.emptyList(),
+                    "Lance BLOB reads require a remote dataset");
+        }
+    }
+
+    @Test
+    void rejectsLocalRegisteredBasesDuringScanPlanning() {
+        for (String base : Arrays.asList("/tmp/blobs", "relative/blobs", "file:///tmp/blobs",
+                "FiLe:///tmp/blobs", "memory://blobs")) {
+            assertBlobStorageRejected(URI, Arrays.asList("s3://warehouse/base", base),
+                    "Local Lance BLOB base paths are not supported");
+        }
+    }
+
+    private void assertBlobStorageRejected(String root, List<String> bases, String message) {
+        LanceTestSession query = new LanceTestSession();
+        Field blob = new Field("image", new FieldType(true, ArrowType.Struct.INSTANCE, null,
+                Collections.singletonMap("ARROW:extension:name", "lance.blob.v2")), Collections.emptyList());
+        Schema schema = new Schema(Arrays.asList(Field.nullable("id", new ArrowType.Int(32, true)), blob));
+        LanceTableMetadata metadata = new LanceTableMetadata(
+                new LanceTableAccess(root, Collections.emptyMap(), false), 3, schema,
+                Collections.singletonList(new LanceFragmentInfo(0, 1, 1)), bases);
+        LanceStatementScope.sharedMetadata(query, handle, () -> metadata);
+        LanceScanPlanProvider provider = provider(Collections.emptyMap());
+        // Local storage does not prevent planning ordinary columns from the same snapshot.
+        Assertions.assertDoesNotThrow(() -> provider.getScanNodePropertiesResult(query, handle,
+                Collections.singletonList(new NamedColumnHandle("id")), Optional.empty()));
+        Assertions.assertEquals(message, Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.getScanNodePropertiesResult(query, handle,
+                        Collections.singletonList(new NamedColumnHandle("IMAGE")), Optional.empty()))
+                .getMessage());
     }
 
     @Test
@@ -176,13 +261,15 @@ class LanceScanPlanProviderTest {
     }
 
     @Test
-    void catalogWithoutStorageOptionsSendsNoLanceScanParams() {
+    void catalogWithoutStorageOptionsSendsDatasetIdentity() {
         readInThisStatement(metadata(Collections.emptyMap(), new LanceFragmentInfo(0, 1, 1)));
         LanceScanPlanProvider provider = provider(Collections.emptyMap());
         TFileScanRangeParams params = new TFileScanRangeParams();
         provider.populateScanLevelParams(params, provider.getScanNodePropertiesResult(session, handle,
                 Collections.emptyList(), Optional.empty()).getProperties());
-        Assertions.assertFalse(params.isSetLanceScanParams());
+        Assertions.assertTrue(params.isSetLanceScanParams());
+        Assertions.assertTrue(params.getLanceScanParams().isSetDatasetUri());
+        Assertions.assertTrue(params.getLanceScanParams().getVersion() > 0);
     }
 
     /**
@@ -196,6 +283,9 @@ class LanceScanPlanProviderTest {
         List<ConnectorColumnHandle> plain = Collections.singletonList(new NamedColumnHandle("id"));
         Assertions.assertNull(provider.getScanNodePropertiesResult(session, handle, plain, Optional.empty()).getProperties()
                 .get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
+        List<ConnectorColumnHandle> withUuid = Collections.singletonList(new NamedColumnHandle("UUID_COL"));
+        Assertions.assertEquals("Additional Lance types", provider.getScanNodePropertiesResult(session, handle,
+                withUuid, Optional.empty()).getProperties().get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
         List<ConnectorColumnHandle> withNull = Arrays.asList(new NamedColumnHandle("id"),
                 new NamedColumnHandle("NULL_COL"));
         Assertions.assertEquals("Additional Lance types", provider.getScanNodePropertiesResult(session, handle,
@@ -210,8 +300,8 @@ class LanceScanPlanProviderTest {
         StringBuilder explain = new StringBuilder();
         provider.appendExplainInfo(explain, "  ", provider.getScanNodePropertiesResult(session, handle,
                 Collections.emptyList(), Optional.empty()).getProperties());
-        Assertions.assertEquals("  lanceCatalogType=filesystem\n  lanceVersion=3\n  lanceFragments=2\n"
-                + "  lanceFragmentGrouping=FRAGMENT\n", explain.toString());
+        Assertions.assertEquals("  lanceCatalogType=filesystem\n  lanceVersion=3\n  lanceManagedVersioning=false\n"
+                + "  lanceFragments=2\n  lanceFragmentGrouping=FRAGMENT\n", explain.toString());
     }
 
     @Test
@@ -292,7 +382,34 @@ class LanceScanPlanProviderTest {
         Assertions.assertEquals(Collections.singleton(0), nothingPushed.getNotPushedConjunctIndices());
         TFileScanRangeParams none = new TFileScanRangeParams();
         provider.populateScanLevelParams(none, nothingPushed.getProperties());
-        Assertions.assertFalse(none.isSetLanceScanParams());
+        Assertions.assertTrue(none.isSetLanceScanParams());
+        Assertions.assertFalse(none.getLanceScanParams().isSetLanceSubstraitFilter());
+    }
+
+    /**
+     * Planning the ranges needs only which conjuncts are pushed, so it never serializes the Substrait filter; the
+     * scan properties, which carry it to BE, serialize it once.
+     */
+    @Test
+    void rangePlanningNeverSerializesTheFilter() {
+        readWithoutIndexes(metadata(Collections.emptyMap(), new LanceFragmentInfo(0, 1, 1)));
+        AtomicInteger serializations = new AtomicInteger();
+        LanceScanPlanProvider provider = provider(Collections.emptyMap(),
+                schema -> new LancePredicateConverter(schema, expression -> {
+                    serializations.incrementAndGet();
+                    return new LanceSubstraitSerializer(schema).serialize(expression);
+                }));
+        Assertions.assertEquals(1, plan(provider, request().filter(Optional.of(ID_IS_5)).limit(10)).size());
+        Assertions.assertEquals(0, serializations.get());
+
+        ScanNodePropertiesResult result = provider.getScanNodePropertiesResult(session, handle,
+                Collections.emptyList(), Optional.of(ID_IS_5));
+        Assertions.assertEquals(1, serializations.get());
+        TFileScanRangeParams params = new TFileScanRangeParams();
+        provider.populateScanLevelParams(params, result.getProperties());
+        Assertions.assertArrayEquals(new LancePredicateConverter(SCHEMA)
+                .convert(Collections.singletonList(ID_IS_5)).getSubstraitFilter(),
+                params.getLanceScanParams().getLanceSubstraitFilter());
     }
 
     /** A range may stop at the LIMIT only when Doris filters nothing after it. */
@@ -365,6 +482,41 @@ class LanceScanPlanProviderTest {
         Assertions.assertEquals(1, emptyCount.size());
         Assertions.assertEquals(0, tableLevelRowCount(emptyCount.get(0)));
         Assertions.assertFalse(rangeParams(emptyCount.get(0)).isSetFragmentIds());
+    }
+
+    /**
+     * A uri names no endpoint: two file table functions of one statement can name one uri at one version on two
+     * object stores, as two {@code s3()} calls with the same uri and two {@code s3.endpoint}s do. Each resolved its
+     * handle by reading its own dataset, and each counts that dataset.
+     */
+    @Test
+    void fileTableFunctionsOfOneUriOnTwoEndpointsCountTheirOwnDatasets() {
+        LanceFileTableHandle oneRow = fileHandle("http://127.0.0.1:19001");
+        LanceFileTableHandle twoRows = fileHandle("http://127.0.0.1:19002");
+        // What resolving each handle remembers: the dataset it read with its own storage.
+        LanceStatementScope.sharedFileMetadata(session, oneRow,
+                () -> metadata(oneRow.getStorageOptions(), new LanceFragmentInfo(0, 1, 1)));
+        LanceStatementScope.sharedFileMetadata(session, twoRows,
+                () -> metadata(twoRows.getStorageOptions(), new LanceFragmentInfo(0, 2, 2)));
+        LanceScanPlanProvider provider = LanceScanPlanProvider.forFiles(new LanceFileFormatConnector(() -> {
+            throw new AssertionError("the statement already read both datasets; nothing may read them again");
+        }));
+        Assertions.assertEquals(1, fileCount(provider, oneRow));
+        Assertions.assertEquals(2, fileCount(provider, twoRows));
+    }
+
+    private static LanceFileTableHandle fileHandle(String endpoint) {
+        return new LanceFileTableHandle(URI, 3, Collections.singletonMap("aws_endpoint", endpoint),
+                Collections.singletonMap("AWS_ENDPOINT", endpoint));
+    }
+
+    private long fileCount(LanceScanPlanProvider provider, LanceFileTableHandle fileHandle) {
+        long rows = 0;
+        for (ConnectorScanRange range : provider.planScan(session,
+                ConnectorScanRequest.builder(fileHandle, Collections.emptyList()).countPushdown(true).build())) {
+            rows += tableLevelRowCount(range);
+        }
+        return rows;
     }
 
     /** lance_fragments_per_split groups fragments exactly, in manifest order, and never plans index segments. */

@@ -204,7 +204,8 @@ public final class ConnectorColumnConverter {
             childCommentSpecified.add(type.isChildCommentSpecified(i));
         }
         return new ConnectorType(type.getTypeName(), type.getPrecision(), type.getScale(), childTypes,
-                type.getFieldNames(), childNullable, childComments, childIds, childCommentSpecified);
+                type.getFieldNames(), childNullable, childComments, childIds, childCommentSpecified)
+                .withSpatialMetadata(type.getSpatialCrs(), type.getSpatialAlgorithm());
     }
 
     /**
@@ -219,6 +220,8 @@ public final class ConnectorColumnConverter {
             // Preserve the execution carrier on the reverse write-schema path; reporting ordinary
             // VARIANT would make an unchanged external schema look concurrently modified.
             return ConnectorType.of("VARIANT_COMPUTE_V2");
+        } else if (dorisType.isFileType()) {
+            return ConnectorType.of("FILE");
         } else if (dorisType instanceof ArrayType) {
             ArrayType arr = (ArrayType) dorisType;
             // Carry the element's nullability so a connector can preserve a NOT NULL ARRAY element
@@ -275,6 +278,10 @@ public final class ConnectorColumnConverter {
             if (primitiveType == PrimitiveType.DATETIMEV2 || primitiveType == PrimitiveType.TIMESTAMPTZ) {
                 return ConnectorType.of(primitiveType.toString(), scalar.getScalarScale(), 0);
             }
+            if (primitiveType == PrimitiveType.GEOMETRY || primitiveType == PrimitiveType.GEOGRAPHY) {
+                return ConnectorType.of(primitiveType.toString()).withSpatialMetadata(
+                        scalar.getSpatialCrs(), scalar.getSpatialAlgorithm());
+            }
             // Parameterless Doris scalars expose 0/0 through ScalarType, while connector schemas use -1/-1.
             // Canonicalizing them prevents an unchanged schema from being mistaken for concurrent drift.
             return ConnectorType.of(primitiveType.toString());
@@ -290,6 +297,8 @@ public final class ConnectorColumnConverter {
     public static Type convertType(ConnectorType ct) {
         String typeName = ct.getTypeName().toUpperCase(Locale.ROOT);
         switch (typeName) {
+            case "FILE":
+                return Type.FILE;
             case "ARRAY":
                 return convertArrayType(ct);
             case "MAP":
@@ -297,7 +306,8 @@ public final class ConnectorColumnConverter {
             case "STRUCT":
                 return convertStructType(ct);
             default:
-                return convertScalarType(typeName, ct.getPrecision(), ct.getScale());
+                return convertScalarType(typeName, ct.getPrecision(), ct.getScale(),
+                        ct.getSpatialCrs(), ct.getSpatialAlgorithm());
         }
     }
 
@@ -306,7 +316,7 @@ public final class ConnectorColumnConverter {
         if (children.isEmpty()) {
             return ArrayType.create(Type.NULL, true);
         }
-        return ArrayType.create(convertType(children.get(0)), true);
+        return ArrayType.create(convertType(children.get(0)));
     }
 
     private static Type convertMapType(ConnectorType ct) {
@@ -335,7 +345,8 @@ public final class ConnectorColumnConverter {
         return new StructType(fields);
     }
 
-    private static Type convertScalarType(String typeName, int precision, int scale) {
+    private static Type convertScalarType(String typeName, int precision, int scale,
+            String spatialCrs, String spatialAlgorithm) {
         switch (typeName) {
             case "CHAR":
                 if (precision > 0) {
@@ -379,11 +390,18 @@ public final class ConnectorColumnConverter {
                     return ScalarType.createTimeV2Type(precision);
                 }
                 return ScalarType.TIMEV2;
+            case "FILE":
+                return Type.FILE;
             case "VARBINARY":
                 if (precision > 0) {
                     return ScalarType.createVarbinaryType(precision);
                 }
                 return ScalarType.createVarbinaryType(ScalarType.MAX_VARBINARY_LENGTH);
+            case "GEOMETRY":
+                return ScalarType.createGeometryType(spatialCrs == null ? "OGC:CRS84" : spatialCrs);
+            case "GEOGRAPHY":
+                return ScalarType.createGeographyType(spatialCrs == null ? "OGC:CRS84" : spatialCrs,
+                        spatialAlgorithm == null ? "spherical" : spatialAlgorithm);
             case "JSONB":
                 return ScalarType.createType("JSON");
             case "VARIANT_COMPUTE_V2":

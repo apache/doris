@@ -25,11 +25,19 @@ import org.apache.doris.tls.server.TlsProtocolSet.Protocol;
 import com.google.common.net.HostAndPort;
 import io.grpc.ManagedChannel;
 import io.grpc.netty.NettyChannelBuilder;
+import io.netty.channel.ChannelOption;
 
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
 public class OssBackendServiceClientChannelProvider implements BackendServiceClientChannelProvider {
+    @Override
+    public boolean supportsPrivateFileKeys() {
+        // A subclass can replace channel creation; it must explicitly prove its own transport policy.
+        return getClass() == OssBackendServiceClientChannelProvider.class
+                && PrivateRpcTls.supportsPrivateFileKeys(Protocol.BRPC);
+    }
+
     @Override
     public ManagedChannel createChannel(TNetworkAddress address, String resolvedIp, Executor executor) {
         return createChannelForPurpose(address, resolvedIp, executor, true);
@@ -60,6 +68,7 @@ public class OssBackendServiceClientChannelProvider implements BackendServiceCli
                 .keepAliveTime(Config.grpc_keep_alive_second, TimeUnit.SECONDS)
                 .flowControlWindow(Config.grpc_max_message_size_bytes)
                 .keepAliveWithoutCalls(true)
+                .withOption(ChannelOption.CONNECT_TIMEOUT_MILLIS, Config.grpc_connect_timeout_ms)
                 .maxInboundMessageSize(Config.grpc_max_message_size_bytes)
                 .enableRetry()
                 .maxRetryAttempts(10);

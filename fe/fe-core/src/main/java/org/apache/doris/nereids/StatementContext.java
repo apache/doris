@@ -35,10 +35,15 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.Id;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
+import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.connector.converter.NereidsToConnectorExpressionConverter;
@@ -61,6 +66,8 @@ import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.cost.CostWeight;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
+import org.apache.doris.nereids.hint.LeadingHint;
+import org.apache.doris.nereids.hint.OrderedHint;
 import org.apache.doris.nereids.hint.UseMvHint;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.rules.RuleType;
@@ -105,7 +112,6 @@ import com.google.common.base.Stopwatch;
 import com.google.common.base.Strings;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
-import com.google.common.base.Throwables;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
@@ -133,9 +139,11 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
-import java.util.Stack;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.annotation.concurrent.GuardedBy;
 
@@ -272,13 +280,14 @@ public class StatementContext implements Closeable {
     // prepared-statement context drops it per execution via resetConnectorStatementScope() (see
     // ExecuteCommand) so one execution's cached tables never leak into the next.
     private ConnectorStatementScopeImpl connectorStatementScope;
+    private final ConnectorStatementScope borrowedConnectorStatementScope;
     // Connector exports are shared per SessionVariable instance until invalidation or an execution reset,
     // avoiding repeated reflection while observing hints parsed after a view metadata session was created.
     private Map<String, String> connectorSessionProperties;
     private SessionVariable connectorSessionPropertySource;
 
-    // table locks
-    private final Stack<CloseableResource> plannerResources = new Stack<>();
+    // table locks and other planner-scoped resources
+    private final PlannerResourceGuard plannerResources = new PlannerResourceGuard();
 
     // Scan nodes that hold something on this frontend for the backend (a remote Doris scan's Flight
     // SQL session on the other frontend) and release it in ScanNode.stop(), which the coordinator
@@ -326,6 +335,24 @@ public class StatementContext implements Closeable {
     private final Map<List<String>, TableIf> insertTargetTables = Maps.newHashMap();
     // save view's def and sql mode to avoid them change before lock
     private final Map<List<String>, Pair<String, Map<String, String>>> viewInfos = Maps.newHashMap();
+    private boolean inViewPrivilegeBoundary;
+    private volatile Map<ExternalViewLookup, ConnectorViewMetadata> externalViews = new ConcurrentHashMap<>();
+    // Per planning attempt, what the table collection decided before the read locks, so that binding expands the same
+    // view bodies: each catalog's SUPPORTS_VIEW_METADATA answer, and whether each external relation is a view.
+    private volatile Map<Long, Boolean> viewMetadataModes = new ConcurrentHashMap<>();
+    private volatile Map<PluginDrivenExternalTable, Boolean> connectorViews =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+
+    private final Set<String> activeExternalViews = new HashSet<>();
+    private Function<List<String>, List<String>> externalViewQualifier;
+    // The saved session variables of the innermost Doris view whose body the table collection is reading. Binding
+    // analyzes that body, and the view bodies nested in it, under them.
+    private Map<String, String> collectedViewSessionVariables;
+    // True while the read locks that lock() took for the collected tables are held.
+    private volatile boolean readLocksTaken;
+    // The tables lock() read-locked, by identity. A table read inside an external view after the locks must be one.
+    private final Set<TableIf> readLockedTables = Collections.newSetFromMap(new IdentityHashMap<>());
+
     // save insert into schema to avoid schema changed between two read locks
     private final List<Column> insertTargetSchema = new ArrayList<>();
     // Execution-scoped connector writer schemas. These are resolved before DEFAULT/omitted-column expansion,
@@ -368,6 +395,7 @@ public class StatementContext implements Closeable {
     private Set<PlannerHook> plannerHooks = new HashSet<>();
 
     private String disableJoinReorderReason;
+    private boolean joinReorderDisabledByStats;
 
     private Backend groupCommitMergeBackend;
 
@@ -463,6 +491,12 @@ public class StatementContext implements Closeable {
         this(connectContext, originStatement, 0);
     }
 
+    /** Uses an enclosing connector scope for read-only analysis while the enclosing owner manages its lifetime. */
+    public StatementContext(ConnectContext connectContext, OriginStatement originStatement,
+            ConnectorStatementScope borrowedConnectorStatementScope) {
+        this(connectContext, originStatement, 0, false, borrowedConnectorStatementScope);
+    }
+
     /**
      * StatementContext
      */
@@ -472,9 +506,15 @@ public class StatementContext implements Closeable {
 
     private StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId,
             boolean showQuery) {
+        this(connectContext, originStatement, initialId, showQuery, null);
+    }
+
+    private StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId,
+            boolean showQuery, ConnectorStatementScope borrowedConnectorStatementScope) {
         this.connectContext = connectContext;
         this.originStatement = originStatement;
         this.showQuery = showQuery;
+        this.borrowedConnectorStatementScope = borrowedConnectorStatementScope;
         exprIdGenerator = ExprId.createGenerator(initialId);
         if (!showQuery && connectContext != null && connectContext.getSessionVariable() != null) {
             if (CacheAnalyzer.canUseSqlCache(connectContext.getSessionVariable())) {
@@ -524,6 +564,144 @@ public class StatementContext implements Closeable {
         next.isShortCircuitQuery = isShortCircuitQuery;
         next.hasNondeterministic = hasNondeterministic;
         return next;
+    }
+
+    /** Returns the first view definition read within this statement. */
+    public ConnectorViewMetadata getOrLoadExternalView(ConnectorSession session, String dbName, String viewName,
+            java.util.function.Supplier<ConnectorViewMetadata> loader) {
+        ExternalViewLookup lookup = new ExternalViewLookup(
+                session.getCatalogId(), session.getUser(), session.getQueryId(), dbName, viewName);
+        return externalViews.computeIfAbsent(lookup, ignored -> loader.get());
+    }
+
+    /**
+     * Whether a catalog reads views through SUPPORTS_VIEW_METADATA. The first answer holds for the rest of the planning
+     * attempt, so that the table collection and binding take the same path even when ALTER CATALOG changes the switch
+     * in between.
+     */
+    public boolean viewMetadataMode(long catalogId, BooleanSupplier current) {
+        Boolean mode = viewMetadataModes.get(catalogId);
+        if (mode == null) {
+            boolean answer = current.getAsBoolean();
+            mode = viewMetadataModes.putIfAbsent(catalogId, answer);
+            return mode == null ? answer : mode;
+        }
+        return mode;
+    }
+
+    /**
+     * Records whether an external relation the table collection reads is a view, and returns it. Binding follows the
+     * record ({@link #isConnectorView}), so a REFRESH that lands between the two phases cannot make binding expand a
+     * view body the collection did not read.
+     */
+    public boolean recordConnectorView(PluginDrivenExternalTable table) {
+        Boolean recorded = connectorViews.get(table);
+        if (recorded == null) {
+            boolean view = table.isView();
+            recorded = connectorViews.putIfAbsent(table, view);
+            return recorded == null ? view : recorded;
+        }
+        return recorded;
+    }
+
+    /** Whether an external relation is a view: as the table collection recorded it, otherwise as the table says. */
+    public boolean isConnectorView(PluginDrivenExternalTable table) {
+        Boolean recorded = connectorViews.get(table);
+        return recorded != null ? recorded : table.isView();
+    }
+
+    /**
+     * Installs the saved session variables of the Doris view whose body the table collection reads, and returns the
+     * previous ones. Only a view that saved variables replaces them, as
+     * {@link org.apache.doris.qe.AutoCloseSessionVariable} does for binding.
+     */
+    public Map<String, String> exchangeCollectedViewSessionVariables(Map<String, String> variables) {
+        Map<String, String> previous = collectedViewSessionVariables;
+        collectedViewSessionVariables = variables;
+        return previous;
+    }
+
+    /** The session variables binding analyzes the view body being collected under, or null for the session's own. */
+    public Map<String, String> getCollectedViewSessionVariables() {
+        return collectedViewSessionVariables;
+    }
+
+    /** Installs the namespace resolver for the current view body. */
+    public Function<List<String>, List<String>> exchangeExternalViewQualifier(
+            Function<List<String>, List<String>> qualifier) {
+        Function<List<String>, List<String>> previous = externalViewQualifier;
+        externalViewQualifier = qualifier;
+        return previous;
+    }
+
+    /** Stored SQL only overrides the database for bare relations. Keep normal catalog lookup and function scope. */
+    public Function<List<String>, List<String>> exchangeStoredViewQualifier(
+            ExternalTable view, ConnectorViewDefinition definition) {
+        return exchangeExternalViewQualifier(definition.getDefaultDatabase()
+                .map(db -> new StoredViewQualifier(connectContext, view.getCatalog(), db)).orElse(null));
+    }
+
+    private record StoredViewQualifier(ConnectContext context, ExternalCatalog catalog, String database)
+            implements Function<List<String>, List<String>> {
+        @Override
+        public List<String> apply(List<String> name) {
+            if (name.size() != 1) {
+                return RelationUtil.getQualifierName(context, name);
+            }
+            if (database.isEmpty()) {
+                throw new AnalysisException("Saved view namespace in catalog '" + catalog.getName()
+                        + "' does not resolve to a default database");
+            }
+            String lookupDatabase = catalog.getLowerCaseDatabaseNames() == 1
+                    ? database.toLowerCase(Locale.ROOT) : database;
+            return List.of(catalog.getName(), lookupDatabase, name.get(0));
+        }
+
+        // A case-insensitive lookup or a statement cache hit must still select the saved physical database.
+        private void checkTable(TableIf table) {
+            if (!(table instanceof PluginDrivenExternalTable external) || external.getCatalog() != catalog
+                    || !database.equals(external.getRemoteDbName())) {
+                throw new AnalysisException("Saved view namespace in catalog '" + catalog.getName()
+                        + "' does not resolve to its physical database '" + database + "'");
+            }
+        }
+    }
+
+    /** Whether an enclosing persisted view is the authorization boundary for its definition. */
+    public boolean isInViewPrivilegeBoundary() {
+        return inViewPrivilegeBoundary;
+    }
+
+    public boolean exchangeViewPrivilegeBoundary(boolean insideBoundary) {
+        boolean previous = inViewPrivilegeBoundary;
+        inViewPrivilegeBoundary = insideBoundary;
+        return previous;
+    }
+
+    /** Whether analysis is inside the body of an external view that is being expanded or collected. */
+    public boolean inExternalViewExpansion() {
+        return !activeExternalViews.isEmpty();
+    }
+
+    /** Only dialect-mode views change function lookup and allow multi-level names. */
+    public boolean inExternalViewScope() {
+        return externalViewQualifier != null && !(externalViewQualifier instanceof StoredViewQualifier);
+    }
+
+    /** Resolves a relation against the active view scope, when present. */
+    public List<String> qualifyViewRelation(List<String> name) {
+        return externalViewQualifier == null
+                ? RelationUtil.getQualifierName(connectContext, name) : externalViewQualifier.apply(name);
+    }
+
+    /** Returns false when analysis encounters the same view on its current expansion path. */
+    public boolean enterExternalView(String identity) {
+        return activeExternalViews.add(identity);
+    }
+
+    /** Releases the identity after analysis of a view body. */
+    public void leaveExternalView(String identity) {
+        activeExternalViews.remove(identity);
     }
 
     /**
@@ -954,8 +1132,32 @@ public class StatementContext implements Closeable {
             default:
                 throw new AnalysisException("Unknown table from " + tableFrom);
         }
-        return tables.computeIfAbsent(
+        TableIf table = tables.computeIfAbsent(
                 tableQualifier, k -> RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation));
+        if (tableFrom == TableFrom.QUERY) {
+            if (externalViewQualifier instanceof StoredViewQualifier qualifier
+                    && unboundRelation.isPresent() && unboundRelation.get().getNameParts().size() == 1) {
+                qualifier.checkTable(table);
+            }
+            requireCollectedBeforeLocks(tableQualifier, table);
+        }
+        return table;
+    }
+
+    /**
+     * lock() takes the read locks of the tables collected before it. A table that binding reads while it expands an
+     * external view after the locks must be one of them. Otherwise it holds no lock, whether binding resolves it for
+     * the first time or finds it cached by an earlier resolution outside external views, so it is refused instead of
+     * being planned without its lock. Outside external views later resolutions keep their existing behavior.
+     */
+    private void requireCollectedBeforeLocks(List<String> tableQualifier, TableIf table) {
+        if (readLocksTaken && !activeExternalViews.isEmpty() && table.needReadLockWhenPlan()
+                && !readLockedTables.contains(table)) {
+            throw new AnalysisException("Cannot read table " + String.join(".", tableQualifier)
+                    + " from an external view: it was not collected before the statement took its read locks. This "
+                    + "happens when a view outside iceberg.view.dialect-mode reads a dialect-mode view, or when a "
+                    + "catalog or view changed during planning");
+        }
     }
 
     public void setConnectContext(ConnectContext connectContext) {
@@ -1221,6 +1423,9 @@ public class StatementContext implements Closeable {
      * share it across the statement's read + write resolvers.
      */
     public synchronized ConnectorStatementScope getOrCreateConnectorStatementScope() {
+        if (borrowedConnectorStatementScope != null) {
+            return borrowedConnectorStatementScope;
+        }
         if (this.connectorStatementScope == null) {
             this.connectorStatementScope = new ConnectorStatementScopeImpl();
         }
@@ -1235,8 +1440,9 @@ public class StatementContext implements Closeable {
      * load, so a split producer that outlives the statement stops.
      */
     public synchronized ConnectorStatementScope getConnectorStatementScopeForNewSession() {
-        getOrCreateConnectorStatementScope();
-        return connectorStatementScope.isClosed() ? ConnectorStatementScope.NONE : connectorStatementScope;
+        ConnectorStatementScope scope = getOrCreateConnectorStatementScope();
+        return scope instanceof ConnectorStatementScopeImpl impl && impl.isClosed() ? ConnectorStatementScope.NONE
+                : scope;
     }
 
     /**
@@ -1269,6 +1475,9 @@ public class StatementContext implements Closeable {
         invalidatePartitionPolicy(true);
         closeConnectorStatementScope();
         this.connectorStatementScope = null;
+        this.externalViews = new ConcurrentHashMap<>();
+        this.viewMetadataModes = new ConcurrentHashMap<>();
+        this.connectorViews = Collections.synchronizedMap(new IdentityHashMap<>());
         this.connectorSessionProperties = null;
         this.connectorSessionPropertySource = null;
         this.connectorWriteSchemas.clear();
@@ -1521,6 +1730,12 @@ public class StatementContext implements Closeable {
         this.hints.add(hint);
     }
 
+    /** Whether the statement has a successful join-order hint. */
+    public boolean hasSuccessfulJoinOrderHint() {
+        return hints.stream().anyMatch(hint -> (hint instanceof OrderedHint || hint instanceof LeadingHint)
+                && hint.isSuccess());
+    }
+
     public List<Hint> getHints() {
         return ImmutableList.copyOf(hints);
     }
@@ -1585,6 +1800,10 @@ public class StatementContext implements Closeable {
         return relationIdToStatisticsMap;
     }
 
+    public synchronized boolean hasTableLocks() {
+        return !plannerResources.isEmpty();
+    }
+
     /**
      * lock all table collect by TableCollector
      */
@@ -1601,6 +1820,7 @@ public class StatementContext implements Closeable {
         tableIfs.addAll(tables.values());
         tableIfs.addAll(mtmvRelatedTables.values());
         tableIfs.addAll(insertTargetTables.values());
+        String queryId = connectContext == null ? "" : DebugUtil.printId(connectContext.queryId());
         while (!tableIfs.isEmpty()) {
             TableIf tableIf = tableIfs.poll();
             if (!tableIf.needReadLockWhenPlan()) {
@@ -1610,33 +1830,23 @@ public class StatementContext implements Closeable {
                 close();
                 throw new RuntimeException("Failed to get read lock on table:" + tableIf.getName());
             }
-            String fullTableName = tableIf.getNameWithFullQualifiers();
-            String resourceName = "tableReadLock(" + fullTableName + ")";
-            plannerResources.push(new CloseableResource(
-                    resourceName, Thread.currentThread().getName(),
-                    originStatement == null ? null : originStatement.originStmt, tableIf::readUnlock));
+            readLockedTables.add(tableIf);
+            plannerResources.add(tableIf::readUnlock, tableIf.getNameWithFullQualifiers(), queryId);
         }
+        readLocksTaken = true;
     }
 
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
-        Throwable throwable = null;
-        while (!plannerResources.isEmpty()) {
-            try {
-                plannerResources.pop().close();
-            } catch (Throwable t) {
-                if (throwable == null) {
-                    throwable = t;
-                }
-            }
-        }
-        // NereidsPlanner.planWithLock runs this once its plan is translated and the scans are finalized, so what
-        // connectors kept only for planning, such as the ranges identical scans share, can go, also when a resource
-        // failed to close.
-        endConnectorPlanning();
-        if (throwable != null) {
-            Throwables.throwIfInstanceOf(throwable, RuntimeException.class);
-            throw new IllegalStateException("Release resource failed", throwable);
+        readLocksTaken = false;
+        readLockedTables.clear();
+        try {
+            plannerResources.releaseAll();
+        } finally {
+            // NereidsPlanner.planWithLock runs this once its plan is translated and the scans are finalized, so what
+            // connectors kept only for planning, such as the ranges identical scans share, can go, also when a resource
+            // failed to close.
+            endConnectorPlanning();
         }
     }
 
@@ -1681,17 +1891,6 @@ public class StatementContext implements Closeable {
             }
         }
     }
-
-    // CHECKSTYLE OFF
-    @Override
-    protected void finalize() throws Throwable {
-        if (!plannerResources.isEmpty()) {
-            String msg = "Resources leak: " + plannerResources;
-            LOG.error(msg);
-            throw new IllegalStateException(msg);
-        }
-    }
-    // CHECKSTYLE ON
 
     @Override
     public void close() {
@@ -2231,42 +2430,6 @@ public class StatementContext implements Closeable {
         return false;
     }
 
-    private static class CloseableResource implements Closeable {
-        public final String resourceName;
-        public final String threadName;
-        public final String sql;
-
-        private final Closeable resource;
-
-        private boolean closed;
-
-        public CloseableResource(String resourceName, String threadName, String sql, Closeable resource) {
-            this.resourceName = resourceName;
-            this.threadName = threadName;
-            this.sql = sql;
-            this.resource = resource;
-        }
-
-        @Override
-        public void close() {
-            if (!closed) {
-                try {
-                    resource.close();
-                } catch (Throwable t) {
-                    Throwables.throwIfInstanceOf(t, RuntimeException.class);
-                    throw new IllegalStateException("Close resource failed: " + t.getMessage(), t);
-                }
-                closed = true;
-            }
-        }
-
-        @Override
-        public String toString() {
-            return "\nResource {\n  name: " + resourceName + ",\n  thread: " + threadName
-                    + ",\n  sql:\n" + sql + "\n}";
-        }
-    }
-
     public void addKeySlot(SlotReference slot) {
         keySlots.add(slot);
     }
@@ -2284,6 +2447,14 @@ public class StatementContext implements Closeable {
         tableId = StatementScopeIdGenerator.newTableId();
         this.tableIdMapping.put(tableIf.getFullQualifiers(), tableId);
         return tableId;
+    }
+
+    public boolean isJoinReorderDisabledByStats() {
+        return joinReorderDisabledByStats;
+    }
+
+    public void markJoinReorderDisabledByStats() {
+        joinReorderDisabledByStats = true;
     }
 
     public Optional<String> getDisableJoinReorderReason() {
@@ -2533,5 +2704,8 @@ public class StatementContext implements Closeable {
 
     public void setIsDelete(boolean del) {
         isDelete = del;
+    }
+
+    private record ExternalViewLookup(long catalogId, String user, String queryId, String dbName, String name) {
     }
 }

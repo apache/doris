@@ -29,6 +29,7 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.SqlUtils;
+import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.qe.AuditLogHelper;
@@ -697,6 +698,12 @@ public abstract class BaseAnalysisTask {
                 jobInfo = jobInfo == null ? job.jobInfo : jobInfo;
                 long indexId = info.indexId == -1 ? ((OlapTable) tbl).getBaseIndexId() : info.indexId;
                 jobInfo.addIndexRowCount(indexId, colStatsData.count);
+            } else {
+                // NOW() in the result has no zone. Resolve it in the session that collected it,
+                // before a later change to the global time zone can reverse NDV precedence.
+                job.getJobInfo().recordCollectionTime(info.colName, colStatsData.updateTime,
+                        TimeUtils.getOrSystemTimeZone(a.connectContext.getSessionVariable().getTimeZone()).toZoneId(),
+                        col == null ? -1 : col.getUniqueId());
             }
             Env.getCurrentEnv().getStatisticsCache().syncColStats(colStatsData);
             queryId = DebugUtil.printId(stmtExecutor.getContext().queryId());

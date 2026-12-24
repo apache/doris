@@ -27,6 +27,7 @@
 
 #include "common/status.h"
 #include "core/column/column.h"
+#include "core/custom_allocator.h"
 #include "format_v2/file_reader.h"
 #include "runtime/runtime_profile.h"
 
@@ -68,7 +69,7 @@ public:
               std::unique_ptr<io::FileDescription>& file_description,
               std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
               std::optional<format::GlobalRowIdContext> global_rowid_context = std::nullopt,
-              bool enable_mapping_timestamp_tz = false, bool enable_mapping_varbinary = false,
+              bool enable_mapping_timestamp_tz = false,
               std::shared_ptr<const FileContext> file_context = nullptr,
               int64_t format_split_id = -1, int64_t format_split_id_end = -1);
     ~OrcReader() override;
@@ -77,11 +78,8 @@ public:
 
     Status init(RuntimeState* state) override;
     void set_batch_size(size_t batch_size) override;
-    Status build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                 bool* was_split) const override;
+    Result<PhysicalSplitPlan> build_physical_splits() const override;
     Status get_schema(std::vector<format::ColumnDefinition>* const file_schema) const override;
-    std::unique_ptr<format::TableColumnMapper> create_column_mapper(
-            format::TableColumnMapperOptions options) const override;
     bool supports_rowid_fetch() const override { return true; }
     Status open(std::shared_ptr<format::FileScanRequest> request) override;
     Status get_block(Block* file_block, size_t* rows, bool* eof) override;
@@ -140,10 +138,17 @@ private:
     void _init_profile() override;
     void _collect_profile() const;
 
-    DataTypePtr _convert_to_doris_type(const ::orc::Type& type) const;
-    DataTypePtr _convert_list_to_doris_type(const ::orc::Type& type) const;
-    DataTypePtr _convert_map_to_doris_type(const ::orc::Type& type) const;
-    DataTypePtr _convert_struct_to_doris_type(const ::orc::Type& type) const;
+    DataTypePtr _convert_to_doris_type(const ::orc::Type& type,
+                                       const format::LocalColumnIndex* projection = nullptr) const;
+    Status _apply_output_bindings(const ::orc::Type& root,
+                                  const std::vector<format::FileColumnReadBinding>& bindings);
+    DataTypePtr _convert_primitive_to_doris_type(const ::orc::Type& type) const;
+    DataTypePtr _convert_list_to_doris_type(const ::orc::Type& type,
+                                            const format::LocalColumnIndex* projection) const;
+    DataTypePtr _convert_map_to_doris_type(const ::orc::Type& type,
+                                           const format::LocalColumnIndex* projection) const;
+    DataTypePtr _convert_struct_to_doris_type(const ::orc::Type& type,
+                                              const format::LocalColumnIndex* projection) const;
     Status _fill_schema_field(const ::orc::Type& type, int32_t local_id,
                               const std::string& field_name,
                               format::ColumnDefinition* const field) const;
@@ -156,6 +161,7 @@ private:
 
     // RowReader setup, SARG pruning, and ORC lazy callback.
     Status _configure_row_reader_projection();
+    Status _prepare_read_plan();
     bool _can_apply_orc_lazy_callback() const;
     Status _init_search_argument_from_local_filters();
     // Translate the split's byte range (_file_description->range_start_offset/range_size)
@@ -186,8 +192,9 @@ private:
                                              size_t* rows);
 
     Status _decode_column(const ::orc::Type& file_type, const ::orc::Type& selected_type,
-                          const ::orc::ColumnVectorBatch& batch, MutableColumnPtr& column,
-                          size_t rows, const std::vector<size_t>* selected_rows = nullptr) const;
+                          const ::orc::ColumnVectorBatch& batch, const DataTypePtr& column_type,
+                          MutableColumnPtr& column, size_t rows,
+                          const std::vector<size_t>* selected_rows = nullptr) const;
     Status _decode_column_into_block(const ::orc::StructVectorBatch& struct_batch,
                                      format::LocalColumnId file_column_id, size_t rows,
                                      Block* file_block,
@@ -231,7 +238,7 @@ private:
     OrcProfile _orc_profile; // RuntimeProfile counters
     std::optional<format::GlobalRowIdContext> _global_rowid_context;
     bool _enable_mapping_timestamp_tz = false;
-    bool _enable_mapping_varbinary = false;
+    std::set<uint64_t, std::less<>, CustomStdAllocator<uint64_t>> _uuid_column_ids;
     size_t _batch_size = 0;
     std::shared_ptr<const FileContext> _file_context;
     int64_t _format_split_id = -1;

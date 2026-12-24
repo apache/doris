@@ -230,9 +230,9 @@ class LanceRestCatalogTest {
     }
 
     /**
-     * A described table access serves the later statements until its TTL runs out or a refresh: REFRESH TABLE and
-     * REFRESH DATABASE describe the table again, and so does the new generation REFRESH CATALOG opens. With a TTL
-     * of 0 every statement describes it.
+     * A described table access serves the later statements until its TTL runs out or a refresh: REFRESH TABLE,
+     * DATABASE and CATALOG each open a new generation, which describes the table again. With a TTL of 0 every
+     * statement describes it.
      */
     @Test
     void describedAccessServesLaterStatementsUntilARefresh() throws IOException {
@@ -269,18 +269,13 @@ class LanceRestCatalogTest {
         }
     }
 
-    /** U4: until Doris reads the versions a namespace records, such a table is refused, not read at random. */
+    /** A table the namespace only declares has nothing to read yet. */
     @Test
-    void tablesWhoseVersionsTheNamespaceManagesAreRefused() {
+    void tablesOnlyDeclaredInTheNamespaceAreRefused() {
         LanceConnector connector = open(rest(restUri));
         try {
             LanceTestSession session = new LanceTestSession();
             ConnectorMetadata metadata = connector.getMetadata(session);
-            ConnectorTableHandle managed = metadata.getTableHandle(session, "default", "managed").get();
-            Assertions.assertEquals("Lance table default.managed has its versions managed by the namespace"
-                            + " (managed_versioning), which is not supported yet",
-                    Assertions.assertThrows(DorisConnectorException.class,
-                            () -> metadata.beginQuerySnapshot(session, managed)).getMessage());
             ConnectorTableHandle declared = metadata.getTableHandle(session, "default", "declared").get();
             Assertions.assertEquals("Lance table is declared in the namespace but has no data yet",
                     Assertions.assertThrows(DorisConnectorException.class,
@@ -358,11 +353,9 @@ class LanceRestCatalogTest {
                     ? "{\"error\":\"namespace not found\",\"code\":1}"
                     : "{\"error\":\"table not found\",\"code\":4}";
         } else if ("/v1/table/all_types/describe".equals(path)) {
-            response = describe(datasetUri, false, false);
-        } else if ("/v1/table/managed/describe".equals(path)) {
-            response = describe("file:///nowhere/managed.lance", true, false);
+            response = describe(datasetUri, false);
         } else if ("/v1/table/declared/describe".equals(path)) {
-            response = describe("file:///nowhere/declared.lance", false, true);
+            response = describe("file:///nowhere/declared.lance", true);
         } else if (path.endsWith("/table/list")) {
             response = "{\"tables\":[]}";
         } else if (path.endsWith("/list")) {
@@ -378,9 +371,9 @@ class LanceRestCatalogTest {
         exchange.close();
     }
 
-    private static String describe(String uri, boolean managedVersioning, boolean onlyDeclared) {
+    private static String describe(String uri, boolean onlyDeclared) {
         return "{\"location\":\"" + uri + "\",\"table_uri\":\"" + uri + "\",\"storage_options\":{},"
-                + "\"managed_versioning\":" + managedVersioning + ",\"is_only_declared\":" + onlyDeclared + "}";
+                + "\"managed_versioning\":false,\"is_only_declared\":" + onlyDeclared + "}";
     }
 
     private static final class Request {

@@ -44,6 +44,7 @@
 #include "storage/index/inverted/analysis/token_batch.h"
 #include "storage/index/inverted/analysis/tokenizer/byte_classifier.h"
 #include "storage/index/inverted/analysis/tokenizer/jieba/jieba.h"
+#include "testutil/test_config.h"
 
 namespace doris::segment_v2::inverted_index {
 namespace {
@@ -55,9 +56,9 @@ const std::filesystem::path kShippedDict =
 class JiebaDictScope {
 public:
     JiebaDictScope() : _saved(config::inverted_index_dict_path) {
-        config::inverted_index_dict_path = kShippedDict.string();
+        test::set_config(config::inverted_index_dict_path, kShippedDict.string());
     }
-    ~JiebaDictScope() { config::inverted_index_dict_path = _saved; }
+    ~JiebaDictScope() { test::set_config(config::inverted_index_dict_path, _saved); }
 
 private:
     const std::string _saved;

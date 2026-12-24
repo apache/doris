@@ -40,7 +40,7 @@ suite("test_partition_cloud_inverted_index_storage_format_recycle_truncate", "p0
                     "SHOW TABLETS FROM ${tableName} PARTITION(${partitionName})")
             assertTrue(!tablets.isEmpty())
             def tabletMetas = tablets.collect { tablet ->
-                Http.GET(tablet.MetaUrl, true, false)
+                Http.opsGet(tablet.MetaUrl, true, false)
             }
             def baseTabletMetas = tabletMetas.findAll { tabletMeta ->
                 tabletMeta.schema.index?.any { index -> index.index_type == "INVERTED" }
@@ -63,7 +63,7 @@ suite("test_partition_cloud_inverted_index_storage_format_recycle_truncate", "p0
                     "SHOW TABLETS FROM ${tableName} PARTITION(${partitionName})")
             assertTrue(!tablets.isEmpty())
             def baseTablets = tablets.findAll { tablet ->
-                def tabletMeta = Http.GET(tablet.MetaUrl, true, false)
+                def tabletMeta = Http.opsGet(tablet.MetaUrl, true, false)
                 tabletMeta.schema.index?.any { index -> index.index_type == "INVERTED" }
             }
             assertEquals(1, baseTablets.size())

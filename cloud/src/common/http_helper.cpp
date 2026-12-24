@@ -33,7 +33,10 @@
 #include <rapidjson/stringbuffer.h>
 
 #include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -44,6 +47,7 @@
 #include "meta-service/meta_service_helper.h"
 #include "meta-service/meta_service_http.h"
 #include "meta-service/meta_service_rate_limit_helper.h"
+#include "recycler/checker.h"
 #include "recycler/recycler.h"
 #include "recycler/recycler_service.h"
 namespace doris::cloud {
@@ -402,6 +406,12 @@ const std::unordered_map<std::string_view, HttpHandlerInfo>& get_http_handlers()
                  {.handler = [](void* s,
                                 brpc::Controller* c) { return process_check_instance((RS*)s, c); },
                   .role = HttpRole::RECYCLER}},
+                {"check_delete_bitmap_orphan",
+                 {.handler =
+                          [](void* s, brpc::Controller* c) {
+                              return process_check_delete_bitmap_orphan((RS*)s, c);
+                          },
+                  .role = HttpRole::RECYCLER}},
                 {"skip_instance_data_cleanup",
                  {.handler =
                           [](void* s, brpc::Controller* c) {
@@ -444,6 +454,12 @@ const std::unordered_map<std::string_view, HttpHandlerInfo>& get_http_handlers()
                  {.handler = [](void* s,
                                 brpc::Controller* c) { return process_update_config((MS*)s, c); },
                   .role = HttpRole::BOTH}},
+                {"rotate_cloud_unique_id",
+                 {.handler =
+                          [](void* s, brpc::Controller* c) {
+                              return process_rotate_cloud_unique_id((MS*)s, c);
+                          },
+                  .role = HttpRole::META_SERVICE}},
         };
     }();
 
@@ -814,6 +830,81 @@ HttpResponse process_check_instance(RecyclerServiceImpl* service, brpc::Controll
     std::string msg = "OK";
     service->check_instance(*instance_id, code, msg);
     return http_text_reply(code, msg, msg);
+}
+
+HttpResponse process_check_delete_bitmap_orphan(RecyclerServiceImpl* service,
+                                                brpc::Controller* cntl) {
+    const auto& uri = cntl->http_request().uri();
+    const auto* instance_id = uri.GetQuery("instance_id");
+    if (!instance_id || instance_id->empty()) {
+        return http_json_reply(MetaServiceCode::INVALID_ARGUMENT, "no instance id");
+    }
+    auto parse_positive_query = [&uri](const char* name, int64_t* value) {
+        const auto* query = uri.GetQuery(name);
+        if (query == nullptr) {
+            return true;
+        }
+        auto [ptr, ec] = std::from_chars(query->data(), query->data() + query->size(), *value);
+        return ec == std::errc() && ptr == query->data() + query->size() && *value > 0;
+    };
+    int64_t tablet_id = 0;
+    int64_t max_scan_keys = 0;
+    if (!parse_positive_query("tablet_id", &tablet_id) ||
+        tablet_id == std::numeric_limits<int64_t>::max()) {
+        return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                               "tablet_id must be a positive integer smaller than INT64_MAX");
+    }
+    if (!parse_positive_query("max_scan_keys", &max_scan_keys)) {
+        return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                               "max_scan_keys must be a positive integer");
+    }
+
+    auto start = std::chrono::steady_clock::now();
+    DeleteBitmapOrphanCheckResult result;
+    auto [code, msg] =
+            check_delete_bitmap_orphan(service->txn_kv(), *instance_id, tablet_id, max_scan_keys,
+                                       &result, [cntl] { return cntl->IsCanceled(); });
+    if (code != MetaServiceCode::OK) {
+        return http_json_reply(code, msg);
+    }
+
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    writer.StartObject();
+    writer.Key("status");
+    const char* status = "incomplete";
+    if (result.cancelled) {
+        status = "cancelled";
+        LOG(INFO) << "delete bitmap orphan check cancelled, instance_id=" << *instance_id
+                  << ", tablet_id=" << tablet_id << ", scanned_kvs=" << result.scanned_kvs;
+    } else if (!result.key.empty()) {
+        status = "suspected_orphan";
+    } else if (result.range_exhausted) {
+        status = "passed";
+    }
+    writer.String(status);
+    writer.Key("scanned_kvs");
+    writer.Int64(result.scanned_kvs);
+    writer.Key("range_exhausted");
+    writer.Bool(result.range_exhausted);
+    writer.Key("elapsed_ms");
+    writer.Int64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - start)
+                         .count());
+    if (!result.key.empty()) {
+        writer.Key("key");
+        writer.String(hex(result.key).c_str());
+        writer.Key("tablet_id");
+        writer.Int64(result.tablet_id);
+        writer.Key("rowset_id");
+        writer.String(result.rowset_id.c_str());
+        writer.Key("version");
+        writer.Int64(result.version);
+        writer.Key("segment_id");
+        writer.Int64(result.segment_id);
+    }
+    writer.EndObject();
+    return http_json_reply(MetaServiceCode::OK, "", buffer.GetString());
 }
 
 HttpResponse process_check_job_info(RecyclerServiceImpl* service, brpc::Controller* cntl) {
@@ -1344,6 +1435,111 @@ HttpResponse process_get_snapshot_property(MetaServiceImpl* service, brpc::Contr
     doc.Accept(writer);
 
     return http_json_reply(MetaServiceCode::OK, "", buffer.GetString());
+}
+
+static HttpResponse rotation_reply(const std::vector<RotateCloudUniqueIdNodeResult>& result) {
+    rapidjson::Document out_doc;
+    out_doc.SetObject();
+    auto& alloc = out_doc.GetAllocator();
+    rapidjson::Value nodes_arr(rapidjson::kArrayType);
+    for (const auto& n : result) {
+        rapidjson::Value obj(rapidjson::kObjectType);
+        obj.AddMember("instance_id", rapidjson::Value(n.instance_id.c_str(), alloc), alloc);
+        obj.AddMember("cluster_id", rapidjson::Value(n.cluster_id.c_str(), alloc), alloc);
+        if (!n.cluster_name.empty()) {
+            obj.AddMember("cluster_name", rapidjson::Value(n.cluster_name.c_str(), alloc), alloc);
+        }
+        obj.AddMember("host", rapidjson::Value(n.host.c_str(), alloc), alloc);
+        obj.AddMember("port", n.port, alloc);
+        if (n.previous_expire_at_ms) {
+            auto expiry = std::to_string(n.previous_expire_at_ms);
+            obj.AddMember("previous_expire_at_ms", rapidjson::Value(expiry.c_str(), alloc), alloc);
+        }
+        nodes_arr.PushBack(obj, alloc);
+    }
+    out_doc.AddMember("nodes", nodes_arr, alloc);
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    out_doc.Accept(writer);
+    return http_json_reply(MetaServiceCode::OK, "OK", buffer.GetString());
+}
+
+HttpResponse process_rotate_cloud_unique_id(MetaServiceImpl* service, brpc::Controller* cntl) {
+    if (cntl->http_request().method() != brpc::HTTP_METHOD_POST) {
+        return {.status_code = brpc::HTTP_STATUS_METHOD_NOT_ALLOWED,
+                .msg = "Only POST method is allowed",
+                .body = R"({"code":"METHOD_NOT_ALLOWED","msg":"Only POST method is allowed"})"};
+    }
+
+    std::string body = cntl->request_attachment().to_string();
+    rapidjson::Document doc;
+    doc.Parse(body.data(), body.size());
+    if (body.find('\0') != std::string::npos || doc.HasParseError() || !doc.IsObject()) {
+        return http_json_reply(MetaServiceCode::INVALID_ARGUMENT, "invalid request JSON");
+    }
+    auto nodes_it = doc.FindMember("nodes");
+    if (nodes_it == doc.MemberEnd() || !nodes_it->value.IsArray() || nodes_it->value.Empty()) {
+        return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                               "nodes must be a non-empty array");
+    }
+    constexpr int64_t kDefaultRotationGracePeriodSeconds = 3 * 3600;
+    int64_t grace_period_seconds = kDefaultRotationGracePeriodSeconds;
+    if (auto it = doc.FindMember("grace_period_seconds"); it != doc.MemberEnd()) {
+        if (!it->value.IsInt64()) {
+            return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                                   "grace_period_seconds must be an integer");
+        }
+        grace_period_seconds = it->value.GetInt64();
+    }
+
+    std::vector<RotateCloudUniqueIdNodeReq> req_nodes;
+    req_nodes.reserve(nodes_it->value.Size());
+    for (const auto& item : nodes_it->value.GetArray()) {
+        if (!item.IsObject()) {
+            return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                                   "each node entry must be a JSON object");
+        }
+        auto read_string = [&](const char* field, std::string* out, bool optional = false) {
+            auto it = item.FindMember(field);
+            if (it == item.MemberEnd()) {
+                return optional;
+            }
+            if (!it->value.IsString()) {
+                return false;
+            }
+            out->assign(it->value.GetString(), it->value.GetStringLength());
+            return (optional || !out->empty()) && out->find('\0') == std::string::npos;
+        };
+
+        RotateCloudUniqueIdNodeReq node_req;
+        if (!read_string("instance_id", &node_req.instance_id) ||
+            !read_string("cluster_id", &node_req.cluster_id, true) ||
+            !read_string("cluster_name", &node_req.cluster_name, true) ||
+            (node_req.cluster_id.empty() && node_req.cluster_name.empty()) ||
+            !read_string("host", &node_req.host)) {
+            return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                                   "expected instance_id, cluster_id or cluster_name, and host");
+        }
+        if (!item.HasMember("port") || !item["port"].IsInt() || item["port"].GetInt() <= 0 ||
+            item["port"].GetInt() > 65535) {
+            return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                                   "port must be in range [1, 65535]");
+        }
+        node_req.port = item["port"].GetInt();
+        if (!read_string("new_cloud_unique_id", &node_req.new_cloud_unique_id)) {
+            return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                                   "new_cloud_unique_id must not be empty");
+        }
+        req_nodes.push_back(std::move(node_req));
+    }
+
+    std::vector<RotateCloudUniqueIdNodeResult> result;
+    auto [code, msg] = service->rotate_cloud_unique_id(req_nodes, grace_period_seconds, &result);
+    if (code != MetaServiceCode::OK) {
+        return http_json_reply(code, msg);
+    }
+
+    return rotation_reply(result);
 }
 
 } // namespace doris::cloud

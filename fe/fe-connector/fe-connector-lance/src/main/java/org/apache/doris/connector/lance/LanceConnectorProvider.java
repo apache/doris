@@ -21,8 +21,12 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
+import org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction;
 
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * SPI entry point for the Lance connector.
@@ -43,6 +47,12 @@ public class LanceConnectorProvider implements ConnectorProvider {
         return "lance";
     }
 
+    @Override
+    public Set<String> acceptedCreateTableEngineNames() {
+        // DDL analysis consults the provider before creating a connector or loading JNI.
+        return Collections.singleton("lance");
+    }
+
     /** Binds and validates the properties this connector owns; the checking is the point. */
     @Override
     public void validateProperties(Map<String, String> properties) {
@@ -52,6 +62,23 @@ public class LanceConnectorProvider implements ConnectorProvider {
     @Override
     public Connector create(Map<String, String> properties, ConnectorContext context) {
         return new LanceConnector(properties, context);
+    }
+
+    /** {@code s3("uri" = ..., "format" = "lance")}, and {@code file()} over S3-compatible storage. */
+    @Override
+    public Set<String> getFileFormats() {
+        return Collections.singleton(LanceScanPlanProvider.FILE_FORMAT);
+    }
+
+    @Override
+    public Connector createFileFormatConnector(String format, ConnectorContext context) {
+        return new LanceFileFormatConnector(context);
+    }
+
+    /** {@code lance_index_entries("table" = "ctl.db.tbl")}, served by {@link LanceConnectorMetadata}. */
+    @Override
+    public List<ConnectorMetadataTableFunction> getMetadataTableFunctions() {
+        return Collections.singletonList(LanceConnectorMetadata.INDEX_ENTRIES);
     }
 
     /**

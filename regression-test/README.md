@@ -19,6 +19,12 @@ under the License.
 
 # Guide for test cases
 
+## External P2 data preparation
+
+For a new external account or cluster, start with the
+[dataset preparation and migration guide](script/external_table_p2/README.md).
+It links initialization scripts, per-service configuration and acceptance checks.
+
 ## General Case
 
 1. Write "def" before variable names; otherwise, they will be global variables and may be affected by other cases running in parallel.
@@ -111,6 +117,17 @@ under the License.
     }
     future.get()
     ```
+
+## FE and BE operations HTTP calls
+
+Prefer the existing helpers in `plugins/plugin_compaction.groovy` and `plugins/plugin_curl_requester.groovy`,
+such as `be_show_tablet_status`, `show_be_config` and `update_be_config`. For other operations, use
+`opsGet(url)` or `opsPost(url, body)` instead of launching curl. Both return `[exitCode, stdout, stderr]`.
+Use `Http.opsGet(url, true)` for parsed JSON, or `opsUri` instead of `uri` inside `httpTest`.
+
+Operations clients share `Http.opsRequest`. As with `curl` and `uri`, `opsGet`, `opsPost` and `opsUri`
+omit Basic authentication unless credentials are supplied. `Http.opsGet` uses the same defaults as
+`Http.GET`. Keep ordinary HTTP helpers for data APIs, Meta Service, external URLs and authentication tests.
 
 ## Compatibility case
 
