@@ -1063,6 +1063,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String MULTI_DISTINCT_STRATEGY = "multi_distinct_strategy";
     public static final String AGG_PHASE = "agg_phase";
     public static final String ENABLE_BUCKETED_HASH_AGG = "enable_bucketed_hash_agg";
+    public static final String BUCKETED_AGG_FREEZE_THRESHOLD = "bucketed_agg_freeze_threshold";
+    public static final String ENABLE_ADAPTIVE_BUCKETED_AGG = "enable_adaptive_bucketed_agg";
     public static final String BUCKETED_AGG_NUM_BUCKETS = "bucketed_agg_num_buckets";
     public static final String BUCKETED_AGG_MIN_INPUT_ROWS = "bucketed_agg_min_input_rows";
     public static final String BUCKETED_AGG_MAX_GROUP_KEYS = "bucketed_agg_max_group_keys";
@@ -3304,6 +3306,17 @@ public class SessionVariable implements Serializable, Writable {
             + "aggregation into a single operator on single-BE deployments, eliminating exchange overhead "
             + "and serialization/deserialization costs. Enabled by default.")
     public boolean enableBucketedHashAgg = true;
+
+    @VarAttrDef.VarAttr(name = ENABLE_ADAPTIVE_BUCKETED_AGG, needForward = true,
+            description = "Allow eligible bucketed plans to defer local aggregation to the bucket merge. "
+                    + "Default false.")
+    public boolean enableAdaptiveBucketedAgg = false;
+
+    @VarAttrDef.VarAttr(name = BUCKETED_AGG_FREEZE_THRESHOLD, needForward = true,
+            checker = "checkBucketedAggFreezeThreshold",
+            description = "Maximum local groups per sink and bucket for adaptive bucketed aggregation. "
+                    + "Default 64. Set to 0 to use per-sink sampling instead.")
+    public int bucketedAggFreezeThreshold = 64;
 
     @VarAttrDef.VarAttr(name = BUCKETED_AGG_NUM_BUCKETS, needForward = true,
             checker = "checkBucketedAggNumBuckets",
@@ -6753,6 +6766,17 @@ public class SessionVariable implements Serializable, Writable {
             throw new InvalidParameterException(
                     SKEW_REWRITE_JOIN_SALT_EXPLODE_FACTOR + " must be a valid number between 0 and 65535");
         }
+    }
+
+    public void checkBucketedAggFreezeThreshold(String value) {
+        try {
+            if (Integer.parseInt(value) >= 0) {
+                return;
+            }
+        } catch (NumberFormatException e) {
+            // Report the same error for malformed and out-of-range values.
+        }
+        throw new InvalidParameterException(BUCKETED_AGG_FREEZE_THRESHOLD + " must be a non-negative integer");
     }
 
     public void checkBucketedAggNumBuckets(String numBucketsStr) {

@@ -160,6 +160,8 @@ Status BucketedAggLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     _insert_keys_to_column_timer = ADD_TIMER(custom_profile(), "InsertKeysToColumnTime");
     _insert_values_to_column_timer = ADD_TIMER(custom_profile(), "InsertValuesToColumnTime");
     _merge_timer = ADD_TIMER(custom_profile(), "MergeTime");
+    _replay_timer = ADD_TIMER(custom_profile(), "AdaptiveReplayTime");
+    _replayed_rows = ADD_COUNTER(custom_profile(), "AdaptiveReplayedRows", TUnit::UNIT);
     _memory_usage_merge_arena =
             ADD_COUNTER(custom_profile(), "MemoryUsageMergeArena", TUnit::BYTES);
     _memory_usage_merged_hash_tables =
@@ -355,6 +357,109 @@ int BucketedAggLocalState::_merge_bucket(int bucket, int merge_target) {
         _update_memusage(merge_arena);
     }
     return merged_count;
+}
+
+// The hash method owns its packing scratch space. The caller owns the bucket
+// lock and has already verified that all states can be zero-initialized.
+template <typename Method>
+static void replay_deferred_chunk(Method& method, const BucketedAggSharedState& ss, Arena& arena,
+                                  const MutableColumns& chunk, PODArray<AggregateDataPtr>& places,
+                                  bool count_runs) {
+    const size_t key_count = ss.probe_expr_ctxs.size();
+    ColumnRawPtrs keys(key_count);
+    const auto rows = static_cast<uint32_t>(chunk[0]->size());
+    const auto* counts =
+            count_runs ? assert_cast<const ColumnInt32&>(*chunk[1]).get_data().data() : nullptr;
+    for (size_t i = 0; i < key_count; ++i) {
+        keys[i] = chunk[i].get();
+    }
+    typename Method::State state(keys);
+    method.init_serialized_keys(keys, rows);
+    places.resize(rows);
+    auto creator = [&](const auto& ctor, auto& key, auto&) {
+        AggregateDataPtr mapped = nullptr;
+        if (!ss.use_simple_count) {
+            mapped = arena.aligned_alloc(ss.total_size_of_aggregate_states,
+                                         ss.align_aggregate_states);
+            memset(mapped, 0, ss.total_size_of_aggregate_states);
+        }
+        ctor(key, mapped);
+    };
+    lazy_emplace_batch(
+            method, state, rows, creator, [](auto&) { DCHECK(false); },
+            [&](uint32_t i, auto& mapped) {
+                if (ss.use_simple_count) {
+                    reinterpret_cast<UInt64&>(mapped) += counts ? counts[i] : 1;
+                } else {
+                    places[i] = mapped;
+                }
+            });
+    if (!ss.use_simple_count) {
+        size_t arg = key_count;
+        for (size_t i = 0; i < ss.aggregate_evaluators.size(); ++i) {
+            const auto* eval = ss.aggregate_evaluators[i];
+            const IColumn* col = eval->input_exprs_ctxs().empty() ? nullptr : chunk[arg++].get();
+            eval->add_batch_with_columns(rows, places.data(), ss.offsets_of_aggregate_states[i],
+                                         col ? &col : nullptr, arena);
+        }
+    }
+}
+
+void BucketedAggLocalState::_replay_bucket(int bucket, int merge_target) {
+    auto& ss = *_shared_state;
+    size_t total = 0;
+    for (auto& inst : ss.per_instance_data) {
+        const auto& buffer = inst.bucket_agg_data[bucket]->deferred;
+        if (buffer) {
+            total += buffer->records;
+        }
+    }
+    if (total == 0) {
+        return;
+    }
+    SCOPED_TIMER(_replay_timer);
+    auto& dst = *ss.per_instance_data[merge_target].bucket_agg_data[bucket];
+    dst.replay_arena = std::make_unique<Arena>();
+    auto& arena = *dst.replay_arena;
+    // Only fixed-width, non-null keys and zero-initializable states can enter
+    // this path. Reserve once, with an upper bound in case selectivity changed.
+    std::visit(Overload {[](std::monostate&) {
+                             throw Exception(ErrorCode::INTERNAL_ERROR, "uninitialized bucket");
+                         },
+                         [&](auto& method) {
+                             using Method = std::decay_t<decltype(method)>;
+                             if constexpr (std::is_same_v<typename Method::HashMapType,
+                                                          AggData<typename Method::Key>>) {
+                                 auto& table = *method.hash_table;
+                                 table.reserve(table.size() + std::min<size_t>(total, 1U << 20));
+                                 for (auto& inst : ss.per_instance_data) {
+                                     auto buffer =
+                                             std::move(inst.bucket_agg_data[bucket]->deferred);
+                                     if (!buffer) {
+                                         continue;
+                                     }
+                                     for (const auto& chunk : buffer->chunks) {
+                                         replay_deferred_chunk(method, ss, arena, chunk,
+                                                               _replay_places, buffer->count_runs);
+                                     }
+                                     COUNTER_UPDATE(_replayed_rows, buffer->rows);
+                                 }
+                             } else {
+                                 throw Exception(ErrorCode::INTERNAL_ERROR,
+                                                 "unsupported adaptive bucket key");
+                             }
+                         }},
+               dst.method_variant);
+}
+
+void BucketedAggLocalState::_release_replayed_bucket(int bucket, int merge_target) {
+    auto& dst = *_shared_state->per_instance_data[merge_target].bucket_agg_data[bucket];
+    if (dst.replay_arena) {
+        // The last output block owns its values. is_trivial() permits skipping
+        // destroy, and non-null keys need no subsequent null-key pass.
+        dst.method_variant.emplace<std::monostate>();
+        dst.replay_arena.reset();
+    }
 }
 
 void BucketedAggLocalState::_build_output_block(Block* block, MutableColumns& key_columns,
@@ -639,6 +744,7 @@ Status BucketedAggLocalState::_get_results(RuntimeState* state, Block* block, bo
         if (rows_output > 0) {
             return Status::OK();
         }
+        _release_replayed_bucket(_current_output_bucket, merge_target);
         // This bucket is fully output. Release the CAS lock and wake other sources.
         auto& bs = shared_state.bucket_states[_current_output_bucket];
         bs.output_done.store(true, std::memory_order_release);
@@ -675,10 +781,19 @@ Status BucketedAggLocalState::_get_results(RuntimeState* state, Block* block, bo
             continue;
         }
 
+        // A previous owner may have finished and released the table between
+        // our initial output_done check and the successful CAS.
+        if (bs.output_done.load(std::memory_order_acquire)) {
+            bs.merge_in_progress.store(false, std::memory_order_release);
+            continue;
+        }
         // Under the lock: merge all finished sink instances into merge target's bucket.
         int merged_count = _merge_bucket(b, merge_target);
 
         if (all_sinks_done) {
+            // All sink buffers have been published. Replay once, before initializing
+            // the output iterator. A suspended output retains this bucket's lock.
+            _replay_bucket(b, merge_target);
             // All sinks are done — this bucket is fully merged. Output it.
             // Keep the lock while outputting to prevent other sources from
             // touching this bucket.
@@ -698,6 +813,7 @@ Status BucketedAggLocalState::_get_results(RuntimeState* state, Block* block, bo
                 return Status::OK();
             }
 
+            _release_replayed_bucket(b, merge_target);
             // Bucket fully output in one batch. Release lock and wake others.
             bs.output_done.store(true, std::memory_order_release);
             bs.merge_in_progress.store(false, std::memory_order_release);

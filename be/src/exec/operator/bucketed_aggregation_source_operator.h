@@ -60,6 +60,8 @@ private:
     /// Called under the per-bucket CAS lock. Returns the number of sink instances
     /// that were actually merged in this call.
     int _merge_bucket(int bucket, int merge_target);
+    void _replay_bucket(int bucket, int merge_target);
+    void _release_replayed_bucket(int bucket, int merge_target);
 
     /// Output entries from a merged bucket's hash table. Returns the number of rows output.
     /// Resumes from the current iterator position if a previous get_block call
@@ -109,6 +111,9 @@ private:
     RuntimeProfile::Counter* _insert_keys_to_column_timer = nullptr;
     RuntimeProfile::Counter* _insert_values_to_column_timer = nullptr;
     RuntimeProfile::Counter* _merge_timer = nullptr;
+    RuntimeProfile::Counter* _replay_timer = nullptr;
+    RuntimeProfile::Counter* _replayed_rows = nullptr;
+    PODArray<AggregateDataPtr> _replay_places;
     RuntimeProfile::Counter* _memory_usage_merge_arena = nullptr;
     RuntimeProfile::Counter* _memory_usage_merged_hash_tables = nullptr;
     /// Bytes the merge target's bucket hash tables grew by in this instance's merges.
