@@ -168,7 +168,7 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
 
     private void checkJobNameExist(String jobName) throws JobException {
         if (jobMap.values().stream().anyMatch(a -> a.getJobName().equals(jobName))) {
-            throw new JobException("job name exist, jobName:" + jobName);
+            throw new JobException("A job named '%s' already exists. Choose a different name.", jobName);
         }
     }
 
@@ -425,7 +425,7 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
         for (T job : jobMap.values()) {
             if (job.getJobName().equals(jobName)) {
                 if (job.getJobConfig().getExecuteType().equals(JobExecuteType.STREAMING)) {
-                    throw new JobException("streaming job not support cancel task by id");
+                    throw new JobException("Streaming jobs do not support canceling individual tasks by ID.");
                 }
                 job.cancelTaskById(taskId);
                 job.logUpdateOperation();
