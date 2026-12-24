@@ -18,6 +18,7 @@
 package org.apache.doris.mtmv.ivm.agg;
 
 import org.apache.doris.mtmv.ivm.IvmException;
+import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -32,8 +33,20 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.BitmapType;
+import org.apache.doris.nereids.types.DateV2Type;
+import org.apache.doris.nereids.types.HllType;
+import org.apache.doris.nereids.types.IPv4Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.JsonType;
+import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.NullType;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.TimeV2Type;
+import org.apache.doris.nereids.types.UuidType;
+import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.types.VariantType;
 
 import com.google.common.collect.ImmutableList;
@@ -102,18 +115,33 @@ class IvmAggArrayAggProcessorTest extends IvmAggProcessorTestBase {
     }
 
     @Test
-    void testArrayAggRejectsVariantAndJsonbElementsWithPreciseReason() {
+    void testArrayAggRejectsUnsupportedElementTypesWithPreciseReason() {
         IvmAggArrayAggProcessor processor = new IvmAggArrayAggProcessor();
-        Assertions.assertTrue(processor.supportsOriginalFunction(new ArrayAgg(value)));
-        // struct(dml_factor, elem) cannot carry JSONB/VARIANT fields, so ARRAY_AGG over those
-        // element types must be rejected with the precise reason (and that reason must reach the
-        // user when CREATE MATERIALIZED VIEW analyzes the query) instead of returning false, which
-        // would only produce the registry's generic "unsupported aggregate" error.
-        for (Slot variantSlot : ImmutableList.of(
+        for (Slot supportedSlot : ImmutableList.of(
+                value,
+                new SlotReference("s", StringType.INSTANCE, true),
+                new SlotReference("d", DateV2Type.INSTANCE, true),
+                new SlotReference("t", TimeV2Type.SYSTEM_DEFAULT, true),
+                new SlotReference("ip", IPv4Type.INSTANCE, true),
+                new SlotReference("u", UuidType.INSTANCE, true))) {
+            Assertions.assertTrue(processor.supportsOriginalFunction(new ArrayAgg(supportedSlot)));
+        }
+
+        StructType structType = new StructType(ImmutableList.of(
+                new StructField("f1", IntegerType.INSTANCE, true, "")));
+        for (Slot unsupportedSlot : ImmutableList.of(
                 new SlotReference("jv", VariantType.INSTANCE, true),
-                new SlotReference("jb", JsonType.INSTANCE, true))) {
+                new SlotReference("jb", JsonType.INSTANCE, true),
+                new SlotReference("arr", ArrayType.of(IntegerType.INSTANCE), true),
+                new SlotReference("st", structType, true),
+                new SlotReference("mp", MapType.of(IntegerType.INSTANCE, StringType.INSTANCE), true),
+                new SlotReference("bm", BitmapType.INSTANCE, true),
+                new SlotReference("hll", HllType.INSTANCE, true),
+                new SlotReference("vb", VarBinaryType.INSTANCE, true),
+                new SlotReference("nl", NullType.INSTANCE, true))) {
             IvmException ex = Assertions.assertThrows(IvmException.class,
-                    () -> processor.supportsOriginalFunction(new ArrayAgg(variantSlot)));
+                    () -> processor.supportsOriginalFunction(new ArrayAgg(unsupportedSlot)));
+            Assertions.assertEquals(IvmFailureReason.AGG_UNSUPPORTED, ex.getFailureReason());
             Assertions.assertTrue(ex.getMessage().contains("not incrementally maintainable"),
                     "unexpected message: " + ex.getMessage());
         }

@@ -21,10 +21,13 @@ import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayExceptAll;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.types.DataType;
 
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -51,6 +54,29 @@ abstract class IvmAggArrayProcessor extends IvmAggFunctionProcessor {
     /** Transient output-name suffix of the insert/delete polarity column for one side. */
     String polaritySlotName(boolean insertSide) {
         return insertSide ? INS_SLOT : DEL_SLOT;
+    }
+
+    /**
+     * Validates that the element type of an array-valued aggregate ({@code ARRAY_AGG} /
+     * {@code COLLECT_LIST}) is supported by {@link ArrayExceptAll}, which the apply stage uses for
+     * multiset merging.
+     *
+     * <p>Throw with the precise reason instead of returning {@code false}: returning {@code false}
+     * would surface only the registry's generic "unsupported aggregate for IVM" error, which
+     * misleadingly blames the aggregate function itself. This check also runs while
+     * {@code CREATE MATERIALIZED VIEW} analyzes the query, so {@code REFRESH INCREMENTAL} reports
+     * the exact cause at create time and {@code REFRESH AUTO} falls back to a regular async MV.
+     */
+    protected void validateSupportedElementType(AggregateFunction function) {
+        DataType elemType = function.child(0).getDataType();
+        if (!ArrayExceptAll.supportsElementType(elemType) || elemType.isNullType()) {
+            throw new IvmException(IvmFailureReason.AGG_UNSUPPORTED,
+                    "IVM: " + function.getName().toUpperCase(Locale.ROOT)
+                            + " over element type " + elemType.toSql()
+                            + " is not incrementally maintainable (array_except_all does not support"
+                            + " this element type), create the MV with a COMPLETE refresh instead: "
+                            + function.toSql());
+        }
     }
 
     @Override

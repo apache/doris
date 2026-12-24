@@ -17,16 +17,28 @@
 
 package org.apache.doris.mtmv.ivm.agg;
 
+import org.apache.doris.mtmv.ivm.IvmException;
+import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CollectList;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayExceptAll;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.BitmapType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.JsonType;
+import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.NullType;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.VariantType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -65,5 +77,28 @@ class IvmAggCollectListProcessorTest extends IvmAggProcessorTestBase {
         Assertions.assertNotNull(visible);
         Assertions.assertTrue(visible instanceof ArrayExceptAll);
         Assertions.assertTrue(visible.anyMatch(node -> node instanceof ArrayConcat));
+    }
+
+    @Test
+    void testCollectListRejectsUnsupportedElementTypesWithPreciseReason() {
+        IvmAggCollectListProcessor processor = new IvmAggCollectListProcessor();
+        StructType structType = new StructType(ImmutableList.of(
+                new StructField("f1", IntegerType.INSTANCE, true, "")));
+        for (Slot unsupportedSlot : ImmutableList.of(
+                new SlotReference("arr", ArrayType.of(IntegerType.INSTANCE), true),
+                new SlotReference("st", structType, true),
+                new SlotReference("mp", MapType.of(IntegerType.INSTANCE, StringType.INSTANCE), true),
+                new SlotReference("jb", JsonType.INSTANCE, true),
+                new SlotReference("jv", VariantType.INSTANCE, true),
+                new SlotReference("bm", BitmapType.INSTANCE, true),
+                new SlotReference("nl", NullType.INSTANCE, true))) {
+            IvmException ex = Assertions.assertThrows(IvmException.class,
+                    () -> processor.supportsOriginalFunction(new CollectList(unsupportedSlot)));
+            Assertions.assertEquals(IvmFailureReason.AGG_UNSUPPORTED, ex.getFailureReason());
+            Assertions.assertTrue(ex.getMessage().contains("COLLECT_LIST"),
+                    "unexpected message: " + ex.getMessage());
+            Assertions.assertTrue(ex.getMessage().contains("not incrementally maintainable"),
+                    "unexpected message: " + ex.getMessage());
+        }
     }
 }

@@ -384,23 +384,42 @@ public class CreateMTMVCommandTest extends TestWithFeService {
 
     @Test
     public void testCreateIvmMvRejectsArrayAggOverUnsupportedElementTypes() throws Exception {
-        // ARRAY_AGG incremental maintenance packs struct(dml_factor, elem) per change row, and
-        // struct fields cannot carry JSONB/VARIANT (CreateStruct rejects both, as does CreateMap,
-        // and the array constructor rejects them too). CREATE MATERIALIZED VIEW analyzes the
-        // query with the IVM normalize rewrite, so the unsupported element type must surface here
-        // with the precise reason (not a generic "unsupported aggregate" that blames ARRAY_AGG
-        // itself).
-        // JSONB (not VARIANT) is used as the element type because variant columns cannot be
-        // created on tables with changelog, which IVM base tables require.
-        createTable("create table test.mtmv_arr_agg_jsonb_base (k1 int, v1 jsonb)\n"
+        // ARRAY_AGG and COLLECT_LIST incremental maintenance merges polarity arrays via
+        // array_except_all, which only supports scalar element types. Unsupported element types
+        // (such as JSONB, ARRAY, STRUCT, MAP) must fail CREATE MATERIALIZED VIEW ... REFRESH
+        // INCREMENTAL with a precise reason instead of passing create time and failing in BE.
+        createTable("create table test.mtmv_arr_agg_unsupported_base (\n"
+                + " k1 int, v_json jsonb, v_arr array<int>,\n"
+                + " v_struct struct<f1:int, f2:string>, v_map map<int, string>)\n"
                 + "duplicate key(k1)\n"
                 + "distributed by hash(k1) buckets 1\n"
                 + "properties('replication_num' = '1', 'changelog.enable' = 'true');");
-        String mv = "CREATE MATERIALIZED VIEW mtmv_arr_agg_jsonb\n"
+        String mvJson = "CREATE MATERIALIZED VIEW mtmv_arr_agg_jsonb\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " PROPERTIES ('replication_num' = '1')\n"
-                + " AS SELECT k1, array_agg(v1) AS arr FROM mtmv_arr_agg_jsonb_base GROUP BY k1;";
-        assertCreateMtmvFails(mv, "ARRAY_AGG over JSONB/VARIANT element type JSON"
+                + " AS SELECT k1, array_agg(v_json) AS arr FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
+        assertCreateMtmvFails(mvJson, "ARRAY_AGG over element type JSON"
+                + " is not incrementally maintainable");
+
+        String mvCollectArr = "CREATE MATERIALIZED VIEW mtmv_collect_arr\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, collect_list(v_arr) AS arr FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
+        assertCreateMtmvFails(mvCollectArr, "COLLECT_LIST over element type ARRAY<INT>"
+                + " is not incrementally maintainable");
+
+        String mvCollectStruct = "CREATE MATERIALIZED VIEW mtmv_collect_struct\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, collect_list(v_struct) AS arr FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
+        assertCreateMtmvFails(mvCollectStruct, "COLLECT_LIST over element type STRUCT<f1:INT,f2:TEXT>"
+                + " is not incrementally maintainable");
+
+        String mvArrayAggMap = "CREATE MATERIALIZED VIEW mtmv_arr_agg_map\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, array_agg(v_map) AS arr FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
+        assertCreateMtmvFails(mvArrayAggMap, "ARRAY_AGG over element type MAP<INT,TEXT>"
                 + " is not incrementally maintainable");
     }
 
