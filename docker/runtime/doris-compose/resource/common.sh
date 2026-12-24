@@ -190,6 +190,47 @@ create_doris_instance() {
     done
 }
 
+# FE and BE must register with exactly the instance ID sent by create_doris_instance.
+register_cloud_node() {
+    local action=$1 cluster_type=$2 cluster_name=$3 cluster_id=$4 node_type=${5:-}
+    local payload lookup output code
+    payload=$(jq -cn --arg type "$cluster_type" --arg name "$cluster_name" \
+        --arg id "$cluster_id" --arg node_type "$node_type" '
+        env |
+        {cloud_unique_id: .CLOUD_UNIQUE_ID, ip: .MY_IP} as $node |
+        (if $type == "SQL" then {edit_log_port: .MY_EDITLOG_PORT, node_type: $node_type}
+         else {heartbeat_port: .MY_HEARTBEAT_PORT} end) as $details |
+        {instance_id: .INSTANCE_ID,
+         cluster: {type: $type, cluster_name: $name, cluster_id: $id, nodes: [$node + $details]}}
+    ') || return 1
+    lookup=$(jq -c '{instance_id, cloud_unique_id: .cluster.nodes[0].cloud_unique_id,
+                     cluster_name: .cluster.cluster_name, cluster_id: .cluster.cluster_id}' \
+        <<<"$payload") || return 1
+
+    lock_cluster
+    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/${action}?token=greedisgood9999" -d "$payload")
+    code=$(jq -r '.code' <<<"$output")
+    if [[ "$cluster_type" == "COMPUTE" && "$code" == "ALREADY_EXISTED" ]]; then
+        output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/add_node?token=greedisgood9999" -d "$payload")
+        code=$(jq -r '.code' <<<"$output")
+    fi
+    unlock_cluster
+
+    health_log "add cluster. output: $output"
+    if [ "$code" != "OK" ]; then
+        health_log "add cluster failed, exit."
+        return 1
+    fi
+
+    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/get_cluster?token=greedisgood9999" -d "$lookup")
+    health_log "get cluster is: $output"
+    code=$(jq -r '.code' <<<"$output")
+    if [ "$code" != "OK" ]; then
+        health_log "get cluster failed, exit."
+        return 1
+    fi
+}
+
 is_doris_instance_exists() {
     output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/get_instance?token=greedisgood9999&instance_id=${INSTANCE_ID}")
 

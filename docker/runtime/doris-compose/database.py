@@ -172,11 +172,8 @@ class DBManager(object):
 
     def create_default_storage_vault(self, cloud_store_config):
         try:
-            # Keep the original UUID path for deployments without a parent prefix.
-            root_path = str(uuid.uuid4())
             parent = cloud_store_config.get("DORIS_CLOUD_PREFIX", "")
-            if parent:
-                root_path = f"{parent}/doris_docker_env_sql_{root_path}"
+            root_path = CLUSTER.sql_storage_root(parent, uuid.uuid4())
             create_vault_sql = """
             CREATE STORAGE VAULT IF NOT EXISTS default_vault
             PROPERTIES (
@@ -280,6 +277,10 @@ class DBManager(object):
         for attempt in range(retries):
             try:
                 with self.conn.cursor() as cursor:
+                    if params is not None:
+                        # FE does not report NO_BACKSLASH_ESCAPES to PyMySQL.
+                        # Match the driver's escaping on every attempt, including reconnects.
+                        cursor.execute("SET SESSION sql_mode = ''")
                     cursor.execute(sql, params)
                     fields = [field_md[0] for field_md in cursor.description
                               ] if cursor.description else []

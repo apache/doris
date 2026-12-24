@@ -25,6 +25,8 @@ DORIS_CLOUD_REGION=ap-hongkong
 DORIS_CLOUD_PROVIDER=COS
 
 # Optional parent directory for the default cloud storage of each cluster.
-# Use a bucket-relative path without '#' or '?'. Surrounding whitespace and
+# Use a bucket-relative path without '#', '?' or '://'. Surrounding whitespace and
 # slashes are trimmed. An empty value falls back to --env DORIS_CLOUD_PREFIX.
+# On S3 the root including the generated child can use up to 768 UTF-8 bytes.
+# The remaining 256 bytes of the 1024-byte key budget are reserved for Doris files.
 DORIS_CLOUD_PREFIX=

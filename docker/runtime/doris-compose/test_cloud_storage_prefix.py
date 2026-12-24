@@ -50,8 +50,9 @@ class CloudStoragePrefixTest(unittest.TestCase):
     def make_cluster(self, name="local", ini=None, env=None, override=None,
                      external=False, sql=False, extra_env=()):
         keys = ("USER", "AK", "SK", "BUCKET", "ENDPOINT", "EXTERNAL_ENDPOINT",
-                "REGION", "PROVIDER")
+                "REGION")
         data = "".join(f"DORIS_CLOUD_{key}=dummy\n" for key in keys)
+        data += "DORIS_CLOUD_PROVIDER=S3\n"
         if ini is not None:
             data += f"DORIS_CLOUD_PREFIX={ini}\n"
         self.ini.write_text(data)
@@ -93,16 +94,35 @@ class CloudStoragePrefixTest(unittest.TestCase):
                                            "cluster_name": "compute_cluster"})
             obj.get_node(node_type, 1).init_ports()
 
-    def vault_root(self, obj):
+    def vault_queries(self, obj, lose_first_response=False):
         # Capture SQL after cursor.execute binds parameters, before network I/O.
-        conn = pymysql.connect(defer_connect=True)
-        conn.server_status = 0
-        with patch.object(pymysql, "connect", return_value=conn), \
-                patch.object(pymysql.cursors.Cursor, "_query") as query:
+        sessions = []
+
+        def connect(**kwargs):
+            conn = pymysql.connections.Connection(defer_connect=True)
+            # Doris does not advertise the global NO_BACKSLASH_ESCAPES bit.
+            conn.server_status = 0
+            sessions.append([])
+            return conn
+
+        def send(sql):
+            sessions[-1].append(sql.strip())
+            if lose_first_response and len(sessions) == 1 and sql.strip().startswith("CREATE"):
+                raise pymysql.OperationalError(2013, "timed out")
+
+        with patch.object(pymysql, "connect", side_effect=connect), \
+                patch.object(pymysql.cursors.Cursor, "_query", side_effect=send):
             database.DBManager([]).create_default_storage_vault(obj.cloud_store_config)
-        sql = query.call_args_list[0].args[0]
-        prop = next(line for line in sql.splitlines() if '"s3.root.path"' in line)
+        return sessions
+
+    def vault_property(self, sql, key):
+        prop = next(line for line in sql.splitlines() if f'"{key}"' in line)
         return ast.literal_eval(prop.split("=", 1)[1].strip().rstrip(","))
+
+    def vault_root(self, obj):
+        queries, = self.vault_queries(obj)
+        create = next(sql for sql in queries if sql.startswith("CREATE STORAGE VAULT"))
+        return self.vault_property(create, "s3.root.path")
 
     def assert_sql_root(self, root, parent=""):
         prefix = f"{parent}/doris_docker_env_sql_" if parent else ""
@@ -144,11 +164,49 @@ class CloudStoragePrefixTest(unittest.TestCase):
 
     def test_reject_uri_delimiters(self):
         for source in ("ini", "override", "env"):
-            for parent in ("ci/build#42", "ci/build?42", "${LABEL:?missing}"):
+            for parent in ("ci/build#42", "ci/build?42", "${LABEL:?missing}", "ci/build://42"):
                 for sql in (False, True):
                     with self.subTest(source=source, parent=parent, sql=sql):
                         with self.assertRaisesRegex(ValueError, "DORIS_CLOUD_PREFIX"):
                             self.make_cluster(sql=sql, **{source: parent})
+
+    def test_s3_key_budget(self):
+        # Include the generated child in the byte budget, leaving 256 bytes for Doris.
+        for mode in ("ms", "external", "sql"):
+            kwargs = dict(name="nightly", external=mode == "external", sql=mode == "sql")
+            suffix = ("/doris_docker_env_sql_" + str(UUID(int=0)) if mode == "sql"
+                      else "/doris_docker_env_nightly_20261222_120000_12345678")
+            limit = 1024 - 256 - len(suffix)
+            for parent in ("a" * limit, "数" * (limit // 3) + "a" * (limit % 3)):
+                with self.subTest(mode=mode, multibyte=not parent.isascii()):
+                    obj = self.make_cluster(ini=parent, **kwargs)
+                    root = self.vault_root(obj) if mode == "sql" else self.prefix(obj)
+                    self.assertEqual(len(root.encode("utf-8")), 768)
+                    with self.assertRaisesRegex(ValueError, "DORIS_CLOUD_PREFIX"):
+                        self.make_cluster(ini=parent + "a", **kwargs)
+            with self.subTest(mode=mode, parent_size=1000):
+                with self.assertRaisesRegex(ValueError, "DORIS_CLOUD_PREFIX"):
+                    self.make_cluster(ini="a" * 1000, **kwargs)
+
+    def test_local_fe_cannot_race_ms(self):
+        fields = self.make_cluster().cloud_store_config
+        overrides = ["AUTO_CREATE_INSTANCE=1"] + [f"{k}={v}" for k, v in fields.items()]
+        obj = self.make_cluster(env="ci/nightly", extra_env=overrides)
+        self.add_services(obj)
+        obj.save()
+        services = utils.read_compose_file(obj.get_compose_file())["services"]
+        envs = {s["environment"]["MY_TYPE"]: s["environment"] for s in services.values()}
+        self.assertEqual(str(envs["fe"]["AUTO_CREATE_INSTANCE"]), "0")
+        self.assertNotIn("DORIS_CLOUD_PREFIX", envs["fe"])
+        self.assertEqual(envs["ms"]["DORIS_CLOUD_PREFIX"], self.prefix(cluster.Cluster.load(obj.name)))
+        self.assertTrue(self.prefix(obj).startswith("ci/nightly/doris_docker_env_"))
+        external = self.make_cluster(env="ci/nightly", external=True)
+        self.assertEqual(self.creator_env(external)["AUTO_CREATE_INSTANCE"], 1)
+        self.assertTrue(self.prefix(external).startswith("ci/nightly/doris_docker_env_"))
+        fe = self.http_requests(envs["fe"], "start_cloud_fe")
+        self.assertEqual([action for action, _ in fe], ["add_cluster", "get_cluster"])
+        (_, request), = self.http_requests(envs["ms"], "create_doris_instance")
+        self.assertEqual(request["obj_info"]["prefix"], self.prefix(obj))
 
     def test_mode_override(self):
         for sql in (False, True):
@@ -200,6 +258,28 @@ class CloudStoragePrefixTest(unittest.TestCase):
         parent = 'ci/build"42/it\'s\\new$TAG%20'
         self.assert_sql_root(self.vault_root(self.make_cluster(ini=parent, sql=True)), parent)
 
+    def test_vault_session_escaping(self):
+        parent = r"ci/build\west"
+        obj = self.make_cluster(ini=parent, sql=True)
+        obj.cloud_store_config["DORIS_CLOUD_SK"] = r"dummy's\key"
+        queries, = self.vault_queries(obj)
+        self.assertEqual(queries[0], "SET SESSION sql_mode = ''")
+        self.assert_sql_root(self.vault_property(queries[1], "s3.root.path"), parent)
+        self.assertEqual(self.vault_property(queries[1], "s3.secret_key"), r"dummy's\key")
+
+    def test_lost_vault_create_response(self):
+        parent = r"ci/build\west"
+        obj = self.make_cluster(ini=parent, sql=True)
+        first, retry = self.vault_queries(obj, lose_first_response=True)
+        self.assertEqual(len(first), 2)
+        self.assertEqual(len(retry), 3)
+        for session in (first, retry):
+            self.assertEqual(session[0], "SET SESSION sql_mode = ''")
+            self.assertTrue(session[1].startswith("CREATE STORAGE VAULT IF NOT EXISTS default_vault"))
+            self.assert_sql_root(self.vault_property(session[1], "s3.root.path"), parent)
+        self.assertEqual(first[1], retry[1])
+        self.assertEqual(retry[2].upper(), "SET DEFAULT_VAULT AS DEFAULT STORAGE VAULT;")
+
     def test_object_keys_preserve_filenames(self):
         for mode in ("ms", "external", "sql"):
             obj = self.make_cluster(ini="ci/build42", external=mode == "external", sql=mode == "sql")
@@ -210,36 +290,94 @@ class CloudStoragePrefixTest(unittest.TestCase):
             self.assertEqual(keys, files)
             self.assertEqual(len(set(keys)), len(files))
 
-    @unittest.skipUnless(shutil.which("jq"), "the HTTP startup script requires jq")
+    def http_requests(self, environment, *functions):
+        if not shutil.which("jq"):
+            self.skipTest("the HTTP startup scripts require jq")
+        env = {k: str(v) for k, v in environment.items()}
+        env["PATH"] = os.environ["PATH"]
+        env["DORIS_HOME"] = str(self.ini.parent)
+        # Capture the real shell requests before network I/O. Exercise BE's
+        # ALREADY_EXISTED fallback to add_node as well as the first add_cluster.
+        script = r"""
+            set -e
+            source resource/common.sh
+            case "$MY_TYPE" in
+                fe) source resource/init_fe.sh ;;
+                be) source resource/init_be.sh ;;
+            esac
+            lock_cluster() { :; }
+            unlock_cluster() { :; }
+            health_log() { :; }
+            touch() { :; }
+            wait_create_instance() { :; }
+            wait_master_fe_ready() { :; }
+            fe_daemon() { :; }
+            run_fe() { :; }
+            curl() {
+                printf '%s\0%s\0' "$2" "${!#}" >&3
+                if [[ "$MY_TYPE" == be && "$2" == */add_cluster\?* ]]; then
+                    echo '{"code":"ALREADY_EXISTED"}'
+                else
+                    echo '{"code":"OK"}'
+                fi
+            }
+            for fn in "$@"; do "$fn" 3>&1; done
+        """
+        output = subprocess.check_output(["bash", "-c", script, "test", *functions],
+                                         env=env, cwd=Path(__file__).parent, timeout=5)
+        parts = output.split(b"\0")
+        self.assertEqual(parts.pop(), b"")
+        return [(urlsplit(url.decode()).path.split("/")[-1], json.loads(body))
+                for url, body in zip(parts[::2], parts[1::2])]
+
     def test_http_json(self):
         parent = 'ci/build"42\\new$TAG'
         for vault in (False, True):
             with self.subTest(vault=vault):
                 obj = self.make_cluster(ini=parent, external=vault)
                 obj.enable_storage_vault = vault
-                env = {k: str(v) for k, v in self.creator_env(obj).items()}
-                env["PATH"] = os.environ["PATH"]
-                env["DORIS_HOME"] = str(self.ini.parent)
-                # Capture the real request body, with no network or retry.
-                script = r"""
-                    source resource/common.sh
-                    lock_cluster() { :; }
-                    unlock_cluster() { :; }
-                    health_log() { :; }
-                    touch() { :; }
-                    curl() {
-                        printf '%s' "${!#}" >&3
-                        echo '{"code":"OK"}'
-                    }
-                    create_doris_instance 3>&1
-                """
-                body = subprocess.check_output(["bash", "-c", script], env=env,
-                                               cwd=Path(__file__).parent, timeout=5)
-                payload = json.loads(body)
+                (_, payload), = self.http_requests(self.creator_env(obj), "create_doris_instance")
                 self.assertEqual(payload["instance_id"], obj.instance_id)
                 info = (payload["vault"] if vault else payload)["obj_info"]
                 self.assertEqual(info["prefix"], self.prefix(obj))
                 self.assertEqual(info["bucket"], "dummy")
+
+    def test_instance_id_through_registration(self):
+        for instance_id in (r"ci\u0031", 'ci/"quoted"\\path'):
+            with self.subTest(instance_id=instance_id):
+                obj = self.make_cluster(external=True)
+                obj.instance_id = instance_id
+                self.add_services(obj)
+                master_env = self.creator_env(obj)
+                observer_env = self.creator_env(obj, 2)
+                be_env = obj.get_node("be", 1).docker_env()
+                master = self.http_requests(master_env, "start_cloud_fe")
+                observer = self.http_requests(observer_env, "start_cloud_fe")
+                be = self.http_requests(be_env, "add_cloud_be")
+                self.assertEqual([action for action, _ in master],
+                                 ["create_instance", "add_cluster", "get_cluster"])
+                self.assertEqual([action for action, _ in observer], ["add_node", "get_cluster"])
+                self.assertEqual([action for action, _ in be], ["add_cluster", "add_node", "get_cluster"])
+                self.assertEqual(be[0][1], be[1][1])
+                for _, body in master + observer + be:
+                    self.assertEqual(body["instance_id"], instance_id)
+                for calls, env, role in ((master, master_env, "FE_MASTER"),
+                                         (observer, observer_env, "FE_OBSERVER"),
+                                         (be, be_env, None)):
+                    registration = calls[-2][1]["cluster"]
+                    node, = registration["nodes"]
+                    self.assertEqual(registration["type"], "SQL" if role else "COMPUTE")
+                    self.assertEqual(node["cloud_unique_id"], env["CLOUD_UNIQUE_ID"])
+                    self.assertEqual(node["ip"], env["MY_IP"])
+                    if role:
+                        self.assertEqual(node["node_type"], role)
+                        self.assertEqual(node["edit_log_port"], str(env["MY_EDITLOG_PORT"]))
+                    else:
+                        self.assertEqual(node["heartbeat_port"], str(env["MY_HEARTBEAT_PORT"]))
+                    lookup = calls[-1][1]
+                    self.assertEqual(lookup["cluster_id"], registration["cluster_id"])
+                    self.assertEqual(lookup["cluster_name"], registration["cluster_name"])
+                    self.assertEqual(lookup["cloud_unique_id"], node["cloud_unique_id"])
 
     def test_compose_prefix(self):
         parent = "ci/build$REVIEW_TAG"

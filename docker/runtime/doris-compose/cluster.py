@@ -62,7 +62,15 @@ IP_PART4_SIZE = 200
 
 CLUSTER_ID = "12345678"
 
+S3_MAX_KEY_BYTES = 1024
+# Allow for the separator, data/shard/tablet/rowset and segment or index filename.
+S3_RELATIVE_PATH_RESERVE = 256
+
 LOG = utils.get_logger()
+
+
+def sql_storage_root(parent, vault_id):
+    return f"{parent}/doris_docker_env_sql_{vault_id}" if parent else str(vault_id)
 
 
 def is_true(value):
@@ -677,11 +685,11 @@ class FE(Node):
         envs = super().docker_env()
         if self.cluster.is_rollback:
             envs["ROLLBACK"] = 1
-        # Create instance when using external MS cluster, and pass cloud store config
-        if self.cluster.external_ms_cluster:
-            envs["AUTO_CREATE_INSTANCE"] = 1
-            envs.update(self.cluster.cloud_store_env(create_instance=True))
         if self.cluster.is_cloud:
+            # With a local MS, FE-1 must wait for MS-1 even if --env requests creation.
+            envs["AUTO_CREATE_INSTANCE"] = int(bool(self.cluster.external_ms_cluster))
+            if self.cluster.external_ms_cluster:
+                envs.update(self.cluster.cloud_store_env(create_instance=True))
             envs["CLOUD_UNIQUE_ID"] = self.cloud_unique_id()
             envs["INSTANCE_ID"] = self.cluster.instance_id
             if self.meta["is_cloud_follower"]:
@@ -969,6 +977,8 @@ class Cluster(object):
         self.cloud_store_config = dict(cloud_store_config or {})
         self.sql_mode_node_mgr = sql_mode_node_mgr
         self._prepare_cloud_storage()
+        if is_cloud:
+            self._validate_new_storage_root()
         self.external_ms_cluster = external_ms_cluster
         self.instance_id = instance_id
         if not self.instance_id:
@@ -1023,6 +1033,23 @@ class Cluster(object):
         self.cloud_store_config[key] = parent
         if not self.sql_mode_node_mgr:
             self._instance_storage_prefix = prefix
+
+    def _validate_new_storage_root(self):
+        if self.sql_mode_node_mgr:
+            # The real UUID is chosen at CREATE time and has this same byte length.
+            root = sql_storage_root(self.cloud_store_config["DORIS_CLOUD_PREFIX"], uuid.UUID(int=0))
+        else:
+            root = self._instance_storage_prefix
+        # S3URI treats an embedded scheme delimiter as the start of an absolute URI.
+        if "://" in root:
+            raise ValueError("DORIS_CLOUD_PREFIX must be bucket-relative and cannot contain '://'")
+        if self.cloud_store_config.get("DORIS_CLOUD_PROVIDER", "").upper() == "S3":
+            size = len(root.encode("utf-8"))
+            limit = S3_MAX_KEY_BYTES - S3_RELATIVE_PATH_RESERVE
+            if size > limit:
+                raise ValueError(
+                    f"DORIS_CLOUD_PREFIX produces a {size}-byte S3 root; maximum is {limit} "
+                    f"UTF-8 bytes including the generated directory")
 
     def cloud_store_env(self, create_instance=False):
         env = self.cloud_store_config.copy()
