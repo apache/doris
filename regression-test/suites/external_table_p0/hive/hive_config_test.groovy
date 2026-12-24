@@ -68,6 +68,9 @@ suite("hive_config_test", "p0,external,hive,external_docker,external_docker_hive
                 """
         }
 
+        // OUTFILE generates new filenames, so a rerun would read both sets of rows.
+        setHivePrefix(hivePrefix)
+        hive_docker "TRUNCATE TABLE default.hive_recursive_directories_table"
 
         // 1. test hive.recursive_directories table config
         test_outfile("orc", "/user/doris/suites/default/hive_recursive_directories_table/exp_")
@@ -103,7 +106,10 @@ suite("hive_config_test", "p0,external,hive,external_docker,external_docker_hive
         sql """ use `${catalog_name}`.`default` """
         order_qt_21 """ select * from hive_recursive_directories_table order by id; """
 
-        // 2. test hive.ignore_absent_partitions-table
+        // Reset only the populated partition so the missing directory stays absent.
+        hive_docker """TRUNCATE TABLE default.hive_ignore_absent_partitions_table
+                       PARTITION (country='USA', city='NewYork')"""
+
         test_outfile("orc", "/user/doris/suites/default/hive_ignore_absent_partitions_table/country=USA/city=NewYork/exp_")
         
         // test 'hive.ignore_absent_partitions' = 'true'
