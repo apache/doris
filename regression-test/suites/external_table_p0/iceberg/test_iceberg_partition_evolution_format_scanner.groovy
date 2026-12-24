@@ -320,9 +320,20 @@ suite("test_iceberg_partition_evolution_format_scanner",
                            struct_element(element_at(items, 1), '9'), struct_element(element_at(attrs, 'x'), '13')
                     from ${numeric} order by rid
                 """))
-                assertSparkDorisResultEquals(
-                        spark_iceberg("select rid from ${sparkTable} where payload.`5` is null order by rid"),
-                        sql("select rid from ${numeric} where struct_element(payload, '5') is null order by rid"))
+                // Spark's ORC predicate can skip rows with a NULL parent. Derive the expected
+                // IDs from the unfiltered objects, including both NULL parents and missing children.
+                def missing = []
+                full.eachWithIndex { fields, index ->
+                    if (fields[0]?.get('5') == null) {
+                        missing.add([expected[index][0]])
+                    }
+                }
+                String leaf = "struct_element(payload, '5')"
+                ["${leaf} is null", "not (${leaf} is not null)", "${leaf} <=> null",
+                 "null <=> cast(${leaf} as bigint)"].each { filter ->
+                    assertSparkDorisResultEquals(missing,
+                            sql("select rid from ${numeric} where ${filter} order by rid"))
+                }
             }
             compareNumeric()
             // Reusing the spelling must not resurrect the old child's value.
@@ -333,6 +344,71 @@ suite("test_iceberg_partition_evolution_format_scanner",
                     (4, named_struct('original', 41, '007', 42, '5', 43), null, null);
             """
             compareNumeric()
+        }
+
+        // Cross file versions with a transition from data-only to identity partitions.
+        // The old score and its replacement have different IDs even when their names match.
+        sql "set enable_condition_cache = false"
+        ["parquet", "orc", "avro"].each { String format ->
+            [1, 2, 3].each { version ->
+                String matrix = "read_matrix_v${version}_${format}"
+                String source = "demo.${dbName}.${matrix}"
+                spark_iceberg_multi """
+                    drop table if exists ${source};
+                    create table ${source} (
+                        rid int, part_text string, score int, amount decimal(12,2), event_day date,
+                        exact_num decimal(38,0), reading double
+                    ) using iceberg tblproperties (
+                        'format-version'='${version}', 'write.format.default'='${format}');
+                    insert into ${source} values
+                        (1, null, -7, -0.01, date '1969-12-31', 9007199254740993, cast('-0.0' as double)),
+                        (2, '', 0, 0.00, date '1970-01-01', 9007199254740992, 0.0),
+                        (3, 'null', 2147483647, null, null, null, cast('NaN' as double)),
+                        (4, 'x/y', null, 123.45, date '2000-02-29', -1, null);
+                    alter table ${source} rename column score to prior_score;
+                    alter table ${source} alter column prior_score type bigint;
+                    alter table ${source} add column score int;
+                    alter table ${source} add partition field part_text;
+                    insert into ${source} (rid, part_text, prior_score, score, amount, event_day,
+                        exact_num, reading) values
+                        (5, null, 2147483648, 7, -123.45, date '2024-02-29', 2, -2.0),
+                        (6, '', null, -1, null, date '1970-01-01', 3, 3.0),
+                        (7, 'null', -2147483649, 0, 0.01, null, 4, cast('-0.0' as double)),
+                        (8, '__HIVE_DEFAULT_PARTITION__', 42, null, 9999999999.99, date '2038-01-19',
+                            9007199254740993, cast('NaN' as double));
+                """
+                sql "refresh catalog ${catalogName}"
+                String projection = "rid, part_text, prior_score, score, amount, event_day"
+                def predicates = [
+                    "part_text is null", "part_text = ''", "part_text = 'null'",
+                    "part_text in ('x/y', '__HIVE_DEFAULT_PARTITION__', null)",
+                    "part_text not in ('null', null)", "score <=> null", "null <=> score",
+                    "prior_score > 2147483647 or prior_score < -2147483648",
+                    "score is not null and prior_score is null",
+                    "amount between -0.01 and 0.01", "event_day < date '1970-01-01'",
+                    "not (score = 0 or amount < 0) or part_text is null",
+                    // Distinct decimals can share a double, and Iceberg orders signed zeros separately.
+                    "cast(exact_num as double) = cast(9007199254740992 as double)",
+                    "reading = 0.0", "reading in (0.0, 3.0)", "reading > 5.0", "not (reading < 5.0)",
+                    "5 < prior_score"
+                ]
+                // Evaluate predicates as projections so Spark cannot prune any reference rows.
+                String flags = predicates.collect { "case when (${it}) then 1 else 0 end" }.join(", ")
+                def rows = spark_iceberg("select ${projection}, ${flags} from ${source} order by rid")
+                assertEquals(8, rows.size())
+                def full = rows.collect { it.take(6) }
+                assertSparkDorisResultEquals(full, sql("select ${projection} from ${matrix} order by rid"))
+                predicates.eachWithIndex { filter, index ->
+                    def ids = rows.findAll { it[6 + index] == 1 }.collect { [it[0]] }
+                    assertSparkDorisResultEquals(ids,
+                            sql("select rid from ${matrix} where ${filter} order by rid"))
+                }
+                [0, 10].each { threshold ->
+                    sql "set topn_lazy_materialization_threshold = ${threshold}"
+                    assertSparkDorisResultEquals(full.reverse().take(5),
+                            sql("select ${projection} from ${matrix} order by rid desc limit 5"))
+                }
+            }
         }
     } finally {
         savedOptions.each { name, value -> sql "set ${name} = '${value}'" }

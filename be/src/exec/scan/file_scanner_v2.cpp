@@ -889,7 +889,12 @@ Status FileScannerV2::_generate_partition_values(
     if (!range.__isset.columns_from_path_keys || !range.__isset.columns_from_path) {
         return Status::OK();
     }
-    DORIS_CHECK(range.columns_from_path_keys.size() == range.columns_from_path.size());
+    // Split metadata comes from the planner. Reject misaligned values before binding any slot.
+    if (range.columns_from_path_keys.size() != range.columns_from_path.size()) {
+        return Status::InvalidArgument("Partition key and value counts differ: {} keys, {} values",
+                                       range.columns_from_path_keys.size(),
+                                       range.columns_from_path.size());
+    }
     for (size_t idx = 0; idx < range.columns_from_path_keys.size(); ++idx) {
         const auto& key = range.columns_from_path_keys[idx];
         const auto it = _partition_slot_descs.find(key);

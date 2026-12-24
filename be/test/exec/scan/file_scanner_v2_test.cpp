@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -2869,6 +2870,25 @@ TEST(FileScannerV2Test, OrcScannerResidualFilterRetainsNextBatchContext) {
             Status::InvalidArgument("synthetic row filter failure"),
             TFileFormatType::FORMAT_PARQUET);
     EXPECT_EQ(status.to_string().find("nextBatch failed"), std::string::npos) << status;
+}
+
+TEST(FileScannerV2Test, RejectMismatchedPartitionValues) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("partition_metadata");
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    TFileRangeDesc range;
+    std::map<std::string, Field> values;
+    EXPECT_TRUE(scanner._generate_partition_values(range, &values).ok());
+    range.__set_columns_from_path_keys({"a", "b"});
+    range.__set_columns_from_path({"7"});
+    EXPECT_TRUE(
+            scanner._generate_partition_values(range, &values).is<ErrorCode::INVALID_ARGUMENT>());
+    range.__set_columns_from_path({"7", "8", "9"});
+    EXPECT_TRUE(
+            scanner._generate_partition_values(range, &values).is<ErrorCode::INVALID_ARGUMENT>());
+    range.__set_columns_from_path({"7", "8"});
+    EXPECT_TRUE(scanner._generate_partition_values(range, &values).ok());
+    EXPECT_TRUE(values.empty());
 }
 
 // Scenario: partition slots are identified from the explicit FE category when present, otherwise
