@@ -138,11 +138,15 @@ suite("virtual_slot_batch_reuse") {
     sql "drop table if exists virtual_slot_wide_reuse"
     sql """
         CREATE TABLE virtual_slot_wide_reuse (
-            id INT NOT NULL, n INT NOT NULL, m INT NOT NULL, threshold INT NOT NULL
+            id INT NOT NULL, n INT NOT NULL, m INT NOT NULL, threshold INT NOT NULL,
+            s STRING NULL
         ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1")
     """
-    sql "insert into virtual_slot_wide_reuse values (1,1,12000000,1),(2,12000000,1,2)"
+    sql """
+        INSERT INTO virtual_slot_wide_reuse VALUES
+        (1,1,12000000,1,repeat('a',8388609)), (2,12000000,1,2,NULL)
+    """
     sql "set enable_reserve_memory=false"
     sql "set exec_mem_limit='26M'"
     // The first predicate must release its buffer before the second runs.
@@ -156,5 +160,21 @@ suite("virtual_slot_batch_reuse") {
     qt_projection """
         SELECT repeat('x',n), length(repeat('y',m)), crc32(repeat('y',m))
         FROM virtual_slot_wide_reuse WHERE length(repeat('x',n)) = 1 ORDER BY id
+    """
+
+    // ASCII shares the NULL map of s. The filter keeps 97 > 1 and drops
+    // 1 <= 2. The string is one byte over 8 MiB, so its buffer needs 16 MiB.
+    // A cached reference to the map would force a second 16 MiB allocation.
+    // Check both a single slot and a second slot that depends on the first.
+    sql "set short_circuit_evaluation=false"
+    // Keep both rows in one batch. With separate batches, neither needs compaction.
+    sql "set preferred_block_size_bytes=33554432"
+    qt_shared_null_map """
+        SELECT ASCII(s) FROM virtual_slot_wide_reuse
+        WHERE IFNULL(ASCII(s), m) > threshold ORDER BY id
+    """
+    qt_nested_null_map """
+        SELECT ASCII(s), IFNULL(ASCII(s), m) FROM virtual_slot_wide_reuse
+        WHERE IFNULL(ASCII(s), m) > threshold ORDER BY id
     """
 }

@@ -50,10 +50,10 @@ bool VirtualColumnCache::lookup(int cid, const IColumn::Selector* selector, size
     // has no NULLs. For example, CONCAT_WS skips NULL arguments. Gathering
     // its values would give TRIM a vector instead of a constant argument.
     if (!selector) {
-        if (!entry.full) {
+        if (!entry.result) {
             return false;
         }
-        result = entry.full;
+        result = entry.result;
         return true;
     }
     for (const auto& subset : entry.subsets) {
@@ -84,7 +84,7 @@ void VirtualColumnCache::store(int cid, const IColumn::Selector* selector,
     auto& entry = _entries[cid];
     if (!selector) {
         DCHECK_EQ(result->size(), _rows);
-        entry.full = result;
+        entry.result = result;
     } else if (!selector->empty() && entry.retained_rows + selector->size() <= _rows) {
         // The caller can reuse the selector for a different branch. Own the row numbers
         // and retain at most one batch of subset rows per virtual column.
@@ -96,20 +96,16 @@ void VirtualColumnCache::store(int cid, const IColumn::Selector* selector,
     _remaining_bytes -= bytes;
 }
 
-void VirtualColumnCache::publish_matching_columns(Block& block, const IColumn::Filter& filter,
-                                                  size_t survivors) {
-    DCHECK_EQ(_block, &block);
+void VirtualColumnCache::retain_matching_columns(const IColumn::Filter& filter, size_t survivors) {
     DCHECK_EQ(filter.size(), _rows);
-    if (survivors == 0) {
-        return;
-    }
+    DCHECK_GT(survivors, 0);
     DorisVector<uint32_t> selected;
     for (auto& [cid, entry] : _entries) {
-        DCHECK(check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get()));
-        if (entry.full && survivors == _rows) {
-            block.replace_by_position(cid, std::move(entry.full));
+        if (entry.result && survivors == _rows) {
+            entry.subsets.clear();
             continue;
         }
+        entry.result.reset();
         for (auto& subset : entry.subsets) {
             if (subset.rows.size() != survivors) {
                 continue;
@@ -125,9 +121,20 @@ void VirtualColumnCache::publish_matching_columns(Block& block, const IColumn::F
                 }
             }
             if (subset.rows == selected) {
-                block.replace_by_position(cid, std::move(subset.column));
+                entry.result = std::move(subset.column);
                 break;
             }
+        }
+        entry.subsets.clear();
+    }
+}
+
+void VirtualColumnCache::publish_columns(Block& block) {
+    DCHECK_EQ(_block, &block);
+    for (auto& [cid, entry] : _entries) {
+        DCHECK(check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get()));
+        if (entry.result) {
+            block.replace_by_position(cid, std::move(entry.result));
         }
     }
 }

@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -25,6 +26,7 @@
 #include "common/object_pool.h"
 #include "core/block/block.h"
 #include "core/column/column_nothing.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
@@ -516,22 +518,88 @@ TEST(SegmentIteratorVirtualColumnTest, SubsetHandoffRequiresExactSurvivors) {
     auto ctx = make_counting_virtual_ref(expr);
     Block block;
     block.insert({ColumnNothing::create(0), expr->data_type(), "virtual_column"});
-    VirtualColumnCache cache(&block, 4);
-    ColumnPtr result;
-    {
-        VirtualColumnCache::Scope scope(*ctx, cache);
+    // Each batch has one final filter. Both filters keep two rows, but only
+    // the second one keeps exactly the positions computed by the branch.
+    for (bool match : {false, true}) {
+        VirtualColumnCache cache(&block, 4);
         Selector selector = {0, 3};
-        ASSERT_TRUE(ctx->root()->execute_column(ctx.get(), &block, &selector, 2, result).ok());
+        ColumnPtr result;
+        {
+            VirtualColumnCache::Scope scope(*ctx, cache);
+            ASSERT_TRUE(ctx->root()->execute_column(ctx.get(), &block, &selector, 2, result).ok());
+        }
+        EXPECT_FALSE(cache.lookup(0, nullptr, 4, result));
+        // The full entry must not hide a subset with exactly the surviving rows.
+        cache.store(0, nullptr, ColumnUInt8::create(4, 0));
+        IColumn::Filter filter {static_cast<uint8_t>(match), static_cast<uint8_t>(!match), 0, 1};
+        cache.retain_matching_columns(filter, 2);
+        EXPECT_EQ(block.rows(), 0);
+        cache.publish_columns(block);
+        ASSERT_EQ(block.rows(), match ? 2 : 0);
     }
-    EXPECT_FALSE(cache.lookup(0, nullptr, 4, result));
-    // The full entry must not hide a subset with exactly the surviving rows.
-    cache.store(0, nullptr, ColumnUInt8::create(4, 0));
-    cache.publish_matching_columns(block, {0, 1, 0, 1}, 2);
-    EXPECT_EQ(block.rows(), 0);
-    cache.publish_matching_columns(block, {1, 0, 0, 1}, 2);
-    ASSERT_EQ(block.rows(), 2);
     EXPECT_TRUE(block.get_by_position(0).column->get_bool(0));
     EXPECT_FALSE(block.get_by_position(0).column->get_bool(1));
+}
+
+TEST(SegmentIteratorVirtualColumnTest, ReleaseSharedNullMapBeforeFilteringStrings) {
+    RuntimeState state;
+    auto schema = make_tablet_schema();
+    auto segment = std::make_shared<Segment>(0, RowsetId(), schema, InvertedIndexFileInfo());
+    auto read_schema = std::make_shared<::doris::ReadSchema>(schema->columns());
+    OlapReaderStatistics stats;
+    auto text = make_nullable(std::make_shared<DataTypeString>());
+    auto number = std::make_shared<DataTypeInt32>();
+    auto boolean = make_nullable(std::make_shared<DataTypeUInt8>());
+    for (bool nested : {false, true}) {
+        SCOPED_TRACE(nested);
+        auto ascii = make_virtual_function("ascii", make_nullable(number),
+                                           {VSlotRef::create_shared(1, 1, 1, text, "s")});
+        auto predicate = std::make_shared<VExprContext>(ascii);
+        ASSERT_TRUE(ascii->prepare(&state, RowDescriptor {}, predicate.get()).ok());
+        auto ref = make_counting_virtual_ref(ascii);
+        // The test supplies the slot definition directly. Skip descriptor lookup.
+        assert_cast<VirtualSlotRef&>(*ref->root())._slot_id = -1;
+        auto zero = VLiteral::create_shared(number, Field::create_field<TYPE_INT>(0));
+        predicate->set_root(make_virtual_function("gt", boolean, {ref->root(), zero}));
+        ASSERT_TRUE(predicate->prepare(&state, RowDescriptor {}).ok());
+        ASSERT_TRUE(predicate->open(&state).ok());
+
+        StorageReadOptions options(stats);
+        options.virtual_column_exprs[0] = std::make_shared<VExprContext>(ascii);
+        Block block;
+        block.insert({ColumnNothing::create(0), ascii->data_type(), "code"});
+        // ASCII shares the NULL map of s. Keep only the address. A ColumnPtr
+        // in this test would itself force the filter to copy the string.
+        auto strings = ColumnString::create();
+        strings->insert_data("a", 1);
+        strings->insert_default();
+        const auto address = reinterpret_cast<uintptr_t>(strings->get_chars().data());
+        auto nulls = ColumnUInt8::create(2, 0);
+        nulls->get_data()[1] = 1;
+        block.insert({ColumnNullable::create(std::move(strings), std::move(nulls)), text, "s"});
+        if (nested) {
+            options.virtual_column_exprs[2] = ref;
+            block.insert({ColumnNothing::create(0), ascii->data_type(), "outer"});
+        }
+        SegmentIterator iter(segment, read_schema, options);
+        iter._init_virtual_column_exprs();
+        iter._common_expr_ordinals = {1};
+        iter._common_expr_ctxs_push_down = {predicate, predicate};
+        uint16_t rowids[] = {0, 1};
+        iter._selected_size = 2;
+        ASSERT_TRUE(iter._execute_common_expr(rowids, iter._selected_size, &block).ok());
+        ASSERT_EQ(iter._selected_size, 1);
+        EXPECT_EQ(ascii->calls, 1);
+
+        // The two-row result cannot serve the single survivor. Both the
+        // ordinary and the dependent slot must release it before compaction.
+        const auto& input = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        const auto& data = assert_cast<const ColumnString&>(input.get_nested_column());
+        ASSERT_EQ(input.size(), 1);
+        EXPECT_FALSE(input.is_null_at(0));
+        EXPECT_EQ(data.get_data_at(0).to_string(), "a");
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(data.get_chars().data()), address);
+    }
 }
 
 TEST(SegmentIteratorVirtualColumnTest, ShortCircuitLowerReusesOnlyMatchingSurvivors) {
@@ -726,7 +794,8 @@ TEST(SegmentIteratorVirtualColumnTest, KeepConstantsCompactUntilFinalRowCount) {
         // representation independently of the iterator's read-limit guard.
         IColumn::Filter filter {1, static_cast<uint8_t>(!subset), 1};
         iter._selected_size = subset ? 2 : 3;
-        cache.publish_matching_columns(block, filter, iter._selected_size);
+        cache.retain_matching_columns(filter, iter._selected_size);
+        cache.publish_columns(block);
         const auto& column = block.get_by_position(0).column;
         ASSERT_TRUE(is_column_const(*column));
         ASSERT_EQ(column->size(), iter._selected_size);
