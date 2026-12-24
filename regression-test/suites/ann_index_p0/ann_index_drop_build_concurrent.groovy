@@ -15,13 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// DROP INDEX of an old ANN index and BUILD INDEX of a new ANN index on the same
-// column are separate index change jobs. When both jobs are in flight, the new
-// build can append its ANN index to a rowset schema that still contains the old
-// ANN index. TabletSchema::ann_index() returns the first ANN index for the
-// column, so the writer for the requested (second) index is never created while
-// the column is still added to the read projection. The build then looks up a
-// missing writer and crashes the BE.
+import java.sql.SQLException
+
+// A replacement BUILD must not race the pending DROP on the same vector column.
+// On an unfixed BE, BUILD can see the old ANN ID first and write through a missing writer.
 suite("ann_index_drop_build_concurrent", "nonConcurrent") {
     if (isCloudMode()) {
         return
@@ -86,39 +83,56 @@ suite("ann_index_drop_build_concurrent", "nonConcurrent") {
     assertTrue(initialJobs.every { it[7].toString() == "FINISHED" }, "initial ANN index build failed")
 
     // The race window is between DROP INDEX being submitted and its job finishing.
-    // Repeat to make the race deterministic enough for a regression test: the new
-    // build wins the tablet lock in some rounds and exposes the double-ANN schema.
+    // Check overlap at the end so an unfixed BE still exercises the race even if
+    // DROP happens to win the first few rounds.
+    boolean sawOverlap = false
     for (int i = 0; i < 20; i++) {
         def oldIndex = "idx_v${i}"
         def newIndex = "idx_v${i + 1}"
         def metric = (i % 2 == 0) ? "inner_product" : "l2_distance"
         def beforeJobId = buildIndexJobs().collect { it[0].toString().toLong() }.max()
 
-        // Do not wait for the DROP INDEX job here. The new index intentionally has
-        // a different metric_type from the old one, so the old ANN index is not
-        // removed when the new index is appended.
+        // Change the metric so that the BE cannot reuse the old definition.
         sql """DROP INDEX ${oldIndex} ON ann_index_drop_build_concurrent"""
         sql """
             CREATE INDEX ${newIndex} ON ann_index_drop_build_concurrent(embedding) USING ANN
             PROPERTIES("dim" = "3", "index_type" = "hnsw", "metric_type" = "${metric}")
         """
-        sql "BUILD INDEX ${newIndex} ON ann_index_drop_build_concurrent"
+        def build = "BUILD INDEX ${newIndex} ON ann_index_drop_build_concurrent"
+        try {
+            sql build
+        } catch (SQLException e) {
+            // DROP may already have finished. Only retry an explicit unfinished-job conflict.
+            if (!e.message.contains("has an unfinished ANN index change job")) {
+                throw e
+            }
+            def dropJobs = waitJobsFinal(60000, beforeJobId)
+            assertEquals(1, dropJobs.size())
+            assertEquals("FINISHED", dropJobs[0][7].toString())
+            sql build
+        }
 
         long deadline = System.currentTimeMillis() + 60000
         def newJobs = []
         while (System.currentTimeMillis() < deadline) {
             newJobs = buildIndexJobs().findAll { it[0].toString().toLong() > beforeJobId }
+            if (newJobs.count { !isFinalState(it) } > 1) {
+                sawOverlap = true
+            }
             if (newJobs.size() >= 2 && newJobs.every { isFinalState(it) }) {
                 break
             }
             sleep(200)
         }
         assertTrue(anyBackendAlive(), "BE died during DROP/BUILD INDEX race; jobs: ${describeJobs(newJobs)}")
-        assertTrue(newJobs.size() >= 2, "expected DROP INDEX and BUILD INDEX jobs")
+        assertEquals(2, newJobs.size(), "expected DROP INDEX and BUILD INDEX jobs")
         assertTrue(newJobs.every { it[7].toString() == "FINISHED" },
                 "index change job did not finish: ${describeJobs(newJobs)}")
     }
 
+    assertFalse(sawOverlap, "DROP and replacement BUILD were both unfinished on the same partition")
+    def indexes = sql "SHOW INDEX FROM ann_index_drop_build_concurrent"
+    assertEquals(["idx_v20"], indexes.collect { it[2].toString() })
     def rows = sql "SELECT count(*) FROM ann_index_drop_build_concurrent"
     assertEquals(rows[0][0].toString().toLong(), 1000L)
     // The last loop iteration creates idx_v20 with l2_distance; id 500 is the
@@ -127,5 +141,5 @@ suite("ann_index_drop_build_concurrent", "nonConcurrent") {
         SELECT id FROM ann_index_drop_build_concurrent
         ORDER BY l2_distance_approximate(embedding, [500.0, 1.0, 2.0]) LIMIT 1
     """
-    assertEquals(nearest[0][0].toString().toInt(), 500)
+    assertEquals(nearest[0][0].toString().toInteger(), 500)
 }

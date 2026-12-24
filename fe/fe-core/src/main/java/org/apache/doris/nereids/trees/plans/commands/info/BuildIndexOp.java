@@ -151,10 +151,8 @@ public class BuildIndexOp extends AlterTableOp {
         }
 
         if (indexType == IndexType.ANN) {
-            List<String> columns = existedIdx.getColumns();
-            Map<String, String> properties = existedIdx.getProperties();
-            String comment = existedIdx.getComment();
-            indexDef = new IndexDefinition(indexName, false, columns, "ANN", properties, comment);
+            // Preserve the partition scope when validating the stored ANN definition.
+            indexDef = new IndexDefinition(indexName, partitionNamesInfo, existedIdx);
         } else {
             indexDef = new IndexDefinition(indexName, partitionNamesInfo, indexType);
         }

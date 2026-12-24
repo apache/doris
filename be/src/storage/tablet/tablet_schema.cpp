@@ -1699,30 +1699,33 @@ std::vector<const TabletIndex*> TabletSchema::inverted_indexs(const TabletColumn
     return inverted_indexs(col_unique_id, col.suffix_path());
 }
 
-const TabletIndex* TabletSchema::ann_index(int32_t col_unique_id,
-                                           const std::string& suffix_path) const {
-    for (size_t i = 0; i < _indexes.size(); i++) {
-        if (_indexes[i]->index_type() == IndexType::ANN) {
-            for (int32_t id : _indexes[i]->col_unique_ids()) {
-                if (id == col_unique_id &&
-                    _indexes[i]->get_index_suffix() ==
-                            escape_for_path_name(suffix_path, _variant_escape_dots_in_keys)) {
-                    return _indexes[i].get();
-                }
+const TabletIndex* TabletSchema::ann_index(int32_t col_unique_id, const std::string& suffix_path,
+                                           std::optional<int64_t> index_id) const {
+    // A pending DROP can leave the old ID first. Keep looking for the requested ID.
+    for (const auto& index : _indexes) {
+        if (!index->is_ann_index() || (index_id && index->index_id() != *index_id)) {
+            continue;
+        }
+        for (int32_t id : index->col_unique_ids()) {
+            if (id == col_unique_id &&
+                index->get_index_suffix() ==
+                        escape_for_path_name(suffix_path, _variant_escape_dots_in_keys)) {
+                return index.get();
             }
         }
     }
     return nullptr;
 }
 
-const TabletIndex* TabletSchema::ann_index(const TabletColumn& col) const {
+const TabletIndex* TabletSchema::ann_index(const TabletColumn& col,
+                                           std::optional<int64_t> index_id) const {
     if (!segment_v2::IndexColumnWriter::check_support_ann_index(col)) {
         return nullptr;
     }
     // TODO use more efficient impl
     // Use parent id if unique not assigned, this could happend when accessing subcolumns of variants
     int32_t col_unique_id = col.is_extracted_column() ? col.parent_unique_id() : col.unique_id();
-    return ann_index(col_unique_id, col.suffix_path());
+    return ann_index(col_unique_id, col.suffix_path(), index_id);
 }
 
 bool TabletSchema::has_ngram_bf_index(int32_t col_unique_id) const {

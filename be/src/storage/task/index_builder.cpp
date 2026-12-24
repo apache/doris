@@ -236,13 +236,10 @@ Status IndexBuilder::update_inverted_index_info() {
                     output_rs_tablet_schema->remove_index(index_meta->index_id());
                 }
 
-                // ann index
-                const auto* ann_index = output_rs_tablet_schema->ann_index(column);
+                // A historical rowset can have two ANN IDs. Drop only the one requested.
+                const auto* ann_index =
+                        output_rs_tablet_schema->ann_index(column, t_inverted_index.index_id);
                 if (!ann_index) {
-                    continue;
-                }
-                // Only drop the ann index that matches the requested index_id
-                if (ann_index->index_id() != t_inverted_index.index_id) {
                     continue;
                 }
                 DCHECK(output_rs_tablet_schema->get_inverted_index_storage_format() !=
@@ -313,17 +310,24 @@ Status IndexBuilder::update_inverted_index_info() {
                     }
                 }
 
-                // ann index
-                const auto* exist_index = output_rs_tablet_schema->ann_index(col);
-                if (exist_index && exist_index->index_id() != index.index_id()) {
-                    if (exist_index->is_same_except_id(&index)) {
-                        LOG(WARNING) << fmt::format(
-                                "column: {} has a exist ann index, but the index id not "
-                                "equal request's index id, , exist index id: {}, request's index "
-                                "id: {}, remove exist index in new output_rs_tablet_schema",
-                                column_uid, exist_index->index_id(), index.index_id());
-                        without_index_uids.insert(exist_index->index_id());
-                        output_rs_tablet_schema->remove_index(exist_index->index_id());
+                // An older FE can send BUILD before DROP has removed another ANN
+                // definition. Never publish two ANN indexes for the same column.
+                if (index.is_ann_index()) {
+                    const auto* existing = output_rs_tablet_schema->ann_index(col);
+                    // Keep the existing same-definition ID replacement. A different
+                    // definition must wait for DROP, even if its name has changed.
+                    if (existing && existing->index_id() != index.index_id() &&
+                        existing->is_same_except_id(&index)) {
+                        without_index_uids.insert(existing->index_id());
+                        output_rs_tablet_schema->remove_index(existing->index_id());
+                        existing = output_rs_tablet_schema->ann_index(col);
+                    }
+                    if (existing) {
+                        return Status::InvalidArgument(
+                                "Cannot build ANN index {} on tablet {}, column {} already has ANN "
+                                "index {}",
+                                index.index_id(), _tablet->tablet_id(), col.name(),
+                                existing->index_id());
                     }
                 }
 
@@ -596,7 +600,7 @@ Status IndexBuilder::handle_single_rowset(RowsetMetaSharedPtr output_rowset_meta
                             _tablet->tablet_path(), output_rowset_meta->rowset_id().to_string(),
                             seg_ptr->id()))};
             std::vector<ColumnId> return_columns;
-            std::vector<std::pair<int64_t, int64_t>> inverted_index_writer_signs;
+            std::vector<WriterSign> inverted_index_writer_signs;
 
             std::unique_ptr<IndexFileWriter> index_file_writer = nullptr;
             if (output_rowset_schema->get_inverted_index_storage_format() >=
@@ -632,7 +636,7 @@ Status IndexBuilder::handle_single_rowset(RowsetMetaSharedPtr output_rowset_meta
                         nullptr, true /* can_use_ram_dir */, _tablet->tablet_id());
             }
             // create inverted index writer, or ann index writer
-            for (auto inverted_index : _alter_inverted_indexes) {
+            for (const auto& inverted_index : _alter_inverted_indexes) {
                 DCHECK(inverted_index.index_type == TIndexType::INVERTED ||
                        inverted_index.index_type == TIndexType::ANN);
                 DCHECK_EQ(inverted_index.columns.size(), 1);
@@ -645,86 +649,36 @@ Status IndexBuilder::handle_single_rowset(RowsetMetaSharedPtr output_rowset_meta
                                  << "]";
                     continue;
                 }
-                auto column = output_rowset_schema->column(column_idx);
-                // variant column is not support for building index
-                auto is_support_inverted_index =
-                        IndexColumnWriter::check_support_inverted_index(column);
-                auto is_support_ann_index = IndexColumnWriter::check_support_ann_index(column);
-                DBUG_EXECUTE_IF("IndexBuilder::handle_single_rowset_support_inverted_index",
-                                { is_support_inverted_index = false; })
-                if (!is_support_inverted_index && !is_support_ann_index) {
-                    continue;
+                const auto& column = output_rowset_schema->column(column_idx);
+                // Unsupported columns (e.g. VARIANT) have no writer or block position.
+                const TabletIndex* index_meta = nullptr;
+                if (inverted_index.index_type == TIndexType::ANN) {
+                    index_meta = output_rowset_schema->ann_index(column, index_id);
+                } else {
+                    auto is_support_inverted_index =
+                            IndexColumnWriter::check_support_inverted_index(column);
+                    DBUG_EXECUTE_IF("IndexBuilder::handle_single_rowset_support_inverted_index",
+                                    { is_support_inverted_index = false; })
+                    if (!is_support_inverted_index) {
+                        continue;
+                    }
+                    const auto indexes = output_rowset_schema->inverted_indexs(column);
+                    auto it = std::ranges::find(indexes, index_id, &TabletIndex::index_id);
+                    if (it != indexes.end()) {
+                        index_meta = *it;
+                    }
                 }
-                DCHECK(output_rowset_schema->has_inverted_index_with_index_id(index_id));
+                // A stale ID must fail the task before a column without a writer is read.
+                if (!index_meta) {
+                    return Status::InternalError(
+                            "Missing index metadata for tablet {}, segment {}, index {}, column {}",
+                            _tablet->tablet_id(), seg_ptr->id(), index_id, column.name());
+                }
+
+                RETURN_IF_ERROR(_create_index_writer(column, *index_meta, index_file_writer.get(),
+                                                     seg_ptr->id(), &inverted_index_writer_signs));
+                // A skipped request has no block position. Project only registered writers.
                 return_columns.emplace_back(column_idx);
-
-                if (inverted_index.index_type == TIndexType::INVERTED) {
-                    // inverted index
-                    auto index_metas = output_rowset_schema->inverted_indexs(column);
-                    for (const auto& index_meta : index_metas) {
-                        if (index_meta->index_id() != index_id) {
-                            continue;
-                        }
-                        std::unique_ptr<segment_v2::IndexColumnWriter> inverted_index_builder;
-                        try {
-                            RETURN_IF_ERROR(segment_v2::IndexColumnWriter::create(
-                                    &column, &inverted_index_builder, index_file_writer.get(),
-                                    index_meta));
-                            DBUG_EXECUTE_IF(
-                                    "IndexBuilder::handle_single_rowset_index_column_writer_create_"
-                                    "error",
-                                    {
-                                        _CLTHROWA(CL_ERR_IO,
-                                                  "debug point: "
-                                                  "handle_single_rowset_index_column_writer_create_"
-                                                  "error");
-                                    })
-                        } catch (const std::exception& e) {
-                            return Status::Error<ErrorCode::INVERTED_INDEX_CLUCENE_ERROR>(
-                                    "CLuceneError occurred: {}", e.what());
-                        }
-
-                        if (inverted_index_builder) {
-                            auto writer_sign = std::make_pair(seg_ptr->id(), index_id);
-                            auto [index_column_writer_it, inserted] = _index_column_writers.insert(
-                                    std::make_pair(writer_sign, std::move(inverted_index_builder)));
-                            DORIS_CHECK(inserted);
-                            DORIS_CHECK(index_column_writer_it->second != nullptr);
-                            inverted_index_writer_signs.emplace_back(writer_sign);
-                        }
-                    }
-                } else if (inverted_index.index_type == TIndexType::ANN) {
-                    // ann index
-                    const auto* index_meta = output_rowset_schema->ann_index(column);
-                    if (index_meta && index_meta->index_id() == index_id) {
-                        std::unique_ptr<segment_v2::IndexColumnWriter> index_writer;
-                        try {
-                            RETURN_IF_ERROR(segment_v2::IndexColumnWriter::create(
-                                    &column, &index_writer, index_file_writer.get(), index_meta));
-                            DBUG_EXECUTE_IF(
-                                    "IndexBuilder::handle_single_rowset_index_column_writer_create_"
-                                    "error",
-                                    {
-                                        _CLTHROWA(CL_ERR_IO,
-                                                  "debug point: "
-                                                  "handle_single_rowset_index_column_writer_create_"
-                                                  "error");
-                                    })
-                        } catch (const std::exception& e) {
-                            return Status::Error<ErrorCode::INVERTED_INDEX_CLUCENE_ERROR>(
-                                    "CLuceneError occurred: {}", e.what());
-                        }
-
-                        if (index_writer) {
-                            auto writer_sign = std::make_pair(seg_ptr->id(), index_id);
-                            auto [index_column_writer_it, inserted] = _index_column_writers.insert(
-                                    std::make_pair(writer_sign, std::move(index_writer)));
-                            DORIS_CHECK(inserted);
-                            DORIS_CHECK(index_column_writer_it->second != nullptr);
-                            inverted_index_writer_signs.emplace_back(writer_sign);
-                        }
-                    }
-                }
             }
 
             // DO NOT forget index_file_writer for the segment, otherwise, original inverted index will be deleted.
@@ -771,7 +725,7 @@ Status IndexBuilder::handle_single_rowset(RowsetMetaSharedPtr output_rowset_meta
                     }
 
                     // write inverted index data, or ann index data
-                    status = _write_inverted_index_data(output_rowset_schema, iter->data_id(),
+                    status = _write_inverted_index_data(*schema, inverted_index_writer_signs,
                                                         block.get());
                     DBUG_EXECUTE_IF(
                             "IndexBuilder::handle_single_rowset_write_inverted_index_data_error", {
@@ -788,10 +742,8 @@ Status IndexBuilder::handle_single_rowset(RowsetMetaSharedPtr output_rowset_meta
                 // finish write inverted index, flush data to compound file
                 for (auto& writer_sign : inverted_index_writer_signs) {
                     try {
-                        auto index_column_writer_it = _index_column_writers.find(writer_sign);
-                        DORIS_CHECK(index_column_writer_it != _index_column_writers.end());
-                        DORIS_CHECK(index_column_writer_it->second != nullptr);
-                        RETURN_IF_ERROR(index_column_writer_it->second->finish());
+                        auto* writer = DORIS_TRY(_get_index_writer(writer_sign));
+                        RETURN_IF_ERROR(writer->finish());
                         DBUG_EXECUTE_IF(
                                 "IndexBuilder::handle_single_rowset_index_build_finish_error", {
                                     _CLTHROWA(CL_ERR_IO,
@@ -944,7 +896,7 @@ Status IndexBuilder::_build_snii_indexes_for_segment(const TabletSchemaSPtr& out
                                                      const segment_v2::SegmentSharedPtr& seg_ptr) {
     // One raw column read per column group; every writer on the column is fed
     // from the same block column.
-    std::vector<std::vector<std::pair<int64_t, int64_t>>> group_writer_signs;
+    std::vector<std::vector<WriterSign>> group_writer_signs;
     std::vector<ColumnId> return_columns;
     for (const auto& [col_unique_id, index_metas] : plan.build_columns) {
         const int32_t column_idx = output_rowset_schema->field_index(col_unique_id);
@@ -955,25 +907,12 @@ Status IndexBuilder::_build_snii_indexes_for_segment(const TabletSchemaSPtr& out
                     "Generic index builder does not support column {} of type {}", column.name(),
                     TabletColumn::get_string_by_field_type(column.type()));
         }
-        return_columns.emplace_back(column_idx);
-        std::vector<std::pair<int64_t, int64_t>> signs;
+        std::vector<WriterSign> signs;
         for (const TabletIndex* index_meta : index_metas) {
-            std::unique_ptr<segment_v2::IndexColumnWriter> index_column_writer;
-            try {
-                RETURN_IF_ERROR(segment_v2::IndexColumnWriter::create(
-                        &column, &index_column_writer, index_file_writer, index_meta));
-            } catch (const std::exception& e) {
-                return Status::Error<ErrorCode::INVERTED_INDEX_CLUCENE_ERROR>(
-                        "CLuceneError occurred: {}", e.what());
-            }
-            auto writer_sign =
-                    std::make_pair<int64_t, int64_t>(seg_ptr->id(), index_meta->index_id());
-            auto [writer_it, inserted] = _index_column_writers.insert(
-                    std::make_pair(writer_sign, std::move(index_column_writer)));
-            DORIS_CHECK(inserted);
-            DORIS_CHECK(writer_it->second != nullptr);
-            signs.push_back(writer_sign);
+            RETURN_IF_ERROR(_create_index_writer(column, *index_meta, index_file_writer,
+                                                 seg_ptr->id(), &signs));
         }
+        return_columns.emplace_back(column_idx);
         group_writer_signs.push_back(std::move(signs));
     }
 
@@ -1002,9 +941,8 @@ Status IndexBuilder::_build_snii_indexes_for_segment(const TabletSchemaSPtr& out
     }
     for (const auto& signs : group_writer_signs) {
         for (const auto& writer_sign : signs) {
-            auto writer_it = _index_column_writers.find(writer_sign);
-            DORIS_CHECK(writer_it != _index_column_writers.end());
-            RETURN_IF_ERROR(writer_it->second->finish());
+            auto* writer = DORIS_TRY(_get_index_writer(writer_sign));
+            RETURN_IF_ERROR(writer->finish());
             DBUG_EXECUTE_IF("IndexBuilder::handle_single_rowset_snii_index_build_finish_error", {
                 return Status::Error<ErrorCode::INTERNAL_ERROR>(
                         "debug point: handle_single_rowset_snii_index_build_finish_error");
@@ -1016,7 +954,7 @@ Status IndexBuilder::_build_snii_indexes_for_segment(const TabletSchemaSPtr& out
 
 Status IndexBuilder::_write_snii_index_data(
         const TabletSchemaSPtr& tablet_schema, Block* block, const SniiIndexRewritePlan& plan,
-        const std::vector<std::vector<std::pair<int64_t, int64_t>>>& group_writer_signs) {
+        const std::vector<std::vector<WriterSign>>& group_writer_signs) {
     for (size_t group = 0; group < group_writer_signs.size(); ++group) {
         const TabletColumn& column = tablet_schema->column_by_uid(plan.build_columns[group].first);
         if (column.type() == FieldType::OLAP_FIELD_TYPE_ARRAY) {
@@ -1038,30 +976,53 @@ Status IndexBuilder::_write_snii_index_data(
     return Status::OK();
 }
 
-Status IndexBuilder::_write_inverted_index_data(TabletSchemaSPtr tablet_schema, int64_t segment_idx,
+Status IndexBuilder::_create_index_writer(const TabletColumn& column, const TabletIndex& index,
+                                          IndexFileWriter* file_writer, int64_t segment_id,
+                                          std::vector<WriterSign>* signs) {
+    std::unique_ptr<segment_v2::IndexColumnWriter> writer;
+    try {
+        RETURN_IF_ERROR(
+                segment_v2::IndexColumnWriter::create(&column, &writer, file_writer, &index));
+        DBUG_EXECUTE_IF("IndexBuilder::handle_single_rowset_index_column_writer_create_error", {
+            _CLTHROWA(CL_ERR_IO,
+                      "debug point: handle_single_rowset_index_column_writer_create_error");
+        })
+    } catch (const std::exception& e) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_CLUCENE_ERROR>("CLuceneError occurred: {}",
+                                                                      e.what());
+    }
+
+    // Each projected index must have its own writer. A duplicate would feed one writer twice.
+    WriterSign sign {segment_id, index.index_id()};
+    auto [it, inserted] = _index_column_writers.emplace(sign, std::move(writer));
+    if (!inserted || !it->second) {
+        return Status::InternalError(
+                "Missing or duplicate writer for tablet {}, segment {}, index {}, column {}",
+                _tablet->tablet_id(), segment_id, index.index_id(), column.name());
+    }
+    signs->push_back(sign);
+    return Status::OK();
+}
+
+Result<segment_v2::IndexColumnWriter*> IndexBuilder::_get_index_writer(
+        const WriterSign& sign) const {
+    // An unresolved index used to reach the scalar/array write path without a writer.
+    auto it = _index_column_writers.find(sign);
+    if (it == _index_column_writers.end() || !it->second) {
+        return ResultError(
+                Status::InternalError("Missing index writer for tablet {}, segment {}, index {}",
+                                      _tablet->tablet_id(), sign.first, sign.second));
+    }
+    return it->second.get();
+}
+
+Status IndexBuilder::_write_inverted_index_data(const ReadSchema& schema,
+                                                const std::vector<WriterSign>& writer_signs,
                                                 Block* block) {
     VLOG_DEBUG << "begin to write inverted/ann index";
-    for (auto i = 0; i < _alter_inverted_indexes.size(); ++i) {
-        auto inverted_index = _alter_inverted_indexes[i];
-        auto index_id = inverted_index.index_id;
-        auto column_name = inverted_index.columns[0];
-        auto column_idx = index_column_ordinal(*tablet_schema, inverted_index);
-        DBUG_EXECUTE_IF("IndexBuilder::_write_inverted_index_data_column_idx_is_negative",
-                        { column_idx = -1; })
-        if (column_idx < 0) {
-            if (!inverted_index.column_unique_ids.empty()) {
-                auto column_unique_id = inverted_index.column_unique_ids[0];
-                column_idx = tablet_schema->field_index(column_unique_id);
-            }
-            if (column_idx < 0) {
-                LOG(WARNING) << "referenced column was missing. "
-                             << "[column=" << column_name << " referenced_column=" << column_idx
-                             << "]";
-                continue;
-            }
-        }
-        const auto& column = tablet_schema->column(column_idx);
-        auto writer_sign = std::make_pair(segment_idx, index_id);
+    for (size_t i = 0; i < writer_signs.size(); ++i) {
+        const auto& column = *schema.column(i);
+        const auto& writer_sign = writer_signs[i];
         DBUG_EXECUTE_IF("IndexBuilder::_write_inverted_index_data_convert_column_data_error", {
             return Status::Error<ErrorCode::INTERNAL_ERROR>(
                     "debug point: _write_inverted_index_data_convert_column_data_error");
@@ -1081,7 +1042,7 @@ Status IndexBuilder::_write_inverted_index_data(TabletSchemaSPtr tablet_schema, 
     return Status::OK();
 }
 
-Status IndexBuilder::_add_array(const std::vector<std::pair<int64_t, int64_t>>& index_writer_signs,
+Status IndexBuilder::_add_array(const std::vector<WriterSign>& index_writer_signs,
                                 const TabletColumn* column, const IColumn& array_column,
                                 size_t num_rows) {
     DCHECK(column->get_subtype_count() == 1);
@@ -1096,10 +1057,7 @@ Status IndexBuilder::_add_array(const std::vector<std::pair<int64_t, int64_t>>& 
     const TabletColumn& item_column = column->get_sub_column(0);
 
     for (const auto& index_writer_sign : index_writer_signs) {
-        auto index_column_writer_it = _index_column_writers.find(index_writer_sign);
-        DORIS_CHECK(index_column_writer_it != _index_column_writers.end());
-        DORIS_CHECK(index_column_writer_it->second != nullptr);
-        auto* index_column_writer = index_column_writer_it->second.get();
+        auto* index_column_writer = DORIS_TRY(_get_index_writer(index_writer_sign));
         try {
             // CHAR items read back without their padding and are fed padded to their
             // length, as on load, to every index.
@@ -1139,13 +1097,10 @@ Status add_index_values(segment_v2::IndexColumnWriter& writer, const TabletColum
 
 } // namespace
 
-Status IndexBuilder::_add_column(const std::pair<int64_t, int64_t>& index_writer_sign,
-                                 const TabletColumn& column, const IColumn& nested,
-                                 const uint8_t* null_map, size_t num_rows, bool pad_char) {
-    auto index_column_writer_it = _index_column_writers.find(index_writer_sign);
-    DORIS_CHECK(index_column_writer_it != _index_column_writers.end());
-    DORIS_CHECK(index_column_writer_it->second != nullptr);
-    auto* writer = index_column_writer_it->second.get();
+Status IndexBuilder::_add_column(const WriterSign& index_writer_sign, const TabletColumn& column,
+                                 const IColumn& nested, const uint8_t* null_map, size_t num_rows,
+                                 bool pad_char) {
+    auto* writer = DORIS_TRY(_get_index_writer(index_writer_sign));
 
     try {
         if (null_map == nullptr) {
