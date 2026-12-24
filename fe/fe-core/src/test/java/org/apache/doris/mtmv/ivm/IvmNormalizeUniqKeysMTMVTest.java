@@ -27,6 +27,7 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
@@ -96,6 +97,7 @@ import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.types.SmallIntType;
@@ -1887,16 +1889,25 @@ class IvmNormalizeUniqKeysMTMVTest {
         Alias dtv1Cast = new Alias(new Cast(dtv1Slot, DateTimeV2Type.SYSTEM_DEFAULT), "dtv1");
         Alias sumAlias = new Alias(sumV.toSlot(), "s");
         Alias countPlaceholder = new Alias(new NullLiteral(BigIntType.INSTANCE), Column.IVM_AGG_COUNT_COL);
+        Alias seqPlaceholder = new Alias(new BigIntLiteral(0L), Column.SEQUENCE_COL);
         LogicalProject<LogicalAggregate<LogicalOlapScan>> sinkAdapter = new LogicalProject<>(
-                ImmutableList.of(rowIdPlaceholder, dtv1Cast, sumAlias, countPlaceholder), agg);
+                ImmutableList.of(rowIdPlaceholder, dtv1Cast, sumAlias, countPlaceholder, seqPlaceholder), agg);
 
-        CascadesContext cascadesContext = MemoTestUtils.createCascadesContext(sinkAdapter);
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getMvProperties()).thenReturn(Collections.emptyMap());
+        LogicalOlapTableSink<Plan> sink = new LogicalOlapTableSink<>(
+                database, table, ImmutableList.of(), new ArrayList<>(),
+                sinkAdapter.getOutput().stream().map(NamedExpression.class::cast).collect(Collectors.toList()),
+                false, TPartialUpdateNewRowPolicy.APPEND, DMLCommandType.INSERT, sinkAdapter);
+
+        CascadesContext cascadesContext = MemoTestUtils.createCascadesContext(sink);
         cascadesContext.getStatementContext().setIvmRewriteContext(
-                Optional.of(IvmRewriteContext.create("mv_dtv1")));
+                Optional.of(IvmRewriteContext.complete(mtmv)));
         JobContext jobContext = new JobContext(cascadesContext, PhysicalProperties.ANY);
-        Plan normalized = new IvmNormalizeUniqKeysMTMV().normalize(sinkAdapter, jobContext);
+        Plan normalized = new IvmNormalizeUniqKeysMTMV().normalize(sink, jobContext);
 
-        LogicalProject<?> topProject = Assertions.assertInstanceOf(LogicalProject.class, normalized);
+        LogicalOlapTableSink<?> rewrittenSink = Assertions.assertInstanceOf(LogicalOlapTableSink.class, normalized);
+        LogicalProject<?> topProject = Assertions.assertInstanceOf(LogicalProject.class, rewrittenSink.child());
         Alias rewrittenRowId = (Alias) topProject.getProjects().stream()
                 .filter(p -> Column.IVM_ROW_ID_COL.equals(p.getName()))
                 .findFirst()
@@ -1904,6 +1915,51 @@ class IvmNormalizeUniqKeysMTMVTest {
         Assertions.assertEquals(rowIdPlaceholder.getExprId(), rewrittenRowId.getExprId());
         Assertions.assertInstanceOf(Cast.class, rewrittenRowId.child());
         Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, rewrittenRowId.getDataType());
+    }
+
+    @Test
+    void testNestedUserAliasDoesNotNarrowRowId() {
+        List<Column> columns = ImmutableList.of(
+                new Column("ts", ScalarType.createDatetimeV2Type(0), true, AggregateType.NONE, true, null, ""),
+                new Column("v", Type.INT, false, AggregateType.NONE, "0", ""));
+        Database database = new Database(1L, "test_db");
+        HashDistributionInfo distributionInfo = new HashDistributionInfo(1, ImmutableList.of(columns.get(0)));
+        OlapTable table = new OlapTable(503L, "t_nested_rowid", columns, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), distributionInfo) {
+            @Override
+            public Database getDatabase() {
+                return database;
+            }
+        };
+        table.setIndexMeta(-1, "t_nested_rowid", table.getFullSchema(), 0, 0, (short) 0,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        table.setEnableUniqueKeyMergeOnWrite(true);
+        table.setQualifiedDbName("test_db");
+        enableChangelog(table);
+
+        LogicalOlapScan scan = new LogicalOlapScan(
+                StatementScopeIdGenerator.newRelationId(), table, ImmutableList.of("test_db"));
+        Slot vSlot = scan.getOutput().get(1);
+        Alias fakeRowId = new Alias(new NullLiteral(DateV2Type.INSTANCE), Column.IVM_ROW_ID_COL);
+        LogicalProject<LogicalOlapScan> innerDerived = new LogicalProject<>(
+                ImmutableList.of(vSlot, fakeRowId), scan);
+        LogicalProject<Plan> outerUser = new LogicalProject<>(ImmutableList.of(vSlot), innerDerived);
+
+        CascadesContext cascadesContext = MemoTestUtils.createCascadesContext(outerUser);
+        cascadesContext.getStatementContext().setIvmRewriteContext(
+                Optional.of(IvmRewriteContext.create("mv_nested_rowid")));
+        JobContext jobContext = new JobContext(cascadesContext, PhysicalProperties.ANY);
+        Plan normalized = new IvmNormalizeUniqKeysMTMV().normalize(outerUser, jobContext);
+
+        LogicalProject<?> outerRewritten = Assertions.assertInstanceOf(LogicalProject.class, normalized);
+        LogicalProject<?> innerRewritten = Assertions.assertInstanceOf(LogicalProject.class, outerRewritten.child());
+        Alias innerRowId = (Alias) innerRewritten.getProjects().stream()
+                .filter(p -> Column.IVM_ROW_ID_COL.equals(p.getName()))
+                .findFirst()
+                .orElseThrow(AssertionError::new);
+        Assertions.assertInstanceOf(Slot.class, innerRowId.child(),
+                "nested user alias must not cast generated DATETIMEV2 row_id to DATEV2");
+        Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, innerRowId.getDataType());
     }
 
     @Test

@@ -468,7 +468,8 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         Plan newChild = project.child().accept(this, context);
         boolean isSinkAdapter = sinkAdapterProjects.contains(project);
         List<NamedExpression> baseOutputs = materializeDroppedAggState(
-                rewriteOutputsWithIvmHiddenColumns(newChild, project.getProjects(), context.isFirstNonSink),
+                rewriteOutputsWithIvmHiddenColumns(
+                        newChild, project.getProjects(), context.isFirstNonSink, isSinkAdapter),
                 isSinkAdapter);
 
         List<Slot> childKeys = useFullKeys && !context.isInsideAggregate
@@ -541,9 +542,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      * same helper is used by the project layer (where refresh and CREATE plans first drop a
      * key) and by the sink (direct-child fallback), so both paths agree on hidden names.
      *
-     * <p>Note: the returned alias owns a fresh ExprId, so a later delta rewrite cannot match
-     * the hidden column to the original key slot by identity; it resolves it through the
-     * hidden column name (see the agg handler's sanitized-name fallback).
+     * <p>Note: the returned alias owns a fresh ExprId; callers record the originating key slot in
+     * {@code identityKeyOrigins} so delta apply resolves it by originating ExprId first, falling
+     * back to the sanitized hidden column name only when no origin mapping is present.
      */
     private Alias materializeHiddenKey(Slot keySlot) {
         String hiddenName = Column.IVM_KEY_COL_PREFIX + (++sinkKeyCounter) + "_"
@@ -1072,7 +1073,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         IvmNormalizeCommonChecker.checkResultSinkOutputNames(sink);
         Plan newChild = sink.child().accept(this, context);
         List<NamedExpression> baseOutputs = materializeDroppedAggState(
-                rewriteOutputsWithIvmHiddenColumns(newChild, sink.getOutputExprs(), context.isFirstNonSink),
+                rewriteOutputsWithIvmHiddenColumns(newChild, sink.getOutputExprs(), context.isFirstNonSink, false),
                 false);
 
         List<Slot> childKeys = useFullKeys ? identityKeysByNode.get(newChild) : null;
@@ -1145,7 +1146,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      * Output order: [row_id, original visible outputs, other hidden cols (count, per-agg states)].
      */
     private List<NamedExpression> rewriteOutputsWithIvmHiddenColumns(
-            Plan normalizedChild, List<NamedExpression> outputs, boolean requireRowId) {
+            Plan normalizedChild, List<NamedExpression> outputs, boolean requireRowId, boolean isSinkAdapter) {
         Map<String, Slot> ivmHiddenSlotsByName = collectIvmHiddenSlots(normalizedChild);
         if (!ivmHiddenSlotsByName.containsKey(Column.IVM_ROW_ID_COL)) {
             if (!requireRowId && outputs.stream().noneMatch(output -> IvmUtil.isIvmHiddenColumn(output.getName()))) {
@@ -1173,7 +1174,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // Replace hidden outputs in-place to retain positions and ExprIds.
         for (NamedExpression output : outputs) {
             if (IvmUtil.isIvmHiddenColumn(output.getName())) {
-                rewrittenOutputs.add(rewriteIvmHiddenOutput(output, ivmHiddenSlotsByName));
+                rewrittenOutputs.add(rewriteIvmHiddenOutput(output, ivmHiddenSlotsByName, isSinkAdapter));
             } else {
                 rewrittenOutputs.add(output);
             }
@@ -1407,7 +1408,8 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
     }
 
-    private NamedExpression rewriteIvmHiddenOutput(NamedExpression output, Map<String, Slot> ivmHiddenSlotsByName) {
+    private NamedExpression rewriteIvmHiddenOutput(
+            NamedExpression output, Map<String, Slot> ivmHiddenSlotsByName, boolean isSinkAdapter) {
         Slot ivmHiddenSlot = ivmHiddenSlotsByName.get(output.getName());
         if (ivmHiddenSlot == null) {
             throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
@@ -1419,8 +1421,10 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         if (output instanceof Alias) {
             Alias alias = (Alias) output;
-            Expression coerced = TypeCoercionUtils.castIfNotSameType(ivmHiddenSlot, alias.getDataType());
-            return new Alias(alias.getExprId(), ImmutableList.of(coerced), alias.getName(),
+            Expression replacement = isSinkAdapter
+                    ? TypeCoercionUtils.castIfNotSameType(ivmHiddenSlot, alias.getDataType())
+                    : ivmHiddenSlot;
+            return new Alias(alias.getExprId(), ImmutableList.of(replacement), alias.getName(),
                     alias.getQualifier(), alias.isNameFromChild());
         }
         throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,

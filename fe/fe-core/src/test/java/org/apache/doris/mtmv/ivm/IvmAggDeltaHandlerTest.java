@@ -26,7 +26,9 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.Config;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
@@ -43,10 +45,13 @@ import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.CollectList;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayExceptAll;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
@@ -67,9 +72,13 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.LargeIntType;
+import org.apache.doris.nereids.types.NullType;
+import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TPartialUpdateNewRowPolicy;
@@ -1085,6 +1094,195 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 "MV column 'b' (storing t.a) must join against delta slot for t.a");
         Assertions.assertEquals(bSlot.getExprId(), mvToDeltaKeyExprId.get("a"),
                 "MV column 'a' (storing t.b) must join against delta slot for t.b");
+    }
+
+    @Test
+    void testUnprojectedSameNameLegacyGroupKeyResolvesByOriginExprId() {
+        List<Column> leftCols = ImmutableList.of(
+                new Column("pk", Type.INT, true, AggregateType.NONE, "0", ""),
+                new Column("id", Type.DATETIME, false, AggregateType.NONE, true, null, ""));
+        List<Column> rightCols = ImmutableList.of(
+                new Column("pk", Type.INT, true, AggregateType.NONE, "0", ""),
+                new Column("id", Type.DATETIME, false, AggregateType.NONE, true, null, ""));
+        OlapTable leftTable = new OlapTable(903L, "t_left_dtv1", leftCols, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(leftCols.get(0))));
+        leftTable.setIndexMeta(-1L, leftTable.getName(), leftTable.getFullSchema(), 0, 0, (short) 0,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        leftTable.setEnableUniqueKeyMergeOnWrite(true);
+        addTestPartition(leftTable);
+        leftTable.setQualifiedDbName("test_db");
+        enableChangelog(leftTable);
+        registerTestStreams(leftTable);
+
+        OlapTable rightTable = new OlapTable(904L, "t_right_dtv1", rightCols, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(rightCols.get(0))));
+        rightTable.setIndexMeta(-1L, rightTable.getName(), rightTable.getFullSchema(), 0, 0, (short) 0,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        rightTable.setEnableUniqueKeyMergeOnWrite(true);
+        addTestPartition(rightTable);
+        rightTable.setQualifiedDbName("test_db");
+        enableChangelog(rightTable);
+        registerTestStreams(rightTable);
+        Database database = Env.getCurrentInternalCatalog().getDbNullable("test_db");
+
+        LogicalOlapScan leftScan = new LogicalOlapScan(new RelationId(903), leftTable, ImmutableList.of("test_db"));
+        LogicalOlapScan rightScan = new LogicalOlapScan(new RelationId(904), rightTable, ImmutableList.of("test_db"));
+        Slot leftPk = leftScan.getOutput().get(0);
+        Slot leftId = leftScan.getOutput().get(1);
+        Slot rightPk = rightScan.getOutput().get(0);
+        Slot rightId = rightScan.getOutput().get(1);
+
+        LogicalJoin<LogicalOlapScan, LogicalOlapScan> baseJoin = new LogicalJoin<>(
+                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(leftPk, rightPk)),
+                leftScan, rightScan, JoinReorderContext.EMPTY);
+        Alias countStar = new Alias(new Count(), "n");
+        LogicalAggregate<Plan> agg = new LogicalAggregate<>(
+                ImmutableList.of(leftId, rightId), ImmutableList.of(leftId, rightId, countStar),
+                true, Optional.empty(), baseJoin);
+
+        // Project only leftId; rightId becomes hidden key __DORIS_IVM_KEY_1_id_COL__
+        LogicalProject<Plan> userProject = new LogicalProject<>(
+                ImmutableList.of(leftId, countStar.toSlot()), agg);
+
+        String hiddenRightKey = Column.IVM_KEY_COL_PREFIX + "1_id_COL__";
+        Alias rowIdPlaceholder = new Alias(new NullLiteral(LargeIntType.INSTANCE), Column.IVM_ROW_ID_COL);
+        Alias leftIdAdapter = new Alias(new Cast(leftId, DateTimeV2Type.SYSTEM_DEFAULT), "id");
+        Alias nAdapter = new Alias(countStar.toSlot(), "n");
+        Alias countPlaceholder = new Alias(new NullLiteral(BigIntType.INSTANCE), Column.IVM_AGG_COUNT_COL);
+        Alias hiddenRightPlaceholder = new Alias(new NullLiteral(DateTimeV2Type.SYSTEM_DEFAULT), hiddenRightKey);
+        Alias seqPlaceholder = new Alias(new BigIntLiteral(0L), Column.SEQUENCE_COL);
+        LogicalProject<Plan> sinkAdapter = new LogicalProject<>(
+                ImmutableList.of(rowIdPlaceholder, leftIdAdapter, nAdapter, countPlaceholder,
+                        hiddenRightPlaceholder, seqPlaceholder),
+                userProject);
+
+        List<Slot> mvOutputs = ImmutableList.of(
+                rowIdPlaceholder.toSlot(), leftIdAdapter.toSlot(), nAdapter.toSlot(),
+                countPlaceholder.toSlot(), hiddenRightPlaceholder.toSlot());
+        MTMV mtmv = buildMtmvFromPlan(mvOutputs);
+        mtmv.getMvProperties().put("ivm_use_full_keys", "true");
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        mtmv.getIvmInfo().advanceSequencePrefix();
+
+        LogicalOlapTableSink<Plan> olapSink = new LogicalOlapTableSink<>(
+                database, mtmv, ImmutableList.of(), new ArrayList<>(),
+                sinkAdapter.getOutput().stream().map(NamedExpression.class::cast).collect(Collectors.toList()),
+                false, TPartialUpdateNewRowPolicy.APPEND, DMLCommandType.INSERT, sinkAdapter);
+
+        ConnectContext connectContext = newConnectContext();
+        JobContext jobContext = newJobContextForRoot(olapSink, connectContext);
+        jobContext.getCascadesContext().getStatementContext().setIvmRewriteContext(
+                Optional.of(IvmRewriteContext.incremental(mtmv)));
+        Plan normalized = new IvmNormalizeUniqKeysMTMV().normalize(olapSink, jobContext);
+
+        IvmRewriteResult rewriteResult = jobContext.getCascadesContext()
+                .getIvmRewriteResult().orElseThrow(AssertionError::new);
+        LogicalOlapTableSink<?> rewrittenSink = Assertions.assertInstanceOf(LogicalOlapTableSink.class, normalized);
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                rewrittenSink.child(), rewriteResult, IvmRewriteContext.incremental(mtmv), connectContext);
+        InsertIntoTableCommand command = new IvmIncrRefreshManager()
+                .buildInsertCommand((LogicalPlan) rewritten, mtmv);
+        UnboundTableSink<?> unboundSink = getSink(command);
+        AggRewriteResult result = new AggRewriteResult(null, mtmv, unboundSink,
+                (LogicalProject<?>) unboundSink.child());
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Map<String, ExprId> mvToDeltaKeyExprId = new HashMap<>();
+        for (Expression conjunct : join.getHashJoinConjuncts()) {
+            NullSafeEqual eq = Assertions.assertInstanceOf(NullSafeEqual.class, conjunct);
+            Slot mvSide = Assertions.assertInstanceOf(Slot.class, eq.left());
+            if (Column.IVM_ROW_ID_COL.equals(mvSide.getName())) {
+                continue;
+            }
+            Cast deltaCast = Assertions.assertInstanceOf(Cast.class, eq.right());
+            Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, deltaCast.getDataType());
+            Slot deltaSide = Assertions.assertInstanceOf(Slot.class, deltaCast.child());
+            mvToDeltaKeyExprId.put(mvSide.getName(), deltaSide.getExprId());
+        }
+        Assertions.assertEquals(leftId.getExprId(), mvToDeltaKeyExprId.get("id"));
+        Assertions.assertEquals(rightId.getExprId(), mvToDeltaKeyExprId.get(hiddenRightKey));
+    }
+
+    @Test
+    void testArrayMergeCastsDeltaUpToMvStorageType() {
+        boolean savedDisableDecimalV2 = Config.disable_decimalv2;
+        Config.disable_decimalv2 = false;
+        try {
+            List<Column> columns = ImmutableList.of(
+                    new Column("id", Type.INT, true, AggregateType.NONE, "0", ""),
+                    new Column("grp", Type.INT, false, AggregateType.NONE, "0", ""),
+                    new Column("decv2", ScalarType.createDecimalV2Type(9, 2), false, AggregateType.NONE, true, null,
+                            ""));
+            OlapTable table = new OlapTable(905L, "t_array_merge_upcast", columns, KeysType.UNIQUE_KEYS,
+                    new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+            table.setIndexMeta(-1L, table.getName(), table.getFullSchema(), 0, 0, (short) 0,
+                    TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+            table.setEnableUniqueKeyMergeOnWrite(true);
+            addTestPartition(table);
+            table.setQualifiedDbName("test_db");
+            enableChangelog(table);
+            registerTestStreams(table);
+
+            LogicalOlapScan scan = new LogicalOlapScan(new RelationId(905), table, ImmutableList.of("test_db"));
+            Slot grpSlot = scan.getOutput().get(1);
+            Slot decv2Slot = scan.getOutput().get(2);
+            Alias collectNull = new Alias(new CollectList(new NullLiteral(NullType.INSTANCE)), "null_xs");
+            Alias collectDec = new Alias(new CollectList(decv2Slot), "dec_xs");
+            LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                    ImmutableList.of(grpSlot), ImmutableList.of(grpSlot, collectNull, collectDec),
+                    true, Optional.empty(), scan);
+
+            PlanBundle bundle = normalizeAggPlan(agg);
+            ArrayType storedNullArrayType = ArrayType.of(TinyIntType.INSTANCE);
+            ArrayType storedDecArrayType = ArrayType.of(DecimalV3Type.createDecimalV3Type(9, 2));
+            List<Slot> mvOutputs = bundle.normalizedPlan.getOutput().stream()
+                    .map(slot -> {
+                        if ("null_xs".equals(slot.getName())) {
+                            return (Slot) new SlotReference(slot.getExprId(), slot.getName(),
+                                    storedNullArrayType, slot.nullable(), slot.getQualifier());
+                        }
+                        if ("dec_xs".equals(slot.getName())) {
+                            return (Slot) new SlotReference(slot.getExprId(), slot.getName(),
+                                    storedDecArrayType, slot.nullable(), slot.getQualifier());
+                        }
+                        return slot;
+                    })
+                    .collect(Collectors.toList());
+            MTMV mtmv = buildMtmvFromPlan(mvOutputs);
+            mtmv.getIvmInfo().advanceSequencePrefix();
+            mtmv.getIvmInfo().advanceSequencePrefix();
+
+            Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                    bundle.normalizedPlan, bundle.rewriteResult,
+                    IvmRewriteContext.incremental(mtmv), bundle.connectContext);
+            InsertIntoTableCommand command = new IvmIncrRefreshManager()
+                    .buildInsertCommand((LogicalPlan) rewritten, mtmv);
+            UnboundTableSink<?> sink = getSink(command);
+            AggRewriteResult result = new AggRewriteResult(bundle, mtmv, sink, (LogicalProject<?>) sink.child());
+
+            LogicalProject<?> applyProject = getApplyProject(result);
+            for (String colName : ImmutableList.of("null_xs", "dec_xs")) {
+                ArrayType expectedType = "null_xs".equals(colName) ? storedNullArrayType : storedDecArrayType;
+                Alias outAlias = (Alias) applyProject.getProjects().stream()
+                        .filter(p -> colName.equals(p.getName()))
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+                ArrayExceptAll exceptAll = Assertions.assertInstanceOf(ArrayExceptAll.class, outAlias.child());
+                ArrayConcat concat = Assertions.assertInstanceOf(ArrayConcat.class, exceptAll.left());
+                Coalesce oldCoalesce = Assertions.assertInstanceOf(Coalesce.class, concat.left());
+                Assertions.assertInstanceOf(Slot.class, oldCoalesce.child(0),
+                        "stored MV array column must not be cast down to logical delta type");
+                Assertions.assertEquals(expectedType, oldCoalesce.child(0).getDataType());
+                Coalesce insCoalesce = Assertions.assertInstanceOf(Coalesce.class, concat.right());
+                Assertions.assertInstanceOf(Cast.class, insCoalesce.child(0));
+                Assertions.assertEquals(expectedType, insCoalesce.child(0).getDataType());
+                Coalesce delCoalesce = Assertions.assertInstanceOf(Coalesce.class, exceptAll.right());
+                Assertions.assertInstanceOf(Cast.class, delCoalesce.child(0));
+                Assertions.assertEquals(expectedType, delCoalesce.child(0).getDataType());
+            }
+        } finally {
+            Config.disable_decimalv2 = savedDisableDecimalV2;
+        }
     }
 
     private static final class AggRewriteResult {

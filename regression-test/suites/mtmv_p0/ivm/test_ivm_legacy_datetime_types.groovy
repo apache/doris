@@ -33,9 +33,13 @@ suite("test_ivm_legacy_datetime_types") {
     sql """drop materialized view if exists mv_ivm_legacy_full_keys"""
     sql """drop materialized view if exists mv_ivm_legacy_agg_funcs"""
     sql """drop materialized view if exists mv_ivm_legacy_hidden_agg"""
+    sql """drop materialized view if exists mv_ivm_legacy_collect_null"""
+    sql """drop materialized view if exists mv_ivm_legacy_array_agg_null"""
     sql """drop materialized view if exists mv_ivm_legacy_swapped_keys"""
+    sql """drop materialized view if exists mv_ivm_legacy_nested_rowid_alias"""
     sql """drop table if exists t_ivm_legacy_dt"""
     sql """drop table if exists t_ivm_legacy_swapped_keys"""
+    sql """drop table if exists t_ivm_legacy_nested_rowid"""
 
     sql """
         CREATE TABLE t_ivm_legacy_dt (
@@ -132,10 +136,35 @@ suite("test_ivm_legacy_datetime_types") {
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_hidden_agg")
     order_qt_hidden_agg_complete """SELECT grp, sorted_dt_list FROM mv_ivm_legacy_hidden_agg"""
 
-    // Apply DML (UPDATE + INSERT + DELETE, retracting both min and max extremes in grp=1)
-    // and run INCREMENTAL refresh on all five MVs
+    // 6. COLLECT_LIST(NULL) whose MV storage type is ARRAY<TINYINT> (must not cast TINYINT -> NULL)
+    sql """
+        CREATE MATERIALIZED VIEW mv_ivm_legacy_collect_null
+        BUILD IMMEDIATE REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY HASH(grp) BUCKETS 1
+        PROPERTIES ('replication_num' = '1')
+        AS SELECT grp, COLLECT_LIST(NULL) AS xs
+        FROM t_ivm_legacy_dt GROUP BY grp
+    """
+    waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_collect_null")
+    order_qt_collect_null_complete """SELECT grp, xs FROM mv_ivm_legacy_collect_null"""
+
+    // 7. ARRAY_AGG over nullable DATETIMEV1 (retains NULL elements through incremental apply)
+    sql """INSERT INTO t_ivm_legacy_dt VALUES (7, 1, 5, NULL), (8, 1, 6, NULL)"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_ivm_legacy_array_agg_null
+        BUILD IMMEDIATE REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY HASH(grp) BUCKETS 1
+        PROPERTIES ('replication_num' = '1')
+        AS SELECT grp, ARRAY_AGG(dtv1) AS dt_arr
+        FROM t_ivm_legacy_dt GROUP BY grp
+    """
+    waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_array_agg_null")
+    order_qt_array_agg_null_complete """SELECT grp, array_sort(dt_arr) FROM mv_ivm_legacy_array_agg_null"""
+
+    // Apply DML (UPDATE + INSERT + DELETE, retracting both min and max extremes and one NULL in grp=1)
+    // and run INCREMENTAL refresh on all MVs
     sql """UPDATE t_ivm_legacy_dt SET dtv1 = '2026-01-04 10:00:00', v = 15 WHERE id = 1"""
-    sql """DELETE FROM t_ivm_legacy_dt WHERE id IN (4, 5)"""
+    sql """DELETE FROM t_ivm_legacy_dt WHERE id IN (4, 5, 7)"""
     sql """INSERT INTO t_ivm_legacy_dt VALUES (6, 1, 40, '2026-01-06 10:00:00')"""
 
     sql """REFRESH MATERIALIZED VIEW mv_ivm_legacy_det INCREMENTAL"""
@@ -169,6 +198,16 @@ suite("test_ivm_legacy_datetime_types") {
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_hidden_agg")
     assertLastRefreshMethod("mv_ivm_legacy_hidden_agg", "INCREMENTAL")
     order_qt_hidden_agg_incr """SELECT grp, sorted_dt_list FROM mv_ivm_legacy_hidden_agg"""
+
+    sql """REFRESH MATERIALIZED VIEW mv_ivm_legacy_collect_null INCREMENTAL"""
+    waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_collect_null")
+    assertLastRefreshMethod("mv_ivm_legacy_collect_null", "INCREMENTAL")
+    order_qt_collect_null_incr """SELECT grp, xs FROM mv_ivm_legacy_collect_null"""
+
+    sql """REFRESH MATERIALIZED VIEW mv_ivm_legacy_array_agg_null INCREMENTAL"""
+    waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_array_agg_null")
+    assertLastRefreshMethod("mv_ivm_legacy_array_agg_null", "INCREMENTAL")
+    order_qt_array_agg_null_incr """SELECT grp, array_sort(dt_arr) FROM mv_ivm_legacy_array_agg_null"""
 
     // 6. Swapped legacy DATETIMEV1 group key aliases with ivm_use_full_keys
     sql """
@@ -211,4 +250,43 @@ suite("test_ivm_legacy_datetime_types") {
     waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_swapped_keys")
     assertLastRefreshMethod("mv_ivm_legacy_swapped_keys", "INCREMENTAL")
     order_qt_swapped_keys_incr """SELECT b, a, n FROM mv_ivm_legacy_swapped_keys"""
+
+    // 8. Nested user alias with __DORIS_IVM_ROW_ID_COL__ name must not narrow DATETIMEV2 row_id to DATEV2
+    sql """
+        CREATE TABLE t_ivm_legacy_nested_rowid (
+            ts DATETIMEV2(0) NOT NULL,
+            v INT
+        ) UNIQUE KEY(ts)
+        DISTRIBUTED BY HASH(ts) BUCKETS 1
+        PROPERTIES (
+            'replication_num' = '1',
+            'enable_unique_key_merge_on_write' = 'true',
+            'changelog.enable' = 'true',
+            'changelog.need_historical_value' = 'true'
+        )
+    """
+    sql """
+        INSERT INTO t_ivm_legacy_nested_rowid VALUES
+            ('2026-01-01 10:00:00', 100),
+            ('2026-01-01 11:00:00', 200)
+    """
+    sql """
+        CREATE MATERIALIZED VIEW mv_ivm_legacy_nested_rowid_alias
+        BUILD IMMEDIATE REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ('replication_num' = '1')
+        AS SELECT s.v
+        FROM (SELECT v, CAST(NULL AS DATEV2) AS __DORIS_IVM_ROW_ID_COL__ FROM t_ivm_legacy_nested_rowid) s
+    """
+    waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_nested_rowid_alias")
+    order_qt_nested_rowid_complete """SELECT v FROM mv_ivm_legacy_nested_rowid_alias"""
+
+    sql """
+        INSERT INTO t_ivm_legacy_nested_rowid VALUES
+            ('2026-01-01 12:00:00', 300)
+    """
+    sql """REFRESH MATERIALIZED VIEW mv_ivm_legacy_nested_rowid_alias INCREMENTAL"""
+    waitingMTMVTaskFinishedByMvName("mv_ivm_legacy_nested_rowid_alias")
+    assertLastRefreshMethod("mv_ivm_legacy_nested_rowid_alias", "INCREMENTAL")
+    order_qt_nested_rowid_incr """SELECT v FROM mv_ivm_legacy_nested_rowid_alias"""
 }
