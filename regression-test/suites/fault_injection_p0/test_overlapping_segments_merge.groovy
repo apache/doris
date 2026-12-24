@@ -160,7 +160,8 @@ suite("test_overlapping_segments_merge", "nonConcurrent") {
         def tablets = sql_return_maparray("SHOW TABLETS FROM ${tbl}")
         def (code, out, err) = opsGet(tablets[0].MetaUrl + "?include_cloud_rowsets=true")
         assertEquals(0, code)
-        // In cloud mode a full compaction never takes the empty rowset [0-1].
+        // A full compaction in cloud mode never takes the empty rowset [0-1]. A local one does, so
+        // leaving [0-1] out changes nothing there.
         def rsMetas = parseJson(out.trim()).rs_metas.findAll { it.end_version > 1 }
         assertEquals(1, rsMetas.size(), "expected the full compaction to leave one rowset in ${tbl}")
     }

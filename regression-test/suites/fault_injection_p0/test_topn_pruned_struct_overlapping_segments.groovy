@@ -66,9 +66,9 @@ suite("test_topn_pruned_struct_overlapping_segments", "nonConcurrent") {
 
     try {
         GetDebugPoint().enableDebugPointForAllBEs("MemTable.need_flush")
-        // 4 blocks of 8192 rows -> 4 segments per tablet. Smaller blocks do not work on the
-        // legacy sink, the only one in cloud mode: it sends at least 8192 rows at once
-        // (VNodeChannel floors its batch size), so one write takes them all. k1 NULL every 20 rows so
+        // 32768 rows in 4 blocks of 8192 -> 4 segments per tablet on both sinks: the sink with the
+        // memtable on it writes one segment per block, and the legacy sink, the only one in cloud
+        // mode, one per 8192 rows (VNodeChannel floors its batch size). k1 NULL every 20 rows so
         // every segment starts at NULL -> overlapping key ranges -> OVERLAPPING rowset.
         sql "SET parallel_pipeline_task_num = 1"
         sql "SET batch_size = 8192"
@@ -170,6 +170,9 @@ suite("test_topn_pruned_struct_overlapping_segments", "nonConcurrent") {
     // OlapScanner. The variable is randomized in fuzzy regression runs; pin it so
     // this section always exercises the merge path this fix targets.
     sql "SET enable_segment_limit_pushdown = true"
+    // The fuzzy session variables may also hand the segments of the rowset to different
+    // parallel scanners, each reading one segment alone, so that no scanner merges them.
+    sql "SET enable_parallel_scan = false"
 
     qt_dict_inline_topn """
         SELECT element_at(c[1][1], 1), element_at(c[1][1], 'col17')
