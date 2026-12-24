@@ -253,6 +253,10 @@ final class DeltaLakeWriteSchema {
     }
 
     Map<String, Literal> partitionValues(TDeltaLakeCommitData file) {
+        return partitionValues(file, false);
+    }
+
+    Map<String, Literal> partitionValues(TDeltaLakeCommitData file, boolean rewrite) {
         List<String> values = file.isSetPartitionValues() ? file.getPartitionValues() : List.of();
         List<Boolean> nulls = file.isSetPartitionNullMask() ? file.getPartitionNullMask() : List.of();
         if (values.size() != partitions.size() || nulls.size() != partitions.size()) {
@@ -263,7 +267,8 @@ final class DeltaLakeWriteSchema {
             StructField partition = logicalSchema.at(partitionIndices.get(i));
             String text = values.get(i);
             DataType type = partition.getDataType();
-            boolean empty = text.isEmpty() && (type instanceof StringType || type instanceof BinaryType);
+            // A rewrite inherits the original partition, including an explicit empty STRING or BINARY.
+            boolean empty = !rewrite && text.isEmpty() && (type instanceof StringType || type instanceof BinaryType);
             if (materialized && !nulls.get(i) && empty) {
                 throw new DorisConnectorException("Unnormalized empty materialized Delta partition column "
                         + partition.getName());

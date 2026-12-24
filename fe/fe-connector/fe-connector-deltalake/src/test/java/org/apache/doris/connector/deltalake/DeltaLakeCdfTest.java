@@ -71,7 +71,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 class DeltaLakeCdfTest {
@@ -148,15 +147,15 @@ class DeltaLakeCdfTest {
         if (filter != null) {
             request.filter(Optional.of(filter));
         }
-        return connector.getScanPlanProvider(handle).planScan(null, request.build()).stream().map(range -> {
-            Assertions.assertEquals("deltalake_cdf", range.getTableFormatType());
-            return descriptor(range);
-        }).toList();
+        return connector.getScanPlanProvider(handle).planScan(null, request.build()).stream()
+                .map(DeltaLakeCdfTest::descriptor).toList();
     }
 
     private static TDeltaLakeFileDesc descriptor(ConnectorScanRange range) {
+        Assertions.assertEquals("deltalake", range.getTableFormatType());
         TTableFormatFileDesc desc = new TTableFormatFileDesc();
         range.populateRangeParams(desc, new TFileRangeDesc());
+        Assertions.assertTrue(desc.getDeltalakeParams().isSetCdf());
         return desc.getDeltalakeParams();
     }
 
@@ -544,8 +543,11 @@ class DeltaLakeCdfTest {
         for (long start : truncated ? List.of(1L) : List.of(0L, 1L)) {
             var handle = range(start, 1);
             var provider = connector.getScanPlanProvider(handle);
-            String union = Stream.concat(oldLayout.stream(), newLayout.stream()).distinct()
-                    .collect(Collectors.joining(","));
+            var unbound = ((DeltaLakeTableHandle) handle).withCdf(null);
+            Assertions.assertTrue(provider.getPathPartitionKeys(null, unbound).isEmpty());
+            List<String> keys = Stream.concat(oldLayout.stream(), newLayout.stream()).distinct().toList();
+            Assertions.assertEquals(keys, provider.getPathPartitionKeys(null, handle).orElseThrow());
+            String union = String.join(",", keys);
             Assertions.assertEquals(union, provider.getScanNodeProperties(null, handle, List.of(), Optional.empty())
                     .get(ScanNodePropertyKeys.PATH_PARTITION_KEYS));
             var splits = provider.planScan(null, ConnectorScanRequest.builder(handle, List.of()).build());

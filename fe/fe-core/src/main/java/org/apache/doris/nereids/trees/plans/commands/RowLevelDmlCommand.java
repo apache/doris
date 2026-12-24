@@ -29,7 +29,9 @@ import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.insert.BaseExternalTableInsertExecutor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelDeleteSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
@@ -224,9 +226,18 @@ public class RowLevelDmlCommand {
         }
     }
 
-    private static boolean childIsEmptyRelation(PhysicalSink<?> sink) {
-        return sink.children() != null && sink.children().size() == 1
-                && sink.child(0) instanceof PhysicalEmptyRelation;
+    @VisibleForTesting
+    static boolean childIsEmptyRelation(PhysicalSink<?> sink) {
+        if (sink.children().size() != 1) {
+            return false;
+        }
+        Plan input = sink.child(0);
+        // DELETE WHERE false and LIMIT 0 can retain a required file-path shuffle above the
+        // empty input. No scan ran in that case, so there is no target-file set to bind.
+        if (sink instanceof PhysicalExternalRowLevelDeleteSink && input instanceof PhysicalDistribute) {
+            input = input.child(0);
+        }
+        return input instanceof PhysicalEmptyRelation;
     }
 
     /** Replays a cancellation retained by the executor before the statement may mutate the remote table. */

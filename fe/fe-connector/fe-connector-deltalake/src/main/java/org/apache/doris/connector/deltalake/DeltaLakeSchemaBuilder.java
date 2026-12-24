@@ -98,8 +98,8 @@ final class DeltaLakeSchemaBuilder {
                 tableProperties.put(DeltaLakeDdl.CLUSTERING_COLUMNS, columnsInfo.stream()
                         .map(info -> String.join(".", info.getLogicalColumn().getNames()))
                         .collect(Collectors.joining(","))));
-        tableProperties.put(ConnectorTableSchema.PARTITION_COLUMNS_KEY,
-                String.join(",", snapshot.getPartitionColumnNames()));
+        DeltaLakePartitionValues.partitionKeysCsv(snapshot.getPartitionColumnNames())
+                .ifPresent(keys -> tableProperties.put(ConnectorTableSchema.PARTITION_COLUMNS_KEY, keys));
         return new ConnectorTableSchema(table, columns, "deltalake", tableProperties);
     }
 

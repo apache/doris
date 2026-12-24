@@ -48,6 +48,7 @@
 #include "io/io_common.h"
 #include "runtime/runtime_state.h"
 #include "util/timezone_utils.h"
+#include "util/unaligned.h"
 
 namespace doris::format::parquet {
 
@@ -797,6 +798,73 @@ Status ParquetReader::init(RuntimeState* state) {
         }
     }
     return Status::OK();
+}
+
+std::optional<std::string_view> ParquetReader::file_metadata_value(std::string_view key) const {
+    const auto& metadata = _state->file_context.native_metadata->to_thrift();
+    for (const auto& kv : metadata.key_value_metadata) {
+        if (kv.key == key) {
+            return kv.value;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<int32_t> ParquetReader::date_lower_bound_days(LocalColumnId column) const {
+    const auto& schema = *_state->file_schema.at(column.value());
+    const auto& footer = _state->file_context.native_metadata->to_thrift();
+    const auto id = schema.leaf_column_id;
+    if (schema.type_descriptor.physical_type != tparquet::Type::INT32 ||
+        remove_nullable(schema.type)->get_primitive_type() != TYPE_DATEV2 ||
+        !detail::has_supported_type_defined_order(footer, id) ||
+        _state->file_context.native_metadata->encryption() != nullptr) {
+        return std::nullopt;
+    }
+
+    // The parent may conservatively check the whole file. Physical children only
+    // consult their own groups, avoiding a whole-footer walk for every child.
+    const auto first = std::max<int64_t>(0, _format_split_id);
+    const auto last = _format_split_id < 0 ? cast_set<int64_t>(footer.row_groups.size()) - 1
+                                           : std::max(_format_split_id, _format_split_id_end);
+    std::optional<int32_t> lower;
+    for (auto i = first; i <= last; ++i) {
+        const auto& group = footer.row_groups.at(i);
+        const auto& chunk = group.columns.at(id);
+        const auto& meta = chunk.meta_data;
+        const auto& stats = meta.statistics;
+        if (!chunk.__isset.meta_data || meta.type != tparquet::Type::INT32 ||
+            meta.num_values != group.num_rows || !meta.__isset.statistics ||
+            !stats.__isset.min_value || !stats.__isset.max_value ||
+            stats.min_value.size() != sizeof(int32_t) ||
+            stats.max_value.size() != sizeof(int32_t) ||
+            (stats.__isset.null_count &&
+             (stats.null_count < 0 || stats.null_count >= meta.num_values)) ||
+            !detail::can_use_native_footer_min_max(schema.type_descriptor, stats, true)) {
+            return std::nullopt;
+        }
+        const auto low = unaligned_load<int32_t>(stats.min_value.data());
+        const auto high = unaligned_load<int32_t>(stats.max_value.data());
+        if (low > high) {
+            return std::nullopt;
+        }
+        lower = std::min(lower.value_or(low), low);
+    }
+    return lower;
+}
+
+std::optional<bool> ParquetReader::timestamp_utc_annotation(std::span<const int> path) const {
+    const auto* fields = &_state->file_schema;
+    const ParquetColumnSchema* leaf = nullptr;
+    for (int index : path) {
+        leaf = fields->at(index).get();
+        fields = &leaf->children;
+    }
+    DORIS_CHECK(leaf != nullptr);
+    const auto& desc = leaf->type_descriptor;
+    if (desc.physical_type == tparquet::Type::INT96 || !desc.is_timestamp) {
+        return std::nullopt;
+    }
+    return desc.timestamp_is_adjusted_to_utc;
 }
 
 Status ParquetReader::build_physical_splits(std::vector<PhysicalFileSplit>* splits,

@@ -19,6 +19,7 @@ package org.apache.doris.transaction;
 
 import org.apache.doris.thrift.TDeltaLakeColumnStats;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
+import org.apache.doris.thrift.TDeltaLakeCommitEntryType;
 import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.THivePartitionUpdate;
 import org.apache.doris.thrift.TIcebergCommitData;
@@ -159,7 +160,16 @@ public class CommitDataSerializerTest {
                         .setPartitionValues(List.of("", "")).setPartitionNullMask(List.of(true, false))
                         .setColumnStats(new TDeltaLakeColumnStats().setNullCounts(Map.of("id", 1L))
                                 .setMinValues(Map.of("id", "3")).setMaxValues(Map.of("id", "3"))),
-                new TDeltaLakeCommitData().setFilePath("data/two.parquet"));
+                new TDeltaLakeCommitData().setFilePath("data/two.parquet"),
+                new TDeltaLakeCommitData().setEntryType(TDeltaLakeCommitEntryType.REMOVE_WHOLE_FILE)
+                        .setReferencedDataFilePath("day=a%2Fb/old.parquet")
+                        .setSourceNumRecords(1L << 33).setAffectedRows(1L << 33),
+                new TDeltaLakeCommitData().setEntryType(TDeltaLakeCommitEntryType.UPDATE_DELETION_VECTOR)
+                        .setReferencedDataFilePath("data/original.parquet").setFilePath("deletion_vector_x.bin")
+                        .setDvUuidEncoded("abc123").setDvOffset(37).setDvSizeInBytes(100)
+                        .setDvCardinality(7).setAffectedRows(2).setSourceNumRecords(12),
+                new TDeltaLakeCommitData().setEntryType(TDeltaLakeCommitEntryType.ADD_CDC_FILE)
+                        .setFilePath("_change_data/cdc.parquet").setRowCount(3));
         report.setDeltalakeCommitDatas(input);
         Assertions.assertTrue(CommitDataSerializer.hasCommitData(report));
         List<byte[]> payloads = new ArrayList<>();

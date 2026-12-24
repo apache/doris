@@ -26,12 +26,15 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorSinkPlan;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TDeltaLakeTableSink;
+import org.apache.doris.thrift.TDeltaLakeWriteMode;
 import org.apache.doris.thrift.TFileCompressType;
+import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TNetworkAddress;
 
@@ -58,7 +61,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-/** Pins the schema used by INSERT analysis, the BE sink and the Kernel append transaction. */
+/** Binds Delta write analysis, the native sink and the Kernel transaction to one snapshot. */
 final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     private final DeltaLakeRuntime runtime;
     private final CatalogMetaCache cache;
@@ -70,7 +73,32 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
 
     @Override
     public Set<WriteOperation> supportedOperations() {
-        return EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE);
+        return EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.DELETE);
+    }
+
+    @Override
+    public ConnectorRowChangeStyle getRowChangeStyle() {
+        return ConnectorRowChangeStyle.POSITION_DELETE;
+    }
+
+    @Override
+    public List<ConnectorColumn> getSyntheticWriteColumns(ConnectorSession session, ConnectorTableHandle handle) {
+        if (handle instanceof DeltaLakeCreation) {
+            return List.of();
+        }
+        DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle;
+        DeltaLakeDeleteScan scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        return scan != null && scan.owns(session, table) ? List.of(DeltaLakeDeleteScan.COLUMN) : List.of();
+    }
+
+    @Override
+    public Set<String> getRowLevelWriteConstraintExcludedColumns() {
+        return Set.of(DeltaLakeDeleteScan.ROW_ID);
+    }
+
+    @Override
+    public String getRowLevelDmlLabelPrefix(WriteOperation operation) {
+        return "deltalake_" + operation.name().toLowerCase(Locale.ROOT);
     }
 
     @Override
@@ -169,10 +197,22 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         return id + ":" + version + ":" + fingerprint + ":" + target;
     }
 
+    static String verifyBinding(DeltaLakeTableHandle table, Snapshot base, String boundIdentity) {
+        String fingerprint = DeltaKernelCompat.writeFingerprint(base);
+        if (!identity(DeltaKernelCompat.tableId(base), base.getVersion(), fingerprint,
+                table.reference()).equals(boundIdentity)) {
+            throw new DorisConnectorException("Delta Lake write metadata changed after binding; retry the statement");
+        }
+        return fingerprint;
+    }
+
     @Override
     public ConnectorSinkPlan planWrite(ConnectorSession session, ConnectorWriteHandle handle) {
         rejectBranch(handle.getBranchName());
         WriteOperation operation = handle.getWriteOperation();
+        if (operation == WriteOperation.DELETE) {
+            return planDelete(session, handle);
+        }
         if (operation != WriteOperation.INSERT && operation != WriteOperation.OVERWRITE) {
             throw new DorisConnectorException("Unsupported Delta Lake write operation: " + handle.getWriteOperation());
         }
@@ -183,17 +223,15 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         if (overwrite) {
             DeltaKernelCompat.checkAppendOnly(base.getMetadata(), true);
         }
-        String fingerprint = DeltaKernelCompat.writeFingerprint(base);
         // An append can rebase across data-only commits. It cannot reuse expressions bound
         // before a change to schema, logical/physical column mapping, partitioning or protocol.
         try {
+            String fingerprint = verifyBinding(table, base, handle.getBoundWriteMetadataIdentity());
             Snapshot current = runtime.execute(() -> latest(table, runtime));
             if (current.getVersion() != table.getVersion()) {
                 cache.invalidateTable(table.getDatabase(), table.getTable());
             }
-            if (!identity(DeltaKernelCompat.tableId(base), base.getVersion(), fingerprint, table.reference())
-                    .equals(handle.getBoundWriteMetadataIdentity())
-                    || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(current))) {
+            if (!fingerprint.equals(DeltaKernelCompat.writeFingerprint(current))) {
                 throw new DorisConnectorException(
                         "Delta Lake write metadata changed after binding; retry the statement");
             }
@@ -203,13 +241,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
 
         TDeltaLakeTableSink sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable());
-        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base);
-        binding.configure(sink);
-        sink.setEnableVariantShredding(base.getTableProperties().entrySet().stream()
-                .anyMatch(entry -> "delta.enableVariantShredding".equalsIgnoreCase(entry.getKey())
-                        && "true".equalsIgnoreCase(entry.getValue())));
-        sink.setCompressionType(compression(base));
-        sink.setTargetFileSizeBytes(targetFileSize(base));
+        DeltaLakeWriteSchema binding = configureFiles(base, sink);
         staticPartitions(handle, base, sink);
         DeltaLakeOverwrite scope = overwrite ? DeltaLakeOverwrite.from(session, base, sink) : null;
         String location = base.getPath();
@@ -221,6 +253,82 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                 DeltaLakeStatementScope.readFence(session, table, runtime),
                 () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
+    }
+
+    private static DeltaLakeWriteSchema configureFiles(Snapshot base, TDeltaLakeTableSink sink) {
+        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base);
+        binding.configure(sink);
+        sink.setEnableVariantShredding(base.getTableProperties().entrySet().stream()
+                .anyMatch(entry -> "delta.enableVariantShredding".equalsIgnoreCase(entry.getKey())
+                        && "true".equalsIgnoreCase(entry.getValue())));
+        sink.setCompressionType(compression(base));
+        sink.setTargetFileSizeBytes(targetFileSize(base));
+        return binding;
+    }
+
+    private ConnectorSinkPlan planDelete(ConnectorSession session, ConnectorWriteHandle handle) {
+        // Each DV or CoW writer needs all matching positions for a source file. The planner
+        // can omit the file-path exchange when strict DML consistency is disabled.
+        if (!"true".equalsIgnoreCase(session.getSessionProperties().get("enable_strict_consistency_dml"))) {
+            throw new DorisConnectorException("Delta Lake row-level DELETE requires enable_strict_consistency_dml=true"
+                    + " to route all matching rows of each file to one writer");
+        }
+        var table = (DeltaLakeTableHandle) handle.getTableHandle();
+        var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        if (scan == null || handle.isOverwrite() || !handle.getStaticPartitionSpec().isEmpty()
+                || !handle.getStaticPartitionNullKeys().isEmpty()) {
+            throw new DorisConnectorException("Missing or invalid Delta DELETE target binding");
+        }
+        Snapshot base = pinnedSnapshot(session, table, runtime, cache);
+        scan.verify(session, table, base.getVersion());
+        if (runtime.resolver instanceof DeltaLakeGlueCatalog glue) {
+            scan.checkRegistration(runtime.execute(() -> glue.registrationForDelete(table)));
+        }
+        DeltaKernelCompat.validateDelete(base, runtime.properties.getCatalogType());
+        verifyBinding(table, base, handle.getBoundWriteMetadataIdentity());
+        var targets = scan.candidates();
+        var sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable())
+                .setDeleteTargetFiles(targets);
+        DeltaLakeWriteSchema rewrite = null;
+        if (DeltaKernelCompat.writesDeletionVectors(base)) {
+            sink.setWriteMode(TDeltaLakeWriteMode.DELETE_DV).setTargetFileSizeBytes(targetFileSize(base))
+                    .setDvRandomPrefixLength(DeltaKernelCompat.vectorPrefixLength(base));
+        } else {
+            boolean cdf = DeltaKernelCompat.changeDataFeedEnabled(base);
+            boolean tracking = DeltaKernelCompat.rowTrackingEnabled(base);
+            if (tracking) {
+                DeltaKernelCompat.configureRowTracking(base, sink);
+                for (var file : targets.values()) {
+                    if (!file.isSetBaseRowId() || !file.isSetDefaultRowCommitVersion()
+                            || file.getBaseRowId() < 0 || file.getDefaultRowCommitVersion() < 0) {
+                        throw new DorisConnectorException("Missing Delta row identity for "
+                                + file.getOriginalFilePath());
+                    }
+                }
+            }
+            rewrite = configureFiles(base, sink);
+            // Leave the append schema unset so an append writer rejects the row locator.
+            sink.setCowWriteSchema(sink.getWriteSchema());
+            sink.unsetWriteSchema();
+            var params = new TFileScanRangeParams();
+            if (DeltaKernelCompat.hasColumnMapping(base)) {
+                params.setCurrentSchemaId(DeltaLakeSchemaBuilder.TABLE_SCHEMA_ID);
+                params.setHistorySchemaInfo(List.of(DeltaLakeSchemaBuilder.mappingSchema(base.getSchema(), false),
+                        DeltaLakeSchemaBuilder.mappingSchema(base.getSchema(), true)));
+            }
+            sink.setWriteMode(TDeltaLakeWriteMode.DELETE_COW).setCowScanParams(params)
+                    .setChangeDataFeedEnabled(cdf);
+        }
+        var storage = runtime.execute(() -> runtime.writeStorage(table.reference()));
+        configureStorage(sink, base.getPath(), runtime.storageContext.getStorageContext(), storage.backendProperties());
+        var txn = (DeltaLakeConnectorTransaction) session.getCurrentTransaction()
+                .orElseThrow(() -> new DorisConnectorException("Delta Lake DELETE requires a bound transaction"));
+        txn.beginRowDelete(base, table, storage, scan, DeltaLakeStatementScope.readFence(session, table, runtime),
+                new DeltaLakeDeleteReports(base.getPath(), session.getQueryId(), targets,
+                        sink.getDvRandomPrefixLength(), rewrite, sink.isChangeDataFeedEnabled()),
+                () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
+        return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK)
+                .setDeltalakeTableSink(sink));
     }
 
     static void configureStorage(TDeltaLakeTableSink sink, String location, ConnectorStorageContext storage,
@@ -331,7 +439,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             ConnectorWriteHandle handle) {
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
         Snapshot snapshot = pinnedSnapshot(session, table, runtime, cache);
-        String operation = "INSERT";
+        boolean delete = handle.getWriteOperation() == WriteOperation.DELETE;
+        String operation = delete ? "DELETE" : "INSERT";
         if (isOverwrite(handle)) {
             boolean explicit = !handle.getStaticPartitionSpec().isEmpty()
                     || !handle.getStaticPartitionNullKeys().isEmpty();
@@ -339,8 +448,15 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
         output.append(prefix).append("  DELTA LAKE ").append(operation).append(": ")
                 .append(table.getDatabase()).append('.')
-                .append(table.getTable()).append(", compression=").append(compression(snapshot))
-                .append(", columnMapping=").append(DeltaLakeSchemaBuilder.columnMappingMode(snapshot))
+                .append(table.getTable());
+        if (delete) {
+            // Whole-file proof runs only at execution. EXPLAIN describes the planned row path.
+            output.append(", rowMode=").append(DeltaKernelCompat.writesDeletionVectors(snapshot)
+                    ? TDeltaLakeWriteMode.DELETE_DV : TDeltaLakeWriteMode.DELETE_COW);
+        } else {
+            output.append(", compression=").append(compression(snapshot));
+        }
+        output.append(", columnMapping=").append(DeltaLakeSchemaBuilder.columnMappingMode(snapshot))
                 .append(", partitions=").append(snapshot.getPartitionColumnNames()).append('\n');
     }
 

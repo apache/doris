@@ -18,6 +18,7 @@
 package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -42,6 +43,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -132,13 +134,15 @@ class DeltaLakeCheckpointStatsTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(Optional.of(1L), snapshot.getLogSegment().getCheckpointVersionOpt());
         var removals = new DeltaKernelCompat.OverwriteFiles(snapshot, true, ignored -> true);
         removals.collect(runtime.engine, snapshot, Set.of());
-        var field = DeltaKernelCompat.OverwriteFiles.class.getDeclaredField("actions");
-        field.setAccessible(true);
-        List<?> actions = (List<?>) field.get(removals);
-        Assertions.assertEquals(1, actions.size());
-        Row remove = ((Row) actions.get(0)).getStruct(SingleAction.REMOVE_FILE_ORDINAL);
+        Assertions.assertEquals(1, removals.actions.size());
+        Row remove = removals.actions.get(0).getStruct(SingleAction.REMOVE_FILE_ORDINAL);
         JsonNode stats = JSON.readTree(remove.getString(RemoveFile.FULL_SCHEMA.indexOf("stats")));
         Assertions.assertEquals(JSON.valueToTree(STATS), stats);
+        var proof = new DeltaLakeMetadataDelete(snapshot, ZoneOffset.UTC, ConnectorLiteral.ofBoolean(true));
+        var delete = DeltaKernelCompat.metadataDelete(runtime.engine, snapshot, proof, () -> false).orElseThrow();
+        Assertions.assertEquals(1, delete.affectedRows());
+        Row erased = delete.actions.get(0).getStruct(SingleAction.REMOVE_FILE_ORDINAL);
+        Assertions.assertEquals(stats, JSON.readTree(erased.getString(RemoveFile.FULL_SCHEMA.indexOf("stats"))));
     }
 
     @Test

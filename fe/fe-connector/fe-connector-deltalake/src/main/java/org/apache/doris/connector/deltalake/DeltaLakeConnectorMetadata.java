@@ -33,6 +33,7 @@ import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.NamedColumnHandle;
+import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
@@ -55,6 +56,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
@@ -101,6 +104,61 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     @Override
     public ConnectorTransaction beginTransaction(ConnectorSession session) {
         return new DeltaLakeConnectorTransaction(session.allocateTransactionId(), runtime, session.getQueryId());
+    }
+
+    @Override
+    public void validateRowLevelDmlMode(ConnectorSession session, ConnectorTableHandle handle,
+            WriteOperation operation) {
+        deleteSnapshot(session, (DeltaLakeTableHandle) handle, operation);
+    }
+
+    private Snapshot deleteSnapshot(ConnectorSession session, DeltaLakeTableHandle table, WriteOperation operation) {
+        if (operation != WriteOperation.DELETE || table.kind() != DeltaLakeTableKind.DATA || table.isTimeTravel()) {
+            throw new DorisConnectorException("Delta Lake only supports DELETE on a current data table");
+        }
+        var registration = runtime.resolver instanceof DeltaLakeGlueCatalog glue
+                ? runtime.execute(() -> glue.registrationForDelete(table)) : null;
+        Snapshot base = DeltaLakeWritePlanProvider.pinnedSnapshot(session, table, runtime, metaCache);
+        DeltaKernelCompat.validateDelete(base, properties.getCatalogType());
+        var scan = DeltaLakeStatementScope.beginDelete(session, table, runtime, base);
+        if (registration != null) {
+            scan.checkRegistration(registration);
+        }
+        return base;
+    }
+
+    @Override
+    public OptionalLong deleteUsingMetadata(ConnectorSession session, ConnectorTableHandle handle,
+            Optional<ConnectorExpression> predicate, String boundWriteMetadataIdentity, BooleanSupplier isCancelled) {
+        if (predicate.isEmpty()) {
+            return OptionalLong.empty();
+        }
+        var table = (DeltaLakeTableHandle) handle;
+        Snapshot base = deleteSnapshot(session, table, WriteOperation.DELETE);
+        DeltaLakeWritePlanProvider.verifyBinding(table, base, boundWriteMetadataIdentity);
+        var proof = new DeltaLakeMetadataDelete(base, DeltaLakePartitionValues.sessionZone(session), predicate.get());
+        var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        scan.recordPredicate(proof);
+        var selection = runtime.execute(() -> DeltaKernelCompat.metadataDelete(runtime.engine(table.reference()),
+                base, proof, isCancelled));
+        if (selection.isEmpty()) {
+            return OptionalLong.empty();
+        }
+        var removals = selection.get();
+        removals.checkCancelled();
+        if (removals.isEmpty()) {
+            return OptionalLong.of(0);
+        }
+        // This statement has no coordinator or BE transaction. Once publication starts even an
+        // unknown result must propagate to the caller, never trigger a second row-level DELETE.
+        try (var txn = new DeltaLakeConnectorTransaction(0, runtime, session.getQueryId())) {
+            var storage = runtime.execute(() -> runtime.writeStorage(table.reference()));
+            txn.beginMetadataDelete(base, removals, table, storage, scan,
+                    DeltaLakeStatementScope.readFence(session, table, runtime),
+                    () -> metaCache.invalidateTable(table.getDatabase(), table.getTable()));
+            txn.commit();
+            return OptionalLong.of(txn.getUpdateCnt());
+        }
     }
 
     @Override
@@ -381,6 +439,11 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         Map<String, ConnectorColumnHandle> columns = new LinkedHashMap<>();
         for (ConnectorColumn column : getTableSchema(session, handle).getColumns()) {
             columns.put(column.getName(), new NamedColumnHandle(column.getName()));
+        }
+        DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle;
+        DeltaLakeDeleteScan scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        if (scan != null && scan.owns(session, table)) {
+            columns.put(DeltaLakeDeleteScan.ROW_ID, DeltaLakeDeleteScan.Locator.INSTANCE);
         }
         return columns;
     }

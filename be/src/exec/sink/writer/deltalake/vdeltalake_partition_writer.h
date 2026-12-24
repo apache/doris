@@ -41,7 +41,25 @@ namespace schema::external {
 class TSchema;
 }
 
-// Owns exactly one physical file until the table writer accepts its completed commit data.
+// Own one physical output until its final report can take over cleanup. A DV file
+// can back several independent logical actions.
+class DeltaLakeOutputFile {
+public:
+    DeltaLakeOutputFile();
+    ~DeltaLakeOutputFile();
+    Status open(const TDeltaLakeTableSink& sink, const std::string& relative_path);
+    io::FileWriter* writer() const { return _file.get(); }
+    const std::string& commit_path() const { return _commit_path; }
+    void transfer_cleanup(DorisVector<std::function<void()>>& cleanups);
+
+private:
+    std::shared_ptr<io::FileSystem> _fs;
+    std::string _path;
+    std::string _commit_path;
+    io::FileWriterPtr _file;
+    bool _owns_file = false;
+};
+
 class VDeltaLakePartitionWriter {
 public:
     VDeltaLakePartitionWriter();
@@ -55,12 +73,8 @@ public:
     void transfer_cleanup(DorisVector<std::function<void()>>& cleanups);
 
 private:
-    std::shared_ptr<io::FileSystem> _fs;
-    std::string _path;
-    std::string _commit_path;
-    io::FileWriterPtr _file;
+    DeltaLakeOutputFile _output;
     std::unique_ptr<VDeltaLakeParquetWriter> _parquet;
     int64_t _buffered_input_bytes = 0;
-    bool _owns_file = false;
 };
 } // namespace doris

@@ -27,6 +27,9 @@ import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.insert.BaseExternalTableInsertExecutor;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelDeleteSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
@@ -61,6 +64,22 @@ public class RowLevelDmlCommandTest {
     private final PlanFragment fragment = Mockito.mock(PlanFragment.class);
     private final DataSink dataSink = Mockito.mock(DataSink.class);
     private final PhysicalSink<?> physicalSink = Mockito.mock(PhysicalSink.class);
+
+    @Test
+    public void emptyTargetBehindTheRequiredExchangeSkipsOnlyPositionDeletes() {
+        PhysicalExternalRowLevelDeleteSink<?> delete = Mockito.mock(PhysicalExternalRowLevelDeleteSink.class);
+        PhysicalDistribute<?> exchange = Mockito.mock(PhysicalDistribute.class);
+        PhysicalEmptyRelation empty = Mockito.mock(PhysicalEmptyRelation.class);
+        for (PhysicalSink<?> sink : ImmutableList.<PhysicalSink<?>>of(delete, physicalSink)) {
+            Mockito.doReturn(ImmutableList.of(exchange)).when(sink).children();
+            Mockito.doReturn(exchange).when(sink).child(0);
+        }
+        Mockito.doReturn(empty).when(exchange).child(0);
+        Assertions.assertTrue(RowLevelDmlCommand.childIsEmptyRelation(delete));
+        Assertions.assertFalse(RowLevelDmlCommand.childIsEmptyRelation(physicalSink));
+        Mockito.doReturn(analyzedPlan).when(exchange).child(0);
+        Assertions.assertFalse(RowLevelDmlCommand.childIsEmptyRelation(delete));
+    }
 
     private void invoke() {
         RowLevelDmlCommand.beginTransactionAndFinalizeSink(transform, RowLevelDmlOp.DELETE, executor,

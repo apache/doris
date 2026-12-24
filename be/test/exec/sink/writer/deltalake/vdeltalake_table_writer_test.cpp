@@ -735,6 +735,17 @@ TEST_F(VDeltaLakeTableWriterTest, ExcessPartitionAbortsRolledAndOpenFilesAcrossB
     }
 }
 
+TEST_F(VDeltaLakeTableWriterTest, AppendCannotConsumePositionDeleteInput) {
+    for (auto mode : {TDeltaLakeWriteMode::DELETE_DV, TDeltaLakeWriteMode::DELETE_COW}) {
+        auto target = sink(false);
+        target.deltalake_table_sink.__set_write_mode(mode);
+        VDeltaLakeTableWriter writer(target, exprs);
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, writer.open(&state, &profile).code());
+    }
+    EXPECT_TRUE(commits().empty());
+    EXPECT_TRUE(fs::is_empty(root));
+}
+
 TEST_F(VDeltaLakeTableWriterTest, EmptyInputOpensNoFile) {
     auto target = sink(false);
     VDeltaLakeTableWriter writer(target, exprs);

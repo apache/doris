@@ -18,6 +18,7 @@
 package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -46,6 +47,53 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Timeout(60)
 class DeltaLakeS3CommitRecoveryTest {
     private static final String ZERO = "warehouse/table/_delta_log/00000000000000000000.json";
+    private static final String DELETE = "warehouse/table/_delta_log/00000000000000000002.json";
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void deleteConditionalPutRetryNeedsTheExactRemoveToRecover(boolean failGet) throws Exception {
+        try (var stub = new Store(failGet, DELETE)) {
+            Configuration conf = DeltaLakeFileIOWriteTest.s3Configuration(stub.server);
+            conf.setInt("fs.s3a.retry.limit", 0);
+            conf.setInt("fs.s3a.retry.throttle.limit", 0);
+            conf.setInt("fs.s3a.attempts.maximum", 1);
+            var context = new RecordingConnectorContext();
+            String root = "s3a://warehouse";
+            try (var io = new DeltaLakeFileIO(conf, context);
+                    var runtime = new DeltaLakeRuntime(DeltaLakeCatalogProperties.of(Map.of("warehouse", root)),
+                            context)) {
+                var engine = DeltaLakeEngine.create(io);
+                String location = root + "/table";
+                DeltaKernelCompat.createTable(engine, location, new StructType().add("id", IntegerType.INTEGER),
+                        DataLayoutSpec.noDataLayout(), Map.of(), null);
+                stub.objects.put("warehouse/table/_delta_log/00000000000000000001.json", (
+                        "{\"add\":{\"path\":\"data.parquet\",\"dataChange\":true,\"size\":15,"
+                        + "\"modificationTime\":1,\"partitionValues\":{},\"stats\":\"{\\\"numRecords\\\":3}\"}}\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                var base = TableManager.loadSnapshot(location).build(engine);
+                var predicate = new DeltaLakeMetadataDelete(base, ZoneOffset.UTC, ConnectorLiteral.ofBoolean(true));
+                var removals = DeltaKernelCompat.metadataDelete(engine, base, predicate, () -> false).orElseThrow();
+                var transaction = new DeltaLakeConnectorTransaction(2, runtime, "a-b");
+                transaction.beginMetadataDelete(base, removals, null,
+                        new DeltaLakeUnityCatalog.WriteStorage(engine, io, Map.of()), null,
+                        DeltaLakeStatementScope.ReadFence.NONE, () -> { });
+                if (failGet) {
+                    var failure = Assertions.assertThrows(DorisConnectorException.class, transaction::commit);
+                    Assertions.assertEquals("08007", ((java.sql.SQLException) failure.getCause()).getSQLState());
+                } else {
+                    transaction.commit();
+                    transaction.commit();
+                    Assertions.assertEquals(3, transaction.getUpdateCnt());
+                }
+                Assertions.assertEquals(2, stub.jsonPuts.get());
+                String log = new String(stub.objects.get(DELETE), StandardCharsets.UTF_8);
+                Assertions.assertTrue(log.contains("\"operation\":\"DELETE\""));
+                Assertions.assertTrue(log.contains("\"remove\""));
+                Assertions.assertFalse(stub.objects.containsKey(
+                        "warehouse/table/_delta_log/00000000000000000003.json"));
+            }
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -84,10 +132,16 @@ class DeltaLakeS3CommitRecoveryTest {
         private final AtomicInteger jsonPuts = new AtomicInteger();
         private final HttpServer server;
         private final boolean failGet;
+        private final String ambiguousKey;
         private final String modified = DateTimeFormatter.RFC_1123_DATE_TIME.format(Instant.now().atZone(ZoneOffset.UTC));
 
         Store(boolean failGet) throws IOException {
+            this(failGet, ZERO);
+        }
+
+        Store(boolean failGet, String ambiguousKey) throws IOException {
             this.failGet = failGet;
+            this.ambiguousKey = ambiguousKey;
             server = DeltaLakeFileIOWriteTest.s3Server(this::handle);
         }
 
@@ -119,7 +173,7 @@ class DeltaLakeS3CommitRecoveryTest {
             }
             if ("PUT".equals(method)) {
                 byte[] bytes = DeltaLakeFileIOWriteTest.s3Payload(exchange);
-                if (ZERO.equals(key)) {
+                if (ambiguousKey.equals(key)) {
                     Assertions.assertEquals("*", exchange.getRequestHeaders().getFirst("If-None-Match"));
                     if (jsonPuts.incrementAndGet() == 1) {
                         objects.put(key, bytes);
@@ -151,7 +205,7 @@ class DeltaLakeS3CommitRecoveryTest {
                 exchange.sendResponseHeaders(200, -1);
                 return;
             }
-            if (failGet && ZERO.equals(key)) {
+            if (failGet && ambiguousKey.equals(key)) {
                 DeltaLakeFileIOWriteTest.sendXml(exchange, 503, "<Error><Code>ServiceUnavailable</Code></Error>");
                 return;
             }

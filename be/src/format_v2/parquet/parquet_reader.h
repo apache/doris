@@ -17,7 +17,9 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/status.h"
@@ -56,6 +58,12 @@ public:
     ~ParquetReader() override;
 
     Status init(RuntimeState* state) override;
+
+    std::optional<std::string_view> file_metadata_value(std::string_view key) const override;
+
+    std::optional<int32_t> date_lower_bound_days(LocalColumnId column) const override;
+
+    std::optional<bool> timestamp_utc_annotation(std::span<const int> path) const override;
 
     Status build_physical_splits(std::vector<PhysicalFileSplit>* splits,
                                  bool* was_split) const override;

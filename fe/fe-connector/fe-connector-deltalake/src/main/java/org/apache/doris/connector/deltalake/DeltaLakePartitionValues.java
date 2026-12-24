@@ -56,6 +56,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Consumer;
@@ -66,6 +67,15 @@ final class DeltaLakePartitionValues {
     private static final String PHYSICAL_NAME = "delta.columnMapping.physicalName";
 
     private DeltaLakePartitionValues() {
+    }
+
+    // The legacy FE properties split on commas and the schema cache trims names. Omit the
+    // entire hint if it would identify a different column. The scan uses the typed list.
+    static Optional<String> partitionKeysCsv(List<String> keys) {
+        if (keys.stream().anyMatch(key -> key.contains(",") || !key.equals(key.trim()))) {
+            return Optional.empty();
+        }
+        return Optional.of(String.join(",", keys));
     }
 
     static String partitionName(Map<String, String> values) {

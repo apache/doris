@@ -271,7 +271,7 @@ final class DeltaLakePredicateConverter {
         return null;
     }
 
-    private static boolean supportsPredicate(DataType type) {
+    static boolean supportsPredicate(DataType type) {
         // Variant is a Kernel primitive. Leave even null checks to the reader, which distinguishes
         // a SQL NULL from an encoded JSON null.
         return !(type instanceof VariantType) && (type instanceof BasePrimitiveType || type instanceof DecimalType);

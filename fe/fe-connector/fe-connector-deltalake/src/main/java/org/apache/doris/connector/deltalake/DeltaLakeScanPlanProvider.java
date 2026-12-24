@@ -22,7 +22,9 @@ import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.NamedColumnHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.scan.ConnectorColumnCategory;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.scan.ConnectorScanProfile;
@@ -31,6 +33,7 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.thrift.TDeltaLakeColumnMappingMode;
+import org.apache.doris.thrift.TDeltaLakeDeleteTargetFile;
 import org.apache.doris.thrift.TDeltaLakeDeletionVectorDesc;
 import org.apache.doris.thrift.TDeltaLakeFileDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
@@ -41,6 +44,7 @@ import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.expressions.Predicate;
 import io.delta.kernel.types.BinaryType;
+import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.FileStatus;
 
@@ -61,10 +65,12 @@ import java.util.stream.Collectors;
 
 final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     private static final String SCHEMA_MAPPING = "deltalake.schema_mapping";
+    private static final String DELETE_READ = "deltalake.delete_read";
     private static final long DEFAULT_SPLIT_SIZE = 128L << 20;
     private final DeltaLakeRuntime runtime;
     private final DeltaLakeStatisticsCache statistics;
     private final boolean mapVarbinary;
+    private final DeltaLakeTableHandle table;
     private final DeltaLakeTableKind kind;
     // The connector creates a provider per scan node. The gate runs before that node opens its source.
     private boolean streamingCount;
@@ -72,11 +78,22 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     private boolean planningReuseHit;
 
     DeltaLakeScanPlanProvider(DeltaLakeRuntime runtime, DeltaLakeStatisticsCache statistics, boolean mapVarbinary,
-            DeltaLakeTableKind kind) {
+            DeltaLakeTableHandle table) {
         this.runtime = runtime;
         this.statistics = statistics;
         this.mapVarbinary = mapVarbinary;
-        this.kind = kind;
+        this.table = table;
+        this.kind = table == null ? DeltaLakeTableKind.DATA : table.kind();
+    }
+
+    @Override
+    public ConnectorColumnCategory classifyColumn(String name) {
+        if (!DeltaLakeDeleteScan.ROW_ID.equals(name) || table == null || kind != DeltaLakeTableKind.DATA) {
+            return ConnectorColumnCategory.DEFAULT;
+        }
+        // A user column with this name can be absent from files written before it was added.
+        return runtime.execute(() -> table.snapshot(runtime).getSchema().fieldNames().contains(name))
+                ? ConnectorColumnCategory.DEFAULT : ConnectorColumnCategory.SYNTHESIZED;
     }
 
     @Override
@@ -86,7 +103,9 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
 
     @Override
     public boolean ignorePartitionPruneShortCircuit() {
-        return kind == DeltaLakeTableKind.CHANGES;
+        // Even a pruned DELETE must complete its target scan with an empty candidate set.
+        // Both data scan paths honor isPartitionsPrunedToEmpty before enumerating files.
+        return kind == DeltaLakeTableKind.DATA || kind == DeltaLakeTableKind.CHANGES;
     }
 
     @Override
@@ -131,6 +150,11 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     public long streamingSplitEstimate(ConnectorSession session, ConnectorTableHandle handle,
             Optional<ConnectorExpression> filter, boolean countPushdown) {
         streamingCount = false;
+        // A target needs the complete candidate map. For sources, asynchronous split producers
+        // updating contains_native_parquet can clobber the shared Thrift isset bit for strict_mode.
+        if (DeltaLakeStatementScope.isDeleteStatement(session)) {
+            return -1;
+        }
         DeltaLakeSystemTable systemTable = ((DeltaLakeTableHandle) handle).kind().systemTable;
         if (systemTable != null) {
             streamingCount = countPushdown && filter.isEmpty();
@@ -162,6 +186,9 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
         request.getScanContext().checkCancelled();
         DeltaLakeTableHandle handle = (DeltaLakeTableHandle) request.getTableHandle();
         DeltaLakeStatementScope.recordRead(session, handle, runtime);
+        if (classifyDeleteScan(session, handle, request) != null) {
+            throw new DorisConnectorException("Delta DELETE requires a complete target scan before planning the sink");
+        }
         if (handle.kind().systemTable != null) {
             return runtime.execute(() -> handle.kind().systemTable.streamSplits(
                     session, runtime, handle, request, streamingCount || request.isCountPushdown()));
@@ -309,6 +336,22 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
         }
     }
 
+    private DeltaLakeDeleteScan classifyDeleteScan(ConnectorSession session, DeltaLakeTableHandle handle,
+            ConnectorScanRequest request) {
+        DeltaLakeDeleteScan scan = DeltaLakeStatementScope.deleteScan(session, handle, runtime);
+        if (!request.getColumns().contains(DeltaLakeDeleteScan.Locator.INSTANCE)) {
+            if (scan != null) {
+                scan.recordAdditionalRead();
+            }
+            return null;
+        }
+        if (scan == null || request.isCountPushdown() || request.isAggregatePushdown()) {
+            throw new DorisConnectorException("Delta DELETE requires a pinned, non-aggregate target scan");
+        }
+        scan.verify(session, handle, handle.getVersion());
+        return scan;
+    }
+
     @Override
     public List<ConnectorScanRange> planScan(ConnectorSession session, ConnectorScanRequest request) {
         scanMetrics = null;
@@ -317,12 +360,15 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
             DeltaLakeTableHandle handle = (DeltaLakeTableHandle) request.getTableHandle();
             DeltaLakeStatementScope.recordRead(session, handle, runtime);
+            DeltaLakeDeleteScan target = classifyDeleteScan(session, handle, request);
             if (handle.kind().systemTable != null) {
                 return handle.kind().systemTable.planScan(session, runtime, handle, request);
             }
             Snapshot snapshot = handle.snapshot(runtime);
-            if (session == null || !session.isExternalScanTaskReuseEnabled()) {
-                return planScanInternal(session, request, handle, snapshot).ranges();
+            // The planning memo deliberately ignores projection. A target needs exact log paths
+            // and statistics, neither of which belongs on a regular read of the same table.
+            if (target != null || session == null || !session.isExternalScanTaskReuseEnabled()) {
+                return planScanInternal(session, request, handle, snapshot, target).ranges();
             }
             String namespace = DeltaLakeScanPlanMemo.NAMESPACE + ":" + session.getCatalogId()
                     + ":" + session.getQueryId();
@@ -330,7 +376,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
                     namespace, DeltaLakeScanPlanMemo::new);
             DeltaLakeScanPlanMemo.Outcome outcome = memo.get(
                     DeltaLakeScanPlanMemo.Key.of(session, request, targetSplitSize(session)), request.getScanContext(),
-                    () -> planScanInternal(session, request, handle, snapshot));
+                    () -> planScanInternal(session, request, handle, snapshot, null));
             planningReuseHit = outcome.reused();
             scanMetrics = outcome.plan().metrics();
             return outcome.plan().ranges();
@@ -338,11 +384,16 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private DeltaLakeScanPlanMemo.Plan planScanInternal(ConnectorSession session, ConnectorScanRequest request,
-            DeltaLakeTableHandle handle, Snapshot snapshot) {
+            DeltaLakeTableHandle handle, Snapshot snapshot, DeltaLakeDeleteScan target) {
         DeltaLakeScanMetrics metrics = newScanMetrics(session, handle, snapshot);
         try {
-            List<ConnectorScanRange> ranges = planRanges(session, request, handle, snapshot, metrics);
+            Map<String, TDeltaLakeDeleteTargetFile> files = target == null ? null : new HashMap<>();
+            List<ConnectorScanRange> ranges = planRanges(session, request, handle, snapshot, metrics, files);
             DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
+            if (target != null) {
+                target.complete(files, request.getFilter().map(expression -> new DeltaLakeMetadataDelete(
+                        snapshot, DeltaLakePartitionValues.sessionZone(session), expression)).orElse(null));
+            }
             metrics.complete();
             return new DeltaLakeScanPlanMemo.Plan(ranges, metrics.result());
         } catch (IOException e) {
@@ -353,7 +404,8 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private List<ConnectorScanRange> planRanges(ConnectorSession session, ConnectorScanRequest request,
-            DeltaLakeTableHandle handle, Snapshot snapshot, DeltaLakeScanMetrics metrics) throws IOException {
+            DeltaLakeTableHandle handle, Snapshot snapshot, DeltaLakeScanMetrics metrics,
+            Map<String, TDeltaLakeDeleteTargetFile> targets) throws IOException {
         if (request.isPartitionsPrunedToEmpty()) {
             return Collections.emptyList();
         }
@@ -375,14 +427,14 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
         ZoneId zone = DeltaLakePartitionValues.sessionZone(session);
         ScanFilter filter = scanFilter(zone, snapshot, request);
         Engine engine = metrics.engine(runtime.engine(handle.reference()));
-        DeltaLakeScanFiles.forEach(snapshot, engine, false, filter.kernelPredicate(), row -> {
+        DeltaLakeScanFiles.forEach(snapshot, engine, targets != null, filter.kernelPredicate(), row -> {
             DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
             Map<String, String> partitions = DeltaLakePartitionValues.normalize(
                     snapshot, DeltaKernelCompat.partitionValues(row), zone);
             if (!filter.partitionPredicate().test(partitions)) {
                 return;
             }
-            DeltaLakeScanRange file = fileRange(row, handle, partitions, targetSize, fileSchema);
+            DeltaLakeScanRange file = fileRange(row, handle, partitions, targetSize, fileSchema, targets);
             metrics.file(partitions);
             for (long offset = 0; offset < file.getFileSize();) {
                 DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
@@ -397,6 +449,12 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
 
     private DeltaLakeScanRange fileRange(Row row, DeltaLakeTableHandle handle,
             Map<String, String> partitions, long targetSize, FileSchema fileSchema) {
+        return fileRange(row, handle, partitions, targetSize, fileSchema, null);
+    }
+
+    private DeltaLakeScanRange fileRange(Row row, DeltaLakeTableHandle handle,
+            Map<String, String> partitions, long targetSize, FileSchema fileSchema,
+            Map<String, TDeltaLakeDeleteTargetFile> targets) {
         FileStatus file = DeltaKernelCompat.fileStatus(row);
         if (file.getSize() <= 0) {
             throw new DorisConnectorException("Invalid Delta Parquet file size for " + file.getPath());
@@ -412,6 +470,14 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             }
             descriptor.setDeletionVector(dv);
         });
+        if (targets != null) {
+            String original = DeltaKernelCompat.originalFilePath(row);
+            descriptor.setOriginalFilePath(original);
+            var target = DeltaLakeDeleteScan.describe(row, descriptor, path, file.getSize(), partitions);
+            if (targets.putIfAbsent(original, target) != null) {
+                throw new DorisConnectorException("Multiple active Delta files at " + original);
+            }
+        }
         return new DeltaLakeScanRange(path, 0, file.getSize(), file.getSize(), file.getModificationTime(),
                 targetSize, partitions, descriptor, fileSchema.varbinaryPartitions());
     }
@@ -435,6 +501,10 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             Optional<ConnectorExpression> filter) {
         DeltaLakeTableHandle delta = (DeltaLakeTableHandle) handle;
         DeltaLakeStatementScope.recordRead(session, delta, runtime);
+        DeltaLakeDeleteScan scan = DeltaLakeStatementScope.deleteScan(session, delta, runtime);
+        if (scan != null) {
+            scan.recordAdditionalRead();
+        }
         return delta.kind() == DeltaLakeTableKind.DATA && filter.isEmpty()
                 && runtime.execute(() -> countSummary(session, delta).count.isPresent());
     }
@@ -486,6 +556,27 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     @Override
+    public Optional<List<String>> getPathPartitionKeys(ConnectorSession session, ConnectorTableHandle handle) {
+        var delta = (DeltaLakeTableHandle) handle;
+        // The initial lookup precedes MVCC pinning. Let the property path bind @incr first.
+        // Final slot classification uses the pinned window, which can span partition layouts.
+        if (delta.kind() == DeltaLakeTableKind.CHANGES && !delta.hasCdfRange()) {
+            return Optional.empty();
+        }
+        if (delta.kind().systemTable != null && delta.kind() != DeltaLakeTableKind.CHANGES) {
+            return Optional.of(List.of());
+        }
+        return Optional.of(runtime.execute(() -> pathPartitionKeys(session, delta, delta.snapshot(runtime))));
+    }
+
+    private List<String> pathPartitionKeys(ConnectorSession session, DeltaLakeTableHandle delta, Snapshot snapshot) {
+        // Column mapping allows a comma in a single logical name. Preserve it for both data and CDF.
+        return delta.kind() == DeltaLakeTableKind.CHANGES
+                ? delta.cdf().scanWindow(session, runtime, delta, snapshot).partitionColumns()
+                : DeltaLakePartitionValues.fields(snapshot).stream().map(field -> field.getName()).toList();
+    }
+
+    @Override
     public Map<String, String> getScanNodeProperties(ConnectorSession session, ConnectorTableHandle handle,
             List<ConnectorColumnHandle> columns, Optional<ConnectorExpression> filter) {
         return runtime.execute(() -> {
@@ -499,6 +590,17 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             }
             Snapshot snapshot = delta.snapshot(runtime);
             Map<String, String> properties = new HashMap<>();
+            if (DeltaLakeStatementScope.isDeleteStatement(session)) {
+                if (!columns.contains(DeltaLakeDeleteScan.Locator.INSTANCE)) {
+                    // Sources only read projected fields. Keep their full nested schemas and physical names.
+                    // The target is checked in full by validateDelete because CoW can rewrite every column.
+                    var projected = new HashSet<>(columns);
+                    DeltaKernelCompat.validateDeleteReadSchema(new StructType(snapshot.getSchema().fields().stream()
+                            .filter(field -> projected.contains(new NamedColumnHandle(field.getName())))
+                            .toList()));
+                }
+                properties.put(DELETE_READ, "true");
+            }
             properties.put(ScanNodePropertyKeys.FILE_FORMAT_TYPE, "parquet");
             properties.put("deltalake.snapshot_version", String.valueOf(snapshot.getVersion()));
             if (delta.kind() == DeltaLakeTableKind.CHANGES) {
@@ -513,10 +615,8 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
                 properties.put(SCHEMA_MAPPING, DeltaLakeSchemaBuilder.encodeMapping(snapshot.getSchema(), mode));
             }
             properties.put(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS, "Native Delta Lake reads");
-            List<String> pathKeys = delta.kind() == DeltaLakeTableKind.CHANGES
-                    ? delta.cdf().scanWindow(session, runtime, delta, snapshot).partitionColumns()
-                    : DeltaLakePartitionValues.fields(snapshot).stream().map(field -> field.getName()).toList();
-            properties.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, String.join(",", pathKeys));
+            DeltaLakePartitionValues.partitionKeysCsv(pathPartitionKeys(session, delta, snapshot))
+                    .ifPresent(keys -> properties.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, keys));
             runtime.backendProperties(delta.reference())
                     .forEach((key, value) -> properties.put(ScanNodePropertyKeys.LOCATION_PREFIX + key, value));
             return properties;
@@ -526,6 +626,9 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     @Override
     public void populateScanLevelParams(TFileScanRangeParams params, Map<String, String> properties) {
         DeltaLakeSchemaBuilder.applyMapping(params, properties.get(SCHEMA_MAPPING));
+        if (properties.containsKey(DELETE_READ)) {
+            params.setStrictMode(true);
+        }
     }
 
     @Override

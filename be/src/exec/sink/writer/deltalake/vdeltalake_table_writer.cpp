@@ -36,10 +36,8 @@
 #include "core/value/timestamptz_value.h"
 #include "exec/sink/writer/deltalake/delta_write_validator.h"
 #include "exec/sink/writer/deltalake/vdeltalake_partition_writer.h"
-#include "exec/sink/writer/external_file_writer_compatibility.h"
 #include "exec/sink/writer/vhive_utils.h"
 #include "exprs/function/cast/cast_parameters.h"
-#include "exprs/vexpr_context.h"
 #include "runtime/runtime_state.h"
 #include "util/uid_util.h"
 #include "util/utf8_check.h"
@@ -266,15 +264,17 @@ std::string_view codec_name(TFileCompressType::type compression) {
 } // namespace
 
 VDeltaLakeTableWriter::VDeltaLakeTableWriter(const TDataSink& sink, const VExprContextSPtrs& exprs)
-        : _sink(sink.deltalake_table_sink), _exprs(exprs) {}
+        : VDeltaLakeWriter(exprs), _sink(sink.deltalake_table_sink) {}
 
-VDeltaLakeTableWriter::~VDeltaLakeTableWriter() {
-    _abort();
-}
+VDeltaLakeTableWriter::~VDeltaLakeTableWriter() = default;
 
-Status VDeltaLakeTableWriter::open(RuntimeState* state, RuntimeProfile* profile) {
-    _state = state;
-    RETURN_IF_ERROR(validate_external_file_report_ack(state->query_options()));
+Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
+    // A DELETE also has two output expressions. Matching the arity of a two-column
+    // destination does not make the operation and row ID a valid append payload.
+    if (_sink.__isset.write_mode && _sink.write_mode != TDeltaLakeWriteMode::APPEND) {
+        return Status::InvalidArgument("Delta Lake append writer cannot handle write mode {}",
+                                       static_cast<int>(_sink.write_mode));
+    }
     const auto& fields = _sink.write_schema.root_field.fields;
     if (_sink.output_path.empty() || _sink.original_output_path.empty() ||
         !_sink.__isset.file_type || fields.empty() || fields.size() != _exprs.size()) {
@@ -328,36 +328,10 @@ Status VDeltaLakeTableWriter::open(RuntimeState* state, RuntimeProfile* profile)
     _rows = ADD_COUNTER(profile, "WrittenRows", TUnit::UNIT);
     _files = ADD_COUNTER(profile, "WriteFileCount", TUnit::UNIT);
     _bytes = ADD_COUNTER(profile, "WrittenBytes", TUnit::BYTES);
-    _write_time = ADD_TIMER(profile, "WriteTime");
     _close_time = ADD_TIMER(profile, "CloseTime");
     _validate_time = ADD_TIMER(profile, "ValidateTime");
     _stats_time = ADD_TIMER(profile, "CollectStatisticsTime");
     return Status::OK();
-}
-
-Status VDeltaLakeTableWriter::write(RuntimeState* state, Block& block) {
-    if (block.rows() == 0) {
-        return Status::OK();
-    }
-    Block output;
-    auto status = VExprContext::get_output_block_after_execute_exprs(_exprs, block, &output, false);
-    if (!status.ok()) {
-        _abort();
-        return status;
-    }
-    return write_prepared_block(output);
-}
-
-Status VDeltaLakeTableWriter::write_prepared_block(Block& block) {
-    if (block.rows() == 0) {
-        return Status::OK();
-    }
-    SCOPED_TIMER(_write_time);
-    auto status = _write(block);
-    if (!status.ok()) {
-        _abort();
-    }
-    return status;
 }
 
 Status VDeltaLakeTableWriter::_write(Block block) {
@@ -423,21 +397,39 @@ Status VDeltaLakeTableWriter::_write(Block block) {
     return Status::OK();
 }
 
-std::string VDeltaLakeTableWriter::_relative_path(const Key& key) {
+Status VDeltaLakeTableWriter::partition_constant(RuntimeState* state, const DataTypePtr& type,
+                                                 const TField& field,
+                                                 const std::optional<std::string>& value,
+                                                 Field* result) {
+    if (!value.has_value()) {
+        *result = Field::create_field<TYPE_NULL>(Null());
+        return Status::OK();
+    }
+    auto nested = remove_nullable(type);
+    auto column = nested->create_column();
+    RETURN_IF_ERROR(static_value(*value, nested, field, state->timezone_obj(), *column));
+    *result = (*column)[0];
+    return Status::OK();
+}
+
+std::string VDeltaLakeTableWriter::relative_path(RuntimeState* state,
+                                                 const TDeltaLakeTableSink& sink, const Key& key,
+                                                 bool cdc) {
     std::string path;
-    if (_sink.column_mapping_mode != TDeltaLakeColumnMappingMode::NONE) {
+    if (sink.column_mapping_mode != TDeltaLakeColumnMappingMode::NONE) {
         path = fmt::format("{:02x}/", UUIDGenerator::instance()->next_uuid().data[0]);
     } else {
         for (size_t i = 0; i < key.size(); ++i) {
-            path += VHiveUtils::escape_path_name(_sink.partition_column_physical_names[i]) + "=" +
+            path += VHiveUtils::escape_path_name(sink.partition_column_physical_names[i]) + "=" +
                     VHiveUtils::escape_path_name(key[i].value_or("")) + "/";
         }
     }
-    return fmt::format("{}part-00000-{}-{}-{}.c000{}.parquet", path, print_id(_state->query_id()),
-                       print_id(_state->fragment_instance_id()),
+    return fmt::format("{}{}{}-00000-{}-{}-{}.c000{}.parquet", cdc ? "_change_data/" : "", path,
+                       cdc ? "cdc" : "part", print_id(state->query_id()),
+                       print_id(state->fragment_instance_id()),
                        next_file_sequence.fetch_add(1, std::memory_order_relaxed),
-                       codec_name(_sink.__isset.compression_type ? _sink.compression_type
-                                                                 : TFileCompressType::SNAPPYBLOCK));
+                       codec_name(sink.__isset.compression_type ? sink.compression_type
+                                                                : TFileCompressType::SNAPPYBLOCK));
 }
 
 Status VDeltaLakeTableWriter::_write_partition(const Key& key, Block& block) {
@@ -461,8 +453,8 @@ Status VDeltaLakeTableWriter::_write_partition(const Key& key, Block& block) {
     }
     if (it == _writers.end()) {
         auto writer = std::make_unique<VDeltaLakePartitionWriter>();
-        RETURN_IF_ERROR(
-                writer->open(_state, _sink, _file_schema, _file_exprs, _relative_path(key)));
+        RETURN_IF_ERROR(writer->open(_state, _sink, _file_schema, _file_exprs,
+                                     relative_path(_state, _sink, key)));
         it = _writers.emplace(key, std::move(writer)).first;
     }
     RETURN_IF_ERROR(it->second->write(block));
@@ -492,49 +484,15 @@ Status VDeltaLakeTableWriter::_finish(const Key& key, VDeltaLakePartitionWriter*
     return Status::OK();
 }
 
-Status VDeltaLakeTableWriter::close(Status status) {
-    if (_state && status.ok()) {
-        for (auto& [key, writer] : _writers) {
-            status = _finish(key, writer.get());
-            if (!status.ok()) {
-                break;
-            }
-        }
+Status VDeltaLakeTableWriter::_finish_writes() {
+    for (auto& [key, writer] : _writers) {
+        RETURN_IF_ERROR(_finish(key, writer.get()));
     }
-    if (!status.ok()) {
-        _abort();
-    } else {
-        _writers.clear();
-        if (!_deferred) {
-            _handoff();
-        }
-    }
-    return status;
+    return Status::OK();
 }
 
-void VDeltaLakeTableWriter::_abort() {
+void VDeltaLakeTableWriter::_reset() {
     _writers.clear();
-    for (auto& cleanup : _closed_files) {
-        cleanup();
-    }
-    _closed_files.clear();
-}
-
-void VDeltaLakeTableWriter::_handoff() {
-    while (!_closed_files.empty()) {
-        // Keep a rollback owner until the callback is successfully installed in the shared report.
-        _state->add_rejected_external_file_report_cleanup(_closed_files.back());
-        _closed_files.pop_back();
-    }
-}
-
-void VDeltaLakeTableWriter::finish_deferred_file_cleanup(Status status) {
-    if (status.ok()) {
-        _handoff();
-    } else {
-        _abort();
-    }
-    _deferred = false;
 }
 
 } // namespace doris
