@@ -38,6 +38,7 @@
 #include "common/status.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -76,6 +77,9 @@ public:
         // too; a blocking call with a timeout on that thread starts its wait over (for example a
         // thrift receive timeout).
         ASSERT_EQ(sigaction(SIGCHLD, nullptr, &_original_sigchld_action), 0);
+        // Keep loopback requests isolated from services running on the test host.
+        test::set_config(config::cdc_client_port, 0);
+
         // Missing-env tests call unsetenv("JAVA_HOME"), which can free getenv()'s storage.
         // Own the saved values until TearDown() and any intermediate restores finish.
         _original_doris_home = snapshot_env("DORIS_HOME");

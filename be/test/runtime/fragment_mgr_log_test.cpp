@@ -27,6 +27,7 @@
 #include "common/logging.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
+#include "service/backend_options.h"
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 
@@ -117,6 +118,49 @@ TEST_F(FragmentMgrLogTest, PipelineRequestOmitsCredentials) {
     const auto log = messages();
     EXPECT_NE(std::string::npos, log.find("exec_plan_fragment query_id=1234-5678, fragment_id=9"));
     EXPECT_EQ(std::string::npos, log.find("synthetic-"));
+}
+
+class FragmentMgrUrlTest : public testing::Test {
+protected:
+    void SetUp() override {
+        _old_localhost = BackendOptions::get_localhost();
+        BackendOptions::set_localhost("127.0.0.1");
+    }
+
+    void TearDown() override { BackendOptions::set_localhost(_old_localhost); }
+
+private:
+    std::string _old_localhost;
+};
+
+DORIS_TEST_SUITE_CONFIG(FragmentMgrUrlTest) {
+    config::enable_https = false;
+    config::enable_tls = false;
+    config::tls_excluded_protocols = "";
+    config::webserver_port = 8040;
+}
+
+TEST_F(FragmentMgrUrlTest, LoadErrorUrlUsesEffectiveInternalHttpScheme) {
+    EXPECT_EQ("http://127.0.0.1:8040/api/_load_error_log?file=error.log",
+              to_load_error_http_path("error.log"));
+
+    test::set_config(config::enable_tls, true);
+    EXPECT_EQ("https://127.0.0.1:8040/api/_load_error_log?file=error.log",
+              to_load_error_http_path("error.log"));
+
+    test::set_config(config::tls_excluded_protocols, "brpc, HTTP ");
+    EXPECT_EQ("http://127.0.0.1:8040/api/_load_error_log?file=error.log",
+              to_load_error_http_path("error.log"));
+
+    test::set_config(config::enable_https, true);
+    EXPECT_EQ("http://127.0.0.1:8040/api/_load_error_log?file=error.log",
+              to_load_error_http_path("error.log"));
+}
+
+TEST_F(FragmentMgrUrlTest, LoadErrorUrlPreservesAbsoluteUrls) {
+    test::set_config(config::enable_tls, true);
+    EXPECT_EQ("http://external/error.log", to_load_error_http_path("http://external/error.log"));
+    EXPECT_EQ("https://external/error.log", to_load_error_http_path("https://external/error.log"));
 }
 
 } // namespace doris

@@ -408,6 +408,11 @@ public class Config extends ConfigBase {
             + "thrift,mysql,http,arrowflight.")
     public static String tls_excluded_protocols = "";
 
+    @ConfField(description = "Comma-separated protocols for which supporting TLS providers skip server hostname "
+            + "verification while retaining certificate chain verification. Supported protocols depend on the "
+            + "provider. The built-in FE Thrift and BRPC clients ignore this setting.")
+    public static String tls_client_skip_hostname_verification_protocols = "";
+
     @ConfField(description = "Peer certificate DNS SAN allowlist for private protocols. Syntax: "
             + "protocol=dns1,dns2;... . Currently supported protocols are thrift and brpc.")
     public static String tls_peer_cert_required_san_dns = "";

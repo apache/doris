@@ -29,12 +29,15 @@
 
 #include "common/config.h"
 #include "common/status.h"
+#include "common/tls_protocol_config.h"
 #include "load/stream_load/stream_load_recorder.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
+#include "service/backend_options.h"
 #include "service/http/http_client.h"
 #include "storage/storage_engine.h"
+#include "util/network_util.h"
 #include "util/time.h"
 
 namespace doris {
@@ -275,7 +278,7 @@ Status StreamLoadRecorderManager::_send_stream_load(const std::string& data) {
     std::string label = _generate_label();
 
     HttpClient client;
-    Status st = client.init(url);
+    Status st = client.init_internal(url);
     if (!st.ok()) {
         return Status::InternalError("Failed to init http client: {}", st.to_string());
     }
@@ -334,8 +337,12 @@ std::string StreamLoadRecorderManager::_generate_label() {
 }
 
 std::string StreamLoadRecorderManager::_generate_url() {
-    return fmt::format("http://127.0.0.1:{}/api/{}/{}/_stream_load", config::webserver_port,
-                       DEFAULT_INTERNAL_DB_NAME, STREAM_LOAD_RECORD_TABLE);
+    // The local BE certificate may cover only its advertised address, not 127.0.0.1.
+    const auto& host =
+            is_internal_http_tls_enabled() ? BackendOptions::get_localhost() : "127.0.0.1";
+    return fmt::format("{}{}/api/{}/{}/_stream_load", get_internal_http_scheme(),
+                       get_host_port(host, config::webserver_port), DEFAULT_INTERNAL_DB_NAME,
+                       STREAM_LOAD_RECORD_TABLE);
 }
 
 void StreamLoadRecorderManager::_reset_batch(int64_t current_time) {
