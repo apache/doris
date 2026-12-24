@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.hive;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
 import org.apache.doris.connector.cache.ConnectorTableKey;
 import org.apache.doris.connector.hms.HiveShowCreateTableRenderer;
@@ -276,7 +277,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
             Function<HiveTableType, SiblingConnector> siblingFactory,
             Function<ConnectorTableHandle, SiblingConnector> siblingOwnerResolver) {
         this(hmsClient, properties, context, siblingFactory, siblingOwnerResolver,
-                new HiveFileListingCache(properties), null);
+                new HiveFileListingCache(CatalogMetaCache.unmanaged(), properties, context), null);
     }
 
     HiveConnectorMetadata(HmsClient hmsClient, HiveCatalogProperties properties, ConnectorContext context,

@@ -89,8 +89,7 @@ public class ExternalMetaCacheMgr {
      * <p>
      * 3. fileListingExecutor
      * File listing is a heavy operation, so use a separate executor for it.
-     * For fileCache, the refresh operation will still use commonRefreshExecutor to trigger refresh.
-     * And fileListingExecutor will be used to list file.
+     * A scan submits a refresh directly. If the queue is full it keeps the current listing and a later hit retries.
      */
     private ExecutorService rowCountRefreshExecutor;
     private ExecutorService commonRefreshExecutor;
@@ -120,18 +119,15 @@ public class ExternalMetaCacheMgr {
                 Config.max_external_cache_loader_thread_pool_size,
                 Config.max_external_cache_loader_thread_pool_size * 10000,
                 "CommonRefreshExecutor", 10, true);
-        if (!isCheckpointCatalog) {
-            // Connector caches refresh like FE's own ones. A checkpoint catalog must not install its short-lived
-            // executor: the policy is process-wide and serving catalogs build their caches with it.
-            MetaCacheGovernance.configureAutoRefresh(refreshInterval(), commonRefreshExecutor);
-        }
-
-        // The queue size should be large enough,
-        // because there may be thousands of partitions being queried at the same time.
+        // At most one queued listing per worker. A hot scan must never wait for queue capacity.
         fileListingExecutor = newThreadPool(isCheckpointCatalog,
                 Config.max_external_cache_loader_thread_pool_size,
-                Config.max_external_cache_loader_thread_pool_size * 1000,
-                "FileListingExecutor", 10, true);
+                Config.max_external_cache_loader_thread_pool_size,
+                "FileListingExecutor", 0, true);
+        if (!isCheckpointCatalog) {
+            // Only the serving catalog installs the process-wide policy.
+            MetaCacheGovernance.configureAutoRefresh(refreshInterval(), commonRefreshExecutor, fileListingExecutor);
+        }
 
         ThreadPoolExecutor splitExecutor = newThreadPool(isCheckpointCatalog,
                 Config.max_external_cache_loader_thread_pool_size,

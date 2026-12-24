@@ -187,6 +187,23 @@ public final class MetaCache<K, V> {
         return new BulkLoad<>(this, delegate.beginBulkLoad(parentScope));
     }
 
+    /**
+     * Capture a known key before a streaming read. Unlike a bulk load with unknown keys, the read can also
+     * be fenced against another publication (including a background refresh) during its lifetime.
+     */
+    public PendingLoad<V> beginLoad(K key) {
+        K nonNullKey = Objects.requireNonNull(key, "key");
+        return delegate.beginLoad(nonNullKey, definition.scope(nonNullKey));
+    }
+
+    /** Owned by a single cursor. Close on early termination as well as on successful publication. */
+    public interface PendingLoad<V> extends AutoCloseable {
+        boolean publish(V value);
+
+        @Override
+        void close();
+    }
+
     public ScopedMetaCache.CacheMetrics metrics() {
         return delegate.metrics();
     }
@@ -212,7 +229,7 @@ public final class MetaCache<K, V> {
         return definition.cacheSpec();
     }
 
-    /** Whether values are reloaded in the background; never for a TTL of "no expiration". */
+    /** Whether the refresh interval triggers a reload or expiry. A TTL of "no expiration" disables both. */
     public boolean isAutoRefresh() {
         return delegate.isAutoRefresh();
     }

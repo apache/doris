@@ -19,6 +19,7 @@ package org.apache.doris.connector.hive;
 
 import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.cache.MetaCache;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
@@ -34,12 +35,22 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Exercises real lazy filesystem cursors, including failures after ranges have escaped to the framework. */
@@ -469,6 +480,216 @@ class HiveStreamingFileListingTest {
         Assertions.assertEquals(2, consume(cache, fs).size());
         Assertions.assertEquals(0, cache.size());
         Assertions.assertEquals(20, cache.cachedDataSize("db", "t", LOCATION, List.of()));
+    }
+
+    @Test
+    void dueScansKeepTheCompleteListingUntilOneRefreshFinishes() throws Exception {
+        Queue<Runnable> refreshes = new ConcurrentLinkedQueue<>();
+        AtomicInteger lists = new AtomicInteger();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        FakeFileSystem fs = new FakeFileSystem().withIteratorFactory(location -> {
+            if (lists.incrementAndGet() == 1) {
+                return new RecordingFiles(2);
+            }
+            started.countDown();
+            try {
+                if (!release.await(10, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("timed out waiting for the test to release the listing");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+            return new RecordingFiles(3);
+        });
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (HiveConnector connector = refreshingConnector(fs, refreshes::add)) {
+            HiveFileListingCache cache = connector.fileListingCacheForTest();
+            Assertions.assertEquals(2, consume(cache, fs).size());
+            Assertions.assertEquals(20, cache.cachedDataSize("db", "t", LOCATION, List.of()));
+            Assertions.assertTrue(refreshes.isEmpty(), "statistics alone must not request a listing");
+            ConnectorScanContext trigger = new ConnectorScanContext();
+            try (HiveFileIterator files = cache.openDataFiles("db", "t", LOCATION, List.of(), fs, trigger)) {
+                files.next();
+                trigger.cancel();
+            }
+            Assertions.assertEquals(1, refreshes.size());
+            Future<?> refresh = worker.submit(refreshes.remove());
+            try {
+                Assertions.assertTrue(started.await(5, TimeUnit.SECONDS));
+                for (int i = 0; i < 20; i++) {
+                    // Simulate a small LIMIT repeatedly closing the cursor before EOF.
+                    try (HiveFileIterator files = open(cache, fs)) {
+                        Assertions.assertEquals(10, files.next().getLength());
+                    }
+                }
+                Assertions.assertEquals(2, consume(cache, fs).size());
+                Assertions.assertTrue(refreshes.isEmpty());
+                Assertions.assertEquals(2, lists.get(), "one cold LIST and one background LIST");
+            } finally {
+                release.countDown();
+            }
+            refresh.get(5, TimeUnit.SECONDS);
+            Assertions.assertEquals(3, cache.cachedFileCount("db", "t", LOCATION, List.of()));
+            Assertions.assertEquals(30, cache.cachedDataSize("db", "t", LOCATION, List.of()));
+            Assertions.assertEquals(0, cache.pendingBytes());
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    void aSlowColdCursorCannotOverwriteARefreshedListing() throws Exception {
+        Queue<Runnable> refreshes = new ConcurrentLinkedQueue<>();
+        AtomicInteger lists = new AtomicInteger();
+        FakeFileSystem fs = new FakeFileSystem().withIteratorFactory(location -> new RecordingFiles(
+                lists.incrementAndGet()));
+        try (HiveConnector connector = refreshingConnector(fs, refreshes::add)) {
+            HiveFileListingCache cache = connector.fileListingCacheForTest();
+            try (HiveFileIterator delayed = open(cache, fs)) {
+                delayed.next();
+                Assertions.assertEquals(2, consume(cache, fs).size());
+                Assertions.assertEquals(2, consume(cache, fs).size());
+                refreshes.remove().run();
+                Assertions.assertFalse(delayed.hasNext());
+            }
+            Assertions.assertEquals(3, cache.cachedFileCount("db", "t", LOCATION, List.of()));
+            Assertions.assertEquals(0, cache.pendingBytes());
+        }
+    }
+
+    @Test
+    void invalidationFencesQueuedAndRunningRefreshes() throws Exception {
+        Queue<Runnable> refreshes = new ConcurrentLinkedQueue<>();
+        AtomicInteger lists = new AtomicInteger();
+        FakeFileSystem fs = new FakeFileSystem().withIteratorFactory(location -> new RecordingFiles(
+                lists.incrementAndGet()));
+        try (HiveConnector connector = refreshingConnector(fs, refreshes::add)) {
+            HiveFileListingCache cache = connector.fileListingCacheForTest();
+            consume(cache, fs);
+            consume(cache, fs);
+            cache.invalidateTable("db", "t");
+            refreshes.remove().run();
+            Assertions.assertEquals(1, lists.get(), "an invalidated task must skip remote I/O");
+            consume(cache, fs);
+            consume(cache, fs);
+            fs.withIteratorFactory(location -> {
+                cache.invalidateTable("db", "t");
+                return new RecordingFiles(3);
+            });
+            refreshes.remove().run();
+            Assertions.assertEquals(-1, cache.cachedFileCount("db", "t", LOCATION, List.of()));
+            Assertions.assertEquals(-1, cache.cachedDataSize("db", "t", LOCATION, List.of()));
+            Assertions.assertEquals(0, cache.pendingBytes());
+        }
+    }
+
+    @Test
+    void failedRefreshKeepsTheOldListingAndRetriesAfterCloseFailure() throws Exception {
+        Queue<Runnable> refreshes = new ConcurrentLinkedQueue<>();
+        FakeFileSystem fs = new FakeFileSystem().withIteratorFactory(location -> new RecordingFiles(2));
+        try (HiveConnector connector = refreshingConnector(fs, refreshes::add)) {
+            HiveFileListingCache cache = connector.fileListingCacheForTest();
+            consume(cache, fs);
+            for (boolean failClose : new boolean[] {false, true}) {
+                RecordingFiles broken = new RecordingFiles(3);
+                broken.failClose = failClose;
+                broken.failAfter = failClose ? -1 : 1;
+                fs.withIteratorFactory(location -> broken);
+                Assertions.assertEquals(2, consume(cache, fs).size());
+                refreshes.remove().run();
+                Assertions.assertEquals(1, broken.closed.get());
+                Assertions.assertEquals(2, cache.cachedFileCount("db", "t", LOCATION, List.of()));
+                Assertions.assertEquals(0, cache.pendingBytes());
+            }
+            Assertions.assertEquals(2, connector.metaCacheEntryForTest("hive-file").metrics().getLoadFailureCount());
+            fs.withIteratorFactory(location -> new RecordingFiles(0));
+            consume(cache, fs);
+            refreshes.remove().run();
+            Assertions.assertEquals(0, cache.cachedFileCount("db", "t", LOCATION, List.of()));
+        }
+    }
+
+    @Test
+    void busyStagingBudgetDefersRefreshButOversizedListingRetiresTheOldVersion() throws Exception {
+        Queue<Runnable> refreshes = new ConcurrentLinkedQueue<>();
+        FakeFileSystem fs = new FakeFileSystem().withIteratorFactory(location -> new RecordingFiles(2));
+        try (HiveConnector connector = refreshingConnector(fs, refreshes::add,
+                HiveCatalogProperties.FILE_LISTING_CACHE_ENTRY_MAX_BYTES, "4096",
+                HiveCatalogProperties.FILE_LISTING_CACHE_PENDING_MAX_BYTES, "4096",
+                "meta.cache.hive.file_summary.ttl-second", "-1")) {
+            HiveFileListingCache cache = connector.fileListingCacheForTest();
+            consume(cache, fs);
+            try (HiveFileIterator other = cache.openDataFiles("db", "other", LOCATION, List.of(), fs,
+                    new ConnectorScanContext())) {
+                other.next();
+                long held = cache.pendingBytes();
+                Assertions.assertTrue(held > 0);
+                consume(cache, fs);
+                refreshes.remove().run();
+                Assertions.assertEquals(held, cache.pendingBytes());
+                Assertions.assertEquals(2, cache.cachedFileCount("db", "t", LOCATION, List.of()));
+            }
+            fs.withIteratorFactory(location -> new RecordingFiles(3));
+            consume(cache, fs);
+            refreshes.remove().run();
+            Assertions.assertEquals(3, cache.cachedFileCount("db", "t", LOCATION, List.of()));
+            RecordingFiles large = new RecordingFiles(1000);
+            fs.withIteratorFactory(location -> large);
+            consume(cache, fs);
+            refreshes.remove().run();
+            Assertions.assertTrue(large.read.get() > 0 && large.read.get() < 1000);
+            Assertions.assertEquals(1, large.closed.get());
+            Assertions.assertEquals(-1, cache.cachedFileCount("db", "t", LOCATION, List.of()));
+            Assertions.assertEquals(20, cache.cachedDataSize("db", "t", LOCATION, List.of()),
+                    "the background refresh must not overwrite a pinned summary");
+            Assertions.assertEquals(0, cache.pendingBytes());
+            fs.withIteratorFactory(location -> new RecordingFiles(1000));
+            Assertions.assertEquals(1000, consume(cache, fs).size(), "a cold scan still streams the whole directory");
+        }
+    }
+
+    @Test
+    void rejectedRefreshIsRetriedAndPinnedFilesNeverSubmit() throws Exception {
+        AtomicInteger submissions = new AtomicInteger();
+        Queue<Runnable> refreshes = new ConcurrentLinkedQueue<>();
+        Executor executor = task -> {
+            if (submissions.incrementAndGet() == 1) {
+                throw new RejectedExecutionException("full");
+            }
+            refreshes.add(task);
+        };
+        FakeFileSystem fs = new FakeFileSystem().withIteratorFactory(location -> new RecordingFiles(2));
+        try (HiveConnector connector = refreshingConnector(fs, executor);
+                HiveConnector pinned = refreshingConnector(fs, executor, "meta.cache.hive.file.ttl-second", "-1")) {
+            HiveFileListingCache cache = connector.fileListingCacheForTest();
+            consume(cache, fs);
+            consume(pinned.fileListingCacheForTest(), fs);
+            fs.withIteratorFactory(location -> new RecordingFiles(3));
+            Assertions.assertEquals(2, consume(cache, fs).size());
+            Assertions.assertEquals(2, consume(cache, fs).size());
+            Assertions.assertEquals(2, consume(pinned.fileListingCacheForTest(), fs).size());
+            Assertions.assertEquals(2, submissions.get());
+            refreshes.remove().run();
+            Assertions.assertEquals(3, cache.cachedFileCount("db", "t", LOCATION, List.of()));
+        }
+    }
+
+    private static HiveConnector refreshingConnector(FileSystem fs, Executor executor, String... overrides) {
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), executor);
+        try {
+            return new HiveConnector(HiveTestProperties.mapWith(overrides), new FakeConnectorContext() {
+                @Override
+                public FileSystem getFileSystem(ConnectorSession session) {
+                    Assertions.assertNull(session, "a refresh borrows the catalog filesystem");
+                    return fs;
+                }
+            });
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
     }
 
     private static HiveCatalogProperties properties(long entry, long pending) {

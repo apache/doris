@@ -84,7 +84,7 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
     private final Cache<K, VersionedValue<K, V>> data;
     private final ConcurrentMap<K, KeyNode<K, V>> keyNodes = new ConcurrentHashMap<>();
     private final ConcurrentMap<LoadAddress<K>, CompletableFuture<V>> inFlightLoads = new ConcurrentHashMap<>();
-    private final ConcurrentMap<K, VersionedValue<K, V>> refreshing = new ConcurrentHashMap<>();
+    private final ConcurrentMap<K, Registration> refreshing = new ConcurrentHashMap<>();
     private final StripedPhaseGate bulkInvalidationGate = new StripedPhaseGate();
     private final Map<K, BigInteger> exactInvalidations = new HashMap<>();
     private final NavigableMap<BigInteger, Integer> activeBulkStarts = new TreeMap<>();
@@ -375,7 +375,7 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
                                 throw new IllegalStateException(
                                         "Metadata cache publication callback was invoked twice");
                             }
-                            retained.set(commitLoaded(lease, key, loaded, beforePublication));
+                            retained.set(commitLoaded(lease, key, loaded, beforePublication, false));
                         });
                         if (!commitInvoked.get()) {
                             throw new IllegalStateException("Metadata cache publication callback was not invoked");
@@ -673,6 +673,28 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
         tryPruneKey(key, invalidated.node);
     }
 
+    MetaCache.PendingLoad<V> beginLoad(K key, ScopePath path) {
+        checkOpen();
+        PublicationLease<K, V> lease = acquirePublicationLease(key, path, true);
+        return new MetaCache.PendingLoad<V>() {
+            @Override
+            public boolean publish(V value) {
+                if (lease.released.get()) {
+                    throw new IllegalStateException("Load already closed");
+                }
+                if (!effectiveEnabled || !lease.isCurrent()) {
+                    return false;
+                }
+                return commitLoaded(lease, key, Objects.requireNonNull(value, "value"), NO_OP, true);
+            }
+
+            @Override
+            public void close() {
+                lease.close();
+            }
+        };
+    }
+
     public BulkLoadHandle beginBulkLoad(ScopePath parentScope) {
         Objects.requireNonNull(parentScope, "parentScope can not be null");
         checkOpen();
@@ -877,7 +899,8 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
         }
     }
 
-    private boolean commitLoaded(PublicationLease<K, V> lease, K key, V value, Runnable beforePublication) {
+    private boolean commitLoaded(PublicationLease<K, V> lease, K key, V value, Runnable beforePublication,
+            boolean fenceOtherLoads) {
         Runnable action = Objects.requireNonNull(beforePublication, "beforePublication can not be null");
         VersionedValue<K, V> prepared = prepareVersionedValue(lease, key, value);
         boolean retained = false;
@@ -886,6 +909,9 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
                 action.run();
                 if (prepared == null) {
                     return false;
+                }
+                if (fenceOtherLoads) {
+                    lease.keyNode.loadPublicationState.set(new Object());
                 }
                 install(prepared, lease);
                 return true;
@@ -1083,10 +1109,12 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
     }
 
     private void scheduleRefresh(K key, ScopePath path, Function<K, V> readerLoader, VersionedValue<K, V> current) {
+        // Retain only the registration while queued: an evicted directory may own megabytes of file metadata.
+        Registration registration = current.registration;
         // A value whose own TTL is "no expiration" is not refreshed either.
         if (refreshAfterWriteNanos == 0L || ticker.read() - current.writeTimeNanos < refreshAfterWriteNanos
                 || accessTtlSeconds != null && accessTtlSeconds.applyAsLong(current.value) < 0
-                || refreshing.putIfAbsent(key, current) != null) {
+                || refreshing.putIfAbsent(key, registration) != null) {
             return;
         }
         Function<K, V> loader = refreshLoader != null ? refreshLoader : readerLoader;
@@ -1094,11 +1122,11 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
             afterRefreshRegistration.run();
             checkOpen();
         } catch (RuntimeException | Error throwable) {
-            refreshing.remove(key, current);
+            refreshing.remove(key, registration);
             throw throwable;
         }
         if (deferRemovals(() -> data.getIfPresent(key)) != current || !current.isCurrent(registry, keyNodes)) {
-            refreshing.remove(key, current);
+            refreshing.remove(key, registration);
             return;
         }
         try {
@@ -1108,17 +1136,18 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
                         return;
                     }
                     try (PublicationLease<K, V> lease = acquirePublicationLease(key, path, true)) {
-                        if (deferRemovals(() -> data.getIfPresent(key)) != current
-                                || !current.isCurrent(registry, keyNodes)) {
+                        VersionedValue<K, V> expected = deferRemovals(() -> data.getIfPresent(key));
+                        if (expected == null || expected.registration != registration
+                                || !expected.isCurrent(registry, keyNodes)) {
                             return;
                         }
                         V refreshed = loadAndRecord(key, loader);
                         if (refreshed != null) {
                             boolean retained = false;
                             try {
-                                retained = replaceRefreshExpected(lease, key, current, refreshed);
+                                retained = replaceRefreshExpected(lease, key, expected, refreshed);
                             } finally {
-                                if (!retained && refreshed != current.value) {
+                                if (!retained && refreshed != expected.value) {
                                     notifyDiscarded(key, refreshed);
                                 }
                             }
@@ -1127,11 +1156,11 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
                 } catch (RuntimeException | Error throwable) {
                     LOG.warn("Scoped metadata cache refresh failed", throwable);
                 } finally {
-                    refreshing.remove(key, current);
+                    refreshing.remove(key, registration);
                 }
             });
         } catch (RejectedExecutionException exception) {
-            refreshing.remove(key, current);
+            refreshing.remove(key, registration);
         }
     }
 

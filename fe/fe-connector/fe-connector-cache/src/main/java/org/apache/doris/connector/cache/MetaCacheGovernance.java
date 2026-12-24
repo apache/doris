@@ -47,30 +47,42 @@ public final class MetaCacheGovernance {
      * keeps the policy it was built with, so FE installs it before any catalog builds its caches.
      */
     public static void configureAutoRefresh(Duration interval, Executor executor) {
+        configureAutoRefresh(interval, executor, executor);
+    }
+
+    /** Directory listings run on a bounded executor separate from small metadata refreshes. */
+    public static void configureAutoRefresh(Duration interval, Executor executor, Executor fileListingExecutor) {
         if (interval == null || interval.isZero() || interval.isNegative()) {
             autoRefresh = AutoRefresh.DISABLED;
             return;
         }
-        autoRefresh = new AutoRefresh(interval, Objects.requireNonNull(executor, "executor can not be null"));
+        autoRefresh = new AutoRefresh(interval, Objects.requireNonNull(executor, "executor"),
+                Objects.requireNonNull(fileListingExecutor, "fileListingExecutor"));
     }
 
-    static AutoRefresh autoRefresh() {
+    public static AutoRefresh autoRefresh() {
         return autoRefresh;
     }
 
-    /** The installed refresh interval and executor; both null when automatic refresh is off. */
-    static final class AutoRefresh {
-        static final AutoRefresh DISABLED = new AutoRefresh(null, null);
+    /** The installed interval and executors. All three are null when automatic refresh is off. */
+    public static final class AutoRefresh {
+        static final AutoRefresh DISABLED = new AutoRefresh(null, null, null);
 
         private final Duration interval;
         private final Executor executor;
+        private final Executor fileListingExecutor;
 
-        private AutoRefresh(Duration interval, Executor executor) {
+        private AutoRefresh(Duration interval, Executor executor, Executor fileListingExecutor) {
             this.interval = interval;
             this.executor = executor;
+            this.fileListingExecutor = fileListingExecutor;
         }
 
-        Duration interval() {
+        public Executor fileListingExecutor() {
+            return fileListingExecutor;
+        }
+
+        public Duration interval() {
             return interval;
         }
 

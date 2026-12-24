@@ -206,6 +206,43 @@ class MetaCacheAutoRefreshTest {
     }
 
     @Test
+    void pendingLoadsAreFencedByRefreshAndExactInvalidation() throws Exception {
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            MetaCache<String, String> cache = owner.create(definition(POSITIVE_TTL).build());
+            cache.put("k", "initial");
+            Thread.sleep(2);
+            try (MetaCache.PendingLoad<String> early = cache.beginLoad("k");
+                    MetaCache.PendingLoad<String> removed = cache.beginLoad("removed");
+                    MetaCache.PendingLoad<String> sibling = cache.beginLoad("sibling")) {
+                Assertions.assertEquals("initial", cache.getIfPresentAndRefresh("k"));
+                runRefreshes();
+                cache.invalidateKey("removed");
+                Assertions.assertFalse(early.publish("late"));
+                Assertions.assertFalse(removed.publish("invalidated"));
+                Assertions.assertTrue(sibling.publish("unrelated"));
+                Assertions.assertEquals("catalog-1", cache.getIfPresent("k"));
+                Assertions.assertNull(cache.getIfPresent("removed"));
+                Assertions.assertEquals("unrelated", cache.getIfPresent("sibling"));
+            }
+            Assertions.assertEquals(0, owner.metrics().getActiveLoadCount());
+        }
+    }
+
+    @Test
+    void aRejectedCandidateDoesNotFenceAnotherPendingLoad() {
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            MetaCache<String, String> cache = owner.create(definition(POSITIVE_TTL)
+                    .retainIf(value -> !value.equals("oversized")).build());
+            try (MetaCache.PendingLoad<String> first = cache.beginLoad("k");
+                    MetaCache.PendingLoad<String> second = cache.beginLoad("k")) {
+                Assertions.assertFalse(first.publish("oversized"));
+                Assertions.assertTrue(second.publish("complete"));
+                Assertions.assertEquals("complete", cache.getIfPresent("k"));
+            }
+        }
+    }
+
+    @Test
     void readerFilledCacheExpiresAtTheRefreshIntervalUnlessTtlIsNoExpiration() throws Exception {
         // MUTATION: not applying the interval as a maximum age -> the timed value survives -> red.
         try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {

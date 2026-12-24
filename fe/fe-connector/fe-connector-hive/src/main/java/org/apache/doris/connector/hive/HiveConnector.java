@@ -119,7 +119,7 @@ public class HiveConnector implements Connector {
         this.properties = props.getRaw();
         this.context = context;
         this.metaCache = CatalogMetaCache.managed(context.getCatalogId(), "hive", this.properties);
-        this.fileListingCache = new HiveFileListingCache(metaCache, props);
+        this.fileListingCache = new HiveFileListingCache(metaCache, props, context);
         // The derived view inherits the partition-name TTL when no view TTL is specified, so that disabling the names
         // cache (partition.cache.ttl-second=0) disables the view too. The view's TTL only limits how long the parsed
         // form is kept: a read serves it only for the cached names it was built from (HivePartitionView), which is

@@ -20,14 +20,19 @@ package org.apache.doris.connector.hive;
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
 import org.apache.doris.connector.cache.ConnectorTableKey;
 import org.apache.doris.connector.cache.MetaCacheGovernance;
+import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.filesystem.FileSystem;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -60,22 +65,45 @@ public class HiveConnectorPartitionViewCacheTest {
     }
 
     @Test
-    public void fileListingsFollowTheRefreshIntervalUnlessTtlIsNoExpiration() {
-        // A file listing expires at the refresh interval so the next scan lists again; -1 turns that off. (The
-        // partition view follows the cached partition names: HiveConnectorPartitionViewRefreshTest.) MUTATION:
-        // dropping the wiring -> red.
+    public void fileListingsFollowTheRefreshIntervalUnlessTtlIsNoExpiration() throws Exception {
+        // The listing refreshes on scan hits. The fallback size hint has a maximum age and never lists on its own.
         MetaCacheGovernance.configureAutoRefresh(Duration.ofMinutes(10), Runnable::run);
-        try {
-            HiveConnector connector = new HiveConnector(props(), new FakeConnectorContext());
+        Map<String, String> pinned = props();
+        pinned.put("meta.cache.hive.file.ttl-second", "-1");
+        try (HiveConnector connector = new HiveConnector(props(), new FakeConnectorContext());
+                HiveConnector noExpiry = new HiveConnector(pinned, new FakeConnectorContext())) {
             Assertions.assertTrue(connector.metaCacheEntryForTest("hive-file").isAutoRefresh());
             Assertions.assertTrue(connector.metaCacheEntryForTest("hive-file-summary").isAutoRefresh());
-            Map<String, String> pinned = props();
-            pinned.put("meta.cache.hive.file.ttl-second", "-1");
-            HiveConnector noExpiry = new HiveConnector(pinned, new FakeConnectorContext());
             Assertions.assertFalse(noExpiry.metaCacheEntryForTest("hive-file").isAutoRefresh());
         } finally {
             MetaCacheGovernance.configureAutoRefresh(null, null);
         }
+    }
+
+    @Test
+    public void fileRefreshUsesTheListingPoolAndSkipsRetiredCatalogs() throws Exception {
+        List<Runnable> jobs = new ArrayList<>();
+        AtomicInteger common = new AtomicInteger();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), task -> common.incrementAndGet(), jobs::add);
+        FakeFileSystem fs = new FakeFileSystem().withEntries(FakeFileSystem.file("s3://bucket/t/f", 1, 1));
+        AtomicInteger borrows = new AtomicInteger();
+        try (HiveConnector connector = new HiveConnector(props(), new FakeConnectorContext() {
+            @Override
+            public FileSystem getFileSystem(ConnectorSession session) {
+                borrows.incrementAndGet();
+                return fs;
+            }
+        })) {
+            HiveFileListingCache cache = connector.fileListingCacheForTest();
+            cache.listDataFiles("db", "t", "s3://bucket/t", fs);
+            cache.listDataFiles("db", "t", "s3://bucket/t", fs);
+            Assertions.assertEquals(1, jobs.size());
+            Assertions.assertEquals(0, common.get());
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
+        jobs.get(0).run();
+        Assertions.assertEquals(0, borrows.get(), "queued work must stop at catalog close");
     }
 
     @Test
