@@ -17,6 +17,8 @@
 
 package org.apache.doris.nereids.processor.post.materialize;
 
+import org.apache.doris.analysis.ColumnAccessPath;
+import org.apache.doris.analysis.ColumnAccessPathType;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
@@ -315,7 +317,10 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
                 Optional<Set<String>> earlyColumns = table.getTopnEarlyReadColumns(
                         MvccUtil.getSnapshotFromContext(table, scan.getTableSnapshot(), scan.getScanParams()));
                 if (earlyColumns.isPresent()) {
-                    collectEarlySlots(scan, earlyColumns.get(), requiredMaterializedSlots);
+                    // Iceberg uses the selected child IDs for its backend compatibility checks. The
+                    // deferred slot copy loses those paths, so keep the original scan slot for nested reads.
+                    collectEarlySlots(scan, earlyColumns.get(), table.usesFieldIdAccessPath(),
+                            requiredMaterializedSlots);
                 } else {
                     // A provider that only names keys during scan translation cannot yet prove a safe fetch.
                     requiredMaterializedSlots.addAll(scan.getOutput());
@@ -325,7 +330,7 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
             TableValuedFunctionIf function = ((PhysicalTVFRelation) plan).getFunction().getCatalogFunction();
             if (function instanceof ExternalFileTableValuedFunction) {
                 List<String> keys = ((ExternalFileTableValuedFunction) function).getPathPartitionKeys();
-                collectEarlySlots(plan, new HashSet<>(keys), requiredMaterializedSlots);
+                collectEarlySlots(plan, new HashSet<>(keys), false, requiredMaterializedSlots);
             }
         } else if (plan instanceof PhysicalCatalogRelation) {
             PhysicalCatalogRelation relation = (PhysicalCatalogRelation) plan;
@@ -358,14 +363,28 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         }
     }
 
-    private static void collectEarlySlots(Plan scan, Set<String> earlyColumns, Set<Slot> requiredMaterializedSlots) {
+    private static void collectEarlySlots(Plan scan, Set<String> earlyColumns, boolean keepNestedFields,
+            Set<Slot> requiredMaterializedSlots) {
         // Different splits can share a file and row ID but supply different partition values.
         for (Slot slot : scan.getOutput()) {
-            Optional<Column> column = ((SlotReference) slot).getOriginalColumn();
-            if (column.isPresent() && earlyColumns.contains(column.get().getName())) {
+            SlotReference reference = (SlotReference) slot;
+            Optional<Column> column = reference.getOriginalColumn();
+            if (column.isPresent() && earlyColumns.contains(column.get().getName())
+                    || keepNestedFields && hasNestedProjection(reference)) {
                 requiredMaterializedSlots.add(slot);
             }
         }
+    }
+
+    private static boolean hasNestedProjection(SlotReference slot) {
+        // A metadata path also ends in NULL or OFFSET. Neither suffix selects a child field.
+        for (ColumnAccessPath path : slot.getAllAccessPaths().orElse(ImmutableList.of())) {
+            int rootPathSize = path.getType() == ColumnAccessPathType.META ? 2 : 1;
+            if (path.getPath().size() > rootPathSize) {
+                return true;
+            }
+        }
+        return slot.hasSubColPath();
     }
 
     /**

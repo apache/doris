@@ -468,6 +468,24 @@ suite("test_iceberg_initial_defaults", "p0,external") {
 
             sql """switch ${mappedCatalog}"""
             sql """use ${namespace}"""
+            // The scan must know which child was selected when it checks initial defaults during upgrades.
+            // A separate scalar column can still be fetched after TopN.
+            for (String field : ["existing", "struct_default_int"]) {
+                String nested = "struct_element(struct_col, '${field}')"
+                explain {
+                    sql """SELECT /*+ SET_VAR(topn_lazy_materialization_threshold=10) */ ${nested}
+                           FROM ${tableName} ORDER BY id LIMIT 3"""
+                    contains("all access paths: [struct_col.${field}]")
+                    notContains("VMaterializeNode")
+                }
+                explain {
+                    sql """SELECT /*+ SET_VAR(topn_lazy_materialization_threshold=10) */ ${nested}, default_int
+                           FROM ${tableName} ORDER BY id LIMIT 3"""
+                    contains("all access paths: [struct_col.${field}]")
+                    contains("column_descs_lists[[`default_int` int NULL]]")
+                }
+            }
+
             "order_qt_${prefix}_top_level" """
                 SELECT ${topLevelProjection}
                 FROM ${tableName}
