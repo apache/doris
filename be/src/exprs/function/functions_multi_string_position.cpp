@@ -84,9 +84,8 @@ public:
         auto haystack_ptr = remove_nullable(haystack_column);
         auto needles_ptr = remove_nullable(needles_column);
 
-        const auto* col_haystack_vector = check_and_get_column<ColumnString>(&*haystack_ptr);
-        const ColumnConst* col_haystack_const =
-                check_and_get_column_const<ColumnString>(&*haystack_ptr);
+        const auto& [haystacks, haystack_is_const] = unpack_if_const(haystack_ptr);
+        const auto& strings = assert_cast<const ColumnString&>(*haystacks);
 
         const auto* col_needles_vector = check_and_get_column<ColumnArray>(needles_ptr.get());
         const ColumnConst* col_needles_const =
@@ -98,13 +97,6 @@ public:
                     needles_column->get_name());
         }
 
-        if (col_haystack_const && col_needles_vector) {
-            return Status::InvalidArgument(
-                    "function '{}' doesn't support search with non-constant needles "
-                    "in constant haystack",
-                    name);
-        }
-
         auto col_res = ColumnVector<Impl::ResultType>::create();
         auto col_offsets = ColumnArray::ColumnOffsets::create();
 
@@ -113,13 +105,11 @@ public:
 
         Status status;
         if (col_needles_const) {
-            status = Impl::vector_constant(
-                    col_haystack_vector->get_chars(), col_haystack_vector->get_offsets(),
-                    col_needles_const->get_value<TYPE_ARRAY>(), vec_res, offsets_res);
+            status = Impl::vector_constant(strings.get_chars(), strings.get_offsets(),
+                                           col_needles_const->get_value<TYPE_ARRAY>(), vec_res,
+                                           offsets_res);
         } else {
-            status = Impl::vector_vector(col_haystack_vector->get_chars(),
-                                         col_haystack_vector->get_offsets(),
-                                         col_needles_vector->get_data(),
+            status = Impl::vector_vector(strings, haystack_is_const, col_needles_vector->get_data(),
                                          col_needles_vector->get_offsets(), vec_res, offsets_res);
         }
 
@@ -231,33 +221,28 @@ public:
         return Status::OK();
     }
 
-    static Status vector_vector(const ColumnString::Chars& haystack_data,
-                                const ColumnString::Offsets& haystack_offsets,
+    static Status vector_vector(const ColumnString& haystacks, bool haystack_is_const,
                                 const IColumn& needles_data,
                                 const ColumnArray::Offsets64& needles_offsets,
                                 PaddedPODArray<Int32>& vec_res,
                                 PaddedPODArray<UInt64>& offsets_res) {
-        size_t prev_haystack_offset = 0;
         size_t prev_needles_offset = 0;
 
-        offsets_res.reserve(haystack_data.size());
+        offsets_res.reserve(needles_offsets.size());
         uint64_t offset_now = 0;
 
         auto& nested_column = assert_cast<const ColumnNullable&>(needles_data).get_nested_column();
         const ColumnString* needles_data_string = assert_cast<const ColumnString*>(&nested_column);
 
         std::vector<StringRef> needles_for_row;
-        // haystack first, row by row.
-        for (size_t haystack_index = 0; haystack_index < haystack_offsets.size();
-             ++haystack_index) {
-            // get haystack for this row.
-            const auto* haystack = &haystack_data[prev_haystack_offset];
-            const auto* haystack_end =
-                    haystack - prev_haystack_offset + haystack_offsets[haystack_index];
+        for (size_t row = 0; row < needles_offsets.size(); ++row) {
+            const auto str = haystacks.get_data_at(index_check_const(row, haystack_is_const));
+            const auto* haystack = str.data;
+            const auto* haystack_end = haystack + str.size;
 
             // build needles for this row.
-            needles_for_row.reserve(needles_offsets[haystack_index] - prev_needles_offset);
-            for (size_t j = prev_needles_offset; j < needles_offsets[haystack_index]; ++j) {
+            needles_for_row.reserve(needles_offsets[row] - prev_needles_offset);
+            for (size_t j = prev_needles_offset; j < needles_offsets[row]; ++j) {
                 needles_for_row.emplace_back(needles_data_string->get_data_at(j));
             }
             const size_t needles_row_size = needles_for_row.size();
@@ -293,8 +278,7 @@ public:
                         ans_now >= haystack_end ? 0 : (Int32)std::distance(haystack, ans_now) + 1;
             }
 
-            prev_haystack_offset = haystack_offsets[haystack_index];
-            prev_needles_offset = needles_offsets[haystack_index];
+            prev_needles_offset = needles_offsets[row];
             needles_for_row.clear();
         }
 
