@@ -86,6 +86,7 @@ public:
     std::string function_name() const;
     std::string debug_string() const override;
     double execute_cost() const override;
+    // An unresolved function is not blockable itself; children are still checked.
     bool is_blockable() const override {
         return (_function != nullptr && _function->is_blockable()) ||
                std::any_of(_children.begin(), _children.end(),
@@ -93,6 +94,7 @@ public:
     }
     bool is_deterministic() const override;
     bool is_safe_to_execute_on_selected_rows() const override;
+    // Constness is unknown until _function is resolved, so report non-constant.
     bool is_constant() const override {
         if (_function == nullptr || !_function->is_use_default_implementation_for_constants() ||
             // udf function with no argument, can't sure it's must return const column
