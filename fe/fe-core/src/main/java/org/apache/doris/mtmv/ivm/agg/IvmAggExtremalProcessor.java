@@ -331,7 +331,7 @@ abstract class IvmAggExtremalProcessor extends IvmAggFunctionProcessor {
                 new If(ctx.isPositive(newCount),
                         TypeCoercionUtils.castIfNotMatchType(extreme,
                                 target.getVisibleSlot().getDataType()),
-                        new NullLiteral(target.getVisibleSlot().getDataType())));
+                        ctx.emptyAggValue(target.getVisibleSlot())));
     }
 
     private static Expression guarded(Expression guard, Expression value, DataType type) {

@@ -14,6 +14,12 @@
 -- !after_group_delete_expr --
 1	11	aa_x	10
 
+-- !after_group_delete_variant --
+1	10
+
+-- !after_group_delete_struct --
+1	{"lo":10}
+
 -- !after_reinsert_max_int --
 2	77
 3	45
@@ -34,11 +40,23 @@
 2	78	reborn_x	77
 3	46	bb_x	45
 
+-- !after_reinsert_variant --
+2	77
+3	45
+
+-- !after_reinsert_struct --
+2	{"lo":77}
+3	{"lo":45}
+
 -- !empty_max_int --
 
 -- !empty_avg --
 
 -- !empty_expr --
+
+-- !empty_variant --
+
+-- !empty_struct --
 
 -- !empty_scalar_max --
 \N
