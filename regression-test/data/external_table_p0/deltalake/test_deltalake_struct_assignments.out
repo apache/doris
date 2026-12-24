@@ -19,7 +19,7 @@
 3	false	{"a":null,"b":null}	[{"a":21,"b":22},null]	{"x":{"a":21,"b":22}}
 9	true	\N	\N	\N
 
--- !dv_evolve --
+-- !dv_named --
 1
 
 -- !dv_latest --
@@ -65,7 +65,7 @@
 3	false	{"a":null,"b":null}	[{"a":21,"b":22},null]	{"x":{"a":21,"b":22}}
 9	true	\N	\N	\N
 
--- !cow_evolve --
+-- !cow_named --
 1
 
 -- !cow_latest --

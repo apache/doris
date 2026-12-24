@@ -36,6 +36,7 @@ import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeClauses;
@@ -49,6 +50,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.types.ConnectorComputeVariantType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.qe.ConnectContext;
 
@@ -312,5 +315,16 @@ public class ExternalRowLevelMergePlanBuilderTest {
         Assertions.assertEquals(ConnectorComputeVariantType.INSTANCE, insertedBranch.getDataType());
         Assertions.assertEquals(IntegerType.INSTANCE, insertedBranch.child(0).getDataType());
         Assertions.assertEquals(ConnectorComputeVariantType.INSTANCE, selection.child(2).child(1).getDataType());
+    }
+
+    @Test
+    void checkedAssignmentCastsStayInsideTheBranch() {
+        List<NamedExpression> output = ExternalRowLevelMergePlanBuilder.generateFinalProjections(
+                ImmutableList.of("operation", "locator", "id"),
+                ImmutableList.of(TinyIntType.INSTANCE, StringType.INSTANCE, IntegerType.INSTANCE),
+                ImmutableList.of(ImmutableList.of(new TinyIntLiteral((byte) 3), new UnboundSlot("locator"),
+                        new UnboundSlot("s", "id"))), new RowLevelAssignments(true, false));
+        Assertions.assertTrue(output.get(2).child(0).child(1) instanceof Cast);
+        Assertions.assertTrue(((Cast) output.get(2).child(0).child(1)).isStrict());
     }
 }

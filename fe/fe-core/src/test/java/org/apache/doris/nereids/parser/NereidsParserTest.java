@@ -1874,9 +1874,11 @@ public class NereidsParserTest extends ParserTestBase {
     }
 
     @Test
-    public void testEvolvingMergeAndStarActions() {
+    public void testMergeStarActions() {
         NereidsParser parser = new NereidsParser();
-        String prefix = "MERGE WITH SCHEMA EVOLUTION INTO target t USING evolution s ON t.id=s.id ";
+        String prefix = "MERGE INTO target t USING evolution s ON t.id=s.id ";
+        Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(
+                "MERGE WITH SCHEMA EVOLUTION INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET *"));
         Assertions.assertInstanceOf(MergeIntoCommand.class, parser.parseSingle(prefix
                 + "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT * "
                 + "WHEN NOT MATCHED BY SOURCE THEN DELETE"));

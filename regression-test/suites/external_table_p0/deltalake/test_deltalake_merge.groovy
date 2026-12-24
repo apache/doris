@@ -141,6 +141,11 @@ suite("test_deltalake_merge", "p0,external,deltalake,external_docker") {
     sql "drop table if exists insert_only"
     sql "create table insert_only (id int, n int, p string)"
     String insert = "when not matched then insert (id,n) values (s.id,s.n)"
+    test {
+        sql """merge into insert_only t using (select 1 id, 10 n) s on t.id=s.id
+                when not matched then insert *"""
+        exception "Unknown column"
+    }
     qt_empty_target """merge into insert_only t using (select 1 id,10 n) s on t.id=s.id ${insert}"""
     qt_insert_only """merge into insert_only t using
             (select 1 id,11 n union all select 1,12 union all select 2,20 union all select 2,21) s

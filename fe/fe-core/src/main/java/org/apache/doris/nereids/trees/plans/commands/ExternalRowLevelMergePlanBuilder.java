@@ -179,18 +179,19 @@ public class ExternalRowLevelMergePlanBuilder {
         return label;
     }
 
-    private List<Expression> buildPositionProjection(Expression rowIdExpr, MergeWriteSchema schema, byte operation) {
+    private List<Expression> buildPositionProjection(Expression rowIdExpr, List<Column> columns,
+            byte operation) {
         List<Expression> projection = new ArrayList<>();
         projection.add(new TinyIntLiteral(operation));
         projection.add(rowIdExpr);
-        for (Column column : schema.output()) {
+        for (Column column : columns) {
             if (!column.isVisible() && !column.isReservedPassthrough()) {
                 continue;
             }
             // A delete-only position sink consumes the locator. Keep its output layout without
             // pulling payload columns through the scan and join. ON and WHEN bind their own inputs.
             boolean omitPayload = (!writesDataFiles && !column.isReservedPassthrough())
-                    || operation == MergeOperation.MATCH_ONLY_OPERATION_NUMBER || schema.isNew(column);
+                    || operation == MergeOperation.MATCH_ONLY_OPERATION_NUMBER;
             projection.add(omitPayload
                     ? new NullLiteral(DataType.fromCatalogType(column.getType())) : targetSlot(column.getName()));
         }
@@ -198,9 +199,8 @@ public class ExternalRowLevelMergePlanBuilder {
     }
 
     private List<Expression> buildUpdateProjection(MergeMatchedClause clause, Expression rowIdExpr,
-            MergeWriteSchema schema, ConnectContext ctx, ExternalTable targetTable,
+            List<Column> columns, ConnectContext ctx, ExternalTable targetTable,
             Function<Expression, Expression> bind) {
-        List<Column> columns = schema.output();
         Map<String, Expression> colNameToExpression = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
         for (EqualTo equalTo : clause.getAssignments()) {
             List<String> nameParts = ((UnboundSlot) equalTo.left()).getNameParts();
@@ -227,16 +227,14 @@ public class ExternalRowLevelMergePlanBuilder {
                 throw new AnalysisException("The value specified for generated column '"
                         + column.getName() + "' in table '" + getTargetTable(ctx).getName() + "' is not allowed.");
             }
-            if (clause.isStar() && schema.hasSource(column)) {
-                projection.add(bind.apply(schema.sourceSlot(column)));
+            if (clause.isStar()) {
+                projection.add(bind.apply(new UnboundSlot(column.getName())));
             } else if (colNameToExpression.containsKey(column.getName())) {
                 Expression value = ConnectorWriteSchemaUtils.resolveExplicitDefault(
                         colNameToExpression.remove(column.getName()), column);
                 projection.add(bind.apply(ConnectorWriteSchemaUtils.resolveDefaultReferences(
                         value, columns, targetTable, ctx,
                         targetNameParts, targetAlias.orElse(null))));
-            } else if (schema.isNew(column)) {
-                projection.add(new NullLiteral(DataType.fromCatalogType(column.getType())));
             } else {
                 projection.add(targetSlot(column.getName()));
             }
@@ -249,9 +247,8 @@ public class ExternalRowLevelMergePlanBuilder {
     }
 
     private List<Expression> buildInsertProjection(MergeNotMatchedClause clause,
-            MergeWriteSchema schema, ConnectContext ctx, ExternalTable targetTable,
+            List<Column> columns, ConnectContext ctx, ExternalTable targetTable,
             DataType rowIdType, MergeClauseScope sourceScope) {
-        List<Column> columns = schema.output();
         Map<String, Expression> colNameToExpression = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
         if (!clause.getColNames().isEmpty()) {
             if (clause.getColNames().size() != clause.getRow().size()) {
@@ -294,7 +291,7 @@ public class ExternalRowLevelMergePlanBuilder {
             }
             Expression value = null;
             if (clause.isStar()) {
-                value = schema.hasSource(column) ? schema.sourceSlot(column) : null;
+                value = new UnboundSlot(column.getName());
             } else if (!clause.getColNames().isEmpty()) {
                 value = colNameToExpression.remove(column.getName());
             } else {
@@ -356,8 +353,7 @@ public class ExternalRowLevelMergePlanBuilder {
     }
 
     private LogicalPlan buildMergeProjectPlan(ConnectContext ctx, PluginDrivenExternalTable table,
-            MergeWriteSchema schema) {
-        List<Column> columns = schema.output();
+            List<Column> columns) {
 
         // A self-merge has two relations with the same table id. Only the target locator
         // distinguishes matched rows from right-outer inserts.
@@ -372,7 +368,7 @@ public class ExternalRowLevelMergePlanBuilder {
                 && !matchedClauses.get(0).getCasePredicate().isPresent();
         MergeClauseScope targetScope = new MergeClauseScope(ctx.getStatementContext(), true);
         MergeClauseScope sourceScope = new MergeClauseScope(ctx.getStatementContext(),
-                clauses.requiresSourceSchema() || table.supportsMergeNotMatchedBySource());
+                clauses.hasStar() || table.supportsMergeNotMatchedBySource());
         List<NamedExpression> hidden = new ArrayList<>();
         if (!Util.showHiddenColumns()) {
             hidden.add(rowIdExpr);
@@ -388,10 +384,10 @@ public class ExternalRowLevelMergePlanBuilder {
         List<List<Expression>> finalProjections = new ArrayList<>();
         for (MergeMatchedClause clause : matchedClauses) {
             if (clause.isDelete()) {
-                finalProjections.add(buildPositionProjection(rowIdExpr, schema, deleteOnce
+                finalProjections.add(buildPositionProjection(rowIdExpr, columns, deleteOnce
                         ? MergeOperation.DELETE_ONCE_OPERATION_NUMBER : MergeOperation.DELETE_OPERATION_NUMBER));
             } else {
-                finalProjections.add(buildUpdateProjection(clause, rowIdExpr, schema, ctx, table,
+                finalProjections.add(buildUpdateProjection(clause, rowIdExpr, columns, ctx, table,
                         clause.isStar() ? sourceScope::bind : Function.identity()));
             }
         }
@@ -400,15 +396,15 @@ public class ExternalRowLevelMergePlanBuilder {
                 RowLevelDmlRowIdUtils.getRowIdColumn(table).getType());
         for (MergeNotMatchedClause clause : notMatchedClauses) {
             finalProjections.add(buildInsertProjection(
-                    clause, schema, ctx, table, rowIdType, sourceScope));
+                    clause, columns, ctx, table, rowIdType, sourceScope));
         }
         for (MergeMatchedClause clause : notMatchedBySource) {
             finalProjections.add(clause.isDelete()
-                    ? buildPositionProjection(rowIdExpr, schema, MergeOperation.DELETE_OPERATION_NUMBER)
-                    : buildUpdateProjection(clause, rowIdExpr, schema, ctx, table, targetScope::bind));
+                    ? buildPositionProjection(rowIdExpr, columns, MergeOperation.DELETE_OPERATION_NUMBER)
+                    : buildUpdateProjection(clause, rowIdExpr, columns, ctx, table, targetScope::bind));
         }
         if (retainUnselectedMatches) {
-            finalProjections.add(buildPositionProjection(rowIdExpr, schema,
+            finalProjections.add(buildPositionProjection(rowIdExpr, columns,
                     MergeOperation.MATCH_ONLY_OPERATION_NUMBER));
         }
 
@@ -446,8 +442,8 @@ public class ExternalRowLevelMergePlanBuilder {
     // package-visible: the generic RowLevelDmlCommand shell delegates synthesis here.
     LogicalPlan buildMergePlan(ConnectContext ctx, ExternalTable target) {
         PluginDrivenExternalTable table = (PluginDrivenExternalTable) target;
-        MergeWriteSchema schema = MergeWriteSchema.resolve(ctx, table, source, cte, clauses);
-        LogicalPlan projectPlan = buildMergeProjectPlan(ctx, table, schema);
+        List<Column> columns = ConnectorWriteSchemaUtils.pinAndGet(ctx, table);
+        LogicalPlan projectPlan = buildMergeProjectPlan(ctx, table, columns);
         // Project synthesis pins both the request-scoped writer columns and their identity. Read the snapshot
         // afterwards so the sink fence cannot retain the older cached identity while carrying newer columns.
         PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema = table.getWriteSchemaSnapshot();
@@ -467,7 +463,7 @@ public class ExternalRowLevelMergePlanBuilder {
                 (ExternalDatabase) table.getDatabase(),
                 table,
                 writeSchema.getWriteMetadataIdentity(),
-                schema.output(),
+                columns,
                 outputExprs,
                 writesDataFiles,
                 true,

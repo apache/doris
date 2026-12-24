@@ -439,6 +439,10 @@ public class PluginDrivenExternalTable extends ExternalTable {
         return withRowLevelWriteProvider(ConnectorWritePlanProvider::requiresMergeMatchTracking);
     }
 
+    public boolean supportsMergeStar() {
+        return withRowLevelWriteProvider(ConnectorWritePlanProvider::supportsMergeStar);
+    }
+
     public boolean supportsMergeNotMatchedBySource() {
         return withRowLevelWriteProvider(ConnectorWritePlanProvider::supportsMergeNotMatchedBySource);
     }
@@ -1234,16 +1238,6 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * metadata here; an empty result tells the engine to keep using the cached table schema.
      */
     public Optional<List<Column>> resolveWriteColumns(Optional<String> branchName) {
-        return resolveWriteColumns(branchName, Optional.empty());
-    }
-
-    /** Bind the projection of a MERGE with named source columns. Never change the read schema. */
-    public Optional<List<Column>> resolveMergeColumns(List<ConnectorColumn> eligible) {
-        return resolveWriteColumns(Optional.empty(), Optional.of(eligible));
-    }
-
-    private Optional<List<Column>> resolveWriteColumns(Optional<String> branchName,
-            Optional<List<ConnectorColumn>> mergeSource) {
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
         if (connector == null) {
@@ -1261,19 +1255,14 @@ public class PluginDrivenExternalTable extends ExternalTable {
             return Optional.empty();
         }
         return read.execute(() -> withPluginContextClassLoader(provider, () -> {
-            Optional<List<ConnectorColumn>> connectorColumns = mergeSource.isPresent()
-                    ? provider.getEvolvedMergeColumns(session, handle.get(), mergeSource.get())
-                    : provider.getWriteColumns(session, handle.get(), branchName);
+            Optional<List<ConnectorColumn>> connectorColumns =
+                    provider.getWriteColumns(session, handle.get(), branchName);
             if (!connectorColumns.isPresent()) {
                 return Optional.empty();
             }
             String identity = provider.getWriteMetadataIdentity(session, handle.get());
             ConnectContext ctx = ConnectContext.get();
             if (identity != null && ctx != null && ctx.getStatementContext() != null) {
-                if (mergeSource.isPresent() && ctx.getStatementContext().getConnectorWriteMetadataIdentity(getId())
-                        .filter(previous -> !previous.equals(identity)).isPresent()) {
-                    throw new DorisConnectorException("MERGE target changed while resolving the source schema");
-                }
                 ctx.getStatementContext().setConnectorWriteMetadataIdentity(getId(), identity);
             }
             return connectorColumns.map(ConnectorColumnConverter::convertColumns);

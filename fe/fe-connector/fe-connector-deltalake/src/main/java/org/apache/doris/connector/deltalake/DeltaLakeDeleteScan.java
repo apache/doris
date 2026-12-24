@@ -27,7 +27,6 @@ import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.thrift.TDeltaLakeDeleteTargetFile;
 import org.apache.doris.thrift.TDeltaLakeFileDesc;
 
-import com.google.common.base.Suppliers;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.data.Row;
 
@@ -38,8 +37,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
-import java.util.function.Supplier;
 
 /** The scan of old positions for a row change is identified by its projected locator. */
 final class DeltaLakeDeleteScan {
@@ -72,11 +69,6 @@ final class DeltaLakeDeleteScan {
     private volatile boolean additionalRead;
     private Map<String, TDeltaLakeDeleteTargetFile> candidates;
     private int pendingScans;
-    private volatile EvolutionBinding evolutionBinding;
-
-    private record EvolutionBinding(List<ConnectorColumn> source,
-            Supplier<Optional<DeltaKernelCompat.MergeEvolution>> plan) {
-    }
 
     DeltaLakeDeleteScan(ConnectorSession session, DeltaLakeTableHandle target, Snapshot snapshot,
             WriteOperation operation) {
@@ -94,25 +86,6 @@ final class DeltaLakeDeleteScan {
 
     WriteOperation operation() {
         return operation;
-    }
-
-    // Retain only the statement's single proposal. Kernel may allocate random physical names,
-    // so duplicate analysis must reuse the same work, including a no-change result.
-    Optional<DeltaKernelCompat.MergeEvolution> bindEvolution(List<ConnectorColumn> source,
-            Supplier<Optional<DeltaKernelCompat.MergeEvolution>> prepare) {
-        synchronized (this) {
-            if (evolutionBinding == null) {
-                evolutionBinding = new EvolutionBinding(List.copyOf(source), Suppliers.memoize(prepare::get));
-            } else if (!evolutionBinding.source().equals(source)) {
-                throw new DorisConnectorException("Delta MERGE evolution source changed during planning");
-            }
-        }
-        return evolution();
-    }
-
-    Optional<DeltaKernelCompat.MergeEvolution> evolution() {
-        EvolutionBinding binding = evolutionBinding;
-        return binding == null ? Optional.empty() : binding.plan().get();
     }
 
     ConnectorColumn locatorColumn() {

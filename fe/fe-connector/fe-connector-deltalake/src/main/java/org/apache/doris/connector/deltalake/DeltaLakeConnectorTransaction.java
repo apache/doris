@@ -320,7 +320,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             if (reports != null) {
                 reports.validateComplete();
             }
-            if (!files.isEmpty() || staticOverwrite || hasSchemaChange() || rowChanges != null && !rowChanges.isEmpty()
+            if (!files.isEmpty() || staticOverwrite || rowChanges != null && !rowChanges.isEmpty()
                     || reports != null && !reports.changes().isEmpty()) {
                 runtime.execute(() -> {
                     publish();
@@ -345,10 +345,6 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         } finally {
             invalidateAndRelease();
         }
-    }
-
-    private boolean hasSchemaChange() {
-        return schema != null && schema.evolution() != null;
     }
 
     private void publish() throws IOException {
@@ -406,7 +402,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                     attempt = rebase(attempt, write.snapshot(), removals, fingerprint, retries);
                     continue;
                 }
-                if (removals != null && files.isEmpty() && removals.isEmpty() && !hasSchemaChange()) {
+                if (removals != null && files.isEmpty() && removals.isEmpty()) {
                     return;
                 }
                 result = write.commit(engine, schema, files.values(), removals,
@@ -597,11 +593,6 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     private boolean publish(long version) {
-        if (hasSchemaChange() && table != null) {
-            // Both normal and recovered commits reach this point only after proving ownership.
-            // Glue synchronizes its display schema from the latest snapshot using the registration version.
-            runtime.resolver.afterAlter(storage.engine(), table);
-        }
         if (!managed()) {
             return true;
         }

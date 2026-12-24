@@ -26,33 +26,17 @@ public final class MergeClauses {
     private final List<MergeMatchedClause> matched;
     private final List<MergeNotMatchedClause> notMatched;
     private final List<MergeMatchedClause> notMatchedBySource;
-    private final boolean schemaEvolution;
 
     public MergeClauses(List<MergeMatchedClause> matched, List<MergeNotMatchedClause> notMatched,
             List<MergeMatchedClause> notMatchedBySource) {
-        this(matched, notMatched, notMatchedBySource, false);
-    }
-
-    /** Keep the requested mode separate from whether this input actually changes the target. */
-    public MergeClauses(List<MergeMatchedClause> matched, List<MergeNotMatchedClause> notMatched,
-            List<MergeMatchedClause> notMatchedBySource, boolean schemaEvolution) {
         this.matched = ImmutableList.copyOf(matched);
         this.notMatched = ImmutableList.copyOf(notMatched);
         this.notMatchedBySource = ImmutableList.copyOf(notMatchedBySource);
-        this.schemaEvolution = schemaEvolution;
-    }
-
-    public boolean isSchemaEvolution() {
-        return schemaEvolution;
     }
 
     public boolean hasStar() {
         return matched.stream().anyMatch(MergeMatchedClause::isStar)
                 || notMatched.stream().anyMatch(MergeNotMatchedClause::isStar);
-    }
-
-    public boolean requiresSourceSchema() {
-        return schemaEvolution || hasStar();
     }
 
     public List<MergeMatchedClause> getMatched() {

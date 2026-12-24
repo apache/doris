@@ -1573,8 +1573,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 cte = Optional.ofNullable(withCte(source, ctx.cteContext));
             }
             return withExplain(new MergeIntoCommand(targetNameParts, targetAlias, cte,
-                    source, onClause, new MergeClauses(matchedClauses, notMatchedClauses, bySource,
-                            ctx.EVOLUTION() != null)),
+                    source, onClause, new MergeClauses(matchedClauses, notMatchedClauses, bySource)),
                     ctx.explainContext);
         });
     }

@@ -17,7 +17,6 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
-import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
@@ -34,7 +33,6 @@ import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.insert.BaseExternalTableInsertExecutor;
-import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
@@ -51,7 +49,6 @@ import com.google.common.base.Throwables;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicReference;
@@ -96,16 +93,11 @@ public class RowLevelDmlCommand {
         // does, before obtaining a connector write handle or trying a metadata-only operation.
         requirePrivilege(ctx, table, PrivPredicate.LOAD, "LOAD");
         transform.checkMode(table, op);
-        List<Column> original = pinWriteSchema(ctx, table);
+        pinWriteSchema(ctx, table);
         long previousTargetTableId = ctx.getSyntheticWriteColTargetTableId();
         ctx.setSyntheticWriteColTargetTableId(table.getId());
         try {
             LogicalPlan plan = transform.synthesize(ctx, args, op);
-            boolean changesSchema = op == RowLevelDmlOp.MERGE && args.getMergeClauses().isSchemaEvolution()
-                    && MergeWriteSchema.changesTable(original, ((LogicalExternalRowLevelMergeSink<?>) plan).getCols());
-            if (changesSchema) {
-                requirePrivilege(ctx, table, PrivPredicate.ALTER, "ALTER");
-            }
             Callable<Void> execute = () -> {
                 LogicalPlanAdapter logicalPlanAdapter = new LogicalPlanAdapter(plan, ctx.getStatementContext());
                 NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
@@ -150,8 +142,7 @@ public class RowLevelDmlCommand {
                 BaseExternalTableInsertExecutor insertExecutor =
                         transform.newExecutor(ctx, table, label, planner, emptyInsert, op);
 
-                // The executor can skip BE dispatch while still committing a metadata-only MERGE.
-                if (insertExecutor.isEmptyInsert() && !changesSchema) {
+                if (insertExecutor.isEmptyInsert()) {
                     return null;
                 }
 
@@ -199,12 +190,11 @@ public class RowLevelDmlCommand {
      * Pin the target's writer schema for the statement. A DELETE needs it for its delete sink but writes no row
      * values, so its target is also marked: DEFAULT(column) there gets no write-only default from the schema.
      */
-    private List<Column> pinWriteSchema(ConnectContext ctx, TableIf table) {
-        List<Column> schema = ConnectorWriteSchemaUtils.pinAndGet(ctx, (ExternalTable) table);
+    private void pinWriteSchema(ConnectContext ctx, TableIf table) {
+        ConnectorWriteSchemaUtils.pinAndGet(ctx, (ExternalTable) table);
         if (op == RowLevelDmlOp.DELETE) {
             ctx.getStatementContext().addConnectorDeleteTarget(table.getId());
         }
-        return schema;
     }
 
     /**

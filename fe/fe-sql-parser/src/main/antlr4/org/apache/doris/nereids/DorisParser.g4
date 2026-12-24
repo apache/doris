@@ -400,7 +400,7 @@ dmlStatementBody[ExplainContext explainContext, CteContext cteContext]
         (USING relations)?
         whereClause?
         organization=queryOrganization?                                #delete
-    | MERGE (WITH SCHEMA EVOLUTION)? INTO targetTable=multipartIdentifier
+    | MERGE INTO targetTable=multipartIdentifier
         (AS? identifier)? USING srcRelation=relationPrimary
         ON expression
         (mergeMatchedClause | mergeNotMatchedClause)+                   #mergeInto
@@ -2445,7 +2445,6 @@ nonReserved
     | ESCAPE
     | EVENTS
     | EVERY
-    | EVOLUTION
     | EXCLUDE
     | EXPIRED
     | EXTERNAL

@@ -32,7 +32,8 @@ package org.apache.doris.connector.spi.write;
  * {@code "day"}); {@code transformParam} is its parsed bracket argument ({@code 16} for {@code bucket[16]},
  * {@code null} when absent); {@code sourceColumnName} is the base column name the field is derived from
  * (resolved from {@code sourceId} against the schema); {@code fieldName} is the partition field's own name
- * (e.g. {@code "id_bucket"}); {@code sourceId} is the iceberg source field id.</p>
+ * (e.g. {@code "id_bucket"}); {@code sourceId} is the source field id, or -1 for a top-level
+ * identity column bound by name.</p>
  */
 public final class ConnectorWritePartitionField {
 
@@ -71,7 +72,7 @@ public final class ConnectorWritePartitionField {
         return fieldName;
     }
 
-    /** The iceberg source field id of the base column. */
+    /** The source field id, or -1 for a top-level identity column bound by name. */
     public int getSourceId() {
         return sourceId;
     }

@@ -262,16 +262,9 @@ public interface ConnectorWritePlanProvider {
         return false;
     }
 
-    /**
-     * Bind a MERGE that needs the source schema against the statement's pinned target. The source
-     * columns describe same-name assignments eligible for explicit evolution, in source order.
-     * A plain star action supplies an empty list and must leave the schema unchanged. Return the
-     * complete output schema in write order and retain any changes for the same data transaction.
-     * Planning, including EXPLAIN, must not publish metadata. An empty result means unsupported.
-     */
-    default Optional<List<ConnectorColumn>> getEvolvedMergeColumns(ConnectorSession session,
-            ConnectorTableHandle tableHandle, List<ConnectorColumn> sourceColumns) {
-        return Optional.empty();
+    /** Bind UPDATE SET * and INSERT * by name against the existing target columns. */
+    default boolean supportsMergeStar() {
+        return false;
     }
 
     /**

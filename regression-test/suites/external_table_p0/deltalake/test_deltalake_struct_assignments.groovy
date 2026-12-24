@@ -29,12 +29,12 @@ suite("test_deltalake_struct_assignments", "p0,external,deltalake,external_docke
             String target = "delta.`${path}`"
             sql "drop table if exists ${table}"
             reference("""create table ${target} (id int, obj struct<a:int,b:int>,
-                    items array<struct<a:int,b:int>>, labels map<string,struct<a:int,b:int>>) using delta
+                    items array<struct<a:int,b:int>>, labels map<string,struct<a:int,b:int>>, memo string) using delta
                     tblproperties ('delta.enableDeletionVectors'='${mode == "dv"}',
                         'delta.columnMapping.mode'='${mode == "dv" ? "id" : "name"}',
                         'delta.enableChangeDataFeed'='true','delta.enableRowTracking'='true')""")
             reference("""insert into ${target} values
-                    (1,named_struct('a',1,'b',2),null,null),(2,null,null,null),(9,null,null,null)""")
+                    (1,named_struct('a',1,'b',2),null,null,null),(2,null,null,null,null),(9,null,null,null,null)""")
             sql "refresh catalog delta_structs"
             test {
                 sql "update ${table} set obj=named_struct('c',77,'a',66) where id=1"
@@ -71,18 +71,19 @@ suite("test_deltalake_struct_assignments", "p0,external,deltalake,external_docke
             quickTest("${mode}_star", """merge into ${table} t using
                     (select cast(number+1 as int) id,
                         case when number=1 then null when number=2 then ${absent} else ${child} end obj,
-                        if(number=1,null,array(${child},null)) items, map('x',${child}) labels
+                        if(number=1,null,array(${child},null)) items, map('x',${child}) labels,cast(null as string) memo
                      from numbers('number'='3')) s on t.id=s.id
                     when matched then update set * when not matched then insert *""")
             quickTest("${mode}_aligned", "select ${projection} from ${table} order by id")
-            quickTest("${mode}_evolve", """merge with schema evolution into ${table} t using
+            quickTest("${mode}_named", """merge into ${table} t using
                     (select 1 id, ${pair} obj, 'new' memo) s on t.id=s.id
                     when matched then update set obj=s.obj, memo=s.memo""")
             quickTest("${mode}_latest", "select ${projection},memo from ${table} order by id")
             def source = reference("select id,_metadata.row_id from ${target} version as of 1 order by id")
             def present = reference("select id,_metadata.row_id from ${target} order by id")
             assertEquals(source, present.findAll { it[0] != 3 })
-            def meta = actions(table, 4).find { it.metaData }.metaData
+            assertFalse(actions(table, 4).any { it.metaData })
+            def meta = actions(table, 0).find { it.metaData }.metaData
             def fields = new groovy.json.JsonSlurper().parseText(meta.schemaString).fields
             assertEquals(["a","b"], fields.find { it.name == "obj" }.type.fields*.name)
 

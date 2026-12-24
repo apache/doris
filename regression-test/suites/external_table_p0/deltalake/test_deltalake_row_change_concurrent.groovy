@@ -36,7 +36,7 @@ suite("test_deltalake_row_change_concurrent", "p0,external,deltalake,external_do
         sql "drop table if exists ${name}"
         sql """create table ${name} (id int,n int,p string) partition by list(p) ()
                 properties ('delta.enableDeletionVectors'='${scenario.value}','delta.enableChangeDataFeed'='true',
-                            'delta.enableRowTracking'='true','delta.enableTypeWidening'='${name == "mr_schema"}')"""
+                            'delta.enableRowTracking'='true')"""
         sql "insert into ${name} values (1,10,'a'),(2,20,'a'),(3,30,'a'),(4,40,'b')"
     }
     support.withInventory { inventory ->
@@ -74,10 +74,6 @@ suite("test_deltalake_row_change_concurrent", "p0,external,deltalake,external_do
                         } else if (name == "mr_sync") {
                             statement = """${merge} when not matched by source and id=2 then update set n=-n
                                     when not matched by source and id=3 then delete"""
-                        } else if (name == "mr_schema") {
-                            statement = """merge with schema evolution into ${target} t using
-                                    (select 1 id, 'lost' own_col,cast(9000000000 as bigint) n) s
-                                    on s.id=t.id when matched then update set *"""
                         }
                     }
                     String error = update ? "UPDATE conflicts with version" : "MERGE conflicts with target version"

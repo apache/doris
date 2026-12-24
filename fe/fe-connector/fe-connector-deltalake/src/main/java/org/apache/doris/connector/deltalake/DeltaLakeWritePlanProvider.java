@@ -28,6 +28,8 @@ import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorSinkPlan;
+import org.apache.doris.connector.spi.write.ConnectorWritePartitionField;
+import org.apache.doris.connector.spi.write.ConnectorWritePartitionSpec;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
@@ -88,6 +90,11 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     @Override
+    public boolean supportsMergeStar() {
+        return true;
+    }
+
+    @Override
     public boolean supportsMergeNotMatchedBySource() {
         return true;
     }
@@ -106,6 +113,23 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     public boolean requiresRowLevelWriteDistribution() {
         // Every original file must have exactly one writer assembling its vector or replacement.
         return true;
+    }
+
+    @Override
+    public ConnectorWritePartitionSpec getWritePartitioning(ConnectorSession session, ConnectorTableHandle handle) {
+        var table = (DeltaLakeTableHandle) handle;
+        Snapshot snapshot = DeltaLakeStatementScope.dataSnapshot(session, table, runtime,
+                () -> runtime.execute(() -> table.snapshot(runtime)));
+        if (snapshot.getPartitionColumnNames().isEmpty()) {
+            return null;
+        }
+        // Delta partitions are top-level identity columns. Bind by logical name, including
+        // on mapped tables. Delta has no partition spec ID or Iceberg source field IDs.
+        var fields = DeltaLakePartitionValues.fields(snapshot).stream()
+                .map(field -> new ConnectorWritePartitionField("identity", null,
+                        field.getName(), field.getName(), -1))
+                .toList();
+        return new ConnectorWritePartitionSpec(0, fields);
     }
 
     @Override
@@ -206,26 +230,11 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         DeltaKernelCompat.validateAppend(snapshot, runtime.properties.getCatalogType());
         var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
         if (scan != null && scan.operation() == WriteOperation.MERGE && scan.owns(session, table)) {
-            return Optional.of(DeltaLakeSchemaBuilder.mergeColumns(snapshot.getSchema()));
+            return Optional.of(DeltaLakeSchemaBuilder.writeColumns(snapshot).stream()
+                    .map(column -> column.isNullable() ? column.withDefaultValueSql("NULL") : column)
+                    .toList());
         }
         return Optional.of(DeltaLakeSchemaBuilder.writeColumns(snapshot));
-    }
-
-    @Override
-    public Optional<List<ConnectorColumn>> getEvolvedMergeColumns(ConnectorSession session,
-            ConnectorTableHandle handle, List<ConnectorColumn> sourceColumns) {
-        var table = (DeltaLakeTableHandle) handle;
-        var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
-        if (scan == null || scan.operation() != WriteOperation.MERGE) {
-            throw new DorisConnectorException("Missing Delta MERGE target for schema evolution");
-        }
-        Snapshot base = pinnedSnapshot(session, table, runtime, cache);
-        scan.verify(session, table, base.getVersion());
-        var evolution = scan.bindEvolution(sourceColumns, () -> runtime.execute(() ->
-                DeltaKernelCompat.planMergeEvolution(runtime.engine(table.reference()), base,
-                        runtime.properties.getCatalogType(), sourceColumns)));
-        return Optional.of(DeltaLakeSchemaBuilder.mergeColumns(evolution.map(DeltaKernelCompat.MergeEvolution::schema)
-                .orElseGet(base::getSchema)));
     }
 
     @Override
@@ -295,7 +304,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
 
         TDeltaLakeTableSink sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable());
-        DeltaLakeWriteSchema binding = configureFiles(base, sink, null);
+        DeltaLakeWriteSchema binding = configureFiles(base, sink);
         staticPartitions(handle, base, sink);
         DeltaLakeOverwrite scope = overwrite ? DeltaLakeOverwrite.from(session, base, sink) : null;
         String location = base.getPath();
@@ -309,9 +318,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
     }
 
-    private static DeltaLakeWriteSchema configureFiles(Snapshot base, TDeltaLakeTableSink sink,
-            DeltaKernelCompat.MergeEvolution evolution) {
-        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base, evolution);
+    private static DeltaLakeWriteSchema configureFiles(Snapshot base, TDeltaLakeTableSink sink) {
+        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base);
         binding.configure(sink);
         sink.setEnableVariantShredding(base.getTableProperties().entrySet().stream()
                 .anyMatch(entry -> "delta.enableVariantShredding".equalsIgnoreCase(entry.getKey())
@@ -374,11 +382,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                     }
                 }
             }
-            var evolution = scan.evolution().orElse(null);
-            if (evolution != null) {
-                DeltaLakeMergeSchema.verifyOutput(evolution.schema(), handle.getBoundTargetColumns());
-            }
-            rewrite = configureFiles(base, sink, evolution);
+            rewrite = configureFiles(base, sink);
             // Leave the append schema unset so an append writer rejects the row locator.
             sink.setCowWriteSchema(sink.getWriteSchema());
             sink.unsetWriteSchema();
@@ -386,8 +390,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             if (DeltaKernelCompat.hasColumnMapping(base)) {
                 params.setCurrentSchemaId(DeltaLakeSchemaBuilder.TABLE_SCHEMA_ID);
                 params.setHistorySchemaInfo(List.of(
-                        DeltaLakeSchemaBuilder.mappingSchema(rewrite.logicalSchema(), false),
-                        DeltaLakeSchemaBuilder.mappingSchema(rewrite.logicalSchema(), true)));
+                        DeltaLakeSchemaBuilder.mappingSchema(base.getSchema(), false),
+                        DeltaLakeSchemaBuilder.mappingSchema(base.getSchema(), true)));
             }
             sink.setCowScanParams(params).setChangeDataFeedEnabled(cdf);
         }

@@ -18,7 +18,7 @@
 4	40	b	update_preimage	3
 5	50	\N	insert	3
 
--- !evolution_uc_managed --
+-- !cow_uc_managed --
 3
 
 -- !consumed_uc_managed --
@@ -81,7 +81,7 @@
 4	40	b	update_preimage	3
 5	50	\N	insert	3
 
--- !evolution_uc_external --
+-- !cow_uc_external --
 3
 
 -- !consumed_uc_external --
@@ -144,7 +144,7 @@
 4	40	b	update_preimage	3
 5	50	\N	insert	3
 
--- !evolution_glue_rows --
+-- !cow_glue_rows --
 3
 
 -- !consumed_glue_rows --
@@ -187,31 +187,3 @@
 6	600	\N	extra
 7	700	a	old-vector
 8	80	a	\N
-
--- !glue_rejected --
-1
-
--- !glue_committed --
-1	12
-3	\N
-4	\N
-5	\N
-6	\N
-7	\N
-8	\N
-
--- !glue_sync --
-1
-
--- !glue_resynced --
-1	20	moved	\N	12	\N
-3	31	new	\N	\N	\N
-4	-40	b	\N	\N	\N
-5	4000000001	\N	evolved	\N	\N
-6	600	\N	extra	\N	\N
-7	700	a	old-vector	\N	\N
-8	80	a	\N	\N	synced
-
--- !glue_head --
-8
-

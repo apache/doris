@@ -18,7 +18,6 @@
 package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.cache.JvmSizeUtils;
-import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.WriteOperation;
@@ -92,7 +91,6 @@ import io.delta.kernel.internal.rowtracking.MaterializedRowTrackingColumn;
 import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.tablefeatures.TableFeature;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
-import io.delta.kernel.internal.types.TypeWideningChecker;
 import io.delta.kernel.internal.util.ColumnMapping;
 import io.delta.kernel.internal.util.ColumnMapping.ColumnMappingMode;
 import io.delta.kernel.internal.util.FileNames;
@@ -254,105 +252,14 @@ final class DeltaKernelCompat {
             if (ColumnMapping.getColumnMappingMode(snapshot.getTableProperties()) == ColumnMappingMode.NONE) {
                 return updateUnmappedSchema((SnapshotImpl) snapshot, updated);
             }
-            StructType mapped = mapNewFields(snapshot, updated);
+            // Kernel otherwise uses the logical name as the physical name for additions to an existing table.
+            // After a rename or drop that name can still identify a different column in older Parquet files.
+            Metadata proposed = snapshot.getMetadata().withNewSchema(updated);
+            StructType mapped = ColumnMapping.updateColumnMappingMetadataIfNeeded(proposed, true)
+                    .orElse(proposed).getSchema();
             return (TransactionImpl) snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
                     .withUpdatedSchema(mapped).withMaxRetries(0).build(target.engine());
         });
-    }
-
-    private static StructType mapNewFields(Snapshot snapshot, StructType updated) {
-        // Kernel otherwise uses the logical name as the physical name for additions to an existing table.
-        // After a rename or drop that name can still identify a different column in older Parquet files.
-        Metadata proposed = snapshot.getMetadata().withNewSchema(updated);
-        return ColumnMapping.updateColumnMappingMetadataIfNeeded(proposed, true).orElse(proposed).getSchema();
-    }
-
-    static boolean canWiden(Snapshot snapshot, DataType from, DataType to) {
-        if (!TableConfig.TYPE_WIDENING_ENABLED.fromMetadata(snapshot.getMetadata())) {
-            return false;
-        }
-        // The preview feature needs versioned type changes which Kernel 4.4.1 does not generate.
-        if (!snapshot.getProtocol().supportsFeature(TableFeatures.TYPE_WIDENING_RW_FEATURE)
-                || !TypeWideningChecker.isWideningSupported(from, to)) {
-            throw new DorisConnectorException("Delta MERGE requires a supported typeWidening transition: "
-                    + from + " -> " + to);
-        }
-        return true;
-    }
-
-    /** The single allocation of column IDs and physical names shared by the writer and publisher. */
-    static final class MergeEvolution {
-        private final long version;
-        private final String fingerprint;
-        private final StructType requested;
-        private final StructType schema;
-        private final String schemaString;
-        private final String maxColumnId;
-
-        private MergeEvolution(Snapshot base, StructType requested, Metadata metadata) {
-            this.version = base.getVersion();
-            this.fingerprint = writeFingerprint(base);
-            this.requested = requested;
-            this.schema = metadata.getSchema();
-            this.schemaString = metadata.getSchemaString();
-            this.maxColumnId = metadata.getConfiguration().get("delta.columnMapping.maxColumnId");
-        }
-
-        StructType schema() {
-            return schema;
-        }
-
-        String schemaString() {
-            return schemaString;
-        }
-
-        boolean matchesMetadata(String actualSchema, Map<String, String> configuration) {
-            return schemaString.equals(actualSchema) && java.util.Objects.equals(maxColumnId,
-                    configuration.get("delta.columnMapping.maxColumnId"));
-        }
-
-        Transaction transaction(Engine engine, Snapshot snapshot) {
-            if (snapshot.getVersion() != version || !fingerprint.equals(writeFingerprint(snapshot))) {
-                throw new DorisConnectorException("Delta MERGE evolution target changed after binding");
-            }
-            // The committing snapshot wraps the real committer with the receipt and CDF handlers.
-            // Rebuild against that snapshot without allocating a second set of physical names.
-            TransactionImpl transaction = evolvingTransaction(engine, snapshot, requested);
-            Metadata actual = preparedMetadata(transaction, null);
-            if (!schema.equals(actual.getSchema())
-                    || !matchesMetadata(actual.getSchemaString(), actual.getConfiguration())) {
-                throw new DorisConnectorException("Delta MERGE writer schema differs from commit metadata");
-            }
-            return transaction;
-        }
-    }
-
-    static Optional<MergeEvolution> planMergeEvolution(Engine engine, Snapshot snapshot,
-            DeltaLakeCatalogType catalog, List<ConnectorColumn> inputs) {
-        validateRowChange(snapshot, catalog, WriteOperation.MERGE);
-        StructType proposed = DeltaLakeMergeSchema.propose(snapshot, inputs);
-        if (proposed.equals(snapshot.getSchema())) {
-            return Optional.empty();
-        }
-        StructType requested = DeltaLakeSchemaBuilder.hasColumnMapping(snapshot)
-                ? mapNewFields(snapshot, proposed) : proposed;
-        TransactionImpl preview = evolvingTransaction(engine, snapshot, requested);
-        Metadata effective = preparedMetadata(preview, null);
-        validateDdl(snapshot.getPath(), preview.getProtocol(), effective, catalog);
-        return Optional.of(new MergeEvolution(snapshot, requested, effective));
-    }
-
-    private static TransactionImpl evolvingTransaction(Engine engine, Snapshot snapshot, StructType requested) {
-        // The unmapped request is produced exclusively by DeltaLakeMergeSchema: all original
-        // positions, names and nullability are preserved, with checked widening or nullable additions.
-        TransactionImpl transaction = DeltaLakeSchemaBuilder.hasColumnMapping(snapshot)
-                ? (TransactionImpl) snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE)
-                        .withUpdatedSchema(requested).withMaxRetries(0).build(engine)
-                : unmappedTransaction((SnapshotImpl) snapshot, requested, Operation.WRITE);
-        if (!transaction.getProtocol().equals(snapshot.getProtocol())) {
-            throw new DorisConnectorException("Delta MERGE requires enabling new table features before evolution");
-        }
-        return transaction;
     }
 
     static void updateProperties(Engine engine, String path, String id, Map<String, String> properties) {
@@ -479,11 +386,6 @@ final class DeltaKernelCompat {
         // Kernel's withUpdatedSchema requires field IDs. On an unmapped table we only allow insertion of
         // nullable fields or a top-level comment edit, which can be validated by exact logical identity.
         validateUnmappedChange(snapshot.getSchema(), updated);
-        return unmappedTransaction(snapshot, updated, Operation.MANUAL_UPDATE);
-    }
-
-    private static TransactionImpl unmappedTransaction(SnapshotImpl snapshot, StructType updated,
-            Operation operation) {
         Metadata metadata = snapshot.getMetadata().withNewSchema(updated);
         // Kernel matches whole flattened paths using dots that cannot span multiple line breaks.
         new SchemaIterable(updated).stream().map(element -> element.getField().getName())
@@ -497,7 +399,7 @@ final class DeltaKernelCompat {
         TableFeatures.validateKernelCanWriteToTable(upgrade.orElse(snapshot.getProtocol()), metadata,
                 snapshot.getPath());
         return new TransactionImpl(false, snapshot.getDataPath(), Optional.of(snapshot), ENGINE_INFO,
-                operation, upgrade, Optional.of(metadata), snapshot.getCommitter(), Optional.empty(),
+                Operation.MANUAL_UPDATE, upgrade, Optional.of(metadata), snapshot.getCommitter(), Optional.empty(),
                 Optional.empty(), Optional.of(0), 0, System::currentTimeMillis);
     }
 
@@ -1005,21 +907,14 @@ final class DeltaKernelCompat {
         private final Set<URI> outputs = new HashSet<>();
         final String tablePath;
         final WriteOperation operation;
-        final MergeEvolution evolution;
         private final long readVersion;
         private final boolean trackRows;
         private Map<String, String> metrics;
         private long rows;
 
         RowChanges(Snapshot base, BooleanSupplier cancelled, WriteOperation operation) {
-            this(base, cancelled, operation, null);
-        }
-
-        private RowChanges(Snapshot base, BooleanSupplier cancelled, WriteOperation operation,
-                MergeEvolution evolution) {
             this.cancelled = cancelled;
             this.operation = operation;
-            this.evolution = evolution;
             tablePath = base.getPath();
             readVersion = base.getVersion();
             trackRows = rowTrackingEnabled(base);
@@ -1178,15 +1073,10 @@ final class DeltaKernelCompat {
     static RowChanges rowChanges(Engine engine, Snapshot base, DeltaLakeRowChangeReports reports,
             Map<String, TDeltaLakeCommitData> files, Map<String, TDeltaLakeCommitData> changeFiles,
             Function<String, String> normalize, BooleanSupplier cancelled) throws IOException {
-        var result = new RowChanges(base, cancelled, reports.operation(),
-                reports.writeSchema() == null ? null : reports.writeSchema().evolution());
+        var result = new RowChanges(base, cancelled, reports.operation());
         result.checkCancelled();
         result.rows = reports.affectedRows();
         result.metrics = reports.operationMetrics();
-        if (result.evolution != null && files.isEmpty() && reports.changes().isEmpty()) {
-            // A metadata-only MERGE has no positions or output paths to verify against the data files.
-            return result;
-        }
         reports.vectors().keySet().forEach(path -> result.outputs.add(outputKey(new Path(path).toUri())));
         files.forEach((relative, file) -> {
             result.newData.add(appendPath(relative));
@@ -1252,7 +1142,7 @@ final class DeltaKernelCompat {
             var partitions = file.isSetReferencedDataFilePath()
                     ? result.sourcePartitions.get(file.getReferencedDataFilePath())
                     : stringMap(PartitionUtils.serializePartitionMap(PartitionUtils.toPhysicalPartitionValues(
-                            reports.writeSchema().logicalSchema(), reports.writeSchema().partitionValues(file),
+                            base.getSchema(), reports.writeSchema().partitionValues(file),
                             ColumnMapping.getColumnMappingMode(base.getTableProperties()))));
             result.changes.add(new DeltaLakeCommitReceipt.ChangeFile(appendPath(relative),
                     file.getFileSize(), partitions));
@@ -1416,10 +1306,8 @@ final class DeltaKernelCompat {
                             + " row ID allocation overflow", e);
                 }
             }
-            Transaction txn = removals instanceof RowChanges change && change.evolution != null
-                    ? change.evolution.transaction(engine, snapshot)
-                    : snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE)
-                            .withMaxRetries(removals == null && !managed && !selfRead ? 10 : 0).build(engine);
+            Transaction txn = snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE)
+                    .withMaxRetries(removals == null && !managed && !selfRead ? 10 : 0).build(engine);
             Row state = txn.getTransactionState(engine);
             List<Row> actions = new ArrayList<>(files.size() + (removals == null ? 0 : removals.actions.size()));
             if (removals != null) {

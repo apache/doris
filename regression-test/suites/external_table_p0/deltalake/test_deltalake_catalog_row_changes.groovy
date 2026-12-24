@@ -17,10 +17,6 @@
 
 import groovy.json.JsonSlurper
 
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
-
 suite("test_deltalake_catalog_row_changes", "p0,external,deltalake,external_docker") {
     def cfg = context.config.otherConfigs
     boolean uc = "true".equalsIgnoreCase(cfg.get("enableDeltaLakeUcTest"))
@@ -36,11 +32,11 @@ suite("test_deltalake_catalog_row_changes", "p0,external,deltalake,external_dock
     def seed = { String table, String location ->
         sql "drop table if exists ${table}"
         String property = location ? ", 'location'='${location}'" : ""
-        sql """create table ${table} (id int,n int,p string) partition by list(p) ()
+        sql """create table ${table} (id int,n bigint,p string,note string) partition by list(p) ()
                 properties ('delta.enableDeletionVectors'='true','delta.enableChangeDataFeed'='true',
-                            'delta.enableRowTracking'='true','delta.enableTypeWidening'='true',
+                            'delta.enableRowTracking'='true',
                             'delta.columnMapping.mode'='name'${property})"""
-        sql """insert into ${table} values(1,10,'a'),(2,20,'a'),(3,30,'a'),(4,40,'b'),(7,70,'a'),(8,80,'a')"""
+        sql """insert into ${table} (id,n,p) values(1,10,'a'),(2,20,'a'),(3,30,'a'),(4,40,'b'),(7,70,'a'),(8,80,'a')"""
     }
 
     support.withSpark(db) { reference, actions ->
@@ -62,7 +58,7 @@ suite("test_deltalake_catalog_row_changes", "p0,external,deltalake,external_dock
                     (select 2 id,0 n union all select 3,31 union all select 5,50) s on t.id=s.id
                     when matched and s.n=0 then delete
                     when matched then update set n=s.n,p='new'
-                    when not matched then insert values(s.id,s.n,null)
+                    when not matched then insert (id,n,p) values(s.id,s.n,null)
                     when not matched by source and id=4 then update set n=-n""")
             quickTest("vectors_${name}", "select sum(deletion_vector_cardinality) from ${files}")
             String cols = "id,n,p,_change_type,_commit_version"
@@ -77,14 +73,14 @@ suite("test_deltalake_catalog_row_changes", "p0,external,deltalake,external_dock
             // Rewrite a file which still has a DV, preserving the untouched row and its identity.
             sql "alter table ${ddlTarget} set ('delta.enableDeletionVectors'='false')"
             sql "refresh table ${target}"
-            quickTest("evolution_${name}", """merge with schema evolution into ${target} t using
-                    (select 5 id,cast(4000000000 as bigint) n,'evolved' note union all
-                        select 6,600,'extra' union all select 7,700,'old-vector') s
+            quickTest("cow_${name}", """merge into ${target} t using
+                    (select 5 id,cast(4000000000 as bigint) n,'evolved' note,cast(null as string) p union all
+                        select 6,600,'extra',null union all select 7,700,'old-vector','a') s
                     on s.id=t.id when matched then update set * when not matched then insert *""")
             quickTest("consumed_${name}", "select count(*) from ${files} where has_deletion_vector")
             quickTest("history_${name}", """select version,operation,readVersion from ${history}
                     where operation in ('UPDATE','MERGE') order by version""")
-            quickTest("old_${name}", "select * from ${target} for version as of 1 order by id")
+            quickTest("old_${name}", "select id,n,p from ${target} for version as of 1 order by id")
             String latest = "select * from ${target} order by id"
             quickTest("rows_${name}", latest)
             String full = "id,n,p,note,_change_type,_commit_version"
@@ -142,44 +138,8 @@ suite("test_deltalake_catalog_row_changes", "p0,external,deltalake,external_dock
             support.filesystem("delta_row_seed", db, glueRoot)
             String table = "delta_row_seed.${db}.glue_rows"
             seed(table, null)
-            def rejected = new AtomicInteger()
-            def reject = new AtomicBoolean()
-            def registered = new AtomicReference<Map>()
-            def onUpdate = { request ->
-                if (reject.get()) {
-                    rejected.incrementAndGet()
-                    return false
-                }
-                registered.set(request)
-                return true
-            }
-            support.withGlueUpdates("delta_row_glue", db, glueRoot, ["glue_rows"], onUpdate) { callback ->
+            support.withGlue("delta_row_glue", db, glueRoot, ["glue_rows"]) { callback ->
                 exercise("delta_row_glue", "glue_rows", table, "${glueRoot}/${db}/glue_rows")
-                assertEquals("1", registered.get().VersionId)
-                def first = registered.get().TableInput
-                assertEquals(["id","n","note"], first.StorageDescriptor.Columns*.Name)
-                assertEquals("bigint", first.StorageDescriptor.Columns[1].Type)
-                assertEquals(["p"], first.PartitionKeys*.Name)
-                // The durable Delta version wins if the catalog display schema cannot be updated.
-                String dest = "delta_row_glue.${db}.glue_rows"
-                reject.set(true)
-                quickTest("glue_rejected", """merge with schema evolution into ${dest} t
-                        using (select 1 id,cast(12 as int) late) s on s.id=t.id
-                        when matched then update set late=s.late""")
-                assertEquals(1, rejected.get())
-                reject.set(false)
-                quickTest("glue_committed", "select id,late from ${dest} order by id")
-                quickTest("glue_sync", """merge with schema evolution into ${dest} t
-                        using (select 8 id, 'synced' synced) s on s.id=t.id
-                        when matched then update set synced=s.synced""")
-                assertEquals("2", registered.get().VersionId)
-                assertEquals(["id","n","note","late","synced"],
-                        registered.get().TableInput.StorageDescriptor.Columns*.Name)
-                String rows = "select * from ${dest} order by id"
-                quickTest("glue_resynced", rows)
-                quickTest("glue_head", 'select max(version) from delta_row_glue.m5_catalog.`glue_rows$history`')
-                assertSparkDorisResultEquals(
-                        reference("select * from delta.`${glueRoot}/${db}/glue_rows` order by id"), sql(rows))
             }
         }
     }

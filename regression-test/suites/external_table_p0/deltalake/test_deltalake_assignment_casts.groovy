@@ -95,7 +95,7 @@ suite("test_deltalake_assignment_casts", "p0,external,deltalake,external_docker"
             assertSparkDorisResultEquals(reference("select * from ${target} version as of 1 order by id"), sql(rows))
 
             // The out-of-range constant belongs to an inactive branch. It must not fail at fragment open.
-            quickTest("${mode}_constant", """merge with schema evolution into ${table} t using
+            quickTest("${mode}_constant", """merge into ${table} t using
                     (select 1 id, cast(4000000001 as bigint) n) s on t.id=s.id
                     when matched and t.id=2 then update set n=s.n
                     when matched then update set n=42""")

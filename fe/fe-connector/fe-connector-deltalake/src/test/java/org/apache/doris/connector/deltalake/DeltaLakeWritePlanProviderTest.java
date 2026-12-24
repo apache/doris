@@ -22,7 +22,6 @@ import org.apache.doris.connector.spi.ConnectorBrokerAddress;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
-import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
@@ -165,6 +164,7 @@ class DeltaLakeWritePlanProviderTest {
         var writes = connector.getWritePlanProvider(table);
         Assertions.assertTrue(writes.requiresRowLevelWriteDistribution());
         Assertions.assertTrue(writes.requiresMergeMatchTracking());
+        Assertions.assertTrue(writes.supportsMergeStar());
         Assertions.assertTrue(writes.supportsMergeNotMatchedBySource());
         Assertions.assertTrue(writes.requiresStrictRowLevelAssignments());
         Assertions.assertTrue(writes.matchesRowLevelStructFieldsByName());
@@ -172,6 +172,12 @@ class DeltaLakeWritePlanProviderTest {
                 operation, false, Optional.empty());
         Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, update));
         metadata.validateRowLevelDmlMode(session, table, operation);
+        var partitioning = writes.getWritePartitioning(session, table);
+        Assertions.assertNotNull(partitioning);
+        Assertions.assertEquals(1, partitioning.getFields().size());
+        var field = partitioning.getFields().get(0);
+        Assertions.assertEquals("identity", field.getTransform());
+        Assertions.assertEquals("P", field.getSourceColumnName());
         var columns = writes.getWriteColumns(session, table, Optional.empty()).orElseThrow();
         Assertions.assertNull(columns.get(0).getDefaultValueSql());
         Assertions.assertEquals(operation == WriteOperation.MERGE ? "NULL" : null,
@@ -194,38 +200,21 @@ class DeltaLakeWritePlanProviderTest {
     }
 
     @Test
-    void evolvingMergePinsOneSchemaAndRejectsAStaleSinkOrChangedSource() throws Exception {
-        version(0, SCHEMA, LEGACY, Map.of());
-        Request bound = bind(Map.of());
-        var table = bound.table();
-        var writes = connector.getWritePlanProvider(table);
-        var incoming = List.of(new ConnectorColumn("memo", ConnectorType.of("STRING"), "", false, null));
-        Assertions.assertThrows(DorisConnectorException.class,
-                () -> writes.getEvolvedMergeColumns(session, table, incoming));
-        metadata.validateRowLevelDmlMode(session, table, WriteOperation.MERGE);
-        var evolved = writes.getEvolvedMergeColumns(session, table, incoming).orElseThrow();
-        Assertions.assertEquals(evolved, writes.getEvolvedMergeColumns(session, table, incoming).orElseThrow());
-        Assertions.assertEquals(List.of("ID", "P", "payload", "at", "memo"),
-                evolved.stream().map(ConnectorColumn::getName).toList());
-        Assertions.assertTrue(evolved.get(4).isNullable());
-        Assertions.assertEquals("NULL", evolved.get(4).getDefaultValueSql());
-        Assertions.assertThrows(DorisConnectorException.class,
-                () -> writes.getEvolvedMergeColumns(session, table, List.of()));
-        Assertions.assertEquals(bound.identity(), writes.getWriteMetadataIdentity(session, table));
-        Assertions.assertEquals(4, writes.getWriteColumns(session, table, Optional.empty()).orElseThrow().size());
-        var stale = new Request(table, bound.columns(), bound.identity(), Map.of(),
-                WriteOperation.MERGE, false, Optional.empty());
-        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, stale));
-        var request = new Request(table, evolved, bound.identity(), Map.of(),
-                WriteOperation.MERGE, false, Optional.empty());
-        var sink = writes.planWrite(session, request).getDataSink().getDeltalakeTableSink();
-        Assertions.assertEquals(5, sink.getCowWriteSchema().getRootField().getFieldsSize());
-        Path version = warehouse.resolve("db/t/_delta_log/00000000000000000001.json");
-        Assertions.assertFalse(Files.exists(version));
-        transaction.commit();
-        Assertions.assertTrue(Files.exists(version));
-        Assertions.assertEquals(0, transaction.getUpdateCnt());
-        Assertions.assertTrue(Files.readString(version).contains("memo"));
+    void mergeUsesLogicalPartitionOrderAndLeavesUnpartitionedWritesRandom() throws Exception {
+        for (var keys : List.of(List.of("P", "ID"), List.<String>of())) {
+            String name = keys.isEmpty() ? "unpartitioned" : "partitioned";
+            DeltaLakeTestTables.commit(warehouse.resolve("db/" + name), 0, name, SCHEMA, keys, LEGACY,
+                    Map.of(), null, null);
+            var table = metadata.getTableHandle(session, "db", name).orElseThrow();
+            var spec = connector.getWritePlanProvider(table).getWritePartitioning(session, table);
+            if (keys.isEmpty()) {
+                Assertions.assertNull(spec);
+            } else {
+                Assertions.assertNotNull(spec);
+                Assertions.assertEquals(keys, spec.getFields().stream().map(field -> field.getSourceColumnName())
+                        .toList());
+            }
+        }
     }
 
     @Test

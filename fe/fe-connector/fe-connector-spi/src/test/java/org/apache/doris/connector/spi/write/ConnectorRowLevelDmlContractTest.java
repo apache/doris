@@ -24,7 +24,6 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Set;
 
 class ConnectorRowLevelDmlContractTest {
@@ -41,7 +40,7 @@ class ConnectorRowLevelDmlContractTest {
         Assertions.assertFalse(provider.supportsMergeNotMatchedBySource());
         Assertions.assertFalse(provider.requiresStrictRowLevelAssignments());
         Assertions.assertFalse(provider.matchesRowLevelStructFieldsByName());
-        Assertions.assertTrue(provider.getEvolvedMergeColumns(null, null, List.of()).isEmpty());
+        Assertions.assertFalse(provider.supportsMergeStar());
     }
 
     @Test
