@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 
@@ -113,6 +114,22 @@ public class IvmAggExpressionBuilder {
     /** Builds a zero literal cast to the requested data type. */
     public Expression zeroOf(DataType dataType) {
         return new TinyIntLiteral((byte) 0).checkedCastTo(dataType);
+    }
+
+    /**
+     * Builds the empty-group value for an aggregate visible slot: NULL when the slot is nullable,
+     * or the data type's non-null zero value when NOT NULL so delete-sign rows and composite
+     * expressions over the aggregate (such as named_struct or CAST(... AS VARIANT)) receive a
+     * valid non-null value.
+     */
+    public Expression emptyAggValue(Slot visibleSlot) {
+        DataType dataType = visibleSlot.getDataType();
+        if (visibleSlot.nullable()) {
+            return new NullLiteral(dataType);
+        }
+        return dataType.zeroValue()
+                .map(expr -> TypeCoercionUtils.castIfNotMatchType(expr, dataType))
+                .orElseGet(() -> new NullLiteral(dataType));
     }
 
     /** Builds a typed empty array literal used to merge possibly-NULL array sides. */

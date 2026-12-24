@@ -77,6 +77,9 @@ class IvmAggAvgProcessor extends IvmAggSumLikeProcessor {
         Expression visibleValue = TypeCoercionUtils.castIfNotMatchType(average,
                 target.getVisibleSlot().getDataType());
         applyContext.putFinalExpression(target, target.getVisibleSlot().getName(),
-                visibleValue);
+                target.getVisibleSlot().nullable()
+                        ? visibleValue
+                        : new If(ctx.isPositive(newCount), visibleValue,
+                                ctx.emptyAggValue(target.getVisibleSlot())));
     }
 }

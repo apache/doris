@@ -34,12 +34,13 @@ import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -359,18 +360,31 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         Assertions.assertSame(nonNullSlot, findProjectExpr(finalProject, "cnt"));
         Assertions.assertSame(nullableSlot, findProjectExpr(finalProject, "opt_mx"));
 
-        // Non-key NOT NULL target columns with nullable upstream slots must be guarded only on delete rows.
-        for (String col : ImmutableList.of("mx", "mn", "md", "av")) {
+        // Non-key NOT NULL target columns with nullable upstream slots must be guarded only when
+        // both dml_factor < 0 and slot IS NULL, preserving original slots on live rows.
+        java.util.Map<String, Slot> guardedSlots = new java.util.LinkedHashMap<>();
+        guardedSlots.put("mx", maxIntSlot);
+        guardedSlots.put("mn", minStrSlot);
+        guardedSlots.put("md", maxDtSlot);
+        guardedSlots.put("av", avgSlot);
+        for (java.util.Map.Entry<String, Slot> entry : guardedSlots.entrySet()) {
+            String col = entry.getKey();
+            Slot origSlot = entry.getValue();
             Expression expr = findAliasChild(finalProject, col);
             Assertions.assertInstanceOf(If.class, expr, "expected If guard for " + col);
             If ifExpr = (If) expr;
-            Assertions.assertInstanceOf(LessThan.class, ifExpr.child(0));
-            Assertions.assertInstanceOf(Coalesce.class, ifExpr.child(1));
-            Coalesce coalesce = (Coalesce) ifExpr.child(1);
-            Assertions.assertFalse(coalesce.child(1).nullable(), "placeholder must be non-null for " + col);
-            Assertions.assertEquals(coalesce.child(0).getDataType(), coalesce.child(1).getDataType());
-            Assertions.assertEquals(coalesce.child(0), ifExpr.child(2),
-                    "non-delete branch must keep original slot for " + col);
+            Assertions.assertInstanceOf(And.class, ifExpr.child(0));
+            And cond = (And) ifExpr.child(0);
+            Assertions.assertInstanceOf(LessThan.class, cond.child(0));
+            LessThan lt = (LessThan) cond.child(0);
+            Assertions.assertSame(dmlFactorSlot, lt.child(0));
+            Assertions.assertEquals(new TinyIntLiteral((byte) 0), lt.child(1));
+            Assertions.assertInstanceOf(IsNull.class, cond.child(1));
+            Assertions.assertSame(origSlot, cond.child(1).child(0));
+            Assertions.assertFalse(ifExpr.child(1).nullable(), "placeholder must be non-null for " + col);
+            Assertions.assertEquals(origSlot.getDataType(), ifExpr.child(1).getDataType());
+            Assertions.assertSame(origSlot, ifExpr.child(2),
+                    "non-delete and non-null branch must forward original slot for " + col);
         }
     }
 
