@@ -53,7 +53,18 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_input;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_input (id INT, v INT)
         USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'changelog-producer'='input',
+            'sequence.field'='v', 'write-only'='true', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_pk_bitmap;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_pk_bitmap (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file-index.bitmap.columns'='id',
             'write-only'='true', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_input_compact;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_input_compact (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'changelog-producer'='input',
+            'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_orc_compact;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_orc_compact (id INT, v INT)
+        USING paimon TBLPROPERTIES ('bucket'='1', 'bucket-key'='id', 'file.format'='orc', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_partial;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_partial (id INT, name STRING, score INT)
         USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='2',
@@ -116,6 +127,38 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         def inputCount = sql("SELECT COUNT(*) FROM (${inputBatches.join(' UNION ALL ')}) src")[0][0]
         assertEquals(inputCount as long, sql("SELECT SUM(changelog_record_count) FROM t_input\$snapshots")[0][0] as long)
         compareWithSpark("t_input")
+
+        // INPUT must keep both versions from one batch even though the sequence field picks one winner.
+        def before = sql("SELECT MAX(snapshot_id) FROM t_input\$snapshots")[0][0]
+        sql "INSERT INTO t_input SELECT 1, 44 UNION ALL SELECT 1, 33"
+        checkWriter()
+        def after = sql("SELECT MAX(snapshot_id) FROM t_input\$snapshots")[0][0]
+        assertEquals(sql("SELECT 1, 44"), sql("SELECT id,v FROM t_input"))
+        def events = sql """SELECT '+I', id, v FROM (SELECT 1 AS id, 44 AS v UNION ALL SELECT 1, 33) src ORDER BY v"""
+        assertEquals(events, sql("""SELECT rowkind,id,v FROM t_input\$audit_log
+                @incr('startSnapshotId'=${before}, 'endSnapshotId'=${after},
+                      'incrementalBetweenScanMode'='changelog') ORDER BY v"""))
+        compareWithSpark("t_input")
+
+        sql "INSERT INTO t_pk_bitmap SELECT 1, 7"
+        checkWriter()
+        assertEquals(sql("SELECT 1, 7"), sql("SELECT id,v FROM t_pk_bitmap WHERE id=1"))
+        compareWithSpark("t_pk_bitmap")
+        assertEquals(1L, sql("""SELECT SUM(record_count) FROM t_pk_bitmap\$file_indexes
+                WHERE column_name='id' AND index_type='bitmap' AND NOT is_empty""")[0][0] as long)
+
+        // Both Java writers compact five small runs with the default table options.
+        ["t_input_compact", "t_orc_compact"].each { name ->
+            5.times { n ->
+                sql "INSERT INTO ${name} SELECT 1, ${n}"
+                checkWriter("Java JNI", "automatic_compaction")
+            }
+            assertEquals(1L, sql("SELECT COUNT(*) FROM ${name}\$files")[0][0] as long)
+        }
+        assertTrue((sql("SELECT MIN(level) FROM t_input_compact\$files")[0][0] as int) > 0)
+        assertEquals(sql("SELECT 1, 4"), sql("SELECT id,v FROM t_input_compact"))
+        assertEquals(sql('SELECT CAST(number AS INT) FROM numbers("number"="5") ORDER BY number'),
+                sql("SELECT v FROM t_orc_compact ORDER BY v"))
 
         def replacement = "SELECT 2, 33"
         sql "INSERT OVERWRITE TABLE t_input ${replacement}"

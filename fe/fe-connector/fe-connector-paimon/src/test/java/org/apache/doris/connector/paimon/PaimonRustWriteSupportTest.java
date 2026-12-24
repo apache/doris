@@ -42,6 +42,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 public class PaimonRustWriteSupportTest {
     private AppendOnlyFileStoreTable table(String location, DataField... fields) {
@@ -272,6 +273,12 @@ public class PaimonRustWriteSupportTest {
                 Collections.emptyMap(), false);
         Assertions.assertEquals("audit", descriptor.getBranch());
         Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        table.options().put("bucket", "1");
+        table.options().put("bucket-key", "id");
+        Assertions.assertEquals(Optional.of("automatic_compaction"),
+                PaimonRustWriteSupport.unsupportedReason(table, columns, Collections.emptyMap()));
+        table.options().put("write-only", "true");
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
         table.options().put("file-index.unknown.columns", "id");
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
     }
@@ -323,6 +330,40 @@ public class PaimonRustWriteSupportTest {
     }
 
     @Test
+    public void testOrcOverridesAndFixedBucketCompaction() {
+        List<String> columns = Collections.singletonList("id");
+        FileStoreTable table = table("file:/warehouse/events", DataTypes.FIELD(0, "id", DataTypes.INT()));
+        Map<String, String> options = table.options();
+        options.put("file.format", "orc");
+        options.put("file.compression", "none");
+        options.put("file.compression.per.level", "0:zstd");
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        options.remove("file.compression.per.level");
+        options.put("orc.compress", "zlib");
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        options.put("orc.compress", "NONE");
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        options.put("bucket", "1");
+        options.put("bucket-key", "id");
+        Assertions.assertEquals(Optional.of("automatic_compaction"),
+                PaimonRustWriteSupport.unsupportedReason(table, columns, Collections.emptyMap()));
+        options.put("write-only", "true");
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+    }
+
+    @Test
+    public void testPrimaryKeyBitmapRequiresWriteOnly() {
+        List<String> columns = Collections.singletonList("id");
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), new Path("file:/warehouse/events"),
+                new TableSchema(1, Collections.singletonList(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
+                        0, Collections.emptyList(), columns, Collections.singletonMap("bucket", "1"), ""));
+        table.options().put("file-index.bitmap.columns", "id");
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        table.options().put("write-only", "true");
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+    }
+
+    @Test
     public void testStorageCompatibility() {
         List<String> columns = Collections.singletonList("id");
         DataField id = DataTypes.FIELD(0, "id", DataTypes.INT());
@@ -337,7 +378,7 @@ public class PaimonRustWriteSupportTest {
             Assertions.assertFalse(PaimonRustWriteSupport.isSupported(hdfs, columns,
                     Collections.singletonMap(key, "explicit-user")));
         }
-        for (String scheme : Arrays.asList("s3a", "oss")) {
+        for (String scheme : Arrays.asList("s3", "s3a", "oss")) {
             FileStoreTable remote = table(scheme + "://bucket/warehouse/events", id);
             Map<String, String> storage = new HashMap<>();
             storage.put("AWS_ACCESS_KEY", "example");
@@ -345,10 +386,26 @@ public class PaimonRustWriteSupportTest {
             storage.put("AWS_REGION", "example");
             storage.put("AWS_ENDPOINT", "https://example.org");
             Assertions.assertTrue(PaimonRustWriteSupport.isSupported(remote, columns, storage), scheme);
-            if (scheme.equals("s3a")) {
-                storage.put("s3.anonymous", "true");
-                Assertions.assertFalse(PaimonRustWriteSupport.isSupported(remote, columns, storage));
-                storage.remove("s3.anonymous");
+            if (scheme.equals("oss")) {
+                FileStoreTable dls = table("oss://bucket.cn-shanghai.oss-dls.aliyuncs.com/warehouse/events", id);
+                storage.put("fs.oss-hdfs.support", "true");
+                Assertions.assertEquals(Optional.of("oss_hdfs"),
+                        PaimonRustWriteSupport.unsupportedReason(dls, columns, storage));
+                storage.remove("fs.oss-hdfs.support");
+            } else {
+                storage.put("fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider");
+                storage.put("fs.s3a.bucket.other.endpoint", "https://other.example.org");
+                Assertions.assertTrue(PaimonRustWriteSupport.isSupported(remote, columns, storage));
+                for (String prefix : Arrays.asList("fs.s3a.", "s3a.", "s3.")) {
+                    for (String suffix : Arrays.asList("bucket.bucket.endpoint", "anonymous", "session.token",
+                            "session-token", "assumed.role.arn", "aws.credentials.provider")) {
+                        Map<String, String> conflict = new HashMap<>(storage);
+                        conflict.put(prefix + suffix, suffix.endsWith(".endpoint")
+                                ? "https://bucket.example.org" : "true");
+                        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(remote, columns, conflict),
+                                scheme + " " + prefix + suffix);
+                    }
+                }
             }
             storage.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
             Assertions.assertFalse(PaimonRustWriteSupport.isSupported(remote, columns, storage), scheme);

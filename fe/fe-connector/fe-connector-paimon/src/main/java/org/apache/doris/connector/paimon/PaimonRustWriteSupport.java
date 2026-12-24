@@ -74,8 +74,10 @@ public final class PaimonRustWriteSupport {
         }
         boolean append = table instanceof AppendOnlyFileStoreTable;
         String compression = options.get("file.compression");
+        // Java lets orc.compress override the generic codec. Rust only writes uncompressed ORC.
         boolean orc = append && "orc".equalsIgnoreCase(coreOptions.formatType())
                 && ("none".equalsIgnoreCase(compression) || "uncompressed".equalsIgnoreCase(compression))
+                && "none".equalsIgnoreCase(options.getOrDefault("orc.compress", "none"))
                 && options.keySet().stream().noneMatch(key -> key.startsWith("file.compression.per.level"));
         if (!orc && !"parquet".equalsIgnoreCase(coreOptions.formatType())) {
             return Optional.of("file_format");
@@ -87,13 +89,17 @@ public final class PaimonRustWriteSupport {
         // would fail at flush even though the primary-key data files are Parquet.
         boolean inputChangelog = !append && "input".equals(options.get("changelog-producer"))
                 && "parquet".equalsIgnoreCase(options.getOrDefault("changelog-file.format", "parquet"));
+        boolean expandedRoute = orc || !"main".equals(CoreOptions.branch(options));
         for (Map.Entry<String, String> option : options.entrySet()) {
             String key = option.getKey();
             if (supportedIndex(table, key, option.getValue())
-                    || (append && key.equals("row-tracking.enabled"))
-                    || (append && key.equals("data-evolution.enabled")
-                            && Boolean.parseBoolean(options.get("row-tracking.enabled")))
                     || (inputChangelog && key.equals("changelog-producer"))) {
+                expandedRoute = true;
+                continue;
+            }
+            if (append && (key.equals("row-tracking.enabled") || (key.equals("data-evolution.enabled")
+                    && Boolean.parseBoolean(options.get("row-tracking.enabled"))))) {
+                expandedRoute |= Boolean.parseBoolean(option.getValue());
                 continue;
             }
             // External-path rolling differs from Java. Automatic compaction also
@@ -121,12 +127,22 @@ public final class PaimonRustWriteSupport {
                     || table.schema().bucketKeys().contains(field.name()))) {
                 return Optional.of("schema_defaults");
             }
+            expandedRoute |= field.defaultValue() != null || field.type() instanceof ArrayType
+                    || field.type() instanceof MapType || field.type() instanceof RowType
+                    || field.type() instanceof LocalZonedTimestampType;
             if (!supportsType(field.type(), orc, false)) {
                 return Optional.of(field.type() instanceof TimestampType ? "timestamp_precision"
                         : "column_type:" + field.type().getTypeRoot().name());
             }
         }
         String scheme = table.location().toUri().getScheme();
+        // Java publishes the FFI messages without running Rust's post-commit compactor.
+        // Preserve the existing Parquet routes and keep newly eligible bucket writers on
+        // JNI when their default writer would also compact previous files.
+        expandedRoute |= "s3a".equals(scheme) || "oss".equals(scheme);
+        if (expandedRoute && (!append || coreOptions.bucket() > 0) && !coreOptions.writeOnly()) {
+            return Optional.of("automatic_compaction");
+        }
         if (scheme == null || scheme.equals("file")) {
             return Optional.empty();
         }
@@ -135,20 +151,39 @@ public final class PaimonRustWriteSupport {
         if (!scheme.equals("s3") && !oss && !scheme.equals("s3a")) {
             return Optional.of("unsupported_filesystem");
         }
+        // Jindo and ordinary OSS share the URI scheme but address different namespaces.
+        if (oss && (Boolean.parseBoolean(storageOptions.get("fs.oss-hdfs.support"))
+                || "com.aliyun.jindodata.oss.JindoOssFileSystem".equals(storageOptions.get("fs.oss.impl")))) {
+            return Optional.of("oss_hdfs");
+        }
         Map<String, String> normalized = PaimonTableDescriptor.normalizeStorage(
                 table.location().toString(), storageOptions);
-        // Refreshable credentials and ambient SDK provider chains require separate integration.
-        boolean supported = !normalized.containsKey("AWS_ROLE_ARN")
-                && !normalized.containsKey("s3.assumed.role.arn")
-                && !normalized.containsKey("fs.s3a.assumed.role.arn");
+        if (!oss) {
+            String bucket = table.location().toUri().getAuthority();
+            // The SDK collapses all three prefixes into a single flat S3 configuration.
+            // Check each spelling before a different alias can hide a conflicting setting.
+            for (String prefix : List.of("fs.s3a.", "s3a.", "s3.")) {
+                String bucketPrefix = prefix + "bucket." + bucket + ".";
+                if (normalized.keySet().stream().anyMatch(key -> key.startsWith(bucketPrefix))) {
+                    return Optional.of("s3_bucket_override");
+                }
+                String credentials = normalized.get(prefix + "aws.credentials.provider");
+                if (Boolean.parseBoolean(normalized.get(prefix + "anonymous"))
+                        || normalized.containsKey(prefix + "assumed.role.arn")
+                        || normalized.containsKey(prefix + "session.token")
+                        || normalized.containsKey(prefix + "session-token")
+                        || (StringUtils.isNotBlank(credentials)
+                                && !"org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider".equals(credentials))) {
+                    return Optional.of("temporary_credentials");
+                }
+            }
+        }
         String provider = normalized.get("AWS_CREDENTIALS_PROVIDER_TYPE");
-        // The SDK skips signing in anonymous mode even when static keys are present.
-        if (!scheme.equals("s3") && (!supported
-                || Boolean.parseBoolean(normalized.get("s3.anonymous"))
+        // Only static credentials can be transferred without a refresh or provider chain.
+        if (normalized.containsKey("AWS_ROLE_ARN")
                 || (StringUtils.isNotBlank(provider) && !"DEFAULT".equalsIgnoreCase(provider))
                 || normalized.containsKey("AWS_TOKEN") || normalized.containsKey("fs.oss.sessionToken")
-                || normalized.containsKey("s3.session.token") || normalized.containsKey("fs.s3a.session.token")
-                || normalized.containsKey("fs.oss.securityToken") || normalized.containsKey("fs.oss.roleArn"))) {
+                || normalized.containsKey("fs.oss.securityToken") || normalized.containsKey("fs.oss.roleArn")) {
             return Optional.of("temporary_credentials");
         }
         if (oss) {
@@ -157,8 +192,7 @@ public final class PaimonRustWriteSupport {
                     && StringUtils.isNotBlank(normalized.get("fs.oss.endpoint"))
                     ? Optional.empty() : Optional.of("oss_credentials_or_endpoint");
         }
-        boolean staticKeys = supported
-                && StringUtils.isNotBlank(normalized.get("s3.access-key"))
+        boolean staticKeys = StringUtils.isNotBlank(normalized.get("s3.access-key"))
                 && StringUtils.isNotBlank(normalized.get("s3.secret-key"))
                 && StringUtils.isNotBlank(normalized.get("s3.region"));
         return staticKeys ? Optional.empty() : Optional.of("s3_credentials_or_region");
@@ -220,7 +254,7 @@ public final class PaimonRustWriteSupport {
             case VARBINARY:
                 return true;
             case CHAR:
-                // The Doris padding pass only processes top-level CHAR fields.
+                // Keep nested CHAR on JNI for recursive padding even when the top-level check misses it.
                 return !nested && !orc;
             case BINARY:
             case DECIMAL:

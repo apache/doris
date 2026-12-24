@@ -56,6 +56,18 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc (id INT, v STRING)
         USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'file.compression'='none');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_part_float;
+        CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_part_float (id INT, p FLOAT)
+        USING paimon PARTITIONED BY (p) TBLPROPERTIES
+            ('bucket'='-1', 'file.format'='orc', 'file.compression'='none');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_part_double;
+        CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_part_double (id INT, p DOUBLE)
+        USING paimon PARTITIONED BY (p) TBLPROPERTIES
+            ('bucket'='-1', 'file.format'='orc', 'file.compression'='none');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_override;
+        CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_override (id INT, v STRING)
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc',
+            'file.compression'='none', 'orc.compress'='zlib');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_zstd;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_zstd (id INT, v STRING)
         USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'file.compression'='zstd');
@@ -114,6 +126,13 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         required.addAll(counters)
         profiles.getProfile(queryId, required)
     }
+    // Predicates can also succeed on a full scan when the writer silently omits an index.
+    def checkIndex = { String table, String column, String type, int records ->
+        def stats = sql """SELECT SUM(record_count), MAX(CAST(is_empty AS INT))
+                FROM ${table}\$file_indexes WHERE column_name='${column}' AND index_type='${type}'"""
+        assertEquals(records as long, stats[0][0] as long)
+        assertEquals(0, stats[0][1] as int)
+    }
     try {
         sql "SET enable_profile=true"
         // Leave room under the BE-wide Rust writer admission cap.
@@ -139,6 +158,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             batches.add(batch)
             sql "INSERT INTO t_nested ${batch}"
             checkWriter("Rust FFI", "supported_append", ["InputRows", "RustWriteTime"])
+            checkIndex("t_nested", "id", "bloom-filter", 2 * batches.size())
             def source = batches.join(" UNION ALL ")
             assertEquals(sql("SELECT ${nestedProjection} FROM (${source}) src ORDER BY id"),
                     sql("SELECT ${nestedProjection} FROM t_nested ORDER BY id"))
@@ -166,14 +186,18 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                    map('key',CAST(NULL AS INT)) AS attrs
             UNION ALL SELECT 8, array(), map()"""
         // Compare the same projection before and after the write so both size columns retain JDBC BIGINT types.
-        def projection = "id, array_size(items), map_size(attrs), struct_element(items[1],'b'), attrs['key']"
+        // A NULL lookup alone cannot distinguish a missing key or a NULL struct from a NULL value.
+        def projection = """id, array_size(items), map_size(attrs), struct_element(items[1],'a'),
+                struct_element(items[1],'b'), CAST(map_contains_key(attrs,'key') AS INT), attrs['key']"""
         def expectedRows = sql("SELECT ${projection} FROM (${replacementRows}) src ORDER BY id")
         sql "INSERT OVERWRITE TABLE t_nested ${replacementRows}"
         checkWriter("Rust FFI", "supported_overwrite", ["RustWriteTime"])
+        checkIndex("t_nested", "id", "bloom-filter", 2)
         def replaced = sql("SELECT ${projection} FROM t_nested ORDER BY id")
         assertEquals(expectedRows, replaced)
         // Spark ANSI mode throws on items[0] for an empty array. get returns NULL like Doris.
-        assertSparkDorisResultEquals(spark_paimon("""SELECT id, size(items), size(attrs), get(items, 0).b, attrs['key']
+        assertSparkDorisResultEquals(spark_paimon("""SELECT id, size(items), size(attrs), get(items, 0).a,
+                get(items, 0).b, CAST(map_contains_key(attrs,'key') AS INT), attrs['key']
                 FROM paimon.test_paimon_rust_write_db.t_nested ORDER BY id"""), replaced)
 
         // Write the same nullable input under distinct keys to compare Rust defaults with Java.
@@ -186,6 +210,12 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         sql "INSERT INTO t_literals ${literalRows}"
         checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
         def literalProjection = "CAST(active AS INT), label, balance"
+        // This control is independent of both the table defaults and the two writer implementations.
+        def expectedLiterals = sql """SELECT active, label, balance FROM (
+                SELECT 1 AS active, 'unset' AS label, CAST(-9 AS BIGINT) AS balance
+                UNION ALL SELECT 0, '', 0) src ORDER BY active DESC"""
+        assertEquals(expectedLiterals,
+                sql("SELECT ${literalProjection} FROM t_literals WHERE id > 0 ORDER BY id"))
         assertEquals(sql("SELECT ABS(id), ${literalProjection} FROM t_literals WHERE id < 0 ORDER BY id DESC"),
                 sql("SELECT ABS(id), ${literalProjection} FROM t_literals WHERE id > 0 ORDER BY id"))
         assertSparkDorisResultEquals(spark_paimon("""SELECT id, CAST(active AS INT), label, balance
@@ -210,9 +240,10 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
 
         def indexedRows = ["SELECT 1 AS id, 'a' AS category UNION ALL SELECT 2,'b' UNION ALL SELECT 3,NULL",
                            "SELECT 4,'a'"]
-        indexedRows.each { batch ->
+        indexedRows.eachWithIndex { batch, i ->
             sql "INSERT INTO t_indexed ${batch}"
             checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
+            checkIndex("t_indexed", "category", "bitmap", 3 + i)
         }
         def indexedSource = indexedRows.join(" UNION ALL ")
         ["category='a'", "category IS NULL", "category='missing'"].each { filter ->
@@ -239,13 +270,17 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         sql "INSERT OVERWRITE TABLE t_evolved ${evolvedRows}"
         checkWriter("Rust FFI", "supported_overwrite", ["RustWriteTime"])
         assertEquals(sql(evolvedRows), sql("SELECT * FROM t_evolved ORDER BY id"))
+        def replacementIds = sql("SELECT _ROW_ID FROM t_evolved\$row_tracking")
+        assertEquals(1, replacementIds.size())
+        assertNotNull(replacementIds[0][0])
+        assertTrue(replacementIds[0][0] > previousIds.max())
         def orcNested = "SELECT 1 AS id, array(11,22) AS v"
         sql "INSERT INTO t_orc_nested ${orcNested}"
         // Uncompressed ORC passes the format check before the writer rejects the array column.
         checkWriter("Java JNI", "column_type:ARRAY", [])
         assertEquals(sql("SELECT v[2] FROM (${orcNested}) src"), sql("SELECT v[2] FROM t_orc_nested"))
         def orcRows = "SELECT 1 AS id, 'first' AS v UNION ALL SELECT 2, CAST(NULL AS STRING)"
-        ["t_orc", "t_orc_zstd"].each { table ->
+        ["t_orc", "t_orc_zstd", "t_orc_override"].each { table ->
             sql "INSERT INTO ${table} ${orcRows}"
             if (table == "t_orc") {
                 checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
@@ -256,6 +291,15 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             assertEquals(sql("SELECT * FROM (${orcRows}) src ORDER BY id"), result)
             assertSparkDorisResultEquals(
                     spark_paimon("SELECT * FROM paimon.test_paimon_rust_write_db.${table} ORDER BY id"), result)
+        }
+        ["FLOAT", "DOUBLE"].each { type ->
+            def name = "t_orc_part_${type.toLowerCase()}"
+            sql "INSERT INTO ${name} SELECT 1, CAST(0.1 AS ${type})"
+            checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
+            def rows = sql("SELECT id FROM ${name} WHERE p=CAST(0.1 AS ${type})")
+            assertEquals(sql("SELECT 1"), rows)
+            assertSparkDorisResultEquals(spark_paimon("""SELECT id FROM paimon.test_paimon_rust_write_db.${name}
+                    WHERE p=CAST(0.1 AS ${type})"""), rows)
         }
         def orcReplacement = "SELECT 3, 'new'"
         sql "INSERT OVERWRITE TABLE t_orc ${orcReplacement}"

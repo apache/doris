@@ -69,6 +69,9 @@ public class PaimonWritePlanProviderTest {
                 new PropertySession(Collections.singletonMap("enable_paimon_rust_writer", "false")),
                 table, columns, Collections.emptyMap(), TPaimonWriteMode.OVERWRITE));
         table.options().put("changelog-producer", "input");
+        Assertions.assertEquals(Optional.of("automatic_compaction"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND));
+        table.options().put("write-only", "true");
         for (TPaimonWriteMode mode : Arrays.asList(TPaimonWriteMode.APPEND, TPaimonWriteMode.OVERWRITE)) {
             Assertions.assertTrue(PaimonWritePlanProvider.rustWriterFallbackReason(
                     enabled, table, columns, Collections.emptyMap(), mode).isEmpty());
@@ -89,6 +92,22 @@ public class PaimonWritePlanProviderTest {
         Assertions.assertEquals(Optional.of("first_row_requires_compaction"),
                 PaimonWritePlanProvider.rustWriterFallbackReason(
                         enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND));
+    }
+
+    @Test
+    public void jindoBackendPropertiesRequireJavaEvenWithoutTheCatalogFlag() {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new Path("oss://bucket.cn-shanghai.oss-dls.aliyuncs.com/warehouse/events"),
+                new TableSchema(0, Collections.singletonList(DataTypes.FIELD(0, "id", DataTypes.INT())),
+                        0, Collections.emptyList(), Collections.emptyList(),
+                        Collections.singletonMap("bucket", "-1"), ""));
+        // OssHdfsProperties exports the filesystem implementation even when the catalog flag is absent.
+        Map<String, String> storage = Map.of("fs.oss.endpoint", "cn-shanghai.oss-dls.aliyuncs.com",
+                "fs.oss.accessKeyId", "example", "fs.oss.accessKeySecret", "example",
+                "fs.oss.region", "cn-shanghai", "fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem");
+        Assertions.assertEquals(Optional.of("oss_hdfs"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                new PropertySession(Collections.emptyMap()), table, Collections.singletonList("id"), storage,
+                TPaimonWriteMode.APPEND));
     }
 
     @Test
