@@ -112,3 +112,20 @@ a	["a"]
 -- !select_alias4 --
 \N
 
+-- !mixed_patterns --
+12	[null]	\N
+13	["x,y"]	x,y
+
+-- !filtered_pattern --
+12	[null]	\N
+
+-- !invalid_constant --
+10	\N	\N	\N	\N
+12	[null]	[null]	[null]	[null]
+13	[null]	[null]	[null]	[null]
+
+-- !pattern_column --
+12	[null]	[null]	[null]
+13	["x", "y"]	["x", "y"]	["a", "b"]
+14	["中", "文"]	["中", "文"]	["a", ",b"]
+
