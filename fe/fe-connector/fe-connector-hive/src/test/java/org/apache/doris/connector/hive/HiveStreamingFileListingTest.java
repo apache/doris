@@ -541,7 +541,7 @@ class HiveStreamingFileListingTest {
     }
 
     @Test
-    void aSlowColdCursorCannotOverwriteARefreshedListing() throws Exception {
+    void slowColdCursorCannotOverwriteARefreshedListing() throws Exception {
         Queue<Runnable> refreshes = new ConcurrentLinkedQueue<>();
         AtomicInteger lists = new AtomicInteger();
         FakeFileSystem fs = new FakeFileSystem().withIteratorFactory(location -> new RecordingFiles(

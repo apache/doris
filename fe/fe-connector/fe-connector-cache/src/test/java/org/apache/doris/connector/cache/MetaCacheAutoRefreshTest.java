@@ -229,7 +229,7 @@ class MetaCacheAutoRefreshTest {
     }
 
     @Test
-    void aRejectedCandidateDoesNotFenceAnotherPendingLoad() {
+    void rejectedCandidateDoesNotFenceAnotherPendingLoad() {
         try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
             MetaCache<String, String> cache = owner.create(definition(POSITIVE_TTL)
                     .retainIf(value -> !value.equals("oversized")).build());
