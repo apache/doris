@@ -71,6 +71,28 @@ Then enable the suites in `regression-test/conf/regression-conf.groovy`:
 enableFlussTest=true
 ```
 
+## Live changes and optional suites
+
+The P0 suite `test_fluss_live_changes` uses the Fluss client from the built FE
+connector to write to the default `fluss` database. The runner needs write and
+DDL access to a disposable Fluss test cluster. If FE is installed separately,
+set `flussClientJar` in the regression configuration to the path of its
+`fluss-client-1.0.0.jar`. Each suite creates its own catalog and tables and
+removes the Doris catalog and Fluss tables after the run. The frozen tables
+in `fluss_test` stay untouched. Use a disposable Paimon warehouse for live
+tiering. Fluss 1.0 leaves the lake table and its files behind when dropping
+the source table. The test environment owner should discard that warehouse
+when tearing down the isolated cluster.
+
+These additional suites are disabled by default. Set the corresponding flag
+to `true` and use the same coordinator settings as P0.
+
+| Suite | Flag | Requirements |
+|---|---|---|
+| P1 `test_fluss_live_tiering` | `enableFlussLiveTieringTest` | A separate cluster with continuous Flink tiering and a Paimon filesystem warehouse accessible to Doris. Restarting tiering on the frozen fixture would invalidate its expected results. |
+| P1 `test_fluss_log_retention` | `enableFlussRetentionTest` | Disable remote log offload and enable active segment rolling with a short retention check interval so that a five-second TTL advances the earliest offset within 90 seconds. |
+| P2 `test_fluss_concurrent_reads` | `enableFlussStressTest` | The regression account must be able to view and cancel its own queries. Adjust `flussStressRows` (100000), `flussStressReaders` (4) and `flussStressRounds` (5) for longer runs. |
+
 ## Ports and paths
 
 | What | Host port |

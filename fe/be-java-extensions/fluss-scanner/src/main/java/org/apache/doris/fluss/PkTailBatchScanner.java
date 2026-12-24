@@ -176,7 +176,7 @@ class PkTailBatchScanner implements BatchScanner {
                     + " 'fluss.union_read.mode=disabled', wait for tiering to move the tail into the"
                     + " lake, or raise the limit");
         }
-        InternalRow row = record.getRow();
+        InternalRow row = records.row(record);
         TailKey key = new TailKey(keyEncoder.encodeKey(keyRow.replaceRow(row)));
         switch (record.getChangeType()) {
             case INSERT:

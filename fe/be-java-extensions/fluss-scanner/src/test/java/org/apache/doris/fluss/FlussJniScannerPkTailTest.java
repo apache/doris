@@ -51,6 +51,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Reading the log tail of a primary-key table — the fluss half of a union read — against a real
@@ -99,8 +100,9 @@ public class FlussJniScannerPkTailTest {
 
     @AfterAll
     public static void disconnect() throws Exception {
-        if (connection != null) {
-            connection.close();
+        // Fluss 1.0 leaves the admin's metadata refresh executor to its caller.
+        try (Connection ownedConnection = connection; Admin ownedAdmin = admin) {
+            // Close the admin before its underlying connection.
         }
     }
 
@@ -276,20 +278,31 @@ public class FlussJniScannerPkTailTest {
         createPkTable(tablePath);
         upsert(tablePath, row(0, "v0"));
         long lakeEnd = latestOffset(tablePath);
-        GenericRow[] tail = new GenericRow[50];
-        for (int i = 1; i <= 50; i++) {
-            tail[i - 1] = row(i, "v" + i);
+        // A tail spanning several Arrow batches must still fit an inclusive record limit.
+        int size = 16_385;
+        String payload = "v".repeat(128);
+        try (Table table = connection.getTable(tablePath)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            List<CompletableFuture<?>> writes = new ArrayList<>();
+            for (int i = 1; i <= size; i++) {
+                writes.add(writer.upsert(row(i, payload + i)));
+                if (writes.size() == 4096 || i == size) {
+                    writer.flush();
+                    CompletableFuture.allOf(writes.toArray(new CompletableFuture<?>[0])).get();
+                    writes.clear();
+                }
+            }
         }
-        upsert(tablePath, tail);
-
-        Object[][] rows = read(tailParams(tablePath, columns("id", "int", "name", "string"),
-                lakeEnd, latestOffset(tablePath), NO_CEILING_IN_PRACTICE), 7);
-
-        Object[][] sorted = sortById(rows);
-        Assertions.assertEquals(50, sorted.length);
-        for (int i = 1; i <= 50; i++) {
-            Assertions.assertArrayEquals(new Object[] {i, "v" + i}, sorted[i - 1], "row " + i);
+        long stop = latestOffset(tablePath);
+        Map<String, String> projection = columns("id", "int", "name", "string");
+        Object[][] sorted = sortById(read(tailParams(tablePath, projection, lakeEnd, stop, size), 1024));
+        Assertions.assertEquals(size, sorted.length);
+        for (int i = 1; i <= size; i++) {
+            Assertions.assertArrayEquals(new Object[] {i, payload + i}, sorted[i - 1], "row " + i);
         }
+        Exception failure = Assertions.assertThrows(Exception.class,
+                () -> read(tailParams(tablePath, projection, lakeEnd, stop, size - 1), 1024));
+        Assertions.assertTrue(messageChain(failure).contains("fluss.union_read.max_tail_rows"));
     }
 
     /**
@@ -433,18 +446,20 @@ public class FlussJniScannerPkTailTest {
     private static void upsert(TablePath tablePath, GenericRow... rows) throws Exception {
         try (Table table = connection.getTable(tablePath)) {
             UpsertWriter writer = table.newUpsert().createWriter();
-            for (GenericRow row : rows) {
-                writer.upsert(row);
-            }
+            // flush() waits for completion but a failed record is reported through its future.
+            CompletableFuture<?>[] writes = Arrays.stream(rows).map(writer::upsert)
+                    .toArray(CompletableFuture<?>[]::new);
             writer.flush();
+            CompletableFuture.allOf(writes).get();
         }
     }
 
     private static void delete(TablePath tablePath, GenericRow row) throws Exception {
         try (Table table = connection.getTable(tablePath)) {
             UpsertWriter writer = table.newUpsert().createWriter();
-            writer.delete(row);
+            CompletableFuture<?> deletion = writer.delete(row);
             writer.flush();
+            deletion.get();
         }
     }
 
