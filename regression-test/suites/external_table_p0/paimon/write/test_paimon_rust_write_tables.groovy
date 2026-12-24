@@ -50,6 +50,29 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_append (id INT, region STRING)
         USING paimon PARTITIONED BY (region)
         TBLPROPERTIES ('bucket'='2', 'bucket-key'='id', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_pk_orc;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_pk_orc (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file.format'='orc',
+            'file.compression'='none', 'orc.compress'='NONE', 'write-only'='true');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_pending;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_pending (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='-2', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_kind;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_kind (id INT, v INT, op STRING)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file.format'='parquet',
+            'write-only'='true', 'rowkind.field'='op');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_mor;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_mor (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file.format'='parquet',
+            'write-only'='true', 'deletion-vectors.enabled'='true', 'deletion-vectors.merge-on-read'='true',
+            'merge-engine'='aggregation', 'fields.v.aggregate-function'='sum');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_vector;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_vector (id INT, embedding ARRAY<FLOAT>)
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet',
+            'vector-field'='embedding', 'field.embedding.vector-dim'='2');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_variant;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_variant (id INT, v VARIANT, items ARRAY<VARIANT>)
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_input;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_input (id INT, v INT)
         USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'changelog-producer'='input',
@@ -116,6 +139,49 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             CAST('1969-12-31 23:59:59.999999' AS DATETIMEV2(6)), 'java-negative'"""
         checkWriter("Java JNI", "rust_writer_disabled")
         sql "SET enable_paimon_rust_writer=true"
+
+        ["t_pk_orc", "t_mor"].each { name ->
+            [10, 3].each { v ->
+                sql "INSERT INTO ${name} SELECT 1, ${v}"
+                checkWriter()
+            }
+            assertEquals(sql("SELECT 1, ${name == 't_mor' ? 13 : 3}"), sql("SELECT id, v FROM ${name}"))
+            compareWithSpark(name)
+        }
+        sql "INSERT INTO t_kind VALUES (1,10,'+I'), (2,20,'+I')"
+        checkWriter()
+        sql "INSERT INTO t_kind VALUES (1,11,'+U'), (2,20,'-D')"
+        checkWriter()
+        assertEquals(sql("SELECT 1, 11, '+U'"), sql("SELECT id, v, op FROM t_kind"))
+        compareWithSpark("t_kind")
+
+        // Pending files are only visible after an external compactor assigns buckets.
+        2.times { n ->
+            sql "INSERT INTO t_pending SELECT 1, ${n}"
+            checkWriter()
+            assertEquals((n + 1) as long, sql("SELECT COUNT(*) FROM t_pending\$snapshots")[0][0] as long)
+            assertEquals([], sql("SELECT * FROM t_pending"))
+            assertEquals([], sql("SELECT * FROM t_pending\$files"))
+        }
+        compareWithSpark("t_pending")
+
+        sql """INSERT INTO t_vector VALUES (1,NULL), (2,array(CAST(1.5 AS FLOAT),CAST(-3.5 AS FLOAT)))"""
+        checkWriter()
+        assertEquals([[1]], sql("SELECT id FROM t_vector WHERE embedding IS NULL"))
+        assertEquals([[2]], sql("SELECT id FROM t_vector WHERE embedding[1]=1.5 AND embedding[2]=-3.5"))
+        test {
+            sql "INSERT INTO t_vector VALUES (3,array(CAST(1 AS FLOAT)))"
+            exception "dimension"
+        }
+        assertEquals([[1],[2]], sql("SELECT id FROM t_vector ORDER BY id"))
+
+        sql """INSERT INTO t_variant VALUES
+            (1,parse_to_variant('{"n":7}'),array(parse_to_variant('{"n":8}'),CAST(NULL AS VARIANT))),
+            (2,CAST(NULL AS VARIANT),NULL)"""
+        checkWriter()
+        assertEquals([[1,7],[2,null]], sql("SELECT id, CAST(v['n'] AS INT) FROM t_variant ORDER BY id"))
+        assertEquals([[2]], sql("SELECT id FROM t_variant WHERE v IS NULL AND items IS NULL"))
+        assertEquals([[8]], sql("SELECT CAST(items[1]['n'] AS INT) FROM t_variant WHERE items[2] IS NULL AND id=1"))
 
         // Input changelog files retain both inserts even when batch reads collapse the keys.
         def inputBatches = ["SELECT 1, 11", "SELECT 1, 22"]

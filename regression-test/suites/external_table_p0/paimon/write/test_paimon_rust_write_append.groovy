@@ -79,6 +79,11 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         CREATE TABLE paimon.test_paimon_rust_write_db.t_indexed (id INT, category STRING)
         USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet',
             'file-index.bitmap.columns'='category');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_index_types;
+        CREATE TABLE paimon.test_paimon_rust_write_db.t_index_types
+            (id INT, active BOOLEAN, v DOUBLE, d DATE, ts TIMESTAMP_NTZ)
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet',
+            'file-index.bitmap.columns'='active,ts', 'file-index.bloom-filter.columns'='v,d');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_ltz;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_ltz (id INT, ts TIMESTAMP_LTZ)
         USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet');
@@ -237,6 +242,15 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         assertEquals(sql("SELECT CAST(CAST(hours_add(ts, 8) AS DATETIMEV2(6)) AS STRING) FROM (${utcRows}) src ORDER BY id"),
                 sql("SELECT CAST(CAST(ts AS DATETIMEV2(6)) AS STRING) FROM t_ltz ORDER BY id"))
         sql "SET time_zone='${originalTimeZone}'"
+
+        sql """INSERT INTO t_index_types VALUES
+            (1,true,0.5,'1969-12-31','1969-12-31 23:59:59.999999'), (2,false,-1.5,'2020-02-02',NULL)"""
+        checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
+        ["active", "ts"].each { checkIndex("t_index_types", it, "bitmap", 2) }
+        ["v", "d"].each { checkIndex("t_index_types", it, "bloom-filter", 2) }
+        assertEquals([[1]], sql("""SELECT id FROM t_index_types WHERE active AND v=0.5
+            AND d='1969-12-31' AND ts='1969-12-31 23:59:59.999999'"""))
+        assertEquals([[2]], sql("SELECT id FROM t_index_types WHERE ts IS NULL AND v=-1.5"))
 
         def indexedRows = ["SELECT 1 AS id, 'a' AS category UNION ALL SELECT 2,'b' UNION ALL SELECT 3,NULL",
                            "SELECT 4,'a'"]

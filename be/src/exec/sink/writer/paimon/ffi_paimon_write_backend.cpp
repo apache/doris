@@ -259,6 +259,13 @@ public:
                 for (const auto& item : block) {
                     row_bytes += item.column->serialize_size_at(end);
                 }
+                // Arrow pads even a null VECTOR to its declared width. The Doris
+                // array has no elements for that row, so serialize_size_at misses it.
+                for (const auto& [index, padding] : _vector_null_bytes) {
+                    if (block.get_by_position(index).column->is_null_at(end)) {
+                        row_bytes += padding;
+                    }
+                }
                 // Reject a row that cannot fit the admitted writer budget before copying it
                 // into Arrow. Unlike a fixed row limit, this can be raised for a retry.
                 if (std::cmp_greater(row_bytes, _budget)) {
@@ -508,6 +515,13 @@ private:
             if (schema->field(static_cast<int>(i))->name() != column_names[i]) {
                 return Status::InvalidArgument("Paimon Rust input columns must follow table order");
             }
+            const auto& type = schema->field(static_cast<int>(i))->type();
+            if (type->id() == arrow::Type::FIXED_SIZE_LIST) {
+                const auto& list = static_cast<const arrow::FixedSizeListType&>(*type);
+                const auto width = std::max(1, list.value_type()->byte_width());
+                _vector_null_bytes.emplace_back(
+                        i, static_cast<size_t>(list.list_size()) * (width + 1));
+            }
         }
         _convertor =
                 std::make_unique<paimon::PaimonArrowBlockConvertor>(schema, _state->timezone_obj());
@@ -603,6 +617,7 @@ private:
     RustHandle<paimon_write_builder, paimon_write_builder_free> _builder;
     RustHandle<paimon_table_write, paimon_table_write_free> _writer;
     RustHandle<paimon_commit_messages, paimon_commit_messages_free> _messages;
+    std::vector<std::pair<size_t, size_t>> _vector_null_bytes;
     int64_t _budget = 0;
     int64_t _prepared_payload_bytes = 0;
     RuntimeProfile::Counter* _reserved_counter = nullptr;

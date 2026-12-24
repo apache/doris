@@ -26,6 +26,7 @@ import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
@@ -57,9 +58,11 @@ public final class PaimonRustWriteSupport {
             // A captured STS token can expire during an INSERT; only JNI preserves REST refresh.
             return Optional.of("rest_vended_credentials");
         }
-        // Fixed and dynamic buckets reuse the existing Doris bucket routing or
-        // single-writer distribution. Keep postpone bucket layout on JNI.
-        if (coreOptions.bucket() != -1 && coreOptions.bucket() < 1) {
+        boolean append = table instanceof AppendOnlyFileStoreTable;
+        // Postponed PK files are pending input to external compaction. Neither writer
+        // assigns final buckets or exposes these rows to a batch scan at commit time.
+        boolean postpone = !append && coreOptions.bucket() == BucketMode.POSTPONE_BUCKET;
+        if (!postpone && coreOptions.bucket() != -1 && coreOptions.bucket() < 1) {
             return Optional.of("bucket_mode");
         }
         // Rust's cross-partition assigner rejects TTL-based index state.
@@ -72,10 +75,9 @@ public final class PaimonRustWriteSupport {
         if (coreOptions.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW) {
             return Optional.of("first_row_requires_compaction");
         }
-        boolean append = table instanceof AppendOnlyFileStoreTable;
         String compression = options.get("file.compression");
         // Java lets orc.compress override the generic codec. Rust only writes uncompressed ORC.
-        boolean orc = append && "orc".equalsIgnoreCase(coreOptions.formatType())
+        boolean orc = "orc".equalsIgnoreCase(coreOptions.formatType())
                 && ("none".equalsIgnoreCase(compression) || "uncompressed".equalsIgnoreCase(compression))
                 && "none".equalsIgnoreCase(options.getOrDefault("orc.compress", "none"))
                 && options.keySet().stream().noneMatch(key -> key.startsWith("file.compression.per.level"));
@@ -89,10 +91,15 @@ public final class PaimonRustWriteSupport {
         // would fail at flush even though the primary-key data files are Parquet.
         boolean inputChangelog = !append && "input".equals(options.get("changelog-producer"))
                 && "parquet".equalsIgnoreCase(options.getOrDefault("changelog-file.format", "parquet"));
+        // The C writer prepares level-0 files. DV tables need merge-on-read to
+        // expose them before compaction, even after a successful Java commit.
+        boolean mergeOnRead = !append && Boolean.parseBoolean(options.get("deletion-vectors.merge-on-read"));
         boolean expandedRoute = orc || !"main".equals(CoreOptions.branch(options));
         for (Map.Entry<String, String> option : options.entrySet()) {
             String key = option.getKey();
-            if (supportedIndex(table, key, option.getValue())
+            if ((mergeOnRead && key.equals("deletion-vectors.enabled") && Boolean.parseBoolean(option.getValue()))
+                    || (!append && key.equals("rowkind.field") && supportsRowKind(table, option.getValue()))
+                    || supportedIndex(table, key, option.getValue())
                     || (inputChangelog && key.equals("changelog-producer"))) {
                 expandedRoute = true;
                 continue;
@@ -108,7 +115,8 @@ public final class PaimonRustWriteSupport {
                     || key.startsWith("data-file.external-paths") || key.startsWith("compaction.")
                     || key.startsWith("num-sorted-run.") || key.equals("commit.force-compact")
                     || (key.startsWith("fields.") && key.endsWith(".ignore-delete"))
-                    || key.startsWith("blob.") || key.startsWith("scan.snapshot")
+                    || key.startsWith("blob.") || key.equals("vector.file.format")
+                    || key.equals("pk-vector.index.columns") || key.startsWith("scan.snapshot")
                     || key.startsWith("scan.tag") || key.startsWith("scan.timestamp")
                     || key.startsWith("incremental-") || key.equals("rowkind.field")
                     || (key.equals("changelog-producer") && !option.getValue().equals("none"))
@@ -129,7 +137,9 @@ public final class PaimonRustWriteSupport {
             }
             expandedRoute |= field.defaultValue() != null || field.type() instanceof ArrayType
                     || field.type() instanceof MapType || field.type() instanceof RowType
-                    || field.type() instanceof LocalZonedTimestampType;
+                    || field.type() instanceof LocalZonedTimestampType
+                    || field.type().getTypeRoot() == DataTypeRoot.VARIANT
+                    || field.type().getTypeRoot() == DataTypeRoot.VECTOR;
             if (!supportsType(field.type(), orc, false)) {
                 return Optional.of(field.type() instanceof TimestampType ? "timestamp_precision"
                         : "column_type:" + field.type().getTypeRoot().name());
@@ -140,7 +150,7 @@ public final class PaimonRustWriteSupport {
         // Preserve the existing Parquet routes and keep newly eligible bucket writers on
         // JNI when their default writer would also compact previous files.
         expandedRoute |= "s3a".equals(scheme) || "oss".equals(scheme);
-        if (expandedRoute && (!append || coreOptions.bucket() > 0) && !coreOptions.writeOnly()) {
+        if (expandedRoute && !postpone && (!append || coreOptions.bucket() > 0) && !coreOptions.writeOnly()) {
             return Optional.of("automatic_compaction");
         }
         if (scheme == null || scheme.equals("file")) {
@@ -198,21 +208,48 @@ public final class PaimonRustWriteSupport {
         return staticKeys ? Optional.empty() : Optional.of("s3_credentials_or_region");
     }
 
+    private static boolean supportsRowKind(FileStoreTable table, String name) {
+        // The C binding checks nullability before parsing the event. Java allows a
+        // deduplicate delete to omit non-key values even when they are NOT NULL.
+        for (DataField field : table.schema().fields()) {
+            if (!field.type().isNullable() && !table.primaryKeys().contains(field.name())
+                    && !name.equals(field.name())) {
+                return false;
+            }
+        }
+        return !table.primaryKeys().contains(name) && !table.schema().partitionKeys().contains(name)
+                && !table.schema().bucketKeys().contains(name)
+                && table.schema().fields().stream().anyMatch(field -> name.equals(field.name())
+                        && field.type().getTypeRoot() == DataTypeRoot.VARCHAR && field.defaultValue() == null);
+    }
+
     private static boolean supportedIndex(FileStoreTable table, String key, String columns) {
         if (!key.equals("file-index.bloom-filter.columns") && !key.equals("file-index.bitmap.columns")) {
             return false;
         }
         for (String name : columns.split(",", -1)) {
             if (table.schema().fields().stream().noneMatch(field -> field.name().equals(name.trim())
-                    && supportsIndexType(field.type()))) {
+                    && supportsIndexType(field.type(), key.equals("file-index.bitmap.columns")))) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean supportsIndexType(DataType type) {
+    private static boolean supportsIndexType(DataType type, boolean bitmap) {
+        // The SDK's bitmap codec supports booleans, while only Bloom has a byte-array hash.
         switch (type.getTypeRoot()) {
+            case BOOLEAN:
+                return bitmap;
+            case BINARY:
+            case VARBINARY:
+                return !bitmap;
+            case FLOAT:
+            case DOUBLE:
+            case DATE:
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+            case CHAR:
             case TINYINT:
             case SMALLINT:
             case INTEGER:
@@ -256,6 +293,12 @@ public final class PaimonRustWriteSupport {
             case CHAR:
                 // Keep nested CHAR on JNI for recursive padding even when the top-level check misses it.
                 return !nested && !orc;
+            case VECTOR:
+                // Only top-level inline vectors have fixed-width budget accounting.
+                return !orc && !nested;
+            case VARIANT:
+                // Variant V2 exports the SDK's binary value/metadata struct for Parquet.
+                return !orc;
             case BINARY:
             case DECIMAL:
             case DATE:

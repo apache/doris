@@ -543,6 +543,59 @@ TEST_F(FfiPaimonWriteBackendTest, UncompressedOrcReleasesPreparedFilesOnAbort) {
     EXPECT_EQ(file_count(), 0);
 }
 
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, RejectsOversizedNullVectorBeforeArrowAllocation) {
+    config::paimon_rust_writer_memory_limit_bytes = 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, RejectsOversizedNullVectorBeforeArrowAllocation) {
+    _sink.__set_column_names({"embedding"});
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,"fields":[{"id":0,"name":"embedding",
+        "type":{"type":"VECTOR","element":"FLOAT","length":300000}}],
+        "highestFieldId":0,"partitionKeys":[],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"parquet"},"timeMillis":0
+    })");
+    auto opened = open();
+    ASSERT_TRUE(opened.ok()) << opened;
+    auto type = make_nullable(std::make_shared<DataTypeArray>(std::make_shared<DataTypeFloat32>()));
+    auto data = type->create_column();
+    data->insert_default();
+    Block block({{std::move(data), type, "embedding"}});
+    auto status = write(block);
+    EXPECT_EQ(status.code(), ErrorCode::QUERY_MEMORY_EXCEEDED) << status;
+    EXPECT_EQ(counter("ArrowBufferBytes"), 0);
+    ASSERT_TRUE(_writer->abort().ok());
+}
+
+TEST_F(FfiPaimonWriteBackendTest, FixedSizeVectorPreservesNullParentsAndRejectsWrongWidth) {
+    _sink.__set_column_names({"embedding"});
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,"fields":[{"id":0,"name":"embedding",
+        "type":{"type":"VECTOR","element":"FLOAT","length":2}}],
+        "highestFieldId":0,"partitionKeys":[],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"parquet"},"timeMillis":0
+    })");
+    auto opened = open();
+    ASSERT_TRUE(opened.ok()) << opened;
+    auto element = make_nullable(std::make_shared<DataTypeFloat32>());
+    auto type = make_nullable(std::make_shared<DataTypeArray>(element));
+    auto data = type->create_column();
+    data->insert_default();
+    data->insert(Field::create_field<TYPE_ARRAY>(
+            Array {Field::create_field<TYPE_FLOAT>(1.5f), Field::create_field<TYPE_FLOAT>(-3.5f)}));
+    Block block({{std::move(data), type, "embedding"}});
+    auto written = write(block);
+    ASSERT_TRUE(written.ok()) << written;
+    auto invalid = type->create_column();
+    invalid->insert(Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_FLOAT>(1.5f)}));
+    Block short_vector({{std::move(invalid), type, "embedding"}});
+    auto status = write(short_vector);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("dimension"), std::string::npos) << status;
+    ASSERT_TRUE(_writer->abort().ok());
+    EXPECT_EQ(file_count(), 0);
+}
+
 TEST_F(FfiPaimonWriteBackendTest, IndexedNestedOverwriteReleasesFilesAfterRejectedReport) {
     _sink.__set_write_mode(TPaimonWriteMode::OVERWRITE);
     _sink.__set_column_names({"id", "items"});
