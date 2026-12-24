@@ -84,8 +84,9 @@ suite("non_nullable_mv_rewrite") {
     String queryId = sql("SELECT last_query_id()")[0][0].toString()
     boolean searchedIndex = false
     for (int attempt = 0; attempt < 30 && !searchedIndex; attempt++) {
-        String profile = Http.GET("http://${context.config.feHttpAddress}/api/profile/text/?query_id=${queryId}",
-                false, false, context.config.feHttpUser, context.config.feHttpPassword).toString()
+        String profile = Http.opsGet("http://${context.config.feHttpAddress}/api/profile/text/?query_id=${queryId}",
+                false, false,
+                context.config.feHttpUser, context.config.feHttpPassword).toString()
         def counters = profile =~ /AnnIndexTopNSearchCnt:\s*([0-9]+)/
         searchedIndex = counters.any { it[1].toLong() > 0 }
         if (!searchedIndex) {

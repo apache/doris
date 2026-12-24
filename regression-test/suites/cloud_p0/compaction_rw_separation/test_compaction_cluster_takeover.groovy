@@ -49,9 +49,9 @@ suite('test_compaction_cluster_takeover', 'docker') {
     options.cloudMode = true
 
     def getTabletStatus = { ip, port, tablet_id ->
-        def url = "http://${ip}:${port}/api/compaction/show?tablet_id=${tablet_id}"
-        def response = new URL(url).text
-        return new JsonSlurper().parseText(response)
+        def (code, out, err) = be_show_tablet_status(ip, port.toString(), tablet_id.toString())
+        assertEquals(0, code, err)
+        return new JsonSlurper().parseText(out)
     }
 
     def getBeIpAndPort = { cluster_name ->
@@ -172,9 +172,7 @@ suite('test_compaction_cluster_takeover', 'docker') {
         // (Using BE config instead of ALTER TABLE because ALTER TABLE disable_auto_compaction
         // has a known bug and may not take effect immediately)
         logger.info("Enabling auto compaction on read cluster BE...")
-        def (code, out, err) = curl("POST",
-            String.format("http://%s:%s/api/update_config?disable_auto_compaction=false",
-                readBe.ip, readBe.http_port))
+        def (code, out, err) = update_be_config(readBe.ip, readBe.http_port, "disable_auto_compaction", "false")
         logger.info("Update config response: code=${code}, out=${out}")
 
         // Wait for auto compaction to run on the read cluster
@@ -223,13 +221,9 @@ suite('test_compaction_cluster_takeover', 'docker') {
 
         // Enable auto compaction on both clusters
         logger.info("Enabling auto compaction on both cluster BEs...")
-        def (code3, out3, err3) = curl("POST",
-            String.format("http://%s:%s/api/update_config?disable_auto_compaction=false",
-                writeBe.ip, writeBe.http_port))
+        def (code3, out3, err3) = update_be_config(writeBe.ip, writeBe.http_port, "disable_auto_compaction", "false")
         logger.info("Enable primary auto compaction response: code=${code3}, out=${out3}")
-        def (code4, out4, err4) = curl("POST",
-            String.format("http://%s:%s/api/update_config?disable_auto_compaction=false",
-                readBe.ip, readBe.http_port))
+        def (code4, out4, err4) = update_be_config(readBe.ip, readBe.http_port, "disable_auto_compaction", "false")
         logger.info("Enable secondary auto compaction response: code=${code4}, out=${out4}")
 
         // Wait for auto compaction to run

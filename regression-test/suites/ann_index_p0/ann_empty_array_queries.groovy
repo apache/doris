@@ -26,7 +26,7 @@ suite("ann_empty_array_queries", "nonConcurrent") {
             for (def cache : ['AnnIndexResultCache', 'SegmentCache', 'DataPageCache']) {
                 httpTest {
                     endpoint "${hosts[backendId]}:${ports[backendId]}"
-                    uri "/api/clear_cache/${cache}"
+                    opsUri "/api/clear_cache/${cache}"
                     op 'get'
                     check { code, body ->
                         assertEquals(200, code)

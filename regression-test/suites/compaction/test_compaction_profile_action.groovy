@@ -72,7 +72,7 @@ suite("test_compaction_profile_action", "p0") {
                 ["e-2000"] as String[])
 
         // Step 3: Basic query - GET /api/compaction/profile - verify JSON response format
-        def (code, out, err) = curl("GET", baseUrl)
+        def (code, out, err) = opsGet(baseUrl)
         logger.info("Basic profile query: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(0, code)
         def json = parseJson(out.trim())
@@ -126,7 +126,7 @@ suite("test_compaction_profile_action", "p0") {
         assertTrue(profile.cost_time_ms >= 0, "cost_time_ms should be non-negative")
 
         // Step 6: Test top_n filter - ?top_n=1 returns exactly 1 record
-        def (code2, out2, err2) = curl("GET", baseUrl + "?top_n=1")
+        def (code2, out2, err2) = opsGet(baseUrl + "?top_n=1")
         logger.info("top_n=1 query: code=" + code2 + ", out=" + out2)
         assertEquals(0, code2)
         def json2 = parseJson(out2.trim())
@@ -134,7 +134,7 @@ suite("test_compaction_profile_action", "p0") {
         assertEquals(1, json2.compaction_profiles.size())
 
         // Step 7: Test tablet_id filter - ?tablet_id=X returns records for that tablet
-        def (code3, out3, err3) = curl("GET", baseUrl + "?tablet_id=" + tablet_id)
+        def (code3, out3, err3) = opsGet(baseUrl + "?tablet_id=" + tablet_id)
         logger.info("tablet_id filter query: code=" + code3 + ", out=" + out3)
         assertEquals(0, code3)
         def json3 = parseJson(out3.trim())
@@ -152,7 +152,7 @@ suite("test_compaction_profile_action", "p0") {
         assertTrue(tabletProfile.input_row_num > 0, "input_row_num should be positive")
 
         // Step 8: Test compact_type filter - ?compact_type=cumulative
-        def (code4, out4, err4) = curl("GET", baseUrl + "?compact_type=cumulative")
+        def (code4, out4, err4) = opsGet(baseUrl + "?compact_type=cumulative")
         logger.info("compact_type filter query: code=" + code4 + ", out=" + out4)
         assertEquals(0, code4)
         def json4 = parseJson(out4.trim())
@@ -164,7 +164,7 @@ suite("test_compaction_profile_action", "p0") {
         }
 
         // Step 9: Test combined filters - ?tablet_id=X&top_n=1
-        def (code5, out5, err5) = curl("GET", baseUrl + "?tablet_id=" + tablet_id + "&top_n=1")
+        def (code5, out5, err5) = opsGet(baseUrl + "?tablet_id=" + tablet_id + "&top_n=1")
         logger.info("Combined filter query: code=" + code5 + ", out=" + out5)
         assertEquals(0, code5)
         def json5 = parseJson(out5.trim())
@@ -176,7 +176,7 @@ suite("test_compaction_profile_action", "p0") {
         }
 
         // Step 10: Test invalid params - ?top_n=-1 returns error
-        def (code6, out6, err6) = curl("GET", baseUrl + "?top_n=-1")
+        def (code6, out6, err6) = opsGet(baseUrl + "?top_n=-1")
         logger.info("Invalid top_n query: code=" + code6 + ", out=" + out6)
         assertEquals(0, code6)
         def json6 = parseJson(out6.trim())
@@ -185,7 +185,7 @@ suite("test_compaction_profile_action", "p0") {
                 "Invalid top_n=-1 should return error response")
 
         // Step 11: Test non-existent tablet - returns empty array
-        def (code7, out7, err7) = curl("GET", baseUrl + "?tablet_id=999999999")
+        def (code7, out7, err7) = opsGet(baseUrl + "?tablet_id=999999999")
         logger.info("Non-existent tablet query: code=" + code7 + ", out=" + out7)
         assertEquals(0, code7)
         def json7 = parseJson(out7.trim())

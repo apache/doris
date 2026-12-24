@@ -414,7 +414,7 @@ class Suite implements GroovyInterceptable {
                 }
                 tabletList.eachWithIndex { tablet, index ->
                     if (!ready.contains(index)) {
-                        def status = Http.GET(tablet.CompactionStatus.toString(), true, false,
+                        def status = Http.opsGet(tablet.CompactionStatus.toString(), true, false,
                                 context.config.feHttpUser, context.config.feHttpPassword)
                         lastStates["${tablet.TabletId}@${tablet.BackendId}"] = status
                         if (RowsetMetaUtils.coversVersion(status, version)) {
@@ -446,7 +446,7 @@ class Suite implements GroovyInterceptable {
         if (!isCloudMode()) {
             String metaUrl = tablet.MetaUrl.toString()
             metaUrl += (metaUrl.contains('?') ? '&' : '?') + 'byte_to_base64=true'
-            def header = Http.GET(metaUrl, true, false,
+            def header = Http.opsGet(metaUrl, true, false,
                     context.config.feHttpUser, context.config.feHttpPassword)
             Assertions.assertTrue(header.rs_metas instanceof List, "tablet header is missing rs_metas")
             def meta = header.rs_metas.find { (it.end_version as long) == version }
@@ -1776,6 +1776,18 @@ class Suite implements GroovyInterceptable {
 
     void restore(Closure actionSupplier) {
         runAction(new RestoreAction(context), actionSupplier)
+    }
+
+    // Keep curl's [exitCode, stdout, stderr] result and the caller's retry budget.
+    List opsGet(String url, int timeoutSec = 10, int maxRetries = 10, String user = "", String password = "") {
+        def request = Http.opsRequest(url, user, password)
+        return curl("GET", request.url, null, timeoutSec, request.user, request.password, maxRetries)
+    }
+
+    List opsPost(String url, String body = null, int timeoutSec = 10, int maxRetries = 10,
+                 String user = "", String password = "") {
+        def request = Http.opsRequest(url, user, password)
+        return curl("POST", request.url, body, timeoutSec, request.user, request.password, maxRetries)
     }
 
     void httpTest(Closure actionSupplier) {
@@ -3641,9 +3653,8 @@ class Suite implements GroovyInterceptable {
             httpTest {
                 op "get"
                 endpoint feEndPoint
-                uri "/api/profile?query_id=${query_id}"
+                opsUri "/api/profile?query_id=${query_id}", context.config.feHttpUser, context.config.feHttpPassword
                 check check_func
-                basicAuthorization "${context.config.feHttpUser}","${context.config.feHttpPassword}"
             }
         }
 
@@ -3755,7 +3766,7 @@ class Suite implements GroovyInterceptable {
             def beIp = ipList.get(id)
             def bePort = portList.get(id)
             // get the config value from be
-            def (code, out, err) = curl("GET", String.format("http://%s:%s/api/show_config?conf_item=%s", beIp, bePort, paramName))
+            def (code, out, err) = show_be_config(beIp, bePort, paramName)
             assertTrue(code == 0)
             assertTrue(out.contains(paramName))
             // parsing
@@ -3777,7 +3788,7 @@ class Suite implements GroovyInterceptable {
             def beIp = ipList.get(id)
             def bePort = portList.get(id)
             logger.info("set be_id ${id} ${paramName} to ${paramValue}".toString())
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
+            def (code, out, err) = update_be_config(beIp, bePort, paramName, paramValue)
             assertTrue(out.contains("OK"))
         }
     }
@@ -3791,7 +3802,7 @@ class Suite implements GroovyInterceptable {
             def bePort = portList.get(id)
             def paramValue = backendId_to_params.get(id)
             logger.info("set be_id ${id} ${paramName} to ${paramValue}".toString())
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
+            def (code, out, err) = update_be_config(beIp, bePort, paramName, paramValue)
             assertTrue(out.contains("OK"))
         }
     }
@@ -3801,14 +3812,7 @@ class Suite implements GroovyInterceptable {
         for (def tablet_info : tablets) {
             logger.info("tablet: $tablet_info")
             def compact_url = tablet_info.get("CompactionStatus")
-            String command = "curl ${compact_url}"
-            if ((context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false) {
-                command = url.replace("http://", "https://") + " --cert " + context.config.otherConfigs.get("trustCert") + " --cacert " + context.config.otherConfigs.get("trustCACert") + " --key " + context.config.otherConfigs.get("trustCAKey")
-            }
-            Process process = command.execute()
-            def code = process.waitFor()
-            def err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-            def out = process.getText()
+            def (code, out, err) = opsGet(compact_url)
             logger.info("code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
 
@@ -3894,7 +3898,7 @@ class Suite implements GroovyInterceptable {
         def ret = [:]
         bes.each { be ->
             // {"msg":"OK","code":0,"data":{"host":"128.2.51.2","tablets":[{"tablet_id":10560},{"tablet_id":10554},{"tablet_id":10552}]},"count":3}
-            def data = Http.GET("http://${be.host}:${be.httpPort}/tablets_json?limit=all", true).data
+            def data = Http.opsGet("http://${be.host}:${be.httpPort}/tablets_json?limit=all", true).data
             def tablets = data.tablets.collect { it.tablet_id as String }
             tablets.each{
                 ret[it] = data.host
@@ -3940,7 +3944,7 @@ class Suite implements GroovyInterceptable {
 
         segmentFiles.each {
             // curl '175.40.51.3:8040/api/file_cache?op=hash&value=0200000000000004694889e84c76391cfd52ec7db0a483ba_0.dat'
-            def data = Http.GET("http://${beHttpPort}/api/file_cache?op=hash&value=${it}", true)
+            def data = Http.opsGet("http://${beHttpPort}/api/file_cache?op=hash&value=${it}", true)
             // {"hash":"2b79c649a1766dad371054ee168f0574"}
             logger.info("get tablet {} segmentFile {}, response {}", tabletId, it, data)
             hashValues << data.hash

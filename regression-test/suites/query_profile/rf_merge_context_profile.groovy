@@ -27,31 +27,36 @@ suite('rf_merge_context_profile', 'nonConcurrent') {
     sql 'insert into rf_merge_profile_build values (2), (4)'
 
     sql 'set enable_profile=true'
+    // With unknown column statistics, the pruner can remove a Bloom filter selected by CI.
+    sql 'set enable_runtime_filter_prune=false'
     sql "set runtime_filter_mode='LOCAL'"
-    String localPlan = sql('''explain select p.k, p.v from rf_merge_profile_probe p
-                              join [broadcast] rf_merge_profile_build b on p.k = b.k order by p.k''').toString()
-    assertTrue(localPlan.contains('runtime filters: RF'))
-    order_qt_join '''select p.k, p.v from rf_merge_profile_probe p
-                     join [broadcast] rf_merge_profile_build b on p.k = b.k order by p.k'''
+    String localJoin = '''from rf_merge_profile_probe p
+                          join [broadcast] rf_merge_profile_build b on p.k = b.k order by p.k'''
+    String localQuery = "select p.k, p.v ${localJoin}"
+    explain {
+        sql localQuery
+        contains 'INNER JOIN(BROADCAST)'
+        contains 'runtime filters: RF'
+    }
+    order_qt_join localQuery
 
-    // The profile check is tied to this query text, not to an unrelated latest profile.
-    // Ten seconds is the FE's normal completion window; the helper's 30-second default
-    // would hide a delayed final report.
+    // Only the projection changes so the profile lookup can identify this execution.
+    // Keep the FE's ten-second completion window to catch a delayed final report.
     String token = UUID.randomUUID().toString()
-    sql """select '${token}' as profile_marker, p.k, p.v from rf_merge_profile_probe p
-           join [broadcast] rf_merge_profile_build b on p.k = b.k
-           where p.k > 0 order by p.k"""
+    sql "select '${token}' as profile_marker, p.k, p.v ${localJoin}"
     new ProfileAction(context).getProfileBySql(token, ['Fragment'], 10000, 200)
 
-    // The shuffle hint puts the probe scan across an Exchange from the join, so
-    // these RFs exercise remote merge/publish even on a one-BE test cluster. Only query
-    // correctness is checked: remote RF contexts keep their original delayed lifetime.
+    // Bucket shuffle can keep the probe scan in the join fragment even with [shuffle].
+    // Force a remote filter and check only the result, as remote profiles can finish later.
     sql "set runtime_filter_mode='GLOBAL'"
-    String remotePlan = sql('''explain select p.k, p.v from rf_merge_profile_probe p
-                               join [shuffle] rf_merge_profile_build b on p.k = b.k order by p.k''').toString()
-    assertTrue(remotePlan.contains('INNER JOIN('), remotePlan)
-    assertTrue(remotePlan.contains('VEXCHANGE'), remotePlan)
-    assertTrue(remotePlan.contains('runtime filters: RF'), remotePlan)
-    order_qt_remote '''select p.k, p.v from rf_merge_profile_probe p
-                       join [shuffle] rf_merge_profile_build b on p.k = b.k order by p.k'''
+    sql 'set enable_bucket_shuffle_join=false'
+    String remoteQuery = '''select p.k, p.v from rf_merge_profile_probe p
+                            join [shuffle] rf_merge_profile_build b on p.k = b.k order by p.k'''
+    explain {
+        sql remoteQuery
+        contains 'INNER JOIN(PARTITIONED)'
+        contains 'VEXCHANGE'
+        contains 'runtime filters: RF'
+    }
+    order_qt_remote remoteQuery
 }
