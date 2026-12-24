@@ -20,6 +20,7 @@ package org.apache.doris.nereids.processor.post;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.processor.post.materialize.LazyMaterializeTopN;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
+import org.apache.doris.nereids.util.GroupJoinFusionUtils;
 import org.apache.doris.nereids.util.MoreFieldsThread;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TRuntimeFilterMode;
@@ -88,6 +89,11 @@ public class PlanPostProcessors {
         }
         builder.add(new TopNScanOpt());
         builder.add(new FragmentProcessor());
+        // Runtime filter expr_order indexes the join conjuncts. Align them before generating
+        // filters, only when the translator can actually use GroupJoin.
+        if (GroupJoinFusionUtils.isEnabled(cascadesContext.getConnectContext())) {
+            builder.add(new AlignGroupJoinConjunctOrder());
+        }
         if (!cascadesContext.getConnectContext().getSessionVariable().getRuntimeFilterMode()
                         .toUpperCase().equals(TRuntimeFilterMode.OFF.name())) {
             builder.add(new RegisterParent());
