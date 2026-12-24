@@ -651,12 +651,10 @@ TEST_F(AnnOmpThreadBudgetTest, ConfigurationRejectsInvalidReservations) {
     // field; test::set_config() would refuse them.
     test::expect_config_change(config::ann_index_build_threads_per_task);
     for (int value : {-2, 0}) {
-        config::ann_index_build_threads_per_task = value;
-        EXPECT_FALSE(validate()) << value;
+        EXPECT_FALSE(validate(&value)) << value;
     }
     for (int value : {-1, 1, 4}) {
-        config::ann_index_build_threads_per_task = value;
-        EXPECT_TRUE(validate()) << value;
+        EXPECT_TRUE(validate(&value)) << value;
     }
 }
 
