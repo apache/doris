@@ -452,7 +452,8 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
             }
         }
         for (long shadowIdxId : indexIdMap.keySet()) {
-            MaterializedIndexMeta originalIndexMeta = tbl.getIndexMetaByIndexId(indexIdMap.get(shadowIdxId));
+            long originIndexId = indexIdMap.get(shadowIdxId);
+            MaterializedIndexMeta originalIndexMeta = tbl.getIndexMetaByIndexId(originIndexId);
             // it's ok to not use originalIndexMeta's sessionVariables,
             // because the sync mv MaterializedIndexMeta cannot be schema changed
             // (e.g. alter sync_mv modify sync_mv_column is not allowed)
@@ -460,8 +461,9 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                     indexSchemaVersionAndHashMap.get(shadowIdxId).schemaVersion,
                     indexSchemaVersionAndHashMap.get(shadowIdxId).schemaHash,
                     indexShortKeyMap.get(shadowIdxId), TStorageType.COLUMN,
-                    tbl.getKeysTypeByIndexId(indexIdMap.get(shadowIdxId)), originalIndexMeta.getDefineStmt(),
-                    indexChange ? indexes : originalIndexMeta.getIndexes(), null);
+                    tbl.getKeysTypeByIndexId(originIndexId), originalIndexMeta.getDefineStmt(),
+                    SchemaChangeHandler.getIndexesForIndexMeta(originIndexId, tbl.getBaseIndexId(),
+                            indexChange ? indexes : originalIndexMeta.getIndexes()), null);
             MaterializedIndexMeta shadowIndexMeta = tbl.getIndexMetaByIndexId(shadowIdxId);
             shadowIndexMeta.setWhereClause(originalIndexMeta.getWhereClause());
         }

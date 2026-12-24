@@ -87,3 +87,11 @@ test_changelog_rollup_idx_case		idx_v2		v2						INVERTED
 0	1	10	100	1000	abc	11	22	33	44	\N	\N
 1	1	10	100	1000	xyz	12	22	33	44	abc	11
 
+-- !heavy_rollup_base_data --
+1	10	100	\N
+2	20	200	\N
+3	30	300	33
+
+-- !heavy_rollup_base_index --
+1
+

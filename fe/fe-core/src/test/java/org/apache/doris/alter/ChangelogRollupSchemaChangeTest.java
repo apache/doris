@@ -30,10 +30,12 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Lists;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 public class ChangelogRollupSchemaChangeTest extends TestWithFeService {
@@ -376,8 +378,8 @@ public class ChangelogRollupSchemaChangeTest extends TestWithFeService {
                     .map(Index::getIndexName).collect(Collectors.toList());
             List<String> r2IndexNames = table.getIndexMetaByIndexId(r2Id).getIndexes().stream()
                     .map(Index::getIndexName).collect(Collectors.toList());
-            Assertions.assertEquals(Lists.newArrayList("idx_v1"), r1IndexNames);
-            Assertions.assertEquals(Lists.newArrayList("idx_v1"), r2IndexNames);
+            Assertions.assertTrue(r1IndexNames.isEmpty());
+            Assertions.assertTrue(r2IndexNames.isEmpty());
         } finally {
             table.readUnlock();
         }
@@ -392,6 +394,54 @@ public class ChangelogRollupSchemaChangeTest extends TestWithFeService {
             List<String> baseIndexNames = table.getBaseIndexMeta().getIndexes().stream()
                     .map(Index::getIndexName).collect(Collectors.toList());
             Assertions.assertEquals(Lists.newArrayList("idx_v1"), baseIndexNames);
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    @Test
+    public void testHeavyRollupDropClearsStaleSecondaryIndexMeta() throws Exception {
+        createTable("CREATE TABLE test_changelog_rollup.dup_heavy_rollup_idx (\n"
+                + "    k1 INT,\n"
+                + "    k2 INT,\n"
+                + "    v1 INT,\n"
+                + "    INDEX idx_k2 (k2) USING INVERTED\n"
+                + ") DUPLICATE KEY(k1, k2)\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "ROLLUP (\n"
+                + "    r1(k2, k1, v1)\n"
+                + ")\n"
+                + "PROPERTIES (\n"
+                + "    'replication_num' = '1'\n"
+                + ");");
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test_changelog_rollup");
+        OlapTable table = (OlapTable) db.getTableOrMetaException("dup_heavy_rollup_idx", Table.TableType.OLAP);
+        long rollupId = table.getIndexIdByName("r1");
+
+        table.writeLock();
+        try {
+            table.getIndexMetaByIndexId(rollupId).setIndexes(table.getIndexes());
+        } finally {
+            table.writeUnlock();
+        }
+
+        alterTableSync("ALTER TABLE test_changelog_rollup.dup_heavy_rollup_idx DROP COLUMN k2 FROM r1");
+        Awaitility.await().atMost(30, TimeUnit.SECONDS)
+                .until(() -> table.getState() == OlapTable.OlapTableState.NORMAL);
+
+        table.readLock();
+        try {
+            Assertions.assertEquals(Lists.newArrayList("idx_k2"),
+                    table.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+            Assertions.assertEquals(Lists.newArrayList("idx_k2"),
+                    table.getBaseIndexMeta().getIndexes().stream()
+                            .map(Index::getIndexName).collect(Collectors.toList()));
+            Assertions.assertEquals(Lists.newArrayList(),
+                    table.getIndexMetaByIndexId(table.getIndexIdByName("r1")).getIndexes().stream()
+                            .map(Index::getIndexName).collect(Collectors.toList()));
+            Assertions.assertEquals(Lists.newArrayList("k1", "v1"),
+                    getVisibleColumnNames(table, "r1"));
         } finally {
             table.readUnlock();
         }
