@@ -1019,14 +1019,11 @@ final class IcebergPartitionUtils {
         List<IcebergRawPartition> partitions = new ArrayList<>();
         try (CloseableIterable<FileScanTask> scanTasks = scan.planFiles()) {
             // Reuse the list that PARTITIONS already read. With an expired origin snapshot, PARTITIONS
-            // falls back to spec 0. Legacy v1 manifest paths can also synthesize spec 0, and fast append
-            // can carry those descriptors into a list without file counts. Neither form proves attribution.
+            // falls back to spec 0. Legacy v1 paths can synthesize spec 0 even if later writers fill in
+            // the file counts. Their manifests have sequence 0, which is retained by newer manifest lists.
             boolean stableAttribution = scanSnapshot.manifestListLocation() != null
                     && scanSnapshot.allManifests(partitionsTable.io()).stream().allMatch(
-                            manifest -> manifest.partitionSpecId() == 0
-                                    && manifest.addedFilesCount() != null
-                                    && manifest.existingFilesCount() != null
-                                    && manifest.deletedFilesCount() != null);
+                            manifest -> manifest.partitionSpecId() == 0 && manifest.sequenceNumber() > 0);
             for (FileScanTask task : scanTasks) {
                 CloseableIterable<StructLike> rows = task.asDataTask().rows();
                 for (StructLike row : rows) {

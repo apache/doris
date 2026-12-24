@@ -29,6 +29,11 @@ import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.apache.avro.file.DataFileStream;
+import org.apache.avro.file.DataFileWriter;
+import org.apache.avro.generic.GenericDatumReader;
+import org.apache.avro.generic.GenericDatumWriter;
+import org.apache.avro.generic.GenericRecord;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
@@ -77,8 +82,8 @@ import java.util.stream.Collectors;
  * whose first step is {@code resolveTableForRead -> catalogOps.loadTable} (logged as {@code loadTable:db1.t1}).
  * The spec generation must be read before each lookup because an external spec-only commit changes neither the
  * snapshot nor schema id; object identity therefore proves a derived-cache hit while load counts prove generation
- * checks still happen. The raw partition cache (PERF-02) is passed null throughout, so object identity comes
- * directly from cache A. The partition math/merge parity itself is covered by {@link IcebergPartitionUtilsTest}.
+ * checks still happen. Tests that isolate cache A disable the raw partition cache (PERF-02).
+ * The partition math and merge parity are covered by {@link IcebergPartitionUtilsTest}.
  */
 public class IcebergConnectorMetadataPartitionViewCacheTest {
 
@@ -241,15 +246,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
 
     @Test
     public void legacyV1ManifestPathsDoNotProveSpecAttribution() throws IOException {
-        InMemoryCatalog catalog = new InMemoryCatalog();
-        catalog.initialize("test", Collections.emptyMap());
-        catalog.createNamespace(Namespace.of("db1"));
-        TableIdentifier id = TableIdentifier.of("db1", "t1");
-        PartitionSpec day = PartitionSpec.builderFor(PARTITIONED_SCHEMA).day("ts").build();
-        Table table = catalog.createTable(id, PARTITIONED_SCHEMA, day, Map.of(TableProperties.FORMAT_VERSION, "1"));
-        table.updateSpec().renameField("ts_day", "renamed_day").commit();
-        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/legacy.parquet", "renamed_day=2024-01-02"))
-                .commit();
+        Table table = legacyV1RenamedDayTable();
 
         Snapshot origin = table.currentSnapshot();
         ManifestFile manifest = origin.dataManifests(table.io()).get(0);
@@ -285,6 +282,90 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
                 () -> Assertions.assertEquals(List.of("ts_day=19724", "ts_day=19754"), mvccNames(Optional.of(listed))),
                 () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
                         listed.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList()));
+    }
+
+    @Test
+    public void countedLegacyV1ManifestKeepsUnknownBoundsAfterUpgrade() throws IOException {
+        Table table = legacyV1RenamedDayTable();
+
+        Snapshot original = table.currentSnapshot();
+        ManifestFile originalManifest = original.dataManifests(table.io()).get(0);
+        Assertions.assertEquals(1, originalManifest.partitionSpecId());
+        // Iceberg 0.7 wrote file counts with the synthetic spec 0 but did not record row totals.
+        String legacyList = copyV1ListWithSyntheticSpec(table.io(), original, false);
+        replaceSnapshotManifestList(table, legacyList);
+        ConnectorMvccPartitionView legacy = IcebergPartitionUtils.buildMvccPartitionView(table, original.snapshotId());
+
+        table.updateProperties().set(TableProperties.FORMAT_VERSION, "2").commit();
+        ConnectorMvccPartitionView upgradedLegacy = IcebergPartitionUtils.buildMvccPartitionView(
+                table, original.snapshotId());
+
+        // A new v2 list requires row totals. Include them in the old list for the copy-forward case.
+        String copyForwardList = copyV1ListWithSyntheticSpec(table.io(), original, true);
+        replaceSnapshotManifestList(table, copyForwardList);
+        table.updateSpec().renameField("renamed_day", "ts_day").commit();
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/new.parquet", "ts_day=2024-02-01")).commit();
+        Snapshot upgraded = table.currentSnapshot();
+        Assertions.assertTrue(upgraded.sequenceNumber() > 0);
+        ManifestFile inherited = upgraded.dataManifests(table.io()).stream()
+                .filter(manifest -> manifest.path().equals(originalManifest.path())).findFirst().orElseThrow();
+        Assertions.assertEquals(0, inherited.partitionSpecId());
+        Assertions.assertEquals(0, inherited.sequenceNumber());
+        Assertions.assertEquals(1, inherited.addedFilesCount());
+        Assertions.assertEquals(0, inherited.existingFilesCount());
+        Assertions.assertEquals(0, inherited.deletedFilesCount());
+        ConnectorMvccPartitionView modern = IcebergPartitionUtils.buildMvccPartitionView(table, upgraded.snapshotId());
+
+        Assertions.assertAll(
+                () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN),
+                        legacy.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList()),
+                () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN),
+                        upgradedLegacy.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList()),
+                () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
+                        modern.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList()));
+    }
+
+    private static String copyV1ListWithSyntheticSpec(FileIO io, Snapshot snapshot, boolean keepRowTotals)
+            throws IOException {
+        String originalList = snapshot.manifestListLocation();
+        String copy = originalList + (keepRowTotals ? ".with-rows.avro" : ".without-rows.avro");
+        try (DataFileStream<GenericRecord> reader = new DataFileStream<>(
+                    io.newInputFile(originalList).newStream(), new GenericDatumReader<>());
+                DataFileWriter<GenericRecord> writer = new DataFileWriter<>(new GenericDatumWriter<>())) {
+            writer.create(reader.getSchema(), io.newOutputFile(copy).create());
+            GenericRecord descriptor = reader.next();
+            descriptor.put("partition_spec_id", 0);
+            if (!keepRowTotals) {
+                descriptor.put("added_rows_count", null);
+                descriptor.put("existing_rows_count", null);
+                descriptor.put("deleted_rows_count", null);
+            }
+            writer.append(descriptor);
+        }
+        return copy;
+    }
+
+    private static void replaceSnapshotManifestList(Table table, String manifestList) throws IOException {
+        TableOperations operations = ((HasTableOperations) table).operations();
+        TableMetadata published = operations.current();
+        ObjectNode metadata = (ObjectNode) JsonUtil.mapper().readTree(TableMetadataParser.toJson(published));
+        ObjectNode snapshot = (ObjectNode) metadata.get("snapshots").get(0);
+        snapshot.put("manifest-list", manifestList);
+        operations.commit(published, TableMetadataParser.fromJson(metadata));
+        table.refresh();
+    }
+
+    private static Table legacyV1RenamedDayTable() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        PartitionSpec day = PartitionSpec.builderFor(PARTITIONED_SCHEMA).day("ts").build();
+        Table table = catalog.createTable(id, PARTITIONED_SCHEMA, day, Map.of(TableProperties.FORMAT_VERSION, "1"));
+        table.updateSpec().renameField("ts_day", "renamed_day").commit();
+        table.newFastAppend().appendFile(dayFile(table.spec(), "s3://b/legacy.parquet", "renamed_day=2024-01-02"))
+                .commit();
+        return table;
     }
 
     @Test
