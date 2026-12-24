@@ -229,7 +229,9 @@ TEST(BkdContainerRoundtripTest, NativeBkdSurvivesASealedContainer) {
         EXPECT_GT(sections.index_offset, 0U);
 
         std::unique_ptr<BkdReader> reader;
-        ASSERT_TRUE(BkdReader::open(file.get(), sections, &reader).ok());
+        ASSERT_TRUE(
+                BkdReader::open(file.get(), sections, static_cast<uint32_t>(points.size()), &reader)
+                        .ok());
         EXPECT_EQ(reader->point_count(), points.size());
         EXPECT_EQ(reader->doc_count(), container.stats().doc_count);
         EXPECT_EQ(reader->leaf_count(), container.stats().leaf_count);
@@ -258,7 +260,7 @@ TEST(BkdContainerRoundtripTest, EmptyIndexIsAZeroLengthBlobFile) {
     EXPECT_EQ(sections.data_length, 0U);
 
     std::unique_ptr<BkdReader> reader;
-    ASSERT_TRUE(BkdReader::open(file.get(), sections, &reader).ok());
+    ASSERT_TRUE(BkdReader::open(file.get(), sections, /*doc_id_end=*/0, &reader).ok());
     EXPECT_TRUE(reader->empty());
     EXPECT_EQ(reader->point_count(), 0U);
 
@@ -279,7 +281,8 @@ TEST(BkdContainerRoundtripTest, LookupManyWorksOverTheContainer) {
     BkdSections sections;
     ASSERT_TRUE(container.open(&file, &sections).ok());
     std::unique_ptr<BkdReader> reader;
-    ASSERT_TRUE(BkdReader::open(file.get(), sections, &reader).ok());
+    ASSERT_TRUE(BkdReader::open(file.get(), sections, static_cast<uint32_t>(points.size()), &reader)
+                        .ok());
 
     // Ascending and deduplicated, as lookup_many requires.
     const std::vector<int64_t> wanted = {-30, -7, 0, 3, 12, 29, 500};

@@ -17,6 +17,9 @@
 
 #include "storage/index/inverted/snii/snii_bkd_index_reader.h"
 
+#include <fmt/format.h>
+
+#include "common/cast_set.h"
 #include "common/check.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/bkd_field_encoding.h"
@@ -77,7 +80,8 @@ Status SniiBkdIndexReader::_get_searcher(const IndexQueryContextPtr& context,
     context->stats->inverted_index_searcher_cache_miss++;
     RETURN_IF_ERROR(
             _index_file_reader->init(config::inverted_index_read_buffer_size, context->io_ctx));
-    auto opened = DORIS_TRY(_index_file_reader->open_snii_bkd_index(&_index_meta, context->io_ctx));
+    auto opened = DORIS_TRY(_index_file_reader->open_snii_bkd_index(
+            &_index_meta, context->io_ctx, cast_set<uint32_t>(_rows_of_segment)));
 
     if (!enable_searcher_cache) {
         *searcher = opened.get();
@@ -140,8 +144,14 @@ Status SniiBkdIndexReader::query(const IndexQueryContextPtr& context,
         return Status::OK();
     }
 
-    RETURN_IF_ERROR(searcher->reader->range(bounds.lower, bounds.lower_inclusive, bounds.upper,
-                                            bounds.upper_inclusive, bit_map.get()));
+    // The segment iterator only logs this status before it evaluates the predicate row by row, so
+    // the status names the file to rebuild.
+    if (Status status = searcher->reader->range(bounds.lower, bounds.lower_inclusive, bounds.upper,
+                                                bounds.upper_inclusive, bit_map.get());
+        !status.ok()) {
+        return status.prepend(fmt::format("SNII BKD index {} in {}: ", _index_meta.index_id(),
+                                          _index_file_reader->get_index_file_path(&_index_meta)));
+    }
     bit_map->runOptimize();
     // insert_query_cache, not cache->insert: it is the one that honours
     // enable_inverted_index_query_cache, so a query that opted out of the cache

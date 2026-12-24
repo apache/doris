@@ -161,6 +161,9 @@ Status build(const std::vector<Point>& points, FieldType field_type, uint32_t po
     return Status::OK();
 }
 
+// Every golden case's doc ids lie below this.
+constexpr uint32_t kGoldenDocIdEnd = 200;
+
 // Lays the two sub-files out inside a container image at non-zero offsets and
 // opens a reader over it. The reader borrows the file, so both come back.
 struct Opened {
@@ -182,7 +185,7 @@ Status open_over(const std::vector<uint8_t>& index_bytes, const std::vector<uint
     image.insert(image.end(), 2, 0xC3);
 
     out->file = std::make_unique<MemoryFileReader>(std::move(image));
-    return BkdReader::open(out->file.get(), sections, &out->reader);
+    return BkdReader::open(out->file.get(), sections, kGoldenDocIdEnd, &out->reader);
 }
 
 // ---------------------------------------------------------------------------
