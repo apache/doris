@@ -40,26 +40,36 @@ namespace {
 constexpr auto NAME = "datasketches_quantiles_doubles_union_agg";
 using Sketch = datasketches::quantiles_sketch<double, std::less<>, CustomStdAllocator<double>>;
 
-void validate_items(const Sketch& sketch, bool base_sorted, int error_code) {
-    const double min = sketch.get_min_item();
-    const double max = sketch.get_max_item();
+// Validate Compact SerVer 3 items directly from the serialized bytes before
+// Sketch::deserialize(). quantiles_sketch::const_iterator copies the entire sketch
+// by value in both begin() and end(), which would triple peak memory on every read.
+void validate_serialized_items(const char* data, uint16_t k, uint64_t n, bool base_sorted,
+                               int error_code) {
+    constexpr size_t METADATA_SIZE = 32;
+    const double min = unaligned_load<double>(data + 16);
+    const double max = unaligned_load<double>(data + 24);
     if (std::isnan(min) || std::isnan(max) || min > max) {
         throw Exception(error_code, "{}: invalid sketch extrema", NAME);
     }
+    const uint64_t bb_items = n % (2 * k);
+    const uint64_t bit_pattern = n / (2 * k);
+    const uint64_t num_levels = std::popcount(bit_pattern);
     // Exact inputs are replayed item by item on merge. A recorded endpoint
     // absent from the items would be lost, e.g. [10, 20] claiming a minimum of 0.
     // Compaction, on the other hand, can legitimately discard either endpoint.
-    const bool exact = !sketch.is_estimation_mode();
+    const bool exact = bit_pattern == 0;
     bool seen_min = false;
     bool seen_max = false;
-    uint64_t previous_weight = 0;
+    const char* ptr = data + METADATA_SIZE;
+
     double previous = 0;
-    // Use the raw iterator to reject NaNs before any sort.
-    for (const auto& [value, weight] : sketch) {
+    for (uint64_t i = 0; i < bb_items; ++i) {
+        const double value = unaligned_load<double>(ptr);
+        ptr += sizeof(double);
         if (std::isnan(value) || value < min || value > max) {
             throw Exception(error_code, "{}: invalid retained item", NAME);
         }
-        if ((weight > 1 || base_sorted) && weight == previous_weight && value < previous) {
+        if (base_sorted && i > 0 && value < previous) {
             throw Exception(error_code, "{}: unsorted sketch level", NAME);
         }
         if (exact) {
@@ -67,7 +77,19 @@ void validate_items(const Sketch& sketch, bool base_sorted, int error_code) {
             seen_max |= value == max;
         }
         previous = value;
-        previous_weight = weight;
+    }
+    for (uint64_t level = 0; level < num_levels; ++level) {
+        for (uint64_t i = 0; i < k; ++i) {
+            const double value = unaligned_load<double>(ptr);
+            ptr += sizeof(double);
+            if (std::isnan(value) || value < min || value > max) {
+                throw Exception(error_code, "{}: invalid retained item", NAME);
+            }
+            if (i > 0 && value < previous) {
+                throw Exception(error_code, "{}: unsorted sketch level", NAME);
+            }
+            previous = value;
+        }
     }
     if (exact && (!seen_min || !seen_max)) {
         throw Exception(error_code, "{}: inconsistent exact sketch extrema", NAME);
@@ -109,15 +131,13 @@ Sketch read_sketch(StringRef bytes, int error_code) {
         if (bytes.size != METADATA_SIZE + retained * sizeof(double)) {
             throw Exception(error_code, "{}: inconsistent sketch size", NAME);
         }
+        validate_serialized_items(bytes.data, k, n, flags & SORTED, error_code);
     }
 
     try {
         auto sketch = Sketch::deserialize(bytes.data, bytes.size);
         if (bytes.size != sketch.get_serialized_size_bytes()) {
             throw Exception(error_code, "{}: inconsistent sketch size", NAME);
-        }
-        if (!sketch.is_empty()) {
-            validate_items(sketch, flags & SORTED, error_code);
         }
         return sketch;
     } catch (const Exception&) {

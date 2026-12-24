@@ -17,8 +17,12 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.agg;
 
+import org.apache.doris.common.FeConstants;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder;
+import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
@@ -33,6 +37,7 @@ import org.apache.doris.nereids.types.HllType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -103,5 +108,92 @@ class DataSketchesQuantilesDoublesUnionAggTest {
         Assertions.assertTrue(distinct.isDistinct());
         Assertions.assertThrows(AnalysisException.class, distinct::checkLegalityBeforeTypeCoercion);
         Assertions.assertThrows(AnalysisException.class, distinct::checkLegalityAfterRewrite);
+    }
+
+    @Test
+    void testFlightSqlPrepareDefersUnboundParameters() {
+        boolean savedRunningUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = true;
+        try {
+            ConnectContext ctx = ConnectContext.forFlight("test-peer");
+            StatementContext stmtCtx = new StatementContext();
+            stmtCtx.setPrepareStage(true);
+            ctx.setStatementContext(stmtCtx);
+            ctx.setThreadLocalInfo();
+
+            FlightSqlPlaceholder rankParam =
+                    new FlightSqlPlaceholder(stmtCtx.getNextPlaceholderId(), DoubleType.INSTANCE);
+            FlightSqlPlaceholder criteriaParam =
+                    new FlightSqlPlaceholder(stmtCtx.getNextPlaceholderId(), VarcharType.SYSTEM_DEFAULT);
+            DataSketchesQuantilesDoublesUnionAgg agg =
+                    new DataSketchesQuantilesDoublesUnionAgg(SKETCH, rankParam, criteriaParam);
+
+            agg.checkLegalityBeforeTypeCoercion();
+            Assertions.assertSame(agg, agg.rewriteWhenAnalyze());
+            agg.checkLegalityAfterRewrite();
+
+            DataSketchesQuantilesDoublesUnionAgg distinct = agg.withDistinctAndChildren(true, agg.children());
+            Assertions.assertThrows(AnalysisException.class, distinct::checkLegalityBeforeTypeCoercion);
+            Assertions.assertThrows(AnalysisException.class, distinct::checkLegalityAfterRewrite);
+
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> new DataSketchesQuantilesDoublesUnionAgg(SKETCH, new DoubleLiteral(2.0))
+                            .rewriteWhenAnalyze());
+
+            stmtCtx.setPrepareStage(false);
+            Assertions.assertThrows(AnalysisException.class, agg::checkLegalityBeforeTypeCoercion);
+            Assertions.assertThrows(AnalysisException.class, agg::rewriteWhenAnalyze);
+        } finally {
+            ConnectContext.remove();
+            FeConstants.runningUnitTest = savedRunningUnitTest;
+        }
+    }
+
+    @Test
+    void testMysqlPrepareDefersPlaceholderParameters() {
+        boolean savedRunningUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = true;
+        try {
+            ConnectContext ctx = new ConnectContext();
+            StatementContext stmtCtx = new StatementContext();
+            stmtCtx.setPrepareStage(true);
+            ImmutableList<Placeholder> placeholders = ImmutableList.of(
+                    new Placeholder(stmtCtx.getNextPlaceholderId()),
+                    new Placeholder(stmtCtx.getNextPlaceholderId()));
+            stmtCtx.setPlaceholders(placeholders);
+            ctx.setStatementContext(stmtCtx);
+            ctx.setThreadLocalInfo();
+
+            DataSketchesQuantilesDoublesUnionAgg agg = new DataSketchesQuantilesDoublesUnionAgg(
+                    SKETCH, new StringLiteral("0"), new StringLiteral("1"));
+            agg.checkLegalityBeforeTypeCoercion();
+            Assertions.assertSame(agg, agg.rewriteWhenAnalyze());
+            agg.checkLegalityAfterRewrite();
+
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> new DataSketchesQuantilesDoublesUnionAgg(
+                            SKETCH, SlotReference.of("r", DoubleType.INSTANCE)).checkLegalityBeforeTypeCoercion());
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> new DataSketchesQuantilesDoublesUnionAgg(
+                            SKETCH, new StringLiteral("0"), SKETCH).checkLegalityBeforeTypeCoercion());
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> new DataSketchesQuantilesDoublesUnionAgg(
+                            new IntegerLiteral(1), new StringLiteral("0")).checkLegalityBeforeTypeCoercion());
+            DataSketchesQuantilesDoublesUnionAgg distinct = agg.withDistinctAndChildren(true, agg.children());
+            Assertions.assertThrows(AnalysisException.class, distinct::checkLegalityBeforeTypeCoercion);
+
+            stmtCtx.setPlaceholders(ImmutableList.of());
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> new DataSketchesQuantilesDoublesUnionAgg(SKETCH, new DoubleLiteral(2.0))
+                            .rewriteWhenAnalyze());
+
+            stmtCtx.setPlaceholders(placeholders);
+            stmtCtx.setPrepareStage(false);
+            Assertions.assertThrows(AnalysisException.class, agg::checkLegalityBeforeTypeCoercion);
+            Assertions.assertThrows(AnalysisException.class, agg::rewriteWhenAnalyze);
+        } finally {
+            ConnectContext.remove();
+            FeConstants.runningUnitTest = savedRunningUnitTest;
+        }
     }
 }

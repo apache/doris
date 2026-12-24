@@ -153,6 +153,43 @@ TEST_F(DataSketchesQuantilesTest, RestoreFirstPartialInPlace) {
     EXPECT_EQ(result(dst.data()), 5);
 }
 
+TEST_F(DataSketchesQuantilesTest, RestoreDenseFirstPartialInPlace) {
+    // Exercise the dense (n >= k) path where adopt() moves instead of copying.
+    // At k = 4096 and n = 32767 (8*k - 1), the base buffer (8191 items) and two levels
+    // (4096 items each) are populated (~128 KiB retained), so deserialize + merge peaks ~96 KiB
+    // higher than in-place deserialize_and_merge.
+    AggregateFunctionGuard dst(fn.get());
+    AggregateFunctionGuard src(fn.get());
+    AggregateFunctionGuard scratch(fn.get());
+    add(src.data(), image(4096, 32767), 0.5, "INCLUSIVE");
+    const auto dense_bytes = serialize(src.data());
+    const auto expected_dense_result = result(src.data());
+    fn->reset(src.data());
+
+    int64_t in_place_peak = 0;
+    {
+        SCOPED_PEAK_MEM(&in_place_peak);
+        BufferReadable reader(StringRef(dense_bytes.data(), dense_bytes.size()));
+        fn->deserialize_and_merge(dst.data(), scratch.data(), reader, arena);
+        EXPECT_FALSE(reader.has_remaining());
+    }
+    EXPECT_FALSE(result(scratch.data()));
+    EXPECT_EQ(result(dst.data()), expected_dense_result);
+
+    fn->reset(dst.data());
+    fn->reset(scratch.data());
+    int64_t copy_merge_peak = 0;
+    {
+        SCOPED_PEAK_MEM(&copy_merge_peak);
+        restore(scratch.data(), dense_bytes);
+        fn->merge(dst.data(), scratch.data(), arena);
+    }
+    EXPECT_EQ(result(dst.data()), expected_dense_result);
+    EXPECT_GT(in_place_peak, 0);
+    EXPECT_LT(in_place_peak, 200 * 1024);
+    EXPECT_GT(copy_merge_peak - in_place_peak, 64 * 1024);
+}
+
 TEST_F(DataSketchesQuantilesTest, MixedPrecisionAcrossExchange) {
     const auto small = image(2, 2);
     const auto large = image(128, 256, 3);
