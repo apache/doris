@@ -16,6 +16,7 @@
 // under the License.
 
 suite("small_segment") {
+    sql "set ann_index_max_distance_computations = 0;"
     sql "set enable_segment_limit_pushdown=true;"
 
     // Test that ANN index is not built when segment size is smaller than required training rows

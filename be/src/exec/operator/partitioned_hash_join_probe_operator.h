@@ -27,7 +27,7 @@
 #include "exec/operator/join_build_sink_operator.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/spill_utils.h"
-#include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/spill/spill_file.h"
 #include "exec/spill/spill_file_reader.h"
 #include "exec/spill/spill_file_writer.h"
@@ -228,6 +228,12 @@ public:
     Status pull(doris::RuntimeState* state, Block* output_block, bool* eos) const override;
 
     bool need_more_input_data(RuntimeState* state) const override;
+    bool is_blockable(RuntimeState* state) const override {
+        // The inner probe has its own RuntimeState. Its prepared expressions can
+        // require synchronous FILE reads even before that state exists.
+        return JoinProbeOperatorX::is_blockable(state) ||
+               _inner_probe_operator->has_blockable_expressions();
+    }
     DataDistribution required_data_distribution(RuntimeState* state) const override {
         return _inner_probe_operator->required_data_distribution(state);
     }

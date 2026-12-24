@@ -27,6 +27,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
@@ -34,6 +35,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.HashSet;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.Phaser;
@@ -43,6 +47,48 @@ class TableStatsMetaTest {
     private static final long BASE_INDEX_ID = 10001L;
     private static final long ROLLUP_INDEX_ID = 10002L;
     private static final String BASE_INDEX_NAME = "baseIndex";
+
+    @Test
+    void columnCollectionTimeSurvivesReplayAndKeepsTheWriterZone() {
+        String local = "2025-01-01 10:00:00";
+        long nineUtc = Instant.parse("2025-01-01T09:00:00Z").toEpochMilli();
+        AnalysisInfo job = analyzeJob();
+        job.recordCollectionTime("col1", local, ZoneOffset.UTC, 7);
+        TableStatsMeta meta = new TableStatsMeta();
+        meta.update(job, null);
+        job.clearCollectionTimes();
+        TableStatsMeta replayed = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(meta), TableStatsMeta.class);
+        ColStatsMeta column = replayed.findColumnStatsMeta(BASE_INDEX_NAME, "col1");
+        Assertions.assertNull(column.collectionBefore(local, nineUtc));
+        Assertions.assertNull(column.collectionBefore(local, nineUtc + 3_600_999));
+        ColStatsMeta.CollectionTime first = column.collectionBefore(local, nineUtc + 3_601_000);
+        Assertions.assertNotNull(first);
+        Assertions.assertNull(column.collectionBefore("2025-01-01 01:00:00", nineUtc + 3_601_000));
+
+        // Publish a later result between the freshness check and the field check on the same column.
+        job = analyzeJob();
+        job.recordCollectionTime("col1", "2025-01-01 11:00:00", ZoneOffset.UTC, 7);
+        replayed.update(job, null);
+        Assertions.assertNull(column.collectionBefore(local, Long.MAX_VALUE));
+        Assertions.assertTrue(first.matchesField(7));
+        Assertions.assertFalse(first.matchesField(8));
+
+        job.recordCollectionTime("col1", local, ZoneOffset.ofHours(8), 7);
+        replayed.update(job, null);
+        Assertions.assertNotNull(column.collectionBefore(local, nineUtc));
+        job.recordCollectionTime("col1", "2025-11-02 01:30:00", ZoneId.of("America/New_York"), 7);
+        replayed.update(job, null);
+        Assertions.assertNull(column.collectionBefore("2025-11-02 01:30:00", Long.MAX_VALUE));
+    }
+
+    @Test
+    void preUpgradeColumnDoesNotAuthorizeReplacingManualStatistics() {
+        // Before per-column tracking, analyzing a different column could clear the table flag
+        // while the cached row still contained a manual override.
+        ColStatsMeta old = GsonUtils.GSON.fromJson("{\"updateTime\":1000,\"rowCount\":100}", ColStatsMeta.class);
+        Assertions.assertEquals(100, old.rowCount);
+        Assertions.assertNull(old.collectionBefore("2025-01-01 00:00:00", Long.MAX_VALUE));
+    }
 
     private OlapTable mockOlapTable() {
         // The snapshot test repeatedly calls these getters from both threads.

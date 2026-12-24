@@ -50,10 +50,42 @@ TEST(FileScanRequestBuilderTest, MergesNestedProjectionAndKeepsStableBlockPositi
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& projection = request.non_predicate_columns[0];
     EXPECT_EQ(projection.column_id(), LocalColumnId(5));
-    ASSERT_FALSE(projection.project_all_children);
+    ASSERT_FALSE(projection.is_full());
     ASSERT_EQ(projection.children.size(), 2);
     EXPECT_EQ(projection.children[0].local_id(), 0);
     EXPECT_EQ(projection.children[1].local_id(), 2);
+}
+
+TEST(FileScanRequestBuilderTest, RejectsDuplicateChildrenWithinOneProjection) {
+    FileScanRequest request;
+    FileScanRequestBuilder builder(&request);
+    auto root = LocalColumnIndex::partial_local(0);
+    auto nested = LocalColumnIndex::partial_local(1);
+    nested.children = {LocalColumnIndex::local(0), LocalColumnIndex::local(0)};
+    root.children.push_back(nested);
+    EXPECT_FALSE(builder.add_predicate_column(root).ok());
+    EXPECT_TRUE(request.predicate_columns.empty());
+    EXPECT_TRUE(request.local_positions.empty());
+}
+
+TEST(FileScanRequestBuilderTest, ChildlessPartialKeepsWholeValueAcrossMerges) {
+    const auto whole = LocalColumnIndex::partial_local(5);
+    auto narrow = LocalColumnIndex::partial_local(5);
+    narrow.children = {LocalColumnIndex::local(1), LocalColumnIndex::local(2)};
+    narrow.children[1].timestamp_is_adjusted_to_utc = false;
+    for (bool whole_first : {true, false}) {
+        FileScanRequest request;
+        FileScanRequestBuilder builder(&request);
+        ASSERT_TRUE(builder.add_non_predicate_column(whole_first ? whole : narrow).ok());
+        ASSERT_TRUE(builder.add_predicate_column(whole_first ? narrow : whole).ok());
+        ASSERT_EQ(request.predicate_columns.size(), 1);
+        const auto& merged = request.predicate_columns.front();
+        EXPECT_TRUE(merged.is_full());
+        EXPECT_TRUE(is_child_projected(&merged, 0));
+        ASSERT_EQ(merged.children.size(), 1);
+        EXPECT_EQ(merged.children.front().local_id(), 2);
+        EXPECT_EQ(merged.children.front().timestamp_is_adjusted_to_utc, false);
+    }
 }
 
 // Scenario: predicate scan columns dominate non-predicate columns because file readers return
@@ -127,7 +159,7 @@ void expect_eager_shared_projection(const FileScanRequest& request, bool full_ou
     ASSERT_EQ(request.local_positions.size(), 1);
     EXPECT_EQ(request.local_positions.at(LocalColumnId(5)), LocalIndex(0));
     const auto& projection = request.predicate_columns[0];
-    EXPECT_EQ(projection.project_all_children, full_output);
+    EXPECT_EQ(projection.is_full(), full_output);
     if (!full_output) {
         ASSERT_EQ(projection.children.size(), 2);
         EXPECT_EQ(projection.children[0].local_id(), 0);
@@ -184,16 +216,16 @@ TEST(FileScanRequestBuilderTest, CountCarriersKeepOriginalDeferredAndResidualPre
     ASSERT_TRUE(builder.add_predicate_column(std::move(key)).ok());
     EXPECT_TRUE(request.is_count_star_placeholder(LocalColumnId(0)));
     const auto& promoted = request.predicate_columns.back();
-    EXPECT_FALSE(promoted.project_all_children);
+    EXPECT_FALSE(promoted.is_full());
     ASSERT_EQ(promoted.children.size(), 1);
     EXPECT_EQ(promoted.children[0].local_id(), 2);
 }
 
 void expect_merged_presence_projection(const LocalColumnIndex& merged) {
-    EXPECT_FALSE(merged.read_null_only);
-    EXPECT_FALSE(merged.project_all_children);
+    EXPECT_FALSE(merged.is_null_only());
+    EXPECT_FALSE(merged.is_full());
     ASSERT_EQ(merged.children.size(), 1);
-    EXPECT_FALSE(merged.children.front().read_null_only);
+    EXPECT_FALSE(merged.children.front().is_null_only());
     ASSERT_EQ(merged.children.front().children.size(), 1);
     EXPECT_EQ(merged.children.front().children.front().local_id(), 2);
 }

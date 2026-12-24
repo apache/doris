@@ -175,6 +175,27 @@ TEST_F(ExternalTableSinkHashPartitionerTest, PaimonFixedBucketUsesSdkCompatibleC
     ASSERT_TRUE(partitioner.close(&_state).ok());
 }
 
+TEST_F(ExternalTableSinkHashPartitionerTest, PaimonCloneRetainsRouterAndHandlesEmptyBlocks) {
+    std::unique_ptr<PartitionFunction> clone;
+    {
+        PaimonFixedBucketPartitionFunction function(8, 4, {0}, {0});
+        ASSERT_TRUE(function.init({slot_ref()}).ok());
+        ASSERT_TRUE(function.prepare(&_state, *_row_descriptor).ok());
+        ASSERT_TRUE(function.open(&_state).ok());
+        ASSERT_TRUE(function.clone(&_state, clone).ok());
+        ASSERT_TRUE(function.close(&_state).ok());
+    }
+    Block input = block({1});
+    std::vector<uint32_t> channels;
+    ASSERT_TRUE(clone->get_partitions(&_state, &input, 8, channels).ok());
+    EXPECT_EQ(channels, std::vector<uint32_t> {0});
+    Block empty = block({});
+    ASSERT_TRUE(clone->get_partitions(&_state, &empty, 8, channels).ok());
+    EXPECT_TRUE(channels.empty());
+    EXPECT_FALSE(clone->get_partitions(&_state, &input, 4, channels).ok());
+    ASSERT_TRUE(clone->close(&_state).ok());
+}
+
 TEST_F(ExternalTableSinkHashPartitionerTest, PaimonFunctionReportsLogicalPartitionCount) {
     PaimonFixedBucketPartitionFunction function(8, 4, {}, {0});
 

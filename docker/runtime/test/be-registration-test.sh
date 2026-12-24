@@ -35,9 +35,11 @@ PROBE_TIMEOUT=3
 log_stderr() { :; }
 create_account() { :; }
 get_compute_group_name() { [[ $scenario != no_group ]]; }
-date() { echo "$now"; }
+# Use a deterministic clock for the polling deadline.
+unset SECONDS
 sleep() {
     now=$((now + $1))
+    SECONDS=$now
     if (( now > 110 )); then
         echo "$scenario exceeded the probe budget" >&2
         exit 1
@@ -45,12 +47,14 @@ sleep() {
 }
 
 show_frontends() {
+    [[ $scenario != frontend_error ]] || return 1
     if [[ $scenario != no_leader ]]; then
         printf 'Name\tHost\tRole\tIsMaster\tPort\nfe\t192.0.2.2\tFOLLOWER\ttrue\t9030\n'
     fi
 }
 
 show_backends() {
+    [[ $scenario != backend_error ]] || return 1
     if [[ $scenario == visible || ($scenario == failover && $1 == fe2) ]]; then
         printf '1\t%s\t9050\n' "$MY_IP"
     elif [[ $scenario == delayed && $now -ge 102 ]]; then
@@ -83,6 +87,7 @@ add_self_as_backend() {
 
 check() {
     local scenario=$1 now=100 adds=0 rc=0
+    SECONDS=$now
     check_and_register "$2" || rc=$?
     if [[ "$rc:$adds:$now" != "$3" ]]; then
         echo "$scenario expected status:adds:time $3, got $rc:$adds:$now" >&2
@@ -103,3 +108,5 @@ check no_leader fe1 1:0:103
 check no_group fe1 1:0:103
 check denied fe1 1:1:100
 check failover fe1,fe2 0:1:103
+check frontend_error fe1 1:0:100
+check backend_error fe1 1:0:100

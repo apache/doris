@@ -73,7 +73,7 @@ suite("test_agg_keys_fold_order", "nonConcurrent") {
             if (!isCloudMode()) {
                 // Check that the compaction ran, so the query below reads the folded rowset.
                 def tablets = sql_return_maparray("SHOW TABLETS FROM ${table}")
-                def (code, out, err) = curl("GET", tablets[0].MetaUrl)
+                def (code, out, err) = opsGet(tablets[0].MetaUrl)
                 assertEquals(0, code)
                 assertEquals(1, parseJson(out.trim()).rs_metas.size(),
                         "expected the full compaction to leave one rowset")

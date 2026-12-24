@@ -27,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <ostream>
+#include <span>
 #include <vector>
 
 #ifdef __AVX2__
@@ -147,6 +148,10 @@ public:
     uint64_t dictionary_generation() const override { return _dictionary_generation; }
 
     Status decode_dictionary_indices(size_t num_values, std::vector<uint32_t>* indices) override;
+    Status decode_dictionary_indices_into(std::span<uint32_t> indices, size_t row_offset);
+    Status decode_selected_dictionary_indices_into(const ParquetSelection& selection,
+                                                   std::span<uint32_t> indices,
+                                                   size_t row_offset = 0);
 
     Status decode_selected_dictionary_indices(const ParquetSelection& selection,
                                               std::vector<uint32_t>* indices) override;
@@ -160,7 +165,7 @@ public:
                                              ParquetDictionaryValueConsumer& consumer) override {
         const size_t num_dictionary_values = dictionary_size();
         if (_is_fragmented_selection(selection)) {
-            RETURN_IF_ERROR(_decode_fragmented_selection(selection, num_dictionary_values));
+            RETURN_IF_ERROR(_decode_fragmented_selection(selection, 0));
             return consumer.consume_indices(_skip_indices.data(), selection.selected_values);
         }
         size_t cursor = 0;
@@ -203,8 +208,7 @@ protected:
                selection.selected_values <= selection.ranges.size() * MAX_AVERAGE_RANGE_VALUES;
     }
 
-    Status _decode_fragmented_selection(const ParquetSelection& selection,
-                                        size_t num_dictionary_values);
+    Status _decode_fragmented_selection(const ParquetSelection& selection, size_t row_offset);
 
     Status skip_values(size_t num_values) override {
         return _decode_and_validate_skipped(num_values, 0, dictionary_size());

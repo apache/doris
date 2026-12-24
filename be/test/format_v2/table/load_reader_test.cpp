@@ -55,7 +55,9 @@
 #include "core/data_type/data_type_variant_v2.h"
 #include "format/arrow/arrow_block_convertor.h"
 #include "format/arrow/arrow_row_batch.h"
+#include "format_v2/arrow/arrow_stream_reader.h"
 #include "format_v2/schema_reader.h"
+#include "io/file_factory.h"
 #include "io/fs/kafka_consumer_pipe.h"
 #include "load/delta_writer/push_handler.h"
 #include "load/stream_load/new_load_stream_mgr.h"
@@ -1318,6 +1320,58 @@ TEST_F(LoadArrowPipeTest, UInt32Ipv4PreservesTheUnsignedAddressBits) {
     EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 0), "127.255.255.255");
     EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 1), "128.0.0.0");
     EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 2), "255.255.255.255");
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadArrowPipeTest, ProjectsSecondStructChildFromIpcBeforeReturningBlock) {
+    auto number = make_nullable(std::make_shared<DataTypeInt32>());
+    set_column_type(make_nullable(std::make_shared<DataTypeStruct>(DataTypes {number, number},
+                                                                   Strings {"ignored", "kept"})));
+    arrow::Int32Builder ignored;
+    arrow::Int32Builder kept;
+    arrow::BooleanBuilder validity;
+    ASSERT_TRUE(ignored.AppendValues({11, 12}).ok());
+    ASSERT_TRUE(kept.AppendValues({21, 22}).ok());
+    ASSERT_TRUE(validity.AppendValues(std::vector<bool> {false, true}).ok());
+    auto valid = validity.Finish().ValueOrDie();
+    auto structs =
+            arrow::StructArray::Make({ignored.Finish().ValueOrDie(), kept.Finish().ValueOrDie()},
+                                     arrow::FieldVector {arrow::field("ignored", arrow::int32()),
+                                                         arrow::field("kept", arrow::int32())},
+                                     valid->data()->buffers[1], 1);
+    ASSERT_TRUE(structs.ok());
+    append_batch(arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("raw_value", (*structs)->type())}), 2, {*structs}));
+    ASSERT_TRUE(_pipe->finish().ok());
+
+    auto properties = std::make_shared<io::FileSystemProperties>();
+    properties->system_type = TFileType::FILE_STREAM;
+    auto description = std::make_unique<io::FileDescription>();
+    arrow_stream::ArrowStreamReader reader(properties, description, io, &profile,
+                                           {source_slot.get()}, _context->id.to_thrift());
+    ASSERT_TRUE(reader.init(&state).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    auto projection = LocalColumnIndex::partial_local(0);
+    projection.children.push_back(LocalColumnIndex::local(1));
+    ASSERT_TRUE(FileScanRequestBuilder(request.get()).add_non_predicate_column(projection).ok());
+    ASSERT_TRUE(reader.open(request).ok());
+    Block block;
+    block.insert(
+            {make_nullable(std::make_shared<DataTypeStruct>(DataTypes {number}, Strings {"kept"})),
+             "raw_value"});
+    size_t rows = 0;
+    bool eof = false;
+    auto status = reader.get_block(&block, &rows, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows, 2);
+    const auto& parent = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+    EXPECT_TRUE(parent.is_null_at(0));
+    EXPECT_FALSE(parent.is_null_at(1));
+    const auto& fields = assert_cast<const ColumnStruct&>(parent.get_nested_column());
+    ASSERT_EQ(fields.tuple_size(), 1);
+    EXPECT_EQ(
+            assert_cast<const ColumnNullable&>(fields.get_column(0)).get_nested_column().get_int(1),
+            22);
     ASSERT_TRUE(reader.close().ok());
 }
 

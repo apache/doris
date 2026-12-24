@@ -64,6 +64,9 @@ TLS_CERTIFICATE_PATH=
 #tls_ca_certificate_path specify the path of root ca.
 TLS_CA_CERTIFICATE_PATH=
 
+# shellcheck source=be_registration.sh
+source "$(dirname "${BASH_SOURCE[0]}")/be_registration.sh" || exit 1
+
 log_stderr()
 {
     echo "[`date`] $@" >&2
@@ -133,76 +136,6 @@ resolve_password_from_secret()
     fi
 }
 
-show_backends_with_tls(){
-    local svc=$1
-    backends=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW BACKENDS;' 2>&1`
-    log_stderr "[info] use root no password show backends result $backends ."
-    if echo $backends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "[info] use username and password that configured to show backends."
-        backends=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e 'SHOW BACKENDS;'`
-    fi
-
-    echo "$backends"
-}
-
-# get all backends info to check self exist or not.
-show_backends_with_no_tls(){
-    local svc=$1
-    backends=`timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW BACKENDS;' 2>&1`
-    log_stderr "[info] use root no password show backends result $backends ."
-    if echo $backends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "[info] use username and password that configured to show backends."
-        backends=`timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e 'SHOW BACKENDS;'`
-    fi
-
-    echo "$backends"
-}
-
-show_backends()
-{
-    if [[ "$ENABLE_TLS" == "true" ]]; then
-        show_backends_with_tls $1
-    else
-        show_backends_with_no_tls $1
-    fi
-}
-
-show_frontends_with_no_tls()
-{
-    local addr=$1
-    frontends=`timeout 15 mysql --connect-timeout 2 -h $addr -P $FE_QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
-    log_stderr "[info] use root no password show frontends result $frontends ."
-    if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "[info] use username and passwore that configured to show frontends."
-        frontends=`timeout 15 mysql --connect-timeout 2 -h $addr -P $FE_QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --batch -e 'show frontends;'`
-    fi
-
-    echo "$frontends"
-}
-
-show_frontends_with_tls()
-{
-    local addr=$1
-    frontends=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $FE_QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
-    log_stderr "[info] use root no password show frontends result $frontends ."
-    if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "[info] use username and password that configured to show frontends."
-        frontends=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $FE_QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --batch -e 'show frontends;'`
-    fi
-
-    echo "$frontends"
-}
-
-# get all registered fe in cluster, for check the fe have `MASTER`.
-function show_frontends()
-{
-    if [[ "$ENABLE_TLS" == "true" ]]; then
-        show_frontends_with_tls $1
-    else
-        show_frontends_with_no_tls $1
-    fi
-}
-
 #parse the `$BE_CONFIG` file, passing the key need resolve as parameter.
 parse_confval_from_conf()
 {
@@ -231,6 +164,7 @@ collect_env_info()
     fi
 
     if [[ "x$HOST_TYPE" == "xIP" ]] ; then
+        log_stderr "[warn] HOST_TYPE=IP, so the node registers itself by its Pod IP (IP mode). IP mode is deprecated on Kubernetes and works only while the Pod IPs never change; migrate the cluster to FQDN mode."
         MY_SELF=$MY_IP
     else
         MY_SELF=$MY_HOSTNAME
@@ -272,41 +206,17 @@ parse_tls_connection_variables()
     TLS_CA_CERTIFICATE_PATH=$(parse_confval_from_conf "tls_ca_certificate_path")
 }
 
-get_compute_group_name_with_tls()
-{
-    local pod_0_fqdn=$1
-    local fe_host=$2
-    local compute_group_name
-    if [[ "x$DB_ADMIN_PASSWD" == "x" ]]; then
-        compute_group_name=`./dorisctl get node "${pod_0_fqdn}" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --fe-host "${fe_host}" --user $DB_ADMIN_USER --query-port $FE_QUERY_PORT -o custom-columns=tag.compute_group_name`
-    else
-        compute_group_name=`./dorisctl get node "${pod_0_fqdn}"  --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --fe-host "${fe_host}" --user $DB_ADMIN_USER --password $DB_ADMIN_PASSWD --query-port $FE_QUERY_PORT -o custom-columns=tag.compute_group_name`
-    fi
-    echo $compute_group_name
-}
-
-get_compute_group_name_with_no_tls()
-{
-    local pod_0_fqdn=$1
-    local fe_host=$2
-    local compute_group_name
-    if [[ "x$DB_ADMIN_PASSWD" == "x" ]]; then
-        compute_group_name=`./dorisctl get node "${pod_0_fqdn}" --fe-host "${fe_host}" --user $DB_ADMIN_USER --query-port $FE_QUERY_PORT -o custom-columns=tag.compute_group_name`
-    else
-        compute_group_name=`./dorisctl get node "${pod_0_fqdn}" --fe-host "${fe_host}" --user $DB_ADMIN_USER --password $DB_ADMIN_PASSWD --query-port $FE_QUERY_PORT -o custom-columns=tag.compute_group_name`
-    fi
-    echo $compute_group_name
-}
-
 get_compute_group_name_use_ctl()
 {
-    local pod_0_fqdn=$1
-    local fe_host=$2
-    if [[ "$ENABLE_TLS" == "true" ]]; then
-        get_compute_group_name_with_tls "$pod_0_fqdn" "$fe_host"
-    else
-        get_compute_group_name_with_no_tls "$pod_0_fqdn" "$fe_host"
+    local pod_0_fqdn=$1 fe_host=$2
+    local -a options=(--fe-host "$fe_host" --user "$DB_ADMIN_USER" --query-port "$FE_QUERY_PORT")
+    if [[ -n "$DB_ADMIN_PASSWD" ]]; then
+        options+=(--password="$DB_ADMIN_PASSWD")
     fi
+    if [[ "$ENABLE_TLS" == true ]]; then
+        options+=(--ssl-ca="$TLS_CA_CERTIFICATE_PATH" --ssl-cert="$TLS_CERTIFICATE_PATH" --ssl-key="$TLS_PRIVATE_KEY_PATH")
+    fi
+    "${DORIS_ROOT}/dorisctl" get node "$pod_0_fqdn" "${options[@]}" -o custom-columns=tag.compute_group_name
 }
 
 # get compute group name use the file that contains the statefulset and compute_group_id response, if not exists, use config `COMPUTE_GROUP_CONFIG`.
@@ -332,23 +242,23 @@ function get_compute_group_name()
     local pod_name=`echo $MY_HOSTNAME | awk -F'.' '{print $1}'`
     local pod_0_name=${STATEFULSET_NAME}"-0"
     local pod_0_fqdn=`echo $MY_HOSTNAME | sed "s|${pod_name}|${pod_0_name}|g"`
-    local compute_group_name=$(get_compute_group_name_use_ctl "$pod_0_fqdn" "$fe_host")
-    if [[ "x$compute_group_name" != "x" ]];then
-        log_stderr "use the first deployed pod's fqdn find the compute group name ${compute_group_name} ."
-        COMPUTE_GROUP_NAME=${compute_group_name}
-    else
-       log_stderr "get compute group name failed, use the config value, if first deploying may be waiting the first pod ready."
-       return 1
+    local compute_group_name
+    # Older dorisctl versions print usage or connection errors on stdout
+    # and exit successfully. Never pass those messages to ADD BACKEND.
+    if ! compute_group_name=$(get_compute_group_name_use_ctl "$pod_0_fqdn" "$fe_host") ||
+       [[ ! "$compute_group_name" =~ ^[[:alnum:]_.-]+$ ]]; then
+        log_stderr "[warn] Failed to resolve the compute group of $pod_0_fqdn. Waiting for the first node."
+        return 1
     fi
+    COMPUTE_GROUP_NAME=$compute_group_name
     return 0
 }
 
 create_account_with_no_tls()
 {
     master=$1
-    users=`mysql --connect-timeout 2 -h $master -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
-    if echo $users | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "the 'root' account have set password! not need auto create management account."
+    if ! users=$(mysql --connect-timeout 2 -h $master -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1); then
+        log_stderr "[info] Cannot use passwordless root to create a management account."
         return 0
     fi
     if echo $users | awk '{print $1}' | grep -q -w "$DB_ADMIN_USER" &>/dev/null; then
@@ -362,9 +272,8 @@ create_account_with_no_tls()
 create_account_with_tls()
 {
     master=$1
-    users=`mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $master -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
-    if echo $users | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "the 'root' account have set password! not need auto create management account."
+    if ! users=$(mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $master -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1); then
+        log_stderr "[info] Cannot use passwordless root to create a management account."
         return 0
     fi
     if echo $users | awk '{print $1}' | grep -q -w "$DB_ADMIN_USER" &>/dev/null; then
@@ -378,6 +287,7 @@ create_account_with_tls()
 # create the adminastrater account when first deploying.
 function create_account()
 {
+    [[ $DB_ADMIN_USER != root ]] || return 0
     if [[ "$ENABLE_TLS" == "true" ]]; then
         create_account_with_tls $1
     else
@@ -392,7 +302,7 @@ add_self_as_backend_with_no_tls()
     add_result=`timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e "$add_sql" 2>&1`
     add_status=$?
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
-        add_result=`timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e "$add_sql" 2>&1`
+        add_result=`management_mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e "$add_sql" 2>&1`
         add_status=$?
     fi
     log_stderr "[info] add backend result: $add_result"
@@ -409,7 +319,7 @@ add_self_as_backend_with_tls()
     add_result=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e "$add_sql" 2>&1`
     add_status=$?
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
-        add_result=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e "$add_sql" 2>&1`
+        add_result=`management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e "$add_sql" 2>&1`
         add_status=$?
     fi
     log_stderr "[info] add backend result: $add_result"
@@ -432,15 +342,15 @@ add_self_as_backend()
 function first_deploy_start()
 {
     local svc=$1
-    local deadline memlist fe_memlist add_result=""
+    local memlist fe_memlist add_result=""
+    local started_at=$SECONDS first_probe=true
     local waiting_for_visibility=false
-    deadline=$(($(date +%s) + PROBE_TIMEOUT))
 
     while true
     do
         # SHOW BACKENDS --batch returns BackendId, Host and HeartbeatPort first.
         # A different port on the same host is a different BE.
-        memlist=$(show_backends "$svc")
+        memlist=$(show_backends "$svc") || return 1
         if awk -F '\t' -v ip="$MY_IP" -v host="$MY_HOSTNAME" -v port="$HEARTBEAT_PORT" \
             -v group="$requested_group" '
             $2 != "" && ($2 == ip || $2 == host) && $3 == port {
@@ -459,17 +369,18 @@ function first_deploy_start()
         fi
 
         # Bound every retry, including leader and compute group discovery.
-        if (( $(date +%s) >= deadline )); then
-            log_stderr "[error] Timed out waiting for $MY_SELF:$HEARTBEAT_PORT on FE $svc. Last ADD result: $add_result"
+        if [[ $first_probe == false ]] && (( SECONDS - started_at >= PROBE_TIMEOUT )); then
+            log_stderr "[error] Timed out waiting for $MY_SELF:$HEARTBEAT_PORT on FE $svc."
             return 1
         fi
+        first_probe=false
         if [[ $waiting_for_visibility == true ]]; then
             sleep "$PROBE_INTERVAL"
             continue
         fi
 
         # check fe cluster have master, if fe have not master wait.
-        fe_memlist=`show_frontends $svc`
+        fe_memlist=$(show_frontends "$svc") || return 1
         local pos=`echo "$fe_memlist" | grep '\<IsMaster\>' | awk -F '\t' '{for(i=1;i<NF;i++) {if ($i == "IsMaster") print i}}'`
         local leader=`echo "$fe_memlist" | grep '\<FOLLOWER\>' | awk -v p="$pos" -F '\t' '{if ($p=="true") print $2}'`
         log_stderr "'IsMaster' sequence in columns is $pos master=$leader ."
@@ -519,9 +430,9 @@ function first_deploy_start()
 # `xxx1:port,xxx2:port` as parameter to function.
 function check_and_register()
 {
-    # Keep the group selected for ADD when checking the next FE.
+    # Retain the requested group when checking a second FE.
     local requested_group=""
-    addrs=$1
+    local addrs=$1 addr
     local addrArr=(${addrs//,/ })
     for addr in ${addrArr[@]}
     do
@@ -530,7 +441,7 @@ function check_and_register()
         fi
     done
 
-    log_stderr "[error] Could not confirm backend $MY_SELF:$HEARTBEAT_PORT on any configured FE."
+    log_stderr "[error] Failed to register with any configured FE address."
     return 1
 }
 

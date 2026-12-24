@@ -40,8 +40,8 @@ public class IcebergConnectorProviderSecuritySurfaceTest {
                 surface.jdbcDriverUrlKeys());
         Assertions.assertEquals("iceberg.catalog.type", surface.jdbcDriverUrlFlavorKey());
         Assertions.assertEquals(List.of("kms.endpoint", "hive.metastore.uris", "uri", "metastore.thrift.uris",
-                "dlf.endpoint", "dlf.catalog.endpoint"), surface.ssrfEndpointKeys());
-        Assertions.assertEquals(Map.of("dlf.endpoint", 443, "dlf.catalog.endpoint", 443),
+                "gcs.service.host", "dlf.endpoint", "dlf.catalog.endpoint"), surface.ssrfEndpointKeys());
+        Assertions.assertEquals(Map.of("gcs.service.host", 443, "dlf.endpoint", 443, "dlf.catalog.endpoint", 443),
                 surface.ssrfEndpointDefaultPorts());
     }
 

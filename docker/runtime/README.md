@@ -132,6 +132,49 @@ Manual builds default to Java 17. For an older release, build the Java 8 base
 and pass `JAVA_VERSION=8` or its explicit `BASE_IMAGE` to the component build.
 Do not use `--pull` on a component build that consumes a locally built base.
 
+## Credentials for standalone FE and BE registration
+
+When starting a fresh cluster with secure initialization, set
+`initial_root_password` in the leader's `fe.conf` to the MySQL native password hash
+of the provisioned root password. Mount a read-only MySQL option file into the
+standalone FE and BE containers and set `DORIS_MYSQL_DEFAULTS_FILE` to its path
+inside each container. The runtime user must be able to read the file.
+
+```ini
+[client]
+user=root
+password=<provisioned password>
+```
+
+The standalone entry points use this file for SQL readiness checks, follower
+and BE registration, and BE initialization SQL. Leave the option unset to
+retain passwordless root for clusters that already permit it.
+
+## Credentials for Kubernetes node registration
+
+For a new cluster, supply the same management login to the Operator and to
+all FE and BE Pods. For example, set `spec.authSecret` to the name of a
+Kubernetes basic-auth Secret with `username` set to `root` and a nonempty
+`password`. The entrypoints read the files in `/etc/basic_auth` before
+starting. These files take precedence over `USER` and `PASSWD`.
+
+When FE-0 starts without metadata and finds no existing cluster, it uses
+that root password to prepare the MySQL native hash in its private copy of
+`fe.conf`. An explicit `initial_root_password` takes precedence. Supply the
+matching login password in the Secret. Joining and restarting FEs leave
+stored passwords unchanged. Updating the Secret alone does not rotate them.
+
+Without a root password, a new FE still restricts empty-password root to
+local initialization. Connect over MySQL TCP to `127.0.0.1` inside FE-0,
+set a nonempty root password and update the management login before retrying
+registration. To use a dedicated account, create it and grant `NODE_PRIV`
+before switching credentials. Its password never initializes root.
+
+Pods can still join older clusters that permit passwordless root. A rejected
+management login stops registration. The MySQL retry reads regular option
+files and skips the implicit `.mylogin.cnf`. Keep required connection options
+in `.my.cnf` or a system option file.
+
 ## Runtime changes
 
 - The MySQL CLI comes from Ubuntu's `mysql-client-core` (MySQL 8.4) or
@@ -148,6 +191,16 @@ Do not use `--pull` on a component build that consumes a locally built base.
   them from the pinned doris-operator source. For `dorisctl preflight`, use the
   standalone CLI from the Operator release that matches the target CRDs and
   controller.
+
+## Running FE and BE with docker run or docker compose
+
+Without Kubernetes, the FE and BE images start through `init_fe.sh` and
+`entry_point.sh`, which register the node from `FE_SERVERS`, `FE_ID` and
+`BE_ADDR`. When these addresses are host names, such as compose service names,
+the cluster runs in FQDN mode, and no container IP has to be pinned.
+`FE_CONFIG_EXTRA`, `BE_CONFIG_EXTRA` and `FE_HEAP` set configuration from the
+environment. For a three-FE, three-BE compose file and its details, see
+[docker-compose-demo/build-cluster](docker-compose-demo/build-cluster/README.md).
 
 ## Running FE, BE and Meta Service without root
 

@@ -176,6 +176,7 @@ public class SplitSource {
         }
         // Lazy splits leave FE after initial dispatch; apply the same checks before each RPC response.
         try {
+            splitAssignment.bindBlobReadResources(scanRanges);
             // Keys leave FE only while the target reader and both private transports remain available.
             FileScanEncryptionGuard.checkBatch(scanRanges, () -> {
                 if (!NativeFileEncryptionSupport.supported(backend)) {

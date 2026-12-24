@@ -24,7 +24,7 @@ suite("test_tso_api", "nonConcurrent") {
     def url = String.format("http://%s/api/tso", context.config.feHttpAddress)
 
     // Test 1: Basic TSO API access
-    def result = Http.GET(url, true, true)
+    def result = Http.opsGet(url, true, true)
     logger.info("TSO API response: ${result}")
 
     assertTrue(result.code == 0)
@@ -44,7 +44,7 @@ suite("test_tso_api", "nonConcurrent") {
     assertTrue(data.current_tso_logical_counter >= 0)
 
     // Test local TSO API access
-    def localResult = Http.GET("${url}?local=true", true, true)
+    def localResult = Http.opsGet("${url}?local=true", true, true)
     assertTrue(localResult.code == 0)
     assertEquals(localResult.msg, "success")
     assertTrue(localResult.data.containsKey("window_end_physical_time"))
@@ -77,9 +77,9 @@ suite("test_tso_api", "nonConcurrent") {
     assertEquals(statusCurrentTso, (statusPhysicalTime << 18) | statusLogicalCounter)
 
     // Test 2: Multiple TSO API calls should return consistent increasing values
-    def result1 = Http.GET(url, true, true)
+    def result1 = Http.opsGet(url, true, true)
     Thread.sleep(10) // Small delay to ensure time progression
-    def result2 = Http.GET(url, true, true)
+    def result2 = Http.opsGet(url, true, true)
 
     assertTrue(result1.code == 0)
     assertTrue(result2.code == 0)

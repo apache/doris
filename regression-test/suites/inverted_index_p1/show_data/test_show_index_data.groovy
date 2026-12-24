@@ -121,7 +121,7 @@ suite("test_show_index_data", "p1") {
         for (def tablet in tablets) {
             int beforeSegmentCount = 0
             String tablet_id = tablet.TabletId
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())
@@ -161,7 +161,7 @@ suite("test_show_index_data", "p1") {
         for (def tablet in tablets) {
             int afterSegmentCount = 0
             String tablet_id = tablet.TabletId
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())
@@ -238,7 +238,7 @@ suite("test_show_index_data", "p1") {
         Set<String> rowsetids = new HashSet<>();
         for (def tablet in tablets) {
             String tablet_id = tablet.TabletId
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())
@@ -259,7 +259,7 @@ suite("test_show_index_data", "p1") {
             tablets = sql_return_maparray """ show tablets from ${show_table_name}; """
             for (def tablet in tablets) {
                 String tablet_id = tablet.TabletId
-                def (code, out, err) = curl("GET", tablet.CompactionStatus)
+                def (code, out, err) = opsGet(tablet.CompactionStatus)
                 logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
                 assertEquals(code, 0)
                 def tabletJson = parseJson(out.trim())
@@ -283,7 +283,7 @@ suite("test_show_index_data", "p1") {
         Set<String> rowsetids = new HashSet<>();
         for (def tablet in tablets) {
             String tablet_id = tablet.TabletId
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())
@@ -307,7 +307,7 @@ suite("test_show_index_data", "p1") {
             tablets = sql_return_maparray """ show tablets from ${show_table_name}; """
             for (def tablet in tablets) {
                 String tablet_id = tablet.TabletId
-                def (code, out, err) = curl("GET", tablet.CompactionStatus)
+                def (code, out, err) = opsGet(tablet.CompactionStatus)
                 logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
                 assertEquals(code, 0)
                 def tabletJson = parseJson(out.trim())
@@ -330,7 +330,7 @@ suite("test_show_index_data", "p1") {
         Set<String> rowsetids = new HashSet<>();
         for (def tablet in tablets) {
             String tablet_id = tablet.TabletId
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())
@@ -351,7 +351,7 @@ suite("test_show_index_data", "p1") {
             tablets = sql_return_maparray """ show tablets from ${show_table_name}; """
             for (def tablet in tablets) {
                 String tablet_id = tablet.TabletId
-                def (code, out, err) = curl("GET", tablet.CompactionStatus)
+                def (code, out, err) = opsGet(tablet.CompactionStatus)
                 logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
                 assertEquals(code, 0)
                 def tabletJson = parseJson(out.trim())
