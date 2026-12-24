@@ -1162,6 +1162,27 @@ TEST_F(AvroLoadSourceTest, ReorderedStructKeepsLastMapValueWithoutChangingRawAli
               R"({"m":{"k":1, "k":2}, "blob":0xAB00})");
 }
 
+void check_typed_duplicate_key(const Block& block, size_t i, int expected) {
+    const auto fields = (*block.get_by_position(i).column)[0].get<TYPE_STRUCT>();
+    EXPECT_EQ(fields[1 - i].get<TYPE_INT>(), expected);
+    const auto array = fields[i].get<TYPE_ARRAY>();
+    ASSERT_EQ(array.size(), 1);
+    const auto map = array[0].get<TYPE_MAP>();
+    ASSERT_EQ(map[0].get<TYPE_ARRAY>().size(), 1);
+    EXPECT_EQ(map[0].get<TYPE_ARRAY>()[0].get<TYPE_STRING>(), "k");
+    ASSERT_EQ(map[1].get<TYPE_ARRAY>().size(), 1);
+    EXPECT_EQ(map[1].get<TYPE_ARRAY>()[0].get<TYPE_INT>(), expected);
+}
+
+void check_duplicate_key_views(const Block& block, int expected) {
+    ASSERT_EQ(block.rows(), 1);
+    for (size_t i = 0; i < 2; ++i) {
+        check_typed_duplicate_key(block, i, expected);
+    }
+    EXPECT_EQ(block.get_by_position(2).column->get_data_at(0).to_string(),
+              fmt::format(R"({{"items":[{{"k":0, "k":{}}}], "n":{}}})", expected, expected));
+}
+
 TEST_F(AvroLoadSourceTest, NestedDuplicateKeysStayIndependentAcrossBatchesAndFilteredSplits) {
     const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
       "fields":[{"name":"instant","type":{"type":"record","name":"p","fields":[
@@ -1208,21 +1229,7 @@ TEST_F(AvroLoadSourceTest, NestedDuplicateKeysStayIndependentAcrossBatchesAndFil
         // Check the retained first block after reusing the reader for a batch or a new file.
         int expected = filtered ? 2 : 1;
         for (const auto& block : blocks) {
-            ASSERT_EQ(block.rows(), 1);
-            for (size_t i = 0; i < 2; ++i) {
-                const auto fields = (*block.get_by_position(i).column)[0].get<TYPE_STRUCT>();
-                EXPECT_EQ(fields[1 - i].get<TYPE_INT>(), expected);
-                const auto array = fields[i].get<TYPE_ARRAY>();
-                ASSERT_EQ(array.size(), 1);
-                const auto map = array[0].get<TYPE_MAP>();
-                ASSERT_EQ(map[0].get<TYPE_ARRAY>().size(), 1);
-                EXPECT_EQ(map[0].get<TYPE_ARRAY>()[0].get<TYPE_STRING>(), "k");
-                ASSERT_EQ(map[1].get<TYPE_ARRAY>().size(), 1);
-                EXPECT_EQ(map[1].get<TYPE_ARRAY>()[0].get<TYPE_INT>(), expected);
-            }
-            EXPECT_EQ(
-                    block.get_by_position(2).column->get_data_at(0).to_string(),
-                    fmt::format(R"({{"items":[{{"k":0, "k":{}}}], "n":{}}})", expected, expected));
+            check_duplicate_key_views(block, expected);
             expected += filtered ? 2 : 1;
         }
     }

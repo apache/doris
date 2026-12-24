@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <tuple>
 
 #include "common/config.h"
@@ -960,6 +961,18 @@ TEST_F(AvroReaderTest, ChunkResponseDiscoversLengthBeforeHeaderValidation) {
     EXPECT_TRUE(input.close().ok());
 }
 
+TEST_F(AvroReaderTest, BackgroundIoCopiesTakeIndependentStopSnapshots) {
+    io::IOContext scanner;
+    scanner.should_stop = true;
+    auto background = scanner;
+    ASSERT_TRUE(background.should_stop);
+    background.should_stop = false;
+    EXPECT_TRUE(scanner.should_stop);
+    EXPECT_FALSE(background.should_stop);
+    background = scanner;
+    EXPECT_TRUE(background.should_stop);
+}
+
 TEST_F(AvroReaderTest, StopsDuringBufferedDecompressionAndCollectionDecode) {
     for (auto codec : {::avro::DEFLATE_CODEC, ::avro::ZSTD_CODEC, ::avro::NULL_CODEC}) {
         SCOPED_TRACE(codec);
@@ -992,10 +1005,6 @@ TEST_F(AvroReaderTest, StopsDuringBufferedDecompressionAndCollectionDecode) {
             EXPECT_EQ(ex.code(), ErrorCode::CANCELLED);
         }
         ASSERT_TRUE(context->should_stop);
-        auto background = *context;
-        background.should_stop = false;
-        EXPECT_TRUE(context->should_stop);
-        EXPECT_FALSE(background.should_stop);
         EXPECT_TRUE(input->close().ok());
     }
 }
