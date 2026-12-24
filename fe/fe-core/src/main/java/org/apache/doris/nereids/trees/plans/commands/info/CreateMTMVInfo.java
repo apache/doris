@@ -232,10 +232,11 @@ public class CreateMTMVInfo extends CreateTableInfo {
         // Creation does not reject the property on a non-IVM MV: REFRESH AUTO may probe IVM
         // and fall back to a regular MTMV, so rejecting here would break AUTO creation. The
         // property is simply ineffective on the non-IVM MV; ALTER is the enforcement point.
-        if (relation == null || relation.getBaseTables() == null) {
+        Set<BaseTableInfo> directBaseTables = relation == null ? null : relation.getBaseTablesOneLevelAndFromView();
+        if (directBaseTables == null) {
             return;
         }
-        Set<TableNameInfo> baseTableNames = relation.getBaseTables().stream()
+        Set<TableNameInfo> baseTableNames = directBaseTables.stream()
                 .map(baseTableInfo -> new TableNameInfo(baseTableInfo.getCtlName(),
                         baseTableInfo.getDbName(), baseTableInfo.getTableName()))
                 .collect(Collectors.toSet());
