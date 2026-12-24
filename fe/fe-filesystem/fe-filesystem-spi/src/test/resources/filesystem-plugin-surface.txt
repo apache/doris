@@ -37,6 +37,7 @@ org.apache.doris.filesystem.auth.ObjectStorageAuthentication#isAnonymous():boole
 org.apache.doris.filesystem.auth.ObjectStorageAuthentication#isNative():boolean
 org.apache.doris.filesystem.auth.ObjectStorageAuthentication#nativeAuthentication(org.apache.doris.filesystem.auth.NativeObjectStorageCredential,org.apache.doris.filesystem.auth.NativeObjectStorageCredential):org.apache.doris.filesystem.auth.ObjectStorageAuthentication
 org.apache.doris.filesystem.spi.FileSystemProvider#bind(java.util.Map):org.apache.doris.filesystem.properties.FileSystemProperties
+org.apache.doris.filesystem.spi.FileSystemProvider#bindForExport(java.util.Map,java.lang.String):org.apache.doris.filesystem.properties.FileSystemProperties
 org.apache.doris.filesystem.spi.FileSystemProvider#capabilities(org.apache.doris.filesystem.properties.FileSystemProperties):java.util.Set
 org.apache.doris.filesystem.spi.FileSystemProvider#clearablePropertyKeys():java.util.Set
 org.apache.doris.filesystem.spi.FileSystemProvider#create():org.apache.doris.extension.spi.Plugin

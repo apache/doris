@@ -331,21 +331,40 @@ public class FileSystemPluginManager {
         return result;
     }
 
-    // bindAll keeps a plain HDFS binding alongside OSS-HDFS. An OSS default belongs only to
-    // the latter, which must still validate the original value and all its other options.
+    // GCS HMAC uses S3A for Iceberg requests. These client options belong to that binding only.
+    private static final Set<String> GCS_S3A_OPTIONS = Set.of(
+            "fs.s3a.endpoint.region", "fs.s3a.connection.ssl.enabled", "fs.s3a.retry.limit",
+            "fs.s3a.attempts.maximum", "fs.s3a.bucket.probe");
+
+    // bindAll can keep a plain HDFS binding alongside other providers. Pass the full map to
+    // the owning provider and exclude its options only from the HDFS copy.
     private Map<String, String> hdfsCatalogInputs(Map<String, String> properties,
             Map<String, String> probeView, boolean useGuess) {
         String defaultFs = properties.get("fs.defaultFS");
-        if (defaultFs == null || !defaultFs.trim().regionMatches(true, 0, "oss://", 0, "oss://".length())) {
-            return properties;
-        }
-        FileSystemProvider<?> oss = providerByName(StorageRegistry.Provider.OSS_HDFS.name());
-        if (oss == null || !(oss.supportsExplicit(properties) || (useGuess && oss.supportsGuess(probeView)))) {
+        boolean ossDefault = defaultFs != null
+                && defaultFs.trim().regionMatches(true, 0, "oss://", 0, "oss://".length())
+                && matchesProvider(StorageRegistry.Provider.OSS_HDFS, properties, probeView, useGuess);
+        boolean gcsOptions = !Collections.disjoint(properties.keySet(), GCS_S3A_OPTIONS)
+                && matchesProvider(StorageRegistry.Provider.GCS, properties, probeView, useGuess);
+        if (!ossDefault && !gcsOptions) {
             return properties;
         }
         Map<String, String> inputs = new HashMap<>(properties);
-        inputs.remove("fs.defaultFS");
+        if (ossDefault) {
+            inputs.remove("fs.defaultFS");
+        }
+        if (gcsOptions) {
+            // Keep substitutions visible to the Hadoop policy so it rejects them as usual.
+            inputs.entrySet().removeIf(e -> GCS_S3A_OPTIONS.contains(e.getKey()) && !e.getValue().contains("${"));
+        }
         return inputs;
+    }
+
+    private boolean matchesProvider(StorageRegistry.Provider name, Map<String, String> properties,
+            Map<String, String> probeView, boolean useGuess) {
+        FileSystemProvider<?> provider = providerByName(name.name());
+        return provider != null && (provider.supportsExplicit(properties)
+                || (useGuess && provider.supportsGuess(probeView)));
     }
 
     /**

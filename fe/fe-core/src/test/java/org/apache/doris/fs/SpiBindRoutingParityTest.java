@@ -47,6 +47,28 @@ public class SpiBindRoutingParityTest {
     }
 
     @Test
+    public void testGcsClientOptionsStayOutOfHdfsCatalogBinding() {
+        Map<String, String> options = Map.of("fs.s3a.endpoint.region", "us-east-1",
+                "fs.s3a.connection.ssl.enabled", "false", "fs.s3a.retry.limit", "0",
+                "fs.s3a.attempts.maximum", "1", "fs.s3a.bucket.probe", "0");
+        Map<String, String> props = new HashMap<>(options);
+        props.putAll(Map.of("provider", "GCP", "warehouse", "gs://fixture-bucket/",
+                "gs.endpoint", "http://127.0.0.1:9000", "gs.access_key", "ak", "gs.secret_key", "sk"));
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals(List.of("HDFS", "GCS"),
+                bindings.stream().map(FileSystemProperties::providerName).collect(Collectors.toList()));
+        Map<String, String> backend = bindings.get(0).toBackendProperties().orElseThrow().toMap();
+        Assertions.assertTrue(options.keySet().stream().noneMatch(backend::containsKey));
+        Assertions.assertTrue(props.entrySet().containsAll(options.entrySet()));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(options));
+        props.put("fs.s3a.unknown", "value");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+        props.remove("fs.s3a.unknown");
+        props.put("fs.s3a.retry.limit", "${unresolved}");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+    }
+
+    @Test
     public void testHdfsTvfRequiresCompatibleProvider() {
         Assertions.assertEquals("JFS", StorageAdapter.ofHdfs(Map.of("fs.defaultFS", "jfs://vol"))
                 .getSpiProperties().providerName());

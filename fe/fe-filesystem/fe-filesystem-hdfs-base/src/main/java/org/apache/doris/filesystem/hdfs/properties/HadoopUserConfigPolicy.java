@@ -126,6 +126,13 @@ final class HadoopUserConfigPolicy {
                 return;
             }
             if (!isAllowed(key, value, haKeys, schemes, exportPath)) {
+                // ALTER can leave keys for the previous nameservice. Report an incomplete new
+                // topology first, while still rejecting stale keys when the topology is complete.
+                if (key.startsWith(NODES) || key.startsWith(ADDRESS) || key.startsWith(FAILOVER)) {
+                    Map<String, String> topology = new HashMap<>(xml);
+                    topology.putAll(raw);
+                    HdfsPropertiesUtils.checkHaConfig(topology);
+                }
                 throw unsupported(key);
             }
             // bindAll also creates a plain HDFS fallback for OSS catalogs. Keep OSS inputs in their owner.

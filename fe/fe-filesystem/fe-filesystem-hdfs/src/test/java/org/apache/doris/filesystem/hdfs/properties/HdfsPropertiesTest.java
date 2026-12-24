@@ -117,6 +117,17 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void changedNameserviceReportsMissingTopologyBeforeStaleKeys() {
+        Map<String, String> altered = Map.of("dfs.nameservices", "ns2", "dfs.ha.namenodes.ns1", "nn1,nn2",
+                "dfs.namenode.rpc-address.ns1.nn1", "host1:8020", "dfs.namenode.rpc-address.ns1.nn2", "host2:8020",
+                "dfs.client.failover.proxy.provider.ns1",
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider");
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> resolve(altered));
+        Assertions.assertEquals("Missing property: dfs.ha.namenodes.ns2", error.getMessage());
+    }
+
+    @Test
     void passesTuningValuesUnchangedToBothProjections() {
         // Binding preserves the text even when the Hadoop client may reject it later.
         Map<String, String> raw = Map.of(
