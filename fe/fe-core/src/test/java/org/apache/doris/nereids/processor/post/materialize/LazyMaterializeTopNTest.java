@@ -17,7 +17,10 @@
 
 package org.apache.doris.nereids.processor.post.materialize;
 
+import org.apache.doris.analysis.ColumnAccessPath;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.StructField;
+import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -69,6 +72,38 @@ public class LazyMaterializeTopNTest {
         required.clear();
         LazyMaterializeTopN.collectProjectAndScanInputs(scan, required);
         Assertions.assertEquals(ImmutableSet.of(fileId, payload), required);
+    }
+
+    @Test
+    public void testIcebergKeepsNestedProjectionsInScan() {
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(table.supportsTopNLazyMaterialize()).thenReturn(true);
+        Mockito.when(table.getTopnEarlyReadColumns(Optional.empty())).thenReturn(Optional.of(ImmutableSet.of()));
+        PhysicalFileScan scan = Mockito.mock(PhysicalFileScan.class);
+        Mockito.when(scan.getTable()).thenReturn(table);
+        StructType type = new StructType(new StructField("existing", Type.STRING));
+        SlotReference child = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                new Column("payload", type), ImmutableList.of()).withAccessPaths(
+                        ImmutableList.of(ColumnAccessPath.data(ImmutableList.of("2", "3"))), ImmutableList.of());
+        SlotReference childMeta = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                new Column("other", type), ImmutableList.of()).withAccessPaths(
+                        ImmutableList.of(ColumnAccessPath.meta(ImmutableList.of("4", "5", "NULL"))),
+                        ImmutableList.of());
+        SlotReference whole = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                new Column("whole", type), ImmutableList.of()).withAccessPaths(
+                        ImmutableList.of(ColumnAccessPath.data(ImmutableList.of("6"))), ImmutableList.of());
+        SlotReference scalar = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                new Column("label", Type.STRING), ImmutableList.of()).withAccessPaths(
+                        ImmutableList.of(ColumnAccessPath.meta(ImmutableList.of("8", "OFFSET"))), ImmutableList.of());
+        Mockito.when(scan.getOutput()).thenReturn(ImmutableList.of(child, childMeta, whole, scalar));
+        Set<Slot> required = new HashSet<>();
+
+        LazyMaterializeTopN.collectProjectAndScanInputs(scan, required);
+        Assertions.assertTrue(required.isEmpty());
+
+        Mockito.when(table.usesFieldIdAccessPath()).thenReturn(true);
+        LazyMaterializeTopN.collectProjectAndScanInputs(scan, required);
+        Assertions.assertEquals(ImmutableSet.of(child, childMeta), required);
     }
 
     @Test
