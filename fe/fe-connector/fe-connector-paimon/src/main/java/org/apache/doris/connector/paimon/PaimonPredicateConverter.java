@@ -174,9 +174,14 @@ public class PaimonPredicateConverter {
             }
             return null;
         }
+        // Paimon orders -0.0 before +0.0 and hashes their bits separately. Doris treats them as
+        // equal, so equality and inclusive bounds at zero must stay with the BE.
         switch (cmp.getOperator()) {
             case EQ:
             case EQ_FOR_NULL:
+                if (isDoubleZero(value)) {
+                    return null;
+                }
                 // Against a NON-null literal, `col <=> v` and `col = v` have identical result sets:
                 // <=> yields false (never unknown) when col is null, and Paimon's Equal likewise never
                 // matches nulls. Translating this to IS NULL - as the port from fe-core did - is not a
@@ -188,14 +193,18 @@ public class PaimonPredicateConverter {
             case LT:
                 return builder.lessThan(idx, value);
             case LE:
-                return builder.lessOrEqual(idx, value);
+                return isDoubleZero(value) ? null : builder.lessOrEqual(idx, value);
             case GT:
                 return builder.greaterThan(idx, value);
             case GE:
-                return builder.greaterOrEqual(idx, value);
+                return isDoubleZero(value) ? null : builder.greaterOrEqual(idx, value);
             default:
                 return null;
         }
+    }
+
+    private static boolean isDoubleZero(Object value) {
+        return value instanceof Double && (Double) value == 0.0d;
     }
 
     private Predicate convertIn(ConnectorIn in) {
@@ -218,7 +227,7 @@ public class PaimonPredicateConverter {
                 return null;
             }
             Object v = convertLiteralValue((ConnectorLiteral) item, dataType);
-            if (v == null) {
+            if (v == null || (!in.isNegated() && isDoubleZero(v))) {
                 return null;
             }
             values.add(v);

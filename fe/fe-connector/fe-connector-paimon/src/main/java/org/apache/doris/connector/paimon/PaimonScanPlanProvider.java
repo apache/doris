@@ -64,6 +64,7 @@ import org.apache.doris.thrift.schema.external.TStructField;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.CoreOptions;
@@ -140,6 +141,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import javax.security.auth.login.LoginException;
 
 /**
  * Scan plan provider for Paimon tables.
@@ -526,7 +528,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
      * (offline/no-session) or a scan the SDK recorded no metrics for.
      */
     private void stashScanProfile(ConnectorSession session, Table table, PaimonTableHandle handle,
-            PaimonMetricRegistry registry) {
+            PaimonMetricRegistry registry, PaimonFileIndexPruner pruner) {
         // Guard a null session (offline unit tests) — production planScan always carries one.
         if (session == null) {
             return;
@@ -536,7 +538,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             return;
         }
         String scanLabel = "Table Scan (" + handle.getDatabaseName() + "." + handle.getTableName() + ")";
-        PaimonScanMetrics.harvest(registry, table.name(), scanLabel).ifPresent(profile ->
+        PaimonScanMetrics.harvest(registry, table.name(), scanLabel, pruner).ifPresent(profile ->
                 scanProfileStash.computeIfAbsent(queryId, k -> new CopyOnWriteArrayList<>()).add(profile));
     }
 
@@ -1100,242 +1102,257 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         List<Split> paimonSplits = fileCreationTime.isPresent()
                 ? planFileCreationTimeSplits(table, pinnedOptions, predicates, fileCreationTime.get())
                 : planSplits(scan);
-        stashScanProfile(session, table, paimonHandle, metricRegistry);
 
-        String defaultFileFormat = table.options().getOrDefault(
-                CoreOptions.FILE_FORMAT.key(), "parquet");
+        PaimonFileIndexPruner pruner = !predicates.isEmpty() && table instanceof FileStoreTable
+                && table.primaryKeys().isEmpty() && !usesFallbackRead(table, paimonHandle)
+                && ((FileStoreTable) table).coreOptions().fileIndexReadEnabled()
+                ? new PaimonFileIndexPruner((FileStoreTable) table, predicates) : null;
+        try {
+            String defaultFileFormat = table.options().getOrDefault(
+                    CoreOptions.FILE_FORMAT.key(), "parquet");
 
-        // Separate DataSplit vs non-DataSplit
-        List<DataSplit> dataSplits = new ArrayList<>();
-        List<Split> nonDataSplits = new ArrayList<>();
-        for (Split split : paimonSplits) {
-            if (split instanceof DataSplit) {
-                dataSplits.add((DataSplit) split);
-            } else {
-                nonDataSplits.add(split);
-            }
-        }
-
-        boolean incrementalRead = pinnedOptions.containsKey("incremental-between")
-                || pinnedOptions.containsKey("incremental-between-timestamp");
-        PaimonRustReaderSelector rustReaderSelector = table instanceof FileStoreTable
-                && !requiresMetadataColumns && !hasBlobProjection
-                ? new PaimonRustReaderSelector(session, backendsSupportRust,
-                        (FileStoreTable) table, columns, backendStorageProperties(),
-                        usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection)
-                : null;
-
-        List<ConnectorScanRange> ranges = new ArrayList<>();
-
-        // FIX-REST-VENDED-URI-NORMALIZE (P9-1): extract the per-table vended token ONCE per scan
-        // (validToken() may refresh; legacy computes its storage map once in doInitialize), threaded into
-        // the native-path URI normalization below so REST object-store reads normalize via the vended
-        // credentials (a REST catalog's static storage map is empty by design, so the static-only path
-        // would throw "No storage properties found for schema: oss"). Empty for non-REST tables (FileIO
-        // gate in extractVendedToken) and offline unit tests (no context) → the 2-arg normalize folds to
-        // the static-map path, leaving non-REST reads byte-unchanged.
-        Map<String, String> vendedToken =
-                context != null ? extractVendedToken(table) : Collections.emptyMap();
-
-        // FIX-A1: the FE FileSplit proportional-weight denominator (legacy PaimonScanNode:499, set on ALL
-        // splits). Session-only, so compute once here (before any split is built). DISTINCT from the
-        // file-splitting targetSplitSize below — named weightDenominator to make a positional swap impossible.
-        long weightDenominator = resolveSplitWeightDenominator(session);
-
-        // Non-DataSplit → always JNI
-        for (Split split : nonDataSplits) {
-            if (ignoreJni) {
-                // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:401).
-                continue;
-            }
-            if (requiresMetadataColumns) {
-                validateMetadataColumnReader(true, false);
-            }
-            ranges.add(buildJniScanRange(split, defaultFileFormat,
-                    Collections.emptyMap(), false, weightDenominator));
-        }
-
-        // COUNT(*) pushdown (FIX-COUNT-PUSHDOWN): collapse every split whose merged (post-merge /
-        // post-deletion-vector) row count is precomputed into ONE count range carrying the summed
-        // total, emitted after the loop — BE serves the count from table_level_row_count (CountReader)
-        // without reading data. Mirrors legacy PaimonScanNode's count short-circuit, which is the
-        // FIRST routing arm (BEFORE the native/JNI gate): a count-eligible split must NOT also emit a
-        // data range, or BE would re-scan and double-count against deletion vectors / PK merge. The
-        // collapse == legacy's <=10000 case (singletonList(first) + assignCountToSplits([one], sum) ->
-        // one split bearing the full total); legacy's >10000 parallel-split trim needs numBackends (an
-        // fe-core-only concern) and is intentionally dropped -> perf-only divergence [deviations-log].
-        // Splits WITHOUT a precomputed merged count fall through to the normal native/JNI routing so
-        // BE still counts them from file metadata / by reading.
-        long countSum = 0;
-        DataSplit countRepresentative = null;
-
-        // FIX-NATIVE-SUBSPLIT: target file split size for native ORC/Parquet sub-splitting, computed
-        // lazily ONCE on the first native split (legacy hasDeterminedTargetFileSplitSize parity).
-        long targetSplitSize = -1;
-        long coarseTargetSplitSize = -1;
-        long blobTargetSplitSize = hasBlobProjection
-                ? resolveTargetSplitSize(session, dataSplits, coarseSplitSize) : -1;
-
-        Set<Long> physicalVariantSchemaIds = hasVariantProjection
-                ? physicalVariantSchemaIds(table, paimonHandle, rowType, columns, dataSplits)
-                : Collections.emptySet();
-
-        // Schema IDs are branch-local, even when both branches expose the same current row type.
-        Map<FileStoreTable, Map<Long, Boolean>> legacyOrcTimestampSchemas = new java.util.IdentityHashMap<>();
-        Map<FileStoreTable, Map<Long, Boolean>> crossFamilyTimestampSchemas = new java.util.IdentityHashMap<>();
-        Set<Integer> readFieldIds = scanReadFieldIds(rowType, columns, filter);
-        RowType blobReadType = new RowType(rowType.getFields().stream()
-                .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
-        // Native INT96/ORC materialization currently narrows these values to microseconds.
-        // JNI retains the source precision, including nested and filter-only timestamp fields.
-        boolean needsNanosecondReader = rowType.getFields().stream()
-                .anyMatch(field -> readFieldIds.contains(field.id()) && containsNanosecondTimestamp(field.type()));
-        // $ro wraps the pinned file-store table; resolve its schema dictionary once, only if native is considered.
-        java.util.function.Supplier<Table> legacyOrcSchemaTable = com.google.common.base.Suppliers.memoize(
-                () -> resolveSchemaDictTable(table, paimonHandle));
-        // The wrappers read through JNI report the options of the main branch, but their splits come from a branch
-        // of the pinned source, which the timestamp-history checks resolve the same way.
-        java.util.function.Supplier<Table> binaryPartitionSourceTable = paimonHandle.isForceJni()
-                ? com.google.common.base.Suppliers.memoize(() -> withSchemaHistoryAuthentication(
-                        () -> resolveTimestampHistoryTable(table, paimonHandle)))
-                : legacyOrcSchemaTable;
-        int[] binaryPartitionFields = binaryPartitionFields(table);
-        Map<FileStoreTable, Map<Long, Boolean>> legacyPartitionNameSchemas = new java.util.IdentityHashMap<>();
-        Map<String, Boolean> fileExistence = new HashMap<>();
-        // Process DataSplits
-        for (DataSplit dataSplit : dataSplits) {
-            if (isCountPushdownSplit(countPushdown, dataSplit)) {
-                countSum += dataSplit.mergedRowCount().getAsLong();
-                if (countRepresentative == null) {
-                    countRepresentative = dataSplit;
-                }
-                continue;
-            }
-            if (binaryPartitionFields.length > 0) {
-                checkBinaryPartitionFiles(paimonHandle, table, dataSplit, binaryPartitionFields,
-                        binaryPartitionSourceTable, legacyPartitionNameSchemas, fileExistence);
-            }
-
-            Map<String, String> partitionValues = getPartitionInfoMap(
-                    table, dataSplit.partition(), session.getTimeZone());
-
-            if (hasBlobProjection && table instanceof FileStoreTable
-                    && !paimonHandle.isForceJni() && !isForceJniScannerEnabled(session)
-                    && !needsNanosecondReader && !usesFallbackRead(table, paimonHandle)) {
-                Optional<List<PaimonScanRange>> blobRanges = withSchemaHistoryAuthentication(() ->
-                        new PaimonBlobScanPlanner((FileStoreTable) table, path -> normalizeUri(path, vendedToken),
-                                anchor -> supportsBlobAnchor((FileStoreTable) table, blobReadType, anchor,
-                                        crossFamilyTimestampSchemas.computeIfAbsent((FileStoreTable) table,
-                                                ignored -> new HashMap<>())))
-                                .planAppend(dataSplit, projectedNames, partitionValues,
-                                        blobTargetSplitSize, weightDenominator));
-                if (blobRanges.isPresent()) {
-                    if (!ignoreNative) {
-                        ranges.addAll(blobRanges.get());
-                    }
-                    continue;
+            // Separate DataSplit vs non-DataSplit
+            List<DataSplit> dataSplits = new ArrayList<>();
+            List<Split> nonDataSplits = new ArrayList<>();
+            for (Split split : paimonSplits) {
+                if (split instanceof DataSplit) {
+                    dataSplits.add((DataSplit) split);
+                } else {
+                    nonDataSplits.add(split);
                 }
             }
 
-            Optional<List<RawFile>> optRawFiles = dataSplit.convertToRawFiles();
-            Optional<List<DeletionFile>> optDeletionFiles = dataSplit.deletionFiles();
+            boolean incrementalRead = pinnedOptions.containsKey("incremental-between")
+                    || pinnedOptions.containsKey("incremental-between-timestamp");
+            PaimonRustReaderSelector rustReaderSelector = table instanceof FileStoreTable
+                    && !requiresMetadataColumns && !hasBlobProjection
+                    ? new PaimonRustReaderSelector(session, backendsSupportRust,
+                            (FileStoreTable) table, columns, backendStorageProperties(),
+                            usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection)
+                    : null;
 
-            boolean nativeEligible = (!hasBlobProjection || !blobDescriptorFieldIds.isEmpty())
-                    && shouldUseNativeReader(paimonHandle.isForceJni() || needsNanosecondReader,
-                    isForceJniScannerEnabled(session), hasVariantProjection, physicalVariantSchemaIds, optRawFiles);
-            if (hasBlobProjection && nativeEligible) {
-                nativeEligible = optRawFiles.get().stream().allMatch(file -> file.path().endsWith(".parquet"));
-            }
-            boolean rustEligible = rustReaderSelector != null && rustReaderSelector.canRead(dataSplit);
-            boolean legacyOrcTimestamp = false;
-            if (nativeEligible && containsTimestampType(rowType) && (!rustEligible || aggregatePushdown)) {
-                FileStoreTable splitTable = legacyOrcSplitTable((FileStoreTable) legacyOrcSchemaTable.get(), dataSplit);
-                Set<Integer> splitReadFieldIds = branchReadFieldIds(rowType, splitTable.rowType(), readFieldIds);
-                legacyOrcTimestamp = withSchemaHistoryAuthentication(() ->
-                        requiresCrossFamilyTimestampReader(splitTable, optRawFiles, splitReadFieldIds,
-                                crossFamilyTimestampSchemas.computeIfAbsent(splitTable, ignored -> new HashMap<>()))
-                        || requiresOrcTimestampReader(splitTable, optRawFiles, splitReadFieldIds,
-                                legacyOrcTimestampSchemas.computeIfAbsent(splitTable, ignored -> new HashMap<>())));
-            }
-            // Only the native reader can answer COUNT(column) and MIN/MAX from file footers.
-            // Keep ordinary compatible scans on Rust, but preserve native aggregate pushdown.
-            if (rustEligible && !(aggregatePushdown && nativeEligible && !legacyOrcTimestamp)) {
-                // Rust consumes logical splits, so IGNORE_JNI applies just as on branch-4.1.
+            List<ConnectorScanRange> ranges = new ArrayList<>();
+
+            // FIX-REST-VENDED-URI-NORMALIZE (P9-1): extract the per-table vended token ONCE per scan
+            // (validToken() may refresh; legacy computes its storage map once in doInitialize), threaded into
+            // the native-path URI normalization below so REST object-store reads normalize via the vended
+            // credentials (a REST catalog's static storage map is empty by design, so the static-only path
+            // would throw "No storage properties found for schema: oss"). Empty for non-REST tables (FileIO
+            // gate in extractVendedToken) and offline unit tests (no context) → the 2-arg normalize folds to
+            // the static-map path, leaving non-REST reads byte-unchanged.
+            Map<String, String> vendedToken =
+                    context != null ? extractVendedToken(table) : Collections.emptyMap();
+
+            // FIX-A1: the FE FileSplit proportional-weight denominator (legacy PaimonScanNode:499, set on ALL
+            // splits). Session-only, so compute once here (before any split is built). DISTINCT from the
+            // file-splitting targetSplitSize below — named weightDenominator to make a positional swap impossible.
+            long weightDenominator = resolveSplitWeightDenominator(session);
+
+            // Non-DataSplit → always JNI
+            for (Split split : nonDataSplits) {
                 if (ignoreJni) {
+                    // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:401).
                     continue;
                 }
-                ranges.add(buildRustScanRange(dataSplit,
-                        defaultFileFormat, partitionValues, weightDenominator));
-                continue;
-            }
-            if (nativeEligible && !legacyOrcTimestamp) {
-                if (ignoreNative) {
-                    if (requiresMetadataColumns) {
-                        throw new DorisConnectorException(
-                                "Paimon metadata columns require FileScannerV2 native Parquet/ORC reader");
-                    }
-                    // FIX-L14: ignore_split_type=IGNORE_NATIVE drops native splits (legacy getSplits:443).
-                    continue;
-                }
-                // Native reader path: sub-split large ORC/Parquet files for read parallelism
-                // (FIX-NATIVE-SUBSPLIT), mirroring legacy fileSplitter.splitFile. Under COUNT(*) pushdown
-                // legacy passes splittable=!applyCountPushdown, so a native split that reaches this arm
-                // (i.e. NOT siphoned to the count arm because its merged count is not precomputed — e.g. a
-                // DV with null cardinality) is kept WHOLE. We mirror that by passing target size 0, which
-                // makes buildNativeRanges emit a single whole-file range; the target heuristic is then not
-                // needed (and not computed) under count pushdown.
-                List<RawFile> rawFiles = optRawFiles.get();
-                for (int i = 0; i < rawFiles.size(); i++) {
-                    RawFile file = rawFiles.get(i);
-                    long nativeCoarseSize = coarseSplitSizeForRawFile(file.path(), defaultFileFormat,
-                            countPushdown ? -1 : coarseSplitSize);
-                    if (!countPushdown && nativeCoarseSize <= 0 && targetSplitSize < 0) {
-                        targetSplitSize = resolveTargetSplitSize(session, dataSplits, -1);
-                    }
-                    // A small coarse target must not bypass max_file_split_num and expand one
-                    // large native file into an unbounded list of FE ranges.
-                    if (!countPushdown && nativeCoarseSize > 0 && coarseTargetSplitSize < 0) {
-                        coarseTargetSplitSize = resolveTargetSplitSize(session, dataSplits, nativeCoarseSize);
-                    }
-                    long effectiveSplitSize = countPushdown ? 0L
-                            : nativeCoarseSize > 0 ? coarseTargetSplitSize : targetSplitSize;
-                    long nativeWeightTarget = nativeCoarseSize > 0 ? nativeCoarseSize : weightDenominator;
-                    DeletionFile deletionFile =
-                            (optDeletionFiles.isPresent() && i < optDeletionFiles.get().size())
-                                    ? optDeletionFiles.get().get(i) : null;
-                    ranges.addAll(buildNativeRanges(file, deletionFile, defaultFileFormat,
-                            partitionValues, vendedToken, effectiveSplitSize, nativeWeightTarget,
-                            dataSplit.bucket(), blobDescriptorFieldIds));
-                }
-            } else {
-                // Logical fallback after Rust/native eligibility checks.
-                if (ignoreJni) {
-                    // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:483).
-                    continue;
-                }
-                // Lossless timestamp fallbacks can expose metadata through the SDK's physical iterator.
-                // Raw convertibility alone does not select the SDK raw reader: historical primary-key
-                // files without delete counts require merging and lose physical file/row positions.
-                if (requiresMetadataColumns && (!(legacyOrcTimestamp || needsNanosecondReader)
-                        || !supportsJniPhysicalMetadata(
-                        legacyOrcSchemaTable.get(), dataSplit))) {
+                if (requiresMetadataColumns) {
                     validateMetadataColumnReader(true, false);
                 }
-                ranges.add(buildJniScanRange(dataSplit, defaultFileFormat,
-                        partitionValues, true, weightDenominator));
+                ranges.add(buildJniScanRange(split, defaultFileFormat,
+                        Collections.emptyMap(), false, weightDenominator));
+            }
+
+            // COUNT(*) pushdown (FIX-COUNT-PUSHDOWN): collapse every split whose merged (post-merge /
+            // post-deletion-vector) row count is precomputed into ONE count range carrying the summed
+            // total, emitted after the loop — BE serves the count from table_level_row_count (CountReader)
+            // without reading data. Mirrors legacy PaimonScanNode's count short-circuit, which is the
+            // FIRST routing arm (BEFORE the native/JNI gate): a count-eligible split must NOT also emit a
+            // data range, or BE would re-scan and double-count against deletion vectors / PK merge. The
+            // collapse == legacy's <=10000 case (singletonList(first) + assignCountToSplits([one], sum) ->
+            // one split bearing the full total); legacy's >10000 parallel-split trim needs numBackends (an
+            // fe-core-only concern) and is intentionally dropped -> perf-only divergence [deviations-log].
+            // Splits WITHOUT a precomputed merged count fall through to the normal native/JNI routing so
+            // BE still counts them from file metadata / by reading.
+            long countSum = 0;
+            DataSplit countRepresentative = null;
+
+            // FIX-NATIVE-SUBSPLIT: target file split size for native ORC/Parquet sub-splitting, computed
+            // lazily ONCE on the first native split (legacy hasDeterminedTargetFileSplitSize parity).
+            long targetSplitSize = -1;
+            long coarseTargetSplitSize = -1;
+            long blobTargetSplitSize = hasBlobProjection
+                    ? resolveTargetSplitSize(session, dataSplits, coarseSplitSize) : -1;
+
+            Set<Long> physicalVariantSchemaIds = hasVariantProjection
+                    ? physicalVariantSchemaIds(table, paimonHandle, rowType, columns, dataSplits)
+                    : Collections.emptySet();
+
+            // Schema IDs are branch-local, even when both branches expose the same current row type.
+            Map<FileStoreTable, Map<Long, Boolean>> legacyOrcTimestampSchemas = new java.util.IdentityHashMap<>();
+            Map<FileStoreTable, Map<Long, Boolean>> crossFamilyTimestampSchemas = new java.util.IdentityHashMap<>();
+            Set<Integer> readFieldIds = scanReadFieldIds(rowType, columns, filter);
+            RowType blobReadType = new RowType(rowType.getFields().stream()
+                    .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
+            // Native INT96/ORC materialization currently narrows these values to microseconds.
+            // JNI retains the source precision, including nested and filter-only timestamp fields.
+            boolean needsNanosecondReader = rowType.getFields().stream()
+                    .anyMatch(field -> readFieldIds.contains(field.id()) && containsNanosecondTimestamp(field.type()));
+            // $ro wraps the pinned file-store table; resolve its schema dictionary once, only if native is considered.
+            java.util.function.Supplier<Table> legacyOrcSchemaTable = com.google.common.base.Suppliers.memoize(
+                    () -> resolveSchemaDictTable(table, paimonHandle));
+            // The wrappers read through JNI report the options of the main branch, but their splits come from a branch
+            // of the pinned source, which the timestamp-history checks resolve the same way.
+            java.util.function.Supplier<Table> binaryPartitionSourceTable = paimonHandle.isForceJni()
+                    ? com.google.common.base.Suppliers.memoize(() -> withSchemaHistoryAuthentication(
+                            () -> resolveTimestampHistoryTable(table, paimonHandle)))
+                    : legacyOrcSchemaTable;
+            int[] binaryPartitionFields = binaryPartitionFields(table);
+            Map<FileStoreTable, Map<Long, Boolean>> legacyPartitionNameSchemas = new java.util.IdentityHashMap<>();
+            Map<String, Boolean> fileExistence = new HashMap<>();
+            // Process DataSplits
+            for (DataSplit dataSplit : dataSplits) {
+                if (isCountPushdownSplit(countPushdown, dataSplit)) {
+                    countSum += dataSplit.mergedRowCount().getAsLong();
+                    if (countRepresentative == null) {
+                        countRepresentative = dataSplit;
+                    }
+                    continue;
+                }
+                if (binaryPartitionFields.length > 0) {
+                    checkBinaryPartitionFiles(paimonHandle, table, dataSplit, binaryPartitionFields,
+                            binaryPartitionSourceTable, legacyPartitionNameSchemas, fileExistence);
+                }
+
+                Map<String, String> partitionValues = getPartitionInfoMap(
+                        table, dataSplit.partition(), session.getTimeZone());
+
+                if (hasBlobProjection && table instanceof FileStoreTable
+                        && !paimonHandle.isForceJni() && !isForceJniScannerEnabled(session)
+                        && !needsNanosecondReader && !usesFallbackRead(table, paimonHandle)) {
+                    Optional<List<PaimonScanRange>> blobRanges = withSchemaHistoryAuthentication(() ->
+                            new PaimonBlobScanPlanner((FileStoreTable) table, path -> normalizeUri(path, vendedToken),
+                                    anchor -> supportsBlobAnchor((FileStoreTable) table, blobReadType, anchor,
+                                            crossFamilyTimestampSchemas.computeIfAbsent((FileStoreTable) table,
+                                                    ignored -> new HashMap<>())))
+                                    .planAppend(dataSplit, projectedNames, partitionValues,
+                                            blobTargetSplitSize, weightDenominator));
+                    if (blobRanges.isPresent()) {
+                        if (!ignoreNative) {
+                            ranges.addAll(blobRanges.get());
+                        }
+                        continue;
+                    }
+                }
+
+                Optional<List<RawFile>> optRawFiles = dataSplit.convertToRawFiles();
+                Optional<List<DeletionFile>> optDeletionFiles = dataSplit.deletionFiles();
+
+                boolean nativeEligible = (!hasBlobProjection || !blobDescriptorFieldIds.isEmpty())
+                        && shouldUseNativeReader(paimonHandle.isForceJni() || needsNanosecondReader,
+                        isForceJniScannerEnabled(session), hasVariantProjection, physicalVariantSchemaIds, optRawFiles);
+                if (hasBlobProjection && nativeEligible) {
+                    nativeEligible = optRawFiles.get().stream().allMatch(file -> file.path().endsWith(".parquet"));
+                }
+                boolean rustEligible = rustReaderSelector != null && rustReaderSelector.canRead(dataSplit);
+                boolean legacyOrcTimestamp = false;
+                if (nativeEligible && containsTimestampType(rowType) && (!rustEligible || aggregatePushdown)) {
+                    FileStoreTable splitTable = legacyOrcSplitTable(
+                            (FileStoreTable) legacyOrcSchemaTable.get(), dataSplit);
+                    Set<Integer> splitReadFieldIds = branchReadFieldIds(rowType, splitTable.rowType(), readFieldIds);
+                    legacyOrcTimestamp = withSchemaHistoryAuthentication(() ->
+                            requiresCrossFamilyTimestampReader(splitTable, optRawFiles, splitReadFieldIds,
+                                    crossFamilyTimestampSchemas.computeIfAbsent(splitTable, ignored -> new HashMap<>()))
+                            || requiresOrcTimestampReader(splitTable, optRawFiles, splitReadFieldIds,
+                                    legacyOrcTimestampSchemas.computeIfAbsent(splitTable, ignored -> new HashMap<>())));
+                }
+                // Only the native reader can answer COUNT(column) and MIN/MAX from file footers.
+                // Keep ordinary compatible scans on Rust, but preserve native aggregate pushdown.
+                if (rustEligible && !(aggregatePushdown && nativeEligible && !legacyOrcTimestamp)) {
+                    // Rust consumes logical splits, so IGNORE_JNI applies just as on branch-4.1.
+                    if (ignoreJni) {
+                        continue;
+                    }
+                    ranges.add(buildRustScanRange(dataSplit,
+                            defaultFileFormat, partitionValues, weightDenominator));
+                    continue;
+                }
+                if (nativeEligible && !legacyOrcTimestamp) {
+                    if (ignoreNative) {
+                        if (requiresMetadataColumns) {
+                            throw new DorisConnectorException(
+                                    "Paimon metadata columns require FileScannerV2 native Parquet/ORC reader");
+                        }
+                        // FIX-L14: ignore_split_type=IGNORE_NATIVE drops native splits (legacy getSplits:443).
+                        continue;
+                    }
+                    // Native reader path: sub-split large ORC/Parquet files for read parallelism
+                    // (FIX-NATIVE-SUBSPLIT), mirroring legacy fileSplitter.splitFile. Under COUNT(*) pushdown
+                    // legacy passes splittable=!applyCountPushdown, so a native split that reaches this arm
+                    // (i.e. NOT siphoned to the count arm because its merged count is not precomputed — e.g. a
+                    // DV with null cardinality) is kept WHOLE. We mirror that by passing target size 0, which
+                    // makes buildNativeRanges emit a single whole-file range; the target heuristic is then not
+                    // needed (and not computed) under count pushdown.
+                    List<RawFile> rawFiles = optRawFiles.get();
+                    for (int i = 0; i < rawFiles.size(); i++) {
+                        // convertToRawFiles preserves dataFiles order. Keep i unchanged for the DV below.
+                        if (pruner != null && canSkipByFileIndex(pruner, dataSplit, dataSplit.dataFiles().get(i))) {
+                            continue;
+                        }
+                        RawFile file = rawFiles.get(i);
+                        long nativeCoarseSize = coarseSplitSizeForRawFile(file.path(), defaultFileFormat,
+                                countPushdown ? -1 : coarseSplitSize);
+                        if (!countPushdown && nativeCoarseSize <= 0 && targetSplitSize < 0) {
+                            targetSplitSize = resolveTargetSplitSize(session, dataSplits, -1);
+                        }
+                        // A small coarse target must not bypass max_file_split_num and expand one
+                        // large native file into an unbounded list of FE ranges.
+                        if (!countPushdown && nativeCoarseSize > 0 && coarseTargetSplitSize < 0) {
+                            coarseTargetSplitSize = resolveTargetSplitSize(session, dataSplits, nativeCoarseSize);
+                        }
+                        long effectiveSplitSize = countPushdown ? 0L
+                                : nativeCoarseSize > 0 ? coarseTargetSplitSize : targetSplitSize;
+                        long nativeWeightTarget = nativeCoarseSize > 0 ? nativeCoarseSize : weightDenominator;
+                        DeletionFile deletionFile =
+                                (optDeletionFiles.isPresent() && i < optDeletionFiles.get().size())
+                                        ? optDeletionFiles.get().get(i) : null;
+                        ranges.addAll(buildNativeRanges(file, deletionFile, defaultFileFormat,
+                                partitionValues, vendedToken, effectiveSplitSize, nativeWeightTarget,
+                                dataSplit.bucket(), blobDescriptorFieldIds));
+                    }
+                } else {
+                    // Logical fallback after Rust/native eligibility checks.
+                    if (ignoreJni) {
+                        // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:483).
+                        continue;
+                    }
+                    // Lossless timestamp fallbacks can expose metadata through the SDK's physical iterator.
+                    // Raw convertibility alone does not select the SDK raw reader: historical primary-key
+                    // files without delete counts require merging and lose physical file/row positions.
+                    if (requiresMetadataColumns && (!(legacyOrcTimestamp || needsNanosecondReader)
+                            || !supportsJniPhysicalMetadata(
+                            legacyOrcSchemaTable.get(), dataSplit))) {
+                        validateMetadataColumnReader(true, false);
+                    }
+                    ranges.add(buildJniScanRange(dataSplit, defaultFileFormat,
+                            partitionValues, true, weightDenominator));
+                }
+            }
+
+            // Emit the single collapsed count range carrying the summed total (legacy's <=10000 case: one
+            // split bearing the full count). Skipped when no split had a precomputed merged count.
+            if (countRepresentative != null) {
+                Map<String, String> partitionValues = getPartitionInfoMap(
+                        table, countRepresentative.partition(), session.getTimeZone());
+                ranges.add(buildCountRange(countRepresentative, defaultFileFormat,
+                        partitionValues, countSum, weightDenominator));
+            }
+            return ranges;
+        } finally {
+            try {
+                stashScanProfile(session, table, paimonHandle, metricRegistry, pruner);
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to collect Paimon scan profile for {}", paimonHandle.getTableName(), e);
             }
         }
-
-        // Emit the single collapsed count range carrying the summed total (legacy's <=10000 case: one
-        // split bearing the full count). Skipped when no split had a precomputed merged count.
-        if (countRepresentative != null) {
-            Map<String, String> partitionValues = getPartitionInfoMap(
-                    table, countRepresentative.partition(), session.getTimeZone());
-            ranges.add(buildCountRange(countRepresentative, defaultFileFormat,
-                    partitionValues, countSum, weightDenominator));
-        }
-
-        return ranges;
     }
 
     private static boolean supportsBlobAnchor(FileStoreTable table, RowType readType, DataFileMeta anchor,
@@ -1728,6 +1745,25 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 memoKey, () -> new ConcurrentHashMap<>());
         return history.computeIfAbsent(new PaimonTableResolutionKey(handle, effectiveScanOptions(handle)),
                 ignored -> lookup.get());
+    }
+
+    private boolean canSkipByFileIndex(PaimonFileIndexPruner pruner, DataSplit split, DataFileMeta file) {
+        if (!pruner.shouldEvaluateFileIndex(file)) {
+            return false;
+        }
+        try {
+            return withSchemaHistoryAuthentication(() -> pruner.canSkip(split, file));
+        } catch (RuntimeException e) {
+            PaimonFileIndexPruner.propagateCancellation(e);
+            if (ExceptionUtils.indexOfType(e, IOException.class) < 0
+                    && ExceptionUtils.indexOfType(e, LoginException.class) < 0) {
+                throw e;
+            }
+            // Credential renewal can fail before the optional index callback starts.
+            pruner.disableIndexRead();
+            LOG.debug("Cannot authenticate Paimon index reads for this scan", e);
+            return false;
+        }
     }
 
     private <T> T withSchemaHistoryAuthentication(Supplier<T> action) {
