@@ -550,6 +550,10 @@ private:
             RowsetRecyclingState type, RecyclerMetricsContext& metrics_context,
             std::vector<std::vector<std::string>>* delete_bitmap_key_groups = nullptr);
 
+    // Failed rowsets must skip bitmap and object cleanup until the next pass.
+    std::unordered_set<const RowsetMetaCloudPB*> decrement_packed_file_ref_counts_batch(
+            const std::vector<const RowsetMetaCloudPB*>& rows, size_t max_keys);
+
     // Decrement packed file ref counts for rowset segments.
     // Returns 0 for success, -1 for error.
     int decrement_packed_file_ref_counts(const doris::RowsetMetaCloudPB& rs_meta_pb);
