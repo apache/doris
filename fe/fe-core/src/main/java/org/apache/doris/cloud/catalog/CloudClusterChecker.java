@@ -18,6 +18,7 @@
 package org.apache.doris.cloud.catalog;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.cloud.common.util.CloudLogSanitizer;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.proto.Cloud.ClusterPB;
 import org.apache.doris.cloud.proto.Cloud.ClusterPB.Type;
@@ -109,7 +110,7 @@ public class CloudClusterChecker extends MasterDaemon {
                 for (Cloud.NodeInfoPB node : remoteClusterIdToPB.get(addId).getNodesList()) {
                     String addr = Config.enable_fqdn_mode ? node.getHost() : node.getIp();
                     if (Strings.isNullOrEmpty(addr)) {
-                        LOG.warn("cant get valid add from ms {}", node);
+                        LOG.warn("cant get valid add from ms {}", CloudLogSanitizer.sanitize(node));
                         continue;
                     }
                     Backend b = new Backend(Env.getCurrentEnv().getNextId(), addr, node.getHeartbeatPort());
@@ -175,7 +176,7 @@ public class CloudClusterChecker extends MasterDaemon {
         for (Cloud.NodeInfoPB node : expectedBes) {
             String addr = Config.enable_fqdn_mode ? node.getHost() : node.getIp();
             if (Strings.isNullOrEmpty(addr)) {
-                LOG.warn("cant get valid add from ms {}", node);
+                LOG.warn("cant get valid add from ms {}", CloudLogSanitizer.sanitize(node));
                 continue;
             }
             String endpoint = addr + ":" + node.getHeartbeatPort();
@@ -301,7 +302,7 @@ public class CloudClusterChecker extends MasterDaemon {
             ClusterPB cp = remoteClusterIdToPB.get(cid);
             if (cp == null) {
                 LOG.warn("can't get cid {} info, and local cluster info {}, remote cluster info {}",
-                        cid, clusterIdToBackend, remoteClusterIdToPB);
+                        cid, clusterIdToBackend, CloudLogSanitizer.sanitizeClusters(remoteClusterIdToPB));
                 continue;
             }
             String newClusterName = cp.getClusterName();
@@ -362,7 +363,7 @@ public class CloudClusterChecker extends MasterDaemon {
                     .map(pb -> {
                         String addr = Config.enable_fqdn_mode ? pb.getHost() : pb.getIp();
                         if (Strings.isNullOrEmpty(addr)) {
-                            LOG.warn("cant get valid add from ms {}", pb);
+                            LOG.warn("cant get valid add from ms {}", CloudLogSanitizer.sanitize(pb));
                             return "";
                         }
                         return addr + ":" + pb.getHeartbeatPort();
@@ -385,7 +386,7 @@ public class CloudClusterChecker extends MasterDaemon {
                 for (Cloud.NodeInfoPB node : expectedBes) {
                     String host = Config.enable_fqdn_mode ? node.getHost() : node.getIp();
                     if (Strings.isNullOrEmpty(host)) {
-                        LOG.warn("cant get valid add from ms {}", node);
+                        LOG.warn("cant get valid add from ms {}", CloudLogSanitizer.sanitize(node));
                         continue;
                     }
                     String publicEndpoint = node.hasPublicEndpoint() && !node.getPublicEndpoint().isEmpty()
@@ -415,7 +416,7 @@ public class CloudClusterChecker extends MasterDaemon {
 
             if (LOG.isDebugEnabled()) {
                 LOG.debug("cluster_id: {}, diffBackends nodes: {}, current: {}, toAdd: {}, toDel: {}",
-                        cid, expectedBes, currentBes, toAdd, toDel);
+                        cid, CloudLogSanitizer.sanitizeNodes(expectedBes), currentBes, toAdd, toDel);
             }
             if (toAdd.isEmpty() && toDel.isEmpty()) {
                 if (LOG.isDebugEnabled()) {
@@ -483,22 +484,22 @@ public class CloudClusterChecker extends MasterDaemon {
         if (!response.hasStatus() || !response.getStatus().hasCode()
                 || response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
             LOG.warn("failed to get cloud cluster due to incomplete response, "
-                    + "cloud_unique_id={}, clusterId={}, response={}",
-                    Config.cloud_unique_id, Config.cloud_sql_server_cluster_id, response);
+                    + "clusterId={}, response={}",
+                    Config.cloud_sql_server_cluster_id, CloudLogSanitizer.sanitize(response));
             return;
         }
         // Note: get_cluster interface cluster(option -> repeated), so it has at least one cluster.
         if (response.getClusterCount() == 0) {
             LOG.warn("meta service error , return cluster zero, plz check it, "
-                    + "cloud_unique_id={}, clusterId={}, response={}",
-                    Config.cloud_unique_id, Config.cloud_sql_server_cluster_id, response);
+                    + "clusterId={}, response={}",
+                    Config.cloud_sql_server_cluster_id, CloudLogSanitizer.sanitize(response));
             return;
         }
 
         ClusterPB cpb = response.getCluster(0);
         if (LOG.isDebugEnabled()) {
             LOG.debug("get cloud cluster, clusterId={} nodes={}",
-                    Config.cloud_sql_server_cluster_id, cpb.getNodesList());
+                    Config.cloud_sql_server_cluster_id, CloudLogSanitizer.sanitizeNodes(cpb.getNodesList()));
         }
         List<Frontend> currentFollowers = Env.getCurrentEnv().getFrontends(FrontendNodeType.FOLLOWER);
         List<Frontend> currentObservers = Env.getCurrentEnv().getFrontends(FrontendNodeType.OBSERVER);
@@ -536,7 +537,7 @@ public class CloudClusterChecker extends MasterDaemon {
             for (Cloud.NodeInfoPB node : expectedFes) {
                 String host = Config.enable_fqdn_mode ? node.getHost() : node.getIp();
                 if (Strings.isNullOrEmpty(host)) {
-                    LOG.warn("cant get valid add from ms {}", node);
+                    LOG.warn("cant get valid add from ms {}", CloudLogSanitizer.sanitize(node));
                     continue;
                 }
                 String endpoint = host + "_" + node.getEditLogPort();
@@ -556,7 +557,8 @@ public class CloudClusterChecker extends MasterDaemon {
             return nodeMap;
         });
         LOG.info("diffFrontends nodes: {}, current: {}, toAdd: {}, toDel: {}, enable auto start: {}",
-                expectedFes, currentFes, toAdd, toDel, Config.enable_auto_start_for_cloud_cluster);
+                CloudLogSanitizer.sanitizeNodes(expectedFes), currentFes, toAdd, toDel,
+                Config.enable_auto_start_for_cloud_cluster);
         if (toAdd.isEmpty() && toDel.isEmpty()) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("runAfterCatalogReady getObserverFes nothing todo");
@@ -583,8 +585,8 @@ public class CloudClusterChecker extends MasterDaemon {
         if (!response.hasStatus() || !response.getStatus().hasCode()
                 || (response.getStatus().getCode() != Cloud.MetaServiceCode.OK
                 && response.getStatus().getCode() != MetaServiceCode.CLUSTER_NOT_FOUND)) {
-            LOG.warn("failed to get cloud cluster due to incomplete response, "
-                    + "cloud_unique_id={}, response={}", Config.cloud_unique_id, response);
+            LOG.warn("failed to get cloud cluster due to incomplete response, response={}",
+                    CloudLogSanitizer.sanitize(response));
             return;
         }
         Set<String> localClusterIds = clusterIdToBackend.keySet();
@@ -592,7 +594,7 @@ public class CloudClusterChecker extends MasterDaemon {
         Map<String, ClusterPB> remoteClusterIdToPB = response.getClusterList().stream()
                 .filter(c -> c.getType() == Type.COMPUTE)
                 .collect(Collectors.toMap(ClusterPB::getClusterId, clusterPB -> clusterPB));
-        LOG.info("get cluster info  clusterIds: {}", remoteClusterIdToPB);
+        LOG.info("get cluster info  clusterIds: {}", CloudLogSanitizer.sanitizeClusters(remoteClusterIdToPB));
 
         try {
             // cluster_ids diff remote <clusterId, nodes> and local <clusterId, nodes>
@@ -606,7 +608,7 @@ public class CloudClusterChecker extends MasterDaemon {
 
             if (remoteClusterIdToPB.keySet().size() != clusterIdToBackend.keySet().size()) {
                 LOG.warn("impossible cluster id size not match, check it local {}, remote {}",
-                        clusterIdToBackend, remoteClusterIdToPB);
+                        clusterIdToBackend, CloudLogSanitizer.sanitizeClusters(remoteClusterIdToPB));
             }
             // clusterID local == remote, diff nodes
             checkDiffNode(remoteClusterIdToPB, clusterIdToBackend);

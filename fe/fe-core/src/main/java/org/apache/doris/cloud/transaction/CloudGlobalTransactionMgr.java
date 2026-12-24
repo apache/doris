@@ -35,6 +35,7 @@ import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
 import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.cloud.catalog.CloudPartition;
+import org.apache.doris.cloud.common.util.CloudLogSanitizer;
 import org.apache.doris.cloud.proto.Cloud.AbortSubTxnRequest;
 import org.apache.doris.cloud.proto.Cloud.AbortSubTxnResponse;
 import org.apache.doris.cloud.proto.Cloud.AbortTxnRequest;
@@ -1421,7 +1422,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                         if (LOG.isDebugEnabled()) {
                             LOG.debug("get delete bitmap lock, transactionId={}, Request: {}, Response: {}",
                                     transactionId,
-                                    request, response);
+                                    CloudLogSanitizer.sanitize(request), response);
                         }
                         if (DebugPointUtil.isEnable("CloudGlobalTransactionMgr.getDeleteBitmapUpdateLock.conflict")) {
                             DebugPoint debugPoint = DebugPointUtil.getDebugPoint(
@@ -1566,7 +1567,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                 response = MetaServiceProxy.getInstance().removeDeleteBitmapUpdateLock(request);
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("remove delete bitmap lock, transactionId={}, Request: {}, Response: {}",
-                            transactionId, request, response);
+                            transactionId, CloudLogSanitizer.sanitize(request), response);
                 }
                 Preconditions.checkNotNull(response);
                 Preconditions.checkNotNull(response.getStatus());
@@ -2965,7 +2966,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         try {
             while (retryTime < Config.metaServiceRpcRetryTimes()) {
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("retryTime:{}, beginSubTxnRequest:{}", retryTime, request);
+                    LOG.debug("retryTime:{}, beginSubTxnRequest:{}", retryTime, CloudLogSanitizer.sanitize(request));
                 }
                 response = MetaServiceProxy.getInstance().beginSubTxn(request);
                 if (LOG.isDebugEnabled()) {
@@ -3006,7 +3007,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         try {
             while (retryTime < Config.metaServiceRpcRetryTimes()) {
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("retryTime:{}, abortSubTxnRequest:{}", retryTime, request);
+                    LOG.debug("retryTime:{}, abortSubTxnRequest:{}", retryTime, CloudLogSanitizer.sanitize(request));
                 }
                 response = MetaServiceProxy.getInstance().abortSubTxn(request);
                 if (LOG.isDebugEnabled()) {

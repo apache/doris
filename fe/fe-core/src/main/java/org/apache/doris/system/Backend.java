@@ -911,11 +911,20 @@ public class Backend implements Writable {
                 == backend.bePort) && (isAlive.get() == backend.isAlive.get());
     }
 
+    private Map<String, String> getTagMapForLog() {
+        if (!tagMap.containsKey(Tag.CLOUD_UNIQUE_ID)) {
+            return tagMap;
+        }
+        Map<String, String> sanitized = Maps.newHashMap(tagMap);
+        sanitized.remove(Tag.CLOUD_UNIQUE_ID);
+        return sanitized;
+    }
+
     @Override
     public String toString() {
         return "Backend [id=" + id + ", host=" + host + ", heartbeatPort=" + heartbeatPort + ", alive=" + isAlive.get()
                 + ", lastStartTime=" + TimeUtils.longToTimeString(lastStartTime) + ", process epoch=" + lastStartTime
-                + ", isDecommissioned=" + isDecommissioned + ", tags: " + tagMap + "]"
+                + ", isDecommissioned=" + isDecommissioned + ", tags: " + getTagMapForLog() + "]"
                 + ", backendStatus: " + backendStatus;
     }
 

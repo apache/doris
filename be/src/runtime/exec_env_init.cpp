@@ -452,8 +452,8 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     // Check if the startup mode has been modified
     RETURN_IF_ERROR(_check_deploy_mode());
     if (config::is_cloud_mode()) {
-        std::cout << "start BE in cloud mode, cloud_unique_id: " << config::cloud_unique_id
-                  << ", meta_service_endpoint: " << config::meta_service_endpoint << std::endl;
+        std::cout << "start BE in cloud mode, meta_service_endpoint: "
+                  << config::meta_service_endpoint << std::endl;
         _storage_engine = std::make_unique<CloudStorageEngine>(options);
     } else {
         std::cout << "start BE in local mode" << std::endl;

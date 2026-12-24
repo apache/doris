@@ -289,6 +289,12 @@ protected:
         meta_service->alter_cluster(&cntl, &req, &resp, brpc::DoNothing());
         ASSERT_FALSE(cntl.Failed());
         ASSERT_EQ(resp.status().code(), expected_code) << resp.status().msg();
+        for (const auto& node : req.cluster().nodes()) {
+            if (!node.cloud_unique_id().empty()) {
+                EXPECT_EQ(resp.status().msg().find(node.cloud_unique_id()), std::string::npos)
+                        << resp.status().msg();
+            }
+        }
     }
 
     void check_nodes(NodeInfoPB* updated_node = nullptr) {

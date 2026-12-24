@@ -2513,7 +2513,8 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
         std::string raw_value;                                                                 \
         if (!props.get_or_default((FIELD).name, ((SET_TO_DEFAULT) ? (FIELD).defval : nullptr), \
                                   new_value, &is_newval_set, raw_value)) {                     \
-            if (strcmp((FIELD).name, "http_token") == 0) {                                     \
+            if (strcmp((FIELD).name, "http_token") == 0 ||                                     \
+                strcmp((FIELD).name, "cloud_unique_id") == 0) {                                \
                 raw_value = "******";                                                          \
             }                                                                                  \
             std::cerr << "config field error: " << (FIELD).name << " = \"" << raw_value << '"' \

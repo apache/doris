@@ -3427,6 +3427,13 @@ static bool matches_node(const NodeInfoPB& node, const NodeInfoPB& requested) {
     return node.has_host() && requested.has_host() && node.host() == requested.host();
 }
 
+static std::string sanitize_node_for_log(const NodeInfoPB& requested) {
+    NodeInfoPB node_for_log = requested;
+    clear_rotation_history(node_for_log);
+    node_for_log.clear_cloud_unique_id();
+    return node_for_log.ShortDebugString();
+}
+
 static std::string resolve_cluster_from_node(ResourceManager& resource_mgr,
                                              const NodeInfoPB& requested, ClusterPB& cluster) {
     std::vector<NodeInfo> nodes;
@@ -3441,7 +3448,7 @@ static std::string resolve_cluster_from_node(ResourceManager& resource_mgr,
             return "";
         }
     }
-    return "failed to find node to update: " + requested.ShortDebugString();
+    return "failed to find node to update: " + sanitize_node_for_log(requested);
 }
 
 static std::string update_cluster_node_statuses(ClusterPB& cluster,
@@ -3458,7 +3465,7 @@ static std::string update_cluster_node_statuses(ClusterPB& cluster,
             }
         }
         if (matched == nullptr) {
-            return "failed to find node to update: " + requested.ShortDebugString();
+            return "failed to find node to update: " + sanitize_node_for_log(requested);
         }
         matched->set_status(status);
         matched->set_mtime(mtime);
