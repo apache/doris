@@ -19,9 +19,12 @@ package org.apache.doris.filesystem.spi;
 
 import org.apache.doris.filesystem.FileEntry;
 import org.apache.doris.filesystem.FileIterator;
+import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.GlobListing;
 import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.UploadPartResult;
+import org.apache.doris.filesystem.capability.Capability;
+import org.apache.doris.filesystem.spi.S3CompatibleFileSystem.DeterministicHeadOptions;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -29,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -40,6 +44,133 @@ import java.util.regex.Pattern;
  * paging past such fully-filtered pages instead of reporting end-of-listing.
  */
 class S3CompatibleFileSystemTest {
+
+    @Test
+    void resolveDeterministicHeadKeys_distinguishesFinalKeysFromListFallback() {
+        Assertions.assertEquals(List.of("dir/file.csv"),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/file.csv", 100));
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("file[ab&&bc].csv", 100));
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("file[a&&b].csv", 100));
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/{data,data[&&-+]}", 100));
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("{/,a}foo.csv", 100));
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/./part.csv", 100));
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/../part.csv", 100));
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir//part.csv", 100));
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/{./part,snapshot-2024..2025}.csv", 100));
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/{,a}/part.csv", 100));
+        Assertions.assertEquals(List.of("dir/.hidden.csv"),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/.hidden.csv", 100));
+        String surrogateCrossingRange = "file[" + Character.toString(0xD7FF)
+                + "-" + Character.toString(0xE000) + "].csv";
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys(surrogateCrossingRange, 2100));
+        Assertions.assertEquals(List.of(),
+                S3CompatibleFileSystem.resolveDeterministicHeadKeys("dir/file.csv", 0));
+    }
+
+    @Test
+    void deterministicHeadCapabilityPropagatesThroughForwardingWrapper() throws IOException {
+        List<String> headPaths = new ArrayList<>();
+        List<String> listedPrefixes = new ArrayList<>();
+        PagingObjStorage storage = new PagingObjStorage(List.of()) {
+            @Override
+            public RemoteObject headObject(String remotePath) {
+                headPaths.add(remotePath);
+                return remoteObject(remotePath.substring("s3://bucket/".length()));
+            }
+
+            @Override
+            public RemoteObjects listObjects(String remotePath, String continuationToken) {
+                listedPrefixes.add(remotePath);
+                return new RemoteObjects(List.of(remoteObject(remotePath.substring("s3://bucket/".length()))),
+                        false, null);
+            }
+        };
+        TestFileSystem delegate = new TestFileSystem(storage);
+        FileSystem wrapper = new FileSystem() {
+            @Override
+            public <T extends Capability> Optional<T> capability(Class<T> capabilityType) {
+                return delegate.capability(capabilityType);
+            }
+
+            @Override
+            public boolean exists(Location location) throws IOException {
+                return delegate.exists(location);
+            }
+
+            @Override
+            public void mkdirs(Location location) throws IOException {
+                delegate.mkdirs(location);
+            }
+
+            @Override
+            public void delete(Location location, boolean recursive) throws IOException {
+                delegate.delete(location, recursive);
+            }
+
+            @Override
+            public void rename(Location src, Location dst) throws IOException {
+                delegate.rename(src, dst);
+            }
+
+            @Override
+            public FileIterator list(Location location) throws IOException {
+                return delegate.list(location);
+            }
+
+            @Override
+            public org.apache.doris.filesystem.DorisInputFile newInputFile(Location location) throws IOException {
+                return delegate.newInputFile(location);
+            }
+
+            @Override
+            public org.apache.doris.filesystem.DorisOutputFile newOutputFile(Location location) throws IOException {
+                return delegate.newOutputFile(location);
+            }
+
+            @Override
+            public GlobListing globListWithLimit(Location path, String startAfter, long maxBytes, long maxFiles)
+                    throws IOException {
+                return delegate.globListWithLimit(path, startAfter, maxBytes, maxFiles);
+            }
+
+            @Override
+            public void close() throws IOException {
+                delegate.close();
+            }
+        };
+
+        Assertions.assertTrue(delegate.capability(Capability.class).isEmpty());
+        java.util.concurrent.atomic.AtomicReference<DeterministicHeadOptions> options =
+                new java.util.concurrent.atomic.AtomicReference<>(new DeterministicHeadOptions(true, 2));
+        wrapper.capability(DeterministicHeadCapability.class)
+                .orElseThrow()
+                .setDeterministicHeadOptionsSupplier(options::get);
+
+        Location twoKeys = Location.of("s3://bucket/dir/{a,b}.csv");
+        Assertions.assertEquals(2, wrapper.globListWithLimit(twoKeys, null, 0L, 0L).getFiles().size());
+        Assertions.assertEquals(2, headPaths.size());
+        Assertions.assertTrue(listedPrefixes.isEmpty());
+
+        options.set(new DeterministicHeadOptions(true, 1));
+        Assertions.assertEquals(2, wrapper.globListWithLimit(twoKeys, null, 0L, 0L).getFiles().size());
+        Assertions.assertEquals(2, headPaths.size());
+        Assertions.assertEquals(2, listedPrefixes.size());
+
+        options.set(new DeterministicHeadOptions(false, 2));
+        Assertions.assertEquals(2, wrapper.globListWithLimit(twoKeys, null, 0L, 0L).getFiles().size());
+        Assertions.assertEquals(2, headPaths.size());
+        Assertions.assertEquals(4, listedPrefixes.size());
+    }
 
     @Test
     void numericRangesPreservePaddedMinimumLong() {
