@@ -28,6 +28,7 @@
 #include <memory>
 #include <sstream>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include "common/cast_set.h"
@@ -51,6 +52,7 @@
 #include "exprs/vslot_ref.h"
 #include "format/table/deletion_vector_reader.h"
 #include "format/table/iceberg_default_value.h"
+#include "format_v2/column_mapper.h"
 #include "format_v2/expr/equality_delete_predicate.h"
 #include "format_v2/expr/evolution_cast.h"
 #include "format_v2/orc/orc_reader.h"
@@ -76,6 +78,16 @@ const schema::external::TField* get_external_field_ptr(
         return nullptr;
     }
     return field_ptr.field_ptr.get();
+}
+
+const schema::external::TSchema* current_schema(const TFileScanRangeParams* params) {
+    if (params == nullptr || !params->__isset.history_schema_info ||
+        params->history_schema_info.empty()) {
+        return nullptr;
+    }
+    return params->__isset.current_schema_id
+                   ? format::find_history_schema(params, params->current_schema_id)
+                   : &params->history_schema_info.front();
 }
 
 bool external_field_has_authoritative_name_mapping(const schema::external::TField& field) {
@@ -138,9 +150,70 @@ bool IcebergTableReader::_scan_has_any_authoritative_name_mapping() const {
     return false;
 }
 
+// For ORC, Iceberg derives the missing IDs from exact names in the read schema.
+// Match each sibling set independently so repeated leaf names cannot cross struct boundaries.
+static void apply_name_ids(const std::vector<format::ColumnDefinition>& fields,
+                           std::vector<format::ColumnDefinition>* file_schema) {
+    std::unordered_map<std::string_view, const format::ColumnDefinition*> by_name;
+    for (const auto& field : fields) {
+        // Older FEs only send normalized child names. Leave the entire complex field
+        // missing as before: a partial match can bind the wrong child or reject a required one.
+        if (std::ranges::any_of(field.children,
+                                [](const auto& child) { return child.name_mapping.size() != 1; })) {
+            continue;
+        }
+        if (field.has_identifier_field_id()) {
+            // FE may normalize a struct child's SQL name while carrying its original case.
+            const auto& name =
+                    field.name_mapping.size() == 1 ? field.name_mapping.front() : field.name;
+            by_name.try_emplace(name, &field);
+        }
+    }
+    for (auto& column : *file_schema) {
+        const auto& physical_name =
+                column.has_identifier_name() ? column.get_identifier_name() : column.name;
+        const auto it = by_name.find(physical_name);
+        if (column.column_type != format::ColumnType::DATA_COLUMN || it == by_name.end()) {
+            continue;
+        }
+        // A batch split can append dropped equality fields below a current struct.
+        // Revisit a shared ancestor but never steal a reused name from a current ID.
+        if (column.has_identifier_field_id() &&
+            column.get_identifier_field_id() != it->second->get_identifier_field_id()) {
+            continue;
+        }
+        column.identifier = it->second->identifier;
+        if (!column.children.empty()) {
+            apply_name_ids(it->second->children, &column.children);
+        }
+    }
+}
+
 Status IcebergTableReader::annotate_file_schema(
         std::vector<format::ColumnDefinition>* file_schema) {
     DORIS_CHECK(file_schema != nullptr);
+    if (_format == FileFormat::ORC && supports_iceberg_scan_semantics_v2(_scan_params) &&
+        !schema_has_any_field_id(*file_schema) && !_scan_has_any_authoritative_name_mapping()) {
+        // The full schema also includes unprojected equality keys.
+        const auto apply_schema = [&](const schema::external::TSchema* schema) {
+            if (!schema || !schema->__isset.root_field || !schema->root_field.__isset.fields) {
+                return false;
+            }
+            std::vector<format::ColumnDefinition> fields;
+            fields.reserve(schema->root_field.fields.size());
+            for (const auto& ptr : schema->root_field.fields) {
+                if (const auto* field = get_external_field_ptr(ptr)) {
+                    fields.push_back(format::build_schema_identity_from_external_field(*field));
+                }
+            }
+            apply_name_ids(fields, file_schema);
+            return true;
+        };
+        if (!apply_schema(current_schema(_scan_params))) {
+            apply_name_ids(_projected_columns, file_schema);
+        }
+        apply_schema(_split_schema());
+    }
     if (file_schema->empty() || _format != FileFormat::PARQUET) {
         return Status::OK();
     }
@@ -1504,6 +1577,44 @@ Status IcebergTableReader::_build_missing_equality_delete_key_expr(
     return Status::OK();
 }
 
+// Hidden equality keys have no scanner slot. Bind an identity constant to its current
+// top-level source ID before looking in the data file, which may omit that column.
+static Status identity_partition_key(const TFileScanRangeParams* params,
+                                     const TFileRangeDesc& range, int32_t field_id,
+                                     const DataTypePtr& type, std::optional<Field>* result) {
+    if (!range.__isset.columns_from_path_keys || !range.__isset.columns_from_path ||
+        range.columns_from_path_keys.empty()) {
+        return Status::OK();
+    }
+    if (range.columns_from_path_keys.size() != range.columns_from_path.size()) {
+        return Status::InvalidArgument("Iceberg partition key and value counts differ");
+    }
+    const auto* schema = current_schema(params);
+    if (schema == nullptr || !schema->__isset.root_field || !schema->root_field.__isset.fields) {
+        return Status::OK();
+    }
+    const auto& fields = schema->root_field.fields;
+    for (size_t i = 0; i < range.columns_from_path_keys.size(); ++i) {
+        // Current fields precede retained delete-only fields with reused names.
+        const auto source = std::ranges::find_if(fields, [&](const auto& ptr) {
+            const auto* field = get_external_field_ptr(ptr);
+            return field && field->__isset.name && field->name == range.columns_from_path_keys[i];
+        });
+        if (source == fields.end()) {
+            continue;
+        }
+        const auto* field = get_external_field_ptr(*source);
+        if (field->__isset.id && field->id == field_id) {
+            const bool is_null = range.__isset.columns_from_path_is_null &&
+                                 i < range.columns_from_path_is_null.size() &&
+                                 range.columns_from_path_is_null[i];
+            return format::parse_partition_value(type, range.columns_from_path[i], is_null,
+                                                 &result->emplace());
+        }
+    }
+    return Status::OK();
+}
+
 Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRequest* request) {
     DORIS_CHECK(request != nullptr);
     for (const auto& filter : _equality_delete_filters) {
@@ -1512,6 +1623,16 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
         DCHECK_EQ(filter.field_ids.size(), filter.key_types.size());
         bool has_missing_key = false;
         for (size_t idx = 0; idx < filter.field_ids.size(); ++idx) {
+            std::optional<Field> partition;
+            RETURN_IF_ERROR(identity_partition_key(_scan_params, _current_file_range_desc,
+                                                   filter.field_ids[idx], filter.key_types[idx],
+                                                   &partition));
+            if (partition.has_value()) {
+                delete_predicate->add_child(
+                        VLiteral::create_shared(make_nullable(filter.key_types[idx]), *partition));
+                has_missing_key = true;
+                continue;
+            }
             EqualityDeleteColumnPath data_path;
             bool complete_path = false;
             RETURN_IF_ERROR(

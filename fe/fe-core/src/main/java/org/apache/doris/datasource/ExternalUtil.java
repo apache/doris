@@ -279,6 +279,9 @@ public class ExternalUtil {
             root.setNameMapping(new ArrayList<>(
                     nameMapping.getOrDefault(dorisColumn.getUniqueId(), Collections.emptyList())));
             root.setNameMappingIsAuthoritative(true);
+        } else if (nameMapping != null && nameMapping.containsKey(dorisColumn.getUniqueId())) {
+            // An original spelling is only a hint for readers deriving IDs from the schema.
+            root.setNameMapping(new ArrayList<>(nameMapping.get(dorisColumn.getUniqueId())));
         }
 
         TNestedField nestedField = new TNestedField();

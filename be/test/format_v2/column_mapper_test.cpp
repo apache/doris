@@ -2039,6 +2039,33 @@ TEST(ColumnMapperConstantTest, ByFieldIdDoesNotTreatSameNameDifferentIdAsRowLine
     EXPECT_EQ(mapper.mappings()[1].filter_conversion, FilterConversionType::COPY_DIRECTLY);
 }
 
+TEST(ColumnMapperConstantTest, FileAliasesCannotProvideSplitConstants) {
+    auto target = field_id_col("target", 9, i32());
+    target.is_partition_key = true;
+    target.has_name_mapping = true;
+    target.name_mapping = {"other"};
+    const std::map<std::string, Field> values {{"other", Field::create_field<TYPE_INT>(43)}};
+    EXPECT_EQ(find_partition_value(target, values), nullptr);
+    TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper.create_mapping({target}, values, {field_id_col("old", 9, i32(), 0)}).ok());
+    ASSERT_EQ(mapper.mappings().size(), 1);
+    EXPECT_EQ(mapper.mappings()[0].file_local_id, 0);
+    EXPECT_FALSE(mapper.mappings()[0].constant_index.has_value());
+    target.is_partition_key = false;
+    EXPECT_EQ(find_partition_value(target, values), nullptr);
+}
+
+TEST(ColumnMapperCreateMappingTest, ExplicitAliasesUseExactPhysicalSpelling) {
+    auto target = field_id_col("target", 9, i32());
+    target.has_name_mapping = true;
+    target.name_mapping = {"Code"};
+    const std::vector<ColumnDefinition> file {name_col("code", i32(), 0),
+                                              name_id_col("code", "Code", i32(), 1)};
+    EXPECT_EQ(find_column_by_name(target, file), &file[1]);
+    target.name_mapping.clear();
+    EXPECT_EQ(find_column_by_name(target, file), nullptr);
+}
+
 TEST(ColumnMapperConstantTest, PartitionAliasResolvesRenamedValue) {
     auto partition_column = name_col("current_dt", str());
     partition_column.name_mapping = {"legacy_dt"};

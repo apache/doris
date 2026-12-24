@@ -76,6 +76,8 @@ class RuntimeState;
 
 namespace doris::format {
 
+ColumnDefinition build_schema_identity_from_external_field(const schema::external::TField& field);
+
 namespace parquet {
 class ParquetProfileCache;
 }

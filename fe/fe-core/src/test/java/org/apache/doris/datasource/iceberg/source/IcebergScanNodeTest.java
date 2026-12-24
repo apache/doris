@@ -484,6 +484,21 @@ public class IcebergScanNodeTest {
     }
 
     @Test
+    public void testOriginalNestedNameDoesNotEnableExplicitMapping() throws Exception {
+        Schema schema = new Schema(Types.NestedField.optional(1, "payload", Types.StructType.of(
+                Types.NestedField.optional(2, "MixedName", Types.LongType.get()))));
+        Table table = Mockito.mock(Table.class);
+        Mockito.when(table.properties()).thenReturn(Collections.emptyMap());
+        TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable());
+        setIcebergTable(node, table);
+        TField field = node.initializeAndGetIcebergSchemaInfo(schema).getHistorySchemaInfo().get(0)
+                .getRootField().getFields().get(0).getFieldPtr().getNestedField()
+                .getStructField().getFields().get(0).getFieldPtr();
+        Assert.assertEquals(Collections.singletonList("MixedName"), field.getNameMapping());
+        Assert.assertFalse(field.isSetNameMappingIsAuthoritative());
+    }
+
+    @Test
     public void testPartitionEvolutionKeepsNonFileSlotInReaderSchema() throws Exception {
         Schema scanSchema = new Schema(
                 Types.NestedField.optional(1, "int_col", Types.LongType.get()),

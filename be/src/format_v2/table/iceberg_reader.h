@@ -75,8 +75,7 @@ public:
         }
         if (!_data_reader.file_schema.empty() && supports_iceberg_scan_semantics_v2(_scan_params) &&
             !_scan_has_any_authoritative_name_mapping()) {
-            // Parquet annotation supplies positional IDs. Other ID-less files remain unreadable
-            // without an explicit default name mapping; current names must not resurrect fields.
+            // No fallback IDs matched. A case-insensitive name lookup could read another field.
             return format::TableColumnMappingMode::BY_FIELD_ID;
         }
         return format::TableColumnMappingMode::BY_NAME;
@@ -94,7 +93,8 @@ protected:
     // Match Iceberg's ParquetSchemaUtil.addFallbackIds: when a Parquet file has neither field IDs
     // nor an authoritative name mapping, annotate only its top-level fields with IDs 1..N.
     // Nested children keep their original identifiers and remain missing without a name mapping.
-    // Legacy FE plans retain name matching, and ORC retains its existing behavior.
+    // Legacy plans retain name matching. ID-less ORC derives IDs by exact current names
+    // when there is no explicit mapping.
     Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) override;
 
     // Iceberg's positional fallback matches an ID-less Parquet file by physical ordinals, so the

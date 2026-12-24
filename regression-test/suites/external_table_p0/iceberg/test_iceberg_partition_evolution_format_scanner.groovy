@@ -53,6 +53,10 @@ suite("test_iceberg_partition_evolution_format_scanner",
         )
     """
 
+    def savedOptions = ["enable_sql_cache", "enable_condition_cache", "runtime_filter_mode",
+                        "topn_lazy_materialization_threshold"].collectEntries { name ->
+        [(name): sql("select @@${name}")[0][0]]
+    }
     try {
         ["parquet", "orc"].each { String format ->
             String identityTable = "identity_bucket_truncate_${format}"
@@ -203,8 +207,80 @@ suite("test_iceberg_partition_evolution_format_scanner",
                     order by id
                 """)
             }
+
+            // Identity values belong to current source names even when an unprojected key
+            // appears first or an older spec needs the value from the data file.
+            String aliasTable = "partition_alias_${format}"
+            String qualified = "demo.${dbName}.${aliasTable}"
+            spark_iceberg_multi """
+                drop table if exists ${qualified};
+                create table ${qualified} (
+                    rid int, first_key int, target_key int, text_key string, metric int
+                ) using iceberg partitioned by (text_key, first_key, target_key)
+                tblproperties ('format-version'='2', 'write.format.default'='${format}');
+                insert into ${qualified} values (101, 21, 32, 'west', 51), (102, 22, 34, null, 52);
+            """
+            String pinned = latestSnapshotId(aliasTable)
+            spark_iceberg_multi """
+                alter table ${qualified} drop partition field target_key;
+                insert into ${qualified} values (103, 23, 36, 'east', 53), (104, 23, null, 'east', 54);
+                alter table ${qualified} add partition field target_key;
+                insert into ${qualified} values (105, 25, null, 'north', 55), (106, 26, 38, 'south', 56);
+            """
+            sql "refresh catalog ${catalogName}"
+            sql "set enable_file_scanner_v2 = true"
+            sql "set enable_sql_cache = false"
+            sql "set enable_condition_cache = true"
+            sql "set runtime_filter_mode = 'GLOBAL'"
+            def queries = [
+                "select target_key from ${aliasTable} order by rid",
+                "select first_key, target_key from ${aliasTable} order by rid",
+                "select target_key, first_key from ${aliasTable} order by rid",
+                "select rid, first_key, target_key from ${aliasTable} order by rid",
+                "select * from ${aliasTable} order by rid",
+                "select rid from ${aliasTable} where target_key = 36 order by rid",
+                "select rid from ${aliasTable} where target_key is null order by rid",
+                "select rid from ${aliasTable} where metric in (51, 54, 56) order by rid",
+                """select a.rid, a.target_key from ${aliasTable} a join
+                   (select 51 as v union all select 53) k on a.metric = k.v order by a.rid""",
+                "select rid, target_key, metric from ${aliasTable} for version as of ${pinned} order by rid",
+                "select rid, first_key, target_key, metric from ${aliasTable} order by metric desc limit 3"
+            ]
+            sql "set topn_lazy_materialization_threshold = 0"
+            def baseline = queries.collect { statement -> sql(statement) }
+            assertEquals([[32], [34], [36], [null], [null], [38]], baseline[0])
+            assertEquals([[103]], baseline[5])
+            assertEquals([[104], [105]], baseline[6])
+            assertEquals([[101, 32], [103, 36]], baseline[8])
+            // A cycle of integer aliases used to silently swap values for some projections.
+            sql """alter table ${aliasTable} set ('schema.name-mapping.default'=
+                '[{"field-id":2,"names":["target_key"]},{"field-id":3,"names":["first_key"]}]')"""
+            sql "refresh table ${aliasTable}"
+            queries.eachWithIndex { statement, idx ->
+                assertEquals(baseline[idx], sql(statement))
+            }
+            // The text alias would also fail integer deserialization if the scanner bound it.
+            String aliases = '[{"field-id":2,"names":["first_key","target_key"]},' +
+                    '{"field-id":3,"names":["text_key"]}]'
+            sql """alter table ${aliasTable} set ('schema.name-mapping.default'='${aliases}')"""
+            sql "refresh table ${aliasTable}"
+            [0, 10].each { threshold ->
+                sql "set topn_lazy_materialization_threshold = ${threshold}"
+                queries.eachWithIndex { statement, idx ->
+                    assertEquals(baseline[idx], sql(statement))
+                }
+            }
+            // An ordinary column must never prune the split using a partition's value.
+            sql """alter table ${aliasTable} set (
+                'schema.name-mapping.default'='[{"field-id":5,"names":["first_key"]}]')"""
+            sql "refresh table ${aliasTable}"
+            queries.eachWithIndex { statement, idx ->
+                assertEquals(baseline[idx], sql(statement))
+            }
+            spark_iceberg "drop table if exists ${qualified}"
         }
     } finally {
+        savedOptions.each { name, value -> sql "set ${name} = '${value}'" }
         sql """set enable_file_scanner_v2=true"""
         sql """drop catalog if exists ${catalogName}"""
     }

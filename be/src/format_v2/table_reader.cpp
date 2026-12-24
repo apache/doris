@@ -449,6 +449,8 @@ bool find_column_identity_path_by_id(const std::vector<ColumnDefinition>& fields
     return false;
 }
 
+} // namespace
+
 ColumnDefinition build_schema_identity_from_external_field(const schema::external::TField& field) {
     ColumnDefinition identity;
     if (field.__isset.id) {
@@ -493,6 +495,8 @@ ColumnDefinition build_schema_identity_from_external_field(const schema::externa
     }
     return identity;
 }
+
+namespace {
 
 const ColumnDefinition* find_identity_child(const ColumnDefinition& projected_child,
                                             const ColumnDefinition& identity_parent) {
