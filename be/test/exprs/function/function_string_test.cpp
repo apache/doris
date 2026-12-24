@@ -3849,6 +3849,46 @@ TEST(function_string_test, function_initcap) {
     check_function_all_arg_comb<DataTypeString, true>(func_name, input_types, data_set);
 }
 
+TEST(function_string_test, empty_pad_with_constant_length) {
+    auto str_type = std::make_shared<DataTypeString>();
+    auto len_type = std::make_shared<DataTypeInt32>();
+    auto result_type = make_nullable(str_type);
+    const auto check = [&](const std::string& name, const std::string& last, int32_t len,
+                           const std::string& expected) {
+        auto source = str_type->create_column();
+        for (const std::string& value : {std::string("abc"), std::string("abc"), last}) {
+            source->insert_data(value.data(), value.size());
+        }
+        const size_t rows = source->size();
+        Block block;
+        block.insert({std::move(source), str_type, "source"});
+        block.insert({len_type->create_column_const(rows, Field::create_field<TYPE_INT>(len)),
+                      len_type, "length"});
+        block.insert({str_type->create_column_const(rows, Field::create_field<TYPE_STRING>("")),
+                      str_type, "pad"});
+        auto function = SimpleFunctionFactory::instance().get_function(
+                name, block.get_columns_with_type_and_name(), result_type);
+        ASSERT_NE(function, nullptr);
+        FunctionUtils utils(result_type, {str_type, len_type, str_type}, false);
+        block.insert({nullptr, result_type, "result"});
+        auto status = function->execute(utils.get_fn_ctx(), block, {0, 1, 2}, 3, rows);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        const auto& result = block.get_by_position(3).column;
+        ASSERT_EQ(rows, result->size());
+        for (size_t i = 0; i < rows; ++i) {
+            EXPECT_FALSE(result->is_null_at(i));
+            EXPECT_EQ(expected, result_type->to_string(*result, i));
+        }
+    };
+
+    for (const auto* name : {"lpad", "rpad"}) {
+        // The requested lengths exceed the column limit in total, but the output is empty.
+        check(name, "abc", 1500000000, "");
+        check(name, "中", 1500000000, "");
+        check(name, "abc", 2, "ab");
+    }
+}
+
 TEST(function_string_test, function_lpad_test) {
     std::string func_name = "lpad";
 
