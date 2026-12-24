@@ -28,6 +28,7 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <new>
@@ -63,6 +64,7 @@
 #include "information_schema/schema_scanner.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
+#include "testutil/column_helper.h"
 #include "testutil/desc_tbl_builder.h"
 #include "testutil/test_config.h"
 #include "util/timezone_utils.h"
@@ -985,4 +987,30 @@ TEST(VExprExecuteColumnTest, CorrectColumnPasses) {
     auto st = expr.execute_column(nullptr, nullptr, nullptr, 1, result);
     EXPECT_TRUE(st.ok());
     EXPECT_EQ(result->size(), 1U);
+}
+
+TEST(VExprExecuteColumnTest, FilterCombinesPreviousMaskAndNullPolicy) {
+    using namespace doris;
+    FakeVExpr expr;
+    using Mask = std::array<uint8_t, 4>;
+    auto check = [&](const ColumnPtr& col, bool accept_null, Mask expected, bool all) {
+        auto type = std::make_shared<DataTypeUInt8>();
+        expr.set_data_type(col->is_nullable() ? make_nullable(type) : type);
+        expr.set_column(col);
+        Mask filter {1, 0, 1, 1};
+        bool can_filter_all = false;
+        auto status = expr.execute_filter(nullptr, nullptr, filter.data(), filter.size(),
+                                          accept_null, &can_filter_all);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(filter, expected);
+        EXPECT_EQ(can_filter_all, all);
+    };
+    auto mixed = ColumnHelper::create_nullable_column<DataTypeUInt8>({1, 1, 0, 0}, {1, 0, 1, 0});
+    check(mixed, false, {0, 0, 0, 0}, true);
+    check(mixed, true, {1, 0, 1, 0}, false);
+    ColumnPtr nulls =
+            ColumnConst::create(ColumnHelper::create_nullable_column<DataTypeUInt8>({1}, {1}), 4);
+    check(nulls, false, {0, 0, 0, 0}, true);
+    check(nulls, true, {1, 0, 1, 1}, false);
+    check(ColumnHelper::create_column<DataTypeUInt8>({1, 1, 0, 1}), false, {1, 0, 0, 1}, false);
 }

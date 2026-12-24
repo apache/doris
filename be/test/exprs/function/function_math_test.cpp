@@ -68,11 +68,14 @@ TEST(MathFunctionTest, acos_test) {
 
     InputTypeSet input_types = {PrimitiveType::TYPE_DOUBLE};
 
-    DataSet data_set = {{{-1.0}, 3.1415926535897931},
-                        {{0.0}, M_PI / 2},
-                        {{0.5}, 1.0471975511965979},
-                        //{{3.14},nan("")},
-                        {{1.0}, 0.0}};
+    DataSet data_set = {
+            {{-1.0}, std::numbers::pi},
+            {{0.0}, M_PI / 2},
+            {{0.5}, 1.0471975511965979},
+            {{3.14}, Null()},
+            {{Null()}, Null()},
+            {{std::numeric_limits<double>::quiet_NaN()}, std::numeric_limits<double>::quiet_NaN()},
+            {{1.0}, 0.0}};
 
     static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
@@ -194,10 +197,14 @@ TEST(MathFunctionTest, sqrt_test) {
 
     InputTypeSet input_types = {PrimitiveType::TYPE_DOUBLE};
 
-    DataSet data_set = {{{0.0}, 0.0},
-                        {{2.0}, 1.4142135623730951},
-                        {{9.0}, 3.0},
-                        {{1000.0}, 31.622776601683793}};
+    DataSet data_set = {
+            {{-1.0}, Null()},
+            {{Null()}, Null()},
+            {{std::numeric_limits<double>::quiet_NaN()}, std::numeric_limits<double>::quiet_NaN()},
+            {{0.0}, 0.0},
+            {{2.0}, std::numbers::sqrt2},
+            {{9.0}, 3.0},
+            {{1000.0}, 31.622776601683793}};
 
     static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
 }

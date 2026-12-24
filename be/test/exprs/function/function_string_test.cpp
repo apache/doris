@@ -158,6 +158,20 @@ TEST(function_string_test, parse_data_size_nullable) {
     }
 }
 
+TEST(function_string_test, parse_data_size_invalid_input) {
+    for (const auto& value : {std::string("invalid"), std::string("1XB"), std::string("..MB")}) {
+        const DataSet data_set = {{{value}, LARGEINT(0)}};
+        const InputTypeSet input_types = {Notnull {TYPE_STRING}};
+        auto st = check_function<DataTypeInt128>("parse_data_size", input_types, data_set, -1, -1,
+                                                 true);
+        EXPECT_TRUE(st.is<ErrorCode::INVALID_ARGUMENT>()) << st;
+        const InputTypeSet const_input_types = {Consted {TYPE_STRING}};
+        st = check_function<DataTypeInt128, true>("parse_data_size", const_input_types, data_set,
+                                                  -1, -1, true);
+        EXPECT_TRUE(st.is<ErrorCode::INVALID_ARGUMENT>()) << st;
+    }
+}
+
 TEST(function_string_test, function_auto_partition_name_case_insensitive_test) {
     const InputTypeSet list_input_types = {Consted {PrimitiveType::TYPE_VARCHAR},
                                            Consted {PrimitiveType::TYPE_VARCHAR}};
@@ -2826,6 +2840,8 @@ TEST(function_string_test, function_extract_url_parameter_test) {
     std::string func_name = "extract_url_parameter";
     InputTypeSet input_types = {PrimitiveType::TYPE_VARCHAR, PrimitiveType::TYPE_VARCHAR};
     DataSet data_set = {
+            {{Null(), VARCHAR("k1")}, Null()},
+            {{VARCHAR("http://doris.apache.org?k1=aa"), Null()}, Null()},
             {{VARCHAR(""), VARCHAR("k1")}, {VARCHAR("")}},
             {{VARCHAR("http://doris.apache.org?k1=aa"), VARCHAR("")}, {VARCHAR("")}},
             {{VARCHAR("https://doris.apache.org/"), VARCHAR("k1")}, {VARCHAR("")}},

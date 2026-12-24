@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 
 #include "common/cast_set.h"
 #include "core/assert_cast.h"
@@ -30,6 +31,7 @@
 #include "core/column/column.h"
 #include "core/column/column_const.h"
 #include "core/column/column_execute_util.h"
+#include "core/column/column_executor.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_struct.h"
@@ -224,24 +226,27 @@ public:
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        ColumnPtr column =
+        if constexpr (exception_mode == IPConvertExceptionMode::Null) {
+            const auto input =
+                    ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[0]).column);
+            return ColumnExecutor::execute_unary<TYPE_BIGINT>(
+                    block, result, input_rows_count, input,
+                    [](StringRef text) -> std::optional<Int64> {
+                        Int64 value = 0;
+                        if (!try_parse_ipv4(text.begin(), text.end(), value)) {
+                            return std::nullopt;
+                        }
+                        return value;
+                    });
+        }
+        const auto column =
                 block.get_by_position(arguments[0]).column->convert_to_full_column_if_const();
-        ColumnPtr null_map_column;
-        const NullMap* null_map = nullptr;
-        if (const auto* column_nullable = check_and_get_column<ColumnNullable>(column.get())) {
-            column = column_nullable->get_nested_column_ptr();
-            null_map_column = column_nullable->get_null_map_column_ptr();
-            null_map = &column_nullable->get_null_map_data();
-        }
-
-        auto col_res = convert_to_ipv4<exception_mode, ColumnInt64>(column, null_map);
-
-        if (null_map && exception_mode == IPConvertExceptionMode::Null) {
-            block.replace_by_position(
-                    result, ColumnNullable::create(std::move(col_res), std::move(null_map_column)));
-        } else {
-            block.replace_by_position(result, std::move(col_res));
-        }
+        const auto* nullable = check_and_get_column<ColumnNullable>(column.get());
+        auto col_res = nullable ? convert_to_ipv4<exception_mode, ColumnInt64>(
+                                          nullable->get_nested_column_ptr(),
+                                          &nullable->get_null_map_data())
+                                : convert_to_ipv4<exception_mode, ColumnInt64>(column);
+        block.replace_by_position(result, std::move(col_res));
         return Status::OK();
     }
 };
@@ -574,46 +579,12 @@ public:
 
     size_t get_number_of_arguments() const override { return 2; }
 
-    DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
-        return std::make_shared<DataTypeUInt8>();
-    }
+    bool use_default_implementation_for_nulls() const override { return false; }
 
-    template <PrimitiveType PT, typename ColumnType>
-    void execute_impl_with_ip(size_t input_rows_count, bool addr_const, bool cidr_const,
-                              const ColumnString* str_cidr_column, const ColumnPtr addr_column,
-                              ColumnUInt8* col_res) const {
-        auto& col_res_data = col_res->get_data();
-        const auto& ip_data = assert_cast<const ColumnType*>(addr_column.get())->get_data();
-        for (size_t i = 0; i < input_rows_count; ++i) {
-            auto addr_idx = index_check_const(i, addr_const);
-            auto cidr_idx = index_check_const(i, cidr_const);
-            auto cidr_data = str_cidr_column->get_data_at(cidr_idx);
-            // cidr_data maybe NULL, But the input column is nested column, so check here avoid throw exception
-            if (cidr_data.data == nullptr || cidr_data.size == 0) {
-                col_res_data[i] = 0;
-                continue;
-            }
-            const auto cidr = parse_ip_with_cidr(cidr_data.to_string_view());
-            if constexpr (PT == PrimitiveType::TYPE_IPV4) {
-                if (cidr._address.is_v4()) {
-                    col_res_data[i] = match_ipv4_subnet(ip_data[addr_idx], cidr._address.as_v4(),
-                                                        cidr._prefix)
-                                              ? 1
-                                              : 0;
-                } else {
-                    col_res_data[i] = 0;
-                }
-            } else if constexpr (PT == PrimitiveType::TYPE_IPV6) {
-                if (cidr._address.is_v6()) {
-                    col_res_data[i] = match_ipv6_subnet((uint8_t*)(&ip_data[addr_idx]),
-                                                        cidr._address.as_v6(), cidr._prefix)
-                                              ? 1
-                                              : 0;
-                } else {
-                    col_res_data[i] = 0;
-                }
-            }
-        }
+    DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
+        auto type = std::make_shared<DataTypeUInt8>();
+        return arguments[0]->is_nullable() || arguments[1]->is_nullable() ? make_nullable(type)
+                                                                          : type;
     }
 
     Status evaluate_inverted_index(
@@ -728,58 +699,7 @@ public:
     }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
-                        uint32_t result, size_t input_rows_count) const override {
-        DBUG_EXECUTE_IF("ip.inverted_index_filtered", {
-            auto req_id = DebugPoints::instance()->get_debug_param_or_default<int32_t>(
-                    "ip.inverted_index_filtered", "req_id", 0);
-            return Status::Error<ErrorCode::INTERNAL_ERROR>(
-                    "{} has already execute inverted index req_id {} , should not execute expr "
-                    "with rows: {}",
-                    get_name(), req_id, input_rows_count);
-        });
-        const auto& addr_column_with_type_and_name = block.get_by_position(arguments[0]);
-        const auto& cidr_column_with_type_and_name = block.get_by_position(arguments[1]);
-        const auto& [addr_column, addr_const] =
-                unpack_if_const(addr_column_with_type_and_name.column);
-        const auto& [cidr_column, cidr_const] =
-                unpack_if_const(cidr_column_with_type_and_name.column);
-
-        auto col_res = ColumnUInt8::create(input_rows_count, 0);
-        auto& col_res_data = col_res->get_data();
-
-        if (addr_column_with_type_and_name.type->get_primitive_type() == TYPE_IPV4) {
-            execute_impl_with_ip<PrimitiveType::TYPE_IPV4, ColumnIPv4>(
-                    input_rows_count, addr_const, cidr_const,
-                    assert_cast<const ColumnString*>(cidr_column.get()), addr_column,
-                    col_res.get());
-        } else if (addr_column_with_type_and_name.type->get_primitive_type() == TYPE_IPV6) {
-            execute_impl_with_ip<PrimitiveType::TYPE_IPV6, ColumnIPv6>(
-                    input_rows_count, addr_const, cidr_const,
-                    assert_cast<const ColumnString*>(cidr_column.get()), addr_column,
-                    col_res.get());
-        } else {
-            const auto* str_addr_column = assert_cast<const ColumnString*>(addr_column.get());
-            const auto* str_cidr_column = assert_cast<const ColumnString*>(cidr_column.get());
-
-            for (size_t i = 0; i < input_rows_count; ++i) {
-                auto addr_idx = index_check_const(i, addr_const);
-                auto cidr_idx = index_check_const(i, cidr_const);
-                auto addr_data = str_addr_column->get_data_at(addr_idx);
-                auto cidr_data = str_cidr_column->get_data_at(cidr_idx);
-                // cidr_data maybe NULL, But the input column is nested column, so check here avoid throw exception
-                if (cidr_data.data == nullptr || cidr_data.size == 0) {
-                    col_res_data[i] = 0;
-                    continue;
-                }
-                const auto addr = IPAddressVariant(addr_data.to_string_view());
-                const auto cidr = parse_ip_with_cidr(cidr_data.to_string_view());
-                col_res_data[i] = is_address_in_range(addr, cidr) ? 1 : 0;
-            }
-        }
-
-        block.replace_by_position(result, std::move(col_res));
-        return Status::OK();
-    }
+                        uint32_t result, size_t input_rows_count) const override;
 };
 
 class FunctionIPv4CIDRToRange : public IFunction {
