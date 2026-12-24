@@ -40,8 +40,8 @@ public:
               _column_name(node.column_ref.column_name) {}
 
     // A lambda argument can be a STRUCT. Keep its complete type instead of rebuilding a scalar.
-    VColumnRef(const VColumnRef& other)
-            : VExpr(other),
+    VColumnRef(CloneNodeTag tag, const VColumnRef& other)
+            : VExpr(tag, other),
               _column_id(other._column_id),
               _gap(other._gap.load()),
               _column_name(other._column_name) {}
@@ -104,7 +104,7 @@ public:
 
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
-        *cloned_expr = VColumnRef::create_shared(*this);
+        *cloned_expr = VColumnRef::create_shared(CloneNodeTag {}, *this);
         return Status::OK();
     }
 

@@ -399,6 +399,12 @@ VExpr::VExpr(DataTypePtr type, TExprNodeType::type node_type)
           _opcode(TExprOpcode::INVALID_OPCODE),
           _data_type(std::move(type)) {}
 
+VExpr::VExpr(CloneNodeTag, const VExpr& source)
+        : _node_type(source._node_type),
+          _opcode(source._opcode),
+          _data_type(source._data_type),
+          _fn(source._fn) {}
+
 TExprNode VExpr::clone_texpr_node() const {
     TExprNode node;
     node.__set_node_type(_node_type);

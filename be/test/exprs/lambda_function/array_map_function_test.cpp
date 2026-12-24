@@ -39,6 +39,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/field.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/vcolumn_ref.h"
 #include "exprs/vexpr_context.h"
@@ -752,6 +753,7 @@ TEST(ArrayMapFunctionTest, DeepClonePreservesStructLambdaArgument) {
     root->add_child(VSlotRef::create_shared(0, 0, -1, array_type, "items"));
     VExprContext context(root);
     ASSERT_NO_FATAL_FAILURE(open_expr(root, &context));
+    ref->set_gap(0);
 
     VExprSPtr cloned;
     auto status = root->deep_clone(&cloned);
@@ -768,11 +770,63 @@ TEST(ArrayMapFunctionTest, DeepClonePreservesStructLambdaArgument) {
     ASSERT_NE(cloned_ref, nullptr);
     EXPECT_NE(cloned_ref, ref.get());
     EXPECT_TRUE(cloned_ref->data_type()->equals(*item_type));
-    EXPECT_EQ(cloned_ref->get_gap(), ref->get_gap());
+    EXPECT_EQ(cloned_ref->get_gap(), 0);
+    const auto struct_type = remove_nullable(cloned_ref->data_type());
+    EXPECT_EQ(assert_cast<const DataTypeStruct&>(*struct_type).get_element_names(),
+              (Strings {"price", "description"}));
 
     VExprContext cloned_context(cloned);
     ASSERT_NO_FATAL_FAILURE(open_expr(cloned, &cloned_context));
     EXPECT_EQ(cloned->expr_name(), root->expr_name());
+
+    auto values = item_type->create_column();
+    values->insert_default();
+    values->insert(Field::create_field<TYPE_STRUCT>(
+            Struct {Field::create_field<TYPE_INT>(100), Field::create_field<TYPE_STRING>("book")}));
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    offsets->insert_value(2);
+    offsets->insert_value(2);
+    ColumnPtr items = ColumnArray::create(std::move(values), std::move(offsets));
+    Block block;
+    block.insert({items, array_type, "items"});
+    ColumnPtr result;
+    status = cloned->execute_column(&cloned_context, &block, nullptr, block.rows(), result);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_EQ(result->size(), 2);
+    EXPECT_EQ(result->compare_at(0, 0, *items, 1), 0);
+    EXPECT_EQ(result->compare_at(1, 1, *items, 1), 0);
+}
+
+TEST(ArrayMapFunctionTest, ClonedMapMustCheckLengthsBeforeRowSelection) {
+    auto item_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto array_type = std::make_shared<DataTypeArray>(item_type);
+    auto root = VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(array_type, 3));
+    auto lambda = VLambdaFunctionExpr::create_shared(make_lambda_expr_node(item_type, {"x", "y"}));
+    lambda->add_child(VColumnRef::create_shared(make_column_ref_node(0, "x", item_type)));
+    root->add_child(lambda);
+    root->add_child(VSlotRef::create_shared(0, 0, -1, array_type, "a"));
+    root->add_child(VSlotRef::create_shared(1, 1, -1, array_type, "b"));
+
+    VExprSPtr cloned;
+    auto status = root->deep_clone(&cloned);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    VExprContext context(cloned);
+    ASSERT_NO_FATAL_FAILURE(open_expr(cloned, &context));
+    EXPECT_FALSE(cloned->is_safe_to_execute_on_selected_rows());
+
+    Block block;
+    block.insert({make_int_array_column({{1}, {3}}), array_type, "a"});
+    block.insert({make_int_array_column({{2, 3}, {2}}), array_type, "b"});
+    ColumnPtr result;
+    status = cloned->execute_column(&context, &block, nullptr, block.rows(), result);
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status.to_string();
+
+    // Selecting just the second row would hide the first row's length error.
+    Selector selector {1};
+    status = cloned->execute_column(&context, &block, &selector, selector.size(), result);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_EQ(result->size(), 1);
+    EXPECT_EQ(get_int_array_values(result).get_element(0), 3);
 }
 
 TEST(ArrayMapFunctionTest, IdentityLambdaSharesNestedInputColumn) {

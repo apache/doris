@@ -51,6 +51,11 @@ public:
     VectorizedFnCall() = default;
 #endif
     VectorizedFnCall(const TExprNode& node);
+    VectorizedFnCall(CloneNodeTag tag, const VectorizedFnCall& other)
+            : VExpr(tag, other),
+              _function(other._function),
+              _expr_name(other._expr_name),
+              _function_name(other._function_name) {}
 
     Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
                                size_t count, ColumnPtr& result_column) const override;
@@ -122,7 +127,7 @@ public:
 
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
-        *cloned_expr = std::make_shared<VectorizedFnCall>(*this);
+        *cloned_expr = VectorizedFnCall::create_shared(CloneNodeTag {}, *this);
         return Status::OK();
     }
 

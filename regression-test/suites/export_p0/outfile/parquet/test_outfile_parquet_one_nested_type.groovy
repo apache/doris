@@ -65,6 +65,16 @@ suite("test_outfile_parquet_one_nested_type", "p0") {
         return res[0][3]
     }
 
+    def parquetFile = { outfile_url ->
+        """S3 (
+                "uri" = "http://${bucket}.${s3_endpoint}${outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1)}0.${outfile_format}",
+                "ACCESS_KEY"= "${ak}",
+                "SECRET_KEY" = "${sk}",
+                "format" = "${outfile_format}",
+                "region" = "${region}"
+            )"""
+    }
+
     // 1. test NULL STRUCT_STRUCT
     try {
         def struct_field_define = "`ss_info` STRUCT<s_info:STRUCT<s_id:int(11), s_name:string, s_address:string>> NULL"
@@ -218,13 +228,7 @@ suite("test_outfile_parquet_one_nested_type", "p0") {
 
         def outfile_url = outfile_to_S3()
 
-        def nestedFile = """S3 (
-                "uri" = "http://${bucket}.${s3_endpoint}${outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1)}0.${outfile_format}",
-                "ACCESS_KEY"= "${ak}",
-                "SECRET_KEY" = "${sk}",
-                "format" = "${outfile_format}",
-                "region" = "${region}"
-            )"""
+        def nestedFile = parquetFile(outfile_url)
         qt_select_load5 "SELECT * FROM ${nestedFile} ORDER BY user_id"
 
         // Compare file-local lambda filters with the source table, including a match after NULLs.
@@ -236,6 +240,24 @@ suite("test_outfile_parquet_one_nested_type", "p0") {
         }
     } finally {
     }
+
+    // Both rows share a Parquet batch. Selecting id=1 first would hide the length error at id=0.
+    create_table(export_table_name, "id INT, a ARRAY<INT>, b ARRAY<INT>, c ARRAY<INT>")
+    sql """INSERT INTO ${export_table_name} VALUES
+           (0, 'first', 0, [1], [2, 3], [2]),
+           (1, 'second', 1, [3], [2], [2])"""
+    def arraysFile = parquetFile(outfile_to_S3())
+    def scanArrays = { rhs ->
+        """SELECT /*+ SET_VAR(enable_file_scanner_v2=true) */ id FROM ${arraysFile}
+           WHERE array_contains(array_map((x, y) -> x > y, a, ${rhs}), TRUE) AND id = 1
+           ORDER BY id"""
+    }
+    test {
+        sql scanArrays("b")
+        exception "in array map function, the input column size are not equal completely"
+    }
+    check_sqls_result_equal(scanArrays("c"), "SELECT id FROM ${export_table_name} WHERE id = 1 ORDER BY id")
+
     // 6. test NOT NULL ARRAY_STRUCT
     try {
         def struct_field_define = "`ss_info` ARRAY<STRUCT<i_info:INT, s_info:STRING>> NOT NULL"
