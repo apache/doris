@@ -219,6 +219,26 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
+    public void deduplicateIgnoreDeleteRequiresZeroDeletesInEveryFile() throws Exception {
+        Path location = new Path(fileLocation("ignore-delete"));
+        LocalFileIO fileIO = LocalFileIO.create();
+        new FileSystemSchemaManager(fileIO, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).column("v", DataTypes.INT())
+                .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false")
+                .option("deduplicate.ignore-delete", "true").build());
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
+                false, false, false);
+        long id = table.schema().id();
+        DataFileMeta clean = keyedFile("clean.parquet", id, 0L);
+        Assertions.assertTrue(reader.canRead(split(clean)));
+        // A raw snapshot rejects retracts independently. Use a merge to isolate the ignore-delete check.
+        Assertions.assertTrue(reader.canRead(split(false, false, clean, keyedFile("next.parquet", id, 0L))));
+        Assertions.assertFalse(reader.canRead(split(false, false, clean, keyedFile("deleted.parquet", id, 1L))));
+        Assertions.assertFalse(reader.canRead(split(false, false, clean, keyedFile("unknown.parquet", id, null))));
+    }
+
+    @Test
     public void deduplicateMergeOnReadDoesNotRejectAnOtherwiseCompatibleSplit() throws Exception {
         Path location = new Path(fileLocation("deduplicate-mor"));
         LocalFileIO fileIO = LocalFileIO.create();
@@ -294,6 +314,12 @@ public class PaimonRustReaderSelectorTest {
                 CatalogEnvironment.empty());
     }
 
+    private static DataFileMeta keyedFile(String name, long schemaId, Long deletes) {
+        return DataFileMeta.create(name, 1024, 1, BinaryRow.EMPTY_ROW, BinaryRow.EMPTY_ROW,
+                SimpleStats.EMPTY_STATS, SimpleStats.EMPTY_STATS, 1, 1, schemaId, 0, deletes, null,
+                FileSource.APPEND, Collections.emptyList(), null, Collections.emptyList());
+    }
+
     private static DataFileMeta file(String name, long schemaId, String externalPath) {
         return DataFileMeta.forAppend(name, 1024, 1, SimpleStats.EMPTY_STATS,
                 1, 1, schemaId, Collections.emptyList(), null, FileSource.APPEND,
@@ -323,6 +349,10 @@ public class PaimonRustReaderSelectorTest {
     }
 
     private static DataSplit split(boolean streaming, DataFileMeta... files) {
+        return split(streaming, true, files);
+    }
+
+    private static DataSplit split(boolean streaming, boolean rawConvertible, DataFileMeta... files) {
         return DataSplit.builder()
                 .withSnapshot(1)
                 .withPartition(BinaryRow.EMPTY_ROW)
@@ -330,7 +360,7 @@ public class PaimonRustReaderSelectorTest {
                 .withBucketPath("bucket-0")
                 .withDataFiles(Arrays.asList(files))
                 .isStreaming(streaming)
-                .rawConvertible(true)
+                .rawConvertible(rawConvertible)
                 .build();
     }
 
