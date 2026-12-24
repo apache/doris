@@ -448,7 +448,7 @@ class IvmAggDeltaHandler {
                 Slot directDeltaKey = findDeltaGroupKeyByExprId(delta, identityKey);
                 Slot deltaKey = directDeltaKey != null
                         ? directDeltaKey
-                        : findDeltaKeyByLineageOrName(delta, identityKey, rewriteResult, mvKey);
+                        : findDeltaKeyByLineageOrName(delta, identityKey, rewriteResult);
                 if (deltaKey == null) {
                     continue;
                 }
@@ -463,18 +463,22 @@ class IvmAggDeltaHandler {
 
     /**
      * Resolves the delta-side key slot when an identity key does not directly share an ExprId with
-     * a delta group key: follows projected alias lineage first (skipping only when the MV stores
-     * the projected key under a different/coerced type such as STRING -> VARCHAR(65533)), then
-     * falls back to the name-keyed lookup for legacy callers whose keys have distinct names.
+     * a delta group key: follows lineage for hidden key carriers and case-only / sink-adapter
+     * re-aliases (whose name matches the originating key case-insensitively), skips renamed
+     * projected aliases so they do not add lossy predicates or cross-bind to another key, and falls
+     * back to the name-keyed lookup for legacy callers without lineage metadata.
      */
     private Slot findDeltaKeyByLineageOrName(DeltaPlanParts delta, Slot identityKey,
-            IvmRewriteResult rewriteResult, Slot mvKey) {
+            IvmRewriteResult rewriteResult) {
         Slot originKey = rewriteResult == null ? null : rewriteResult.getIdentityKeySource(identityKey.getExprId());
         if (originKey != null) {
-            Slot resolved = findDeltaGroupKeyByExprId(delta, originKey);
-            if (resolved != null) {
-                return mvKey.getDataType().equals(resolved.getDataType()) ? resolved : null;
+            boolean isHiddenKey = identityKey.getName().startsWith(Column.IVM_KEY_COL_PREFIX);
+            boolean isSameNameIgnoringCase =
+                    String.CASE_INSENSITIVE_ORDER.compare(identityKey.getName(), originKey.getName()) == 0;
+            if (!isHiddenKey && !isSameNameIgnoringCase) {
+                return null;
             }
+            return findDeltaGroupKeyByExprId(delta, originKey);
         }
         return findDeltaKeyByName(delta, identityKey.getName());
     }
