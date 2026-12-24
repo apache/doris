@@ -100,12 +100,15 @@ final class HadoopUserConfigPolicy {
             if (value.contains("${")) {
                 throw unsupported(key);
             }
-            // Match ConnectorPropertiesUtils: a blank default is absent, so the URI or site XML can supply it.
-            if ("fs.defaultFS".equals(key) || "oss.hdfs.fs.defaultFS".equals(key)) {
+            // Match ConnectorPropertiesUtils for typed values. Keep ordinary Hadoop tuning text intact.
+            boolean defaultFs = "fs.defaultFS".equals(key) || "oss.hdfs.fs.defaultFS".equals(key);
+            if (defaultFs || "hdfs.authentication.type".equals(key) || "hadoop.security.authentication".equals(key)
+                    || "ipc.client.fallback-to-simple-auth-allowed".equals(key)) {
                 value = value.trim();
-                if (value.isEmpty()) {
-                    return;
-                }
+            }
+            if (defaultFs && value.isEmpty()) {
+                // A blank default is absent, so the URI or site XML can supply it.
+                return;
             }
             // The loader and username binding consume these directly.
             if ("hadoop.config.resources".equals(key) || "hadoop.user.name".equals(key)) {

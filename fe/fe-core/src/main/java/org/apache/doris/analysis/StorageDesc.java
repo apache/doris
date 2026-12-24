@@ -18,11 +18,9 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.datasource.storage.StorageAdapter;
-import org.apache.doris.persist.gson.GsonPostProcessable;
 
 import com.google.gson.annotations.SerializedName;
 
-import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -36,13 +34,14 @@ import java.util.Map;
  *        |
  *  The broker's StorageBackend.StorageType desc
  */
-public class StorageDesc extends ResourceDesc implements GsonPostProcessable {
+public class StorageDesc extends ResourceDesc {
 
     @Deprecated
     @SerializedName("st")
     protected StorageBackend.StorageType storageType;
 
-    /** SPI facade binding; lazily bound from the raw properties. Not Gson-serialized. */
+    // Keep replay independent of current plugin validation. Even a persisted S3 descriptor can
+    // contain legacy Hadoop options (WITH S3 and OSS-HDFS). Bind restored descriptors on first use.
     protected StorageAdapter storageAdapter;
 
     public StorageDesc() {
@@ -106,13 +105,5 @@ public class StorageDesc extends ResourceDesc implements GsonPostProcessable {
     public StorageAdapter getStorageAdapter() {
         initStorageAdapter();
         return storageAdapter;
-    }
-
-    @Override
-    public void gsonPostProcess() throws IOException {
-        // An old HDFS descriptor can contain retired options. Revalidate on use, outside journal replay.
-        if (storageType != StorageBackend.StorageType.HDFS && storageType != StorageBackend.StorageType.JFS) {
-            initStorageAdapter();
-        }
     }
 }

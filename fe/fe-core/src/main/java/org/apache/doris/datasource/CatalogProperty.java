@@ -20,6 +20,7 @@ package org.apache.doris.datasource;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.storage.StorageTypeId;
 
+import com.google.common.base.Splitter;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
 import org.apache.commons.collections4.MapUtils;
@@ -50,7 +51,7 @@ public class CatalogProperty {
     private String resource;
 
     @SerializedName(value = "properties")
-    private Map<String, String> properties;
+    private volatile Map<String, String> properties;
 
     /**
      * An ordered list of all initialized {@link StorageAdapter} bindings.
@@ -146,9 +147,35 @@ public class CatalogProperty {
         synchronized (this) {
             // Preserve replayed values until the master journals their migration. Normalizing
             // only this copy would hide pending upgrades from followers and rollback images.
-            properties.putAll(props);
+            if (props.containsKey("dfs.nameservices") && "hms".equalsIgnoreCase(properties.get("type"))) {
+                properties = mergeHmsTopology(properties, props);
+            } else {
+                properties.putAll(props);
+            }
             resetAllCaches();
         }
+    }
+
+    // CREATE rejects undeclared HA keys. On ALTER, discard only keys inherited from removed services,
+    // then overlay every submitted key so an explicitly supplied stale key still fails validation.
+    private static Map<String, String> mergeHmsTopology(Map<String, String> current, Map<String, String> updates) {
+        Map<String, String> merged = new HashMap<>(current);
+        Splitter names = Splitter.on(',').trimResults().omitEmptyStrings();
+        List<String> active = names.splitToList(updates.get("dfs.nameservices"));
+        for (String service : names.split(current.getOrDefault("dfs.nameservices", ""))) {
+            if (active.contains(service)) {
+                continue;
+            }
+            String nodes = merged.remove("dfs.ha.namenodes." + service);
+            merged.remove("dfs.client.failover.proxy.provider." + service);
+            if (nodes != null) {
+                for (String node : names.split(nodes)) {
+                    merged.remove("dfs.namenode.rpc-address." + service + "." + node);
+                }
+            }
+        }
+        merged.putAll(updates);
+        return merged;
     }
 
     public void rollBackCatalogProps(Map<String, String> props) {

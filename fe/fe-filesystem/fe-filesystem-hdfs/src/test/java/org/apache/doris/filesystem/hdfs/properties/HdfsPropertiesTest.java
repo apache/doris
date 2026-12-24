@@ -85,6 +85,20 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void trimsTypedAuthenticationAndFallbackBeforeCheckingTheirValues() {
+        String fallback = "ipc.client.fallback-to-simple-auth-allowed";
+        for (String auth : new String[] {"hdfs.authentication.type", "hadoop.security.authentication"}) {
+            Map<String, String> resolved = resolve(Map.of(auth, "  simple  ", fallback, " false "));
+            Assertions.assertEquals("simple", resolved.get("hdfs.security.authentication"));
+            Assertions.assertEquals("false", resolved.get(fallback));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(Map.of(auth, " unsupported ")));
+        }
+        Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(Map.of(fallback, " yes ")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(Map.of(
+                "hdfs.authentication.type", "simple", "hadoop.security.authentication", " unsupported ")));
+    }
+
+    @Test
     void simpleAuthInjectsFallbackDefault() {
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.defaultFS", "hdfs://ns");
@@ -265,6 +279,29 @@ class HdfsPropertiesTest {
         Map<String, String> resolved = resolve(raw);
 
         Assertions.assertEquals("v1", resolved.get("dfs.custom.key"));
+    }
+
+    @Test
+    void resolvesLegacyShortCircuitAfterMergingXmlAndSql() throws Exception {
+        String flag = "dfs.client.read.shortcircuit";
+        String legacy = "dfs.client.use.legacy.blockreader.local";
+        Files.writeString(tmp.resolve("reader.xml"), "<configuration>"
+                + "<property><name>local.reader</name><value>true</value></property>"
+                + "<property><name>" + legacy + "</name><value>${local.reader}</value></property>"
+                + "<property><name>" + flag + "</name><value>true</value></property></configuration>");
+
+        Map<String, String> raw = Map.of("hadoop.config.resources", "reader.xml");
+        HdfsProperties props = new HdfsProperties(raw);
+        props.initNormalizeAndCheckProps();
+        Assertions.assertEquals(raw, props.matchedProperties());
+        Assertions.assertEquals("true", props.toMap().get(flag));
+        Assertions.assertEquals("true", props.toMap().get(legacy));
+        DfsClientConf.ShortCircuitConf reader = new DfsClientConf.ShortCircuitConf(
+                HdfsConfigBuilder.build(props.toHadoopConfigurationMap()));
+        Assertions.assertTrue(reader.isUseLegacyBlockReaderLocal());
+        Assertions.assertTrue(reader.isShortCircuitLocalReads());
+        Assertions.assertEquals("false", resolve(Map.of("hadoop.config.resources", "reader.xml", flag, "false"))
+                .get(flag));
     }
 
     @Test

@@ -91,7 +91,7 @@ public class PushStoragePolicyTask extends AgentTask {
                 if (r.getType() == ResourceType.S3) {
                     item.setS3StorageParam(S3ThriftAdapter.getS3TStorageParam(r.getCopiedProperties()));
                 } else if (r.getType() == ResourceType.HDFS) {
-                    item.setHdfsStorageParam(HdfsResource.generateHdfsParam(r.getCopiedProperties()));
+                    item.setHdfsStorageParam(((HdfsResource) r).toStoragePolicyParams());
                 }
             } finally {
                 r.readUnlock();

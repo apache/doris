@@ -41,6 +41,7 @@ import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
 import org.apache.doris.datasource.storage.S3ResourceCompat;
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.datasource.storage.StorageTypeId;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileFormatType;
@@ -715,10 +716,11 @@ public class OutFileClause {
                 || brokerDesc.getStorageType().equals(StorageBackend.StorageType.JFS))) {
             String defaultFs = extractDefaultFsFromPath(filePath);
             if (!Strings.isNullOrEmpty(defaultFs)) {
-                // getBackendConfigProperties() returns a defensive copy, so inject fs.defaultFS
-                // into the source properties and rebuild the descriptor.
-                // "fs.defaultFS" is the exact literal of the legacy HdfsProperties.HDFS_DEFAULT_FS_NAME.
-                copiedProps.put("fs.defaultFS", defaultFs);
+                // The writer strips the filesystem root from the path. Override the provider's preferred
+                // alias so a short OSS bucket name cannot mask the endpoint-qualified export root.
+                String defaultFsKey = brokerDesc.getStorageAdapter().getType() == StorageTypeId.OSS_HDFS
+                        ? "oss.hdfs.fs.defaultFS" : "fs.defaultFS";
+                copiedProps.put(defaultFsKey, defaultFs);
                 brokerDesc = new BrokerDesc(brokerName, copiedProps, filePath);
             }
         }

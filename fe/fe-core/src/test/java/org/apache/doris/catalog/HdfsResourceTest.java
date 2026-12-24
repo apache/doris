@@ -18,6 +18,9 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.task.PushStoragePolicyTask;
+import org.apache.doris.thrift.THdfsConf;
+import org.apache.doris.thrift.THdfsParams;
 
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
@@ -28,6 +31,9 @@ import org.junit.jupiter.api.parallel.Resources;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 public class HdfsResourceTest {
     @Test
@@ -65,6 +71,38 @@ public class HdfsResourceTest {
                 System.setProperty("doris.hadoop.config.dir", previous);
             }
         }
+    }
+
+    @Test
+    public void testStoragePolicyShortCircuitUsesOnlyTheWireProperties() throws Exception {
+        String flag = HdfsResource.HADOOP_SHORT_CIRCUIT;
+        String socket = HdfsResource.HADOOP_SOCKET_PATH;
+        HdfsResource resource = new HdfsResource("cooldown");
+        resource.setProperties(ImmutableMap.of("fs.defaultFS", "hdfs://ns", "root_path", "/cold",
+                "hadoop.config.resources", "socket.xml", flag, "true"));
+
+        Map<String, String> conf = storagePolicyConf(resource);
+        Assertions.assertEquals("false", conf.get(flag));
+        Assertions.assertFalse(conf.containsKey(socket));
+        Assertions.assertEquals("true", resource.getCopiedProperties().get(flag));
+
+        resource.modifyProperties(Map.of(socket, "/test/socket"));
+        conf = storagePolicyConf(resource);
+        Assertions.assertEquals("true", conf.get(flag));
+        Assertions.assertEquals("/test/socket", conf.get(socket));
+
+        resource.modifyProperties(Map.of(socket, " "));
+        Assertions.assertEquals("false", storagePolicyConf(resource).get(flag));
+        resource.modifyProperties(Map.of("dfs.client.use.legacy.blockreader.local", "true"));
+        Assertions.assertEquals("true", storagePolicyConf(resource).get(flag));
+    }
+
+    private static Map<String, String> storagePolicyConf(HdfsResource resource) {
+        PushStoragePolicyTask task = new PushStoragePolicyTask(1L, List.of(), List.of(resource), List.of());
+        THdfsParams params = task.toThrift().getResource().get(0).getHdfsStorageParam();
+        Assertions.assertEquals("hdfs://ns", params.getFsName());
+        Assertions.assertEquals("/cold", params.getRootPath());
+        return params.getHdfsConf().stream().collect(Collectors.toMap(THdfsConf::getKey, THdfsConf::getValue));
     }
 
     private static void checkShortCircuit(ImmutableMap<String, String> props, String expected) throws Exception {

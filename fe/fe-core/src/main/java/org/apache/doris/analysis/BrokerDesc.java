@@ -24,6 +24,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.datasource.storage.StorageTypeId;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TFileType;
@@ -94,8 +95,9 @@ public class BrokerDesc extends StorageDesc implements Writable {
             try {
                 // Bind the primary storage adapter from the given configuration
                 this.storageAdapter = StorageAdapter.of(this.properties, exportPath);
-                // Override the storage type based on property configuration
-                this.storageType = StorageBackend.StorageType.valueOfIgnoreCase(storageAdapter.getStorageName());
+                // OSS-HDFS has a distinct provider identity but uses the Hadoop writer for OUTFILE.
+                this.storageType = exportPath != null && storageAdapter.getType() == StorageTypeId.OSS_HDFS
+                        ? StorageType.HDFS : StorageType.valueOfIgnoreCase(storageAdapter.getStorageName());
             } catch (StoragePropertiesException e) {
                 // Currently ignored: these properties might be broker-specific.
                 // Just keep the storage type as BROKER, and bind a broker adapter
@@ -171,6 +173,14 @@ public class BrokerDesc extends StorageDesc implements Writable {
         if (StringUtils.startsWithIgnoreCase(location, "file:")) {
             throw new AnalysisException(LOCAL_EXPORT_ERROR);
         }
+    }
+
+    /** List files with the same typed binding the TVF used for its scan parameters. */
+    public static BrokerDesc forHdfsTvf(StorageAdapter adapter) {
+        BrokerDesc desc = new BrokerDesc("HdfsTvfBroker", StorageType.HDFS, null);
+        desc.properties.putAll(adapter.getOrigProps());
+        desc.storageAdapter = adapter;
+        return desc;
     }
 
     public static BrokerDesc createForStreamLoad() {

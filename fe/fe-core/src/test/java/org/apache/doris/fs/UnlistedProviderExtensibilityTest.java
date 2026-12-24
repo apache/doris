@@ -282,6 +282,26 @@ public class UnlistedProviderExtensibilityTest {
     }
 
     @Test
+    public void testExplicitUnlistedProviderCanBindAlongsideHdfs() {
+        Map<String, String> props = Map.of("fs.hdfs.support", "true", "fs.defaultFS", "hdfs://ns",
+                "fs.xyz.support", "true");
+        java.util.List<FileSystemProperties> all = manager.bindAll(props);
+        Assertions.assertEquals(2, all.size());
+        Assertions.assertEquals("HDFS", all.get(0).providerName());
+        Assertions.assertFalse(all.get(0).toBackendProperties().orElseThrow().toMap().containsKey("fs.xyz.support"));
+        Assertions.assertEquals("XYZ", all.get(1).providerName());
+        Assertions.assertEquals("true", all.get(1).rawProperties().get("fs.xyz.support"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(
+                Map.of("fs.hdfs.support", "true", "fs.unknown.support", "true")));
+        // Registration does not imply a routing flag. RAWLEGACY has no supportsExplicit hook.
+        FileSystemPluginManager local = new FileSystemPluginManager();
+        local.loadBuiltins();
+        local.registerProvider(new RawLegacyProvider());
+        Assertions.assertThrows(IllegalArgumentException.class, () -> local.bindAll(
+                Map.of("fs.hdfs.support", "true", "fs.rawlegacy.support", "true")));
+    }
+
+    @Test
     public void testGuessRoutesUnlistedProviderWhenNoBuiltinClaims() {
         Assertions.assertEquals("XYZ",
                 manager.bindPrimary(ImmutableMap.of(

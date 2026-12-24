@@ -29,6 +29,29 @@ suite("test_hdfs_property_validation", "p0") {
             "dfs.client.use.datanode.hostname" = "true")
     """
 
+    // Check provider selection both before and after binding typed values.
+    sql """
+        EXPLAIN SELECT 1 INTO OUTFILE "jfs://cluster/test/output/" FORMAT AS CSV PROPERTIES (
+            "fs.defaultFS" = "  jfs://cluster  ", "juicefs.meta" = "redis://127.0.0.1:6379/1")
+    """
+    sql """
+        EXPLAIN SELECT 1 INTO OUTFILE "hdfs://ns/test/output/" FORMAT AS CSV PROPERTIES (
+            "fs.defaultFS" = "hdfs://ns", "hdfs.authentication.type" = " simple ",
+            "ipc.client.fallback-to-simple-auth-allowed" = " false ")
+    """
+    sql """
+        EXPLAIN SELECT 1 INTO OUTFILE "oss://bucket/test/output/" FORMAT AS CSV PROPERTIES (
+            "oss.hdfs.enabled" = "true", "oss.hdfs.fs.defaultFS" = "oss://bucket",
+            "oss.endpoint" = "cn-hangzhou.oss-dls.aliyuncs.com", "oss.access_key" = "ak", "oss.secret_key" = "sk")
+    """
+    test {
+        sql '''
+            EXPLAIN SELECT 1 INTO OUTFILE "hdfs://ns/test/output/" FORMAT AS CSV PROPERTIES (
+                "fs.defaultFS" = "hdfs://ns", "dfs.client.read.shortcircuit" = "${local.reader}")
+        '''
+        exception "Unsupported Hadoop property: dfs.client.read.shortcircuit"
+    }
+
     // The typed binder ignores blank defaults and trims explicit URI values.
     for (String defaultFs : ["", "  ", "  hdfs://127.0.0.1:8020  "]) {
         sql """
@@ -125,7 +148,8 @@ suite("test_hdfs_property_validation", "p0") {
 
     // All failures must come from FE analysis.
     for (String key : ["fs.unlisted", "dfs.unlisted", "hadoop.unlisted", "fs.viewfs.mounttable.ns.homedir",
-                        "dfs.client.retry.unlisted", "dfs.domain.socket.path", "hadoop.security.authentication"]) {
+                        "dfs.client.retry.unlisted", "dfs.domain.socket.path", "dfs.client.use.legacy.blockreader.local",
+                        "hadoop.security.authentication"]) {
         test {
             sql """
                 SELECT * FROM hdfs(

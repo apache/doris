@@ -18,7 +18,6 @@
 package org.apache.doris.tablefunction;
 
 import org.apache.doris.analysis.BrokerDesc;
-import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.storage.StorageAdapter;
@@ -76,7 +75,7 @@ public class HdfsTableValuedFunction extends ExternalFileTableValuedFunction {
 
     @Override
     public BrokerDesc getBrokerDesc() {
-        return new BrokerDesc("HdfsTvfBroker", StorageType.HDFS, processedParams);
+        return BrokerDesc.forHdfsTvf(storageAdapter);
     }
 
     // =========== implement abstract methods of TableValuedFunctionIf =================

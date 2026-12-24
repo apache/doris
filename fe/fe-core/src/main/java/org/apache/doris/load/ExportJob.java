@@ -40,6 +40,7 @@ import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.datasource.storage.StorageTypeId;
 import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -509,6 +510,11 @@ public class ExportJob implements Writable {
             if (adapter != null && adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE) {
                 // OUTFILE binds these again. Keep the XML reference, never its contents or generated keys.
                 outfileProperties.putAll(adapter.getSpiProperties().matchedProperties());
+                // The legacy oss.hdfs.enabled flag is not a Hadoop property. Keep the selected
+                // provider explicit when OUTFILE binds the matched properties again.
+                if (adapter.getType() == StorageTypeId.OSS_HDFS) {
+                    outfileProperties.put("fs.oss-hdfs.support", "true");
+                }
                 // A URI alone can select HDFS and supply its default. OUTFILE needs the same routing hint
                 // before it can derive fs.defaultFS from the destination.
                 brokerDesc.getProperties().forEach((key, value) -> {

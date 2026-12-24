@@ -31,6 +31,7 @@ suite("test_tvf_p0", "p0,external") {
         // array_ancestor_null.parquet is parquet file whose values in the array column are all nulls in a page
         qt_array_ancestor_null """select count(list_double_col) from hdfs(
             "uri" = "hdfs://${nameNodeHost}:${hdfsPort}/catalog/tvf/parquet/array_ancestor_null.parquet",
+            "FS.DEFAULTFS" = "hdfs://${nameNodeHost}:${hdfsPort}",
             "format" = "parquet");
         """
 

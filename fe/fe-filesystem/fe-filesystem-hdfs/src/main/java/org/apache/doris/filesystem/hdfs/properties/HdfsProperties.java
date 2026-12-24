@@ -23,8 +23,10 @@ import org.apache.doris.foundation.property.NoPathTraversalValidator;
 
 import com.google.common.collect.ImmutableSet;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -98,23 +100,36 @@ public class HdfsProperties extends HdfsCompatibleProperties {
             this.fsDefaultFS = HdfsPropertiesUtils.extractDefaultFsFromUri(origProps, SUPPORT_SCHEMA);
         }
         Map<String, String> props = loadHadoopConfig(hadoopConfigResources, exportPath);
-        // Only the modern short-circuit reader requires a domain socket. The legacy mode is XML-only.
-        if (StringUtils.isNotBlank(hadoopConfigResources)
-                && Boolean.parseBoolean(StringUtils.trim(props.get(HdfsClientConfigKeys.Read.ShortCircuit.KEY)))
-                && !Boolean.parseBoolean(StringUtils.trim(
-                        props.get(HdfsClientConfigKeys.DFS_CLIENT_USE_LEGACY_BLOCKREADERLOCAL)))
-                && StringUtils.isBlank(props.get(HdfsClientConfigKeys.DFS_DOMAIN_SOCKET_PATH_KEY))) {
-            props.put(HdfsClientConfigKeys.Read.ShortCircuit.KEY, "false");
-        }
         if (StringUtils.isNotBlank(fsDefaultFS)) {
             props.put(HDFS_DEFAULT_FS_NAME, fsDefaultFS);
         }
         applyAuthBackendConfig(props);
+        if (StringUtils.isNotBlank(hadoopConfigResources)
+                && props.containsKey(HdfsClientConfigKeys.Read.ShortCircuit.KEY)) {
+            resolveShortCircuitRead(props);
+        }
         this.dfsNameServices = props.getOrDefault("dfs.nameservices", "");
         if (StringUtils.isBlank(fsDefaultFS)) {
             this.fsDefaultFS = props.getOrDefault(HDFS_DEFAULT_FS_NAME, "");
         }
         HdfsPropertiesUtils.checkHaConfig(props);
         this.backendConfigProperties = props;
+    }
+
+    private static void resolveShortCircuitRead(Map<String, String> props) {
+        // Hadoop iterates raw XML values. Expand only the reader settings after applying SQL overrides.
+        Configuration merged = new Configuration(false);
+        props.forEach(merged::set);
+        String flag = HdfsClientConfigKeys.Read.ShortCircuit.KEY;
+        String legacy = HdfsClientConfigKeys.DFS_CLIENT_USE_LEGACY_BLOCKREADERLOCAL;
+        String socket = HdfsClientConfigKeys.DFS_DOMAIN_SOCKET_PATH_KEY;
+        for (String key : List.of(flag, legacy, socket)) {
+            props.computeIfPresent(key, (name, value) -> merged.getTrimmed(name));
+        }
+        // Only the modern short-circuit reader requires a domain socket.
+        if (Boolean.parseBoolean(props.get(flag)) && !Boolean.parseBoolean(props.get(legacy))
+                && StringUtils.isBlank(props.get(socket))) {
+            props.put(flag, "false");
+        }
     }
 }

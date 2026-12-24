@@ -18,18 +18,32 @@
 package org.apache.doris.load;
 
 import org.apache.doris.analysis.BrokerDesc;
+import org.apache.doris.analysis.OutFileClause;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StorageBackend.StorageType;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.common.io.Text;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
+import org.apache.doris.persist.gson.GsonUtils;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public class ExportJobTest {
@@ -110,11 +124,78 @@ public class ExportJobTest {
 
     @Test
     public void testHdfsReplayDefersValidationUntilUse() {
-        BrokerDesc restored = new BrokerDesc("HDFS");
-        restored.setStorageType(StorageType.HDFS);
-        restored.setProperties(Map.of("fs.defaultFS", "hdfs://ns", "dfs.retired", "legacy"));
-        Assertions.assertDoesNotThrow(restored::gsonPostProcess);
+        BrokerDesc restored = GsonUtils.GSON.fromJson(
+                "{\"st\":\"HDFS\",\"prop\":{\"fs.defaultFS\":\"hdfs://ns\",\"dfs.retired\":\"legacy\"}}",
+                BrokerDesc.class);
         Assertions.assertThrows(IllegalArgumentException.class, restored::getBackendConfigProperties);
+    }
+
+    @Test
+    public void testLegacyOssHdfsExportReplayDefersValidationUntilUse() throws Exception {
+        // Historical WITH S3 jobs persist the declared type and the unfiltered OSS-HDFS input.
+        String json = "{\"state\":\"FINISHED\",\"brokerDesc\":{\"st\":\"S3\",\"nm\":\"S3\",\"prop\":{"
+                + "\"oss.hdfs.enabled\":\"true\",\"oss.endpoint\":\"cn-hangzhou.oss-dls.aliyuncs.com\","
+                + "\"oss.access_key\":\"test-ak\",\"oss.secret_key\":\"test-sk\","
+                + "\"dfs.client.socketcache.capacity\":\"64\"}}}";
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            Text.writeString(out, json);
+        }
+        ExportJob restored;
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            restored = ExportJob.read(in);
+        }
+        Assertions.assertEquals(ExportJobState.FINISHED, restored.getState());
+        BrokerDesc desc = restored.getBrokerDesc();
+        Assertions.assertEquals(StorageType.S3, desc.getStorageType());
+        Assertions.assertEquals("64", desc.getProperties().get("dfs.client.socketcache.capacity"));
+        IllegalArgumentException error = Assertions.assertThrows(
+                IllegalArgumentException.class, desc::getBackendConfigProperties);
+        Assertions.assertTrue(error.getMessage().contains("dfs.client.socketcache.capacity"), error.getMessage());
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"oss://export-bucket", "oss://export-bucket/",
+            "oss://export-bucket.cn-hangzhou.oss-dls.aliyuncs.com"})
+    public void testOssHdfsExportOutfileWriter(String explicitDefault) throws Exception {
+        String root = "oss://export-bucket.cn-hangzhou.oss-dls.aliyuncs.com";
+        String path = "oss://export-bucket/results/output_";
+        Map<String, String> inputs = new HashMap<>(Map.of("oss.hdfs.enabled", "true",
+                "oss.endpoint", "cn-hangzhou.oss-dls.aliyuncs.com",
+                "oss.access_key", "test-ak", "oss.secret_key", "test-sk"));
+        if (explicitDefault != null) {
+            inputs.put("oss.hdfs.fs.defaultFS", explicitDefault);
+        }
+        ExportJob job = new ExportJob(1);
+        job.setFormat("parquet");
+        job.setMaxFileSize("");
+        BrokerDesc desc = new BrokerDesc("S3", StorageType.S3, inputs, path);
+        job.setBrokerDesc(desc);
+        job.setExportPath(desc.getFileLocationForExport(path));
+        Map<String, String> outfile = Deencapsulation.invoke(job, "convertOutfileProperties");
+        Assertions.assertFalse(outfile.containsKey("fs.oss.impl"));
+        OutFileClause clause = new OutFileClause(job.getExportPath(), job.getFormat(), outfile);
+        clause.analyze(List.of(new SlotRef(Type.INT, true)), List.of("id"));
+        Assertions.assertEquals(StorageType.HDFS, clause.getBrokerDesc().getStorageType());
+        Assertions.assertEquals(root + "/results/output_", clause.toSinkOptions().getFilePath());
+        Map<String, String> backend = clause.toSinkOptions().getBrokerProperties();
+        Assertions.assertEquals(root, backend.get("fs.defaultFS"));
+        Assertions.assertEquals("com.aliyun.jindodata.oss.JindoOssFileSystem", backend.get("fs.oss.impl"));
+        Assertions.assertEquals("test-ak", backend.get("fs.oss.accessKeyId"));
+        Assertions.assertEquals("test-sk", backend.get("fs.oss.accessKeySecret"));
+    }
+
+    @Test
+    public void testJuiceFsOutfileTrimsDefaultBeforeRouting() throws Exception {
+        String meta = "redis://localhost:6379/0";
+        OutFileClause clause = new OutFileClause("jfs://cluster/results/output_", "parquet",
+                Map.of("fs.defaultFS", "  jfs://cluster  ", "juicefs.meta", meta));
+        clause.analyze(List.of(new SlotRef(Type.INT, true)), List.of("id"));
+        Assertions.assertEquals(StorageType.HDFS, clause.getBrokerDesc().getStorageType());
+        Map<String, String> backend = clause.toSinkOptions().getBrokerProperties();
+        Assertions.assertEquals("jfs://cluster", backend.get("fs.defaultFS"));
+        Assertions.assertEquals(meta, backend.get("juicefs.meta"));
     }
 
     @Test
