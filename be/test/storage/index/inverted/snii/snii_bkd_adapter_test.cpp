@@ -696,8 +696,8 @@ TEST_F(SniiBkdAdapterTest, DocIdPastTheLastRowFailsTheQuery) {
 }
 
 // A column inside a nested array is indexed by element. With 3000 elements in a segment of 3 rows
-// its doc ids go up to 2999, so the bound must be the column's row count, not the segment's.
-TEST_F(SniiBkdAdapterTest, ColumnReaderBoundsDocIdsByItsOwnRowCount) {
+// its doc ids go up to 2999, so the segment's row count alone is not a valid bound.
+TEST_F(SniiBkdAdapterTest, ColumnReaderAcceptsMoreDocIdsThanSegmentRows) {
     const std::vector<Row> rows = sample_rows(3000, 500);
     const std::string path = test_path("column_reader");
     write_segment(path, _meta, rows);
@@ -720,13 +720,13 @@ TEST_F(SniiBkdAdapterTest, ColumnReaderBoundsDocIdsByItsOwnRowCount) {
 }
 
 // BUILD INDEX can index a column that was added after the segment was written. The segment has no
-// pages for it, so a ConstantColumnReader opens the index.
+// pages for it, so a ConstantColumnReader, whose own row count is 0, opens the index.
 TEST_F(SniiBkdAdapterTest, ConstantColumnReaderQueriesAnIndexOfItsDefault) {
     const std::vector<Row> rows(40, Row {.is_null = false, .value = 7});
     const std::string path = test_path("constant_column_reader");
     write_segment(path, _meta, rows);
 
-    ConstantColumnReader column_reader(int64_field(7), kFieldType, rows.size());
+    ConstantColumnReader column_reader(int64_field(7), kFieldType);
     std::unique_ptr<IndexIterator> iterator;
     ASSERT_NO_FATAL_FAILURE(assert_ok(
             column_reader.new_index_iterator(open_file_reader(path), &_meta, "constant_column",

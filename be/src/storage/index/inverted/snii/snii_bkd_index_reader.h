@@ -32,7 +32,7 @@ class SniiBkdIndexReader final : public InvertedIndexReader {
     ENABLE_FACTORY_CREATOR(SniiBkdIndexReader);
 
 public:
-    // `num_rows` is the indexed column's own row count, and every doc id in the index is below it.
+    // Every doc id in the index is below `num_rows`.
     SniiBkdIndexReader(const TabletIndex* index_meta,
                        const std::shared_ptr<IndexFileReader>& index_file_reader, uint64_t num_rows)
             : InvertedIndexReader(index_meta, index_file_reader, num_rows) {}

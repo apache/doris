@@ -129,7 +129,7 @@ void expect_same_field(const Field& expected, const Field& actual) {
 }
 
 void assert_constant_pipeline(const TabletColumn& column, const Field& field) {
-    ConstantColumnReader reader(field, column.type(), /*num_rows=*/10);
+    ConstantColumnReader reader(field, column.type());
     EXPECT_TRUE(reader.has_zone_map());
     EXPECT_EQ(column.type(), reader.get_meta_type());
 
@@ -176,9 +176,7 @@ TEST_F(ConstantColumnIteratorTest, ConstantColumnReaderExposesConstantValue) {
     // segment zone map and its ordinary column iterator.
     const int64_t kValue = 8888;
     std::shared_ptr<ColumnReader> reader = std::make_shared<ConstantColumnReader>(
-            Field::create_field<TYPE_BIGINT>(kValue), FieldType::OLAP_FIELD_TYPE_BIGINT,
-            /*num_rows=*/10);
-    EXPECT_EQ(reader->num_rows(), 10);
+            Field::create_field<TYPE_BIGINT>(kValue), FieldType::OLAP_FIELD_TYPE_BIGINT);
     EXPECT_TRUE(reader->has_zone_map());
     EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_BIGINT, reader->get_meta_type());
 
@@ -212,7 +210,7 @@ TEST_F(ConstantColumnIteratorTest, MatchConditionUsesConstantZoneMap) {
     // constant zone map.
     const int64_t kValue = 100;
     ConstantColumnReader reader(Field::create_field<TYPE_BIGINT>(kValue),
-                                FieldType::OLAP_FIELD_TYPE_BIGINT, /*num_rows=*/10);
+                                FieldType::OLAP_FIELD_TYPE_BIGINT);
     auto make_gt_predicate = [](int64_t value) {
         std::shared_ptr<ColumnPredicate> pred(
                 new ComparisonPredicateBase<TYPE_BIGINT, PredicateType::GT>(
@@ -360,7 +358,7 @@ TEST_F(ConstantColumnIteratorTest, DefaultFieldUsesImplicitNullForNullableColumn
     ASSERT_TRUE(Segment::get_default_value_field(column, &field).ok());
     ASSERT_TRUE(field.is_null());
 
-    ConstantColumnReader reader(std::move(field), column.type(), /*num_rows=*/10);
+    ConstantColumnReader reader(std::move(field), column.type());
     EXPECT_EQ(column.type(), reader.get_meta_type());
 }
 
@@ -379,7 +377,7 @@ TEST_F(ConstantColumnIteratorTest, DefaultFieldRejectsMissingNonNullableDefault)
 TEST_F(ConstantColumnIteratorTest, ConstantReaderRejectsMismatchedFieldType) {
     // Case: the declared storage type and the typed constant must agree when a reader is created.
     EXPECT_THROW(ConstantColumnReader(Field::create_field<TYPE_INT>(1),
-                                      FieldType::OLAP_FIELD_TYPE_BIGINT, /*num_rows=*/10),
+                                      FieldType::OLAP_FIELD_TYPE_BIGINT),
                  Exception);
 }
 
@@ -711,8 +709,7 @@ TEST_F(ConstantColumnIteratorTest, FloatingSpecialFieldsRoundTripReaderIteratorA
 TEST_F(ConstantColumnIteratorTest, ConstantReaderHasNoPhysicalIndexIterator) {
     // Case: an ALTER-added constant column has no physical index stream. Index setup must return
     // no iterator while leaving the normal constant-column read path valid.
-    ConstantColumnReader reader(Field::create_field<TYPE_INT>(7), FieldType::OLAP_FIELD_TYPE_INT,
-                                /*num_rows=*/10);
+    ConstantColumnReader reader(Field::create_field<TYPE_INT>(7), FieldType::OLAP_FIELD_TYPE_INT);
     std::unique_ptr<IndexIterator> index_iterator;
     auto st = reader.new_index_iterator(nullptr, nullptr, "rowset", 0, 10, &index_iterator);
     ASSERT_TRUE(st.ok()) << st;
@@ -799,7 +796,7 @@ TEST_F(ConstantColumnIteratorTest, NullableAggStateUsesNullReaderIteratorAndZone
     ASSERT_TRUE(st.ok()) << st;
     ASSERT_TRUE(field.is_null());
 
-    ConstantColumnReader reader(field, column.type(), /*num_rows=*/10);
+    ConstantColumnReader reader(field, column.type());
     segment_v2::ZoneMap zone_map;
     st = reader.get_segment_zone_map(&zone_map);
     ASSERT_TRUE(st.ok()) << st;

@@ -540,11 +540,8 @@ Status ColumnReader::create(const ColumnReaderOptions& opts, const ColumnMetaPB&
 
 ColumnReader::ColumnReader() = default;
 
-ColumnReader::ColumnReader(FieldType type, FieldType item_type, uint64_t num_rows)
-        : _meta_type(type),
-          _meta_children_column_type(item_type),
-          _num_rows(num_rows),
-          _type(type) {}
+ColumnReader::ColumnReader(FieldType type, FieldType item_type)
+        : _meta_type(type), _meta_children_column_type(item_type), _type(type) {}
 
 ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                            uint64_t num_rows, io::FileReaderSPtr file_reader)
@@ -1042,10 +1039,10 @@ Status ColumnReader::_load_index(const std::shared_ptr<IndexFileReader>& index_f
                     index_meta, index_file_reader, reader_type, rows_of_segment,
                     _meta_type == FieldType::OLAP_FIELD_TYPE_ARRAY);
         } else if (field_is_numeric_type(type)) {
-            // This column's own row count, not the segment's: a column inside a nested array is
-            // indexed by element, so its doc ids can be past the last segment row.
-            index_reader =
-                    SniiBkdIndexReader::create_shared(index_meta, index_file_reader, _num_rows);
+            // A column inside a nested array is indexed by element, so it can have more doc ids than
+            // the segment has rows.
+            index_reader = SniiBkdIndexReader::create_shared(
+                    index_meta, index_file_reader, std::max<uint64_t>(rows_of_segment, _num_rows));
         } else {
             return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                     "SNII inverted index storage format does not support index type {}", type);

@@ -67,7 +67,7 @@ struct BkdQueryScratch {
 class BkdReader {
 public:
     // Validates section extents and the full bkd_index before publishing the reader. Unsupported versions return INVERTED_INDEX_NOT_SUPPORTED; malformed data returns INVERTED_INDEX_FILE_CORRUPTED, leaving out unchanged.
-    // `doc_id_end` is the indexed column's row count. A query that meets a leaf doc id at or past
+    // Every doc id in the index is below `doc_id_end`. A query that meets a leaf doc id at or past
     // it fails with INVERTED_INDEX_FILE_CORRUPTED instead of returning a row that does not exist.
     static Status open(io::FileReader* file, const BkdSections& sections, uint32_t doc_id_end,
                        std::unique_ptr<BkdReader>* out);

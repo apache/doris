@@ -242,7 +242,7 @@ public:
 #endif
 
 protected:
-    ColumnReader(FieldType type, FieldType item_type, uint64_t num_rows);
+    ColumnReader(FieldType type, FieldType item_type);
 
 private:
     friend class VariantColumnReader;
@@ -1106,10 +1106,9 @@ private:
 // uses [Paris, Paris] as its zonemap and produces "Paris" without caching that request's reader.
 class ConstantColumnReader : public ColumnReader {
 public:
-    // `num_rows` is the segment's row count.
-    explicit ConstantColumnReader(Field value, FieldType meta_type, uint64_t num_rows,
+    explicit ConstantColumnReader(Field value, FieldType meta_type,
                                   FieldType item_type = FieldType::OLAP_FIELD_TYPE_NONE)
-            : ColumnReader(meta_type, item_type, num_rows), _value(std::move(value)) {
+            : ColumnReader(meta_type, item_type), _value(std::move(value)) {
         // A null Field still needs its schema type. For example, an old segment after adding a
         // nullable BIGINT column has value NULL but must report BIGINT to the read pipeline.
         if (meta_type == FieldType::OLAP_FIELD_TYPE_UNKNOWN ||
