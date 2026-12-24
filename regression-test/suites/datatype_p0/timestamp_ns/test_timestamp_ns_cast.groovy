@@ -89,6 +89,8 @@ suite("test_timestamp_ns_cast", "nonConcurrent") {
                 cast(cast(20240229123456.123456789 as decimalv2(27, 9)) as timestamp_ns)
         """
 
+        testFoldConst("select cast(cast(20240229123456.125 as float) as timestamp_ns)")
+
         qt_datelike_to_timestamp_ns """
             select
                 cast(cast('1970-01-01' as date) as timestamp_ns),

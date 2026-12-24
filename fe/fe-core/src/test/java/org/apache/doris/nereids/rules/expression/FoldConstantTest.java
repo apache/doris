@@ -1772,6 +1772,21 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
     }
 
     @Test
+    void testFloatingPointTimestampNsCastRunsOnBe() {
+        for (Literal value : ImmutableList.of(new FloatLiteral(20240229123456.125f),
+                new DoubleLiteral(20240229123456.125))) {
+            Cast scalar = new Cast(value, TimeStampNsType.INSTANCE);
+            Assertions.assertEquals(scalar, FoldConstantRuleOnFE.evaluateWithoutContext(scalar));
+            List<Literal> inputs = temporalLiteralContainers(value);
+            List<Literal> targets = temporalLiteralContainers(new TimeStampNsLiteral("2024-02-29 00:00:00"));
+            for (int i = 0; i < inputs.size(); i++) {
+                Cast container = new Cast(inputs.get(i), targets.get(i).getDataType());
+                Assertions.assertEquals(container, FoldConstantRuleOnFE.evaluateWithoutContext(container));
+            }
+        }
+    }
+
+    @Test
     void testCheckCastBeforeConstantFolding() {
         SessionVariable sessionVariable = cascadesContext.getConnectContext().getSessionVariable();
         try {
