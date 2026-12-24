@@ -1216,7 +1216,8 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
             }
             // REST per-table vended overlay (colliding key takes the vended value — legacy/scan precedence): a
             // vending catalog's static storage map is empty by design, so the vended creds are the only ones.
-            merged.putAll(storage().vendStorageCredentials(vendedToken));
+            IcebergVendedCredentials.applyVendedBackendOverlay(
+                    merged, "", storage().vendStorageCredentials(vendedToken));
         }
         return merged;
     }

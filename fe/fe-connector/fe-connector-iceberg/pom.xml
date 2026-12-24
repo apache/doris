@@ -152,7 +152,6 @@ under the License.
             <groupId>org.apache.iceberg</groupId>
             <artifactId>iceberg-gcp</artifactId>
             <version>${iceberg.version}</version>
-            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>com.google.cloud</groupId>

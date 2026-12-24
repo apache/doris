@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.storage;
 
 import org.apache.doris.common.Config;
+import org.apache.doris.datasource.credentials.CredentialUtils;
 import org.apache.doris.datasource.property.common.AwsCredentialsProviderMode;
 import org.apache.doris.filesystem.auth.NativeObjectStorageCredential;
 import org.apache.doris.filesystem.auth.ObjectStorageAuthentication;
@@ -572,6 +573,7 @@ public final class StorageAdapter {
             aligned.remove("AWS_ROLE_ARN");
             aligned.remove("AWS_EXTERNAL_ID");
             if (s3.hasStaticCredentials()
+                    || CredentialUtils.hasGcsOAuthProperties(aligned)
                     || resolveAuthentication(aligned).map(ObjectStorageAuthentication::isNative).orElse(false)) {
                 aligned.remove("AWS_CREDENTIALS_PROVIDER_TYPE");
             } else {

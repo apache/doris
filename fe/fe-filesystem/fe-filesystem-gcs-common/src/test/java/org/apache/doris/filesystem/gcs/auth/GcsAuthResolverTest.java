@@ -216,4 +216,46 @@ public class GcsAuthResolverTest {
         }
     }
 
+    @Test
+    public void testAccessTokenResolutionAndValidation() {
+        Map<String, String> tokenProps = Map.of(
+                GcpCredential.OAUTH2_TOKEN, "ya29.test_token-1",
+                GcpCredential.OAUTH2_TOKEN_EXPIRES_AT, "4102444800000");
+        Assertions.assertTrue(GcsAuthResolver.guessIsGcs(tokenProps));
+        Assertions.assertTrue(GcsAuthResolver.hasNativeCredentialProperties(tokenProps));
+        GcsAuth resolved = GcsAuthResolver.resolve(tokenProps).orElseThrow();
+        Assertions.assertEquals(GcsAuth.Mode.ACCESS_TOKEN, resolved.getMode());
+        GcpCredential credential = resolved.getNativeCredential().orElseThrow();
+        Assertions.assertEquals(GcpCredentialProviderType.ACCESS_TOKEN, credential.getCredentialProviderType());
+        Assertions.assertEquals("ya29.test_token-1", credential.getAccessToken());
+        Assertions.assertEquals(4102444800000L, credential.getExpiresAtMillis());
+
+        // Expiry-only malformed input must still be recognized as GCS and fail immediately.
+        Map<String, String> expiryOnly = Map.of(GcpCredential.OAUTH2_TOKEN_EXPIRES_AT, "4102444800000");
+        Assertions.assertTrue(GcsAuthResolver.guessIsGcs(expiryOnly));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> GcsAuthResolver.resolve(expiryOnly));
+
+        // Invalid token syntax, non-positive expiry, and conflicting provider/impersonation fail.
+        Assertions.assertThrows(IllegalArgumentException.class, () -> GcsAuthResolver.resolve(
+                Map.of(GcpCredential.OAUTH2_TOKEN, "bad token")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> GcsAuthResolver.resolve(
+                Map.of(GcpCredential.OAUTH2_TOKEN, "ya29.valid",
+                        GcpCredential.OAUTH2_TOKEN_EXPIRES_AT, "0")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> GcsAuthResolver.resolve(
+                Map.of(GcpCredential.OAUTH2_TOKEN, "ya29.valid",
+                        GcpCredential.CREDENTIAL_PROVIDER_TYPE, "DEFAULT")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> GcsAuthResolver.resolve(
+                Map.of(GcpCredential.OAUTH2_TOKEN, "ya29.valid",
+                        GcpCredential.IMPERSONATION_SERVICE_ACCOUNT, "target@test.iam.gserviceaccount.com")));
+
+        // Iceberg SDK-only gcs.oauth2.* properties on non-vended catalogs must not hijack static HMAC or ADC.
+        Map<String, String> hmacWithSdkToken = Map.of(
+                "provider", "GCP",
+                "gs.access_key", "ak",
+                "gs.secret_key", "sk",
+                "gcs.oauth2.token", "sdk-token");
+        Assertions.assertFalse(GcsAuthResolver.hasNativeCredentialProperties(hmacWithSdkToken));
+        Assertions.assertEquals(GcsAuth.Mode.HMAC, GcsAuthResolver.resolve(hmacWithSdkToken).orElseThrow().getMode());
+    }
+
 }
