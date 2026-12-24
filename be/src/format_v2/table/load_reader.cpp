@@ -52,15 +52,6 @@ struct LoadProjection {
     DataTypePtr type;
     std::vector<LoadProjection> children;
 
-    bool reorders_fields() const {
-        for (size_t i = 0; i < children.size(); ++i) {
-            if (children[i].index != i || children[i].reorders_fields()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     ColumnPtr apply(const ColumnPtr& input) const {
         if (!type) {
             return input;
@@ -151,8 +142,8 @@ bool plan_load_shape(const DataTypePtr& from, const DataTypePtr& to, LoadProject
             !plan_load_shape(a.get_value_type(), b.get_value_type(), value)) {
             return false;
         }
-        // A permutation elsewhere in this record also bypasses the recursive text cast.
-        // Retain paths to unchanged maps so the projected view can normalize their keys.
+        // An identity cast also bypasses the recursive text cast. Keep every path to a
+        // MAP so the typed view can apply last-key-wins without changing a raw alias.
         plan.type =
                 value.type ? std::make_shared<DataTypeMap>(a.get_key_type(), value.type) : source;
         plan.children.push_back(std::move(value));
@@ -512,7 +503,7 @@ struct LoadTableReader::AvroLoadState {
                 source.typed = true;
                 Binding binding {
                         .view = View::TYPED, .source = position, .argument_depth = node + 1};
-                if (plan.type && plan.reorders_fields()) {
+                if (plan.type) {
                     plan.index = position;
                     binding.projection = projections.size();
                     projections.push_back(std::move(plan));

@@ -1186,6 +1186,15 @@ Status AvroReader::init(RuntimeState* state) {
     _impl->state = state;
     _impl->memory_tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
     RETURN_IF_ERROR(FileReader::init(state));
+    // Chunked HTTP exposes its length only after the first bounded GET. OCF header
+    // validation needs that length before reading the magic, including for schema inference.
+    if (_system_properties->system_type == TFileType::FILE_HTTP &&
+        _tracing_file_reader->size() == 0) {
+        char first;
+        size_t bytes_read = 0;
+        RETURN_IF_ERROR(
+                _tracing_file_reader->read_at(0, Slice(&first, 1), &bytes_read, _io_ctx.get()));
+    }
     if (_impl->encryption.has_value()) {
         // OCF splits and row positions address plaintext; the physical descriptor retains ciphertext size.
         const auto status = AesGcmFileReader::create(_tracing_file_reader,
@@ -1235,7 +1244,7 @@ Status AvroReader::init(RuntimeState* state) {
                     Impl::checkpoint_callback(_impl.get(), datum, before);
                 },
                 &Impl::reserve_workspace, _profile, _impl->iceberg_compatible,
-                _impl->hive_compatible);
+                _impl->hive_compatible, state);
         if (_impl->hive_compatible) {
             RETURN_IF_ERROR(init_hive_temporal_policy(*_impl->reader, *_system_properties,
                                                       &_impl->temporal));

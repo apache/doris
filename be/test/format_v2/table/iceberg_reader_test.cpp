@@ -42,6 +42,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -10065,6 +10066,87 @@ TEST(IcebergEncryptionTest, CountStarPropagatesParquetPageReadFailure) {
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST(IcebergEncryptionTest, PhysicalCountWithOnlyEncryptedPositionDelete) {
+    for (const auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
+        for (const bool fail : {false, true}) {
+            SCOPED_TRACE(testing::Message()
+                         << "format=" << static_cast<int>(format) << " fail=" << fail);
+            // Use a fresh path so a successful first scan cannot prime the page cache.
+            test::ScopedTempDirectory directory("iceberg-count-position");
+            const bool parquet = format == FileFormat::PARQUET;
+            const auto path = (directory.path() / (parquet ? "data.parquet" : "data.orc")).string();
+            if (parquet) {
+                write_single_int_parquet_file(path, "id", {1, 2, 3, 4}, 1);
+            } else {
+                write_single_int_orc_file(path, "id", {1, 2, 3, 4}, 1);
+                if (fail) {
+                    // The only data stream is a required INT. Make its RLEv2 short repeat
+                    // require eight bytes, leaving the row index and both footers intact.
+                    auto metadata =
+                            ::orc::createReader(::orc::readLocalFile(path), ::orc::ReaderOptions());
+                    const auto stripe = metadata->getStripe(0);
+                    ASSERT_GT(stripe->getDataLength(), 0);
+                    ASSERT_LE(stripe->getDataLength(), 8);
+                    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+                    file.seekp(stripe->getOffset() + stripe->getIndexLength());
+                    file.put(0x38);
+                    file.close();
+                    ASSERT_TRUE(file.good());
+                }
+            }
+            const auto deletes = (directory.path() / "pos.parquet").string();
+            const auto key = synthetic_delete_key('p');
+            write_position_delete_parquet_file(deletes, {path}, {1}, delete_writer_encryption(key));
+            auto position = make_iceberg_position_delete_file(deletes);
+            position.__set_encryption_info(key);
+            ShardedKVCache cache(1);
+            auto split = build_split_options(path);
+            split.cache = &cache;
+            split.current_split_format = format;
+            split.current_range.__set_table_format_params(
+                    make_iceberg_table_format_desc(path, {position}, 3));
+            auto params = make_local_scan_params(format);
+            params.__set_format_type(parquet ? TFileFormatType::FORMAT_PARQUET_PME
+                                             : TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES);
+            RuntimeState state {TQueryOptions(), TQueryGlobals()};
+            RuntimeProfile profile("count_position");
+            const std::vector<ColumnDefinition> columns {
+                    make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+            iceberg::IcebergTableReader reader;
+            ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, columns, &params,
+                                                        std::make_shared<io::IOContext>(), &state,
+                                                        &profile, format,
+                                                        /*count_star_projection_only=*/true));
+            ASSERT_TRUE(reader.prepare_split(split).ok());
+            bool eof = false;
+            ASSERT_TRUE(reader.create_next_reader(&eof).ok());
+            ASSERT_FALSE(eof);
+            ASSERT_TRUE(
+                    reader.refresh_conjuncts({}, std::nullopt, /*all_runtime_filters_applied=*/true)
+                            .ok());
+            auto block = build_table_block(columns);
+            if (fail && parquet) {
+                ScopedDebugPoint fail_page("LocalFileReader::read_at_impl.io_error");
+                const auto status = reader.get_block(&block, &eof);
+                EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+            } else if (fail) {
+                const auto status = reader.get_block(&block, &eof);
+                EXPECT_FALSE(status.ok());
+                EXPECT_NE(status.to_string().find("RleDecoderV2"), std::string::npos) << status;
+            } else {
+                size_t rows = 0;
+                while (!eof) {
+                    ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+                    rows += block.rows();
+                    block.clear_column_data();
+                }
+                EXPECT_EQ(rows, 3);
+            }
+            ASSERT_TRUE(reader.close().ok());
+        }
+    }
+}
+
 TEST(IcebergEncryptionTest, DataPositionAndEqualityDeletesUseIndependentKeysAcrossSplits) {
     test::ScopedTempDirectory directory("iceberg-encrypted-deletes");
     for (bool data : {false, true}) {
@@ -11521,6 +11603,55 @@ TFileScanRangeParams encrypted_avro_scan_params() {
     return params;
 }
 
+TEST(IcebergAvroEncryptionTest, StoppedDeleteReadsDoNotPopulateTheCache) {
+    for (size_t index : {0, 1}) {
+        SCOPED_TRACE(index);
+        ShardedKVCache cache(1);
+        auto split = encrypted_avro_split(0, &cache);
+        auto& deletes = split.current_range.table_format_params.iceberg_params.delete_files;
+        deletes = {deletes.at(index)};
+        auto params = encrypted_avro_scan_params();
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("avro_delete_stop");
+        const std::vector<ColumnDefinition> columns {
+                make_table_column(2, "payload", std::make_shared<DataTypeString>())};
+        auto context = std::make_shared<io::IOContext>();
+        iceberg::IcebergTableReader reader;
+        init_iceberg_reader(&reader, columns, &params, context, &state, &profile, FileFormat::AVRO);
+        {
+            auto* sync = SyncPoint::get_instance();
+            SyncPoint::CallbackGuard guard;
+            sync->set_call_back(
+                    "AvroContainerReader::projected_schema",
+                    [&](auto&&) { context->should_stop = true; }, &guard);
+            Defer restore([sync, enabled = sync->get_enable()] {
+                if (!enabled) {
+                    sync->disable_processing();
+                }
+            });
+            sync->enable_processing();
+            const auto status = reader.prepare_split(split);
+            EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
+        }
+        ASSERT_TRUE(reader.close().ok());
+
+        iceberg::IcebergTableReader retry;
+        init_iceberg_reader(&retry, columns, &params, std::make_shared<io::IOContext>(), &state,
+                            &profile, FileFormat::AVRO);
+        const auto prepared = retry.prepare_split(split);
+        ASSERT_TRUE(prepared.ok()) << prepared;
+        size_t rows = 0;
+        bool eof = false;
+        while (!eof) {
+            auto block = build_table_block(columns);
+            ASSERT_TRUE(retry.get_block(&block, &eof).ok());
+            rows += block.rows();
+        }
+        EXPECT_EQ(rows, 2);
+        ASSERT_TRUE(retry.close().ok());
+    }
+}
+
 TEST(IcebergAvroEncryptionTest, IndependentDataAndDeleteKeysPreserveHiddenEqualityColumns) {
     for (int mode = 0; mode < 8; ++mode) {
         SCOPED_TRACE(mode);
@@ -11557,10 +11688,16 @@ TEST(IcebergAvroEncryptionTest, IndependentDataAndDeleteKeysPreserveHiddenEquali
 }
 
 TEST(IcebergAvroEncryptionTest, PhysicalCountSkipsUnusedPayloadAndAppliesEncryptedDeletes) {
-    for (const bool filters_ready : {true, false}) {
-        SCOPED_TRACE(filters_ready);
+    // Mode 4 still needs the equality key. Mode 3 encrypts the data and position delete.
+    for (const auto& [mode, filters_ready, fail] :
+         {std::tuple {4, true, false}, {4, false, false}, {3, true, false}, {3, true, true}}) {
+        SCOPED_TRACE(testing::Message()
+                     << "mode=" << mode << " filters=" << filters_ready << " fail=" << fail);
         ShardedKVCache cache(1);
-        auto split = encrypted_avro_split(4, &cache);
+        auto split = encrypted_avro_split(mode, &cache);
+        if (mode == 3) {
+            split.current_range.table_format_params.iceberg_params.delete_files.resize(1);
+        }
         split.all_runtime_filters_applied = filters_ready;
         auto params = encrypted_avro_scan_params();
         params.__set_format_type(TFileFormatType::FORMAT_AVRO_ENCRYPTED);
@@ -11594,24 +11731,37 @@ TEST(IcebergAvroEncryptionTest, PhysicalCountSkipsUnusedPayloadAndAppliesEncrypt
         sync->enable_processing();
 
         bool eof = false;
-        size_t rows = 0;
-        while (!eof) {
-            auto block = build_table_block(columns);
-            const auto status = reader.get_block(&block, &eof);
-            ASSERT_TRUE(status.ok()) << status;
-            rows += block.rows();
-            for (size_t i = 0; i < block.rows(); ++i) {
-                const auto& payload = block.get_by_position(0).column;
-                const auto size = payload->is_null_at(i) ? 0 : payload->get_data_at(i).size;
-                EXPECT_EQ(size, filters_ready ? 0 : 384 * 1024);
+        ASSERT_TRUE(reader.create_next_reader(&eof).ok());
+        ASSERT_FALSE(eof);
+        ASSERT_NE(projection, nullptr);
+        if (mode == 3) {
+            ASSERT_EQ(projection->leaves(), 0U);
+        } else {
+            ASSERT_EQ(projection->leaves(), filters_ready ? 1U : 2U);
+            EXPECT_EQ(projection->nameAt(0), "id");
+            if (!filters_ready) {
+                EXPECT_EQ(projection->nameAt(1), "payload");
             }
         }
-        EXPECT_EQ(rows, 2);
-        ASSERT_NE(projection, nullptr);
-        ASSERT_EQ(projection->leaves(), filters_ready ? 1U : 2U);
-        EXPECT_EQ(projection->nameAt(0), "id");
-        if (!filters_ready) {
-            EXPECT_EQ(projection->nameAt(1), "payload");
+        if (fail) {
+            ScopedDebugPoint fail_block("LocalFileReader::read_at_impl.io_error");
+            auto block = build_table_block(columns);
+            const auto status = reader.get_block(&block, &eof);
+            EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+        } else {
+            size_t rows = 0;
+            while (!eof) {
+                auto block = build_table_block(columns);
+                const auto status = reader.get_block(&block, &eof);
+                ASSERT_TRUE(status.ok()) << status;
+                rows += block.rows();
+                for (size_t i = 0; i < block.rows(); ++i) {
+                    const auto& payload = block.get_by_position(0).column;
+                    const auto size = payload->is_null_at(i) ? 0 : payload->get_data_at(i).size;
+                    EXPECT_EQ(size, filters_ready ? 0 : 384 * 1024);
+                }
+            }
+            EXPECT_EQ(rows, 2);
         }
         ASSERT_TRUE(reader.close().ok());
     }

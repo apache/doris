@@ -1953,7 +1953,10 @@ Status IcebergTableReader::_create_delete_file_reader(const TIcebergDeleteFileDe
     auto system_properties = _delete_file_system_properties(scan_params);
     system_properties->system_type = delete_range.file_type;
     auto file_description = _delete_file_description(delete_range);
-    std::shared_ptr<io::IOContext> io_ctx(&delete_io_ctx->io_ctx, [](io::IOContext*) {});
+    // Synchronous delete reads must see scanner stops while decoding a buffered block.
+    auto io_ctx = _io_ctx != nullptr ? _io_ctx
+                                     : std::shared_ptr<io::IOContext>(&delete_io_ctx->io_ctx,
+                                                                      [](io::IOContext*) {});
     // Each delete resource carries its own key, backend and namespace; data-file metadata
     // must not leak into a position/equality delete on another storage backend.
     RETURN_IF_ERROR(format::FileReaderFactory::create(
@@ -2030,6 +2033,10 @@ Status IcebergTableReader::_read_position_delete_file(const TIcebergDeleteFileDe
         Block block = build_position_delete_block(*file_path_field, *pos_field);
         size_t read_rows = 0;
         RETURN_IF_ERROR(reader->get_block(&block, &read_rows, &eof));
+        // Some readers report stop as EOF. Never publish a partial delete set to the split cache.
+        if (_io_ctx != nullptr && _io_ctx->should_stop) {
+            return Status::Cancelled("Iceberg delete scan stopped");
+        }
         RETURN_IF_ERROR(collector->collect(block, read_rows));
     }
     return reader->close();
@@ -2224,6 +2231,10 @@ Status IcebergTableReader::_read_equality_delete_keys(
         Block block = file_block_template.clone_empty();
         size_t read_rows = 0;
         RETURN_IF_ERROR(reader.get_block(&block, &read_rows, &eof));
+        // Some readers report stop as EOF. Never publish a partial delete set to the split cache.
+        if (_io_ctx != nullptr && _io_ctx->should_stop) {
+            return Status::Cancelled("Iceberg delete scan stopped");
+        }
         if (read_rows > 0) {
             Block key_block;
             for (const auto& context : key_exprs) {

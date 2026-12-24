@@ -87,6 +87,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
@@ -657,7 +658,18 @@ public abstract class FileQueryScanNode extends FileScanNode {
     protected void prepareNativeFileSystemParams(Map<String, String> locationProperties) {
         // Native connector tables can mix HDFS and object-store partitions. The scan params are
         // serialized once, before a later batch can reveal the other transport.
-        params.setHdfsParams(HdfsResource.generateHdfsParam(locationProperties));
+        // The connector flattens both transports into one map. HDFS forwards unknown keys
+        // to Hadoop, so keep the native S3 settings and Hadoop S3 aliases out of that copy.
+        Map<String, String> hdfsProperties = new HashMap<>();
+        locationProperties.forEach((key, value) -> {
+            String name = key.toLowerCase(Locale.ROOT);
+            if (!name.startsWith("aws_") && !name.startsWith("s3.") && !name.startsWith("fs.s3a.")
+                    && !name.startsWith("fs.s3.") && !name.startsWith("fs.s3n.")
+                    && !name.equals("use_path_style") && !name.equals("provider")) {
+                hdfsProperties.put(key, value);
+            }
+        });
+        params.setHdfsParams(HdfsResource.generateHdfsParam(hdfsProperties));
         setStoragePropertiesIfNecessary(locationProperties);
     }
 

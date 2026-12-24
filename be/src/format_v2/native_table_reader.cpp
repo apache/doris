@@ -2633,11 +2633,10 @@ bool NativeTableReader::_filter_result_filters_all(const ColumnPtr& filter_colum
 }
 
 Status NativeTableReader::customize_file_scan_request(FileScanRequest* file_request) {
-    // Mark unused COUNT(*) slots only after the last runtime filter and before adding delete
-    // dependencies. Encrypted Parquet needs a physical column reader: with only placeholders
-    // it can return row-group counts without ever reading the encrypted data pages.
+    // A protected split can have only an encrypted delete. Parquet and ORC can then count
+    // virtual positions without opening data pages. Avro still reads blocks with no fields.
     if (_count_star_projection && _all_runtime_filters_applied_for_split &&
-        !(_format == FileFormat::PARQUET && _current_file_encryption.has_value())) {
+        (_push_down_agg_type == TPushAggOp::COUNT || _format == FileFormat::AVRO)) {
         file_request->mark_count_star_placeholders();
     }
     return _append_delete_predicate(file_request);
