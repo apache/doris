@@ -102,9 +102,17 @@ public class PaimonRustWriteSupportTest {
             Assertions.assertEquals(Optional.of("table_option:" + override.getKey()), reason(table));
             options.remove(override.getKey());
         }
+        // Paimon decodes dotted keys and serialized maps as the same level override.
+        for (String key : List.of("file.format.per.level", "file.compression.per.level")) {
+            options.put(key + ".0", key.equals("file.format.per.level") ? "orc" : "zstd");
+            Assertions.assertEquals(Optional.of("table_option:" + key), reason(table));
+            options.remove(key + ".0");
+        }
         options.put("file.suffix.include.compression", "false");
         Assertions.assertEquals(Optional.empty(), reason(table));
         options.put("file.format", "orc");
+        options.put("file.compression", "uncompressed");
+        Assertions.assertEquals(Optional.empty(), reason(table));
         options.put("changelog-file.compression", "zlib");
         Assertions.assertEquals(Optional.of("table_option:changelog-producer"), reason(table));
         options.put("changelog-file.format", "parquet");

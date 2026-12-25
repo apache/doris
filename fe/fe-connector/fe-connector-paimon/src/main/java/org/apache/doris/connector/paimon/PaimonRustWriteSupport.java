@@ -82,24 +82,36 @@ public final class PaimonRustWriteSupport {
         if (coreOptions.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW) {
             return Optional.of("first_row_requires_compaction");
         }
+        // The Java writer resolves both serialized maps and dotted level keys. Rust
+        // ignores these overrides and also omits the configured compression suffix.
+        if (!coreOptions.fileFormatPerLevel().isEmpty()) {
+            return Optional.of("table_option:file.format.per.level");
+        }
+        if (!coreOptions.fileCompressionPerLevel().isEmpty()) {
+            return Optional.of("table_option:file.compression.per.level");
+        }
+        if (coreOptions.fileSuffixIncludeCompression()) {
+            return Optional.of("table_option:file.suffix.include.compression");
+        }
         String compression = options.get("file.compression");
         // Java lets orc.compress override the generic codec. Rust only writes uncompressed ORC.
         boolean orc = "orc".equalsIgnoreCase(coreOptions.formatType())
-                && ("none".equalsIgnoreCase(compression) || "uncompressed".equalsIgnoreCase(compression))
-                && "none".equalsIgnoreCase(options.getOrDefault("orc.compress", "none"))
-                && options.keySet().stream().noneMatch(key -> key.startsWith("file.compression.per.level"));
+                && isUncompressed(compression)
+                && "none".equalsIgnoreCase(options.getOrDefault("orc.compress", "none"));
         if (!orc && !"parquet".equalsIgnoreCase(coreOptions.formatType())) {
             return Optional.of("file_format");
         }
         if (!columns.equals(table.schema().fields().stream().map(DataField::name).collect(Collectors.toList()))) {
             return Optional.of("column_mapping");
         }
-        // Changelog files can override the data format. In particular, compressed ORC
-        // would fail at flush even though the primary-key data files are Parquet.
+        // INPUT inherits each setting independently. Only an ORC-compatible schema
+        // with an uncompressed log can use the native ORC writer for both roles.
         String changelogFormat = StringUtils.defaultIfBlank(options.get("changelog-file.format"),
                 coreOptions.formatType());
+        boolean orcChangelog = orc && "orc".equalsIgnoreCase(changelogFormat)
+                && isUncompressed(options.getOrDefault("changelog-file.compression", compression));
         boolean inputChangelog = !append && "input".equals(options.get("changelog-producer"))
-                && "parquet".equalsIgnoreCase(changelogFormat);
+                && ("parquet".equalsIgnoreCase(changelogFormat) || orcChangelog);
         // The C writer prepares level-0 files. DV tables need merge-on-read to
         // expose them before compaction, even after a successful Java commit.
         boolean mergeOnRead = !append && Boolean.parseBoolean(options.get("deletion-vectors.merge-on-read"));
@@ -114,12 +126,9 @@ public final class PaimonRustWriteSupport {
                             || !supportsMapCompression(options.get("changelog-file.compression")))) {
                 return Optional.of("shared_map_format");
             }
-            // Java uses '#' for column-specific Parquet codecs. Rust applies a table codec
-            // and a fixed file-name layout, ignoring these overrides.
-            if (key.equals("file.format.per.level") || key.equals("file.compression.per.level")
-                    || key.equals("parquet.compression") || key.startsWith("parquet.compression.")
-                    || key.startsWith("parquet.compression#")
-                    || (key.equals("file.suffix.include.compression") && Boolean.parseBoolean(option.getValue()))) {
+            // Java uses '#' for column-specific Parquet codecs. Rust applies a table codec.
+            if (key.equals("parquet.compression") || key.startsWith("parquet.compression.")
+                    || key.startsWith("parquet.compression#")) {
                 return Optional.of("table_option:" + key);
             }
             if ((mergeOnRead && key.equals("deletion-vectors.enabled") && Boolean.parseBoolean(option.getValue()))
@@ -242,6 +251,10 @@ public final class PaimonRustWriteSupport {
                 && StringUtils.isNotBlank(normalized.get("s3.secret-key"))
                 && StringUtils.isNotBlank(normalized.get("s3.region"));
         return staticKeys ? Optional.empty() : Optional.of("s3_credentials_or_region");
+    }
+
+    private static boolean isUncompressed(String codec) {
+        return "".equals(codec) || "none".equalsIgnoreCase(codec) || "uncompressed".equalsIgnoreCase(codec);
     }
 
     private static boolean supportsMapCompression(String codec) {

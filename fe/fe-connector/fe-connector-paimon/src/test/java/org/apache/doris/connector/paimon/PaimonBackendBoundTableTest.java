@@ -142,6 +142,40 @@ public class PaimonBackendBoundTableTest {
     }
 
     @Test
+    public void javaWriterUnderstandsRustCodecAliases(@TempDir Path warehouse) throws Exception {
+        for (String codec : List.of("uncompressed", "", "zlib", "gz")) {
+            boolean parquet = codec.equals("gz");
+            String dataCodec = parquet ? "gz" : "uncompressed";
+            String javaCodec = parquet ? "gzip" : "none";
+            Map<String, String> options = Map.of("bucket", "1", "write-only", "true",
+                    "file.format", parquet ? "parquet" : "orc", "file.compression", dataCodec,
+                    "changelog-producer", "input", "changelog-file.compression", codec);
+            FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                    new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
+                            List.of(new DataField(0, "c1", DataTypes.INT().notNull())),
+                            0, List.of(), List.of("c1"), options, null));
+            PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
+                    writeHandle(false, Map.of(), Collections.emptySet()), false);
+            TableSchema javaSchema = JsonSerdeUtil.fromJson(
+                    binding.getTableDescriptor(Map.of(), false).getSchemaJson(), TableSchema.class);
+            Assertions.assertEquals(javaCodec, javaSchema.options().get("file.compression"));
+            Assertions.assertEquals(codec.equals("zlib") ? codec : javaCodec,
+                    javaSchema.options().get("changelog-file.compression"));
+            TableSchema rustSchema = JsonSerdeUtil.fromJson(
+                    binding.getTableDescriptor(Map.of(), true).getSchemaJson(), TableSchema.class);
+            Assertions.assertEquals(dataCodec, rustSchema.options().get("file.compression"));
+            Assertions.assertEquals(dataCodec, table.schema().options().get("file.compression"));
+            // Exercise physical writer creation, where Java resolves the compression enum.
+            FileStoreTable writerTable = FileStoreTableFactory.create(LocalFileIO.create(),
+                    new org.apache.paimon.fs.Path(warehouse.resolve("files-" + codec).toUri()), javaSchema);
+            try (BatchTableWrite write = writerTable.newBatchWriteBuilder().newWrite()) {
+                write.write(GenericRow.of(1));
+                Assertions.assertFalse(write.prepareCommit().isEmpty());
+            }
+        }
+    }
+
+    @Test
     public void rustPrimaryKeyBufferFlushesWithinTheDefaultBudget(@TempDir Path warehouse) {
         for (String buffer : Arrays.asList("1 mb", "256 mb")) {
             Map<String, String> options = new HashMap<>();

@@ -298,6 +298,14 @@ final class PaimonWriteBinding {
                 long writeBufferSize = Math.min(CoreOptions.fromMap(options).writeBufferSize(), 8L * 1024 * 1024);
                 options.put(CoreOptions.WRITE_BUFFER_SIZE.key(), writeBufferSize + " b");
             }
+        } else {
+            // Translate aliases only on the Java writer's copy. A changelog can override
+            // either the format or the codec independently of the data file.
+            String format = backendTable.coreOptions().formatType();
+            normalizeJavaCodec(options, "file.compression", format, options.get("file.compression"));
+            normalizeJavaCodec(options, "changelog-file.compression",
+                    options.getOrDefault("changelog-file.format", format),
+                    options.getOrDefault("changelog-file.compression", options.get("file.compression")));
         }
         boolean restDataToken = PaimonTableDescriptor.usesRestDataToken(table);
         TPaimonTableDesc descriptor = PaimonTableDescriptor.describe(restDataToken ? table : backendTable,
@@ -313,6 +321,15 @@ final class PaimonWriteBinding {
                     backendTable.catalogEnvironment().supportsVersionManagement());
         }
         return descriptor;
+    }
+
+    private static void normalizeJavaCodec(Map<String, String> options, String key, String format, String codec) {
+        // The Java writers use enum names and reject these aliases accepted by Rust.
+        if ("orc".equalsIgnoreCase(format) && ("uncompressed".equalsIgnoreCase(codec) || "".equals(codec))) {
+            options.put(key, "none");
+        } else if ("parquet".equalsIgnoreCase(format) && "gz".equalsIgnoreCase(codec)) {
+            options.put(key, "gzip");
+        }
     }
 
     Map<String, String> getHadoopConfig() {
