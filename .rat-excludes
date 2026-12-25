@@ -15,6 +15,7 @@ gutil/*
 glibc-compatibility/*
 apache-orc/*
 clucene/*
+ipnsort/*
 manifest
 patches/*
 data/*
