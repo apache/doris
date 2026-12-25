@@ -21,6 +21,8 @@
 // read of index data that still reads as meta. Loads must not put the searchers into the cache
 // first, or the statistics would not open them.
 suite("test_bm25_score_statistics_searcher_io_context", "nonConcurrent") {
+    // score() is 0 unless MATCH is pushed down to the inverted index.
+    sql "set enable_common_expr_pushdown = true"
     sql "DROP TABLE IF EXISTS test_bm25_score_statistics_searcher_io_context"
     sql """
         CREATE TABLE test_bm25_score_statistics_searcher_io_context (
