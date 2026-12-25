@@ -37,6 +37,7 @@ suite("memtbl_on_sink") {
         """
     }
 
+    sql "set enable_memtable_on_sink_node=true;"
     sql "insert into memtbl_on_sink values (1, [1.0, 2.0, 3.0])"
 
     qt_sql_0 "select * from memtbl_on_sink order by id"
