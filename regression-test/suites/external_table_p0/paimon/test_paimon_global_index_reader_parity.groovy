@@ -83,7 +83,7 @@ suite("test_paimon_global_index_reader_parity", "p0,external") {
         for (int rust : [0, 1]) {
             sql "SET enable_paimon_rust_reader=${rust}"
             "order_qt_global_scan_${rust}" "SELECT id, tag, payload FROM indexed_values ORDER BY id, payload"
-            verifyProfile(rust == 1)
+            verifyProfile(false)
             ["btree": "id = 10", "range": "id >= 20", "bitmap": "tag = 'blue'",
              "null": "tag IS NULL", "in": "id IN (10, 40)",
              "residual_and": "id = 10 AND payload = 'unindexed'",

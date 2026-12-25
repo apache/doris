@@ -105,12 +105,12 @@ public class PaimonStatementSchemaTest {
                         metadata.beginQuerySnapshot(null, handle).get());
                 PaimonScanPlanProvider provider = (PaimonScanPlanProvider) connector.getScanPlanProvider();
                 FileStoreTable scan = Assertions.assertDoesNotThrow(
-                        () -> (FileStoreTable) provider.resolveScanTable(pinned));
+                        () -> (FileStoreTable) provider.tables.resolveScanTable(pinned));
                 Assertions.assertEquals("64", scan.options().get("read.batch-size"));
                 Assertions.assertEquals("16 MB", scan.options().get("file-reader-async-threshold"));
                 Assertions.assertEquals(Collections.singletonList(1), readIds(scan));
                 Assertions.assertEquals(Collections.singletonList(1),
-                        readIds((FileStoreTable) provider.tableForBackend(pinned, scan)));
+                        readIds((FileStoreTable) provider.tables.tableForBackend(pinned, scan)));
             }
         }
     }
@@ -162,7 +162,7 @@ public class PaimonStatementSchemaTest {
                     .getColumns().get(0).getName());
             PaimonTableHandle pinned = (PaimonTableHandle) metadata.applySnapshot(null, handle, pin);
             Assertions.assertTrue(Assertions.assertThrows(RuntimeException.class,
-                    () -> new PaimonScanPlanProvider(properties, ops).resolveScanTable(pinned))
+                    () -> new PaimonScanPlanProvider(properties, ops).tables.resolveScanTable(pinned))
                     .getMessage().contains("changed"));
         }
     }
@@ -224,7 +224,7 @@ public class PaimonStatementSchemaTest {
             PaimonTableHandle scanHandle = (PaimonTableHandle) md.applySnapshot(null, replacement, pin);
             scanHandle.setPaimonTable(null);
             Assertions.assertTrue(Assertions.assertThrows(RuntimeException.class,
-                    () -> new PaimonScanPlanProvider(props, ops).resolveScanTable(scanHandle))
+                    () -> new PaimonScanPlanProvider(props, ops).tables.resolveScanTable(scanHandle))
                     .getMessage().contains("changed"));
             Assertions.assertTrue(Assertions.assertThrows(RuntimeException.class,
                     () -> md.getColumnHandles(null, replacement, pin)).getMessage().contains("changed"));
@@ -308,7 +308,7 @@ public class PaimonStatementSchemaTest {
             handle.setPaimonTable(new FallbackReadFileStoreTable(main, replacement, true));
             PaimonTableHandle pinned = (PaimonTableHandle) md.applySnapshot(null, handle, pin);
             Assertions.assertTrue(Assertions.assertThrows(RuntimeException.class,
-                    () -> new PaimonScanPlanProvider(props, ops).resolveScanTable(pinned))
+                    () -> new PaimonScanPlanProvider(props, ops).tables.resolveScanTable(pinned))
                     .getMessage().contains("changed"));
         }
     }
@@ -335,7 +335,7 @@ public class PaimonStatementSchemaTest {
             append(fallback, GenericRow.of(2));
             PaimonTableHandle pinned = (PaimonTableHandle) md.applySnapshot(null, handle, pin);
             Assertions.assertTrue(Assertions.assertThrows(RuntimeException.class,
-                    () -> new PaimonScanPlanProvider(props, ops).resolveScanTable(pinned))
+                    () -> new PaimonScanPlanProvider(props, ops).tables.resolveScanTable(pinned))
                     .getMessage().contains("changed"));
         }
     }
@@ -365,7 +365,7 @@ public class PaimonStatementSchemaTest {
             PaimonTableHandle pinned = (PaimonTableHandle) md.applySnapshot(null, handle, pin);
             // Later branch changes must not move the already captured fallback schema.
             fallback.schemaManager().commitChanges(SchemaChange.addColumn("later", DataTypes.INT()));
-            FileStoreTable scan = (FileStoreTable) new PaimonScanPlanProvider(props, ops).resolveScanTable(pinned);
+            FileStoreTable scan = (FileStoreTable) new PaimonScanPlanProvider(props, ops).tables.resolveScanTable(pinned);
             FallbackReadFileStoreTable pair = (FallbackReadFileStoreTable) scan;
             Assertions.assertEquals(1, pair.wrapped().schema().id());
             Assertions.assertEquals(2, pair.other().schema().id());
@@ -400,12 +400,12 @@ public class PaimonStatementSchemaTest {
             PaimonConnectorMetadata md = new PaimonConnectorMetadata(ops, props, new RecordingConnectorContext());
             PaimonTableHandle pinned = (PaimonTableHandle) md.applySnapshot(null, handle,
                     md.beginQuerySnapshot(null, handle).get());
-            Table scan = new PaimonScanPlanProvider(props, ops).resolveScanTable(pinned);
+            Table scan = new PaimonScanPlanProvider(props, ops).tables.resolveScanTable(pinned);
             Assertions.assertEquals("64", scan.options().get("read.batch-size"));
             Map<String, String> relationOptions = new java.util.HashMap<>(pinned.getScanOptions());
             relationOptions.put("read.batch-size", "32");
             Table relationScan = new PaimonScanPlanProvider(props, ops)
-                    .resolveScanTable(pinned.withScanOptions(relationOptions));
+                    .tables.resolveScanTable(pinned.withScanOptions(relationOptions));
             Assertions.assertEquals("32", relationScan.options().get("read.batch-size"));
         }
     }
@@ -461,7 +461,7 @@ public class PaimonStatementSchemaTest {
             Assertions.assertEquals(oldPin.getSchemaId(), newPin.getSchemaId());
             Assertions.assertEquals(oldPin.getSnapshotId(), newPin.getSnapshotId());
             PaimonTableHandle pinned = (PaimonTableHandle) second.applySnapshot(null, secondHandle, newPin);
-            Table scan = new PaimonScanPlanProvider(props, ops).resolveScanTable(pinned);
+            Table scan = new PaimonScanPlanProvider(props, ops).tables.resolveScanTable(pinned);
             Assertions.assertEquals("new_name", scan.rowType().getFieldNames().get(0));
             if (withData) {
                 Assertions.assertEquals(Collections.singletonList(2), readIds((FileStoreTable) scan));
@@ -573,7 +573,7 @@ public class PaimonStatementSchemaTest {
                 PaimonTableHandle pinned = (PaimonTableHandle) metadata.applySnapshot(null, handle, snapshot);
                 PaimonScanPlanProvider provider = new PaimonScanPlanProvider(props, ops, context);
                 Assertions.assertEquals(Collections.singletonList("bound_name"),
-                        provider.resolveScanTable(pinned).rowType().getFieldNames());
+                        provider.tables.resolveScanTable(pinned).rowType().getFieldNames());
                 if (operation.equals("system-properties")) {
                     // Exercise both source restorations without the pre-existing native history-dictionary IO.
                     Map<String, String> scanProperties = provider.getScanNodeProperties(
@@ -800,7 +800,7 @@ public class PaimonStatementSchemaTest {
             catalog.alterTable(id, Collections.singletonList(
                     SchemaChange.renameColumn("bound_name", "later_name")), false);
             PaimonTableHandle pinned = (PaimonTableHandle) metadata.applySnapshot(null, handle, snapshot);
-            Table scan = provider.resolveScanTable(pinned);
+            Table scan = provider.tables.resolveScanTable(pinned);
             Assertions.assertEquals(Arrays.asList("id", "bound_name"), scan.rowType().getFieldNames());
             List<ConnectorColumnHandle> columns = Arrays.asList(new PaimonColumnHandle("id", 0),
                     new PaimonColumnHandle("bound_name", 1));
@@ -809,11 +809,11 @@ public class PaimonStatementSchemaTest {
             Map<String, String> properties = provider.getScanNodeProperties(session(), pinned, columns,
                     Optional.empty());
             TFileScanRangeParams params = new TFileScanRangeParams();
-            PaimonScanPlanProvider.applySchemaEvolutionParam(params, properties.get("paimon.schema_evolution"));
+            PaimonSchemaEvolution.applySchemaEvolutionParam(params, properties.get("paimon.schema_evolution"));
             Assertions.assertEquals("bound_name", params.getHistorySchemaInfo().get(0)
                     .getRootField().getFields().get(1).getFieldPtr().getName());
             Table backend = InstantiationUtil.deserializeObject(
-                    InstantiationUtil.serializeObject(provider.tableForBackend(pinned, scan)),
+                    InstantiationUtil.serializeObject(provider.tables.tableForBackend(pinned, scan)),
                     getClass().getClassLoader());
             Assertions.assertEquals(scan.rowType(), backend.rowType());
             Assertions.assertEquals(Collections.singletonList(1), readIds(backend));
@@ -858,12 +858,12 @@ public class PaimonStatementSchemaTest {
                     null, handle, ConnectorMvccSnapshot.builder().snapshotId(readableSnapshot).build());
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(props, ops);
 
-            Table scan = provider.resolveScanTable(pinned);
+            Table scan = provider.tables.resolveScanTable(pinned);
             Assertions.assertEquals(Arrays.asList("id", "added"), scan.rowType().getFieldNames());
             Assertions.assertEquals(Collections.singletonList(1), readIdsWithNullAddedColumn(scan),
                     "the native Paimon read must keep the current schema over the old data snapshot");
             Table backend = InstantiationUtil.deserializeObject(
-                    InstantiationUtil.serializeObject(provider.tableForBackend(pinned, scan)),
+                    InstantiationUtil.serializeObject(provider.tables.tableForBackend(pinned, scan)),
                     getClass().getClassLoader());
             Assertions.assertEquals(Arrays.asList("id", "added"), backend.rowType().getFieldNames());
             Assertions.assertEquals(Collections.singletonList(1), readIdsWithNullAddedColumn(backend),
@@ -902,15 +902,15 @@ public class PaimonStatementSchemaTest {
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
                     PaimonCatalogProperties.of(Collections.emptyMap()), ops);
             Assertions.assertEquals(Arrays.asList("id", "bound_name"),
-                    provider.resolveScanTable(pinned).rowType().getFieldNames());
+                    provider.tables.resolveScanTable(pinned).rowType().getFieldNames());
             if (empty) {
                 Assertions.assertTrue(provider.planScan(session(), ConnectorScanRequest.builder(pinned,
                         Collections.singletonList(new PaimonColumnHandle("id", 0))).build()).isEmpty());
             } else {
-                Table scan = provider.resolveScanTable(pinned);
+                Table scan = provider.tables.resolveScanTable(pinned);
                 Assertions.assertEquals(Collections.singletonList(1), readIds(scan));
                 Table backend = InstantiationUtil.deserializeObject(
-                        InstantiationUtil.serializeObject(provider.tableForBackend(pinned, scan)),
+                        InstantiationUtil.serializeObject(provider.tables.tableForBackend(pinned, scan)),
                         getClass().getClassLoader());
                 Assertions.assertEquals(Collections.singletonList(1), readIds(backend));
             }

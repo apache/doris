@@ -52,7 +52,7 @@ import java.util.List;
  * Offline FE-&gt;BE serialized-{@link Table} round-trip smoke for the Paimon connector.
  *
  * <p>This pins the exact wire mechanism the FE uses to ship a Paimon {@code Table} to BE for the
- * JNI reader: {@code PaimonScanPlanProvider.encodeObjectToString} serializes the live table with
+ * JNI reader: {@code PaimonScanUtils.encodeObjectToString} serializes the live table with
  * {@link InstantiationUtil#serializeObject(Object)} and base64-encodes the bytes with the STANDARD
  * {@link Base64#getEncoder()} into the {@code paimon.serialized_table} property
  * ({@code PaimonScanPlanProvider} ~:213). BE reverses it ({@code PaimonUtils.deserialize}): URL-safe
@@ -78,7 +78,7 @@ public class PaimonTableSerdeRoundTripTest {
     private static final String DB = "rt_db";
     private static final String TBL = "rt_tbl";
 
-    // --- the EXACT connector wire mechanism (PaimonScanPlanProvider.encodeObjectToString) ---
+    // --- the EXACT connector wire mechanism (PaimonScanUtils.encodeObjectToString) ---
 
     /** FE side: serialize + STANDARD base64, identical to {@code encodeObjectToString}. */
     private static String feEncode(Object obj) throws Exception {

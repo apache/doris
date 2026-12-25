@@ -28,7 +28,9 @@ suite("test_paimon_rust_bitmap64_dv", "p0,external") {
     def originalV2 = sql("SELECT @@enable_file_scanner_v2")[0][0]
     def originalJni = sql("SELECT @@force_jni_scanner")[0][0]
     def originalProfile = sql("SELECT @@enable_profile")[0][0]
+    def rustPoint = "PaimonScan.testRustReader.test_paimon_rust_bitmap64_dv"
     try {
+        GetDebugPoint().enableDebugPointForAllFEs(rustPoint, [timeout: 600])
         sql "DROP CATALOG IF EXISTS test_paimon_rust_bitmap64_dv"
         sql """CREATE CATALOG test_paimon_rust_bitmap64_dv PROPERTIES (
                 'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='s3://warehouse/wh',
@@ -72,6 +74,7 @@ suite("test_paimon_rust_bitmap64_dv", "p0,external") {
                     WHERE id >= 2 AND (payload IS NULL OR payload >= 20) ORDER BY id LIMIT 1"""
         }
     } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(rustPoint)
         sql "SET enable_paimon_rust_reader=${originalRust}"
         sql "SET enable_file_scanner_v2=${originalV2}"
         sql "SET force_jni_scanner=${originalJni}"

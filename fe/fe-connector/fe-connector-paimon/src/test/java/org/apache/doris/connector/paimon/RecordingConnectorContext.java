@@ -50,6 +50,13 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
         return this;
     }
 
+    boolean testRustReader;
+
+    @Override
+    public boolean isDebugPointEnabled(String name) {
+        return testRustReader && name.equals("PaimonScan.testRustReader." + getCatalogName());
+    }
+
     int authCount;
     int authDepth;
     boolean failAuth;

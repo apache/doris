@@ -43,6 +43,7 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
     def originalV2 = sql("select @@enable_file_scanner_v2")[0][0]
     def originalEnableProfile = sql("select @@enable_profile")[0][0]
 
+    def rustPoint = "PaimonScan.testRustReader.${catalogName}"
     try {
         sql "set enable_profile=true"
         def profileAction = new ProfileAction(context)
@@ -109,9 +110,15 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
         assertFalse(profileTextOf(testQueries[0]).contains("PaimonRustReader"))
         assertFalse(profileTextOf(legacyQuery).contains("PaimonRustReader"))
 
-        // Rust is preferred over the native raw-file reader only when explicitly enabled.
+        // Enabling Rust keeps ordinary Parquet reads on the native reader by default.
         sql """set force_jni_scanner=false"""
         sql """set enable_paimon_rust_reader=true"""
+        explain {
+            sql(testQueries[0])
+            contains "paimonNativeReadSplits="
+            notContains "paimonNativeReadSplits=0/"
+        }
+        GetDebugPoint().enableDebugPointForAllFEs(rustPoint, [timeout: 600])
         def rustResults = testQueries.collect { query -> sql(query) }
         // Equal rows are insufficient: an eligibility fallback can run JNI in both legs.
         assertTrue(profileTextOf(testQueries[0]).contains("PaimonRustReader"),
@@ -135,6 +142,7 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
         assertTrue(profileTextOf(testQueries[0]).contains("PaimonRustReader"),
                 "the deprecated scanner option must not disable Rust reads")
     } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(rustPoint)
         sql "set enable_profile=${originalEnableProfile}"
         sql """set enable_paimon_rust_reader=${originalRust}"""
         sql """set force_jni_scanner=${originalForceJni}"""

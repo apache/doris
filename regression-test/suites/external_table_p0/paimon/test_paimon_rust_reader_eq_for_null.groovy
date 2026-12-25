@@ -24,7 +24,7 @@
 // verify the BE converter preserves a non-null literal as equality.
 //
 // The baseline explicitly forces JNI. The Rust leg clears that escape hatch
-// and enables the Rust reader, which is preferred over native raw-file reads
+// and uses a catalog-scoped debug point to exercise Rust on raw files
 // when compatible. The actual reader path is verified per leg through the
 // query profile (the Rust reader's PaimonRustReader timer group), and the join
 // leg forces an IN runtime filter
@@ -205,7 +205,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
     def originalRfMaxIn = sql("select @@runtime_filter_max_in_num")[0][0]
     def originalDisabledRules = sql("select @@disable_nereids_expression_rules")[0][0]
 
+    def rustPoint = "PaimonScan.testRustReader.${catalogName}"
     try {
+        GetDebugPoint().enableDebugPointForAllFEs(rustPoint, [timeout: 600])
         sql """switch ${catalogName}"""
         sql """use ${dbName}"""
         // Spark rejects narrowing in its analyzer. Doris forwards these explicit
@@ -547,6 +549,7 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
             assertEquals("[[2]]", rustNtz.toString())
         }
     } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(rustPoint)
         // `select @@runtime_filter_type` returns a display string (e.g.
         // "IN_OR_BLOOM_FILTER,MIN_MAX"), not the numeric mask `set` accepts —
         // map it back before restoring.

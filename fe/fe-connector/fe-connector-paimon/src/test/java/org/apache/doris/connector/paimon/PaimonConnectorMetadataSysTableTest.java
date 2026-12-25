@@ -157,7 +157,7 @@ public class PaimonConnectorMetadataSysTableTest {
     }
 
     @Test
-    public void getSysTableHandleSnapshotsIsNotForceJni() {
+    public void snapshotsDoNotRequirePaimonSdkReader() {
         RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
         ops.sysTable = new FakePaimonTable("t1$snapshots",
                 rowType("snapshot_id"), Collections.emptyList(), Collections.emptyList());
@@ -165,17 +165,12 @@ public class PaimonConnectorMetadataSysTableTest {
         PaimonTableHandle handle = (PaimonTableHandle) metadataWith(ops)
                 .getSysTableHandle(null, baseHandle(), "snapshots").get();
 
-        // WHY: only binlog/audit_log are NAME-forced to JNI (legacy
-        // PaimonScanNode.shouldForceJniForSystemTable). Metadata sys tables like 'snapshots' must
-        // NOT be name-forced here — their reader is decided by split type at scan time (T19). Over-
-        // forcing would push metadata tables through JNI even when a native path applies. MUTATION:
-        // hardcoding forceJni=true -> red.
-        Assertions.assertFalse(handle.isForceJni(),
-                "metadata sys table 'snapshots' must not be name-forced to JNI");
+        Assertions.assertFalse(handle.requiresPaimonSdkReader(),
+                "metadata sys table 'snapshots' must not require a Paimon reader");
     }
 
     @Test
-    public void getSysTableHandleBinlogAndAuditLogAreForceJni() {
+    public void binlogAndAuditLogRequirePaimonSdkReader() {
         for (String sysName : new String[] {"binlog", "audit_log"}) {
             RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
             ops.sysTable = new FakePaimonTable("t1$" + sysName,
@@ -184,17 +179,13 @@ public class PaimonConnectorMetadataSysTableTest {
             PaimonTableHandle handle = (PaimonTableHandle) metadataWith(ops)
                     .getSysTableHandle(null, baseHandle(), sysName).get();
 
-            // WHY: binlog/audit_log are the two sys tables legacy name-forces to the JNI reader
-            // (PaimonScanNode.shouldForceJniForSystemTable). The hint must travel on the handle so
-            // T19 routing can honor it. MUTATION: dropping the binlog/audit_log check (forceJni
-            // always false) -> red.
-            Assertions.assertTrue(handle.isForceJni(),
-                    sysName + " must be name-forced to JNI (legacy parity)");
+            Assertions.assertTrue(handle.requiresPaimonSdkReader(),
+                    sysName + " must require a Paimon reader");
         }
     }
 
     @Test
-    public void getSysTableHandleForceJniIsCaseInsensitive() {
+    public void paimonReaderRequirementIsCaseInsensitive() {
         RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
         ops.sysTable = new FakePaimonTable("t1$BINLOG",
                 rowType("c0"), Collections.emptyList(), Collections.emptyList());
@@ -208,8 +199,8 @@ public class PaimonConnectorMetadataSysTableTest {
         // -> red.
         Assertions.assertTrue(handle.isSystemTable(),
                 "a case-different supported sys name must still resolve");
-        Assertions.assertTrue(handle.isForceJni(),
-                "force-JNI must match the sys name case-insensitively");
+        Assertions.assertTrue(handle.requiresPaimonSdkReader(),
+                "the reader requirement must match the sys name case-insensitively");
         // WHY: legacy SysTable renders the suffix as "$" + sysTableName.toLowerCase()
         // (SysTable.java:53), so the STORED handle name must be canonical lowercase — otherwise
         // t$BINLOG and t$binlog become distinct handles (distinct equals/hashCode/toString and a
@@ -380,7 +371,7 @@ public class PaimonConnectorMetadataSysTableTest {
                 "a deserialized sys handle must still be a sys handle (sysTableName non-transient)");
         Assertions.assertEquals("binlog", restored.getSysTableName(),
                 "the (lowercased) sys name must survive serialization");
-        Assertions.assertTrue(restored.isForceJni(),
+        Assertions.assertTrue(restored.requiresPaimonSdkReader(),
                 "the forceJni hint must survive serialization (non-transient)");
         Assertions.assertNull(restored.getPaimonTable(),
                 "the resolved Table must be transient — dropped on deserialize, forcing a reload");

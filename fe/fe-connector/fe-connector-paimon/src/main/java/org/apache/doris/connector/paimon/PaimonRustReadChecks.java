@@ -25,12 +25,6 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
-import org.apache.paimon.types.ArrayType;
-import org.apache.paimon.types.DataType;
-import org.apache.paimon.types.DataTypeRoot;
-import org.apache.paimon.types.MapType;
-import org.apache.paimon.types.MultisetType;
-import org.apache.paimon.types.RowType;
 
 import java.net.URI;
 import java.util.Arrays;
@@ -38,18 +32,16 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 
 /**
- * Chooses the Rust reader only for table, split, storage and backend shapes it can read safely.
+ * Checks whether the Rust SDK can read the table, split and storage configuration.
  * Precision 7-9 timestamps still require JNI because the Arrow nanosecond range is narrower.
- * COUNT(*) metadata ranges bypass this selector entirely.
+ * COUNT(*) metadata ranges bypass these checks.
  */
-final class PaimonRustReaderSelector {
+final class PaimonRustReadChecks {
     static final String BACKEND_CAPABILITY = "paimon-rust-reader";
     private static final String ENABLE_PAIMON_RUST_READER = "enable_paimon_rust_reader";
-    private static final String FORCE_JNI_SCANNER = "force_jni_scanner";
     private static final String DELETION_VECTORS_MERGE_ON_READ = "deletion-vectors.merge-on-read";
     private static final Set<String> VERIFIED_LOCATION_SCHEMES =
             new HashSet<>(Arrays.asList("s3", "s3a", "oss", "hdfs", "file"));
@@ -69,8 +61,7 @@ final class PaimonRustReaderSelector {
     private final boolean partialUpdateOrAggregateWithDeletionVectors;
     private final boolean deletionVectorsMergeOnRead;
 
-    PaimonRustReaderSelector(ConnectorSession session, boolean backendsSupportRust,
-            FileStoreTable table,
+    PaimonRustReadChecks(FileStoreTable table,
             Map<String, String> backendStorageProperties, boolean usesFallbackRead,
             boolean incrementalRead, boolean projectedVariant) {
         this.table = table;
@@ -87,10 +78,6 @@ final class PaimonRustReaderSelector {
         deletionVectorsMergeOnRead = "true".equalsIgnoreCase(mergeOnRead);
 
         String location = table.location().toString();
-        boolean enabled = session != null && "true".equalsIgnoreCase(
-                session.getSessionProperties().get(ENABLE_PAIMON_RUST_READER));
-        boolean forceJniScanner = session != null && "true".equalsIgnoreCase(
-                session.getSessionProperties().get(FORCE_JNI_SCANNER));
         boolean restTokenTable = PaimonTableDescriptor.usesRestDataToken(table);
         boolean unsupportedMergeOption = (mergeEngine == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || mergeEngine == CoreOptions.MergeEngine.AGGREGATE)
@@ -102,9 +89,7 @@ final class PaimonRustReaderSelector {
         boolean scanModeSupported = scanMode == null || "default".equalsIgnoreCase(scanMode)
                 || "latest".equalsIgnoreCase(scanMode) || "latest-full".equalsIgnoreCase(scanMode);
 
-        scanCompatible = enabled && !forceJniScanner
-                && backendsSupportRust
-                && !usesFallbackRead
+        scanCompatible = !usesFallbackRead
                 && !options.queryAuthEnabled() && !restTokenTable
                 && !unsupportedMergeOption && scanModeSupported
                 && isRustVerifiedLocationScheme(location)
@@ -112,6 +97,15 @@ final class PaimonRustReaderSelector {
                         || isRustVerifiedHdfsBackend(backendStorageProperties))
                 && isCredentialProviderTranslatable(location, backendStorageProperties);
         capabilities = new PaimonRustReaderCapabilities(table);
+    }
+
+    static boolean isEnabled(ConnectorSession session, boolean backendsSupportRust) {
+        return backendsSupportRust && isEnabled(session);
+    }
+
+    static boolean isEnabled(ConnectorSession session) {
+        return session != null && !PaimonScanUtils.isForceJniScannerEnabled(session)
+                && Boolean.parseBoolean(session.getSessionProperties().get(ENABLE_PAIMON_RUST_READER));
     }
 
     boolean canPlanVectorSearch() {
@@ -130,11 +124,11 @@ final class PaimonRustReaderSelector {
             return false;
         }
         if (splitHasOrcFile(split) && (projectedVariant || table.schema().fields().stream()
-                .anyMatch(field -> containsTimestampLtz(field.type())))) {
+                .anyMatch(field -> PaimonScanUtils.containsTimestampLtz(field.type())))) {
             return false;
         }
         if (!split.isStreaming() && partialUpdateOrAggregateWithDeletionVectors && !deletionVectorsMergeOnRead
-                && !isFullyMaterializedPkDvSplit(split)) {
+                && !PaimonRustReaderCapabilities.isFullyMaterializedPkDvSplit(split)) {
             return false;
         }
         return capabilities.canRead(split);
@@ -190,30 +184,6 @@ final class PaimonRustReaderSelector {
         return split.dataFiles().stream().anyMatch(file -> file.externalPath().isPresent());
     }
 
-    static boolean containsTimestampLtz(DataType type) {
-        if (type == null) {
-            return false;
-        }
-        if (type.getTypeRoot() == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
-            return true;
-        }
-        if (type instanceof ArrayType) {
-            return containsTimestampLtz(((ArrayType) type).getElementType());
-        }
-        if (type instanceof MapType) {
-            MapType map = (MapType) type;
-            return containsTimestampLtz(map.getKeyType()) || containsTimestampLtz(map.getValueType());
-        }
-        if (type instanceof MultisetType) {
-            return containsTimestampLtz(((MultisetType) type).getElementType());
-        }
-        if (type instanceof RowType) {
-            return ((RowType) type).getFields().stream()
-                    .anyMatch(field -> containsTimestampLtz(field.type()));
-        }
-        return false;
-    }
-
     static boolean isRustVerifiedHdfsBackend(Map<String, String> properties) {
         if (properties == null) {
             return true;
@@ -245,19 +215,6 @@ final class PaimonRustReaderSelector {
             }
             if ((key.startsWith("dfs.") || key.startsWith("hadoop.") || key.startsWith("fs."))
                     && !VERIFIED_HDFS_OPTION_KEYS.contains(key)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    static boolean isFullyMaterializedPkDvSplit(DataSplit split) {
-        if (!split.rawConvertible()) {
-            return false;
-        }
-        for (DataFileMeta file : split.dataFiles()) {
-            Optional<Long> deleteRowCount = file.deleteRowCount();
-            if (file.level() == 0 || !deleteRowCount.isPresent() || deleteRowCount.get() != 0L) {
                 return false;
             }
         }
