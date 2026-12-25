@@ -461,8 +461,8 @@ protected:
         }
     }
 
-    // A split can clone a shared predicate while another scanner calls open(THREAD_LOCAL).
-    // Copy only stable node metadata, never the lifecycle flags written by open().
+    // Keep the complete type, including nested fields. deep_clone() supplies the children,
+    // and prepare() and open() initialize the new node's execution state.
     struct CloneNodeTag {};
     VExpr(CloneNodeTag, const VExpr& source)
             : _node_type(source._node_type),

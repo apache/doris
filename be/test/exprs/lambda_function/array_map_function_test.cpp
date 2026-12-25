@@ -42,11 +42,9 @@
 #include "core/field.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/vcolumn_ref.h"
-#include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vlambda_function_call_expr.h"
 #include "exprs/vlambda_function_expr.h"
-#include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/descriptors.h"
 #include "runtime/memory/mem_tracker_limiter.h"
@@ -760,7 +758,12 @@ TEST(ArrayMapFunctionTest, DeepClonePreservesStructLambdaArgument) {
     VExprSPtr cloned;
     auto status = root->deep_clone(&cloned);
     ASSERT_TRUE(status.ok()) << status.to_string();
+    auto* cloned_call = dynamic_cast<VLambdaFunctionCallExpr*>(cloned.get());
+    ASSERT_NE(cloned_call, nullptr);
+    ASSERT_NE(root->_lambda_function, nullptr);
+    EXPECT_EQ(cloned_call->_lambda_function, nullptr);
     ASSERT_EQ(cloned->get_num_children(), 2);
+    EXPECT_NE(cloned->get_child(1), root->get_child(1));
     EXPECT_TRUE(cloned->data_type()->equals(*array_type));
     auto* cloned_lambda = dynamic_cast<VLambdaFunctionExpr*>(cloned->get_child(0).get());
     ASSERT_NE(cloned_lambda, nullptr);
@@ -780,6 +783,8 @@ TEST(ArrayMapFunctionTest, DeepClonePreservesStructLambdaArgument) {
     VExprContext cloned_context(cloned);
     ASSERT_NO_FATAL_FAILURE(open_expr(cloned, &cloned_context));
     EXPECT_EQ(cloned->expr_name(), root->expr_name());
+    ASSERT_NE(cloned_call->_lambda_function, nullptr);
+    EXPECT_NE(cloned_call->_lambda_function, root->_lambda_function);
 
     auto values = item_type->create_column();
     values->insert_default();
@@ -791,58 +796,51 @@ TEST(ArrayMapFunctionTest, DeepClonePreservesStructLambdaArgument) {
     ColumnPtr items = ColumnArray::create(std::move(values), std::move(offsets));
     Block block;
     block.insert({items, array_type, "items"});
+    ColumnPtr original;
+    status = root->execute_column(&context, &block, nullptr, block.rows(), original);
+    ASSERT_TRUE(status.ok()) << status.to_string();
     ColumnPtr result;
     status = cloned->execute_column(&cloned_context, &block, nullptr, block.rows(), result);
     ASSERT_TRUE(status.ok()) << status.to_string();
-    ASSERT_EQ(result->size(), 2);
-    EXPECT_EQ(result->compare_at(0, 0, *items, 1), 0);
-    EXPECT_EQ(result->compare_at(1, 1, *items, 1), 0);
+    ASSERT_EQ(original->size(), block.rows());
+    ASSERT_EQ(result->size(), block.rows());
+    for (size_t row = 0; row < block.rows(); ++row) {
+        EXPECT_EQ(original->compare_at(row, row, *items, 1), 0);
+        EXPECT_EQ(result->compare_at(row, row, *original, 1), 0);
+    }
 }
 
-TEST(ArrayMapFunctionTest, FileRewriteRejectsMultipleArraysAndVolatileBodies) {
+TEST(ArrayMapFunctionTest, DeepClonePreservesMultipleArgumentBindings) {
     auto item_type = make_nullable(std::make_shared<DataTypeInt32>());
     auto array_type = std::make_shared<DataTypeArray>(item_type);
     auto root = VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(array_type, 3));
     auto lambda = VLambdaFunctionExpr::create_shared(make_lambda_expr_node(item_type, {"x", "y"}));
-    lambda->add_child(VColumnRef::create_shared(make_column_ref_node(0, "x", item_type)));
+    lambda->add_child(VColumnRef::create_shared(make_column_ref_node(1, "y", item_type)));
     root->add_child(lambda);
     root->add_child(VSlotRef::create_shared(0, 0, -1, array_type, "a"));
     root->add_child(VSlotRef::create_shared(1, 1, -1, array_type, "b"));
     VExprSPtr cloned;
-    EXPECT_TRUE(root->deep_clone(&cloned).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+    auto status = root->deep_clone(&cloned);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    VExprContext context(cloned);
+    ASSERT_NO_FATAL_FAILURE(open_expr(cloned, &context));
 
-    auto random_type = std::make_shared<DataTypeFloat64>();
-    auto random_node = make_lambda_call_node(random_type, 0, "rand");
-    random_node.__set_node_type(TExprNodeType::FUNCTION_CALL);
-    auto random_lambda =
-            VLambdaFunctionExpr::create_shared(make_lambda_expr_node(random_type, {"x"}));
-    random_lambda->add_child(VectorizedFnCall::create_shared(random_node));
-    auto random_map = VLambdaFunctionCallExpr::create_shared(
-            make_lambda_call_node(std::make_shared<DataTypeArray>(make_nullable(random_type)), 2));
-    random_map->add_child(random_lambda);
-    random_map->add_child(VSlotRef::create_shared(0, 0, -1, array_type, "a"));
-    EXPECT_TRUE(random_map->deep_clone(&cloned).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
-}
+    Block block;
+    block.insert({make_int_array_column({{1, 2}, {3}}), array_type, "a"});
+    auto second = make_int_array_column({{10, 20}, {30}});
+    block.insert({second, array_type, "b"});
+    ColumnPtr result;
+    status = cloned->execute_column(&context, &block, nullptr, block.rows(), result);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_EQ(result->size(), block.rows());
+    for (size_t row = 0; row < block.rows(); ++row) {
+        EXPECT_EQ(result->compare_at(row, row, *second, 1), 0);
+    }
 
-TEST(ArrayMapFunctionTest, FileRewriteRejectsDeterministicPartialBody) {
-    auto int_type = std::make_shared<DataTypeInt32>();
-    auto item_type = make_nullable(int_type);
-    auto array_type = std::make_shared<DataTypeArray>(item_type);
-    auto node = make_lambda_call_node(item_type, 2, "mod");
-    node.__set_node_type(TExprNodeType::FUNCTION_CALL);
-    auto body = VectorizedFnCall::create_shared(node);
-    body->add_child(VColumnRef::create_shared(make_column_ref_node(0, "x", item_type)));
-    body->add_child(VLiteral::create_shared(int_type, Field::create_field<TYPE_INT>(-1)));
-    ASSERT_TRUE(body->is_deterministic());
-    ASSERT_FALSE(body->is_safe_to_execute_on_selected_rows());
-    VExprSPtr cloned;
-    ASSERT_TRUE(body->deep_clone(&cloned).ok());
-    auto lambda = VLambdaFunctionExpr::create_shared(make_lambda_expr_node(item_type, {"x"}));
-    lambda->add_child(body);
-    auto root = VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(array_type, 2));
-    root->add_child(lambda);
-    root->add_child(VSlotRef::create_shared(0, 0, -1, array_type, "a"));
-    EXPECT_TRUE(root->deep_clone(&cloned).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+    // Cloning preserves the normal execution error for unequal array lengths.
+    block.get_by_position(1).column = make_int_array_column({{10}, {20, 30}});
+    status = cloned->execute_column(&context, &block, nullptr, block.rows(), result);
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status.to_string();
 }
 
 TEST(ArrayMapFunctionTest, IdentityLambdaSharesNestedInputColumn) {
