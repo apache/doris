@@ -32,6 +32,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -549,6 +550,60 @@ public class PaimonRustReaderCompatibilityTest {
         commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 11))));
         commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 33, 2, 22))));
         assertRead(map, true, row -> row.getMap(1).size(), Collections.singletonList(2));
+    }
+
+    @Test
+    public void mergedValueFiltersAfterSchemaChange() throws Exception {
+        for (String format : Arrays.asList("parquet", "orc", "avro")) {
+            for (String engine : Arrays.asList("deduplicate", "aggregation", "partial-update")) {
+                checkMergedValueFilter(format, engine, false);
+                if (!"avro".equals(format) && !"deduplicate".equals(engine)) {
+                    checkMergedValueFilter(format, engine, true);
+                }
+            }
+        }
+    }
+
+    private void checkMergedValueFilter(String format, String engine, boolean mergeOnRead) throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("file.format", format);
+        options.put("merge-engine", engine);
+        options.put("read.batch-size", "1");
+        if (mergeOnRead) {
+            options.put("deletion-vectors.enabled", "true");
+            options.put("deletion-vectors.merge-on-read", "true");
+        }
+        boolean sum = "aggregation".equals(engine);
+        if (sum) {
+            options.put("fields.v.aggregate-function", "sum");
+        }
+        FileStoreTable table = table(DataTypes.INT(), options);
+        commit(table, GenericRow.of(1, 10), GenericRow.of(2, 20), GenericRow.of(3, null));
+        table.schemaManager().commitChanges(Arrays.asList(SchemaChange.updateColumnType("v", DataTypes.BIGINT()),
+                SchemaChange.addColumn("flag", DataTypes.INT())));
+        table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(table, GenericRow.of(1, 3L, 5), GenericRow.of(2, null, 6), GenericRow.of(4, 4294967297L, null));
+
+        long updated = sum ? 13L : 3L;
+        Long retained = "deduplicate".equals(engine) ? null : 20L;
+        assertRead(table, true, row -> row.isNullAt(1) ? null : row.getLong(1),
+                Arrays.asList(updated, retained, null, 4294967297L));
+        // No input row holds the sum. Filtering either input before the merge would lose the match.
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        ReadBuilder read = table.newReadBuilder().withFilter(predicates.equal(1, updated));
+        List<Integer> ids = new ArrayList<>();
+        for (Split split : read.newScan().plan().splits()) {
+            Assertions.assertEquals(2, ((DataSplit) split).dataFiles().size(), options.toString());
+            try (RecordReader<InternalRow> reader = read.newRead().createReader(split)) {
+                reader.forEachRemaining(row -> {
+                    if (!row.isNullAt(1) && row.getLong(1) == updated) {
+                        Assertions.assertEquals(5, row.getInt(2));
+                        ids.add(row.getInt(0));
+                    }
+                });
+            }
+        }
+        Assertions.assertEquals(Collections.singletonList(1), ids, options.toString());
     }
 
     @Test

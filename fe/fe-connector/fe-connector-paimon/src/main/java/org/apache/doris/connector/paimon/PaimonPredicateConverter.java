@@ -266,8 +266,12 @@ public class PaimonPredicateConverter {
         if (idx < 0) {
             return null;
         }
-        String pattern = ((ConnectorLiteral) patternExpr).getValue().toString();
-        String prefix = literalPrefixOrNull(pattern);
+        // A NULL pattern has no literal prefix. Leave its three-valued result to Doris.
+        Object pattern = ((ConnectorLiteral) patternExpr).getValue();
+        if (!(pattern instanceof String)) {
+            return null;
+        }
+        String prefix = literalPrefixOrNull((String) pattern);
         if (prefix == null) {
             return null;
         }
@@ -333,6 +337,20 @@ public class PaimonPredicateConverter {
         return body;
     }
 
+    private static Long exactInteger(Object value) {
+        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+            return ((Number) value).longValue();
+        }
+        if (value instanceof BigDecimal) {
+            try {
+                return ((BigDecimal) value).longValueExact();
+            } catch (ArithmeticException e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     /**
      * Convert a ConnectorLiteral's value to the appropriate Paimon-typed object.
      */
@@ -346,13 +364,25 @@ public class PaimonPredicateConverter {
             case BOOLEAN:
                 return value instanceof Boolean ? value : null;
             case TINYINT:
-                return value instanceof Number ? ((Number) value).byteValue() : null;
             case SMALLINT:
-                return value instanceof Number ? ((Number) value).shortValue() : null;
             case INTEGER:
-                return value instanceof Number ? ((Number) value).intValue() : null;
             case BIGINT:
-                return value instanceof Number ? ((Number) value).longValue() : null;
+                // A wrapped or truncated bound can prune matching files (e.g. tiny < 128
+                // would become tiny < -128). The residual cannot recover those files.
+                Long integer = exactInteger(value);
+                if (integer == null) {
+                    return null;
+                }
+                if (root == DataTypeRoot.TINYINT) {
+                    return integer.byteValue() == integer.longValue() ? integer.byteValue() : null;
+                }
+                if (root == DataTypeRoot.SMALLINT) {
+                    return integer.shortValue() == integer.longValue() ? integer.shortValue() : null;
+                }
+                if (root == DataTypeRoot.INTEGER) {
+                    return integer.intValue() == integer.longValue() ? integer.intValue() : null;
+                }
+                return integer;
             case FLOAT:
                 return null;
             case DOUBLE:

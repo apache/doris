@@ -40,6 +40,7 @@ import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
@@ -68,6 +69,48 @@ public class PaimonPredicateConverterTest {
                 new ConnectorColumnRef(colName, ANY),
                 new ConnectorLiteral(ANY, literalValue));
         return converter.convert(cmp);
+    }
+
+    @Test
+    public void integerPredicatesMustPreserveLiteralValues() {
+        RowType type = RowType.builder().field("tiny", DataTypes.TINYINT()).field("small", DataTypes.SMALLINT())
+                .field("i", DataTypes.INT()).field("big", DataTypes.BIGINT()).field("pt", DataTypes.INT()).build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(type);
+        ConnectorComparison partition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("pt", ANY), ConnectorLiteral.ofInt(7));
+        for (int i = 0; i < 4; i++) {
+            int bits = 8 << i;
+            String name = type.getFieldNames().get(i);
+            ConnectorColumnRef col = new ConnectorColumnRef(name, ANY);
+            BigDecimal limit = BigDecimal.valueOf(2).pow(bits - 1);
+            for (BigDecimal value : Arrays.asList(limit, limit.negate().subtract(BigDecimal.ONE),
+                    new BigDecimal("-1.5"), new BigDecimal("1.5"))) {
+                ConnectorLiteral literal = ConnectorLiteral.ofDecimal(value, value.precision(), value.scale());
+                for (ConnectorComparison.Operator op : ConnectorComparison.Operator.values()) {
+                    ConnectorComparison cmp = new ConnectorComparison(op, col, literal);
+                    Assertions.assertTrue(converter.convert(cmp).isEmpty(), name + " " + op + " " + value);
+                    Assertions.assertEquals(converter.convert(partition),
+                            converter.convert(new ConnectorAnd(Arrays.asList(partition, cmp))));
+                    Assertions.assertTrue(converter.convert(new ConnectorOr(Arrays.asList(partition, cmp))).isEmpty());
+                }
+                for (boolean negated : new boolean[] {true, false}) {
+                    Assertions.assertTrue(converter.convert(new ConnectorIn(col,
+                            Arrays.asList(ConnectorLiteral.ofInt(0), literal), negated)).isEmpty());
+                }
+            }
+            for (long bound : new long[] {limit.negate().longValueExact(),
+                    limit.subtract(BigDecimal.ONE).longValueExact()}) {
+                Assertions.assertEquals(1, convertEq(type, name, bound).size());
+            }
+        }
+        Assertions.assertTrue(convertEq(type, "tiny", 128L).isEmpty());
+        Assertions.assertTrue(convertEq(type, "i", Long.MIN_VALUE).isEmpty());
+        Assertions.assertTrue(convertEq(type, "big", Double.NaN).isEmpty());
+    }
+
+    @Test
+    public void nullLikePatternStaysResidual() {
+        Assertions.assertTrue(convertLike(null).isEmpty());
     }
 
     @Test

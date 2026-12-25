@@ -61,7 +61,9 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.deletionvectors.Bitmap64DeletionVector;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
+import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
@@ -1747,12 +1749,15 @@ public class PaimonScanPlanProviderTest {
 
     /** Deletes the first row of the first data file the way a Spark DELETE persists its deletion vectors. */
     private static String deleteFirstRow(Table table) throws Exception {
+        return deleteFirstRow(table, new BitmapDeletionVector());
+    }
+
+    private static String deleteFirstRow(Table table, DeletionVector deletionVector) throws Exception {
         DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
         // PaimonSparkWriter.persistDeletionVectors writes the index files under the table's current options.
         BaseAppendDeleteFileMaintainer maintainer = BaseAppendDeleteFileMaintainer.forUnawareAppend(
                 ((FileStoreTable) table).store().newIndexFileHandler(), table.latestSnapshot().get(),
                 split.partition());
-        BitmapDeletionVector deletionVector = new BitmapDeletionVector();
         deletionVector.delete(0);
         maintainer.notifyNewDeletionVector(split.dataFiles().get(0).fileName(), deletionVector);
         List<IndexFileMeta> indexFiles = new ArrayList<>();
@@ -1763,6 +1768,83 @@ public class PaimonScanPlanProviderTest {
                     CompactIncrement.emptyIncrement())));
         }
         return indexFiles.get(0).fileName();
+    }
+
+    @Test
+    public void evolvedDeletionVectorsRetainBoundaryMatches(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            for (String format : Arrays.asList("parquet", "orc")) {
+                for (boolean bitmap64 : new boolean[] {true, false}) {
+                    Identifier id = Identifier.create("db", "dv_" + format + "_" + bitmap64);
+                    catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                            .column("v", DataTypes.TINYINT()).column("pt", DataTypes.INT()).partitionKeys("pt")
+                            .option("file.format", format).option("bucket", "-1").option("write-only", "true")
+                            .option("deletion-vectors.enabled", "true")
+                            .option("deletion-vectors.bitmap64", String.valueOf(bitmap64)).build(), false);
+                    Table original = catalog.getTable(id);
+                    BatchWriteBuilder writer = original.newBatchWriteBuilder();
+                    try (BatchTableWrite write = writer.newWrite(); BatchTableCommit commit = writer.newCommit()) {
+                        write.write(GenericRow.of(1, (byte) 127, 7));
+                        write.write(GenericRow.of(2, (byte) 127, 7));
+                        write.write(GenericRow.of(3, null, 7));
+                        commit.commit(write.prepareCommit());
+                    }
+                    deleteFirstRow(original, bitmap64 ? new Bitmap64DeletionVector() : new BitmapDeletionVector());
+                    catalog.alterTable(id, Collections.singletonList(SchemaChange.addColumn("extra", DataTypes.INT())),
+                            false);
+                    Table table = catalog.getTable(id);
+                    ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.LT,
+                            new ConnectorColumnRef("v", ConnectorType.of("TINYINT")), ConnectorLiteral.ofLong(128));
+                    assertEvolvedDeletionVectorPlan(table, id, filter);
+                    // Both 127s pass the residual. The physical deletion must remove just the first one.
+                    List<Integer> matches = new ArrayList<>();
+                    var read = table.newReadBuilder().withFilter(
+                            new PaimonPredicateConverter(table.rowType()).convert(filter));
+                    for (Split split : read.newScan().plan().splits()) {
+                        try (RecordReader<InternalRow> reader = read.newRead().createReader(split)) {
+                            reader.forEachRemaining(row -> {
+                                Assertions.assertTrue(row.isNullAt(3));
+                                if (!row.isNullAt(1)) {
+                                    matches.add(row.getInt(0));
+                                }
+                            });
+                        }
+                    }
+                    Assertions.assertEquals(Collections.singletonList(2), matches, id.toString());
+                }
+            }
+        }
+    }
+
+    private void assertEvolvedDeletionVectorPlan(Table table, Identifier id, ConnectorExpression filter) {
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = table;
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+        PaimonTableHandle handle = new PaimonTableHandle(
+                "db", id.getObjectName(), Collections.emptyList(), Collections.emptyList());
+        handle.setPaimonTable(table);
+        List<ConnectorColumnHandle> columns = Arrays.asList(
+                new PaimonColumnHandle("id", 0), new PaimonColumnHandle("extra", 3));
+        for (boolean force : new boolean[] {false, true}) {
+            for (boolean rust : new boolean[] {false, true}) {
+                ConnectorSession session = sessionWithProps(Map.of("enable_paimon_rust_reader", String.valueOf(rust),
+                        "force_jni_scanner", String.valueOf(force)));
+                List<ConnectorScanRange> ranges = provider.planScan(session,
+                        ConnectorScanRequest.builder(handle, columns).filter(Optional.of(filter))
+                                .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                                .build());
+                Assertions.assertEquals(1, ranges.size(), id.toString());
+                Map<String, String> properties = ranges.get(0).getProperties();
+                String expected = force ? "PAIMON_JNI" : (rust ? "PAIMON_RUST" : "PAIMON_NATIVE");
+                Assertions.assertEquals(expected, properties.getOrDefault("paimon.reader_type", "PAIMON_NATIVE"));
+                if (ranges.get(0).isNativeReadRange()) {
+                    Assertions.assertNotNull(properties.get("paimon.deletion_file.path"));
+                }
+            }
+        }
     }
 
     @Test

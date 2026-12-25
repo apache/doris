@@ -68,3 +68,18 @@ Suite.metaClass.checkPaimonReaders = { Closure cases ->
         saved.each { name, value -> suite.sql "set ${name}=${value}" }
     }
 }
+
+// HDFS and OSS expose the same compacted fixtures. Keep the oracle independent of the reader.
+Suite.metaClass.checkPaimonDeletionVectorFixtures = { ->
+    Suite suite = delegate as Suite
+    suite.checkPaimonReaders { check ->
+        for (String fmt : ["parquet", "orc"]) {
+            String table = "deletion_vector_${fmt}"
+            check("select id from ${table} where id>2 order by id", [[3],[4]])
+            check("select count(*) from ${table}", [[3]])
+            check("select count(*),sum(id) from ${table} where id in (3,4)", [[2,7]])
+            check("select id from ${table} where id>2 order by id limit 1 offset 1", [[4]])
+            check("select count(*) from ${table} where id<=2", [[1]])
+        }
+    }
+}

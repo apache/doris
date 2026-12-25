@@ -231,6 +231,80 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             check("select id from nested_history where ts='1970-01-01 00:00:00.000001'", [[3]])
             check("select id from nested_history where ts='2000-02-29 12:34:56.123456'", [[4]])
         }
+        // Reuse the same key in a second partition. Only pt=1 has overlapping versions.
+        // A value filter pushed below the merge can lose a sum or resurrect a stale value.
+        def histories = [:]
+        def deletions = [:]
+        formats.each { fmt ->
+            ["deduplicate", "partial-update", "aggregation"].each { engine ->
+                String name = "hist_${fmt}_${engine.replace('-', '_')}"
+                String table = "paimon.${database}.${name}"
+                String sum = engine == "aggregation" ? ", 'fields.v.aggregate-function'='sum'" : ""
+                spark_paimon_multi """
+                    CREATE TABLE ${table} (id INT, v INT, pt INT) USING paimon PARTITIONED BY (pt)
+                        TBLPROPERTIES ('primary-key'='pt,id', 'bucket'='1', 'write-only'='true',
+                            'file.format'='${fmt}', 'merge-engine'='${engine}', 'deletion-vectors.enabled'='false' ${sum});
+                    INSERT INTO ${table} (id,v,pt) VALUES (1,10,1),(2,20,1),(3,NULL,1),(1,90,2);
+                    ALTER TABLE ${table} ALTER COLUMN v TYPE BIGINT;
+                    ALTER TABLE ${table} ADD COLUMN flag INT;
+                    INSERT INTO ${table} (id,v,pt,flag) VALUES (1,3,1,5),(2,NULL,1,6),(4,4294967297,1,NULL);
+                """
+                histories[name] = engine
+            }
+        }
+        ["parquet", "orc"].each { fmt ->
+            for (boolean bitmap64 : [false, true]) {
+                String name = "dv_${fmt}_${bitmap64}"
+                String table = "paimon.${database}.${name}"
+                spark_paimon_multi """
+                    CREATE TABLE ${table} (id INT, v INT, pt INT) USING paimon PARTITIONED BY (pt)
+                        TBLPROPERTIES ('bucket'='-1', 'write-only'='true', 'file.format'='${fmt}',
+                            'deletion-vectors.enabled'='true', 'deletion-vectors.bitmap64'='${bitmap64}');
+                    INSERT INTO ${table} (id,v,pt) VALUES (1,10,1),(2,20,1),(3,NULL,1),(1,90,2);
+                    DELETE FROM ${table} WHERE id=2 AND pt=1;
+                    ALTER TABLE ${table} ALTER COLUMN v TYPE BIGINT;
+                    ALTER TABLE ${table} ADD COLUMN flag INT;
+                    INSERT INTO ${table} (id,v,pt,flag) VALUES (4,4294967297,1,5);
+                """
+                // Require a physical vector, since a rewrite would produce the same logical rows.
+                assertFalse(sql("""select row_count from `${name}\$table_indexes`
+                        where index_type='DELETION_VECTORS' and row_count>0""").isEmpty(), name)
+                deletions[name] = fmt
+            }
+        }
+        checkPaimonReaders { check ->
+            histories.each { table, engine ->
+                def updated = engine == "aggregation" ? 13 : 3
+                def retained = engine == "deduplicate" ? null : 20
+                check("select id,v,flag from ${table} where pt=1 order by id",
+                        [[1,updated,5],[2,retained,6],[3,null,null],[4,4294967297L,null]], ["jni"], ["rust"])
+                check("select pt,v from ${table} where id=1 order by pt", [[1,updated],[2,90]])
+                check("select id from ${table} where pt=1 and v=${updated} and flag=5", [[1]])
+                check("select id from ${table} where pt=1 and v=10", [])
+                check("select id from ${table} where pt=1 and v <=> null order by id",
+                        retained == null ? [[2],[3]] : [[3]])
+                check("select id from ${table} where pt=1 and (flag is null or v=20) order by id",
+                        retained == null ? [[3],[4]] : [[2],[3],[4]])
+                check("select id from ${table} where v>4294967296", [[4]])
+                // These BIGINT bounds would wrap to 5 if tagged as the INT filter column.
+                check("select id from ${table} where pt=1 and flag not in (4294967301,6)", [[1]])
+                check("select id from ${table} where pt=1 and 4294967301>flag order by id", [[1],[2]])
+                check("select id,v from ${table} for version as of 1 where pt=1 order by id",
+                        [[1,10],[2,20],[3,null]])
+                check("select count(*),count(v),sum(id) from ${table} where pt=1",
+                        [[4,retained == null ? 2 : 3,10]])
+            }
+            deletions.each { table, fmt ->
+                check("select id,v,flag from ${table} where pt=1 order by id",
+                        [[1,10,null],[3,null,null],[4,4294967297L,5]], [fmt], ["rust"])
+                check("select id from ${table} where pt=1 and v in (20,4294967297)", [[4]])
+                check("select id from ${table} where pt=1 and flag is null order by id", [[1],[3]])
+                check("select id from ${table} where pt=1 and (v=20 or v is null)", [[3]])
+                check("select id from ${table} for version as of 1 where v=20", [[2]])
+                check("select pt,count(*),count(v),sum(id) from ${table} group by pt order by pt",
+                        [[1,3,2,8],[2,1,1,1]])
+            }
+        }
     } finally {
         sql "set time_zone='${originalZone}'"
         sql "SWITCH internal"
