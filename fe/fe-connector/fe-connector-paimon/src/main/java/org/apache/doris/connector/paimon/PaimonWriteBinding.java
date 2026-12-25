@@ -60,7 +60,7 @@ final class PaimonWriteBinding {
      */
     static final String DORIS_WRITE_CHAR_PADDING = "doris.write.char-padding";
 
-    private static final int MAX_GENERATED_LEVEL_CODECS = 4096;
+    private static final int MAX_JAVA_COMPACTION_LEVELS = 4096;
 
     private final String tableName;
     private final String databaseName;
@@ -327,6 +327,13 @@ final class PaimonWriteBinding {
         String format = core.formatType();
         // Append writers have no merge-tree levels or separate changelog files.
         boolean append = backendTable.primaryKeys().isEmpty();
+        // Paimon allocates one SortedRun per level per bucket before writing the first
+        // row. Bound the effective count, including defaults derived from the run trigger.
+        int levelCount = append || core.writeOnly() ? 1 : core.numLevels();
+        if (levelCount > MAX_JAVA_COMPACTION_LEVELS) {
+            throw new DorisConnectorException("Paimon Java compaction requires num-levels <= "
+                    + MAX_JAVA_COMPACTION_LEVELS + ", actual " + levelCount);
+        }
         Map<Integer, String> codecs = append ? Collections.emptyMap() : core.fileCompressionPerLevel();
         boolean separateCodecs = !append && (!codecs.isEmpty() || options.containsKey("changelog-file.compression"));
         String generic = options.get("file.compression");
@@ -353,14 +360,16 @@ final class PaimonWriteBinding {
         Set<Integer> levels = new HashSet<>(formats.keySet());
         levels.addAll(codecs.keySet());
         levels.add(0);
-        int maxLevel = core.writeOnly() ? 0 : core.numLevels() - 1;
+        int maxLevel = levelCount - 1;
         levels.add(maxLevel);
-        addImplicitCodecLevels(levels, maxLevel, options, core);
+        if (!core.writeOnly()) {
+            addImplicitCodecLevels(levels, options, core);
+        }
         Map<String, String> translated = new HashMap<>();
         codecs.forEach((level, codec) -> translated.put(level.toString(), codec));
         boolean changed = false;
         for (int level : levels) {
-            if (level < 0 || level > maxLevel) {
+            if (level < 0 || (level > 0 && core.writeOnly())) {
                 continue;
             }
             String dataFormat = formats.getOrDefault(level, format);
@@ -392,8 +401,7 @@ final class PaimonWriteBinding {
                 : options;
     }
 
-    private static void addImplicitCodecLevels(Set<Integer> levels, int maxLevel, Map<String, String> options,
-            CoreOptions core) {
+    private static void addImplicitCodecLevels(Set<Integer> levels, Map<String, String> options, CoreOptions core) {
         // Compaction can target any intermediate level. Only expand the sparse map
         // when an inherited codec actually needs a distinct Java spelling there.
         String inherited = options.get("file.compression");
@@ -404,14 +412,10 @@ final class PaimonWriteBinding {
             intermediate = javaCodec(options, logOverride, intermediate);
         }
         if (!Objects.equals(inherited, intermediate)) {
-            // num-levels can be Integer.MAX_VALUE. Bound generated metadata on the FE.
-            int configured = levels.size();
-            for (int level = 1; level < maxLevel; level++) {
+            // Reducing num-levels keeps higher runs from earlier snapshots. Their
+            // adjacent levels remain compaction targets even above today's maximum.
+            for (int level = 1; level < MAX_JAVA_COMPACTION_LEVELS; level++) {
                 levels.add(level);
-                if (levels.size() - configured > MAX_GENERATED_LEVEL_CODECS) {
-                    throw new DorisConnectorException("Too many inherited Paimon compression aliases. "
-                            + "Use file.compression=" + intermediate + " for Java compaction");
-                }
             }
         }
     }

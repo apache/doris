@@ -213,57 +213,93 @@ public class PaimonBackendBoundTableTest {
     }
 
     @Test
-    public void javaWriterBoundsGeneratedLevelCodecs(@TempDir Path warehouse) {
+    public void javaWriterBoundsCompactionLevelsBeforeOpeningBuckets(@TempDir Path warehouse) {
+        for (Map<String, String> override : List.of(
+                Map.of("num-levels", "2147483647"),
+                Map.of("num-sorted-run.compaction-trigger", "2147483647"),
+                Map.of("num-levels", "4097", "file.compression", "GZ", "file.suffix.include.compression", "true"),
+                Map.of("num-levels", "4096"),
+                Map.of("num-levels", "2147483647", "write-only", "true"))) {
+            Map<String, String> options = new HashMap<>(Map.of("bucket", "1", "write-only", "false"));
+            options.putAll(override);
+            PaimonWriteBinding binding = primaryKeyBinding(warehouse, options);
+            // Descriptor construction alone must reject excessive compaction fan-out.
+            if ("4096".equals(options.get("num-levels")) || "true".equals(options.get("write-only"))) {
+                Assertions.assertNotNull(binding.getTableDescriptor(Map.of(), false));
+            } else {
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> binding.getTableDescriptor(Map.of(), false), override.toString());
+                Assertions.assertTrue(error.getMessage().contains("num-levels"));
+            }
+            Assertions.assertNotNull(binding.getTableDescriptor(Map.of(), true));
+        }
+    }
+
+    private static PaimonWriteBinding primaryKeyBinding(Path warehouse, Map<String, String> options) {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
+                        List.of(new DataField(0, "id", DataTypes.INT().notNull())),
+                        0, List.of(), List.of("id"), options, null));
+        return PaimonWriteBinding.create(dataHandle(), table, Map.of(),
+                writeHandle(false, Map.of(), Collections.emptySet()), false);
+    }
+
+    @Test
+    public void javaWriterPreservesExplicitCodecsWithUppercaseSuffix(@TempDir Path warehouse) {
         for (Map<String, String> override : List.of(Map.of("file.compression.per.level.2", "zstd"),
-                Map.of("num-levels", "2147483647"), Map.of("parquet.compression", "snappy"),
-                Map.of("num-levels", "2147483647", "file.compression.per.level.2", "zstd"))) {
+                Map.of("parquet.compression", "snappy"))) {
             Map<String, String> options = new HashMap<>(Map.of("bucket", "1", "write-only", "false",
                     "num-levels", "3", "file.format", "parquet", "file.compression", "GZ",
                     "file.suffix.include.compression", "true"));
             options.putAll(override);
-            FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
-                    new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
-                            List.of(new DataField(0, "id", DataTypes.INT().notNull())),
-                            0, List.of(), List.of("id"), options, null));
-            PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
-                    writeHandle(false, Map.of(), Collections.emptySet()), false);
-            if (override.containsKey("num-levels") && override.containsKey("file.compression.per.level.2")) {
-                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
-                        () -> binding.getTableDescriptor(Map.of(), false));
-                Assertions.assertTrue(error.getMessage().contains("compression aliases"));
-                continue;
-            }
+            PaimonWriteBinding binding = primaryKeyBinding(warehouse, options);
             TableSchema schema = JsonSerdeUtil.fromJson(
                     binding.getTableDescriptor(Map.of(), false).getSchemaJson(), TableSchema.class);
             Assertions.assertEquals("GZ", schema.options().get("file.compression"));
             Map<Integer, String> levels = CoreOptions.fromMap(schema.options()).fileCompressionPerLevel();
             if (override.containsKey("file.compression.per.level.2")) {
-                Assertions.assertEquals(Map.of(0, "gzip", 1, "gzip", 2, "zstd"), levels);
+                Assertions.assertEquals("gzip", levels.get(0));
+                Assertions.assertEquals("gzip", levels.get(1));
+                Assertions.assertEquals("zstd", levels.get(2));
+                Assertions.assertEquals("gzip", levels.get(4095));
+                Assertions.assertEquals(4096, levels.size());
                 Assertions.assertFalse(schema.options().containsKey("parquet.compression"));
             } else {
                 Assertions.assertTrue(levels.isEmpty());
-                Assertions.assertEquals(override.getOrDefault("parquet.compression", "gzip"),
-                        schema.options().get("parquet.compression"));
+                Assertions.assertEquals("snappy", schema.options().get("parquet.compression"));
             }
         }
     }
 
     @Test
     public void javaWriterCompactsToImplicitIntermediateLevel(@TempDir Path warehouse) throws Exception {
-        Map<String, String> options = Map.of("bucket", "1", "write-only", "false", "num-levels", "3",
-                "file.format", "parquet", "file.compression", "gz", "file.suffix.include.compression", "true");
+        checkIntermediateCompaction(warehouse.resolve("unchanged"), false);
+        checkIntermediateCompaction(warehouse.resolve("reduced"), true);
+    }
+
+    private static void checkIntermediateCompaction(Path warehouse, boolean reduceLevels) throws Exception {
+        Map<String, String> options = new HashMap<>(Map.of("bucket", "1", "write-only", "false",
+                "num-levels", reduceLevels ? "4" : "3", "file.format", "parquet", "file.compression",
+                reduceLevels ? "GZ" : "gz", "file.suffix.include.compression", "true"));
+        if (reduceLevels) {
+            options.put("file.compression.per.level.0", "zstd");
+        }
         org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
         LocalFileIO io = LocalFileIO.create();
         new FileSystemSchemaManager(io, location).createTable(new Schema(
                 List.of(new DataField(0, "id", DataTypes.INT().notNull())), List.of(), List.of("id"), options, ""));
-        FileStoreTable table = FileStoreTableFactory.create(io, location);
-        PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
-                writeHandle(false, Map.of(), Collections.emptySet()), false);
-        TableSchema schema = JsonSerdeUtil.fromJson(
-                binding.getTableDescriptor(Map.of(), false).getSchemaJson(), TableSchema.class);
-        FileStoreTable writerTable = FileStoreTableFactory.create(io, location, schema);
-        // A large L2 run keeps compaction of the four overlapping L0 runs at L1.
+        // The four overlapping L0 runs compact just below the existing large run,
+        // even if the table has since reduced its configured level count.
         for (int batch = 0; batch <= 4; batch++) {
+            if (batch == 1 && reduceLevels) {
+                new FileSystemSchemaManager(io, location).commitChanges(SchemaChange.setOption("num-levels", "2"));
+            }
+            FileStoreTable table = FileStoreTableFactory.create(io, location);
+            PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
+                    writeHandle(false, Map.of(), Collections.emptySet()), false);
+            TableSchema schema = JsonSerdeUtil.fromJson(
+                    binding.getTableDescriptor(Map.of(), false).getSchemaJson(), TableSchema.class);
+            FileStoreTable writerTable = FileStoreTableFactory.create(io, location, schema);
             BatchWriteBuilder builder = writerTable.newBatchWriteBuilder();
             try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
                 int rows = batch == 0 ? 20_000 : 2;
@@ -275,9 +311,11 @@ public class PaimonBackendBoundTableTest {
                 }
                 List<CommitMessage> messages = write.prepareCommit();
                 if (batch == 4) {
+                    int level = reduceLevels ? 2 : 1;
+                    String suffix = reduceLevels ? ".GZ.parquet" : ".gz.parquet";
                     Assertions.assertTrue(messages.stream().map(message -> (CommitMessageImpl) message)
                             .flatMap(message -> message.compactIncrement().compactAfter().stream())
-                            .anyMatch(file -> file.level() == 1 && file.fileName().endsWith(".gz.parquet")));
+                            .anyMatch(file -> file.level() == level && file.fileName().endsWith(suffix)));
                 }
                 commit.commit(messages);
             }
