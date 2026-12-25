@@ -36,25 +36,6 @@ import java.util.concurrent.TimeUnit;
 
 class BackendAvroCapabilityTest {
     @Test
-    void paimonNeedsIndependentLiveAvroSupport() {
-        Backend backend = backend();
-        long now = System.currentTimeMillis();
-        BackendHbResponse response = heartbeat(now, true);
-        response.setPaimonAvroReaderSupported(true);
-        backend.handleHbResponse(response, false);
-        Assertions.assertTrue(backend.getConnectorCapabilities().contains("paimon-avro-reader"));
-        Backend restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(backend), Backend.class);
-        Assertions.assertFalse(restored.getConnectorCapabilities().contains("paimon-avro-reader"));
-        backend.handleHbResponse(heartbeat(now + 1, true), false);
-        Assertions.assertTrue(backend.getConnectorCapabilities().contains("native-avro-reader"));
-        Assertions.assertFalse(backend.getConnectorCapabilities().contains("paimon-avro-reader"));
-        response = heartbeat(now + 2, false);
-        response.setPaimonAvroReaderSupported(true);
-        backend.handleHbResponse(response, false);
-        Assertions.assertFalse(backend.getConnectorCapabilities().contains("paimon-avro-reader"));
-    }
-
-    @Test
     void freshCapabilityIsRuntimeStateAndDoesNotSurviveAnImage() {
         Backend backend = backend();
         Assertions.assertFalse(backend.getConnectorCapabilities().contains("native-avro-reader"));

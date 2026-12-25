@@ -214,7 +214,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     // documented option but was NEVER consulted by legacy getSplits, so it stays a no-op here (legacy parity).
     // Default NONE, so normal reads are unaffected.
     private static final String IGNORE_SPLIT_TYPE = "ignore_split_type";
-    static final String AVRO_CAPABILITY = "paimon-avro-reader";
     private static final String IGNORE_SPLIT_TYPE_JNI = "IGNORE_JNI";
     private static final String IGNORE_SPLIT_TYPE_NATIVE = "IGNORE_NATIVE";
     static final String SCAN_REUSE_NAMESPACE = "paimon.scan-reuse";
@@ -578,7 +577,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             return planScanInternal(session, request.getTableHandle(), request.getColumns(),
                     request.getFilter(), request.getLimit(), request.isCountPushdown(),
                     request.isAggregatePushdown(),
-                    request.getBackendCapabilities(),
+                    request.allBackendsSupport(PaimonRustReaderSelector.BACKEND_CAPABILITY),
                     request.getCoarseSplitSize());
         }
         if (paimonHandle.isSystemTable()) {
@@ -587,7 +586,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             return planScanInternal(session, request.getTableHandle(), request.getColumns(),
                     request.getFilter(), request.getLimit(), request.isCountPushdown(),
                     request.isAggregatePushdown(),
-                    request.getBackendCapabilities(),
+                    request.allBackendsSupport(PaimonRustReaderSelector.BACKEND_CAPABILITY),
                     request.getCoarseSplitSize());
         }
         // Resolve the table ONCE at the statement scope so both the scan-planning path (here) and
@@ -597,7 +596,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         Table table = resolveScanTableConsistent(session, paimonHandle);
         long generation = resolvePaimonGeneration(paimonHandle, table);
         // Statement-scoped reuse: within one statement the identical scan (same table, same
-        // branch/options pin, same generation, same projection shape, same backend reader capabilities,
+        // branch/options pin, same generation, same projection shape, same backend Rust eligibility,
         // same filter, same limit, same aggregate pushdown) plans once and every duplicated relation
         // shares the result. Session variables are constant within a statement and deliberately
         // absent from the key. Every scan of a statement is planned within one plan, so the memo is
@@ -610,7 +609,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 key -> Collections.unmodifiableList(planScanInternal(session,
                         request.getTableHandle(), request.getColumns(), request.getFilter(),
                         request.getLimit(), request.isCountPushdown(), request.isAggregatePushdown(),
-                        request.getBackendCapabilities(),
+                        request.allBackendsSupport(PaimonRustReaderSelector.BACKEND_CAPABILITY),
                         request.getCoarseSplitSize(), table)));
     }
 
@@ -971,9 +970,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             long limit,
             boolean countPushdown,
             boolean aggregatePushdown,
-            Set<String> backendCapabilities, long coarseSplitSize) {
+            boolean backendsSupportRust, long coarseSplitSize) {
         return planScanInternal(session, handle, columns, filter, limit, countPushdown,
-                aggregatePushdown, backendCapabilities, coarseSplitSize,
+                aggregatePushdown, backendsSupportRust, coarseSplitSize,
                 resolveScanTable((PaimonTableHandle) handle));
     }
 
@@ -985,9 +984,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             long limit,
             boolean countPushdown,
             boolean aggregatePushdown,
-            Set<String> backendCapabilities,
+            boolean backendsSupportRust,
             long coarseSplitSize, Table table) {
-        boolean backendsSupportRust = backendCapabilities.contains(PaimonRustReaderSelector.BACKEND_CAPABILITY);
+
         PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
         boolean requiresMetadataColumns = requiresMetadataColumns(columns);
         validateMetadataColumnReader(session, paimonHandle, requiresMetadataColumns);
@@ -1246,11 +1245,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     && shouldUseNativeReader(paimonHandle.isForceJni() || needsNanosecondReader,
                     isForceJniScannerEnabled(session), hasVariantProjection, physicalVariantSchemaIds, optRawFiles);
             if (nativeEligible && optRawFiles.get().stream().anyMatch(PaimonScanPlanProvider::isAvro)) {
-                // Raw conversion alone does not guarantee an old primary-key split is free of
-                // merge work. Keep the entire logical split together on unsupported backends.
-                nativeEligible = backendCapabilities.contains(AVRO_CAPABILITY)
-                        // A fallback branch can reuse a schema ID for different column names.
-                        && !usesFallbackRead(table, paimonHandle)
+                // A fallback branch can reuse schema IDs, and raw primary-key files can still need merging.
+                nativeEligible = !usesFallbackRead(table, paimonHandle)
                         && supportsJniPhysicalMetadata(table, dataSplit);
             }
             if (hasBlobProjection && nativeEligible) {
@@ -2428,8 +2424,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
     /**
      * Screens a {@link DataSplit} for JNI overrides and native file-format support.
-     * Avro also requires a capable assignment cohort, a single schema history, and
-     * no remaining merge work. The scan planner checks those conditions per split.
+     * The planner also checks that Avro splits have a single schema history and need no merging.
      *
      * <p>{@code forceJni} is the T19 name-force: {@code binlog} / {@code audit_log} system tables are
      * paimon {@code DataTable}s whose {@code DataSplit.convertToRawFiles()} may succeed, but the native
@@ -3655,7 +3650,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final List<String> columnNames;
         private final List<Boolean> nestedProjections;
         private final boolean rustBackendCapable;
-        private final boolean avroBackendCapable;
         private final Optional<ConnectorExpression> filter;
         private final long limit;
         private final boolean countPushdown;
@@ -3680,7 +3674,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             this.nestedProjections = request.getColumns().stream()
                     .map(PaimonScanReuseKey::hasNestedProjection)
                     .collect(Collectors.toList());
-            this.avroBackendCapable = request.allBackendsSupport(AVRO_CAPABILITY);
             this.rustBackendCapable = request.allBackendsSupport(
                     PaimonRustReaderSelector.BACKEND_CAPABILITY);
             this.filter = request.getFilter();
@@ -3720,7 +3713,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     && countPushdown == that.countPushdown
                     && aggregatePushdown == that.aggregatePushdown
                     && coarseSplitSize == that.coarseSplitSize
-                    && avroBackendCapable == that.avroBackendCapable
                     && rustBackendCapable == that.rustBackendCapable
                     && Objects.equals(databaseName, that.databaseName)
                     && Objects.equals(tableName, that.tableName)
@@ -3735,8 +3727,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         public int hashCode() {
             return Objects.hash(databaseName, tableName, branchName,
                     scanOptions, generation, columnNames, nestedProjections,
-                    rustBackendCapable, avroBackendCapable, filter, limit, countPushdown, aggregatePushdown,
-                    coarseSplitSize);
+                    rustBackendCapable, filter, limit, countPushdown, aggregatePushdown, coarseSplitSize);
         }
 
         @Override

@@ -160,7 +160,6 @@ public class Backend implements Writable {
     private transient volatile long fileEncryptionHeartbeatTimeMs;
     private transient volatile long lanceApproxModeHeartbeatTimeMs;
     private transient volatile long nativeAvroHeartbeatTimeMs;
-    private transient volatile long paimonAvroHeartbeatTimeMs;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -309,10 +308,6 @@ public class Backend implements Writable {
         if (isAlive() && avroHeartbeat >= PROCESS_START_TIME_MS
                 && Math.abs(System.currentTimeMillis() - avroHeartbeat) <= 3_000L * Config.heartbeat_interval_second) {
             capabilities.add("native-avro-reader");
-            // Require both capabilities on the same live heartbeat, including after a downgrade.
-            if (paimonAvroHeartbeatTimeMs == avroHeartbeat) {
-                capabilities.add("paimon-avro-reader");
-            }
         }
         return Collections.unmodifiableSet(capabilities);
     }
@@ -947,7 +942,6 @@ public class Backend implements Writable {
         // while liveness grace still permits scheduling ordinary Parquet/ORC work on this BE.
         nativeAvroHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
                 && hbResponse.isNativeAvroReaderSupported() ? hbResponse.getHbTime() : 0;
-        paimonAvroHeartbeatTimeMs = hbResponse.isPaimonAvroReaderSupported() ? nativeAvroHeartbeatTimeMs : 0;
         isChanged |= previousAvroCapabilityTime != 0 || nativeAvroHeartbeatTimeMs != 0;
         if (hbResponse.getStatus() == HbStatus.OK) {
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.

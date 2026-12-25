@@ -3797,25 +3797,27 @@ public class PaimonScanPlanProviderTest {
                     .column("pt", DataTypes.INT())
                     .partitionKeys("pt")
                     .option("bucket", "-1")
-                    .option("file.format", "parquet")
+                    .option("file.format", "avro")
                     .build(), false);
-            Table parquetTable = catalog.getTable(id);
-            BatchWriteBuilder parquetWriteBuilder = parquetTable.newBatchWriteBuilder();
-            try (BatchTableWrite write = parquetWriteBuilder.newWrite()) {
+            Table avroTable = catalog.getTable(id);
+            BatchWriteBuilder avroWriteBuilder = avroTable.newBatchWriteBuilder();
+            try (BatchTableWrite write = avroWriteBuilder.newWrite()) {
                 write.write(GenericRow.of(1, 1));
                 List<CommitMessage> messages = write.prepareCommit();
-                try (BatchTableCommit commit = parquetWriteBuilder.newCommit()) {
+                try (BatchTableCommit commit = avroWriteBuilder.newCommit()) {
                     commit.commit(messages);
                 }
             }
 
-            catalog.alterTable(id, SchemaChange.setOption("file.format", "avro"), false);
+            catalog.alterTable(id, SchemaChange.setOption("file.format", "csv"), false);
+            // CSV must stay on JNI without depending on native Hadoop compression libraries.
+            catalog.alterTable(id, SchemaChange.setOption("file.compression", "none"), false);
             Table mixedTable = catalog.getTable(id);
-            BatchWriteBuilder avroWriteBuilder = mixedTable.newBatchWriteBuilder();
-            try (BatchTableWrite write = avroWriteBuilder.newWrite()) {
+            BatchWriteBuilder csvWriteBuilder = mixedTable.newBatchWriteBuilder();
+            try (BatchTableWrite write = csvWriteBuilder.newWrite()) {
                 write.write(GenericRow.of(2, 2));
                 List<CommitMessage> messages = write.prepareCommit();
-                try (BatchTableCommit commit = avroWriteBuilder.newCommit()) {
+                try (BatchTableCommit commit = csvWriteBuilder.newCommit()) {
                     commit.commit(messages);
                 }
             }
@@ -3823,9 +3825,9 @@ public class PaimonScanPlanProviderTest {
             List<Split> plannedSplits = mixedTable.newReadBuilder().newScan().plan().splits();
             Assertions.assertEquals(2, plannedSplits.size(),
                     "fixture must plan one split for each file format");
-            Assertions.assertEquals("parquet", firstRawFileFormat(plannedSplits.get(0)),
+            Assertions.assertEquals("avro", firstRawFileFormat(plannedSplits.get(0)),
                     "the native split must be first so an unsafe LIMIT 1 would retain only it");
-            Assertions.assertEquals("avro", firstRawFileFormat(plannedSplits.get(1)),
+            Assertions.assertEquals("csv", firstRawFileFormat(plannedSplits.get(1)),
                     "the later split must require the JNI reader");
 
             RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
@@ -3843,32 +3845,27 @@ public class PaimonScanPlanProviderTest {
 
             Assertions.assertEquals(1, ranges.size(),
                     "ignoring native splits must retain the later JNI split despite LIMIT 1");
-            RecordReader<InternalRow> reader = mixedTable.newReadBuilder()
-                    .newRead()
-                    .createReader(deserializeJniSplits(ranges));
             List<Integer> ids = new ArrayList<>();
-            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+            try (RecordReader<InternalRow> reader = mixedTable.newReadBuilder().newRead()
+                    .createReader(deserializeJniSplits(ranges))) {
+                reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+            }
             Assertions.assertEquals(Collections.singletonList(2), ids,
                     "routing after split planning must not turn a non-empty scan into zero rows");
 
-            // A reused plan must not bypass the assignment cohort's reader capabilities.
             ConnectorSession session = sessionWithProps(
                     Collections.singletonMap("enable_external_scan_task_reuse", "true"),
                     new TestStatementScope());
-            ConnectorScanRequest supported = ConnectorScanRequest.builder(handle, Collections.emptyList())
-                    .backendCapabilities(Collections.singleton(PaimonScanPlanProvider.AVRO_CAPABILITY)).build();
-            List<ConnectorScanRange> nativeRanges = provider.planScan(session, supported);
-            Assertions.assertSame(nativeRanges, provider.planScan(session, supported));
-            Assertions.assertEquals(2, nativeRanges.size());
-            Assertions.assertTrue(nativeRanges.stream().allMatch(ConnectorScanRange::isNativeReadRange));
-            Assertions.assertEquals("avro", ((PaimonScanRange) nativeRanges.get(1)).getFileFormat());
-            List<ConnectorScanRange> mixedRanges = provider.planScan(session,
-                    ConnectorScanRequest.builder(handle, Collections.emptyList())
-                            .backendCapabilities(Collections.singleton("native-avro-reader")).build());
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList()).build();
+            List<ConnectorScanRange> mixedRanges = provider.planScan(session, request);
+            Assertions.assertSame(mixedRanges, provider.planScan(session, request));
+            Assertions.assertEquals(2, mixedRanges.size());
             Assertions.assertTrue(mixedRanges.get(0).isNativeReadRange());
+            Assertions.assertEquals("avro", ((PaimonScanRange) mixedRanges.get(0)).getFileFormat());
             Assertions.assertFalse(mixedRanges.get(1).isNativeReadRange());
             List<ConnectorScanRange> forced = provider.planScan(
-                    sessionWithProps(Collections.singletonMap("force_jni_scanner", "true")), supported);
+                    sessionWithProps(Collections.singletonMap("force_jni_scanner", "true")), request);
+            Assertions.assertEquals(2, forced.size());
             Assertions.assertTrue(forced.stream().noneMatch(ConnectorScanRange::isNativeReadRange));
         }
     }
@@ -4256,7 +4253,7 @@ public class PaimonScanPlanProviderTest {
                     "db", "main", Collections.singletonList("id"), Collections.emptyList());
             List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Collections.emptyMap()),
                     ConnectorScanRequest.builder(handle, Collections.singletonList(new PaimonColumnHandle("v", 1)))
-                            .backendCapabilities(Collections.singleton(PaimonScanPlanProvider.AVRO_CAPABILITY)).build());
+                            .build());
             Assertions.assertEquals(1, ranges.size());
             Assertions.assertFalse(ranges.get(0).isNativeReadRange());
             List<Integer> values = new ArrayList<>();
