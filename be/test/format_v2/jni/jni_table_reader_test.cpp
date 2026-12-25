@@ -30,7 +30,6 @@
 #include <vector>
 
 #include "core/column/column_nullable.h"
-#include "core/column/column_vector.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
@@ -43,7 +42,6 @@
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/value/uuid_value.h"
 #include "core/value/variant/variant_parquet_encoding.h"
-#include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
 #include "format/jni/jni_data_bridge.h"
@@ -578,39 +576,6 @@ TEST(JniTableReaderTest, RefreshedConjunctIsReadyBeforeFilteringOpenScanner) {
     ASSERT_FALSE(refreshed->root()->ready_status().ok());
     ASSERT_TRUE(reader.refresh_conjuncts({refreshed}).ok());
     EXPECT_TRUE(refreshed->root()->ready_status().ok());
-}
-
-TEST(JniTableReaderTest, LambdaSnapshotSkipsReaderEvaluationUntilReplaced) {
-    FakeJniTableReader reader;
-    ASSERT_TRUE(init_reader(&reader, nullptr).ok());
-    const auto type = std::make_shared<DataTypeUInt8>();
-    auto keep = VExprContext::create_shared(VSlotRef::create_shared(0, 0, 0, type, "keep"));
-    // Only the node kind is needed. The reader must never prepare this scanner-owned call.
-    TExprNode node;
-    node.__set_node_type(TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR);
-    node.__set_type(type->to_thrift());
-    VExprSPtr lambda;
-    ASSERT_TRUE(VExpr::create_expr(node, lambda).ok());
-    SplitReadOptions split;
-    split.current_split_format = FileFormat::JNI;
-    split.conjuncts = VExprContextSPtrs {keep, VExprContext::create_shared(lambda)};
-    ASSERT_TRUE(reader.prepare_split(split).ok());
-    EXPECT_FALSE(keep->root()->ready_status().ok());
-    ASSERT_TRUE(reader.refresh_conjuncts(*split.conjuncts).ok());
-    EXPECT_FALSE(keep->root()->ready_status().ok());
-
-    auto flags = ColumnUInt8::create();
-    flags->insert_value(0);
-    flags->insert_value(1);
-    Block block({{std::move(flags), type, "keep"}});
-    size_t rows = 2;
-    ASSERT_TRUE(reader._filter_jni_block(&block, &rows).ok());
-    EXPECT_EQ(rows, 2);
-    ASSERT_TRUE(reader.refresh_conjuncts({keep}).ok());
-    ASSERT_TRUE(reader._filter_jni_block(&block, &rows).ok());
-    EXPECT_EQ(rows, 1);
-    EXPECT_EQ(block.get_by_position(0).column->get_int(0), 1);
-    ASSERT_TRUE(reader.close().ok());
 }
 
 TEST(JniTableReaderTest, CommonLifecycleTimersContainJniLifecycleWork) {

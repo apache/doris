@@ -25,8 +25,8 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_uuid.h"
+#include "exprs/vexpr_context.h"
 #include "format_v2/column_mapper.h"
-#include "runtime/runtime_state.h"
 #include "util/string_util.h"
 #include "util/uid_util.h"
 
@@ -202,7 +202,12 @@ Status HudiJniReader::finalize_jni_block(Block* jni_block, Block* output_block, 
                 i, table_column.type->create_column_const(original_rows, *partition_value));
     }
     DORIS_CHECK(output_block->rows() == original_rows);
-    return _filter_jni_block(output_block, rows);
+    if (!_conjuncts.empty()) {
+        RETURN_IF_ERROR(
+                VExprContext::filter_block(_conjuncts, output_block, output_block->columns()));
+    }
+    *rows = output_block->rows();
+    return Status::OK();
 }
 
 } // namespace doris::format::hudi

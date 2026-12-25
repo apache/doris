@@ -19,7 +19,6 @@
 
 #include <sstream>
 
-#include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/predicate_snapshot.h"
@@ -101,21 +100,7 @@ std::string join_debug_strings(const std::vector<T>& values, Formatter formatter
     return out.str();
 }
 
-bool contains_lambda_call(const VExprSPtr& expr) {
-    if (const auto impl = expr->get_impl()) {
-        return contains_lambda_call(impl);
-    }
-    return expr->node_type() == TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR ||
-           std::ranges::any_of(expr->children(), contains_lambda_call);
-}
-
 } // namespace
-
-PredicateSnapshot::PredicateSnapshot(VExprContextSPtrs conjuncts)
-        : _conjuncts(std::move(conjuncts)),
-          _scanner_only(std::ranges::any_of(_conjuncts, [](const auto& conjunct) {
-              return contains_lambda_call(conjunct->root());
-          })) {}
 
 std::optional<uint64_t> PredicateSnapshot::digest() const {
     std::call_once(_digest_once, [this] {

@@ -108,9 +108,6 @@ protected:
     void _init_profile_counters();
     // Prepare and evaluate independent partition-pruning clones against a synthetic one-row block.
     Status _evaluate_partition_prune_conjuncts(const VExprContextSPtrs&, bool*);
-    // Keep the full conjuncts for COUNT, column dependencies and hybrid child readers.
-    // Only ordinary reader-side row filtering is optional.
-    bool _can_filter_rows() const;
     // Admit only expressions whose early evaluation preserves observable evaluation semantics.
     static bool _is_safe_to_pre_execute(const VExprContextSPtr&);
     // Materialize partition values in table-global coordinates for early predicate evaluation.

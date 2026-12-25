@@ -1505,63 +1505,6 @@ VExprContextSPtr prepared_conjunct(RuntimeState* state, const VExprSPtr& expr) {
     return ctx;
 }
 
-TEST(CloneTableExprTreeTest, ThreadLocalOpenReusesInArgumentClassification) {
-    class CountingOption final : public VLiteral {
-    public:
-        CountingOption()
-                : VLiteral(std::make_shared<DataTypeInt32>(), Field::create_field<TYPE_INT>(1)) {}
-        bool is_constant() const override {
-            ++checks;
-            return true;
-        }
-        mutable int checks = 0;
-    };
-
-    TExprNode node;
-    node.__set_node_type(TExprNodeType::IN_PRED);
-    node.__set_type(make_nullable(std::make_shared<DataTypeUInt8>())->to_thrift());
-    node.__set_is_nullable(true);
-    node.__set_num_children(4);
-    TInPredicate in;
-    in.__set_is_not_in(false);
-    node.__set_in_predicate(in);
-    auto expr = create_expr_from_node(node);
-    auto option = std::make_shared<CountingOption>();
-    expr->add_child(table_int32_slot_ref(0, 0, "id"));
-    expr->add_child(option);
-    expr->add_child(table_int32_literal(3));
-    expr->add_child(table_int32_literal(7));
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    auto ctx = prepared_conjunct(&state, expr);
-    const int fragment_checks = option->checks;
-    ASSERT_GT(fragment_checks, 0);
-    VExprContextSPtr worker;
-    ASSERT_TRUE(ctx->clone(&state, worker).ok());
-    EXPECT_EQ(worker->root(), expr);
-    EXPECT_EQ(option->checks, fragment_checks);
-}
-
-TEST(CloneTableExprTreeTest, ReusesFragmentConstantAfterReopen) {
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    auto int_type = std::make_shared<DataTypeInt32>();
-    auto expr = table_function_expr("gt", std::make_shared<DataTypeUInt8>(), {int_type, int_type},
-                                    TExprNodeType::BINARY_PRED, TExprOpcode::GT);
-    expr->add_child(table_int32_literal(2));
-    expr->add_child(table_int32_literal(1));
-    auto ctx = prepared_conjunct(&state, expr);
-    std::shared_ptr<ConstantExprResult> original;
-    ASSERT_TRUE(expr->get_const_col(ctx.get(), &original).ok());
-    ASSERT_NE(original, nullptr);
-
-    VExprSPtr cloned;
-    ASSERT_TRUE(clone_table_expr_tree(expr, &cloned).ok());
-    EXPECT_EQ(cloned->fn_context_index(), -1);
-    auto file_ctx = prepared_conjunct(&state, cloned);
-    std::shared_ptr<ConstantExprResult> reopened;
-    ASSERT_TRUE(cloned->get_const_col(file_ctx.get(), &reopened).ok());
-    EXPECT_EQ(reopened, original);
-}
-
 struct FakeFileReaderState {
     int init_count = 0;
     int open_count = 0;
@@ -2145,64 +2088,6 @@ TEST(NativeTableReaderTest, UnsafePredicateStaysOnScannerPath) {
     ASSERT_EQ(fake_state->last_request->conjuncts.size(), 1);
     EXPECT_EQ(fake_state->last_request->metadata_pruning_safe_conjunct_count, 0);
     EXPECT_FALSE(predicate_executed);
-    ASSERT_TRUE(reader.close().ok());
-}
-
-TEST(NativeTableReaderTest, NestedLambdaKeepsEarlierFileFilterOnScanner) {
-    const auto int_type = std::make_shared<DataTypeInt32>();
-    const auto raw_array = std::make_shared<DataTypeArray>(int_type);
-    std::vector<ColumnDefinition> columns {make_table_column(0, "id", int_type),
-                                           make_table_column(3, "items", raw_array)};
-    set_name_identifiers(&columns);
-    const auto array_type = columns[1].type;
-    auto lambda_node = table_function_node("lambda", int_type, {int_type},
-                                           TExprNodeType::LAMBDA_FUNCTION_EXPR);
-    lambda_node.__set_lambda_argument_names({"x", "y"});
-    auto lambda = create_expr_from_node(lambda_node);
-    lambda->add_child(table_int32_literal(1));
-    auto map = create_expr_from_node(table_function_node("array_map", array_type,
-                                                         {int_type, array_type, array_type},
-                                                         TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR));
-    map->add_child(lambda);
-    map->add_child(VSlotRef::create_shared(1, 1, 1, array_type, "items"));
-    map->add_child(VSlotRef::create_shared(1, 1, 1, array_type, "items"));
-    auto contains =
-            table_function_expr("array_contains", make_nullable(std::make_shared<DataTypeUInt8>()),
-                                {array_type, int_type});
-    contains->add_child(map);
-    contains->add_child(table_int32_literal(1));
-
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    auto fake_state = std::make_shared<FakeFileReaderState>();
-    fake_state->inject_delete_conjunct = true;
-    FakeTableReader reader(
-            {make_file_column(0, "id", int_type), make_file_column(3, "items", raw_array)},
-            fake_state);
-    VExprContextSPtrs filters {prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 1)),
-                               prepared_conjunct(&state, contains)};
-    ASSERT_TRUE(reader.init({.projected_columns = columns,
-                             .conjuncts = filters,
-                             .format = FileFormat::ORC,
-                             .scan_params = nullptr,
-                             .io_ctx = nullptr,
-                             .runtime_state = &state,
-                             .scanner_profile = nullptr})
-                        .ok());
-    SplitReadOptions split;
-    split.current_split_format = FileFormat::ORC;
-    split.current_range.__set_path("fake-table-reader-input");
-    ASSERT_TRUE(reader.prepare_split(split).ok());
-    EXPECT_EQ(reader._format, FileFormat::ORC);
-    Block block = build_table_block(columns);
-    bool eos = false;
-    ASSERT_TRUE(reader.get_block(&block, &eos).ok());
-    const auto& request = fake_state->last_request;
-    ASSERT_NE(request, nullptr);
-    EXPECT_TRUE(request->conjuncts.empty());
-    EXPECT_EQ(request->metadata_pruning_safe_conjunct_count, 0);
-    EXPECT_EQ(request->delete_conjuncts.size(), 1);
-    EXPECT_EQ(request->residual_predicate_columns,
-              (std::vector<LocalColumnId> {LocalColumnId(0), LocalColumnId(3)}));
     ASSERT_TRUE(reader.close().ok());
 }
 

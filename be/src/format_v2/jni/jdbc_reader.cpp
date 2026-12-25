@@ -28,6 +28,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
 #include "exprs/function/simple_function_factory.h"
+#include "exprs/vexpr_context.h"
 #include "format_v2/native_table_reader.h"
 #include "util/jdbc_utils.h"
 
@@ -123,7 +124,12 @@ Status JdbcJniReader::finalize_jni_block(Block* jni_block, Block* output_block, 
                                           jni_block->get_by_position(i).column);
     }
     DORIS_CHECK(output_block->rows() == original_rows);
-    return _filter_jni_block(output_block, rows);
+    if (!_conjuncts.empty()) {
+        RETURN_IF_ERROR(
+                VExprContext::filter_block(_conjuncts, output_block, output_block->columns()));
+    }
+    *rows = output_block->rows();
+    return Status::OK();
 }
 
 std::string JdbcJniReader::_replace_type_for(PrimitiveType type) const {

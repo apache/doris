@@ -900,7 +900,7 @@ Status LanceTableReader::_open_scanner(const TFileRangeDesc& range) {
     std::string sql_filter;
     std::shared_ptr<const LanceRuntimeFilterSql> runtime_filter_sql;
     if (_search_kind == SearchKind::NORMAL) {
-        if (_can_filter_rows() && has_lance_runtime_filters(_conjuncts)) {
+        if (has_lance_runtime_filters(_conjuncts)) {
             if (_dataset_schema == nullptr) {
                 RETURN_IF_ERROR(import_lance_dataset_schema(_dataset, &_dataset_schema));
             }

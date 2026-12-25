@@ -38,12 +38,14 @@ public:
 
     const std::string& expr_name() const override { return _expr_name; }
 
-    // Even with a total lambda body, array_map can reject unequal array lengths.
-    // Evaluating only rows left by an earlier predicate would hide that error.
-    bool is_safe_to_execute_on_selected_rows() const override { return false; }
-
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
+        // A file reader may evaluate a copy before Scanner evaluates the original.
+        // Only allow one array (no length mismatch) and a deterministic, total expression.
+        if (_fn.name.function_name != "array_map" || _children.size() != 2 ||
+            !is_safe_to_execute_on_selected_rows()) {
+            return VExpr::clone_node(cloned_expr);
+        }
         *cloned_expr = VLambdaFunctionCallExpr::create_shared(CloneNodeTag {}, *this);
         return Status::OK();
     }

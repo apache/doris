@@ -83,7 +83,6 @@ protected:
     // Subclasses can override this method when Java transfer types differ from output types.
     virtual Status build_jni_columns(std::vector<JniColumn>* columns) const;
     virtual Status finalize_jni_block(Block* jni_block, Block* output_block, size_t* rows);
-    Status _filter_jni_block(Block* output_block, size_t* rows);
     // used for profile
     virtual int64_t self_split_weight() const;
     virtual Status _get_next_jni_block(size_t* rows, bool* eof);

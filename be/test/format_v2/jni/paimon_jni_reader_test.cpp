@@ -101,7 +101,7 @@ TEST(PaimonJniReaderTest, BindsEachBatchBeforeReorderingAndRetainsPreviousSplitI
     RowDescriptor row_desc;
     ASSERT_TRUE(conjunct->prepare(nullptr, row_desc).ok());
     ASSERT_TRUE(conjunct->open(nullptr).ok());
-    ASSERT_TRUE(reader.refresh_conjuncts({conjunct}).ok());
+    reader._conjuncts = {conjunct};
     reader._jni_columns = {
             {.java_name = "image", .output_index = 1, .output_type = type, .transfer_type = type},
             {.java_name = "keep", .output_index = 0, .output_type = flag, .transfer_type = flag}};
@@ -239,30 +239,6 @@ TEST(PaimonJniReaderTest, UsesScanLevelPredicateBeforeLegacySplitPredicate) {
     std::map<std::string, std::string> params;
     ASSERT_TRUE(build_params(&reader, range, &params).ok());
     EXPECT_EQ(params["paimon_predicate"], "scan-predicate");
-}
-
-TEST(PaimonJniReaderTest, LambdaSkipsJavaPredicateWithoutDroppingSplitOrTable) {
-    auto range = make_paimon_jni_range();
-    range.table_format_params.paimon_params.__set_paimon_predicate("legacy-predicate");
-    auto scan_params = make_scan_params();
-    scan_params.__set_paimon_predicate("scan-predicate");
-    PaimonJniReader reader;
-    ASSERT_TRUE(init_reader(&reader, &scan_params).ok());
-    TExprNode node;
-    node.__set_node_type(TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR);
-    node.__set_type(std::make_shared<DataTypeUInt8>()->to_thrift());
-    VExprSPtr lambda;
-    ASSERT_TRUE(VExpr::create_expr(node, lambda).ok());
-    ASSERT_TRUE(reader.refresh_conjuncts({VExprContext::create_shared(lambda)}).ok());
-    std::map<std::string, std::string> params;
-    ASSERT_TRUE(reader.validate_scan_range(range).ok());
-    ASSERT_TRUE(build_params(&reader, range, &params).ok());
-    EXPECT_FALSE(params.contains("paimon_predicate"));
-    EXPECT_EQ(params.at("paimon_split"), "serialized-split");
-    EXPECT_EQ(params.at("serialized_table"), "serialized-table");
-    ASSERT_TRUE(reader.refresh_conjuncts({}).ok());
-    ASSERT_TRUE(build_params(&reader, range, &params).ok());
-    EXPECT_EQ(params.at("paimon_predicate"), "scan-predicate");
 }
 
 TEST(PaimonJniReaderTest, UsesDefaultBlobMaxSizeWithoutRuntimeState) {

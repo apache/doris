@@ -22,7 +22,6 @@
 #include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -543,23 +542,7 @@ protected:
     bool _prepared = false; // for base class VExpr
     // for concrete classes
     bool _prepare_finished = false;
-    // A scanner may reopen a shared tree while another checks readiness. This flag
-    // is diagnostic only. It does not publish the thread's function context.
-    class OpenFlag {
-    public:
-        OpenFlag() = default;
-        OpenFlag(const OpenFlag& other) : _value(other._value.load(std::memory_order_relaxed)) {}
-        OpenFlag& operator=(const OpenFlag& other) { return *this = static_cast<bool>(other); }
-        OpenFlag& operator=(bool value) {
-            _value.store(value, std::memory_order_relaxed);
-            return *this;
-        }
-        operator bool() const { return _value.load(std::memory_order_relaxed); }
-
-    private:
-        std::atomic<bool> _value {false};
-    };
-    OpenFlag _open_finished;
+    bool _open_finished = false;
 
     // ensuring uniqueness during index traversal
     uint32_t _index_unique_id = 0;

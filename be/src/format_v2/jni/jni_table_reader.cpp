@@ -23,7 +23,6 @@
 #include "common/logging.h"
 #include "core/block/block.h"
 #include "exprs/vexpr_context.h"
-#include "format_v2/predicate_snapshot.h"
 #include "runtime/descriptors.h"
 #include "runtime/file_scan_profile.h"
 #include "runtime/runtime_state.h"
@@ -65,12 +64,10 @@ Status JniTableReader::prepare_split(const SplitReadOptions& options) {
     }
     // JNI readers do not go through native NativeTableReader::open_reader(), where native readers prepare
     // file-local filters. Prepare the fresh per-split snapshot before it filters JNI blocks.
-    if (_can_filter_rows()) {
-        RowDescriptor row_desc;
-        for (const auto& conjunct : _conjuncts) {
-            RETURN_IF_ERROR(conjunct->prepare(_runtime_state, row_desc));
-            RETURN_IF_ERROR(conjunct->open(_runtime_state));
-        }
+    RowDescriptor row_desc;
+    for (const auto& conjunct : _conjuncts) {
+        RETURN_IF_ERROR(conjunct->prepare(_runtime_state, row_desc));
+        RETURN_IF_ERROR(conjunct->open(_runtime_state));
     }
     // Subclasses populate split-specific scanner params before calling this method, so the Java
     // scanner can be opened here instead of being lazily opened by the first get_block() call.
@@ -81,10 +78,7 @@ Status JniTableReader::refresh_conjuncts(
         VExprContextSPtrs conjuncts, std::optional<uint64_t> condition_cache_digest,
         bool all_runtime_filters_applied,
         std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot) {
-    if (predicate_snapshot == nullptr) {
-        predicate_snapshot = std::make_shared<PredicateSnapshot>(conjuncts);
-    }
-    if (_scanner_opened && !predicate_snapshot->scanner_only()) {
+    if (_scanner_opened) {
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.refresh_conjuncts_timer);
         SCOPED_TIMER(_profile.file_reader_total_timer);
@@ -233,11 +227,8 @@ Status JniTableReader::finalize_jni_block(Block* jni_block, Block* output_block,
                                           jni_block->get_by_position(i).column);
     }
     DORIS_CHECK(output_block->rows() == original_rows);
-    return _filter_jni_block(output_block, rows);
-}
-
-Status JniTableReader::_filter_jni_block(Block* output_block, size_t* rows) {
-    if (_can_filter_rows()) {
+    // Apply conjuncts on the output block
+    if (!_conjuncts.empty()) {
         RETURN_IF_ERROR(
                 VExprContext::filter_block(_conjuncts, output_block, output_block->columns()));
     }

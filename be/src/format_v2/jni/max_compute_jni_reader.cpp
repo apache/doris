@@ -18,6 +18,7 @@
 #include "format_v2/jni/max_compute_jni_reader.h"
 
 #include "core/block/block.h"
+#include "exprs/vexpr_context.h"
 #include "format_v2/column_mapper.h"
 
 namespace doris::format::max_compute {
@@ -138,7 +139,12 @@ Status MaxComputeJniReader::finalize_jni_block(Block* jni_block, Block* output_b
                 i, table_column.type->create_column_const(original_rows, *partition_value));
     }
     DORIS_CHECK(output_block->rows() == original_rows);
-    return _filter_jni_block(output_block, rows);
+    if (!_conjuncts.empty()) {
+        RETURN_IF_ERROR(
+                VExprContext::filter_block(_conjuncts, output_block, output_block->columns()));
+    }
+    *rows = output_block->rows();
+    return Status::OK();
 }
 
 } // namespace doris::format::max_compute

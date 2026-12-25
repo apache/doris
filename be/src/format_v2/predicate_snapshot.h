@@ -30,17 +30,12 @@ namespace doris::format {
 // independent executable conjuncts, while digest consumers share this immutable semantic key.
 class PredicateSnapshot {
 public:
-    explicit PredicateSnapshot(VExprContextSPtrs conjuncts);
-
-    // Filtering even an independent predicate first can mask unequal array lengths.
-    // Repeating a volatile lambda in the reader and Scanner can also change the result.
-    bool scanner_only() const { return _scanner_only; }
+    explicit PredicateSnapshot(VExprContextSPtrs conjuncts) : _conjuncts(std::move(conjuncts)) {}
 
     std::optional<uint64_t> digest() const;
 
 private:
     const VExprContextSPtrs _conjuncts;
-    const bool _scanner_only;
     mutable std::once_flag _digest_once;
     mutable std::optional<uint64_t> _digest;
 };

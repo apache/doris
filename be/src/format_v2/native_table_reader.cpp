@@ -1193,7 +1193,6 @@ Status NativeTableReader::_build_table_filters_from_conjuncts() {
             // Preserve the original conjunct-order fence even when the unsafe expression itself
             // had no slot and therefore produced no TableFilter entry.
             _table_filters[filter_idx].metadata_pruning_safe = in_safe_prefix;
-            _table_filters[filter_idx].scanner_only = _predicate_snapshot->scanner_only();
         }
         if (in_safe_prefix) {
             _constant_pruning_safe_filter_count = _table_filters.size();
@@ -1977,10 +1976,6 @@ Status TableReaderRuntime::_evaluate_partition_prune_conjuncts(const VExprContex
     IColumn::Filter result_filter(block.rows(), 1);
     return VExprContext::execute_conjuncts(partition_conjuncts, nullptr, &block, &result_filter,
                                            can_filter_all);
-}
-
-bool TableReaderRuntime::_can_filter_rows() const {
-    return !_conjuncts.empty() && !_predicate_snapshot->scanner_only();
 }
 
 bool TableReaderRuntime::_is_safe_to_pre_execute(const VExprContextSPtr& conjunct) {
