@@ -824,8 +824,9 @@ public class StringArithmetic {
         if (first.getValue().isEmpty()) {
             return new NullLiteral(first.getDataType());
         }
+        long partNumber = Math.abs((long) number.getValue());
         if (first.getValue().equals(chr.getValue())) {
-            if (Math.abs(number.getValue()) == 1 || Math.abs(number.getValue()) == 2) {
+            if (partNumber == 1 || partNumber == 2) {
                 return castStringLikeLiteral(first, "");
             } else {
                 return new NullLiteral(first.getDataType());
@@ -845,10 +846,10 @@ public class StringArithmetic {
             parts = first.getValue().split(Pattern.quote(separator), -1);
         }
 
-        if (parts.length < Math.abs(number.getValue())) {
+        if (parts.length < partNumber) {
             return new NullLiteral(first.getDataType());
         } else if (number.getValue() < 0) {
-            StringBuilder result = new StringBuilder(parts[Math.abs(number.getValue()) - 1]);
+            StringBuilder result = new StringBuilder(parts[(int) partNumber - 1]);
             return castStringLikeLiteral(first, result.reverse().toString());
         } else {
             return castStringLikeLiteral(first, parts[number.getValue() - 1]);

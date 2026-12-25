@@ -40,6 +40,18 @@ import org.junit.jupiter.api.Test;
 class StringArithmeticTest {
 
     @Test
+    void testSplitPartNegativePositionBounds() {
+        StringLiteral input = new StringLiteral("a,b");
+        StringLiteral separator = new StringLiteral(",");
+        Assertions.assertEquals(new StringLiteral("a"),
+                StringArithmetic.splitPart(input, separator, new IntegerLiteral(-2)));
+        Assertions.assertEquals(new NullLiteral(input.getDataType()),
+                StringArithmetic.splitPart(input, separator, new IntegerLiteral(-3)));
+        Assertions.assertEquals(new NullLiteral(input.getDataType()),
+                StringArithmetic.splitPart(input, separator, new IntegerLiteral(Integer.MIN_VALUE)));
+    }
+
+    @Test
     void testSubstringIndexMinimumCount() {
         // One character without a separator is enough. INT_MIN must select the full string.
         IntegerLiteral minimum = new IntegerLiteral(Integer.MIN_VALUE);
