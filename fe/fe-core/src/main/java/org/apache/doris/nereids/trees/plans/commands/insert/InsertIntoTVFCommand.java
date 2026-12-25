@@ -35,6 +35,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.ForwardWithSync;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFTableSink;
@@ -60,7 +61,7 @@ import java.util.Optional;
  * This command is independent from InsertIntoTableCommand since TVF sink
  * has no real table, no transaction, and no table lock.
  */
-public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Explainable {
+public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Explainable, NeedAuditEncryption {
 
     private static final Logger LOG = LogManager.getLogger(InsertIntoTVFCommand.class);
 
@@ -168,6 +169,12 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
     @Override
     public Plan getExplainPlan(ConnectContext ctx) {
         return this.logicalQuery;
+    }
+
+    @Override
+    public boolean needAuditEncryption() {
+        // The properties of the table-valued function it writes, and of any it reads
+        return true;
     }
 
     private void deleteExistingFilesInFE(String tvfName, Map<String, String> props)

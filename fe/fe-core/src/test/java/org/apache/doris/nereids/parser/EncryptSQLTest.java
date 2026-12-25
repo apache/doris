@@ -37,6 +37,7 @@ import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 
+import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -552,6 +553,66 @@ public class EncryptSQLTest extends ParserTestBase {
             String sql = "ALTER USER 'test_user62140'@'%' IDENTIFIED BY '123456'";
             String res = "ALTER USER 'test_user62140'@'%' IDENTIFIED BY '*XXX'";
             parseAndCheck(sql, res);
+        }
+    }
+
+    @Test
+    public void testTableValuedFunctionPropertiesMasking() throws Exception {
+        ctx.setDatabase("test");
+        try (MockedConstruction<StmtExecutor> ignored = Mockito.mockConstruction(StmtExecutor.class,
+                Mockito.withSettings().defaultAnswer(Mockito.CALLS_REAL_METHODS),
+                (mock, context) -> {
+                    Mockito.doReturn(false).when(mock).isForwardToMaster();
+                    Mockito.doReturn(null).when(mock).getPendingCancelReason();
+                    Profile profile = new Profile(false, 0, 0);
+                    Deencapsulation.setField(mock, "profile", profile);
+                    Mockito.doReturn(profile).when(mock).getProfile();
+                    Mockito.doReturn(ctx).when(mock).getContext();
+                    Mockito.doNothing().when(mock).execute();
+                    Deencapsulation.setField(mock, "context", ctx);
+                    if (context.arguments().size() >= 2
+                            && context.arguments().get(1) instanceof StatementBase) {
+                        Deencapsulation.setField(mock, "parsedStmt",
+                                context.arguments().get(1));
+                    }
+                    if (ctx.getStatementContext() == null) {
+                        ctx.setStatementContext(new StatementContext());
+                    }
+                })) {
+            ctx.setEnv(env);
+            ctx.setCurrentUserIdentity(UserIdentity.ROOT);
+            // Wherever a statement reads or writes a table-valued function, its properties are masked: read by a
+            // CTAS, an UPDATE, a DELETE or a MERGE, in a CTE or in a subquery, written by INSERT INTO, or explained.
+            // A CTAS into an internal table gets the olap engine when it runs, before it is audited; the statements
+            // do not run here, so the CTAS names its engine.
+            String tvf = "s3(\"uri\" = \"s3://example-bucket/tvf.csv\", \"format\" = \"csv\","
+                    + " \"s3.access_key\" = \"abc\", \"s3.secret_key\" = \"abc\")";
+            String maskedTvf = "s3(\"uri\" = \"s3://example-bucket/tvf.csv\", \"format\" = \"csv\","
+                    + " \"s3.access_key\" = \"*XXX\", \"s3.secret_key\" = \"*XXX\")";
+            List<String> statements = ImmutableList.of(
+                    "CREATE TABLE ctas_tvf ENGINE = olap AS SELECT * FROM %s",
+                    "CREATE TABLE ctas_tvf ENGINE = olap AS WITH c AS (SELECT * FROM %s) SELECT * FROM c",
+                    "INSERT INTO test_s3load WITH c AS (SELECT * FROM %s) SELECT * FROM c",
+                    "WITH c AS (SELECT * FROM %s) INSERT INTO test_s3load SELECT * FROM c",
+                    "INSERT OVERWRITE TABLE test_s3load WITH c AS (SELECT * FROM %s) SELECT * FROM c",
+                    "INSERT INTO test_s3load SELECT * FROM tbl WHERE k1 IN (SELECT k1 FROM %s)",
+                    "WITH c AS (SELECT * FROM %s) SELECT * FROM c",
+                    "SELECT * FROM tbl WHERE k1 IN (SELECT k1 FROM %s)",
+                    "UPDATE tbl SET v1 = s.v1 FROM %s s WHERE tbl.k1 = s.k1",
+                    "UPDATE tbl SET v1 = (SELECT max(v1) FROM %s) WHERE k1 = 1",
+                    "DELETE FROM tbl USING %s s WHERE tbl.k1 = s.k1",
+                    "DELETE FROM tbl WHERE k1 IN (SELECT k1 FROM %s)",
+                    "MERGE INTO tbl USING %s s ON tbl.k1 = s.k1 WHEN MATCHED THEN DELETE",
+                    "INSERT INTO %s SELECT * FROM tbl",
+                    "EXPLAIN SELECT * FROM %s",
+                    "EXPLAIN INSERT INTO test_s3load SELECT * FROM %s");
+            Assertions.assertAll(statements.stream().map(statement -> () -> parseAndCheck(
+                    String.format(statement, tvf), String.format(statement, maskedTvf))));
+
+            // A CTAS that reads no table-valued function is logged as written, its properties not printed anew
+            String sql = "CREATE TABLE ctas_tbl ENGINE = olap PROPERTIES ('replication_num' = '1')"
+                    + " AS SELECT * FROM tbl";
+            parseAndCheck(sql, sql);
         }
     }
 

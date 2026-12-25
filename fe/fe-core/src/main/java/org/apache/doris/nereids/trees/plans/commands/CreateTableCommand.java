@@ -358,6 +358,7 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
     @Override
     public boolean needAuditEncryption() {
         // ATTN: createTableInfo.getEngineName() may be null
-        return !CreateTableInfo.ENGINE_OLAP.equalsIgnoreCase(createTableInfo.getEngineName());
+        return !CreateTableInfo.ENGINE_OLAP.equalsIgnoreCase(createTableInfo.getEngineName())
+                || ctasQuery.map(NeedAuditEncryption::readsTableValuedFunction).orElse(false);
     }
 }
