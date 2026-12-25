@@ -40,22 +40,27 @@ suite("sql_cache_partial_mtmv") {
             """
             sql """insert into sql_cache_partial_mtmv_base values
                 ('2026-10-27', 10), ('2026-10-28', 20), ('2026-10-29', 30)"""
+            // Keep the fresh base partition more expensive to scan than the filtered MV.
+            sql """insert into sql_cache_partial_mtmv_base
+                select '2026-10-28', 100 + number from numbers("number" = "1000")"""
             sql """
                 create materialized view sql_cache_partial_mtmv_view
                 build immediate refresh auto on manual
                 partition by(dt)
                 distributed by random buckets 1
                 properties ('replication_num'='1', 'grace_period'='0')
-                as select dt, v from sql_cache_partial_mtmv_base
+                as select dt, v from sql_cache_partial_mtmv_base where v < 100
             """
             def db = sql("select database()")[0][0].toString()
             waitingMTMVTaskFinished(getJobName(db, "sql_cache_partial_mtmv_view"))
             // p1 becomes stale in the MV; p2 must still be served by the MV.
             sql "insert into sql_cache_partial_mtmv_base values ('2026-10-27', 11)"
-            // Select the MV plan even when this tiny table makes a direct scan cheaper.
+            waitRowCountReady(db, "sql_cache_partial_mtmv_base", 1004)
+            sql "analyze table sql_cache_partial_mtmv_base with sync"
+            sql "analyze table sql_cache_partial_mtmv_view with sync"
             def query = """select /*+ use_mv(sql_cache_partial_mtmv_view) */ dt, v
                 from sql_cache_partial_mtmv_base
-                where dt >= '2026-10-27' and dt < '2026-10-29' order by dt, v"""
+                where dt >= '2026-10-27' and dt < '2026-10-29' and v < 100 order by dt, v"""
             explain {
                 sql "physical plan ${query}"
                 contains "PhysicalUnion"
