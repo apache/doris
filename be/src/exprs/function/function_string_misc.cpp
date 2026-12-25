@@ -1298,9 +1298,9 @@ private:
                 res_col.insert_many_defaults(input_rows_count);
                 return Status::OK();
             }
-            RETURN_IF_ERROR(parse_xml(xml_str, xml_doc));
         }
 
+        bool parsed_constant_xml = false;
         for (size_t i = 0; i < input_rows_count; ++i) {
             if constexpr (!right_const) {
                 auto xpath_str = xpath_col.get_data_at(i);
@@ -1311,7 +1311,13 @@ private:
                 }
                 RETURN_IF_ERROR(build_xpath_query(xpath_str, xpath_query));
             }
-            if constexpr (!left_const) {
+            if constexpr (left_const) {
+                // Empty paths return NULL without inspecting the document.
+                if (!parsed_constant_xml) {
+                    RETURN_IF_ERROR(parse_xml(xml_col.get_data_at(0), xml_doc));
+                    parsed_constant_xml = true;
+                }
+            } else {
                 auto xml_str = xml_col.get_data_at(i);
                 if (xml_str.empty()) {
                     // should return null if xml_str is empty
