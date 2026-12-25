@@ -18,6 +18,7 @@
 #include "exec/scan/scanner_scheduler.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <list>
@@ -50,6 +51,60 @@
 #include "util/threadpool.h"
 
 namespace doris {
+
+namespace {
+
+class ScanTaskCompletion {
+public:
+    explicit ScanTaskCompletion(std::function<void(Status)> done) : _done(std::move(done)) {}
+
+    ~ScanTaskCompletion() {
+        if (auto done = claim()) {
+            done(Status::Error<ErrorCode::SERVICE_UNAVAILABLE, false>("Scan task was discarded"));
+        }
+    }
+
+    std::function<void(Status)> claim() {
+        // A pool can report a worker creation failure after placing the callable in the queue.
+        // Only the submitter or the worker may claim the callback in that case.
+        if (_claimed.exchange(true)) {
+            return {};
+        }
+        return std::move(_done);
+    }
+
+private:
+    std::atomic<bool> _claimed {false};
+    std::function<void(Status)> _done;
+};
+
+} // namespace
+
+void ScannerScheduler::submit_scan_task_with_completion(std::function<Status()> scan,
+                                                        std::function<void(Status)> done,
+                                                        const std::string& task_id) {
+    std::shared_ptr<ScanTaskCompletion> completion;
+    auto submit = [&] {
+        completion = std::make_shared<ScanTaskCompletion>(std::move(done));
+        auto run = [scan = std::move(scan), completion] {
+            if (auto notify = completion->claim()) {
+                Status result;
+                ASSIGN_STATUS_IF_CATCH_EXCEPTION(result = scan(), result);
+                notify(std::move(result));
+            }
+            return true;
+        };
+        return submit_scan_task(SimplifiedScanTask(std::move(run), nullptr, nullptr), task_id);
+    };
+    Status status;
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = submit(), status);
+    if (!status.ok()) {
+        auto notify = completion ? completion->claim() : std::move(done);
+        if (notify) {
+            notify(std::move(status));
+        }
+    }
+}
 
 Status ScannerScheduler::submit(std::shared_ptr<ScannerContext> ctx,
                                 std::shared_ptr<ScanTask> scan_task) {

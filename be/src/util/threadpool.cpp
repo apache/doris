@@ -32,6 +32,7 @@
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
 #include "common/metrics/metrics.h"
+#include "cpp/sync_point.h"
 #include "util/debug_points.h"
 #include "util/stopwatch.hpp"
 #include "util/thread.h"
@@ -113,7 +114,8 @@ ThreadPoolToken::~ThreadPoolToken() {
 }
 
 Status ThreadPoolToken::submit(std::shared_ptr<Runnable> r) {
-    return _pool->do_submit(std::move(r), this);
+    return _pool->do_submit({.runnable = std::move(r), .resumable = {}, .submit_time_wather = {}},
+                            this);
 }
 
 Status ThreadPoolToken::submit_func(std::function<void()> f) {
@@ -343,6 +345,7 @@ void ThreadPool::shutdown() {
     // The shutdown/destroy of ThreadPool is guaranteed to take place before doris_main exits by
     // ExecEnv::destroy().
     DorisMetrics::instance()->metric_registry()->deregister_entity(_metric_entity);
+    std::deque<std::deque<Task>> to_release;
     std::unique_lock<std::mutex> l(_lock);
     check_not_pool_thread_unlocked();
 
@@ -360,7 +363,6 @@ void ThreadPool::shutdown() {
     // locks, etc, so this also prevents lock inversions.
     _queue.clear();
 
-    std::deque<std::deque<Task>> to_release;
     for (auto* t : _tokens) {
         if (!t->_entries.empty()) {
             to_release.emplace_back(std::move(t->_entries));
@@ -418,14 +420,48 @@ void ThreadPool::release_token(ThreadPoolToken* t) {
 }
 
 Status ThreadPool::submit(std::shared_ptr<Runnable> r) {
-    return do_submit(std::move(r), _tokenless.get());
+    return do_submit({.runnable = std::move(r), .resumable = {}, .submit_time_wather = {}},
+                     _tokenless.get());
 }
 
 Status ThreadPool::submit_func(std::function<void()> f) {
     return submit(std::make_shared<FunctionRunnable>(std::move(f)));
 }
 
-Status ThreadPool::do_submit(std::shared_ptr<Runnable> r, ThreadPoolToken* token) {
+ResumableTask::ResumableTask(std::function<bool()> step, std::function<void(Status)> on_discard)
+        : _step(std::move(step)), _on_discard(std::move(on_discard)) {}
+
+ResumableTask::~ResumableTask() {
+    // A stopped pool destroys accepted queued tasks without running them.
+    if (_admitted && _on_discard) {
+        discard(Status::Error<ErrorCode::SERVICE_UNAVAILABLE, false>("Scan task was discarded"));
+    }
+}
+
+bool ResumableTask::run_step() {
+    bool again = false;
+    Status status;
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(again = _step(), status);
+    if (!status.ok()) {
+        discard(std::move(status));
+    } else if (!again) {
+        _on_discard = {};
+    }
+    return again;
+}
+
+void ResumableTask::discard(Status status) {
+    auto notify = std::exchange(_on_discard, {});
+    DCHECK(notify);
+    notify(std::move(status));
+}
+
+Status ThreadPool::submit_resumable(std::shared_ptr<ResumableTask> task, bool* at_capacity) {
+    return do_submit({.runnable = {}, .resumable = std::move(task), .submit_time_wather = {}},
+                     _tokenless.get(), at_capacity);
+}
+
+Status ThreadPool::do_submit(Task task, ThreadPoolToken* token, bool* at_capacity) {
     DCHECK(token);
 
     std::unique_lock<std::mutex> l(_lock);
@@ -442,6 +478,10 @@ Status ThreadPool::do_submit(std::shared_ptr<Runnable> r, ThreadPoolToken* token
     int64_t capacity_remaining = static_cast<int64_t>(_max_threads) - _active_threads +
                                  static_cast<int64_t>(_max_queue_size) - _total_queued_tasks;
     if (capacity_remaining < 1) {
+        // A parallel helper may leave the range to an admitted task when the pool is full.
+        if (at_capacity) {
+            *at_capacity = true;
+        }
         thread_pool_submit_failed->increment(1);
         return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
                 "Thread pool {} is at capacity ({}/{} tasks running, {}/{} tasks queued)", _name,
@@ -476,14 +516,16 @@ Status ThreadPool::do_submit(std::shared_ptr<Runnable> r, ThreadPoolToken* token
         _num_threads_pending_start++;
     }
 
-    Task task;
-    task.runnable = std::move(r);
+    const bool resumable = task.resumable != nullptr;
     task.submit_time_wather.start();
 
     // Add the task to the token's queue.
     ThreadPoolToken::State state = token->state();
     DCHECK(state == ThreadPoolToken::State::IDLE || state == ThreadPoolToken::State::RUNNING);
     token->_entries.emplace_back(std::move(task));
+    if (resumable) {
+        token->_entries.back().resumable->admit();
+    }
     // When we need to execute the task in the token, we submit the token object to the queue.
     // There are currently two places where tokens will be submitted to the queue:
     // 1. When submitting a new task, if the token is still in the IDLE state,
@@ -521,8 +563,15 @@ Status ThreadPool::do_submit(std::shared_ptr<Runnable> r, ThreadPoolToken* token
             l.lock();
             _num_threads_pending_start--;
             if (_num_threads + _num_threads_pending_start == 0) {
-                // If we have no threads, we can't do any work.
-                return status;
+                // Earlier submissions may have returned success while this last worker
+                // was starting. Deliver failure for all stranded resumable tasks.
+                auto stranded = take_unstartable_resumables();
+                _no_threads_cond.notify_all();
+                l.unlock();
+                for (const auto& pending : stranded) {
+                    pending->discard(status);
+                }
+                return resumable ? Status::OK() : status;
             }
             // If we failed to create a thread, but there are still some other
             // worker threads, log a warning message and continue.
@@ -538,6 +587,36 @@ void ThreadPool::wait() {
     std::unique_lock<std::mutex> l(_lock);
     check_not_pool_thread_unlocked();
     _idle_cond.wait(l, [this]() { return _total_queued_tasks == 0 && _active_threads == 0; });
+}
+
+std::vector<std::shared_ptr<ResumableTask>> ThreadPool::take_unstartable_resumables() {
+    auto& token = *_tokenless;
+    DCHECK_EQ(token._active_threads, 0);
+    DCHECK_EQ(token._num_unsubmitted_tasks, 0);
+    // Every tokenless entry has a corresponding FIFO position. Remove the positions
+    // before removing the entries so ordinary tasks keep their relative order.
+    size_t entry = 0;
+    std::erase_if(_queue, [&](ThreadPoolToken* queued) {
+        return queued == &token && token._entries[entry++].resumable != nullptr;
+    });
+    std::vector<std::shared_ptr<ResumableTask>> stranded;
+    std::erase_if(token._entries, [&](Task& task) {
+        if (task.resumable) {
+            stranded.push_back(std::move(task.resumable));
+            return true;
+        }
+        return false;
+    });
+    const auto removed = static_cast<int>(stranded.size());
+    token._num_submitted_tasks -= removed;
+    _total_queued_tasks -= removed;
+    if (token.state() == ThreadPoolToken::State::RUNNING && token._entries.empty()) {
+        token.transition(ThreadPoolToken::State::IDLE);
+    }
+    if (_total_queued_tasks == 0) {
+        _idle_cond.notify_all();
+    }
+    return stranded;
 }
 
 void ThreadPool::dispatch_thread() {
@@ -617,8 +696,12 @@ void ThreadPool::dispatch_thread() {
 
         l.unlock();
 
-        // Execute the task
-        task.runnable->run();
+        bool again = false;
+        if (task.resumable) {
+            again = task.resumable->run_step();
+        } else {
+            task.runnable->run();
+        }
         // Destruct the task while we do not hold the lock.
         //
         // The task's destructor may be expensive if it has a lot of bound
@@ -626,6 +709,9 @@ void ThreadPool::dispatch_thread() {
         // In the worst case, the destructor might even try to do something
         // with this threadpool, and produce a deadlock.
         task.runnable.reset();
+        if (!again) {
+            task.resumable.reset();
+        }
         l.lock();
         thread_pool_task_execution_time_ns_total->increment(
                 task_execution_time_watch.elapsed_time());
@@ -640,6 +726,23 @@ void ThreadPool::dispatch_thread() {
         --token->_active_threads;
         --token->_num_submitted_tasks;
 
+        DCHECK_LT(token->_num_submitted_tasks, token->_max_concurrency);
+
+        // A yielded task keeps its admission. In a 2 -> 1 shrink, the departing
+        // worker must return the task to the FIFO even when a fresh submit would fail.
+        if (again && _pool_status.ok()) {
+            DCHECK_EQ(token, _tokenless.get());
+            task.submit_time_wather.reset();
+            token->_entries.emplace_back(std::move(task));
+            _queue.emplace_back(token);
+            ++token->_num_submitted_tasks;
+            ++_total_queued_tasks;
+            if (!_idle_threads.empty()) {
+                _idle_threads.front().not_empty.notify_one();
+                _idle_threads.pop_front();
+            }
+        }
+
         // handle shutdown && idle
         if (token->_active_threads == 0) {
             if (state == ThreadPoolToken::State::QUIESCING) {
@@ -649,9 +752,6 @@ void ThreadPool::dispatch_thread() {
                 token->transition(ThreadPoolToken::State::IDLE);
             }
         }
-
-        // We decrease _num_submitted_tasks holding lock, so the following DCHECK works.
-        DCHECK(token->_num_submitted_tasks < token->_max_concurrency);
 
         // If token->state is running and there are unsubmitted tasks in the token, we put
         // the token back.
@@ -666,6 +766,12 @@ void ThreadPool::dispatch_thread() {
 
         if (--_active_threads == 0) {
             _idle_cond.notify_all();
+        }
+        // Shutdown can race a yielding read. Destroy its callback outside the pool lock.
+        if (task.resumable) {
+            l.unlock();
+            task.resumable.reset();
+            l.lock();
         }
     }
 
@@ -687,6 +793,7 @@ void ThreadPool::dispatch_thread() {
 }
 
 Status ThreadPool::create_thread() {
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("ThreadPool::create_thread", Status::OK());
     return Thread::create("thread pool", absl::Substitute("$0 [worker]", _name),
                           &ThreadPool::dispatch_thread, this, nullptr);
 }

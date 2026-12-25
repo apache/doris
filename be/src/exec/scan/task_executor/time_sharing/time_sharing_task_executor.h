@@ -112,6 +112,11 @@ public:
             std::shared_ptr<TaskHandle> task_handle, bool intermediate,
             const std::vector<std::shared_ptr<SplitRunner>>& splits) override;
 
+    // Admit a single terminal split directly to the bounded worker queue.
+    Status submit_one_shot(const TaskId& task_id, std::shared_ptr<SplitRunner> runner);
+    Status submit_resumable(const TaskId& task_id, std::shared_ptr<ResumableTask> task,
+                            bool* at_capacity);
+
     Status re_enqueue_split(std::shared_ptr<TaskHandle> task_handle, bool intermediate,
                             const std::shared_ptr<SplitRunner>& split) override;
 
@@ -292,7 +297,9 @@ private:
     void check_not_pool_thread_unlocked();
 
     // // Submits a task to be run via token.
-    Status _do_submit(std::shared_ptr<PrioritizedSplitRunner> split);
+    Status _do_submit(std::shared_ptr<PrioritizedSplitRunner> split,
+                      ResumableTask* resumable = nullptr, bool* at_capacity = nullptr);
+    std::vector<std::shared_ptr<PrioritizedSplitRunner>> _take_unstartable_resumables();
 
     // Offer a split to the executor queue and keep _total_queued_tasks consistent.
     // REQUIRES: _lock is held.

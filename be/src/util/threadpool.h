@@ -35,6 +35,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "agent/cgroup_cpu_ctl.h"
 #include "common/metrics/metrics.h"
@@ -52,6 +53,25 @@ class Runnable {
 public:
     virtual void run() = 0;
     virtual ~Runnable() = default;
+};
+
+// The pool admits this task once. A step returns true to yield its current worker
+// and keep the existing admission for another step.
+class ResumableTask {
+public:
+    ResumableTask(std::function<bool()> step, std::function<void(Status)> on_discard);
+    ~ResumableTask();
+    ResumableTask(const ResumableTask&) = delete;
+    ResumableTask& operator=(const ResumableTask&) = delete;
+
+    void admit() { _admitted = true; }
+    bool run_step();
+    void discard(Status status);
+
+private:
+    std::function<bool()> _step;
+    std::function<void(Status)> _on_discard;
+    bool _admitted = false;
 };
 
 // ThreadPool takes a lot of arguments. We provide sane defaults with a builder.
@@ -198,6 +218,10 @@ public:
     // Submits a function bound using std::bind(&FuncName, args...).
     Status submit_func(std::function<void()> f);
 
+    // Before admission this returns an error and leaves the caller responsible for
+    // the task. After admission even a worker startup failure is delivered to on_discard.
+    Status submit_resumable(std::shared_ptr<ResumableTask> task, bool* at_capacity);
+
     // Waits until all the tasks are completed.
     void wait();
 
@@ -286,6 +310,7 @@ private:
     // Client-provided task to be executed by this pool.
     struct Task {
         std::shared_ptr<Runnable> runnable;
+        std::shared_ptr<ResumableTask> resumable;
 
         // Time at which the entry was submitted to the pool.
         MonotonicStopWatch submit_time_wather;
@@ -310,7 +335,8 @@ private:
     void check_not_pool_thread_unlocked();
 
     // Submits a task to be run via token.
-    Status do_submit(std::shared_ptr<Runnable> r, ThreadPoolToken* token);
+    Status do_submit(Task task, ThreadPoolToken* token, bool* at_capacity = nullptr);
+    std::vector<std::shared_ptr<ResumableTask>> take_unstartable_resumables();
 
     // Releases token 't' and invalidates it.
     void release_token(ThreadPoolToken* t);

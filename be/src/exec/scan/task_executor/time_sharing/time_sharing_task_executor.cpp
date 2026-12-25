@@ -25,6 +25,7 @@
 
 #include "common/exception.h"
 #include "common/metrics/doris_metrics.h"
+#include "cpp/sync_point.h"
 #include "exec/scan/task_executor/time_sharing/multilevel_split_queue.h"
 #include "exec/scan/task_executor/time_sharing/time_sharing_task_handle.h"
 #include "util/debug_points.h"
@@ -318,6 +319,7 @@ void TimeSharingTaskExecutor::stop() {
     // The shutdown/destroy of SplitThreadPool is guaranteed to take place before doris_main exits by
     // ExecEnv::destroy().
     DorisMetrics::instance()->metric_registry()->deregister_entity(_metric_entity);
+    std::vector<std::shared_ptr<PrioritizedSplitRunner>> to_release;
     std::unique_lock<std::mutex> l(_lock);
     check_not_pool_thread_unlocked();
 
@@ -334,10 +336,9 @@ void TimeSharingTaskExecutor::stop() {
     // wanting to access the SplitThreadPool. The task's destructors may acquire
     // locks, etc, so this also prevents lock inversions.
 
-    std::deque<std::shared_ptr<SplitQueue>> to_release;
-    if (_tokenless->_entries->size() > 0) {
-        to_release.emplace_back(_tokenless->_entries);
-        _tokenless->_entries->clear();
+    to_release.reserve(_tokenless->_entries->size());
+    while (_tokenless->_entries->size() > 0) {
+        to_release.emplace_back(_tokenless->_entries->take());
     }
     switch (_tokenless->state()) {
     case SplitThreadPoolToken::State::IDLE:
@@ -387,7 +388,41 @@ Status TimeSharingTaskExecutor::_try_create_thread(int thread_num, std::lock_gua
     return Status::OK();
 }
 
-Status TimeSharingTaskExecutor::_do_submit(std::shared_ptr<PrioritizedSplitRunner> split) {
+namespace {
+
+// This split participates in the worker queue without registering an ordinary scanner task.
+class ResumableSplitRunner final : public SplitRunner {
+public:
+    explicit ResumableSplitRunner(std::shared_ptr<ResumableTask> task) : _task(std::move(task)) {}
+
+    Status init() override { return Status::OK(); }
+    Result<SharedListenableFuture<Void>> process_for(std::chrono::nanoseconds) override {
+        _finished = !_task->run_step();
+        return SharedListenableFuture<Void>::create_ready();
+    }
+    void close(const Status& status) override {
+        if (!_finished) {
+            _finished = true;
+            _task->discard(status);
+        }
+    }
+    bool is_finished() override { return _finished; }
+    Status finished_status() override { return Status::OK(); }
+    std::string get_info() const override { return "resumable remote scan"; }
+
+private:
+    std::shared_ptr<ResumableTask> _task;
+    bool _finished = false;
+};
+
+bool is_resumable_split(const std::shared_ptr<PrioritizedSplitRunner>& split) {
+    return dynamic_cast<ResumableSplitRunner*>(split->split_runner().get()) != nullptr;
+}
+
+} // namespace
+
+Status TimeSharingTaskExecutor::_do_submit(std::shared_ptr<PrioritizedSplitRunner> split,
+                                           ResumableTask* resumable, bool* at_capacity) {
     std::unique_lock<std::mutex> l(_lock);
     if (!_pool_status.ok()) [[unlikely]] {
         return _pool_status;
@@ -402,6 +437,10 @@ Status TimeSharingTaskExecutor::_do_submit(std::shared_ptr<PrioritizedSplitRunne
     int64_t capacity_remaining = static_cast<int64_t>(_max_threads) - _active_threads +
                                  static_cast<int64_t>(_max_queue_size) - _total_queued_tasks;
     if (capacity_remaining < 1) {
+        // Distinguish backpressure from stopped pools when requesting a parallel helper.
+        if (at_capacity) {
+            *at_capacity = true;
+        }
         thread_pool_submit_failed->increment(1);
         return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
                 "Thread pool {} is at capacity ({}/{} tasks running, {}/{} tasks queued)",
@@ -441,6 +480,9 @@ Status TimeSharingTaskExecutor::_do_submit(std::shared_ptr<PrioritizedSplitRunne
            state == SplitThreadPoolToken::State::RUNNING);
     split->submit_time_watch().start();
     _offer_split_unlocked(std::move(split));
+    if (resumable) {
+        resumable->admit();
+    }
     if (state == SplitThreadPoolToken::State::IDLE) {
         _tokenless->transition(SplitThreadPoolToken::State::RUNNING);
     }
@@ -470,8 +512,15 @@ Status TimeSharingTaskExecutor::_do_submit(std::shared_ptr<PrioritizedSplitRunne
             l.lock();
             _num_threads_pending_start--;
             if (_num_threads + _num_threads_pending_start == 0) {
-                // If we have no threads, we can't do any work.
-                return status;
+                // No worker will pick up earlier direct submissions after the last startup
+                // fails. Close them outside the pool lock with the original startup error.
+                auto stranded = _take_unstartable_resumables();
+                _no_threads_cond.notify_all();
+                l.unlock();
+                for (const auto& pending : stranded) {
+                    pending->close(status);
+                }
+                return resumable ? Status::OK() : status;
             }
             // If we failed to create a thread, but there are still some other
             // worker threads, log a warning message and continue.
@@ -487,6 +536,26 @@ void TimeSharingTaskExecutor::wait() {
     std::unique_lock<std::mutex> l(_lock);
     check_not_pool_thread_unlocked();
     _idle_cond.wait(l, [this]() { return _total_queued_tasks == 0 && _active_threads == 0; });
+}
+
+std::vector<std::shared_ptr<PrioritizedSplitRunner>>
+TimeSharingTaskExecutor::_take_unstartable_resumables() {
+    std::vector<std::shared_ptr<PrioritizedSplitRunner>> stranded;
+    std::vector<std::shared_ptr<PrioritizedSplitRunner>> ordinary;
+    while (_tokenless->_entries->size() != 0) {
+        auto split = _tokenless->_entries->take();
+        auto& tasks = is_resumable_split(split) ? stranded : ordinary;
+        tasks.push_back(std::move(split));
+    }
+    for (auto& split : ordinary) {
+        _tokenless->_entries->offer(std::move(split));
+    }
+    _total_queued_tasks -= static_cast<int>(stranded.size());
+    if (_tokenless->state() == SplitThreadPoolToken::State::RUNNING && _total_queued_tasks == 0) {
+        _tokenless->transition(SplitThreadPoolToken::State::IDLE);
+        _idle_cond.notify_all();
+    }
+    return stranded;
 }
 
 void TimeSharingTaskExecutor::_dispatch_thread() {
@@ -571,7 +640,19 @@ void TimeSharingTaskExecutor::_dispatch_thread() {
 
         Result<SharedListenableFuture<Void>> blocked_future_result = split->process();
 
-        if (!blocked_future_result.has_value()) {
+        const bool resumable = is_resumable_split(split);
+        bool again = false;
+        if (resumable) {
+            // Keep this direct split out of ordinary scanner registration. Requeue only
+            // after releasing its running slot so another worker cannot run it early.
+            if (!blocked_future_result.has_value()) {
+                split->close(blocked_future_result.error());
+            } else if (split->is_finished()) {
+                split->close(split->finished_status());
+            } else {
+                again = true;
+            }
+        } else if (!blocked_future_result.has_value()) {
             LOG(WARNING) << "split process failed, split_id: " << split->split_id()
                          << ", status: " << blocked_future_result.error();
             _split_finished(split, blocked_future_result.error());
@@ -634,7 +715,9 @@ void TimeSharingTaskExecutor::_dispatch_thread() {
             std::lock_guard<std::mutex> guard(_mutex);
             _running_splits.erase(split);
         }
-        split.reset();
+        if (!again) {
+            split.reset();
+        }
 
         l.lock();
         thread_pool_task_execution_time_ns_total->increment(
@@ -648,7 +731,20 @@ void TimeSharingTaskExecutor::_dispatch_thread() {
         DCHECK(state == SplitThreadPoolToken::State::RUNNING ||
                state == SplitThreadPoolToken::State::QUIESCING);
         --_tokenless->_active_threads;
-        --_tokenless->_num_submitted_tasks;
+        if (!resumable) {
+            --_tokenless->_num_submitted_tasks;
+        }
+
+        // A yielding range keeps the slot already admitted for this split. Retiring
+        // workers during shrink still enqueue it for the workers that remain.
+        if (again && _pool_status.ok()) {
+            split->submit_time_watch().reset();
+            _offer_split_unlocked(std::move(split));
+            if (!_idle_threads.empty()) {
+                _idle_threads.front().not_empty.notify_one();
+                _idle_threads.pop_front();
+            }
+        }
 
         // handle shutdown && idle
         if (_tokenless->_active_threads == 0) {
@@ -665,6 +761,12 @@ void TimeSharingTaskExecutor::_dispatch_thread() {
 
         if (--_active_threads == 0) {
             _idle_cond.notify_all();
+        }
+        // If stop won the race with the yield, destroying the split reports the drop.
+        if (split) {
+            l.unlock();
+            split.reset();
+            l.lock();
         }
     }
 
@@ -686,6 +788,7 @@ void TimeSharingTaskExecutor::_dispatch_thread() {
 }
 
 Status TimeSharingTaskExecutor::_create_thread() {
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("TimeSharingTaskExecutor::_create_thread", Status::OK());
     return Thread::create("thread pool", fmt::format("{} [worker]", _thread_name),
                           &TimeSharingTaskExecutor::_dispatch_thread, this, nullptr);
 }
@@ -857,6 +960,39 @@ Result<std::vector<SharedListenableFuture<Void>>> TimeSharingTaskExecutor::enque
         }
     }
     return finished_futures;
+}
+
+Status TimeSharingTaskExecutor::submit_one_shot(const TaskId& task_id,
+                                                std::shared_ptr<SplitRunner> runner) {
+    // A terminal split needs a priority handle for the worker queue. It does not
+    // need a task registration or any pending splits to reschedule.
+    auto handle = TimeSharingTaskHandle::create_shared(
+            task_id, _tokenless->_entries, [] { return 0.0; }, 1, std::chrono::milliseconds(100),
+            1);
+    RETURN_IF_ERROR(handle->init());
+    auto split = PrioritizedSplitRunner::create_shared(handle, 0, std::move(runner), _ticker);
+    RETURN_IF_ERROR(split->init());
+    auto status = _do_submit(split);
+    if (status.is<ErrorCode::RUNTIME_ERROR>()) {
+        // Thread creation returns RuntimeError after admission. Full or stopped queues
+        // return ServiceUnavailable before insertion, so there is nothing to withdraw.
+        std::unique_lock<std::mutex> lock(_lock);
+        _remove_queued_splits_unlocked({split});
+    }
+    return status;
+}
+
+Status TimeSharingTaskExecutor::submit_resumable(const TaskId& task_id,
+                                                 std::shared_ptr<ResumableTask> task,
+                                                 bool* at_capacity) {
+    auto handle = TimeSharingTaskHandle::create_shared(
+            task_id, _tokenless->_entries, [] { return 0.0; }, 1, std::chrono::milliseconds(100),
+            1);
+    RETURN_IF_ERROR(handle->init());
+    auto split = PrioritizedSplitRunner::create_shared(
+            handle, 0, std::make_shared<ResumableSplitRunner>(task), _ticker);
+    RETURN_IF_ERROR(split->init());
+    return _do_submit(std::move(split), task.get(), at_capacity);
 }
 
 Status TimeSharingTaskExecutor::re_enqueue_split(std::shared_ptr<TaskHandle> task_handle,

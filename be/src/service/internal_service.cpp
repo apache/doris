@@ -2183,15 +2183,13 @@ void PInternalService::multiget_data_v2(google::protobuf::RpcController* control
                                         const PMultiGetRequestV2* request,
                                         PMultiGetResponseV2* response,
                                         google::protobuf::Closure* done) {
+    brpc::ClosureGuard guard(done);
     std::vector<uint64_t> id_set;
     id_set.push_back(request->wg_id());
     auto wg = ExecEnv::GetInstance()->workload_group_mgr()->get_group(id_set);
-    Status st = Status::OK();
-
     if (!wg) [[unlikely]] {
-        brpc::ClosureGuard closure_guard(done);
-        st = Status::Error<TStatusCode::CANCELLED>("fail to find wg: wg id:" +
-                                                   std::to_string(request->wg_id()));
+        auto st = Status::Error<TStatusCode::CANCELLED>("fail to find wg: wg id:" +
+                                                        std::to_string(request->wg_id()));
         st.to_protobuf(response->mutable_status());
         return;
     }
@@ -2202,25 +2200,15 @@ void PInternalService::multiget_data_v2(google::protobuf::RpcController* control
     wg->get_query_scheduler(&exec_sched, &scan_sched, &remote_scan_sched);
     DCHECK(remote_scan_sched);
 
-    st = remote_scan_sched->submit_scan_task(
-            SimplifiedScanTask(
-                    [request, response, done]() {
-                        SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->rowid_storage_reader_tracker());
-                        signal::set_signal_task_id(request->query_id());
-                        // multi get data by rowid
-                        MonotonicStopWatch watch;
-                        watch.start();
-                        brpc::ClosureGuard closure_guard(done);
-                        RowIdStorageReader::read_by_rowids_for_rpc(*request, response);
-                        LOG(INFO) << "multiget_data finished, cost(us):"
-                                  << watch.elapsed_time() / 1000;
-                        return true;
-                    },
-                    nullptr, nullptr),
-            fmt::format("{}-multiget_data_v2", print_id(request->query_id())));
-
+    auto closure = std::make_shared<brpc::ClosureGuard>(done);
+    static_cast<void>(guard.release());
+    Status st;
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+            RowIdStorageReader::read_by_rowids_for_rpc(
+                    *request, response, *remote_scan_sched,
+                    [wg = std::move(wg), closure]() mutable { closure.reset(); }),
+            st);
     if (!st.ok()) {
-        brpc::ClosureGuard closure_guard(done);
         st.to_protobuf(response->mutable_status());
     }
 }

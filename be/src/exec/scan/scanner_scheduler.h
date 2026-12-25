@@ -123,6 +123,15 @@ public:
     virtual Status submit_scan_task(SimplifiedScanTask scan_task,
                                     const std::string& task_id_string) = 0;
 
+    // One-shot work completes once, including when admission fails or shutdown drops it.
+    // Completion can run on the submitting thread.
+    void submit_scan_task_with_completion(std::function<Status()> scan,
+                                          std::function<void(Status)> done,
+                                          const std::string& task_id);
+
+    virtual Status submit_resumable_scan(std::shared_ptr<ResumableTask> task,
+                                         const std::string& task_id, bool* at_capacity) = 0;
+
     virtual void reset_thread_num(int new_max_thread_num, int new_min_thread_num,
                                   int min_active_scan_threads) = 0;
     int get_min_active_scan_threads() const { return _min_active_scan_threads; }
@@ -198,6 +207,11 @@ public:
     Status submit_scan_task(SimplifiedScanTask scan_task,
                             const std::string& task_id_string) override {
         return submit_scan_task(scan_task);
+    }
+
+    Status submit_resumable_scan(std::shared_ptr<ResumableTask> task, const std::string&,
+                                 bool* at_capacity) override {
+        return _scan_thread_pool->submit_resumable(std::move(task), at_capacity);
     }
 
     void reset_thread_num(int new_max_thread_num, int new_min_thread_num,
@@ -342,45 +356,21 @@ public:
         }
     }
 
-    // A task has only one split. When the split is created, the task is created according to the task_id,
-    // and the task is automatically removed when the split ends.
-    // Now it is only for PInternalService::multiget_data_v2 used by TopN materialization.
     Status submit_scan_task(SimplifiedScanTask scan_task,
                             const std::string& task_id_string) override {
-        if (!_is_stop) {
-            TaskId task_id(task_id_string);
-            std::shared_ptr<TaskHandle> task_handle = DORIS_TRY(_task_executor->create_task(
-                    task_id, []() { return 0.0; },
-                    config::task_executor_initial_max_concurrency_per_task > 0
-                            ? config::task_executor_initial_max_concurrency_per_task
-                            : std::max(48, CpuInfo::num_cores() * 2),
-                    std::chrono::milliseconds(100), std::nullopt));
-
-            std::weak_ptr<TaskExecutor> task_executor = _task_executor;
-            auto wrapped_scan_func = [task_executor, task_handle,
-                                      scan_func = scan_task.scan_func]() {
-                bool result = scan_func();
-                if (result) {
-                    if (auto executor = task_executor.lock()) {
-                        static_cast<void>(executor->remove_task(task_handle));
-                    }
-                }
-                return result;
-            };
-
-            auto split_runner =
-                    std::make_shared<ScannerSplitRunner>("scanner_split_runner", wrapped_scan_func);
-            RETURN_IF_ERROR(split_runner->init());
-
-            auto result = _task_executor->enqueue_splits(task_handle, false, {split_runner});
-            if (!result.has_value()) {
-                LOG(WARNING) << "enqueue_splits failed: " << result.error();
-                return result.error();
-            }
-            return Status::OK();
-        } else {
+        if (_is_stop) {
             return Status::InternalError<false>("scanner pool {} is shutdown.", _sched_name);
         }
+        auto executor = std::static_pointer_cast<TimeSharingTaskExecutor>(_task_executor);
+        return executor->submit_one_shot(TaskId(task_id_string),
+                                         std::make_shared<ScannerSplitRunner>(
+                                                 "rowid_fetch", std::move(scan_task.scan_func)));
+    }
+
+    Status submit_resumable_scan(std::shared_ptr<ResumableTask> task, const std::string& task_id,
+                                 bool* at_capacity) override {
+        auto executor = std::static_pointer_cast<TimeSharingTaskExecutor>(_task_executor);
+        return executor->submit_resumable(TaskId(task_id), std::move(task), at_capacity);
     }
 
     void reset_thread_num(int new_max_thread_num, int new_min_thread_num,
