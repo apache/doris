@@ -216,6 +216,8 @@ hudiEmrCatalog = "***********"
 
 enableObjStorageTest=false
 enableMaxComputeTest=false
+// Preserve the 4.1 default for deployments without a MaxCompute override.
+mcEndpoint="http://service.cn-beijing-vpc.maxcompute.aliyun-inc.com/api"
 aliYunAk="***********"
 dlfUid="***********"
 aliYunSk="***********"
