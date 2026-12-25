@@ -146,13 +146,33 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
             // the SPI getTableMetadata also parses unrelated SerDe properties and can fail on them.
             ConnectorTableHandle table = source.getTrinoConnectorTableHandle();
             List<?> keys = (List<?>) table.getClass().getMethod("getPartitionColumns").invoke(table);
-            boolean glue = "glue".equalsIgnoreCase(
-                    source.getCatalog().getTrinoConnectorPropertiesWithCreateTime().get("hive.metastore"));
-            return new Constraint(converter.hivePartitionDomain(conjuncts, keys, glue));
+            Map<String, String> options = source.getCatalog().getTrinoConnectorPropertiesWithCreateTime();
+            Map<?, ?> projection = partitionProjection(table, options);
+            boolean glue = projection.isEmpty() && "glue".equalsIgnoreCase(options.get("hive.metastore"));
+            boolean canonical = Boolean.parseBoolean(
+                    options.get("hive.metastore.glue.assume-canonical-partition-keys"));
+            return converter.hivePartitionConstraint(conjuncts, keys, projection, glue, canonical);
         } catch (ReflectiveOperationException | RuntimeException e) {
             LOG.warn("Failed to recover Hive partition pruning for a local Trino filter", e);
             return Constraint.alwaysTrue();
         }
+    }
+
+    // HiveMetastoreClosure projects partitions before consulting Glue. An injected partition
+    // column needs its exact value in the summary even when Glue could not render that literal.
+    private static Map<?, ?> partitionProjection(ConnectorTableHandle table, Map<String, String> options)
+            throws ReflectiveOperationException {
+        if (Boolean.parseBoolean(options.get("hive.partition-projection-enabled"))) {
+            Optional<?> parameters = (Optional<?>) table.getClass().getMethod("getTableParameters").invoke(table);
+            if (parameters.isPresent()) {
+                Map<?, ?> properties = (Map<?, ?>) parameters.get();
+                if ("true".equalsIgnoreCase((String) properties.get("projection.enabled"))
+                        && !"true".equalsIgnoreCase((String) properties.get("trino.partition_projection.ignore"))) {
+                    return properties;
+                }
+            }
+        }
+        return Collections.emptyMap();
     }
 
     @Override

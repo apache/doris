@@ -40,6 +40,7 @@ import com.google.common.collect.Lists;
 import io.airlift.slice.Slices;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.Constraint;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
@@ -60,9 +61,11 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 
 import java.math.BigDecimal;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TimeZone;
 
 
@@ -99,7 +102,9 @@ public class TrinoConnectorPredicateConverter {
 
     // Only independent equalities can be used to recover Hive partition pruning after fallback.
     // getConjuncts splits AND only. Never extract an arm of OR or remove a cast.
-    TupleDomain<ColumnHandle> hivePartitionDomain(List<Expr> conjuncts, List<?> partitionColumns, boolean glue) {
+    Constraint hivePartitionConstraint(List<Expr> conjuncts, List<?> partitionColumns,
+            Map<?, ?> projection, boolean glue, boolean assumeCanonicalKeys) {
+        Set<ColumnHandle> predicateOnly = new HashSet<>();
         TupleDomain<ColumnHandle> partitions = TupleDomain.all();
         for (Expr conjunct : conjuncts) {
             for (Expr term : conjunct.getConjuncts()) {
@@ -108,7 +113,8 @@ public class TrinoConnectorPredicateConverter {
                     continue;
                 }
                 String name = ((SlotRef) term.getChild(0)).getColumnName();
-                if (!partitionColumns.contains(trinoConnectorColumnHandleMap.get(name))) {
+                ColumnHandle column = trinoConnectorColumnHandleMap.get(name);
+                if (!partitionColumns.contains(column)) {
                     continue;
                 }
                 Type type = trinoConnectorColumnMetadataMap.get(name).getType();
@@ -116,20 +122,43 @@ public class TrinoConnectorPredicateConverter {
                 if (!isExactPartitionLiteral(type, literal)) {
                     continue;
                 }
-                // Trino 435 GlueExpressionUtil puts raw names and quoted values into a Glue expression.
-                if (glue && (!name.matches("[a-zA-Z_][a-zA-Z_0-9]*") || (literal instanceof StringLiteral
-                        && (literal.getStringValue().contains("'") || literal.getStringValue().contains("\\"))))) {
-                    continue;
-                }
                 try {
                     partitions = partitions.intersect(binaryPredicateConverter((BinaryPredicate) term));
+                    // DateProjection compares instants before formatting. Hive parses the formatted
+                    // partition names as ISO dates, so compare those values only after projection.
+                    boolean projectedDate = literal instanceof DateLiteral && projection.entrySet().stream()
+                            .anyMatch(e -> ("projection." + name + ".type").equalsIgnoreCase((String) e.getKey())
+                                    && "date".equalsIgnoreCase((String) e.getValue()));
+                    if (projectedDate || (glue && !canUseGlueExpression(name, literal, assumeCanonicalKeys))) {
+                        predicateOnly.add(column);
+                    }
                 } catch (AnalysisException e) {
                     // An inexact decimal must stay local even if another partition key is usable.
                     continue;
                 }
             }
         }
-        return partitions;
+        if (predicateOnly.isEmpty() || partitions.isNone()) {
+            return new Constraint(partitions);
+        }
+        // Hive can still prune materialized partitions after projection or Glue lookup.
+        // The SPI requires the predicate to check at least the entire summary.
+        TupleDomain<ColumnHandle> summary = partitions.filter((column, domain) -> !predicateOnly.contains(column));
+        return new Constraint(summary, partitions.asPredicate(), partitions.getDomains().get().keySet());
+    }
+
+    private static boolean canUseGlueExpression(String name, LiteralExpr literal, boolean assumeCanonicalKeys) {
+        // GlueExpressionUtil in Trino 435 skips dates, and non-strings unless canonical keys are enabled.
+        if (literal instanceof DateLiteral || (!assumeCanonicalKeys && !(literal instanceof StringLiteral))) {
+            return true;
+        }
+        if (literal instanceof BoolLiteral || !name.matches("[a-zA-Z_][a-zA-Z_0-9]*")) {
+            return false;
+        }
+        // Glue GetPartitions limits the character set. Trino wraps strings without escaping them.
+        return !(literal instanceof StringLiteral) || literal.getStringValue().codePoints().allMatch(c ->
+                c == '\r' || c == '\n' || c == '\t' || (c >= 0x20 && c != '\'' && c != '\\'
+                        && (c < 0xD800 || c > 0xDFFF) && c != 0xFFFE && c != 0xFFFF));
     }
 
     private static boolean isExactPartitionLiteral(Type type, LiteralExpr literal) {
