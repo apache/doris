@@ -32,7 +32,14 @@ import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteStatistics;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.mvcc.MvccTable;
+import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
+import org.apache.doris.datasource.scan.PluginDrivenScanNode;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.scheduler.exception.JobException;
@@ -46,6 +53,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -192,8 +200,22 @@ public class ConnectorRewriteDriver {
     public ConnectorProcedureResult run() throws UserException {
         // STEP 0: ask the connector to plan the bin-packed groups, scoped by the lowered WHERE (null = no WHERE).
         List<ConnectorRewriteGroup> groups;
+        Optional<MvccSnapshot> operationSnapshot;
+        ConnectorTableHandle rewriteHandle;
         try {
-            groups = procedureOps.planRewrite(session, tableHandle, procedureName, properties, whereCondition,
+            operationSnapshot = operationSnapshot(ctx, table);
+            if (table instanceof PluginDrivenMvccExternalTable) {
+                MvccSnapshot pin = operationSnapshot.orElse(null);
+                if (!(pin instanceof PluginDrivenMvccSnapshot)
+                        || !((PluginDrivenMvccSnapshot) pin).supportsSharedRewriteSnapshot()) {
+                    throw new DorisConnectorException(
+                            "The installed connector does not support shared rewrite snapshots."
+                                    + " Upgrade the connector.");
+                }
+            }
+            rewriteHandle = PluginDrivenScanNode.applyMvccSnapshotPin(
+                    metadata, session, tableHandle, operationSnapshot);
+            groups = procedureOps.planRewrite(session, rewriteHandle, procedureName, properties, whereCondition,
                     partitionNames);
         } catch (DorisConnectorException e) {
             throw new UserException(e.getMessage(), e);
@@ -212,7 +234,7 @@ public class ConnectorRewriteDriver {
         ConnectorTransaction connectorTx;
         long txnId;
         try {
-            connectorTx = metadata.beginTransaction(session, tableHandle);
+            connectorTx = metadata.beginTransaction(session, rewriteHandle);
             txnId = txnManager.begin(connectorTx);
         } catch (DorisConnectorException e) {
             throw new UserException(e.getMessage(), e);
@@ -300,6 +322,25 @@ public class ConnectorRewriteDriver {
             sourceFilePaths.addAll(group.getDataFilePaths());
         }
         return sourceFilePaths;
+    }
+
+    static Optional<MvccSnapshot> operationSnapshot(ConnectContext ctx, ExternalTable table) {
+        return table instanceof MvccTable
+                ? ctx.getStatementContext().getSnapshot(table, Optional.empty(), Optional.empty())
+                : Optional.empty();
+    }
+
+    static void pinOperationSnapshot(ConnectContext ctx, ExternalTable table) {
+        if (!(table instanceof MvccTable) || operationSnapshot(ctx, table).isPresent()) {
+            return;
+        }
+        StatementContext statementContext = ctx.getStatementContext();
+        if (table instanceof PluginDrivenMvccExternalTable) {
+            statementContext.setSnapshot(new MvccTableInfo(table),
+                    ((PluginDrivenMvccExternalTable) table).loadRewriteSnapshot());
+        } else {
+            statementContext.loadSnapshots(table, Optional.empty(), Optional.empty());
+        }
     }
 
     private void runGroups(List<ConnectorRewriteGroup> groups, long txnId, ConnectorTransaction connectorTx)

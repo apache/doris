@@ -785,7 +785,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             // The pinned-snapshot re-scan reads the manifest list + manifests (remote IO), so it must run
             // under the FE-injected auth context (Kerberos UGI), mirroring commit()'s manifest scan.
             context.executeAuthenticated(() -> {
-                TableScan scan = table.newScan();
+                TableScan scan = IcebergScanPlanning.newRewriteScan(table).project(table.schema());
                 if (startingSnapshotId >= 0) {
                     scan = scan.useSnapshot(startingSnapshotId);
                 }

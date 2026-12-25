@@ -55,6 +55,8 @@ import java.util.function.Supplier;
  */
 public class PluginDrivenMvccSnapshot implements MvccSnapshot {
 
+    static final String REWRITE_SNAPSHOT_KEY = "doris.rewrite.snapshot";
+
     public enum PartitionViewState {
         DEFERRED,
         MATERIALIZED,
@@ -232,6 +234,11 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
 
     public ConnectorMvccSnapshot getConnectorSnapshot() {
         return connectorSnapshot;
+    }
+
+    /** Whether the connector acknowledges using this read baseline for rewrite commit validation. */
+    public boolean supportsSharedRewriteSnapshot() {
+        return "true".equals(connectorSnapshot.getProperties().get(REWRITE_SNAPSHOT_KEY));
     }
 
     /**

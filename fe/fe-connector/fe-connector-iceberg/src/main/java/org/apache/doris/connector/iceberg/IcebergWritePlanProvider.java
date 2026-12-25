@@ -979,6 +979,13 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         if (handle.isOverwrite()) {
             throw new DorisConnectorException("REWRITE writes cannot be overwrite operations");
         }
+        long writeSchemaId = rewriteSchemaContext.getSchema().schemaId();
+        // A schema-only commit can recreate a field under the same name while preserving the snapshot ID.
+        if (tableHandle.getSchemaId() != writeSchemaId) {
+            throw new DorisConnectorException("Iceberg rewrite source schema " + tableHandle.getSchemaId()
+                    + " differs from write schema " + writeSchemaId + "; retry the rewrite");
+        }
+        tableHandle.validateRewriteSchema(rewriteSchemaContext.getSchema());
         TIcebergTableSink tSink = buildSink(table, tableHandle, handle, rewriteSchemaContext);
         tSink.setWriteType(TIcebergWriteType.REWRITE);
         if (IcebergWriterHelper.getFormatVersion(table) >= 3) {

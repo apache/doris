@@ -162,6 +162,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     // typed ConnectorMvccSnapshot has snapshotId/schemaId carriers but no ref field). NOT a BE scan option.
     static final String REF_PROPERTY = "iceberg.scan.ref";
     private static final String EMPTY_PARTITION_STYLE_PROPERTY = "iceberg.empty.partition.style";
+    private static final String SCHEMA_FINGERPRINT_PROPERTY = "iceberg.schema.fingerprint";
+    // Set by the engine's rewrite snapshot loader on the shared statement scope.
+    static final String REWRITE_SNAPSHOT_KEY = "doris.rewrite.snapshot";
 
     // Iceberg v3 row-lineage hidden columns. Local literal copies of the Doris-side constants — the
     // connector cannot import fe-core. Column names mirror IcebergUtils.ICEBERG_ROW_ID_COL /
@@ -3072,6 +3075,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     public Optional<ConnectorMvccSnapshot> beginQuerySnapshot(
             ConnectorSession session, ConnectorTableHandle handle) {
         IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
+        if (session != null && Boolean.TRUE.equals(session.getStatementScope().getIfPresent(REWRITE_SNAPSHOT_KEY))) {
+            return Optional.of(rewriteSnapshot(loadTable(session, iceHandle)));
+        }
         TableIdentifier id = TableIdentifier.of(iceHandle.getDbName(), iceHandle.getTableName());
         // A null latestSnapshotCache (iceberg.rest.session=user, where a shared table-keyed hit would bypass the
         // per-user loadTable authorization) reads live per-user every call, so authorization runs every time (no
@@ -3094,13 +3100,27 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
         // SQL result-cache identity and column binding must describe the same read generation. The engine
         // must not combine this snapshot/schema pin with an independently expiring name-keyed schema cache.
+        return Optional.of(snapshotBuilder(pin).build());
+    }
+
+    private ConnectorMvccSnapshot rewriteSnapshot(Table table) {
+        Schema schema = table.schema();
+        IcebergLatestSnapshotCache.CachedSnapshot pin = snapshotPin(table, schema.schemaId());
+        ConnectorMvccSnapshot.Builder snapshot = snapshotBuilder(pin).property(REWRITE_SNAPSHOT_KEY, "true");
+        if (pin.snapshotId >= 0) {
+            snapshot.property(SCHEMA_FINGERPRINT_PROPERTY, IcebergTableHandle.fingerprint(schema));
+        }
+        return snapshot.build();
+    }
+
+    private static ConnectorMvccSnapshot.Builder snapshotBuilder(IcebergLatestSnapshotCache.CachedSnapshot pin) {
         ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder()
                 .snapshotId(pin.snapshotId).schemaId(pin.schemaId).retainSchema(true)
                 .statistics(pin.statistics);
         if (pin.snapshotId < 0) {
             snapshot.property(EMPTY_PARTITION_STYLE_PROPERTY, pin.emptyPartitionStyle.name());
         }
-        return Optional.of(snapshot.build());
+        return snapshot;
     }
 
     /**
@@ -3139,12 +3159,16 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
 
     private IcebergLatestSnapshotCache.CachedSnapshot latestSnapshotPin(Table table) {
         IcebergEncryptionRead.check(table, catalogProps, context);
+        return snapshotPin(table, table.schema().schemaId());
+    }
+
+    private static IcebergLatestSnapshotCache.CachedSnapshot snapshotPin(Table table, int schemaId) {
         Snapshot current = table.currentSnapshot();
         ConnectorMvccPartitionView.Style emptyPartitionStyle = IcebergPartitionUtils.isValidRelatedTable(table)
                 ? ConnectorMvccPartitionView.Style.RANGE
                 : ConnectorMvccPartitionView.Style.UNPARTITIONED;
         return new IcebergLatestSnapshotCache.CachedSnapshot(
-                current == null ? -1L : current.snapshotId(), table.schema().schemaId(), emptyPartitionStyle,
+                current == null ? -1L : current.snapshotId(), schemaId, emptyPartitionStyle,
                 IcebergPuffinStatistics.read(table, current));
     }
 
@@ -3274,7 +3298,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         ConnectorMvccPartitionView.Style emptyPartitionStyle = ConnectorMvccPartitionView.Style.valueOf(
                 snapshot.getProperties().getOrDefault(EMPTY_PARTITION_STYLE_PROPERTY,
                         ConnectorMvccPartitionView.Style.UNPARTITIONED.name()));
-        return iceHandle.withSnapshot(snapshotId, ref, snapshot.getSchemaId(), emptyPartitionStyle);
+        return iceHandle.withSnapshot(snapshotId, ref, snapshot.getSchemaId(), emptyPartitionStyle,
+                snapshot.getProperties().get(SCHEMA_FINGERPRINT_PROPERTY));
     }
 
     /**

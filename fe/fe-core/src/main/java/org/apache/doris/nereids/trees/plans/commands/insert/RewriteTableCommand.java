@@ -23,9 +23,11 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -133,8 +135,19 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
                             + Util.getTempTableDisplayName(targetTableIf.getName()));
         }
 
+        StatementContext statementContext = ctx.getStatementContext();
+        boolean prepareConnectorRewrite = statementContext.getRewriteSourceFilePaths() != null
+                && targetTableIf instanceof PluginDrivenMvccExternalTable;
         BuildResult buildResult;
         try {
+            if (prepareConnectorRewrite) {
+                // Load the group's pinned snapshot under its timeout, before taking planner locks.
+                statementContext.loadSnapshots(targetTableIf, Optional.empty(), Optional.empty());
+                Status cancelled = stmtExecutor.getPendingCancelReason();
+                if (cancelled != null && !cancelled.ok()) {
+                    throw new AnalysisException("Rewrite is cancelled: " + cancelled.getErrorMsg());
+                }
+            }
             buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf);
         } catch (Throwable e) {
             Throwables.throwIfInstanceOf(e, RuntimeException.class);

@@ -27,14 +27,17 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
 import org.apache.doris.connector.spi.procedure.ProcedureExecutionMode;
@@ -42,11 +45,16 @@ import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.SessionContext;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.datasource.plugin.PluginDrivenSchemaCacheValue;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
@@ -245,14 +253,58 @@ public class ConnectorExecuteActionTest {
         Mockito.when(f.procedureOps.buildRewriteResult(Mockito.anyString(), Mockito.any()))
                 .thenReturn(rewriteResult("0", "0", "0", "0"));
 
+        PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) f.table.getCatalog();
+        Mockito.when(f.db.getCatalog()).thenReturn(catalog);
+        Mockito.when(f.db.getFullName()).thenReturn(REMOTE_DB);
+        ConnectorTableHandle pinnedHandle = Mockito.mock(ConnectorTableHandle.class);
+        ConnectorMvccSnapshot pin = ConnectorMvccSnapshot.builder().snapshotId(12L)
+                .schemaId(3L).retainSchema(true).property("doris.rewrite.snapshot", "true").build();
+        Mockito.when(f.metadata.beginQuerySnapshot(f.session, scanHandle)).thenReturn(Optional.of(pin));
+        Mockito.when(f.metadata.applySnapshot(f.session, scanHandle, pin)).thenReturn(pinnedHandle);
+        Mockito.when(f.metadata.getTableSchema(f.session, pinnedHandle, pin)).thenReturn(
+                new ConnectorTableSchema(REMOTE_TBL,
+                        Collections.singletonList(new ConnectorColumn("a", ConnectorType.of("INT"), "", true, null)),
+                        "", Collections.singletonMap(ConnectorTableSchema.PARTITION_COLUMNS_KEY, "a")));
+        Mockito.when(f.metadata.fromRemoteColumnName(f.session, REMOTE_DB, REMOTE_TBL, "a")).thenReturn("a");
+        Mockito.when(f.metadata.getPartitionViewVersion(f.session, pinnedHandle)).thenReturn(Optional.empty());
+        Mockito.when(f.metadata.getMvccPartitionView(f.session, pinnedHandle))
+                .thenThrow(new AssertionError("A rewrite with no groups must skip partition enumeration"));
+        PluginDrivenMvccExternalTable table = new PluginDrivenMvccExternalTable(
+                1L, "local_tbl", REMOTE_TBL, catalog, f.db) {
+            @Override
+            protected synchronized void makeSureInitialized() {
+                // The fixture supplies the catalog, connector and table handle directly.
+            }
+
+            @Override
+            protected Optional<SchemaCacheValue> getLatestSchemaCacheValue() {
+                // The latest schema cannot resolve the WHERE column. Binding must use the selected read schema.
+                return Optional.of(new PluginDrivenSchemaCacheValue(
+                        Collections.emptyList(), Collections.emptyList(), Collections.emptyList()));
+            }
+        };
+
         Expression where = new GreaterThan(new UnboundSlot("a"), new IntegerLiteral(5));
         ConnectorExecuteAction action = new ConnectorExecuteAction("rewrite_data_files",
-                f.props, Optional.empty(), Optional.of(where), f.table);
-        ResultSet rs = action.execute(f.table);
-        Mockito.verify(f.metadata).getTableHandle(f.session, REMOTE_DB, REMOTE_TBL);
+                f.props, Optional.empty(), Optional.of(where), table);
+        InternalCatalog internalCatalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(internalCatalog.getName()).thenReturn(InternalCatalog.INTERNAL_CATALOG_NAME);
+        Mockito.when(env.getInternalCatalog()).thenReturn(internalCatalog);
+        Mockito.when(env.getSqlCacheManager()).thenReturn(new NereidsSqlCacheManager());
+        ConnectContext ctx = new ConnectContext();
+        ctx.setEnv(env);
+        ctx.setStatementContext(new StatementContext(ctx, null));
+        ResultSet rs;
+        try (MockedStatic<ConnectContext> ctxStatic = Mockito.mockStatic(ConnectContext.class)) {
+            ctxStatic.when(ConnectContext::get).thenReturn(ctx);
+            rs = action.execute(table);
+        }
+        Mockito.verify(f.metadata).beginQuerySnapshot(f.session, scanHandle);
+        Mockito.verify(f.metadata, Mockito.never()).getMvccPartitionView(Mockito.any(), Mockito.any());
+        Mockito.verify(f.metadata, Mockito.never()).beginTransaction(Mockito.any(), Mockito.any());
 
         ArgumentCaptor<ConnectorPredicate> captor = ArgumentCaptor.forClass(ConnectorPredicate.class);
-        Mockito.verify(f.procedureOps).planRewrite(Mockito.eq(f.session), Mockito.eq(scanHandle),
+        Mockito.verify(f.procedureOps).planRewrite(Mockito.eq(f.session), Mockito.eq(pinnedHandle),
                 Mockito.eq("rewrite_data_files"), Mockito.anyMap(), captor.capture(), Mockito.anyList());
         ConnectorPredicate lowered = captor.getValue();
         Assertions.assertNotNull(lowered,

@@ -19,12 +19,21 @@ package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
 
+import org.apache.iceberg.DataTableScan;
+import org.apache.iceberg.SchemaAwareDataTableScan;
 import org.apache.iceberg.SupportsDistributedScanPlanning;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableScan;
 
 /** Checks native table capabilities before snapshot wrappers replace them with BaseTable defaults. */
-final class IcebergScanPlanning {
+public final class IcebergScanPlanning {
     private IcebergScanPlanning() {}
+
+    /** A schema-only commit can leave the snapshot on an older schema. Preserve catalog-specific scans. */
+    public static TableScan newRewriteScan(Table table) {
+        TableScan scan = table.newScan();
+        return scan.getClass() == DataTableScan.class ? SchemaAwareDataTableScan.newScan(table) : scan;
+    }
 
     /** Whether the SDK table plans its scans on the catalog server ({@code RESTTable}), not from local manifests. */
     static boolean requiresServerSideScanPlanning(Table table) {
