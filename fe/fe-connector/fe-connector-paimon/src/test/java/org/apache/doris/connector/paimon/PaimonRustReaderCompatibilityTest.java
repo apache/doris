@@ -552,6 +552,64 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void mixedFormatMergeRetainsTombstonesAndReinsertions() throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), Map.of("read.batch-size", "1"));
+        commit(table, GenericRow.of(1, 10), GenericRow.of(2, 20), GenericRow.of(3, 30));
+        for (String format : Arrays.asList("orc", "avro", "parquet")) {
+            table.schemaManager().commitChanges(Collections.singletonList(
+                    SchemaChange.setOption("file.format", format)));
+            table = FileStoreTableFactory.create(table.fileIO(), table.location());
+            if ("orc".equals(format)) {
+                commit(table, GenericRow.ofKind(RowKind.DELETE, 1, 10), GenericRow.of(2, null));
+                assertRead(table, true, row -> row.getInt(0), Arrays.asList(2, 3));
+            } else if ("avro".equals(format)) {
+                commit(table, GenericRow.of(1, 11), GenericRow.ofKind(RowKind.DELETE, 3, 30));
+                assertRead(table, true, row -> row.isNullAt(1) ? null : row.getInt(1), Arrays.asList(11, null));
+            } else {
+                commit(table, GenericRow.of(2, 22), GenericRow.of(3, 33));
+                assertRead(table, true, row -> row.getInt(1), Arrays.asList(11, 22, 33));
+            }
+        }
+        DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        Assertions.assertEquals(4, split.dataFiles().size());
+        Assertions.assertEquals(Arrays.asList("avro", "orc", "parquet", "parquet"),
+                split.dataFiles().stream().map(file -> file.fileFormat()).sorted().toList());
+        // An extra run exceeds the four-file Rust merge budget but must preserve the same rows.
+        commit(table, GenericRow.of(1, 11));
+        assertRead(table, false, row -> row.getInt(1), Arrays.asList(11, 22, 33));
+    }
+
+    @Test
+    public void droppedAndRecreatedNameDoesNotExposeOldValues() throws Exception {
+        for (String format : Arrays.asList("parquet", "orc", "avro")) {
+            FileStoreTable table = table(DataTypes.INT(), Map.of("file.format", format));
+            commit(table, GenericRow.of(1, 41), GenericRow.of(2, 42));
+            int originalId = table.rowType().getFields().get(1).id();
+            table.schemaManager().commitChanges(Collections.singletonList(SchemaChange.dropColumn("v")));
+            table.schemaManager().commitChanges(Collections.singletonList(SchemaChange.addColumn("v", DataTypes.INT())));
+            table = FileStoreTableFactory.create(table.fileIO(), table.location());
+            Assertions.assertNotEquals(originalId, table.rowType().getFields().get(1).id());
+            commit(table, GenericRow.of(2, 22), GenericRow.of(3, 33));
+            assertRead(table, true, row -> row.isNullAt(1) ? null : row.getInt(1), Arrays.asList(null, 22, 33));
+        }
+    }
+
+    @Test
+    public void partialUpdateMatchesSdkAcrossDeleteAndReinsert() throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("a", DataTypes.INT()).column("b", DataTypes.INT()).primaryKey("id"),
+                Map.of("merge-engine", "partial-update", "partial-update.remove-record-on-delete", "true"));
+        commit(table, GenericRow.of(1, 11, 12), GenericRow.of(2, 21, 22));
+        commit(table, GenericRow.ofKind(RowKind.DELETE, 1, 11, 12), GenericRow.of(2, null, 23));
+        assertRead(table, true, row -> row.getInt(0), Collections.singletonList(2));
+        // In an uncompacted partial-update merge, the delete hides the row but the next
+        // non-null update to b still inherits a from the earlier value in the same merge.
+        commit(table, GenericRow.of(1, null, 13));
+        assertRead(table, true, row -> Arrays.asList(row.getInt(0), row.getInt(1),
+                row.getInt(2)), Arrays.asList(Arrays.asList(1, 11, 13), Arrays.asList(2, 21, 23)));
+    }
+
+    @Test
     public void signedZeroSurvivesActualFilePlanning() throws Exception {
         for (String format : Arrays.asList("parquet", "orc", "avro")) {
             FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT())

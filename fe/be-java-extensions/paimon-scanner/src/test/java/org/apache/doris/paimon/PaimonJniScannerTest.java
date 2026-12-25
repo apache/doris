@@ -1288,6 +1288,64 @@ public class PaimonJniScannerTest {
         Assertions.assertEquals(0, PaimonTableCache.size());
     }
 
+    @Test
+    public void readFailureRemainsPrimaryWhenCleanupAlsoFails() throws Exception {
+        for (String mode : Arrays.asList("checked", "unchecked", "same")) {
+            PaimonJniScanner scanner = new PaimonJniScanner(1, createBaseParams());
+            IOException readFailure = new IOException("injected batch read failure");
+            AtomicInteger closes = new AtomicInteger();
+            RecordReader<InternalRow> reader = new RecordReader<InternalRow>() {
+                @Override
+                public RecordIterator<InternalRow> readBatch() throws IOException {
+                    throw readFailure;
+                }
+
+                @Override
+                public void close() throws IOException {
+                    if (closes.incrementAndGet() == 1) {
+                        if ("same".equals(mode)) {
+                            throw readFailure;
+                        }
+                        if ("unchecked".equals(mode)) {
+                            throw new IllegalStateException("unchecked close failure");
+                        }
+                        throw new IOException("checked close failure");
+                    }
+                }
+            };
+            RetryableIOManager ioManager = new RetryableIOManager();
+            Field readerField = PaimonJniScanner.class.getDeclaredField("reader");
+            readerField.setAccessible(true);
+            readerField.set(scanner, reader);
+            Field ioManagerField = PaimonJniScanner.class.getDeclaredField("ioManager");
+            ioManagerField.setAccessible(true);
+            ioManagerField.set(scanner, ioManager);
+
+            RuntimeException failure = Assertions.assertThrows(RuntimeException.class, scanner::getNext);
+            Throwable root = failure;
+            while (root.getCause() != null) {
+                root = root.getCause();
+            }
+            Assertions.assertSame(readFailure, root);
+            Assertions.assertEquals(1, root.getSuppressed().length);
+            Throwable cleanup = root.getSuppressed()[0];
+            if ("same".equals(mode)) {
+                // Only the spill cleanup failure is distinct from the original exception.
+                Assertions.assertEquals("injected IO manager close failure", cleanup.getMessage());
+            } else {
+                Assertions.assertTrue(cleanup.toString().contains("close failure"));
+                Assertions.assertEquals(1, cleanup.getSuppressed().length);
+            }
+            Assertions.assertEquals(1, ioManager.closeCalls.get());
+            scanner.close();
+            scanner.close();
+            Assertions.assertEquals(2, closes.get());
+            Assertions.assertEquals(2, ioManager.closeCalls.get());
+            Assertions.assertNull(readerField.get(scanner));
+            Assertions.assertNull(ioManagerField.get(scanner));
+        }
+    }
+
     private Map<String, String> createBaseParams() {
         Map<String, String> params = new HashMap<>();
         params.put("required_fields", "");

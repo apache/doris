@@ -45,6 +45,13 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 INSERT INTO paimon.${database}.zeros_${fmt} VALUES (1, CAST('-0.0' AS DOUBLE));
                 INSERT INTO paimon.${database}.zeros_${fmt} VALUES (2, CAST('0.0' AS DOUBLE));
                 INSERT INTO paimon.${database}.zeros_${fmt} VALUES (3, NULL), (4, -1.0D), (5, 1.0D);
+                CREATE TABLE paimon.${database}.recreated_${fmt} (id INT, v INT)
+                    USING paimon TBLPROPERTIES ('file.format'='${fmt}', 'primary-key'='id', 'bucket'='1',
+                        'write-only'='true', 'deletion-vectors.enabled'='false');
+                INSERT INTO paimon.${database}.recreated_${fmt} VALUES (1,41),(2,42);
+                ALTER TABLE paimon.${database}.recreated_${fmt} DROP COLUMN v;
+                ALTER TABLE paimon.${database}.recreated_${fmt} ADD COLUMN v INT;
+                INSERT INTO paimon.${database}.recreated_${fmt} VALUES (2,22),(3,33);
                 CREATE TABLE paimon.${database}.versions_${fmt} (id INT, v STRING, seq INT, rk STRING)
                     USING paimon TBLPROPERTIES ('file.format'='${fmt}', 'primary-key'='id', 'bucket'='1',
                         'write-only'='true', 'deletion-vectors.enabled'='false',
@@ -56,6 +63,13 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             """
         }
         spark_paimon_multi """
+            CREATE TABLE paimon.${database}.reinsert (id INT, a INT, b INT, rk STRING)
+                USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+                    'deletion-vectors.enabled'='false', 'merge-engine'='partial-update',
+                    'partial-update.remove-record-on-delete'='true', 'rowkind.field'='rk');
+            INSERT INTO paimon.${database}.reinsert VALUES (1,11,12,'+I'),(2,21,22,'+I');
+            INSERT INTO paimon.${database}.reinsert VALUES (1,11,12,'-D'),(2,NULL,23,'+I');
+            INSERT INTO paimon.${database}.reinsert VALUES (1,NULL,13,'+I');
             CREATE TABLE paimon.${database}.mixed_history (id INT, v VARCHAR(10), pt INT)
                 USING paimon PARTITIONED BY (pt) TBLPROPERTIES ('bucket'='-1', 'write-only'='true');
             INSERT INTO paimon.${database}.mixed_history VALUES (1,'abcdef',1),(2,NULL,1),(3,'xyzuvw',1);
@@ -145,8 +159,13 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 }
                 check("select id from ${zeros} where d <=> null", [[3]])
                 check("select id from ${zeros} where id>1 and d=0", [[2]])
+                // Reusing a name must not make the old field ID visible, even as a filter-only column.
+                String recreated = "recreated_${fmt}"
+                check("select id,v from ${recreated} order by id", [[1,null],[2,22],[3,33]], ["jni"], ["rust"])
+                check("select id from ${recreated} where v is null", [[1]])
+                check("select id from ${recreated} where v in (41,42)", [])
                 String pk = "versions_${fmt}"
-                check("select id,v,seq from ${pk} order by id", [[1,"new",2],[2,"keep",3],[4,null]],
+                check("select id,v,seq from ${pk} order by id", [[1,"new",2],[2,"keep",3],[4,null,2]],
                         ["jni"], ["rust"])
                 check("select id from ${pk} where v in ('stale','removed','old')", [])
                 check("select id from ${pk} where v is null", [[4]])
@@ -167,6 +186,10 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                         struct_element(v[1],'y') from agg_${fn}""",
                         [[1,1,fn == "nested_update" ? null : 10,30]], ["jni"], ["jni"])
             }
+            check("select id,a,b from reinsert order by id", [[1,11,13],[2,21,23]], ["jni"], ["rust"])
+            check("select id from reinsert for version as of 2", [[2]])
+            check("select id from reinsert where a=11 and b=13", [[1]])
+            check("select id from reinsert where b in (12,22)", [])
             def oldRows = [[1,"abc"],[2,null],[3,"xyz"]]
             def newRows = [[4,"abc"],[5,"def"],[6,null]]
             check("select id,v from mixed_history where pt=1 order by id", oldRows, ["jni"], ["jni"])
@@ -178,6 +201,22 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             check("select v,count(*) from mixed_history group by v order by v nulls first",
                     [[null,2],["abc",2],["def",1],["xyz",1]])
             check("select id from mixed_history where v like 'xy%' or pt=2 order by id", [[3],[4],[5],[6]])
+            // Allow metadata shortcuts as a separate pass. Counts must include live rows only.
+            for (boolean pushDown : [false, true]) {
+                sql "set enable_push_down_no_group_agg=${pushDown}"
+                formats.each { fmt ->
+                    check("select count(*) from versions_${fmt}", [[3]])
+                    check("select count(v) from versions_${fmt}", [[2]])
+                    check("select count(*) from zeros_${fmt} where d=0", [[2]])
+                    check("select count(*) from recreated_${fmt} where v=41", [[0]])
+                    check("select min(id),max(id) from versions_${fmt}", [[1,4]])
+                }
+                check("select count(*) from mixed_history", [[6]])
+                check("select min(v),max(v),count(v) from mixed_history", [["abc","xyz",4]])
+                check("select count(*) from mixed_history where v='abc'", [[2]])
+                check("select count(*) from mixed_history where pt=3", [[0]])
+            }
+            sql "set enable_push_down_no_group_agg=false"
             check("select id from vectors where embedding is null", [[1]])
             check("select id from vectors where embedding[1]=1.5 and embedding[2]=-3.5", [[2]])
             check("select id,size(embedding) from vectors order by id", [[1,null],[2,2]], ["parquet"], ["rust"])

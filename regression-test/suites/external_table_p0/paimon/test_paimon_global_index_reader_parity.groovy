@@ -80,6 +80,16 @@ suite("test_paimon_global_index_reader_parity", "p0,external") {
                 assertFalse(profile.contains("PaimonJniReadBatchCalls"), profile)
             }
         }
+        checkPaimonReaders { check ->
+            // Index keys need not appear in the output. FULL also returns uncovered rows.
+            check("SELECT payload FROM indexed_values WHERE tag='green' ORDER BY payload NULLS LAST",
+                    [["second"],[null]], ["jni"], ["rust"])
+            check("SELECT id,payload FROM indexed_values WHERE id=20 OR tag='blue' ORDER BY id,payload",
+                    [[10,"first"],[10,"unindexed"],[20,"second"]])
+            check("SELECT id FROM indexed_values WHERE tag='green' AND payload IS NULL", [[40]])
+            check("""SELECT payload FROM indexed_values FOR VERSION AS OF ${indexedSnapshot}
+                    WHERE id=10""", [["first"]], ["jni"], ["rust"])
+        }
         for (int rust : [0, 1]) {
             sql "SET enable_paimon_rust_reader=${rust}"
             "order_qt_global_scan_${rust}" "SELECT id, tag, payload FROM indexed_values ORDER BY id, payload"
@@ -116,6 +126,9 @@ suite("test_paimon_global_index_reader_parity", "p0,external") {
                     WHERE `key` = 'global-index.query-in-reader.enabled'""")[0][0])
             "order_qt_global_deferred_${rust}" """SELECT id, tag, payload FROM indexed_values
                     WHERE id = 10 ORDER BY id, payload"""
+            verifyProfile(false, true)
+            assertEquals([["first"],["unindexed"]], sql("""SELECT payload FROM indexed_values
+                    WHERE id=10 ORDER BY payload"""))
             verifyProfile(false, true)
             "order_qt_global_deferred_residual_${rust}" """SELECT id, tag, payload FROM indexed_values
                     WHERE id = 10 AND payload = 'unindexed' ORDER BY id, payload"""
