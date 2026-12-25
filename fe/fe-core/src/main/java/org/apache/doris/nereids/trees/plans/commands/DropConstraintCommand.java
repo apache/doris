@@ -102,6 +102,8 @@ public class DropConstraintCommand extends Command implements ForwardWithSync {
         } finally {
             table.writeUnlock();
         }
+        Env.getCurrentEnv().onTableChanged(table, Env.QUERY_AND_MTMV_CACHES);
+        cascadeTables.forEach(t -> Env.getCurrentEnv().onTableChanged(t, Env.QUERY_AND_MTMV_CACHES));
     }
 
     private void checkAlterPriv(ConnectContext ctx, TableIf table)

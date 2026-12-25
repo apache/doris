@@ -1607,6 +1607,14 @@ public abstract class ExternalCatalog
         return catalogProperty.getOrDefault(LOWER_CASE_META_NAMES, "false");
     }
 
+    /**
+     * Whether this catalog can resolve databases/tables via a per-user live lookup path that uses
+     * {@code equalsIgnoreCase} instead of the shared {@code Locale.ROOT} name cache.
+     */
+    public boolean usesLiveCaseInsensitiveLookup() {
+        return false;
+    }
+
     @Override
     public int getLowerCaseTableNames() {
         return Integer.parseInt(catalogProperty.getOrDefault(LOWER_CASE_TABLE_NAMES,

@@ -446,8 +446,8 @@ public interface TableIf {
     }
 
     default void notifyConstraintChanged(List<TableIf> relatedTables) {
-        Env.getCurrentEnv().onTableChanged(this);
-        relatedTables.forEach(table -> Env.getCurrentEnv().onTableChanged(table));
+        Env.getCurrentEnv().onTableChanged(this, Env.QUERY_AND_MTMV_CACHES);
+        relatedTables.forEach(table -> Env.getCurrentEnv().onTableChanged(table, Env.QUERY_AND_MTMV_CACHES));
     }
 
     default void dropConstraint(String name, boolean replay) {
