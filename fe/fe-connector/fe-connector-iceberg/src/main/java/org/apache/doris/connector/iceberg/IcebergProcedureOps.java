@@ -49,6 +49,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -247,7 +248,8 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
     private List<ConnectorRewriteGroup> planInAuthScopeUntracked(IcebergTableHandle handle,
             IcebergRewriteDataFilesAction action, ConnectorSession session) {
         ZoneId sessionZone = IcebergTimeUtils.resolveSessionZone(session);
-        RewriteDataFilePlanner planner = new RewriteDataFilePlanner(action.buildRewriteParameters(), sessionZone);
+        RewriteDataFilePlanner.Parameters parameters = action.buildRewriteParameters();
+        RewriteDataFilePlanner planner = new RewriteDataFilePlanner(parameters, sessionZone);
         // Resolve the per-request ops before the auth scope (see runInAuthScope): a session=user fail-closed
         // surfaces verbatim.
         IcebergCatalogOps ops = catalogOpsResolver.apply(session);
@@ -275,7 +277,8 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
                         + handle.getDbName() + "." + handle.getTableName() + ": " + e.getMessage(), e);
             }
         }
-        return groups.stream().map(IcebergProcedureOps::toConnectorRewriteGroup).collect(Collectors.toList());
+        return groups.stream().map(IcebergProcedureOps::toConnectorRewriteGroup)
+                .collect(Collectors.toList());
     }
 
     private void checkRestManifestWrite(Table table, String procedure) {
@@ -430,6 +433,6 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
                 .map(dataFile -> dataFile.path().toString())
                 .collect(Collectors.toCollection(LinkedHashSet::new));
         return new ConnectorRewriteGroup(dataFilePaths, group.getDataFiles().size(),
-                group.getTotalSize(), group.getDeleteFileCount());
+                group.getTotalSize(), group.getDeleteFileCount(), OptionalLong.of(group.getTargetFileSizeBytes()));
     }
 }
