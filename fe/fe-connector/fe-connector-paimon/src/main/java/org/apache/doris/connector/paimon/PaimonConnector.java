@@ -680,7 +680,7 @@ public class PaimonConnector implements Connector {
     /**
      * Resolves a driver_url to a full, scheme-bearing URL string for FE driver registration,
      * delegating to the shared {@link JdbcDriverSupport#resolveDriverUrl} so the FE registration
-     * path and the BE-bound scan options ({@code PaimonScanPlanProvider.getBackendPaimonOptions})
+     * path and the BE-bound scan options ({@code PaimonScanProperties.getBackendPaimonOptions})
      * resolve a given driver_url identically.
      *
      * <p>FE security validation (format / {@code jdbc_driver_url_white_list} /

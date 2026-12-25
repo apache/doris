@@ -56,6 +56,22 @@ public class PaimonRustReaderSelectorTest {
     java.nio.file.Path tempDir;
 
     @Test
+    public void ordinarySplitsFallBackFromNativeToRustThenJni() throws Exception {
+        FileStoreTable table = table(fileLocation("routing"), Collections.emptyMap(), DataTypes.INT());
+        ConnectorSession session = enabledSession();
+        PaimonRustReaderSelector rust = selector(session, true, table, Collections.emptyMap(),
+                false, false, true);
+        PaimonReaderSelector readers = new PaimonReaderSelector(null, rust, false, false);
+        DataSplit parquet = split(file("data.parquet", table.schema().id(), null));
+        DataSplit orc = split(file("data.orc", table.schema().id(), null));
+
+        Assertions.assertEquals(PaimonReaderSelector.Reader.NATIVE, readers.select(parquet, true));
+        Assertions.assertEquals(PaimonReaderSelector.Reader.RUST, readers.select(parquet, false));
+        // A projected Variant disallows the Rust ORC reader.
+        Assertions.assertEquals(PaimonReaderSelector.Reader.JNI, readers.select(orc, false));
+    }
+
+    @Test
     public void compatibleSplitUsesRustOnlyWhenEveryPlanGateIsEnabled() throws Exception {
         FileStoreTable table = table(fileLocation("compatible"), Collections.emptyMap(), DataTypes.INT());
         DataSplit split = split(file("data.parquet", table.schema().id(), null));
@@ -287,7 +303,7 @@ public class PaimonRustReaderSelectorTest {
         TPaimonTableDesc original =
                 PaimonTableDescriptor.describeForScan(table, "db", "t", Collections.emptyMap());
         TPaimonTableDesc exact =
-                PaimonScanPlanProvider.vectorTableDescriptor(original, false);
+                PaimonVectorScanPlanner.vectorTableDescriptor(original, false);
         TableSchema schema = JsonSerdeUtil.fromJson(exact.getSchemaJson(), TableSchema.class);
         Assertions.assertEquals("full", schema.options().get("vector-index.search-mode"));
         Assertions.assertEquals("audit", exact.getBranch());
@@ -297,7 +313,7 @@ public class PaimonRustReaderSelectorTest {
         TableSchema ordinary = JsonSerdeUtil.fromJson(
                 original.getSchemaJson(), TableSchema.class);
         Assertions.assertEquals("fast", ordinary.options().get("vector-index.search-mode"));
-        Assertions.assertSame(original, PaimonScanPlanProvider.vectorTableDescriptor(original, true));
+        Assertions.assertSame(original, PaimonVectorScanPlanner.vectorTableDescriptor(original, true));
         Assertions.assertEquals(original.getStorageOptions(), exact.getStorageOptions());
     }
 

@@ -258,7 +258,7 @@ public class PaimonScanExplainTest {
     // ==================== FIX-A2: predicatesFromPaimon block ====================
 
     /** Serializes a predicate list into the paimon.predicate prop EXACTLY as production does
-     * (PaimonScanPlanProvider.encodeObjectToString = InstantiationUtil.serializeObject + Base64). */
+     * (PaimonScanUtils.encodeObjectToString = InstantiationUtil.serializeObject + Base64). */
     private static String encodePredicates(List<Predicate> predicates) throws Exception {
         return Base64.getEncoder().encodeToString(InstantiationUtil.serializeObject(predicates));
     }

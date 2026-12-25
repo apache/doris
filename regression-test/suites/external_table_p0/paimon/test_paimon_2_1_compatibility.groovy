@@ -38,7 +38,9 @@ suite("test_paimon_2_1_compatibility", "p0,external,paimon") {
     sql "CREATE DATABASE paimon_2_1_compatibility_db"
     sql "USE paimon_2_1_compatibility_db"
 
+    def rustPoint = "PaimonScan.testRustReader.paimon_2_1_compatibility"
     try {
+        GetDebugPoint().enableDebugPointForAllFEs(rustPoint, [timeout: 600])
         sql "set enable_file_scanner_v2=true"
         sql "set enable_profile=true"
         sql "set force_jni_scanner=true"
@@ -98,6 +100,7 @@ suite("test_paimon_2_1_compatibility", "p0,external,paimon") {
             exception "overflow"
         }
     } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(rustPoint)
         saved.each { key, value -> sql "set ${key}=${value}" }
     }
 }

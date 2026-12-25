@@ -431,7 +431,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
      * ({@code $audit_log} = {@code rowkind} + the base rowType, plus {@code $ro} / {@code $binlog}), so it
      * follows whichever snapshot the pin selected. Resolve the view with the pin's options applied and map
      * THAT — the same {@code Table.copy} the scan path performs in
-     * {@code PaimonScanPlanProvider.resolveScanTable}. Going through {@code schemaAt} instead would return
+     * {@code PaimonScanTableResolver.resolveScanTable}. Going through {@code schemaAt} instead would return
      * the BASE table's historical fields and drop the view's own columns.
      *
      * <p>Without this arm the view's schema was bound from LATEST while the scan read the pinned snapshot:
@@ -455,7 +455,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
 
     /**
      * The SYSTEM table resolved with {@code snapshot}'s scan options layered on — the metadata-side twin of
-     * {@code PaimonScanPlanProvider.resolveScanTable}, so the schema the query binds and the columns the
+     * {@code PaimonScanTableResolver.resolveScanTable}, so the schema the query binds and the columns the
      * scan reads come from the SAME view instance. A null snapshot, or one carrying no {@code @options} pin,
      * leaves the resolution byte-for-byte identical to the un-pinned path.
      */
@@ -467,7 +467,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
         Map<String, String> scanOptions = pinned.getScanOptions();
         if (PaimonScanParams.preservesBoundSchema(scanOptions) || PaimonScanParams.isOptionsPin(scanOptions)) {
             // Schema-derived wrappers must be built over the bound source before exposing their fields.
-            return new PaimonScanPlanProvider(catalogProperties, catalogOps, context).resolveScanTable(pinned);
+            return new PaimonScanTableResolver(catalogProperties, catalogOps, context).resolveScanTable(pinned);
         }
         return resolveTable(pinned);
     }

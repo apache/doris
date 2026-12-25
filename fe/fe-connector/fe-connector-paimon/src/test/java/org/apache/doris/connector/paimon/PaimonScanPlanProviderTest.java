@@ -150,6 +150,12 @@ public class PaimonScanPlanProviderTest {
     private static final String PAIMON_FILE_PATH_COL = "__paimon_file_path";
     private static final String PAIMON_ROW_POSITION_COL = "__paimon_row_index";
 
+    private static PaimonNativeRangePlanner nativePlanner(ConnectorContext context,
+            Map<String, String> token, long target, long weight) {
+        return new PaimonNativeRangePlanner("parquet", path -> PaimonScanUtils.normalizeUri(context, path, token),
+                Collections.emptyList(), weight, -1, ignored -> target);
+    }
+
     @Test
     public void vectorSchemaHistoryIsLoadedOncePerStatement(@TempDir Path directory) throws Exception {
         TableSchema schema = new TableSchema(0,
@@ -166,8 +172,6 @@ public class PaimonScanPlanProviderTest {
                     }
                     return method.invoke(original, args);
                 });
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());
         PaimonTableHandle handle = new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList());
         ConnectorVectorSearch search =
                 new ConnectorVectorSearch(
@@ -176,32 +180,35 @@ public class PaimonScanPlanProviderTest {
                                         new TVectorSearchParams().setColumn("v"))),
                         "_distance", true, Optional.empty());
         ConnectorSession session = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
-        Assertions.assertTrue(provider.compatibleVectorSchema(session, handle, counted, search));
+        PaimonVectorScanPlanner planner = new PaimonVectorScanPlanner(session, handle, counted,
+                Collections.emptyMap(), () -> 1L);
+        Assertions.assertTrue(planner.compatibleVectorSchema(search));
         int firstReadCount = reads.get();
         Assertions.assertTrue(firstReadCount > 0);
-        Assertions.assertTrue(provider.compatibleVectorSchema(session, handle, counted, search));
+        Assertions.assertTrue(planner.compatibleVectorSchema(search));
         Assertions.assertEquals(firstReadCount, reads.get());
         ConnectorSession otherStatement = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
-        Assertions.assertTrue(provider.compatibleVectorSchema(otherStatement, handle, counted, search));
+        Assertions.assertTrue(new PaimonVectorScanPlanner(otherStatement, handle, counted,
+                Collections.emptyMap(), () -> 1L).compatibleVectorSchema(search));
         Assertions.assertTrue(reads.get() > firstReadCount);
     }
 
     @Test
     public void coarseSizeIsLimitedToNativeColumnarFiles() {
         Assertions.assertEquals(512 * MB,
-                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.parquet", "orc", 512 * MB));
+                PaimonNativeRangePlanner.coarseSplitSizeForRawFile("a.parquet", "orc", 512 * MB));
         Assertions.assertEquals(512 * MB,
-                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.orc", "parquet", 512 * MB));
+                PaimonNativeRangePlanner.coarseSplitSizeForRawFile("a.orc", "parquet", 512 * MB));
         Assertions.assertEquals(-1,
-                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.avro", "avro", 512 * MB));
+                PaimonNativeRangePlanner.coarseSplitSizeForRawFile("a.avro", "avro", 512 * MB));
         Assertions.assertEquals(-1,
-                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.parquet", "parquet", 0));
+                PaimonNativeRangePlanner.coarseSplitSizeForRawFile("a.parquet", "parquet", 0));
     }
 
     @Test
     public void scanReuseNamespaceUsesConnectorType() {
         String prefix = new PaimonConnectorProvider().getType() + ".";
-        Assertions.assertTrue(PaimonScanPlanProvider.SCAN_REUSE_NAMESPACE.startsWith(prefix));
+        Assertions.assertTrue(PaimonScanUtils.SCAN_REUSE_NAMESPACE.startsWith(prefix));
     }
 
     @Test
@@ -219,7 +226,7 @@ public class PaimonScanPlanProviderTest {
         TPaimonBlobResource paimonBlobResource = new TPaimonBlobResource()
                 .setFileType(params.getFileType()).setHdfsParams(params.getHdfsParams())
                 .setProperties(params.getProperties()).setBrokerAddresses(params.getBrokerAddresses());
-        props.put(PaimonScanPlanProvider.BLOB_READ_RESOURCE, Base64.getEncoder().encodeToString(
+        props.put(PaimonScanProperties.BLOB_READ_RESOURCE, Base64.getEncoder().encodeToString(
                 new TSerializer(new TBinaryProtocol.Factory()).serialize(paimonBlobResource)));
         provider.populateScanLevelParams(params, props);
         Map<String, org.apache.doris.thrift.TBlobReadResource> resources = params.getBlobReadResources();
@@ -256,7 +263,7 @@ public class PaimonScanPlanProviderTest {
         Assertions.assertFalse(jniScan.isSetFileType());
         Assertions.assertEquals(paimonBlobResource, jniScan.getBlobReadResources().get("raw").getPaimonResource());
         Assertions.assertThrows(DorisConnectorException.class, () -> provider.populateScanLevelParams(
-                jniScan, Collections.singletonMap(PaimonScanPlanProvider.BLOB_READ_RESOURCE, "invalid")));
+                jniScan, Collections.singletonMap(PaimonScanProperties.BLOB_READ_RESOURCE, "invalid")));
         // Reusing params for eager content must not retain resources from descriptor mode.
         provider.populateScanLevelParams(params, Collections.emptyMap());
         Assertions.assertFalse(params.isSetBlobReadResources());
@@ -579,8 +586,8 @@ public class PaimonScanPlanProviderTest {
                 .build();
         RowType plain = RowType.builder().field("id", DataTypes.INT()).build();
 
-        Assertions.assertTrue(PaimonScanPlanProvider.containsTimestampType(nested));
-        Assertions.assertFalse(PaimonScanPlanProvider.containsTimestampType(plain));
+        Assertions.assertTrue(PaimonScanTableResolver.containsTimestampType(nested));
+        Assertions.assertFalse(PaimonScanTableResolver.containsTimestampType(plain));
     }
 
     @Test
@@ -595,9 +602,9 @@ public class PaimonScanPlanProviderTest {
                 DataTypes.FIELD(0, "ts", DataTypes.TIMESTAMP(6)),
                 DataTypes.FIELD(1, "id", DataTypes.INT()));
 
-        Assertions.assertFalse(PaimonScanPlanProvider.hasTimestampPrecisionNarrowing(
+        Assertions.assertFalse(PaimonScanTableResolver.hasTimestampPrecisionNarrowing(
                 samePrecision, current));
-        Assertions.assertTrue(PaimonScanPlanProvider.hasTimestampPrecisionNarrowing(
+        Assertions.assertTrue(PaimonScanTableResolver.hasTimestampPrecisionNarrowing(
                 widenedHistorical, current));
     }
 
@@ -611,11 +618,11 @@ public class PaimonScanPlanProviderTest {
                         : new org.apache.paimon.types.LocalZonedTimestampType(6);
                 DataType current = toLtz ? new org.apache.paimon.types.LocalZonedTimestampType(0)
                         : DataTypes.TIMESTAMP(0);
-                Assertions.assertTrue(PaimonScanPlanProvider.hasTimestampPrecisionNarrowing(historical, current));
-                Assertions.assertFalse(PaimonScanPlanProvider.hasTimestampPrecisionNarrowing(current, historical));
+                Assertions.assertTrue(PaimonScanTableResolver.hasTimestampPrecisionNarrowing(historical, current));
+                Assertions.assertFalse(PaimonScanTableResolver.hasTimestampPrecisionNarrowing(current, historical));
                 DataType equalPrecision = toLtz ? new org.apache.paimon.types.LocalZonedTimestampType(6)
                         : DataTypes.TIMESTAMP(6);
-                Assertions.assertFalse(PaimonScanPlanProvider.hasTimestampPrecisionNarrowing(
+                Assertions.assertFalse(PaimonScanTableResolver.hasTimestampPrecisionNarrowing(
                         historical, equalPrecision));
                 Identifier id = Identifier.create("db", "cross_family_" + toLtz);
                 catalog.createTable(id, Schema.newBuilder().column("ts", historical)
@@ -713,7 +720,7 @@ public class PaimonScanPlanProviderTest {
                     new ConnectorColumnRef("ts", ConnectorType.of("DATETIMEV2")),
                     ConnectorLiteral.ofDatetime(java.time.LocalDateTime.of(2025, 1, 1, 0, 0, 1)));
             fileIO.requireAuthentication = true;
-            Assertions.assertTrue(provider.requiresTimestampPrecisionRepair(session, pair, handle));
+            Assertions.assertTrue(provider.tables.requiresTimestampPrecisionRepair(session, pair, handle));
             int lists = fileIO.schemaLists;
             // Each SPI path may use a fresh provider; the statement scope must own the memo.
             provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops, context);
@@ -728,14 +735,14 @@ public class PaimonScanPlanProviderTest {
             Assertions.assertTrue(props.get("paimon.options_json").contains(
                     "\"doris.timestamp-precision-repair\":\"true\""));
             Assertions.assertEquals(lists, fileIO.schemaLists);
-            Assertions.assertTrue(provider.requiresTimestampPrecisionRepair(
+            Assertions.assertTrue(provider.tables.requiresTimestampPrecisionRepair(
                     sessionWithProps(Collections.emptyMap()), new FallbackReadFileStoreTable(fallback, main, true),
                     handle), "the narrowed branch can also be the wrapped branch");
             PaimonTableHandle ro = PaimonTableHandle.forSystemTable("db", "fallback", "ro", false);
             ro.setSysBaseTable(fallback);
             Table readOptimized = new ReadOptimizedTable(fallback);
             ro.setPaimonTable(readOptimized);
-            Assertions.assertTrue(provider.requiresTimestampPrecisionRepair(
+            Assertions.assertTrue(provider.tables.requiresTimestampPrecisionRepair(
                     sessionWithProps(Collections.emptyMap()), readOptimized, ro),
                     "$ro history reads must also stay inside the plugin authentication scope");
             for (String kind : Arrays.asList("audit_log", "binlog", "row_tracking")) {
@@ -744,7 +751,7 @@ public class PaimonScanPlanProviderTest {
                 system.setSystemTableSource(fallback);
                 Table wrapper = org.apache.paimon.table.system.SystemTableLoader.load(kind, fallback);
                 system.setPaimonTable(wrapper);
-                Assertions.assertTrue(provider.requiresTimestampPrecisionRepair(
+                Assertions.assertTrue(provider.tables.requiresTimestampPrecisionRepair(
                         sessionWithProps(Collections.emptyMap()), wrapper, system), kind);
             }
             FileStoreTable authorized = fallback.copy(Collections.singletonMap("query-auth.enabled", "true"));
@@ -784,7 +791,7 @@ public class PaimonScanPlanProviderTest {
             context.failAuth = true;
             Assertions.assertThrows(RuntimeException.class, () -> new PaimonScanPlanProvider(
                     PaimonCatalogProperties.of(Collections.emptyMap()), ops, context)
-                    .requiresTimestampPrecisionRepair(sessionWithProps(Collections.emptyMap()), pair, handle));
+                    .tables.requiresTimestampPrecisionRepair(sessionWithProps(Collections.emptyMap()), pair, handle));
         }
     }
 
@@ -945,7 +952,7 @@ public class PaimonScanPlanProviderTest {
         Assertions.assertNull(handle.getPaimonTable(), "precondition: transient table is null");
 
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops);
-        Table table = provider.resolveTable(handle);
+        Table table = provider.tables.resolveTable(handle);
 
         // WHY: this is the serde-survival safety net. With a null transient Table, the scan path's
         // only way to read rowType()/serialize the table for BE is to re-fetch it from the catalog
@@ -976,7 +983,7 @@ public class PaimonScanPlanProviderTest {
         Assertions.assertNull(sysHandle.getPaimonTable(), "precondition: transient table is null");
 
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops);
-        Table resolved = provider.resolveTable(sysHandle);
+        Table resolved = provider.tables.resolveTable(sysHandle);
 
         // WHY: BLOCKER fix — the scan path's own resolveTable used to ALWAYS reload via the 2-arg
         // base Identifier, so a deserialized sys handle would silently resolve and scan the BASE
@@ -1008,7 +1015,7 @@ public class PaimonScanPlanProviderTest {
         PaimonTableHandle handle = new PaimonTableHandle(
                 "db1", "t1", Collections.emptyList(), Collections.emptyList());
 
-        Assertions.assertThrows(RuntimeException.class, () -> provider.resolveTable(handle));
+        Assertions.assertThrows(RuntimeException.class, () -> provider.tables.resolveTable(handle));
         Assertions.assertTrue(ops.log.isEmpty(),
                 "auth failure must abort BEFORE the scan resolveTable getTable seam runs");
         Assertions.assertEquals(1, ctx.authCount);
@@ -1024,7 +1031,7 @@ public class PaimonScanPlanProviderTest {
         PaimonTableHandle handle = new PaimonTableHandle(
                 "db1", "t1", Collections.emptyList(), Collections.emptyList());
 
-        provider.resolveTable(handle); // null transient -> reload via the wrapped seam
+        provider.tables.resolveTable(handle); // null transient -> reload via the wrapped seam
         Assertions.assertEquals(Collections.singletonList("getTable:db1.t1"), ops.log);
         Assertions.assertEquals(1, ctx.authCount);
     }
@@ -1042,7 +1049,7 @@ public class PaimonScanPlanProviderTest {
         PaimonTableHandle handle = PaimonTableHandle.forSystemTable(
                 "db1", "t1", "snapshots", false);
 
-        Assertions.assertThrows(RuntimeException.class, () -> provider.resolveScanTable(handle));
+        Assertions.assertThrows(RuntimeException.class, () -> provider.tables.resolveScanTable(handle));
         Assertions.assertEquals(2, ctx.authCount,
                 "the system wrapper and its base source must each reload inside authentication");
         Assertions.assertEquals(1, ops.log.size(),
@@ -1256,8 +1263,8 @@ public class PaimonScanPlanProviderTest {
                 Collections.singletonMap("enable_external_scan_task_reuse", "true"),
                 new TestStatementScope());
 
-        Table first = provider.resolveScanTableConsistent(session, firstAlias);
-        Table second = provider.resolveScanTableConsistent(session, secondAlias);
+        Table first = provider.tables.resolveScanTableConsistent(session, firstAlias);
+        Table second = provider.tables.resolveScanTableConsistent(session, secondAlias);
 
         Assertions.assertSame(generationA, first);
         Assertions.assertSame(first, second,
@@ -1289,8 +1296,8 @@ public class PaimonScanPlanProviderTest {
                 Collections.singletonMap("enable_external_scan_task_reuse", "true"),
                 new TestStatementScope());
 
-        Table first = provider.resolveScanTableConsistent(session, firstAlias);
-        Table second = provider.resolveScanTableConsistent(session, secondAlias);
+        Table first = provider.tables.resolveScanTableConsistent(session, firstAlias);
+        Table second = provider.tables.resolveScanTableConsistent(session, secondAlias);
 
         Assertions.assertEquals(firstAlias, secondAlias,
                 "the regression requires aliases that would otherwise share the statement memo");
@@ -1310,14 +1317,14 @@ public class PaimonScanPlanProviderTest {
         Map<String, String> pinnedOptions = Collections.singletonMap("scan.snapshot-id", "7");
         PaimonTableHandle pinned = base.withScanOptions(pinnedOptions);
 
-        PaimonScanPlanProvider.PaimonTableResolutionKey baseKey =
-                new PaimonScanPlanProvider.PaimonTableResolutionKey(base, Collections.emptyMap());
+        PaimonScanTableResolver.PaimonTableResolutionKey baseKey =
+                new PaimonScanTableResolver.PaimonTableResolutionKey(base, Collections.emptyMap());
         Assertions.assertNotEquals(baseKey,
-                new PaimonScanPlanProvider.PaimonTableResolutionKey(system, Collections.emptyMap()));
+                new PaimonScanTableResolver.PaimonTableResolutionKey(system, Collections.emptyMap()));
         Assertions.assertNotEquals(baseKey,
-                new PaimonScanPlanProvider.PaimonTableResolutionKey(branch, Collections.emptyMap()));
+                new PaimonScanTableResolver.PaimonTableResolutionKey(branch, Collections.emptyMap()));
         Assertions.assertNotEquals(baseKey,
-                new PaimonScanPlanProvider.PaimonTableResolutionKey(pinned, pinnedOptions));
+                new PaimonScanTableResolver.PaimonTableResolutionKey(pinned, pinnedOptions));
     }
 
     @Test
@@ -1595,7 +1602,7 @@ public class PaimonScanPlanProviderTest {
 
             DataSplit split = (DataSplit) pair.newSnapshotReader().read().splits().get(0);
             Assertions.assertFalse(split instanceof FallbackReadFileStoreTable.FallbackSplit);
-            Assertions.assertSame(main, PaimonScanPlanProvider.legacyOrcSplitTable(pair, split));
+            Assertions.assertSame(main, PaimonNativeReadChecks.legacyOrcSplitTable(pair, split));
         }
     }
 
@@ -2166,9 +2173,9 @@ public class PaimonScanPlanProviderTest {
 
             scope.endPlanning();
 
-            Assertions.assertFalse(scope.contains(PaimonScanPlanProvider.SCAN_REUSE_NAMESPACE + ":0:q"),
+            Assertions.assertFalse(scope.contains(PaimonScanUtils.SCAN_REUSE_NAMESPACE + ":0:q"),
                     "the planned ranges must not outlive planning");
-            Assertions.assertTrue(scope.contains(PaimonScanPlanProvider.SCAN_REUSE_NAMESPACE + ":tables:0:q"),
+            Assertions.assertTrue(scope.contains(PaimonScanUtils.SCAN_REUSE_NAMESPACE + ":tables:0:q"),
                     "the table resolved for the statement stays");
             List<ConnectorScanRange> replanned = provider.planScan(session, scanOf(handle).build());
             Assertions.assertFalse(planned.isEmpty(), "one committed row must plan at least one split");
@@ -2209,7 +2216,7 @@ public class PaimonScanPlanProviderTest {
 
             Assertions.assertFalse(first.isEmpty(), "one committed row must plan at least one split");
             Assertions.assertNotSame(first, second);
-            Assertions.assertFalse(scope.contains(PaimonScanPlanProvider.SCAN_REUSE_NAMESPACE + ":0:q"),
+            Assertions.assertFalse(scope.contains(PaimonScanUtils.SCAN_REUSE_NAMESPACE + ":0:q"),
                     "a system table must not be planned through the statement reuse memo");
         }
     }
@@ -2232,8 +2239,10 @@ public class PaimonScanPlanProviderTest {
 
             RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
             ops.table = table;
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            context.testRustReader = true;
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops, context);
             PaimonTableHandle handle = new PaimonTableHandle(
                     "db", "rust_nested", Collections.emptyList(), Collections.emptyList());
             List<ConnectorColumnHandle> columns = Collections.singletonList(
@@ -2269,8 +2278,10 @@ public class PaimonScanPlanProviderTest {
             commitRows(table, GenericRow.of(2));
             RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
             ops.table = table;
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            context.testRustReader = true;
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops, context);
             for (String kind : List.of("audit_log", "ro", "incremental")) {
                 boolean audit = "audit_log".equals(kind);
                 PaimonTableHandle handle;
@@ -2318,7 +2329,7 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
-    public void explicitlyEnabledRustReaderPrecedesNativeAndForceJniStillWins(
+    public void nativePrecedesEnabledRustAndForceJniStillWins(
             @TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
@@ -2334,8 +2345,9 @@ public class PaimonScanPlanProviderTest {
 
             RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
             ops.table = table;
+            RecordingConnectorContext context = new RecordingConnectorContext();
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops, context);
             PaimonTableHandle handle = new PaimonTableHandle(
                     "db", "rust_reader_priority", Collections.emptyList(), Collections.emptyList());
             List<ConnectorColumnHandle> columns = Collections.singletonList(
@@ -2349,12 +2361,25 @@ public class PaimonScanPlanProviderTest {
                     .backendCapabilities(Collections.singleton(
                             PaimonRustReaderSelector.BACKEND_CAPABILITY))
                     .build();
+            List<ConnectorScanRange> nativeRanges = provider.planScan(
+                    sessionWithProps(rustProperties), rustRequest);
+            Assertions.assertFalse(nativeRanges.isEmpty());
+            Assertions.assertTrue(nativeRanges.stream().allMatch(ConnectorScanRange::isNativeReadRange),
+                    "enabling Rust must preserve native raw-file routing");
+
+            context.testRustReader = true;
+            List<ConnectorScanRange> noBackend = provider.planScan(sessionWithProps(rustProperties),
+                    ConnectorScanRequest.builder(handle, columns).build());
+            Assertions.assertFalse(noBackend.isEmpty());
+            Assertions.assertTrue(noBackend.stream().allMatch(ConnectorScanRange::isNativeReadRange),
+                    "Rust requires backend support");
+
             List<ConnectorScanRange> rustRanges = provider.planScan(
                     sessionWithProps(rustProperties), rustRequest);
             Assertions.assertFalse(rustRanges.isEmpty());
             Assertions.assertTrue(rustRanges.stream().allMatch(range -> "PAIMON_RUST".equals(
                             range.getProperties().get("paimon.reader_type"))),
-                    "explicitly enabled compatible Rust reads must precede native raw-file routing");
+                    "Rust test point must select Rust on compatible files");
 
             ConnectorScanRequest aggregateRequest = ConnectorScanRequest.builder(handle, columns)
                     .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
@@ -2470,7 +2495,7 @@ public class PaimonScanPlanProviderTest {
         // wrong rows. MUTATION: dropping the `!forceJni` guard in shouldUseNativeReader ->
         // returns true here (native) -> red.
         Assertions.assertFalse(
-                PaimonScanPlanProvider.shouldUseNativeReader(
+                PaimonNativeReadChecks.shouldUseNativeReader(
                         /*forceJni*/ true, /*forceJniScanner*/ false, rawFiles),
                 "a forceJni (binlog/audit_log) sys split must route to JNI, never native, "
                         + "even when its raw files would otherwise support the native reader");
@@ -2487,7 +2512,7 @@ public class PaimonScanPlanProviderTest {
         // would regress the native fast path for normal tables and "ro". MUTATION: gating native on
         // anything stricter (e.g. isSystemTable) -> returns false here -> red.
         Assertions.assertTrue(
-                PaimonScanPlanProvider.shouldUseNativeReader(
+                PaimonNativeReadChecks.shouldUseNativeReader(
                         /*forceJni*/ false, /*forceJniScanner*/ false, rawFiles),
                 "a non-forced split with native-eligible raw files must still take the native path");
     }
@@ -2497,7 +2522,7 @@ public class PaimonScanPlanProviderTest {
         // Sanity: even when not forced, a split whose raw files are absent must not go native.
         // MUTATION: making shouldUseNativeReader ignore supportNativeReader -> returns true -> red.
         Assertions.assertFalse(
-                PaimonScanPlanProvider.shouldUseNativeReader(
+                PaimonNativeReadChecks.shouldUseNativeReader(
                         /*forceJni*/ false, /*forceJniScanner*/ false, Optional.empty()),
                 "a split without convertible raw files must route to JNI regardless of forceJni");
     }
@@ -2515,7 +2540,7 @@ public class PaimonScanPlanProviderTest {
         // the same native gate. MUTATION: dropping the `!forceJniScanner` conjunct in shouldUseNativeReader
         // -> this native-eligible split goes native despite force_jni_scanner=true -> red.
         Assertions.assertFalse(
-                PaimonScanPlanProvider.shouldUseNativeReader(
+                PaimonNativeReadChecks.shouldUseNativeReader(
                         /*forceJni*/ false, /*forceJniScanner*/ true, rawFiles),
                 "force_jni_scanner=true must route even native-eligible ORC/Parquet splits to JNI");
     }
@@ -2525,25 +2550,25 @@ public class PaimonScanPlanProviderTest {
         Optional<List<RawFile>> rawFiles = Optional.of(
                 Arrays.asList(parquetRawFile("/data/part-0.parquet")));
 
-        Assertions.assertFalse(PaimonScanPlanProvider.shouldUseNativeReader(
+        Assertions.assertFalse(PaimonNativeReadChecks.shouldUseNativeReader(
                         true, false, true, rawFiles),
                 "system-table forceJni preserves semantics that the raw-file reader cannot reproduce");
-        Assertions.assertFalse(PaimonScanPlanProvider.shouldUseNativeReader(
+        Assertions.assertFalse(PaimonNativeReadChecks.shouldUseNativeReader(
                         false, true, true, rawFiles),
                 "force_jni_scanner must route Variant projections through the JNI carrier");
-        Assertions.assertTrue(PaimonScanPlanProvider.shouldUseNativeReader(
+        Assertions.assertTrue(PaimonNativeReadChecks.shouldUseNativeReader(
                         false, false, true, rawFiles),
                 "physical Variant fields in Parquet use the native schema override");
 
         Optional<List<RawFile>> orcFiles = Optional.of(Arrays.asList(
                 new RawFile("/data/part-0.orc", 0L, 100L, 100L, "orc", 0L, 0L)));
-        Assertions.assertFalse(PaimonScanPlanProvider.shouldUseNativeReader(
+        Assertions.assertFalse(PaimonNativeReadChecks.shouldUseNativeReader(
                         false, false, true, orcFiles),
                 "BE installs the Paimon Variant schema override only for Parquet files");
-        Assertions.assertTrue(PaimonScanPlanProvider.shouldUseNativeReader(
+        Assertions.assertTrue(PaimonNativeReadChecks.shouldUseNativeReader(
                         false, false, true, Collections.emptySet(), orcFiles),
                 "an ORC file without a physical Variant field needs no schema override");
-        Assertions.assertFalse(PaimonScanPlanProvider.shouldUseNativeReader(
+        Assertions.assertFalse(PaimonNativeReadChecks.shouldUseNativeReader(
                         false, false, true, Collections.singleton(0L), orcFiles),
                 "a physical Variant field in ORC remains unsupported");
     }
@@ -2553,14 +2578,12 @@ public class PaimonScanPlanProviderTest {
     @Test
     public void nativeRangeNormalizesBothDataAndDeletionVectorPaths() {
         RecordingConnectorContext ctx = new RecordingConnectorContext();
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(new HashMap<>()), new RecordingPaimonCatalogOps(), ctx);
         RawFile file = parquetRawFile("oss://bkt/warehouse/db/t/part-0.parquet");
         DeletionFile dv = new DeletionFile(
                 "oss://bkt/warehouse/db/t/index/dv-0.index", 8L, 16L, 4L);
 
-        PaimonScanRange range = provider.buildNativeRange(
-                file, dv, "parquet", Collections.emptyMap(), Collections.emptyMap(), 0L, 100L, 64L * 1024 * 1024, 0);
+        PaimonScanRange range = nativePlanner(ctx, Collections.emptyMap(), 0L, 64L * 1024 * 1024)
+                .buildRange(file, dv, Collections.emptyMap(), 0, 0L, 100L, 64L * 1024 * 1024);
 
         // WHY: BE's scheme-dispatched S3 file factory only opens canonical s3://. An un-normalized
         // oss:// DATA-file path fails the native ORC/Parquet read outright; an un-normalized oss:// DV
@@ -2580,12 +2603,9 @@ public class PaimonScanPlanProviderTest {
     @Test
     public void nativeRangeWithoutDeletionVectorNormalizesOnlyDataPath() {
         RecordingConnectorContext ctx = new RecordingConnectorContext();
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(new HashMap<>()), new RecordingPaimonCatalogOps(), ctx);
 
-        PaimonScanRange range = provider.buildNativeRange(
-                parquetRawFile("oss://bkt/a/part-0.parquet"), null, "parquet",
-                Collections.emptyMap(), Collections.emptyMap(), 0L, 100L, 64L * 1024 * 1024, 0);
+        PaimonScanRange range = nativePlanner(ctx, Collections.emptyMap(), 0L, 64L * 1024 * 1024)
+                .buildRange(parquetRawFile("oss://bkt/a/part-0.parquet"), null, Collections.emptyMap(), 0, 0L, 100L, 64L * 1024 * 1024);
 
         // WHY: a DV-less native split must still normalize its data-file path and must NOT emit a DV
         // descriptor. MUTATION: emitting a deletion_file for a null DV, or skipping data normalization -> red.
@@ -2600,12 +2620,9 @@ public class PaimonScanPlanProviderTest {
         // 3-arg ctor leaves context == null (the offline harness path): no normalization machinery is
         // available, so the raw path is preserved without NPE. The real oss://->s3:// rewrite is
         // covered by DefaultConnectorContextNormalizeUriTest (fe-core).
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(new HashMap<>()), new RecordingPaimonCatalogOps());
 
-        PaimonScanRange range = provider.buildNativeRange(
-                parquetRawFile("oss://bkt/a/part-0.parquet"), null, "parquet",
-                Collections.emptyMap(), Collections.emptyMap(), 0L, 100L, 64L * 1024 * 1024, 0);
+        PaimonScanRange range = nativePlanner(null, Collections.emptyMap(), 0L, 64L * 1024 * 1024)
+                .buildRange(parquetRawFile("oss://bkt/a/part-0.parquet"), null, Collections.emptyMap(), 0, 0L, 100L, 64L * 1024 * 1024);
 
         // MUTATION: NPE on null context, or fabricating a normalized path from nothing -> red.
         Assertions.assertEquals("oss://bkt/a/part-0.parquet", range.getPath().orElse(null));
@@ -2620,8 +2637,6 @@ public class PaimonScanPlanProviderTest {
         // positive RESTTokenFileIO extraction needs a live REST stack (E2E-gated); here we pin that
         // whatever token the scan computes is threaded VERBATIM to each normalize call.
         RecordingConnectorContext ctx = new RecordingConnectorContext();
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(new HashMap<>()), new RecordingPaimonCatalogOps(), ctx);
         Map<String, String> vendedToken = new HashMap<>();
         vendedToken.put("fs.oss.accessKeyId", "STS.ak");
         vendedToken.put("fs.oss.accessKeySecret", "sk");
@@ -2629,8 +2644,8 @@ public class PaimonScanPlanProviderTest {
         DeletionFile dv = new DeletionFile(
                 "oss://bkt/warehouse/db/t/index/dv-0.index", 8L, 16L, 4L);
 
-        PaimonScanRange range = provider.buildNativeRange(
-                file, dv, "parquet", Collections.emptyMap(), vendedToken, 0L, 100L, 64L * 1024 * 1024, 0);
+        PaimonScanRange range = nativePlanner(ctx, vendedToken, 0L, 64L * 1024 * 1024)
+                .buildRange(file, dv, Collections.emptyMap(), 0, 0L, 100L, 64L * 1024 * 1024);
 
         // WHY: the engine seam normalizes against the VENDED map (the REST static map is empty). If the
         // connector dropped the token (reverting to the 1-arg seam) or substituted an empty map, a REST
@@ -2665,7 +2680,7 @@ public class PaimonScanPlanProviderTest {
                 Collections.singletonMap("scan.snapshot-id", "5"));
 
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops);
-        Table scanTable = provider.resolveScanTable(pinnedHandle);
+        Table scanTable = provider.tables.resolveScanTable(pinnedHandle);
 
         // WHY: a snapshot-pinned handle must read at the pinned version on BOTH the planned-splits
         // and the JNI serialized-table paths. The scan provider applies the pin by layering the
@@ -2718,7 +2733,7 @@ public class PaimonScanPlanProviderTest {
                             .build());
 
             Table scanTable = new PaimonScanPlanProvider(
-                    PaimonCatalogProperties.of(Collections.emptyMap()), ops).resolveScanTable(pinned);
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops).tables.resolveScanTable(pinned);
 
             Assertions.assertTrue(scanTable.rowType().getFieldNames().contains("added"),
                     "pinning data visibility must not roll a normal query back to the snapshot's old schema");
@@ -2764,7 +2779,7 @@ public class PaimonScanPlanProviderTest {
 
             Table scanTable = new PaimonScanPlanProvider(
                     PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps())
-                    .resolveScanTable(handle.withScanOptions(scanOptions));
+                    .tables.resolveScanTable(handle.withScanOptions(scanOptions));
 
             Assertions.assertTrue(scanTable.rowType().getFieldNames().contains("added"),
                     "reader-only OPTIONS must retain the current bound schema while pinning data visibility");
@@ -2783,7 +2798,7 @@ public class PaimonScanPlanProviderTest {
         handle.setPaimonTable(base);
 
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops);
-        Table scanTable = provider.resolveScanTable(handle);
+        Table scanTable = provider.tables.resolveScanTable(handle);
 
         // WHY: a normal read must NOT call Table.copy at all — copying with empty options is wasted
         // work and, more importantly, the un-pinned path must return the resolved table verbatim.
@@ -2808,7 +2823,7 @@ public class PaimonScanPlanProviderTest {
                 PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());
 
         IllegalArgumentException e = Assertions.assertThrows(IllegalArgumentException.class,
-                () -> provider.resolveScanTable(handle));
+                () -> provider.tables.resolveScanTable(handle));
         Assertions.assertTrue(e.getMessage().contains("read.batch-size"));
     }
 
@@ -2830,7 +2845,7 @@ public class PaimonScanPlanProviderTest {
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
                 PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());
 
-        Assertions.assertSame(copied, provider.resolveScanTable(optionsHandle));
+        Assertions.assertSame(copied, provider.tables.resolveScanTable(optionsHandle));
     }
 
     @Test
@@ -2852,7 +2867,7 @@ public class PaimonScanPlanProviderTest {
         // The connector boundary must keep one stable exception type while preserving the
         // actionable validation detail in the user-facing message and the original cause.
         DorisConnectorException e = Assertions.assertThrows(DorisConnectorException.class,
-                () -> provider.resolveScanTable(handle));
+                () -> provider.tables.resolveScanTable(handle));
         Assertions.assertTrue(e.getMessage().contains("scan.manifest.parallelism"));
         Assertions.assertInstanceOf(IllegalArgumentException.class, e.getCause());
         Assertions.assertTrue(e.getCause().getMessage().contains("scan.manifest.parallelism"));
@@ -2881,7 +2896,7 @@ public class PaimonScanPlanProviderTest {
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops);
 
         DorisConnectorException e = Assertions.assertThrows(DorisConnectorException.class,
-                () -> provider.resolveScanTable(system));
+                () -> provider.tables.resolveScanTable(system));
         Assertions.assertInstanceOf(IllegalArgumentException.class, e.getCause());
         Assertions.assertTrue(e.getCause().getMessage().contains("scan.manifest.parallelism"));
     }
@@ -2912,7 +2927,7 @@ public class PaimonScanPlanProviderTest {
 
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops);
 
-        Assertions.assertSame(safeSystemTable, provider.resolveScanTable(optionsHandle));
+        Assertions.assertSame(safeSystemTable, provider.tables.resolveScanTable(optionsHandle));
         Assertions.assertEquals("1", dataTable.lastCopyOptions.get("scan.manifest.parallelism"));
     }
 
@@ -2948,14 +2963,14 @@ public class PaimonScanPlanProviderTest {
                 Collections.singletonMap("read.batch-size", "4096")));
 
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops);
-        Table resolved = provider.resolveScanTable(optionsHandle);
+        Table resolved = provider.tables.resolveScanTable(optionsHandle);
 
         // The hidden source is normalized independently. Re-copying the outer wrapper with one cap
         // would broadcast it through a fallback tree and erase a smaller sibling preference.
         Assertions.assertSame(relationSystemTable, resolved);
         Assertions.assertNull(relationSystemTable.lastCopyOptions);
         Assertions.assertEquals(localCapacity,
-                provider.backendManifestParallelism(optionsHandle, resolved).getAsInt());
+                provider.tables.backendManifestParallelism(optionsHandle, resolved).getAsInt());
     }
 
     @Test
@@ -2989,7 +3004,7 @@ public class PaimonScanPlanProviderTest {
                     Collections.singletonMap("incremental-between", "3,5"));
 
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops);
-            Table scanTable = provider.resolveScanTable(incrHandle);
+            Table scanTable = provider.tables.resolveScanTable(incrHandle);
 
             // WHY (FIX-INCR-SCAN-RESET): an @incr read over a base table that persists a stale
             // scan.snapshot-id must reset it to null BEFORE Table.copy (the single chokepoint shared by
@@ -3139,7 +3154,7 @@ public class PaimonScanPlanProviderTest {
             // Decodes to current_schema_id = -1 (latest sentinel) and a non-empty history dictionary,
             // exactly what BE's field-id matcher consumes.
             TFileScanRangeParams params = new TFileScanRangeParams();
-            PaimonScanPlanProvider.applySchemaEvolutionParam(params, encoded);
+            PaimonSchemaEvolution.applySchemaEvolutionParam(params, encoded);
             Assertions.assertTrue(params.isSetHistorySchemaInfo() && !params.getHistorySchemaInfo().isEmpty(),
                     "the $ro schema dict must carry history_schema_info entries");
             Assertions.assertEquals(-1L, params.getCurrentSchemaId(),
@@ -3180,7 +3195,7 @@ public class PaimonScanPlanProviderTest {
             Map<String, String> props = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops)
                     .getScanNodeProperties(null, ro, Collections.emptyList(), Optional.empty());
             TFileScanRangeParams params = new TFileScanRangeParams();
-            PaimonScanPlanProvider.applySchemaEvolutionParam(
+            PaimonSchemaEvolution.applySchemaEvolutionParam(
                     params, props.get("paimon.schema_evolution"));
             String currentName = params.getHistorySchemaInfo().get(0)
                     .getRootField().getFields().get(0).getFieldPtr().getName();
@@ -3232,7 +3247,7 @@ public class PaimonScanPlanProviderTest {
                             Collections.singletonList(new PaimonColumnHandle("old_name", 1)),
                             Optional.empty());
             TFileScanRangeParams params = new TFileScanRangeParams();
-            PaimonScanPlanProvider.applySchemaEvolutionParam(
+            PaimonSchemaEvolution.applySchemaEvolutionParam(
                     params, props.get("paimon.schema_evolution"));
             String currentName = params.getHistorySchemaInfo().get(0)
                     .getRootField().getFields().get(0).getFieldPtr().getName();
@@ -3255,7 +3270,7 @@ public class PaimonScanPlanProviderTest {
         handle.setPaimonTable(table);
 
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops);
-        Table resolved = provider.resolveTable(handle);
+        Table resolved = provider.tables.resolveTable(handle);
 
         // WHY: the fast path — when the transient Table is already present, resolveTable must use it
         // and NOT make a redundant remote getTable call. MUTATION: always reloading would record a
@@ -3269,7 +3284,7 @@ public class PaimonScanPlanProviderTest {
     // FIX-CPP-READER — split serialization format must match the BE reader
     // ---------------------------------------------------------------------
 
-    /** FE Java-serde leg, byte-identical to PaimonScanPlanProvider.encodeObjectToString (private). */
+    /** FE Java-serde leg, byte-identical to PaimonScanUtils.encodeObjectToString (private). */
     private static String feJavaEncode(Object obj) throws Exception {
         byte[] bytes = InstantiationUtil.serializeObject(obj);
         return new String(Base64.getEncoder().encode(bytes), StandardCharsets.UTF_8);
@@ -3324,7 +3339,7 @@ public class PaimonScanPlanProviderTest {
         DataSplit dataSplit = buildRealDataSplit(warehouse);
 
         // The JNI split wire format is Java object serialization, which PaimonJniScanner deserializes.
-        String wire = PaimonScanPlanProvider.encodeSplit(dataSplit);
+        String wire = PaimonScanUtils.encodeSplit(dataSplit);
         Assertions.assertEquals(feJavaEncode(dataSplit), wire,
                 "a DataSplit must be Java-object-serialized byte-for-byte (the Java JNI reader's format)");
         Assertions.assertNotEquals(nativeBinaryEncode(dataSplit), wire,
@@ -3361,7 +3376,7 @@ public class PaimonScanPlanProviderTest {
         // have no native form at all, so Java object serialization is the only possible encoding for them.
         // MUTATION: any format switch keyed off the split type -> red.
         Assertions.assertEquals(feJavaEncode(stub),
-                PaimonScanPlanProvider.encodeSplit(stub),
+                PaimonScanUtils.encodeSplit(stub),
                 "a non-DataSplit must be Java-object-serialized");
     }
 
@@ -3380,9 +3395,9 @@ public class PaimonScanPlanProviderTest {
         // precomputed the post-merge count — mirrors legacy `applyCountPushdown &&
         // dataSplit.mergedRowCount().isPresent()`. MUTATION: dropping `countPushdown &&` (or hard-coding
         // the helper to false) -> one of these two assertions flips -> red.
-        Assertions.assertTrue(PaimonScanPlanProvider.isCountPushdownSplit(true, dataSplit),
+        Assertions.assertTrue(PaimonNormalScanPlanner.isCountPushdownSplit(true, dataSplit),
                 "a count query over a split with a precomputed merged count must push the count down");
-        Assertions.assertFalse(PaimonScanPlanProvider.isCountPushdownSplit(false, dataSplit),
+        Assertions.assertFalse(PaimonNormalScanPlanner.isCountPushdownSplit(false, dataSplit),
                 "without count pushdown a split must take the normal scan path, never the count branch");
     }
 
@@ -3435,7 +3450,7 @@ public class PaimonScanPlanProviderTest {
             int eligibleSplits = 0;
             for (Split s : table.newReadBuilder().newScan().plan().splits()) {
                 if (s instanceof DataSplit
-                        && PaimonScanPlanProvider.isCountPushdownSplit(true, (DataSplit) s)) {
+                        && PaimonNormalScanPlanner.isCountPushdownSplit(true, (DataSplit) s)) {
                     ++eligibleSplits;
                 }
             }
@@ -4084,7 +4099,7 @@ public class PaimonScanPlanProviderTest {
         // 250MB / 64MB: the >1.1D guard keeps the 58MB remainder in the LAST range (no tiny 5th split) —
         // byte-identical to legacy FileSplitter.splitFile. MUTATION: naive ceilDiv -> a 5th 58MB-or-tiny
         // split / wrong last length -> red.
-        List<long[]> s = PaimonScanPlanProvider.computeFileSplitOffsets(250 * MB, 64 * MB);
+        List<long[]> s = PaimonNativeRangePlanner.computeFileSplitOffsets(250 * MB, 64 * MB);
         Assertions.assertEquals(4, s.size(),
                 "250MB/64MB -> 4 ranges (the 1.1x tail guard absorbs the 58MB remainder)");
         assertContiguousTiling(s, 250 * MB);
@@ -4092,7 +4107,7 @@ public class PaimonScanPlanProviderTest {
         Assertions.assertEquals(58 * MB, s.get(3)[1], "last range absorbs the remainder (58MB < 1.1x target)");
 
         // 256MB / 64MB: exact multiple -> 4 even ranges (the last is exactly 64MB, not 0).
-        List<long[]> even = PaimonScanPlanProvider.computeFileSplitOffsets(256 * MB, 64 * MB);
+        List<long[]> even = PaimonNativeRangePlanner.computeFileSplitOffsets(256 * MB, 64 * MB);
         Assertions.assertEquals(4, even.size());
         assertContiguousTiling(even, 256 * MB);
         Assertions.assertEquals(64 * MB, even.get(3)[1]);
@@ -4101,16 +4116,16 @@ public class PaimonScanPlanProviderTest {
     @Test
     public void computeFileSplitOffsetsKeepsSmallOrEmptyFilesCorrect() {
         // fileLen <= 1.1*target -> ONE whole-file range (the 1.1x guard avoids a tiny tail).
-        List<long[]> small = PaimonScanPlanProvider.computeFileSplitOffsets(70 * MB, 64 * MB);
+        List<long[]> small = PaimonNativeRangePlanner.computeFileSplitOffsets(70 * MB, 64 * MB);
         Assertions.assertEquals(1, small.size(), "70MB <= 1.1*64MB -> one whole-file range");
         Assertions.assertArrayEquals(new long[] {0L, 70 * MB}, small.get(0));
 
         // zero/negative length -> no range (legacy FileSplitter skips empty files).
-        Assertions.assertTrue(PaimonScanPlanProvider.computeFileSplitOffsets(0L, 64L).isEmpty());
-        Assertions.assertTrue(PaimonScanPlanProvider.computeFileSplitOffsets(-5L, 64L).isEmpty());
+        Assertions.assertTrue(PaimonNativeRangePlanner.computeFileSplitOffsets(0L, 64L).isEmpty());
+        Assertions.assertTrue(PaimonNativeRangePlanner.computeFileSplitOffsets(-5L, 64L).isEmpty());
 
         // non-positive target -> single whole-file range (defensive; never happens on the connector path).
-        List<long[]> defensive = PaimonScanPlanProvider.computeFileSplitOffsets(123L, 0L);
+        List<long[]> defensive = PaimonNativeRangePlanner.computeFileSplitOffsets(123L, 0L);
         Assertions.assertEquals(1, defensive.size());
         Assertions.assertArrayEquals(new long[] {0L, 123L}, defensive.get(0));
     }
@@ -4124,17 +4139,17 @@ public class PaimonScanPlanProviderTest {
 
         // file_split_size > 0 wins outright (legacy: the explicit override short-circuit).
         Assertions.assertEquals(7L,
-                PaimonScanPlanProvider.determineTargetSplitSize(7L, init, max, initNum, maxNum, 999L * MB));
+                PaimonScanUtils.determineTargetSplitSize(7L, init, max, initNum, maxNum, 999L * MB));
         // total below max*initNum (64MB*200 = 12800MB) -> initial split size (32MB).
         Assertions.assertEquals(init,
-                PaimonScanPlanProvider.determineTargetSplitSize(0L, init, max, initNum, maxNum, 1024L * MB));
+                PaimonScanUtils.determineTargetSplitSize(0L, init, max, initNum, maxNum, 1024L * MB));
         // total at/above max*initNum -> max split size (64MB).
         Assertions.assertEquals(max,
-                PaimonScanPlanProvider.determineTargetSplitSize(0L, init, max, initNum, maxNum, 20000L * MB));
+                PaimonScanUtils.determineTargetSplitSize(0L, init, max, initNum, maxNum, 20000L * MB));
         // max_file_split_num floor raises the size above the heuristic: ceil(total/maxNum) > 64MB.
         long hugeTotal = 10_000_000L * MB;   // ceil(/100000) = 100MB > 64MB
         Assertions.assertEquals((hugeTotal + maxNum - 1L) / maxNum,
-                PaimonScanPlanProvider.determineTargetSplitSize(0L, init, max, initNum, maxNum, hugeTotal),
+                PaimonScanUtils.determineTargetSplitSize(0L, init, max, initNum, maxNum, hugeTotal),
                 "max_file_split_num floor (ceil(total/maxNum)) must raise the target above 64MB");
     }
 
@@ -4615,14 +4630,12 @@ public class PaimonScanPlanProviderTest {
     @Test
     public void buildNativeRangesAttachesSameDeletionVectorToEverySubRange() {
         RecordingConnectorContext ctx = new RecordingConnectorContext();
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(new HashMap<>()), new RecordingPaimonCatalogOps(), ctx);
         RawFile file = parquetRawFile("oss://bkt/a/part-0.parquet");
         DeletionFile dv = new DeletionFile("oss://bkt/a/index/dv-0.index", 8L, 16L, 4L);
         long target = Math.max(1L, file.length() / 3);   // force the file to sub-split into >=2 ranges
 
-        List<PaimonScanRange> ranges = provider.buildNativeRanges(
-                file, dv, "parquet", Collections.emptyMap(), Collections.emptyMap(), target, 64L * 1024 * 1024, 0);
+        List<PaimonScanRange> ranges = nativePlanner(ctx, Collections.emptyMap(), target, 64L * 1024 * 1024)
+                .planFile(file, dv, Collections.emptyMap(), 0);
 
         // WHY: the load-bearing correctness claim of FIX-NATIVE-SUBSPLIT — a paimon deletion vector is a
         // bitmap of GLOBAL file row positions, so EVERY sub-range of a DV-bearing file must carry the
@@ -4645,12 +4658,10 @@ public class PaimonScanPlanProviderTest {
         // Under COUNT(*) pushdown the native arm passes target size 0 so a native split that was NOT
         // siphoned to the count arm (no precomputed merged count) is kept WHOLE — legacy parity
         // (splittable=!applyCountPushdown). MUTATION: sub-splitting under count pushdown -> >1 range -> red.
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(new HashMap<>()), new RecordingPaimonCatalogOps());
         RawFile file = parquetRawFile("oss://bkt/a/part-0.parquet");
 
-        List<PaimonScanRange> ranges = provider.buildNativeRanges(
-                file, null, "parquet", Collections.emptyMap(), Collections.emptyMap(), 0L, 64L * 1024 * 1024, 0);
+        List<PaimonScanRange> ranges = nativePlanner(null, Collections.emptyMap(), 0L, 64L * 1024 * 1024)
+                .planFile(file, null, Collections.emptyMap(), 0);
 
         Assertions.assertEquals(1, ranges.size(),
                 "a non-positive target (COUNT(*) pushdown) must keep the file as one whole-file range");
@@ -4758,13 +4769,13 @@ public class PaimonScanPlanProviderTest {
         // SessionVariable.FORCE_JNI_SCANNER) and the default-false semantics. Both native sites (the split
         // router and the schema-evolution emit gate) hinge on reading this flag correctly. MUTATION: wrong
         // key, or defaulting true -> red.
-        Assertions.assertTrue(PaimonScanPlanProvider.isForceJniScannerEnabled(
+        Assertions.assertTrue(PaimonScanUtils.isForceJniScannerEnabled(
                 sessionWithProps(Collections.singletonMap("force_jni_scanner", "true"))));
-        Assertions.assertFalse(PaimonScanPlanProvider.isForceJniScannerEnabled(
+        Assertions.assertFalse(PaimonScanUtils.isForceJniScannerEnabled(
                 sessionWithProps(Collections.singletonMap("force_jni_scanner", "false"))));
-        Assertions.assertFalse(PaimonScanPlanProvider.isForceJniScannerEnabled(
+        Assertions.assertFalse(PaimonScanUtils.isForceJniScannerEnabled(
                 sessionWithProps(Collections.emptyMap())), "absent flag must default to false");
-        Assertions.assertFalse(PaimonScanPlanProvider.isForceJniScannerEnabled(null),
+        Assertions.assertFalse(PaimonScanUtils.isForceJniScannerEnabled(null),
                 "a null session must default to false");
     }
 
@@ -4774,7 +4785,7 @@ public class PaimonScanPlanProviderTest {
         sessionProperties.put("enable_external_scan_task_reuse", "false");
         sessionProperties.put("ignore_split_type", "IGNORE_NATIVE");
 
-        Assertions.assertEquals("IGNORE_NATIVE", PaimonScanPlanProvider.resolveIgnoreSplitType(
+        Assertions.assertEquals("IGNORE_NATIVE", PaimonNormalScanPlanner.resolveIgnoreSplitType(
                 sessionWithProps(sessionProperties)));
     }
 
@@ -4788,18 +4799,18 @@ public class PaimonScanPlanProviderTest {
         // table, a table with no FileIO, and a table with a non-REST FileIO must ALL yield nothing —
         // never leak/attempt a token. MUTATION: vending for any FileIO type -> red. (The positive
         // RESTTokenFileIO branch needs a live REST stack -> covered by the fe-core bridge test + E2E.)
-        Assertions.assertTrue(PaimonScanPlanProvider.extractVendedToken(null).isEmpty(),
+        Assertions.assertTrue(PaimonScanUtils.extractVendedToken(null).isEmpty(),
                 "a null table yields no vended token");
 
         FakePaimonTable nullFileIo = new FakePaimonTable(
                 "t1", rowType("id"), Collections.emptyList(), Collections.emptyList());
-        Assertions.assertTrue(PaimonScanPlanProvider.extractVendedToken(nullFileIo).isEmpty(),
+        Assertions.assertTrue(PaimonScanUtils.extractVendedToken(nullFileIo).isEmpty(),
                 "a table with no FileIO yields no vended token");
 
         FakePaimonTable nonRest = new FakePaimonTable(
                 "t1", rowType("id"), Collections.emptyList(), Collections.emptyList());
         nonRest.fileIO = LocalFileIO.create();   // a real, non-REST FileIO
-        Assertions.assertTrue(PaimonScanPlanProvider.extractVendedToken(nonRest).isEmpty(),
+        Assertions.assertTrue(PaimonScanUtils.extractVendedToken(nonRest).isEmpty(),
                 "a non-RESTTokenFileIO table must yield no vended token");
     }
 
@@ -5118,7 +5129,7 @@ public class PaimonScanPlanProviderTest {
                 PaimonCatalogProperties.of(props), new RecordingPaimonCatalogOps(),
                 envContext(Collections.singletonMap("jdbc_drivers_dir", "/opt/drivers")));
 
-        Map<String, String> opts = provider.getBackendPaimonOptions();
+        Map<String, String> opts = provider.properties.getBackendPaimonOptions();
 
         // WHY (BLOCKER B-8a): BE does new URL(value) (JdbcDriverUtils.registerDriver); a bare
         // "mysql.jar" throws MalformedURLException, so FE must ship a full scheme-bearing URL.
@@ -5137,7 +5148,7 @@ public class PaimonScanPlanProviderTest {
                 PaimonCatalogProperties.of(props), new RecordingPaimonCatalogOps(),
                 envContext(Collections.singletonMap("jdbc_drivers_dir", "/opt/drivers")));
 
-        Map<String, String> opts = provider.getBackendPaimonOptions();
+        Map<String, String> opts = provider.properties.getBackendPaimonOptions();
 
         // WHY (BLOCKER B-8a): the startsWith("jdbc.") filter drops the paimon.jdbc.* alias form
         // entirely, so BE never receives the driver. The fix reads either alias and emits the
@@ -5164,7 +5175,7 @@ public class PaimonScanPlanProviderTest {
                 PaimonCatalogProperties.of(props), new RecordingPaimonCatalogOps(),
                 envContext(Collections.singletonMap("jdbc_drivers_dir", "/opt/drivers")));
 
-        Map<String, String> opts = provider.getBackendPaimonOptions();
+        Map<String, String> opts = provider.properties.getBackendPaimonOptions();
 
         // WHY: the forwarding loop copies the raw jdbc.driver_url="mysql.jar"; the explicit
         // alias-aware put must OVERRIDE it with the resolved paimon.jdbc.* value (priority parity),
@@ -5186,7 +5197,7 @@ public class PaimonScanPlanProviderTest {
                 PaimonCatalogProperties.of(props), new RecordingPaimonCatalogOps(),
                 envContext(Collections.singletonMap("jdbc_drivers_dir", "/opt/drivers")));
 
-        Map<String, String> opts = provider.getBackendPaimonOptions();
+        Map<String, String> opts = provider.properties.getBackendPaimonOptions();
 
         // WHY: these two keys are what the BE turns into a real URL and a real Class.forName. Reading
         // them from the bound jdbc properties (rather than re-scanning the raw map) means a padded value
@@ -5208,7 +5219,7 @@ public class PaimonScanPlanProviderTest {
 
         // A value already carrying a scheme is shipped unchanged (no double-prefixing).
         Assertions.assertEquals("file:///custom/path/mysql.jar",
-                provider.getBackendPaimonOptions().get("jdbc.driver_url"));
+                provider.properties.getBackendPaimonOptions().get("jdbc.driver_url"));
     }
 
     @Test
@@ -5220,7 +5231,7 @@ public class PaimonScanPlanProviderTest {
                 PaimonCatalogProperties.of(props), new RecordingPaimonCatalogOps(), envContext(Collections.emptyMap()));
 
         // Regression guard: the driver_url logic must not leak into non-JDBC flavors.
-        Assertions.assertTrue(provider.getBackendPaimonOptions().isEmpty());
+        Assertions.assertTrue(provider.properties.getBackendPaimonOptions().isEmpty());
     }
 
     @Test
@@ -5235,7 +5246,7 @@ public class PaimonScanPlanProviderTest {
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
                 PaimonCatalogProperties.of(props), new RecordingPaimonCatalogOps(), envContext(Collections.emptyMap()));
 
-        Map<String, String> opts = provider.getBackendPaimonOptions();
+        Map<String, String> opts = provider.properties.getBackendPaimonOptions();
 
         // WHY (#65332): BE's PaimonJniScanner spills through the Paimon IOManager only when FE ships
         // jni.enable_jni_io_manager (BE re-adds the paimon. prefix). Before the fix a non-jdbc
@@ -5261,7 +5272,7 @@ public class PaimonScanPlanProviderTest {
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
                 PaimonCatalogProperties.of(props), new RecordingPaimonCatalogOps(), envContext(Collections.emptyMap()));
 
-        Map<String, String> opts = provider.getBackendPaimonOptions();
+        Map<String, String> opts = provider.properties.getBackendPaimonOptions();
 
         // WHY (#65365 -> #65955): the opt-out was forwarded while BE's PaimonJniScanner still applied
         // table.copy(buildTableOptions(..)); #65955 deleted that override wholesale, so the key is now
@@ -5285,7 +5296,7 @@ public class PaimonScanPlanProviderTest {
                 new DataField(7, "id", DataTypes.INT()),
                 new DataField(9, "name", DataTypes.STRING()));
 
-        TSchema schema = PaimonScanPlanProvider.buildSchemaInfo(3L, fields, false);
+        TSchema schema = PaimonSchemaEvolution.buildSchemaInfo(3L, fields, false);
 
         Assertions.assertEquals(3L, schema.getSchemaId());
         List<TFieldPtr> top = schema.getRootField().getFields();
@@ -5307,7 +5318,7 @@ public class PaimonScanPlanProviderTest {
                                 DataTypes.FIELD(11, "at", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(9)))))))),
                 new DataField(12, "id", DataTypes.INT()));
 
-        List<TFieldPtr> top = PaimonScanPlanProvider.buildSchemaInfo(3L, fields, false)
+        List<TFieldPtr> top = PaimonSchemaEvolution.buildSchemaInfo(3L, fields, false)
                 .getRootField().getFields();
 
         // Paimon writes high-precision TIMESTAMP and TIMESTAMP_LTZ with the same unannotated INT96 encoding, so the
@@ -5352,7 +5363,7 @@ public class PaimonScanPlanProviderTest {
                 new DataField(2, "m", DataTypes.MAP(DataTypes.STRING(), DataTypes.INT())),
                 new DataField(3, "s", struct));
 
-        List<TFieldPtr> top = PaimonScanPlanProvider.buildSchemaInfo(0L, fields, false)
+        List<TFieldPtr> top = PaimonSchemaEvolution.buildSchemaInfo(0L, fields, false)
                 .getRootField().getFields();
 
         TField arr = top.get(0).getFieldPtr();
@@ -5383,17 +5394,17 @@ public class PaimonScanPlanProviderTest {
         // real params. The rename a->new_a keeps field id 0 stable across schema versions, so BE reads the
         // renamed column instead of NULL. MUTATION: applySchemaEvolutionParam not copying the fields ->
         // params unset -> BE !__isset.history_schema_info -> by-name fallback -> silent wrong rows.
-        TSchema current = PaimonScanPlanProvider.buildSchemaInfo(
+        TSchema current = PaimonSchemaEvolution.buildSchemaInfo(
                 -1L, Arrays.asList(new DataField(0, "new_a", DataTypes.INT())), true);
-        TSchema schema0 = PaimonScanPlanProvider.buildSchemaInfo(
+        TSchema schema0 = PaimonSchemaEvolution.buildSchemaInfo(
                 0L, Arrays.asList(new DataField(0, "a", DataTypes.INT())), false);
-        TSchema schema1 = PaimonScanPlanProvider.buildSchemaInfo(
+        TSchema schema1 = PaimonSchemaEvolution.buildSchemaInfo(
                 1L, Arrays.asList(new DataField(0, "new_a", DataTypes.INT())), false);
         List<TSchema> history = new ArrayList<>(Arrays.asList(current, schema0, schema1));
 
-        String encoded = PaimonScanPlanProvider.encodeSchemaEvolution(-1L, history);
+        String encoded = PaimonSchemaEvolution.encodeSchemaEvolution(-1L, history);
         TFileScanRangeParams params = new TFileScanRangeParams();
-        PaimonScanPlanProvider.applySchemaEvolutionParam(params, encoded);
+        PaimonSchemaEvolution.applySchemaEvolutionParam(params, encoded);
 
         Assertions.assertTrue(params.isSetCurrentSchemaId());
         Assertions.assertEquals(-1L, params.getCurrentSchemaId());
@@ -5490,7 +5501,7 @@ public class PaimonScanPlanProviderTest {
                 new DataField(0, "MyCol", DataTypes.INT()),
                 new DataField(1, "S", struct));
 
-        List<TFieldPtr> top = PaimonScanPlanProvider.buildSchemaInfo(-1L, fields, true)
+        List<TFieldPtr> top = PaimonSchemaEvolution.buildSchemaInfo(-1L, fields, true)
                 .getRootField().getFields();
 
         Assertions.assertEquals("mycol", top.get(0).getFieldPtr().getName(), "top-level name lowercased");
@@ -5501,7 +5512,7 @@ public class PaimonScanPlanProviderTest {
                 "nested struct field name must stay paimon-cased");
 
         // historical entries are fully paimon-cased (the file-side value, BE looks up by id then to_lowers).
-        List<TFieldPtr> hist = PaimonScanPlanProvider.buildSchemaInfo(0L, fields, false)
+        List<TFieldPtr> hist = PaimonSchemaEvolution.buildSchemaInfo(0L, fields, false)
                 .getRootField().getFields();
         Assertions.assertEquals("MyCol", hist.get(0).getFieldPtr().getName(),
                 "historical entry keeps paimon casing");
@@ -5522,7 +5533,7 @@ public class PaimonScanPlanProviderTest {
                 new DataField(0, "id", DataTypes.INT()),
                 new DataField(1, "name", DataTypes.STRING()));
 
-        List<DataField> current = PaimonScanPlanProvider.selectCurrentSchemaFields(
+        List<DataField> current = PaimonSchemaEvolution.selectCurrentSchemaFields(
                 resolved, latest, Arrays.asList("id", "name"));
 
         Assertions.assertEquals(2, current.size());
@@ -5543,7 +5554,7 @@ public class PaimonScanPlanProviderTest {
         List<DataField> pinned = Arrays.asList(new DataField(5, "fullname", DataTypes.STRING()));
         List<DataField> latest = Arrays.asList(new DataField(5, "full_name", DataTypes.STRING()));
 
-        List<DataField> current = PaimonScanPlanProvider.selectCurrentSchemaFields(
+        List<DataField> current = PaimonSchemaEvolution.selectCurrentSchemaFields(
                 pinned, latest, Arrays.asList("fullname"));
 
         Assertions.assertEquals(1, current.size());
@@ -5558,7 +5569,7 @@ public class PaimonScanPlanProviderTest {
         // dropping it (which would re-create the BE children mismatch). MUTATION: silent skip -> crash.
         List<DataField> resolved = Arrays.asList(new DataField(0, "id", DataTypes.INT()));
         Assertions.assertThrows(RuntimeException.class, () ->
-                PaimonScanPlanProvider.selectCurrentSchemaFields(
+                PaimonSchemaEvolution.selectCurrentSchemaFields(
                         resolved, Collections.emptyList(), Arrays.asList("id", "ghost")));
     }
 
@@ -5570,7 +5581,7 @@ public class PaimonScanPlanProviderTest {
                 new DataField(0, "id", DataTypes.INT()),
                 new DataField(1, "name", DataTypes.STRING()));
 
-        Assertions.assertSame(resolved, PaimonScanPlanProvider.selectCurrentSchemaFields(
+        Assertions.assertSame(resolved, PaimonSchemaEvolution.selectCurrentSchemaFields(
                 resolved, Collections.emptyList(), Collections.emptyList()));
     }
 
@@ -5616,20 +5627,18 @@ public class PaimonScanPlanProviderTest {
         // Legacy PaimonSplit(LocationPath,...).selfSplitWeight = sub-range length, += deletionFile.length()
         // when a DV is attached (PaimonSplit:72,112). The native FE weight reproduces that and carries the
         // scan-level denominator. MUTATION: dropping the native .selfSplitWeight(...) -> weight 0 -> red.
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(new HashMap<>()), new RecordingPaimonCatalogOps());
         RawFile file = parquetRawFile("/data/part-0.parquet");
         DeletionFile dv = new DeletionFile("/data/dv-0.index", 8L, 16L, 4L);
 
-        PaimonScanRange withDv = provider.buildNativeRange(
-                file, dv, "parquet", Collections.emptyMap(), Collections.emptyMap(), 0L, 64L, 64 * MB, 0);
+        PaimonScanRange withDv = nativePlanner(null, Collections.emptyMap(), 0L, 64 * MB)
+                .buildRange(file, dv, Collections.emptyMap(), 0, 0L, 64L, 64 * MB);
         Assertions.assertEquals(64L + dv.length(), withDv.getSelfSplitWeight(),
                 "native weight = sub-range length + the deletion-vector length");
         Assertions.assertEquals(64 * MB, withDv.getTargetSplitSize(),
                 "native range must carry the weight denominator");
 
-        PaimonScanRange noDv = provider.buildNativeRange(
-                file, null, "parquet", Collections.emptyMap(), Collections.emptyMap(), 0L, 70L, 64 * MB, 0);
+        PaimonScanRange noDv = nativePlanner(null, Collections.emptyMap(), 0L, 64 * MB)
+                .buildRange(file, null, Collections.emptyMap(), 0, 0L, 70L, 64 * MB);
         Assertions.assertEquals(70L, noDv.getSelfSplitWeight(),
                 "a DV-less native range weight is just the sub-range length");
     }
@@ -5639,18 +5648,15 @@ public class PaimonScanPlanProviderTest {
         // Positional-swap guard: the file-split target and the weight denominator are two adjacent long
         // params. Splitting must follow the FILE-SPLIT target while every sub-range carries the DENOMINATOR.
         // MUTATION: swapping the two args -> wrong split count AND wrong targetSplitSize -> red.
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(new HashMap<>()), new RecordingPaimonCatalogOps());
         RawFile file = parquetRawFile("/data/part-0.parquet");        // length 100
         long fileSplitTarget = Math.max(1L, file.length() / 3);       // 33 -> >=2 sub-ranges
         long denominator = 64 * MB;                                   // numerically distinct from 33
 
-        List<PaimonScanRange> ranges = provider.buildNativeRanges(
-                file, null, "parquet", Collections.emptyMap(), Collections.emptyMap(),
-                fileSplitTarget, denominator, 0);
+        List<PaimonScanRange> ranges = nativePlanner(null, Collections.emptyMap(), fileSplitTarget, denominator)
+                .planFile(file, null, Collections.emptyMap(), 0);
 
         Assertions.assertEquals(
-                PaimonScanPlanProvider.computeFileSplitOffsets(file.length(), fileSplitTarget).size(),
+                PaimonNativeRangePlanner.computeFileSplitOffsets(file.length(), fileSplitTarget).size(),
                 ranges.size(),
                 "sub-splitting must follow the file-split target, not the denominator");
         Assertions.assertTrue(ranges.size() >= 2, "fixture must sub-split into >=2 ranges");
@@ -5665,12 +5671,10 @@ public class PaimonScanPlanProviderTest {
         // Under COUNT(*) pushdown the file-split size is 0 (whole-file range), but the denominator is
         // computed independently, so the single range still gets a positive denominator (non-standard
         // weight) and the whole-file length as its weight.
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(new HashMap<>()), new RecordingPaimonCatalogOps());
         RawFile file = parquetRawFile("/data/part-0.parquet");
 
-        List<PaimonScanRange> ranges = provider.buildNativeRanges(
-                file, null, "parquet", Collections.emptyMap(), Collections.emptyMap(), 0L, 64 * MB, 0);
+        List<PaimonScanRange> ranges = nativePlanner(null, Collections.emptyMap(), 0L, 64 * MB)
+                .planFile(file, null, Collections.emptyMap(), 0);
 
         Assertions.assertEquals(1, ranges.size(), "a non-positive target keeps the file whole");
         Assertions.assertEquals(64 * MB, ranges.get(0).getTargetSplitSize(),
@@ -5686,17 +5690,17 @@ public class PaimonScanPlanProviderTest {
         Map<String, String> withSplitSize = new HashMap<>();
         withSplitSize.put("file_split_size", "1234");
         Assertions.assertEquals(1234L,
-                PaimonScanPlanProvider.resolveSplitWeightDenominator(sessionWithProps(withSplitSize)),
+                PaimonScanUtils.resolveSplitWeightDenominator(sessionWithProps(withSplitSize)),
                 "file_split_size>0 is used as the denominator");
 
         Assertions.assertEquals(64 * MB,
-                PaimonScanPlanProvider.resolveSplitWeightDenominator(sessionWithProps(Collections.emptyMap())),
+                PaimonScanUtils.resolveSplitWeightDenominator(sessionWithProps(Collections.emptyMap())),
                 "unset file_split_size falls back to max_file_split_size (64MB default)");
 
         Map<String, String> withMax = new HashMap<>();
         withMax.put("max_file_split_size", "777");
         Assertions.assertEquals(777L,
-                PaimonScanPlanProvider.resolveSplitWeightDenominator(sessionWithProps(withMax)),
+                PaimonScanUtils.resolveSplitWeightDenominator(sessionWithProps(withMax)),
                 "unset file_split_size uses the configured max_file_split_size");
     }
 

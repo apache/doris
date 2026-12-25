@@ -318,7 +318,7 @@ public class PaimonScanRange implements ConnectorScanRange {
             List<Boolean> pathIsNull = new ArrayList<>();
             for (Map.Entry<String, String> entry : partValues.entrySet()) {
                 // Paimon partition values are already TYPED: the per-type serializer
-                // (PaimonScanPlanProvider.serializePartitionValue) returns Java null for a genuine
+                // (PaimonScanUtils.serializePartitionValue) returns Java null for a genuine
                 // null and the literal toString() otherwise — a null is never a Hive directory
                 // sentinel. So derive isNull from the Java null ONLY, matching legacy
                 // PaimonScanNode.setScanParams (source/PaimonScanNode.java:323-326). Do NOT reuse hudi's

@@ -63,7 +63,9 @@ suite("test_paimon_rust_reader_vector_column_names", "p0,external,paimon") {
     def originalRust = sql("select @@enable_paimon_rust_reader")[0][0]
     def originalV2 = sql("select @@enable_file_scanner_v2")[0][0]
     def originalProfile = sql("select @@enable_profile")[0][0]
+    def rustPoint = "PaimonScan.testRustReader.test_paimon_vector_names"
     try {
+        GetDebugPoint().enableDebugPointForAllFEs(rustPoint, [timeout: 600])
         sql "SWITCH test_paimon_vector_names"
         sql "USE test_paimon_vector_names_db"
         sql "set enable_file_scanner_v2=true"
@@ -108,6 +110,7 @@ suite("test_paimon_rust_reader_vector_column_names", "p0,external,paimon") {
         assertTrue((predicateProfile =~ /RustPredicatesApplied:\s*[1-9]/).find(), predicateProfile)
         qt_lowercase_physical_predicate selective
     } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(rustPoint)
         sql "set force_jni_scanner=${originalForceJni}"
         sql "set enable_paimon_rust_reader=${originalRust}"
         sql "set enable_file_scanner_v2=${originalV2}"

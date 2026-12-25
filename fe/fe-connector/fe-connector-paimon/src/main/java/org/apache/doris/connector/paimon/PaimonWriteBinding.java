@@ -75,7 +75,7 @@ final class PaimonWriteBinding {
         this.table = table;
         // The FE committer keeps the catalog-aware table, but the BE writer must not deserialize
         // an HMS/DLF catalog loader whose metastore classes are absent from the BE plugin.
-        this.backendTable = withCharPadding(PaimonScanPlanProvider.dropCatalogLoader(table), charPadding);
+        this.backendTable = withCharPadding(PaimonScanTableResolver.dropCatalogLoader(table), charPadding);
         this.hadoopConfig = Collections.unmodifiableMap(new LinkedHashMap<>(hadoopConfig));
         this.overwrite = overwrite;
         this.staticPartition = Collections.unmodifiableMap(new LinkedHashMap<>(staticPartition));
