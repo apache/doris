@@ -251,13 +251,14 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
 
         s3_tvf("http://${bucket}.${authority}", "s3.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
 
-        s3_tvf("http://${authority}/${bucket}", "", "s3.access_key", "s3.secret_key", "region", "true");
+        // OBS requires the bucket in the host for both HTTP and HTTPS.
+        s3_tvf("https://${bucket}.${authority}", "s3.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
         shouldFail {
             s3_tvf("http://${authority}/${bucket}", "", "s3.access_key", "s3.secret_key", "region", "false");
         }
         // should support in 2.1&3.0 s3_tvf("s3://${s3_endpoint}/${bucket}", "", "s3.access_key" , "s3.secret_key", "region", "false");
         s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
-        s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key", "s3.secret_key", "s3.region", "true");
+        s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key", "s3.secret_key", "s3.region", "false");
         s3_tvf("s3://${bucket}", "AWS_ENDPOINT", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "region", "false");
         s3_tvf("s3://${bucket}", "AWS_ENDPOINT", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "s3.region", "false");
         s3_tvf("s3://${bucket}", "AWS_ENDPOINT", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "AWS_REGION", "false");
