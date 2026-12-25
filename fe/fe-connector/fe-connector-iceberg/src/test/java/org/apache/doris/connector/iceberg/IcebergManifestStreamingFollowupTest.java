@@ -27,6 +27,7 @@ import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DorisManifestsTable;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestListFile;
@@ -52,6 +53,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicLong;
 
 class IcebergManifestStreamingFollowupTest {
@@ -80,6 +82,8 @@ class IcebergManifestStreamingFollowupTest {
             Table cold = fixture.queryTable();
             TableOperations operations = ((BaseTable) cold).operations();
             String list = cold.currentSnapshot().manifestListLocation();
+            AtomicLong opens = new AtomicLong();
+            AtomicLong closes = new AtomicLong();
             AtomicLong bytesRead = new AtomicLong();
             AtomicLong listLength = new AtomicLong();
             FileIO observed = (FileIO) Proxy.newProxyInstance(getClass().getClassLoader(),
@@ -96,7 +100,7 @@ class IcebergManifestStreamingFollowupTest {
                                 if (args[0] instanceof ManifestListFile) {
                                     listLength.set(input.getLength());
                                 }
-                                return counted(input, bytesRead);
+                                return counted(input, bytesRead, opens, closes);
                             }
                         }
                         return result;
@@ -129,6 +133,21 @@ class IcebergManifestStreamingFollowupTest {
                 }
             }
             Assertions.assertEquals(512, paths.size(), "Streaming must preserve every distinct manifest row");
+            Assertions.assertEquals(opens.get(), closes.get());
+            long before = opens.get();
+            IcebergScanFileIO cancellable = new IcebergScanFileIO(observed, () -> {
+                if (opens.get() > before) {
+                    throw new CancellationException("Cancelled after opening the manifest list");
+                }
+            });
+            Table cancelled = new BaseTable(new StaticTableOperations(operations.current(), cancellable), "cancelled");
+            DorisManifestsTable manifests = new DorisManifestsTable(cancelled, () -> { });
+            try (CloseableIterable<FileScanTask> tasks = manifests.newScan().planFiles();
+                    CloseableIterable<StructLike> rows = tasks.iterator().next().asDataTask().rows()) {
+                Assertions.assertThrows(CancellationException.class, rows::iterator);
+            }
+            Assertions.assertEquals(before + 1, opens.get());
+            Assertions.assertEquals(opens.get(), closes.get(), "Avro did not take ownership of the cancelled stream");
         }
     }
 
@@ -144,7 +163,8 @@ class IcebergManifestStreamingFollowupTest {
         }
     }
 
-    private static InputFile counted(InputFile input, AtomicLong bytesRead) {
+    private static InputFile counted(InputFile input, AtomicLong bytesRead, AtomicLong opens,
+            AtomicLong closes) {
         return new InputFile() {
             @Override
             public long getLength() {
@@ -154,6 +174,7 @@ class IcebergManifestStreamingFollowupTest {
             @Override
             public SeekableInputStream newStream() {
                 SeekableInputStream stream = input.newStream();
+                opens.incrementAndGet();
                 return new SeekableInputStream() {
                     @Override
                     public long getPos() throws IOException {
@@ -185,6 +206,7 @@ class IcebergManifestStreamingFollowupTest {
 
                     @Override
                     public void close() throws IOException {
+                        closes.incrementAndGet();
                         stream.close();
                     }
                 };

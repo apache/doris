@@ -1184,6 +1184,9 @@ TEST(ParquetEncryptionTest, ScanFooterCachePreservesDescriptorAndStorageIdentity
                                    description, false, false, &descriptor, nullptr, false, &cache);
         EXPECT_TRUE(status.ok()) << status;
         EXPECT_EQ(context.native_footer_read_calls, expected_reads);
+        ASSERT_NE(context.shared_file_context, nullptr);
+        ASSERT_EQ(context.native_metadata->to_thrift().row_groups.size(), 2);
+        EXPECT_FALSE(context.shared_file_context->has_stable_identity);
         EXPECT_FALSE(context.native_page_cache_enabled);
         EXPECT_TRUE(context.close().ok());
     };
@@ -1272,7 +1275,22 @@ TEST(ParquetEncryptionTest, ScanFooterCacheEvictsAndReleasesKeyOwners) {
     EXPECT_TRUE(retained.expired());
 }
 
-TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsPublishOneImmutableContext) {
+TEST(ParquetEncryptionTest, ScanCacheChargesParsedChunkAndNestedVectorCapacity) {
+    tparquet::FileMetaData footer;
+    footer.schema.resize(16);
+    footer.row_groups.resize(1);
+    auto& group = footer.row_groups.front();
+    group.columns.resize(16);
+    group.columns.front().meta_data.path_in_schema.resize(128);
+    group.columns.back().meta_data.size_statistics.definition_level_histogram.resize(4096);
+    NativeParquetMetadata metadata(std::move(footer), 1024);
+    EXPECT_GE(metadata.estimated_cache_bytes(),
+              metadata.get_mem_size() +
+                      16 * (sizeof(NativeFieldSchema) + sizeof(tparquet::ColumnChunk)) +
+                      128 * sizeof(std::string) + 4096 * sizeof(int64_t));
+}
+
+TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsShareOnlyImmutableMetadata) {
     const auto bytes = encrypted_file();
     const auto info = parameters();
     ShardedKVCache cache(1);
@@ -1297,7 +1315,11 @@ TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsPublishOneImmutableContext)
     auto first = workers.front().get();
     ASSERT_NE(first, nullptr);
     for (size_t index = 1; index < workers.size(); ++index) {
-        EXPECT_EQ(workers[index].get(), first);
+        auto other = workers[index].get();
+        ASSERT_NE(other, nullptr);
+        EXPECT_EQ(other->metadata, first->metadata);
+        ASSERT_NE(first->adaptive_scan_context, nullptr);
+        EXPECT_NE(other->adaptive_scan_context, first->adaptive_scan_context);
     }
 }
 

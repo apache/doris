@@ -325,14 +325,111 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                 }
                 checkStableQuery("rotation_${rotated.name}_count", "SELECT COUNT(*) FROM ${table}")
             }
+            String dvTable = "${catalog}.iceberg_encryption_dv_db.encrypted_v4"
+            String manifests = "${encrypted}\$manifests"
+            // A shared Puffin file contains two distinct slices. Bind each position to the
+            // referenced data file and verify the encrypted blob that crosses an AGS block.
+            for (String name : ["encrypted_v3", "encrypted_v4", "relative_v4", "upgraded_v4", "cross_block_v4"]) {
+                String table = "${catalog}.iceberg_encryption_dv_db.${name}"
+                def blobs = sql """SELECT file_path, pos, delete_file_path, content_offset, content_size_in_bytes
+                                   FROM ${table}\$position_deletes ORDER BY content_offset"""
+                assertEquals(2, blobs.size())
+                // V4 can expose relative paths. The two fixture files have unique basenames
+                // and different record counts, so swapping their positions must fail.
+                def records = (sql "SELECT file_path, record_count FROM ${table}\$data_files")
+                        .collectEntries { [(it[0].tokenize('/').last()): it[1] as Long] }
+                assertEquals([4L, 8L], records.values().toList().sort())
+                assertEquals([[4L, 0L], [8L, 1L]], blobs.collect { row ->
+                    [records[row[0].tokenize('/').last()], row[1] as Long]
+                }.sort { it[0] })
+                assertTrue(blobs.every { it[0] && it[2] && (it[3] as Long) >= 4 && (it[4] as Long) > 0 })
+                assertTrue(blobs[0][0] != blobs[1][0])
+                assertEquals(blobs[0][2], blobs[1][2])
+                assertTrue((blobs[0][3] as Long) + (blobs[0][4] as Long) <= (blobs[1][3] as Long))
+                if (name == "cross_block_v4") {
+                    assertEquals(1L, blobs[0][1] as Long)
+                    assertEquals(1048568L, blobs[0][3] as Long)
+                    assertTrue((blobs[0][4] as Long) > 8L)
+                }
+            }
             for (String batch : ["false", "true"]) {
                 sql "SET enable_external_table_batch_mode=${batch}"
+                // V2 has no table key declaration. File-level encryption must still reach
+                // format admission with reads enabled, including COUNT and delete-only plans.
+                for (int mode : [1, 2, 4, 7]) {
+                    String legacy = "${catalog}.iceberg_encryption_delete_db.native_deletes_${mode}_v2"
+                    // A filter forces a physical scan even when metadata COUNT is enabled.
+                    for (String projection : ["id", "COUNT(*)"]) {
+                        test {
+                            sql "SELECT ${projection} FROM ${legacy} WHERE id > 0"
+                            exception "Iceberg encryption [UNSUPPORTED_TABLE_FORMAT]"
+                        }
+                    }
+                    if ((mode & 2) != 0) {
+                        test {
+                            sql "SELECT pos FROM ${legacy}\$position_deletes"
+                            exception "Iceberg encryption [UNSUPPORTED_TABLE_FORMAT]"
+                        }
+                    } else {
+                        assertEquals([1L, 6L], (sql "SELECT pos FROM ${legacy}\$position_deletes ORDER BY pos")
+                                .collect { it[0] as Long })
+                    }
+                }
                 for (def metadataTable : metadataReference.tables) {
                     String table = "${catalog}.${metadataTable.database}.${metadataTable.name}"
                     assertEquals(15, metadataTable.rows.size())
                     metadataTable.rows.each { String suffix, def count ->
                         assertEquals(count as Long, (sql "SELECT COUNT(*) FROM ${table}\$${suffix}")[0][0] as Long,
                                 "Encrypted ${suffix} metadata rows must match the SDK reference")
+                    }
+                }
+                // Exercise narrow, reordered, filtered and early-terminating projections of
+                // the encrypted list. COUNT alone never accesses any of these field values.
+                def paths = (sql "SELECT path FROM ${manifests} ORDER BY path").collect { it[0] }
+                assertEquals(2, paths.toSet().size())
+                assertTrue(paths.every { it.endsWith(".avro") })
+                assertEquals([[paths.first()]], sql("SELECT path FROM ${manifests} ORDER BY path LIMIT 1"))
+                def descriptors = sql """SELECT added_snapshot_id, path, added_data_files_count, content,
+                                                partition_spec_id, added_delete_files_count
+                                         FROM ${manifests} WHERE `length` > 0 ORDER BY path"""
+                assertEquals(paths, descriptors.collect { it[1] })
+                assertEquals(reference.snapshotIds.collect { it as Long }.sort(),
+                        descriptors.collect { it[0] as Long }.sort())
+                assertTrue(descriptors.every { row -> row.drop(2).collect { it as Integer } == [1, 0, 0, 0] })
+                assertEquals([[0L, 2L, 0L], [1L, 0L, 2L]],
+                        (sql """SELECT content, SUM(added_data_files_count), SUM(added_delete_files_count)
+                                FROM ${dvTable}\$manifests GROUP BY content ORDER BY content""")
+                                .collect { row -> row.collect { it as Long } })
+                for (String suffix : ["files", "data_files", "delete_files", "entries",
+                                      "all_files", "all_data_files", "all_delete_files", "all_entries", "all_manifests"]) {
+                    String field = suffix.endsWith("entries") ? "data_file.key_metadata" : "key_metadata"
+                    def redacted = sql "SELECT ${field} FROM ${dvTable}\$${suffix}"
+                    assertTrue(!redacted.isEmpty() && redacted.every { it[0] == null },
+                            "Encrypted data and deletion vectors must redact keys in ${suffix}")
+                }
+                for (int version : evolution.versions) {
+                    String db = "${catalog}.iceberg_encryption_evolution_db"
+                    String rich = "${db}.encrypted_v${version}"
+                    String plain = "${db}.plain_v${version}"
+                    String summary = "SELECT partition_spec_id, partition_summaries, added_data_files_count"
+                    def expected = sql "${summary} FROM ${plain}\$manifests ORDER BY partition_spec_id"
+                    assertEquals([0, 1], expected.collect { it[0] as Integer })
+                    assertEquals(expected, sql("${summary} FROM ${rich}\$manifests ORDER BY partition_spec_id"))
+                    // The second phase must bind renamed fields and defaults by field ID.
+                    for (int threshold : [-1, 10]) {
+                        String top = "SELECT /*+ SET_VAR(topn_lazy_materialization_threshold=${threshold}) */ " +
+                                "renamed_payload, added_text, record_id FROM ${rich} " +
+                                "WHERE record_id BETWEEN 2 AND 5 ORDER BY record_id DESC LIMIT 3"
+                        explain {
+                            sql(top)
+                            if (threshold > 0) {
+                                contains "VMaterializeNode"
+                            } else {
+                                notContains "VMaterializeNode"
+                            }
+                        }
+                        assertEquals([["payload-5", "added-5", 5L], ["payload-4", "added-4", 4L],
+                                      [null, "initial-default", 3L]], sql(top))
                     }
                 }
             }
@@ -419,6 +516,14 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                         exception "Fixture decrypt permission revoked (Service: Kms, Status Code: 403"
                     }
                 }
+                for (String query : ["SELECT path FROM ${manifests} LIMIT 1",
+                                     "SELECT pos FROM ${dvTable}\$position_deletes ORDER BY pos",
+                                     "SELECT id FROM ${encrypted} FOR VERSION AS OF ${reference.snapshotIds[0]} ORDER BY id"]) {
+                    test {
+                        sql query
+                        exception "Fixture decrypt permission revoked (Service: Kms, Status Code: 403"
+                    }
+                }
                 if (flavor == "rest") {
                     // Count only encrypted 304 responses during denial, rather than earlier plaintext cache hits.
                     assertTrue((fixture("/rest/access", "GET").encryptedNotModifiedResponses as Long)
@@ -429,6 +534,11 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
             }
             assertEquals([1, 2, 3, 4], (sql "SELECT id FROM ${encrypted} ORDER BY id").collect { it[0] as Integer })
             assertEquals(4L, (sql "SELECT COUNT(*) FROM ${encrypted}")[0][0] as Long)
+            assertEquals(2, (sql "SELECT path FROM ${manifests}").size())
+            assertEquals([0L, 1L], (sql "SELECT pos FROM ${dvTable}\$position_deletes ORDER BY pos")
+                    .collect { it[0] as Long })
+            assertEquals([1, 2], (sql "SELECT id FROM ${encrypted} FOR VERSION AS OF ${reference.snapshotIds[0]} ORDER BY id")
+                    .collect { it[0] as Integer })
         }
         long beforeRestart = fixture("/kms/access", "GET").decryptRequests as Long
         restartFrontend.call()

@@ -921,7 +921,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     IcebergScanRange range = buildRangeForTask(
                             iterator.next(), table, scanSnapshot, scanSchema, formatVersion, partitioned,
                             orderedPartitionKeys, zone, uriNormalizer, sliceSize, coarseSplitSize,
-                            rewriteScope, null, scratch, scanContext::checkCancelled);
+                            rewriteScope, null, null, scratch, scanContext::checkCancelled);
                     if (range != null) {
                         validateAvroReader(supportsAvro, range);
                         if (requiresRowId) {
@@ -1045,7 +1045,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // catalog id + queryId (shared across this statement's scan and write, isolated per catalog for a
         // cross-catalog MERGE). Skipped pre-v3; a non-DML scan just leaves an entry GC'd with the statement, and an
         // absent scope (offline) yields a throwaway map that the write seam guards against (fail loud on v3 DML).
-        Map<String, List<TIcebergDeleteFileDesc>> rewritableDeleteSupply = formatVersion >= 3
+        // Encrypted tables reject writes. Stashing their delete descriptors would clone the keys
+        // into a second statement-owned graph outside the eager scan budget.
+        boolean encrypted = IcebergEncryptionRead.isEncrypted(table);
+        Map<String, List<TIcebergDeleteFileDesc>> rewritableDeleteSupply = formatVersion >= 3 && !encrypted
                 ? IcebergStatementScope.rewritableDeleteSupply(session) : null;
 
         // WS-REWRITE R2 per-group scope: when the handle carries a rewrite file scope (the engine
@@ -1062,7 +1065,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // a data file's consecutive byte-slices so partition JSON / identity map / delete carriers are computed
         // once per file, not per slice. The streaming source below holds its own.
         List<ConnectorScanRange> ranges = new ArrayList<>();
-        IcebergEncryptionPlanBudget retainedKeys = newEncryptionPlanBudget(false);
+        IcebergEncryptionPlanBudget retainedKeys = encrypted ? newEncryptionPlanBudget(true) : null;
         try (PerFileScratch scratch = new PerFileScratch();
                 SplitPlan plan = planFileScanTask(scan, session, table, filter, iceHandle, coarseSplitSize)) {
             for (FileScanTask task : plan.tasks) {
@@ -1071,11 +1074,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 IcebergScanRange range = buildRangeForTask(
                         task, table, scan.snapshot(), scanSchema, formatVersion, partitioned,
                         orderedPartitionKeys, zone, uriNormalizer, plan.targetSplitSize, plan.coarseSplitSize,
-                        rewriteScope, rewritableDeleteSupply, scratch, scanContext::checkCancelled);
+                        rewriteScope, rewritableDeleteSupply, retainedKeys, scratch, scanContext::checkCancelled);
                 if (range != null) {
-                    // Eager ranges retain their keys after statement-cache eviction and after the
-                    // per-file guard resets. Bound the entire returned graph before publishing it.
-                    range.accountRetainedEncryption(retainedKeys);
                     ranges.add(range);
                 }
             }
@@ -1133,8 +1133,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     private IcebergScanRange buildRangeForTask(FileScanTask task, Table table, Snapshot scanSnapshot, Schema scanSchema,
             int formatVersion, boolean partitioned, List<String> orderedPartitionKeys, ZoneId zone,
             UnaryOperator<String> uriNormalizer, long targetSplitSize, long coarseSplitSize, Set<String> rewriteScope,
-            Map<String, List<TIcebergDeleteFileDesc>> rewritableDeleteSupply, PerFileScratch scratch,
-            Runnable checkCancelled) {
+            Map<String, List<TIcebergDeleteFileDesc>> rewritableDeleteSupply,
+            IcebergEncryptionPlanBudget retainedKeys, PerFileScratch scratch, Runnable checkCancelled) {
         checkCancelled.run();
         DataFile dataFile = task.file();
         if (rewriteScope != null && !rewriteScope.contains(dataFile.path().toString())) {
@@ -1154,6 +1154,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 table, scanSchema, dataFile, task, formatVersion, partitioned, orderedPartitionKeys,
                 zone, uriNormalizer, -1, selectFeSplitSize(task, targetSplitSize, coarseSplitSize),
                 scratch, checkCancelled);
+        if (retainedKeys != null && firstSliceOfFile) {
+            // Every slice shares this file's delete list. Walking it once avoids quadratic work
+            // while still charging separate key objects retained after a cache eviction.
+            range.accountRetainedEncryption(retainedKeys);
+        }
         if (rewritableDeleteSupply != null && firstSliceOfFile) {
             // Record this data file's non-equality delete supply keyed on its RAW path (the exact string the BE
             // matches a rewritable set against). An empty list (no old non-eq deletes) contributes nothing.

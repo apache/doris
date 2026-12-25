@@ -381,7 +381,9 @@ row fields before the row-copy budget runs. Eager native data and
 `$position_deletes` planning also enforce a 64 MiB cumulative retained-key budget,
 counting a shared carrier once across its slices. Exceeding it reports
 `ENCRYPTION_PLAN_TOO_LARGE`; statement-cache eviction does not release keys still
-owned by the returned ranges. The existing per-task descriptor/key budget remains.
+owned by the returned ranges. Each parent file accounts for its shared delete keys
+once. Encrypted scans skip the write-only delete descriptors because encrypted
+writes are unavailable. The existing per-task descriptor/key budget remains.
 
 For lazy scans, FE uses the serialized size of each range to limit batching
 and queueing. A single range larger than the batch or queue target can enter
@@ -421,7 +423,11 @@ the ordinary native path and independent-key files fail explicitly.
 
 BE additionally reuses successfully authenticated immutable footers within the
 scan operator. One LRU retains at most eight entries and 64 MiB of estimated
-metadata/key weight. Active readers can outlive eviction. Storage/file version,
+metadata/key weight, including parsed column chunks and native schema storage.
+This reuse also covers independent slices of a Parquet position-delete file.
+Adaptive predicate state stays with each parent split. Encrypted ranges keep their
+original FE boundaries to avoid copying the file's key map for each row group.
+Active readers can outlive eviction. Storage/file version,
 schema options, descriptor presence/version, footer/column keys and AAD all
 participate in identity; process-wide plaintext metadata and page caches remain
 bypassed for encrypted reads. Each reader owns its mutable decryptors.

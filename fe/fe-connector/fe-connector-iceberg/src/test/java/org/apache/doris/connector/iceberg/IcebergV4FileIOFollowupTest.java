@@ -20,6 +20,7 @@ package org.apache.doris.connector.iceberg;
 import org.apache.iceberg.GenericManifestFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.exceptions.NotFoundException;
+import org.apache.iceberg.exceptions.RuntimeIOException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
@@ -29,6 +30,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.concurrent.CountDownLatch;
@@ -36,15 +39,17 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 class IcebergV4FileIOFollowupTest {
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void vanishedEncryptedCandidateIsTreatedAsMissing(boolean disappearsAtOpen) throws Exception {
+    @ValueSource(strings = {"stat", "open", "read", "denied", "truncated", "unchecked"})
+    void encryptedCandidateProbeOnlySkipsMissingFiles(String failure) throws Exception {
+        AtomicInteger closes = new AtomicInteger();
         InputFile missing = new InputFile() {
             @Override
             public long getLength() {
-                if (!disappearsAtOpen) {
+                if ("stat".equals(failure)) {
                     throw new NotFoundException("Candidate disappeared");
                 }
                 return 8;
@@ -52,7 +57,39 @@ class IcebergV4FileIOFollowupTest {
 
             @Override
             public SeekableInputStream newStream() {
-                throw new NotFoundException("Candidate disappeared");
+                if ("open".equals(failure)) {
+                    throw new NotFoundException("Candidate disappeared");
+                }
+                return new SeekableInputStream() {
+                    @Override
+                    public long getPos() {
+                        return 0;
+                    }
+
+                    @Override
+                    public void seek(long position) {
+                        Assertions.assertEquals(0, position);
+                    }
+
+                    @Override
+                    public int read() throws IOException {
+                        if ("truncated".equals(failure)) {
+                            return -1;
+                        }
+                        if ("denied".equals(failure)) {
+                            throw new IOException("Access denied");
+                        }
+                        if ("unchecked".equals(failure)) {
+                            throw new IllegalStateException("First block failed");
+                        }
+                        throw new FileNotFoundException("Candidate disappeared");
+                    }
+
+                    @Override
+                    public void close() {
+                        closes.incrementAndGet();
+                    }
+                };
             }
 
             @Override
@@ -65,11 +102,24 @@ class IcebergV4FileIOFollowupTest {
                 return true;
             }
         };
+        if ("unchecked".equals(failure)) {
+            Method header = IcebergV4FileIO.class.getDeclaredMethod("readAvroHeader", InputFile.class);
+            header.setAccessible(true);
+            IllegalStateException error = Assertions.assertThrows(IllegalStateException.class,
+                    () -> invoke(header, null, missing));
+            Assertions.assertEquals("First block failed", error.getMessage());
+            Assertions.assertEquals(1, closes.get());
+            return;
+        }
         IcebergV4FileIO io = new IcebergV4FileIO(fileIO(missing), "memory://table", null);
         Method probe = IcebergV4FileIO.class.getDeclaredMethod("checkEncryptedManifestHeader", String.class);
         probe.setAccessible(true);
-        Assertions.assertDoesNotThrow(() -> invoke(probe, io, missing.location()),
-                "An existence probe cannot pin an unrelated relative candidate against deletion");
+        if ("denied".equals(failure) || "truncated".equals(failure)) {
+            Assertions.assertThrows(RuntimeIOException.class, () -> invoke(probe, io, missing.location()));
+        } else {
+            Assertions.assertEquals(false, invoke(probe, io, missing.location()),
+                    "Do not reopen a candidate that disappeared during the header probe");
+        }
     }
 
     @Test
