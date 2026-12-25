@@ -75,6 +75,8 @@ suite("test_search_inverted_index_profile", "nonConcurrent") {
     // Disable both caches to check the index-open, search and cache-miss counters.
     sql """ set profile_level = 2 """
     sql """ set enable_sql_cache = false """
+    // Warm and probe the same replica because both inverted index caches are local to each BE.
+    sql """ set use_fix_replica = 0 """
     sql """ set enable_inverted_index_searcher_cache = false """
     sql """ set enable_inverted_index_query_cache = false """
     sql """ set enable_segment_limit_pushdown = true """
