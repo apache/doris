@@ -33,19 +33,19 @@ class SessionVariableBucketedAggTest {
     void testAdaptiveBucketedAggIsSessionScopedAndForwarded() throws Exception {
         SessionVariable session = new SessionVariable();
         SessionVariable other = new SessionVariable();
-        Assertions.assertFalse(session.enableAdaptiveBucketedAgg);
-        VariableMgr.setVar(session, new SetVar(SetType.SESSION,
-                SessionVariable.ENABLE_ADAPTIVE_BUCKETED_AGG, new StringLiteral("true")));
         Assertions.assertTrue(session.enableAdaptiveBucketedAgg);
-        Assertions.assertFalse(other.enableAdaptiveBucketedAgg);
+        VariableMgr.setVar(session, new SetVar(SetType.SESSION,
+                SessionVariable.ENABLE_ADAPTIVE_BUCKETED_AGG, new StringLiteral("false")));
+        Assertions.assertFalse(session.enableAdaptiveBucketedAgg);
+        Assertions.assertTrue(other.enableAdaptiveBucketedAgg);
 
         SessionVariable forwarded = new SessionVariable();
         forwarded.setForwardedSessionVariables(session.getForwardVariables());
-        Assertions.assertTrue(forwarded.enableAdaptiveBucketedAgg);
-        VariableMgr.setVar(session, new SetVar(SetType.SESSION,
-                SessionVariable.ENABLE_ADAPTIVE_BUCKETED_AGG, new StringLiteral("false")));
-        forwarded.setForwardedSessionVariables(session.getForwardVariables());
         Assertions.assertFalse(forwarded.enableAdaptiveBucketedAgg);
+        VariableMgr.setVar(session, new SetVar(SetType.SESSION,
+                SessionVariable.ENABLE_ADAPTIVE_BUCKETED_AGG, new StringLiteral("true")));
+        forwarded.setForwardedSessionVariables(session.getForwardVariables());
+        Assertions.assertTrue(forwarded.enableAdaptiveBucketedAgg);
     }
 
     @Test

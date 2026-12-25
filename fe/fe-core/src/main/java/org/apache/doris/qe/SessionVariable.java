@@ -1442,10 +1442,9 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = SERVER_IDENTITY, flag = VarAttrDef.READ_ONLY)
     public String serverIdentity = APACHE_DORIS_SERVER_IDENTITY;
 
-    // 8192 minus 16 + 16 bytes padding that in padding pod array.
     // This remains the row cap for output blocks even when adaptive byte budgeting is enabled.
     @VarAttrDef.VarAttr(name = BATCH_SIZE, fuzzy = true, checker = "checkBatchSize", needForward = true)
-    public int batchSize = 8160;
+    public int batchSize = 65535;
 
     // 16352 + 16 + 16 = 16384
     @VarAttrDef.VarAttr(name = BROKER_LOAD_BATCH_SIZE, fuzzy = true, checker = "checkBatchSize")
@@ -3309,8 +3308,8 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(name = ENABLE_ADAPTIVE_BUCKETED_AGG, needForward = true,
             description = "Allow eligible bucketed plans to defer local aggregation to the bucket merge. "
-                    + "Default false.")
-    public boolean enableAdaptiveBucketedAgg = false;
+                    + "Default true.")
+    public boolean enableAdaptiveBucketedAgg = true;
 
     @VarAttrDef.VarAttr(name = BUCKETED_AGG_FREEZE_THRESHOLD, needForward = true,
             checker = "checkBucketedAggFreezeThreshold",

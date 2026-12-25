@@ -404,8 +404,8 @@ public class VariableMgrTest extends TestWithFeService {
         SessionVariable var = new SessionVariable();
         TQueryOptions options = var.toThrift();
 
-        Assertions.assertEquals(8160, var.batchSize);
-        Assertions.assertEquals(8160, options.getBatchSize());
+        Assertions.assertEquals(65535, var.batchSize);
+        Assertions.assertEquals(65535, options.getBatchSize());
         Assertions.assertEquals(8388608L, options.getPreferredBlockSizeBytes());
     }
 

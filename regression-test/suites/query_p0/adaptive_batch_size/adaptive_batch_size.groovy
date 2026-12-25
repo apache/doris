@@ -29,6 +29,7 @@ suite("adaptive_batch_size") {
 
     // ── helpers ────────────────────────────────────────────────────────────────
 
+    def originalBatchSize = sql("select @@batch_size")[0][0]
     def set_adaptive = { enabled ->
         if (enabled) {
             set_be_param("enable_adaptive_batch_size", "true")
@@ -203,6 +204,6 @@ suite("adaptive_batch_size") {
     } finally {
         set_adaptive(true)
         sql "set preferred_block_size_bytes = 8388608"
-        sql "set batch_size = 8160"
+        sql "set batch_size = ${originalBatchSize}"
     }
 }
