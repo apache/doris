@@ -61,6 +61,10 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_kind (id INT, v INT, op STRING)
         USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file.format'='parquet',
             'write-only'='true', 'rowkind.field'='op');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_kind_default;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_kind_default (id INT, seq INT DEFAULT 42, op STRING)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+            'rowkind.field'='op', 'sequence.field'='seq');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_mor;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_mor (id INT, v INT)
         USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file.format'='parquet',
@@ -156,6 +160,13 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         assertEquals(sql("SELECT 1, 11, '+U'"), sql("SELECT id, v, op FROM t_kind"))
         compareWithSpark("t_kind")
 
+        // The update wins only if Java fills the sequence default before comparing events.
+        sql """INSERT INTO t_kind_default
+            SELECT 1,10,'+I' UNION ALL SELECT 1,CAST(NULL AS INT),'+U'"""
+        checkWriter("Java JNI", "schema_defaults")
+        assertEquals(sql("SELECT 1,42,'+U'"), sql("SELECT id,seq,op FROM t_kind_default"))
+        compareWithSpark("t_kind_default")
+
         // Pending files are only visible after an external compactor assigns buckets.
         2.times { n ->
             sql "INSERT INTO t_pending SELECT 1, ${n}"
@@ -177,6 +188,12 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             sql "INSERT INTO t_vector VALUES (3,array(CAST(1 AS FLOAT)))"
             exception "dimension"
         }
+        def vectorSnapshots = sql("SELECT snapshot_id FROM t_vector\$snapshots ORDER BY snapshot_id")
+        test {
+            sql "INSERT INTO t_vector VALUES (4,array(CAST(1 AS FLOAT), CAST(NULL AS FLOAT)))"
+            exception "null element"
+        }
+        assertEquals(vectorSnapshots, sql("SELECT snapshot_id FROM t_vector\$snapshots ORDER BY snapshot_id"))
         assertEquals([[1],[2]], sql("SELECT id FROM t_vector ORDER BY id"))
 
         sql """INSERT INTO t_variant
@@ -186,7 +203,8 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         checkWriter()
         assertEquals([[1,7],[2,null]], sql("SELECT id, CAST(v['n'] AS INT) FROM t_variant ORDER BY id"))
         assertEquals([[2]], sql("SELECT id FROM t_variant WHERE v IS NULL AND items IS NULL"))
-        assertEquals([[8]], sql("SELECT CAST(items[1]['n'] AS INT) FROM t_variant WHERE items[2] IS NULL AND id=1"))
+        assertEquals([[8]], sql("""SELECT CAST(items[1]['n'] AS INT) FROM t_variant
+                WHERE size(items)=2 AND items[2] IS NULL AND id=1"""))
 
         // Input changelog files retain both inserts even when batch reads collapse the keys.
         def inputBatches = ["SELECT 1, 11", "SELECT 1, 22"]
@@ -212,7 +230,7 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         compareWithSpark("t_input")
 
         sql "INSERT INTO t_pk_bitmap SELECT 1, 7"
-        checkWriter()
+        checkWriter("Java JNI", "table_option:file-index.bitmap.columns")
         assertEquals(sql("SELECT 1, 7"), sql("SELECT id,v FROM t_pk_bitmap WHERE id=1"))
         compareWithSpark("t_pk_bitmap")
         assertEquals(1L, sql("""SELECT SUM(record_count) FROM t_pk_bitmap\$file_indexes
@@ -316,11 +334,11 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
                 sql("""SELECT COUNT(*), MIN(id), MAX(id), SUM(LENGTH(payload))
                     FROM t_dynamic WHERE id >= 1000"""))
 
-        // Cross-partition dynamic buckets use the existing single-writer distribution.
+        // Bootstrapping a global index must use the memory-bounded Java assigner.
         sql "INSERT INTO t_cross SELECT 1, 'east', 10, 'initial'"
-        checkWriter()
+        checkWriter("Java JNI", "cross_partition_index")
         sql "INSERT INTO t_cross SELECT 1, 'west', 20, 'moved'"
-        checkWriter()
+        checkWriter("Java JNI", "cross_partition_index")
         order_qt_cross_partition "SELECT * FROM t_cross ORDER BY id"
         compareWithSpark("t_cross")
 

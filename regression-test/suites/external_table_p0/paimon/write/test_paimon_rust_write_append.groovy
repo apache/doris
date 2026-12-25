@@ -205,7 +205,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                 get(items, 0).b, CAST(map_contains_key(attrs,'key') AS INT), attrs['key']
                 FROM paimon.test_paimon_rust_write_db.t_nested ORDER BY id"""), replaced)
 
-        // Write the same nullable input under distinct keys to compare Rust defaults with Java.
+        // Compare the fallback for a string default with an explicitly selected Java writer.
         def literalRows = """SELECT 1 AS id, CAST(NULL AS BOOLEAN) AS active, CAST(NULL AS STRING) AS label,
                 CAST(NULL AS BIGINT) AS balance UNION ALL SELECT 2, false, '', 0"""
         sql "SET enable_paimon_rust_writer=false"
@@ -213,9 +213,9 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         checkWriter("Java JNI", "rust_writer_disabled", [])
         sql "SET enable_paimon_rust_writer=true"
         sql "INSERT INTO t_literals ${literalRows}"
-        checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
+        checkWriter("Java JNI", "schema_defaults", ["NativePageMemoryPeak"])
         def literalProjection = "CAST(active AS INT), label, balance"
-        // This control is independent of both the table defaults and the two writer implementations.
+        // This control is independent of the table defaults.
         def expectedLiterals = sql """SELECT active, label, balance FROM (
                 SELECT 1 AS active, 'unset' AS label, CAST(-9 AS BIGINT) AS balance
                 UNION ALL SELECT 0, '', 0) src ORDER BY active DESC"""
@@ -249,7 +249,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                    CAST('1969-12-31 23:59:59.999999' AS DATETIMEV2(6))
             UNION ALL
             SELECT 2, false, CAST(-1.5 AS DOUBLE), DATE '2020-02-02', CAST(NULL AS DATETIMEV2(6))"""
-        checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
+        checkWriter("Java JNI", "table_option:file-index.bitmap.columns", ["NativePageMemoryPeak"])
         ["active", "ts"].each { checkIndex("t_index_types", it, "bitmap", 2) }
         ["v", "d"].each { checkIndex("t_index_types", it, "bloom-filter", 2) }
         assertEquals([[1]], sql("""SELECT id FROM t_index_types WHERE active AND v=0.5
@@ -260,7 +260,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                            "SELECT 4,'a'"]
         indexedRows.eachWithIndex { batch, i ->
             sql "INSERT INTO t_indexed ${batch}"
-            checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
+            checkWriter("Java JNI", "table_option:file-index.bitmap.columns", ["NativePageMemoryPeak"])
             checkIndex("t_indexed", "category", "bitmap", 3 + i)
         }
         def indexedSource = indexedRows.join(" UNION ALL ")
