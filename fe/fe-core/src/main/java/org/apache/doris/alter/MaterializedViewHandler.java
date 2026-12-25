@@ -999,6 +999,7 @@ public class MaterializedViewHandler extends AlterHandler {
             long tableId = olapTable.getId();
             String tableName = olapTable.getName();
             editLog.logBatchDropRollup(new BatchDropInfo(dbId, tableId, tableName, rollupNameMap));
+            Env.getCurrentEnv().onTableChanged(olapTable, Env.QUERY_AND_MTMV_CACHES);
             deleteIndexList = rollupNameMap.keySet().stream().collect(Collectors.toList());
             LOG.info("finished drop rollup index[{}] in table[{}]",
                     String.join("", rollupNameMap.values()), olapTable.getName());
@@ -1023,6 +1024,7 @@ public class MaterializedViewHandler extends AlterHandler {
             EditLog editLog = Env.getCurrentEnv().getEditLog();
             editLog.logDropRollup(new DropInfo(db.getId(), olapTable.getId(), olapTable.getName(),
                     mvIndexId, mvName, false, false, 0));
+            Env.getCurrentEnv().onTableChanged(olapTable, Env.QUERY_AND_MTMV_CACHES);
             deleteIndexList.add(mvIndexId);
             LOG.info("finished drop materialized view [{}] in table [{}]", mvName, olapTable.getName());
         } catch (MetaNotFoundException e) {

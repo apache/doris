@@ -452,6 +452,7 @@ public class IndexChangeJob implements Writable {
         if (!FeConstants.runningUnitTest) {
             Env.getCurrentEnv().getEditLog().logIndexChangeJob(this);
         }
+        Env.getCurrentEnv().onTableChanged(dbId, tableId, Env.SQL_ONLY_CACHES);
         LOG.info("inverted index job finished: {}", jobId);
     }
 

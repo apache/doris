@@ -1589,6 +1589,10 @@ public abstract class ExternalCatalog
         return catalogProperty.getOrDefault(LOWER_CASE_META_NAMES, "false");
     }
 
+    public boolean usesLiveCaseInsensitiveLookup() {
+        return false;
+    }
+
     @Override
     public int getLowerCaseTableNames() {
         return Integer.parseInt(catalogProperty.getOrDefault(LOWER_CASE_TABLE_NAMES,
