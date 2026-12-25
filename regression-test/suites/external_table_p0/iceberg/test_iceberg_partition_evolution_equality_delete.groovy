@@ -412,14 +412,21 @@ public class AppendEvolutionEqualityDelete {
         comparePartial()
         // Invalid mappings must surface a planning error instead of silently changing fallback mode.
         String duplicateAlias = '[{"field-id":2,"names":["x"]},{"field-id":3,"names":["x"]}]'
-        ["{", "{}", "[42]", duplicateAlias].each { invalid ->
+        // JDBC can expose only the parser's root cause, without the enclosing table property name.
+        def invalidMappings = [
+            ["{", "Unexpected end-of-input"],
+            ["{}", "Cannot parse non-array mapping fields"],
+            ["[42]", "Cannot parse non-object mapping field"],
+            [duplicateAlias, "Multiple entries with same key: x"]
+        ]
+        invalidMappings.each { invalid, expectedError ->
             try {
                 spark_iceberg """alter table ${partial} set tblproperties
                     ('schema.name-mapping.default'='${invalid}')"""
                 sql "refresh table partial_ids"
                 test {
                     sql "select score, metric from partial_ids order by rid"
-                    exception "schema.name-mapping.default"
+                    exception expectedError
                 }
             } finally {
                 spark_iceberg "alter table ${partial} unset tblproperties ('schema.name-mapping.default')"
