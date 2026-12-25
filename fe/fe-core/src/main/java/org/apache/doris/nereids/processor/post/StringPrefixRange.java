@@ -19,6 +19,7 @@ package org.apache.doris.nereids.processor.post;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -118,11 +119,16 @@ final class StringPrefixRange {
         // before reaching this column.
         if (predicate instanceof Like && exact && !result.isOverflow() && slot.getDataType().isVarcharType()
                 && !table.isUniqKeyMergeOnWrite()
-                && !table.hasIndexOfType(IndexType.NGRAM_BF)
-                && !table.hasGramIndex(slot.getOriginalColumn().get())) {
+                && !needsLikeForIndex(table, slot.getOriginalColumn().get())) {
             return ExpressionUtils.and(ge, lt);
         }
         return ExpressionUtils.and(predicate, ge, lt);
+    }
+
+    private static boolean needsLikeForIndex(OlapTable table, Column column) {
+        // Stream snapshots scan the base tablets, but the wrapper has no local index list.
+        OlapTable source = table instanceof OlapTableWrapper ? ((OlapTableWrapper) table).getOriginTable() : table;
+        return source.hasIndexOfType(IndexType.NGRAM_BF) || source.mayHaveGramIndex(column);
     }
 
     private static boolean isSeekKey(SlotReference slot, PhysicalOlapScan scan, Set<Expression> conjuncts) {

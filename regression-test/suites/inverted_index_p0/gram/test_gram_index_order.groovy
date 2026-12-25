@@ -60,6 +60,7 @@ suite("test_gram_index_order", "p0") {
     sql "SET enable_function_pushdown=false"
 
     def dropTables = {
+        sql "DROP STREAM IF EXISTS gram_order_stream"
         [likeTbl, gramPhraseTbl, englishPhraseTbl, gramOnlyTbl].each { sql "DROP TABLE IF EXISTS ${it}" }
     }
     def cleanup = {
@@ -105,6 +106,7 @@ suite("test_gram_index_order", "p0") {
         PROPERTIES (
             "replication_num" = "1",
             "disable_auto_compaction" = "true",
+            "changelog.enable" = "true",
             "inverted_index_storage_format" = "SNII"
         )
     """
@@ -136,26 +138,35 @@ suite("test_gram_index_order", "p0") {
     // second index on msg still needs LIKE to prune within that coarse range.
     sql "SET enable_short_key_string_prefix_pruning=true"
     sql "SET max_scan_key_num=1"
-    def prefix = "id IN (1,3) AND msg LIKE 'rpc error%'"
-    explain {
-        sql "SELECT id FROM ${likeTbl} WHERE ${prefix}"
-        contains ">= 'rpc error'"
-        contains "< 'rpc erros'"
-        contains "like 'rpc error%'"
+    // Snapshot scans use a wrapper whose local index list is empty. The base
+    // tablets still have the same gram index, so both scans must retain LIKE.
+    sql """
+        CREATE STREAM gram_order_stream ON TABLE ${likeTbl}
+        PROPERTIES ("type" = "append_only", "show_initial_rows" = "false")
+    """
+    def snapshot = "gram_order_stream@snapshot()"
+    def prefix = "id IN (1,3) AND msg LIKE 'rpc error: code%'"
+    [likeTbl, snapshot].each { source ->
+        explain {
+            sql "SELECT id FROM ${source} WHERE ${prefix}"
+            contains ">= 'rpc error: code'"
+            contains "< 'rpc error: codf'"
+            contains "like 'rpc error: code%'"
+        }
     }
     def profileAction = new ProfileAction(context)
     [
-        ["like", "msg LIKE '%Sending Quote%'", [16]],
-        ["regexp", "msg REGEXP 'context deadline exceeded'", [10]],
-        ["prefix", prefix, [1]],
-    ].each { entry ->
-        def label = entry[0]
-        def query = "SELECT id FROM ${likeTbl} WHERE ${entry[1]}".toString()
+        ["like", likeTbl, "msg LIKE '%Sending Quote%'", [16]],
+        ["regexp", likeTbl, "msg REGEXP 'context deadline exceeded'", [10]],
+        ["prefix", likeTbl, prefix, [1]],
+        ["snapshot", snapshot, prefix, [1]],
+    ].each { label, source, predicate, expected ->
+        def query = "SELECT id FROM ${source} WHERE ${predicate}".toString()
         sql "SET enable_inverted_index_query=false"
         def withoutIndex = idsOf(query)
         sql "SET enable_inverted_index_query=true"
         def withIndex = idsOf(query)
-        assertEquals(entry[2], withoutIndex, "[${label}] scalar answer")
+        assertEquals(expected, withoutIndex, "[${label}] scalar answer")
         assertEquals(withoutIndex, withIndex, "[${label}] the index changed the answer")
 
         // The same rows are not enough: the gram index declared second must actually prune.

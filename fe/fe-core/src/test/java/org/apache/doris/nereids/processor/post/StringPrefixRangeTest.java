@@ -19,7 +19,11 @@ package org.apache.doris.nereids.processor.post;
 
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.Index;
+import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.IndexType;
@@ -38,12 +42,15 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.List;
@@ -130,11 +137,51 @@ class StringPrefixRangeTest {
                 ImmutableSet.of(new EqualTo(fixed, new VarcharLiteral("a")))));
     }
 
+    private OlapTable indexedTable(Index... indexes) {
+        OlapTable indexed = new OlapTable(1L, "t", ImmutableList.of(key), KeysType.DUP_KEYS, null, null);
+        indexed.setBaseIndexId(7L);
+        indexed.setIndexMeta(7L, "t", ImmutableList.of(key), 1, 1, (short) 1, TStorageType.COLUMN,
+                KeysType.DUP_KEYS);
+        indexed.setIndexes(ImmutableList.copyOf(indexes));
+        return indexed;
+    }
+
+    private Index parserIndex() {
+        return new Index(8L, "ordinary", ImmutableList.of("k"), IndexType.INVERTED,
+                ImmutableMap.of("parser", "english"), "");
+    }
+
+    private Index analyzerIndex() {
+        return new Index(9L, "custom", ImmutableList.of("k"), IndexType.INVERTED,
+                ImmutableMap.of("analyzer", "custom_gram"), "");
+    }
+
     @Test
-    void keepLikeForGramIndex() {
-        Mockito.when(table.hasGramIndex(key)).thenReturn(true);
+    void keepLikeWithoutResolvingAnalyzerPolicy() {
+        OlapTable indexed = indexedTable(parserIndex(), analyzerIndex());
+        Mockito.when(scan.getTable()).thenReturn(indexed);
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::getCurrentEnv).thenThrow(new AssertionError("Prefix pruning must not resolve policies"));
+            check(new Like(slot, new VarcharLiteral("needle%")), "needle", "needlf", true);
+            check(new StartsWith(slot, new VarcharLiteral("needle")), "needle", "needlf", true);
+        }
+    }
+
+    @Test
+    void keepLikeForSnapshotWithNoLocalIndexes() {
+        OlapTableWrapper snapshot = new OlapTableWrapper(indexedTable(analyzerIndex()), ImmutableMap.of());
+        Mockito.when(scan.getTable()).thenReturn(snapshot);
         check(new Like(slot, new VarcharLiteral("needle%")), "needle", "needlf", true);
-        check(new StartsWith(slot, new VarcharLiteral("needle")), "needle", "needlf", true);
+    }
+
+    @Test
+    void dropExactLikeForParserOnlyIndexAndItsSnapshot() {
+        OlapTable indexed = indexedTable(parserIndex());
+        Mockito.when(scan.getTable()).thenReturn(indexed);
+        check(new Like(slot, new VarcharLiteral("ab%")), "ab", "ac", false);
+        OlapTableWrapper snapshot = new OlapTableWrapper(indexed, ImmutableMap.of());
+        Mockito.when(scan.getTable()).thenReturn(snapshot);
+        check(new Like(slot, new VarcharLiteral("ab%")), "ab", "ac", false);
     }
 
     @Test

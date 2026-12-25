@@ -4217,11 +4217,13 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return indexes != null && getInvertedIndexes(column).stream().anyMatch(Index::isVariantValuesIndex);
     }
 
-    public boolean hasGramIndex(Column column) {
+    /**
+     * A named analyzer may use a gram tokenizer. Resolving it during planning would acquire
+     * the global index policy lock while holding table locks, so use only table metadata.
+     */
+    public boolean mayHaveGramIndex(Column column) {
         return indexes != null && getInvertedIndexes(column).stream()
-                .map(index -> InvertedIndexProperties.getPreferredAnalyzer(index.getProperties()))
-                .anyMatch(name -> !name.isEmpty()
-                        && Env.getCurrentEnv().getIndexPolicyMgr().resolveGramTokenizerMode(name).isPresent());
+                .anyMatch(index -> !InvertedIndexProperties.getPreferredAnalyzer(index.getProperties()).isEmpty());
     }
 
     /**
