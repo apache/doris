@@ -3859,6 +3859,14 @@ public class Config extends ConfigBase {
                     + "use the legacy modulo placement. Restart-only.")
     public static boolean enable_cloud_colocate_consistent_hash = false;
 
+    @ConfField(mutable = false, masterOnly = false,
+            description = "Whether to use rendezvous hashing to pick the backend that serves a non-colocated tablet "
+                    + "while its primary backend is not query-available in cloud mode. If false, use the modulo "
+                    + "hash, which sends every tablet of a drained backend to the same backend when the tablets "
+                    + "were first placed over one backend fewer. Initial placement always uses the modulo hash, "
+                    + "which spreads each partition evenly. Set it to the same value on every FE. Restart-only.")
+    public static boolean enable_cloud_failover_consistent_hash = false;
+
     @ConfField(mutable = true, description = "Whether to enable the automatic start-stop feature in cloud model, "
             + "default is true.")
     public static boolean enable_auto_start_for_cloud_cluster = true;
