@@ -649,7 +649,7 @@ message(STATUS "UBSAN_IGNORELIST is ${UBSAN_IGNORELIST}")
 # Set Doris compile flags from cmake/build_mode.cmake so Doris and
 # third-party code always agree on instrumentation.
 set(CMAKE_CXX_FLAGS "${DORIS_MODE_OPT_FLAGS} ${DORIS_MODE_SANITIZE_FLAGS} ${DORIS_MODE_DEFINES}")
-if ("${CMAKE_BUILD_TYPE}" STREQUAL "TSAN")
+if ("${CMAKE_BUILD_TYPE}" MATCHES "^(TSAN|MSAN)$")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-missing-declarations")
 endif()
 
@@ -972,8 +972,8 @@ if (GLIBC_COMPATIBILITY)
         -lm
         lance_c
         paimon_c)
-elseif (OS_LINUX AND CMAKE_BUILD_TYPE STREQUAL "TSAN")
-    # GLIBC_COMPATIBILITY is OFF under TSan, and doris_libcxx emits -l:libm.so.6
+elseif (OS_LINUX AND CMAKE_BUILD_TYPE MATCHES "^(TSAN|MSAN)$")
+    # GLIBC_COMPATIBILITY is OFF under TSan/MSan, and doris_libcxx emits -l:libm.so.6
     # via INTERFACE_LINK_OPTIONS before static archives. Compile Doris's in-tree
     # musl single-precision math implementations as an OBJECT target so strong
     # hidden definitions satisfy expf/exp2f/logf/log2f/powf without pulling in
@@ -1086,6 +1086,7 @@ set(BUILD_SHARED_LIBS OFF)
 
 option(ENABLE_CLANG_COVERAGE "coverage option" OFF)
 if (ENABLE_CLANG_COVERAGE AND ENABLE_CLANG_COVERAGE STREQUAL ON AND COMPILER_CLANG)
+    add_compile_definitions(DORIS_CLANG_COVERAGE)
     add_compile_options(-fprofile-instr-generate -fcoverage-mapping)
     add_link_options(-fprofile-instr-generate)
 endif ()
@@ -1356,6 +1357,7 @@ if (NOT MAKE_TEST)
             COMMAND ${CMAKE_COMMAND} -E env
                     "DYLD_LIBRARY_PATH=${KUROMOJI_DYLD_PATH}"
                     "LD_LIBRARY_PATH=${KUROMOJI_LD_PATH}"
+                    "MSAN_OPTIONS=halt_on_error=0:exitcode=0:poison_in_dtor=1"
                     $<TARGET_FILE:kuromoji_build_dict> "${KUROMOJI_IPADIC_SRC}" "${KUROMOJI_DICT_OUT}"
             DEPENDS kuromoji_build_dict ${KUROMOJI_IPADIC_SRC_FILES}
             COMMENT "Generating kuromoji IPADIC dictionary from ${KUROMOJI_IPADIC_SRC}"

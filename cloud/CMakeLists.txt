@@ -290,7 +290,7 @@ if (DORIS_MODE_SANITIZE_FLAGS MATCHES "-fsanitize=undefined")
     # typeinfo lives in BE's DorisGen; disable only the vptr RTTI check here.
     string(APPEND CMAKE_CXX_FLAGS " -fno-sanitize=vptr")
 endif()
-if ("${CMAKE_BUILD_TYPE}" STREQUAL "TSAN")
+if ("${CMAKE_BUILD_TYPE}" MATCHES "^(TSAN|MSAN)$")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-missing-declarations")
 endif()
 

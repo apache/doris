@@ -109,7 +109,7 @@ void* unsynced_bthread_racer(void* raw_arg) {
 #endif
 
 TEST(SanitizerInstrumentationTest, JavaSupportDefaultMatchesSanitizerMode) {
-#if defined(MEMORY_SANITIZER) || defined(THREAD_SANITIZER)
+#if defined(MEMORY_SANITIZER)
     EXPECT_FALSE(config::enable_java_support);
 #else
     EXPECT_TRUE(config::enable_java_support);

@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#if defined(MEMORY_SANITIZER) || (defined(__has_feature) && __has_feature(memory_sanitizer))
+// Non-halting discovery options when Cloud UT binaries run directly without MSAN_OPTIONS.
+extern "C" __attribute__((no_sanitize("memory"))) const char* __msan_default_options() {
+    return "halt_on_error=0:exitcode=0:poison_in_dtor=1";
+}
+#endif
+
 #if defined(THREAD_SANITIZER) || (defined(__has_feature) && __has_feature(thread_sanitizer))
 // Default TSan options and upstream C/system suppressions when Cloud UT binaries
 // are executed directly without TSAN_OPTIONS.

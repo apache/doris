@@ -575,7 +575,7 @@ if [[ -n "${CROSS_TARGET}" ]]; then
 fi
 
 if [[ -z "${BUILD_TYPE}" && "${TARGET_SYSTEM}" == 'Linux' && -z "${CROSS_TARGET}" && "${COMPILE_BENCH:-0}" -eq 0 ]]; then
-    BUILD_TYPE='TSAN'
+    BUILD_TYPE='MSAN'
 fi
 
 if [[ "${CLEAN}" -eq 1 && "${BUILD_BE}" -eq 0 && "${BUILD_FE}" -eq 0 && ${BUILD_CLOUD} -eq 0 ]]; then

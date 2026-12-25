@@ -176,7 +176,7 @@ TSAN_SUPPR_OPT=""
 if [[ -f "${DORIS_HOME}/conf/tsan_suppr.conf" ]]; then
     TSAN_SUPPR_OPT=":suppressions=${DORIS_HOME}/conf/tsan_suppr.conf"
 fi
-export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=0:poison_in_dtor=1}"
+export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=0:exitcode=0:poison_in_dtor=1}"
 export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=0:exitcode=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000${TSAN_SUPPR_OPT}}"
 
 # to enable dump jeprof heap stats prodigally, change `prof_active:false` to `prof_active:true` or curl http://be_host:be_webport/jeheap/prof/true

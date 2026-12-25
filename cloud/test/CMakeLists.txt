@@ -100,7 +100,7 @@ if (OS_LINUX AND CMAKE_BUILD_TYPE MATCHES "^(ASAN|TSAN|MSAN)$")
     target_compile_options(fdb_getentropy_compat PRIVATE -fPIC)
 endif()
 
-if (CMAKE_BUILD_TYPE STREQUAL "TSAN")
+if (CMAKE_BUILD_TYPE MATCHES "^(TSAN|MSAN)$")
     add_library(cloud_tsan_test_defaults OBJECT tsan_test_defaults.cpp)
 endif()
 

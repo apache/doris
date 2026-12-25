@@ -134,6 +134,7 @@ function report_coverage() {
 }
 
 export LSAN_OPTIONS=suppressions=./lsan_suppr.conf
+export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=0:exitcode=0:poison_in_dtor=1}"
 TSAN_SUPPR_OPT=""
 if [[ -f "./tsan_suppr.conf" ]]; then
     TSAN_SUPPR_OPT=":suppressions=$(pwd)/tsan_suppr.conf"
@@ -184,6 +185,13 @@ for i in *_test; do
                 echo "===== TSan findings in ${i} ====="
                 grep -n -A 28 "WARNING: ThreadSanitizer:" "${test_log}" || true
                 grep "SUMMARY: ThreadSanitizer:" "${test_log}" || true
+            } >>"${TSAN_REPORT_ACCUM}"
+        fi
+        if grep -Fq "WARNING: MemorySanitizer:" "${test_log}"; then
+            {
+                echo "===== MSan findings in ${i} ====="
+                grep -n -A 28 "WARNING: MemorySanitizer:" "${test_log}" || true
+                grep "SUMMARY: MemorySanitizer:" "${test_log}" || true
             } >>"${TSAN_REPORT_ACCUM}"
         fi
         rm -f "${test_log}"

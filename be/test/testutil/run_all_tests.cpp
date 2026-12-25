@@ -64,6 +64,18 @@ extern "C" const char* __lsan_default_suppressions() {
 }
 #endif
 
+#if defined(MEMORY_SANITIZER) || (defined(__has_feature) && __has_feature(memory_sanitizer))
+// Non-halting discovery options when doris_be_test shards run directly in CI containers
+// without MSAN_OPTIONS.
+extern "C" __attribute__((no_sanitize("memory"))) const char* __msan_default_options() {
+    return "halt_on_error=0:exitcode=0:poison_in_dtor=1";
+}
+
+#ifdef DORIS_CLANG_COVERAGE
+extern "C" int __llvm_profile_write_file(void);
+#endif
+#endif
+
 #if defined(THREAD_SANITIZER) || (defined(__has_feature) && __has_feature(thread_sanitizer))
 // Match conf/tsan_suppr.conf and non-halting discovery options when doris_be_test shards
 // run directly in CI containers without TSAN_OPTIONS.
@@ -175,7 +187,10 @@ int main(int argc, char** argv) {
         // brpc spawns detached global background bthreads (GlobalUpdate, PeriodicTaskThread)
         // that intentionally run until process exit; under MSan poison_in_dtor=1, cxa_atexit
         // static destruction poisons gflags/glog globals while those threads are still awake.
-        // MSan does not run LeakSanitizer at exit, and gtest has already written XML/stdout.
+        // Flush Clang coverage counters (when --coverage is enabled) before _Exit skips atexit.
+#ifdef DORIS_CLANG_COVERAGE
+        __llvm_profile_write_file();
+#endif
         std::fflush(nullptr);
         std::_Exit(exit_code);
 #endif

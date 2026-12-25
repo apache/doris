@@ -278,9 +278,6 @@ cd "${CMAKE_BUILD_DIR}"
 find . -name "*.gcda" -exec rm {} \;
 
 CMAKE_BUILD_TYPE_EFFECTIVE="${CMAKE_BUILD_TYPE}"
-if [[ "${CMAKE_BUILD_TYPE}" == "ASAN" && "$(uname -s)" == 'Linux' ]]; then
-    CMAKE_BUILD_TYPE_EFFECTIVE="TSAN"
-fi
 
 "${CMAKE_CMD}" -G "${GENERATOR}" \
     -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}" \
@@ -304,21 +301,26 @@ fi
 "${BUILD_SYSTEM}" -j "${PARALLEL}"
 "${BUILD_SYSTEM}" install
 
-# Ensure no symlink inside cloud/ut_build_* escapes DORIS_HOME/cloud (e.g. to
-# container-local /root/doris/thirdparty/src/...), which would fail host-side
-# pathlib.Path.relative_to() diagnostics scanning after the container exits.
+# Ensure no symlink inside DORIS_HOME/cloud uses a container-only absolute target
+# or escapes DORIS_HOME/cloud (e.g. to /root/doris/thirdparty/src/...), which
+# would fail host-side pathlib.Path.relative_to() diagnostics scanning after the
+# container exits.
 if command -v python3 >/dev/null 2>&1; then
-    python3 - "${CMAKE_BUILD_DIR}" "${DORIS_HOME}/cloud" <<'PY'
+    python3 - "${DORIS_HOME}/cloud" <<'PY'
 import os, shutil, sys
-build_dir = os.path.realpath(sys.argv[1])
-boundary = os.path.realpath(sys.argv[2])
-for root, dirs, files in os.walk(build_dir):
+boundary = os.path.realpath(sys.argv[1])
+for root, dirs, files in os.walk(boundary):
     for name in list(dirs) + list(files):
         p = os.path.join(root, name)
         if not os.path.islink(p):
             continue
+        link_val = os.readlink(p)
         target = os.path.realpath(p)
-        if os.path.commonpath([boundary, target]) == boundary and os.path.exists(p):
+        if os.path.exists(target) and os.path.commonpath([boundary, target]) == boundary:
+            if os.path.isabs(link_val):
+                rel_target = os.path.relpath(target, os.path.dirname(p))
+                os.unlink(p)
+                os.symlink(rel_target, p)
             continue
         os.unlink(p)
         if os.path.isdir(target):
