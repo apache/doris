@@ -52,6 +52,7 @@ import io.airlift.json.ObjectMapperProvider;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.block.BlockJsonSerde;
+import io.trino.connector.ConnectorName;
 import io.trino.metadata.BlockEncodingManager;
 import io.trino.metadata.HandleJsonModule;
 import io.trino.metadata.HandleResolver;
@@ -94,6 +95,7 @@ import java.util.stream.Collectors;
 
 public class TrinoConnectorScanNode extends FileQueryScanNode {
     private static final Logger LOG = LogManager.getLogger(TrinoConnectorScanNode.class);
+    private static final ConnectorName HIVE = new ConnectorName("hive");
     private static final int minScheduleSplitBatchSize = 10;
     private TrinoConnectorSource source = null;
     private ObjectMapperProvider objectMapperProvider;
@@ -113,6 +115,11 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
         source = new TrinoConnectorSource(desc);
     }
 
+    private TrinoConnectorPredicateConverter predicateConverter() {
+        return new TrinoConnectorPredicateConverter(source.getTargetTable().getColumnHandleMap(),
+                source.getTargetTable().getColumnMetadataMap());
+    }
+
     @Override
     protected void convertPredicate() {
         if (conjuncts.isEmpty()) {
@@ -120,12 +127,10 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
             return;
         }
         TupleDomain<ColumnHandle> summary = TupleDomain.all();
-        TrinoConnectorPredicateConverter trinoConnectorPredicateConverter = new TrinoConnectorPredicateConverter(
-                source.getTargetTable().getColumnHandleMap(),
-                source.getTargetTable().getColumnMetadataMap());
+        TrinoConnectorPredicateConverter converter = predicateConverter();
         try {
             for (Expr conjunct : conjuncts) {
-                summary = summary.intersect(trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(conjunct));
+                summary = summary.intersect(converter.convertExprToTrinoTupleDomain(conjunct));
             }
             constraint = new Constraint(summary);
         } catch (AnalysisException e) {
@@ -134,6 +139,27 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
         } catch (RuntimeException e) {
             LOG.warn("Failed to convert predicates to a Trino tuple domain", e);
             constraint = Constraint.alwaysTrue();
+        }
+    }
+
+    // A full scan may exceed hive.max-partitions-per-scan. Ask Hive for partition keys only
+    // when a mixed filter failed conversion, before projection changes the table handle.
+    private Constraint hivePartitionConstraint(ConnectorSession session) {
+        try {
+            Map<String, TupleDomain<ColumnHandle>> candidates = predicateConverter().partitionCandidates(conjuncts);
+            if (candidates.isEmpty()) {
+                return Constraint.alwaysTrue();
+            }
+            Object keys = connectorMetadata.getTableMetadata(session, source.getTrinoConnectorTableHandle())
+                    .getProperties().getOrDefault("partitioned_by", Collections.emptyList());
+            TupleDomain<ColumnHandle> partitions = TupleDomain.all();
+            for (Object key : (List<?>) keys) {
+                partitions = partitions.intersect(candidates.getOrDefault(key, TupleDomain.all()));
+            }
+            return new Constraint(partitions);
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to recover Hive partition pruning for a local Trino filter", e);
+            return Constraint.alwaysTrue();
         }
     }
 
@@ -151,6 +177,12 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
         List<Split> splits = Lists.newArrayList();
         try {
             connectorMetadata.beginQuery(connectorSession);
+            if (!conjuncts.isEmpty() && constraint.getSummary().isAll() && HIVE.equals(source.getConnectorName())) {
+                constraint = hivePartitionConstraint(connectorSession);
+                if (constraint.getSummary().isNone()) {
+                    return splits;
+                }
+            }
             applyPushDown(connectorSession);
 
             // 3. get splitSource

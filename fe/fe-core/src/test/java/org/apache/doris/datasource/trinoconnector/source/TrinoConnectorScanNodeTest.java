@@ -19,10 +19,13 @@ package org.apache.doris.datasource.trinoconnector.source;
 
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.CastExpr;
+import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.IsNullPredicate;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.TableName;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.Type;
@@ -31,16 +34,24 @@ import org.apache.doris.datasource.trinoconnector.TrinoConnectorExternalTable;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slices;
+import io.trino.connector.ConnectorName;
 import io.trino.spi.connector.CatalogHandle;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorTableHandle;
+import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.Constraint;
+import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.IntegerType;
+import io.trino.spi.type.VarcharType;
 import io.trino.testing.TestingSession;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
@@ -55,14 +66,22 @@ public class TrinoConnectorScanNodeTest {
         Assert.assertFalse(TrinoConnectorScanNode.shouldApplyLimit(-1, false));
     }
 
-    @Test
-    public void testScanPushdownCalls() throws Exception {
-        TrinoConnectorScanNode node = Mockito.mock(TrinoConnectorScanNode.class, Mockito.CALLS_REAL_METHODS);
-        TrinoConnectorSource source = Mockito.mock(TrinoConnectorSource.class);
+    private final TrinoConnectorScanNode node = Mockito.mock(TrinoConnectorScanNode.class, Mockito.CALLS_REAL_METHODS);
+    private final TrinoConnectorSource source = Mockito.mock(TrinoConnectorSource.class);
+    private final ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+    private final ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
+    private final ColumnHandle k = Mockito.mock(ColumnHandle.class);
+    private final ColumnHandle partition = Mockito.mock(ColumnHandle.class);
+    private final UnsupportedOperationException stop = new UnsupportedOperationException("reached split manager");
+    private final SlotRef slot = new SlotRef(new TableName("t"), "k");
+    private final SlotRef p = new SlotRef(new TableName("t"), "p");
+    private final Expr local = new IsNullPredicate(new CastExpr(Type.STRING, slot, null), false);
+
+    @Before
+    public void setUp() throws Exception {
         TrinoConnectorExternalTable table = Mockito.mock(TrinoConnectorExternalTable.class);
         Connector connector = Mockito.mock(Connector.class);
-        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
-        ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.when(source.getConnectorName()).thenReturn(new ConnectorName("postgresql"));
         Mockito.when(source.getTargetTable()).thenReturn(table);
         Mockito.when(source.getConnector()).thenReturn(connector);
         Mockito.when(source.getConnectorMetadata()).thenReturn(metadata);
@@ -71,42 +90,102 @@ public class TrinoConnectorScanNodeTest {
         Mockito.when(source.getCatalogHandle()).thenReturn(CatalogHandle.createRootCatalogHandle(
                 "test", new CatalogHandle.CatalogVersion("default")));
         Mockito.when(table.getColumnHandleMap())
-                .thenReturn(ImmutableMap.of("k", Mockito.mock(ColumnHandle.class)));
+                .thenReturn(ImmutableMap.of("k", k, "p", partition));
         Mockito.when(table.getColumnMetadataMap())
-                .thenReturn(ImmutableMap.of("k", new ColumnMetadata("k", IntegerType.INTEGER)));
+                .thenReturn(ImmutableMap.of("k", new ColumnMetadata("k", IntegerType.INTEGER),
+                        "p", new ColumnMetadata("p", VarcharType.VARCHAR)));
         Deencapsulation.setField(node, "source", source);
         Deencapsulation.setField(node, "desc", Mockito.mock(TupleDescriptor.class));
         Deencapsulation.setField(node, "limit", 10L);
         // Stop immediately after the real metadata pushdown calls, before split enumeration.
-        UnsupportedOperationException stop = new UnsupportedOperationException("reached split manager");
         Mockito.when(connector.getSplitManager()).thenThrow(stop);
+    }
 
-        SlotRef slot = new SlotRef(new TableName("t"), "k");
+    private Constraint scan(Expr... expressions) {
+        Mockito.clearInvocations(metadata);
+        Deencapsulation.setField(node, "conjuncts", ImmutableList.copyOf(expressions));
+        node.convertPredicate();
+        Assert.assertSame(stop, Assert.assertThrows(UnsupportedOperationException.class, () -> node.getSplits(1)));
+        ArgumentCaptor<Constraint> filter = ArgumentCaptor.forClass(Constraint.class);
+        Mockito.verify(metadata).applyFilter(Mockito.any(), Mockito.eq(handle), filter.capture());
+        Mockito.verify(metadata).beginQuery(Mockito.any());
+        Mockito.verify(metadata).cleanupQuery(Mockito.any());
+        if (expressions.length > 0) {
+            Mockito.verify(metadata, Mockito.never()).applyLimit(Mockito.any(), Mockito.any(), Mockito.anyLong());
+        }
+        return filter.getValue();
+    }
+
+    @Test
+    public void testScanPushdownCalls() throws Exception {
+        Expr eq = new BinaryPredicate(BinaryPredicate.Operator.EQ, slot, new IntLiteral(1, Type.INT));
+        Assert.assertTrue(scan(eq, local).getSummary().isAll());
+        Mockito.verify(metadata, Mockito.never()).getTableMetadata(Mockito.any(), Mockito.any());
+        Assert.assertFalse(scan(eq).getSummary().isAll());
+        scan();
+        Mockito.verify(metadata).applyLimit(Mockito.any(), Mockito.eq(handle), Mockito.eq(10L));
+    }
+
+    @Test
+    public void testEmptyDomainSkipsFilterAndSplits() throws Exception {
         Expr eq = new BinaryPredicate(BinaryPredicate.Operator.EQ, slot, new IntLiteral(1, Type.INT));
         Expr ne = new BinaryPredicate(BinaryPredicate.Operator.NE, slot, new IntLiteral(1, Type.INT));
-        Expr local = new IsNullPredicate(new CastExpr(Type.STRING, slot, null), false);
-        Deencapsulation.setField(node, "conjuncts", ImmutableList.of(eq, local));
-        node.convertPredicate();
-        Assert.assertSame(stop, Assert.assertThrows(UnsupportedOperationException.class, () -> node.getSplits(1)));
-        ArgumentCaptor<Constraint> filters = ArgumentCaptor.forClass(Constraint.class);
-        Mockito.verify(metadata).applyFilter(Mockito.any(), Mockito.eq(handle), filters.capture());
-        Assert.assertTrue(filters.getValue().getSummary().isAll());
-
-        Deencapsulation.setField(node, "conjuncts", ImmutableList.of(eq));
-        node.convertPredicate();
-        Assert.assertSame(stop, Assert.assertThrows(UnsupportedOperationException.class, () -> node.getSplits(1)));
-        Mockito.verify(metadata, Mockito.times(2)).applyFilter(Mockito.any(), Mockito.eq(handle), filters.capture());
-        Assert.assertFalse(filters.getValue().getSummary().isAll());
-        Mockito.verify(metadata, Mockito.never()).applyLimit(Mockito.any(), Mockito.any(), Mockito.anyLong());
-
         Deencapsulation.setField(node, "conjuncts", ImmutableList.of(eq, ne));
         node.convertPredicate();
         Assert.assertTrue(node.getSplits(1).isEmpty());
-        Mockito.verify(metadata, Mockito.times(2)).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.verifyNoInteractions(metadata);
+    }
 
-        Deencapsulation.setField(node, "conjuncts", ImmutableList.of());
+    private void hivePartitionedBy(String name) {
+        Mockito.when(source.getConnectorName()).thenReturn(new ConnectorName("hive"));
+        ConnectorTableMetadata hive = new ConnectorTableMetadata(new SchemaTableName("db", "t"),
+                ImmutableList.of(new ColumnMetadata("k", IntegerType.INTEGER),
+                        new ColumnMetadata("p", VarcharType.VARCHAR)),
+                ImmutableMap.of("partitioned_by", ImmutableList.of(name)));
+        Mockito.when(metadata.getTableMetadata(Mockito.any(), Mockito.eq(handle))).thenReturn(hive);
+    }
+
+    @Test
+    public void testHiveIntegerPartitionWithLocalFunction() throws Exception {
+        hivePartitionedBy("k");
+        Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, slot, new IntLiteral(100000, Type.INT));
+        Expr length = new FunctionCallExpr("length", ImmutableList.of(p));
+        Expr filter = new BinaryPredicate(BinaryPredicate.Operator.EQ, length, new IntLiteral(1, Type.INT));
+        Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(k,
+                Domain.singleValue(IntegerType.INTEGER, 100000L))), scan(filter, key).getSummary());
+    }
+
+    @Test
+    public void testHiveContradictoryPartitionEqualitiesCleanUp() throws Exception {
+        hivePartitionedBy("p");
+        Expr x = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("x"));
+        Expr y = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("y"));
+        Deencapsulation.setField(node, "conjuncts", ImmutableList.of(local, x, y));
         node.convertPredicate();
-        Assert.assertSame(stop, Assert.assertThrows(UnsupportedOperationException.class, () -> node.getSplits(1)));
-        Mockito.verify(metadata).applyLimit(Mockito.any(), Mockito.eq(handle), Mockito.eq(10L));
+        Assert.assertTrue(node.getSplits(1).isEmpty());
+        Mockito.verify(metadata).beginQuery(Mockito.any());
+        Mockito.verify(metadata).cleanupQuery(Mockito.any());
+        Mockito.verify(metadata, Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.verify(metadata, Mockito.never()).applyLimit(Mockito.any(), Mockito.any(), Mockito.anyLong());
+    }
+
+    @Test
+    public void testHiveRetainsOnlyIndependentPartitionEqualities() throws Exception {
+        hivePartitionedBy("p");
+        Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("x"));
+        Expr other = new BinaryPredicate(BinaryPredicate.Operator.EQ, slot, new IntLiteral(1, Type.INT));
+        TupleDomain<ColumnHandle> expected = TupleDomain.withColumnDomains(ImmutableMap.of(partition,
+                Domain.singleValue(VarcharType.VARCHAR, Slices.utf8Slice("x"))));
+        Assert.assertEquals(expected, scan(key, other, local).getSummary());
+        Assert.assertEquals(expected, scan(new CompoundPredicate(CompoundPredicate.Operator.AND, local, key))
+                .getSummary());
+        Assert.assertTrue(scan(other, local).getSummary().isAll());
+        Assert.assertTrue(scan(new CompoundPredicate(CompoundPredicate.Operator.OR, key, local)).getSummary().isAll());
+        Assert.assertTrue(scan(new BinaryPredicate(BinaryPredicate.Operator.LT, p, new StringLiteral("z")), local)
+                .getSummary().isAll());
+        Assert.assertTrue(scan(new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new IntLiteral(1, Type.INT)), local)
+                .getSummary().isAll());
+        Assert.assertEquals(expected, scan(key).getSummary());
+        Mockito.verify(metadata, Mockito.never()).getTableMetadata(Mockito.any(), Mockito.any());
     }
 }

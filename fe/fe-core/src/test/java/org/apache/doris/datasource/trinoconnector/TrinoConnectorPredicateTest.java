@@ -203,7 +203,7 @@ public class TrinoConnectorPredicateTest {
                 //         0L))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
-                                TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
+                                TimeZoneKey.UTC_KEY)))
                 .build();
         for (int i = 0; i < slotRefs.size(); i++) {
             final String colName = slotRefs.get(i).getColumnName();
@@ -225,7 +225,7 @@ public class TrinoConnectorPredicateTest {
 
         // verify if `testTupleDomain` is equal to `expectTupleDomain`.
         for (int i = 0; i < expectTupleDomain.size(); i++) {
-            Assert.assertTrue(expectTupleDomain.get(i).contains(testTupleDomain.get(i)));
+            Assert.assertEquals(expectTupleDomain.get(i), testTupleDomain.get(i));
         }
     }
 
@@ -262,7 +262,7 @@ public class TrinoConnectorPredicateTest {
                 //         0L))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
-                                TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
+                                TimeZoneKey.UTC_KEY)))
                 .build();
         for (int i = 0; i < slotRefs.size(); i++) {
             final String colName = slotRefs.get(i).getColumnName();
@@ -284,7 +284,7 @@ public class TrinoConnectorPredicateTest {
 
         // verify if `testTupleDomain` is equal to `expectTupleDomain`.
         for (int i = 0; i < expectTupleDomain.size(); i++) {
-            Assert.assertTrue(expectTupleDomain.get(i).contains(testTupleDomain.get(i)));
+            Assert.assertEquals(expectTupleDomain.get(i), testTupleDomain.get(i));
         }
 
         // test <=>
@@ -295,7 +295,7 @@ public class TrinoConnectorPredicateTest {
                 expr);
         TupleDomain<ColumnHandle> expectNullTupleDomain = TupleDomain.withColumnDomains(
                 ImmutableMap.of(trinoConnectorColumnHandleMap.get("c_int"), Domain.onlyNull(IntegerType.INTEGER)));
-        Assert.assertTrue(expectNullTupleDomain.contains(testNullTupleDomain));
+        Assert.assertEquals(expectNullTupleDomain, testNullTupleDomain);
     }
 
     private void assertOrderingDomains(Operator op, List<SlotRef> slots, List<LiteralExpr> literals,
@@ -344,7 +344,7 @@ public class TrinoConnectorPredicateTest {
                 //         0L))
                 .add(Range.lessThan(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
-                                TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
+                                TimeZoneKey.UTC_KEY)))
                 .build();
         for (int i = 0; i < slotRefs.size(); i++) {
             final String colName = slotRefs.get(i).getColumnName();
@@ -390,7 +390,7 @@ public class TrinoConnectorPredicateTest {
                 //         0L))
                 .add(Range.lessThanOrEqual(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
-                                TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
+                                TimeZoneKey.UTC_KEY)))
                 .build();
         for (int i = 0; i < slotRefs.size(); i++) {
             final String colName = slotRefs.get(i).getColumnName();
@@ -436,7 +436,7 @@ public class TrinoConnectorPredicateTest {
                 //         0L))
                 .add(Range.greaterThan(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
-                                TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
+                                TimeZoneKey.UTC_KEY)))
                 .build();
         for (int i = 0; i < slotRefs.size(); i++) {
             final String colName = slotRefs.get(i).getColumnName();
@@ -482,7 +482,7 @@ public class TrinoConnectorPredicateTest {
                 //         0L))
                 .add(Range.greaterThanOrEqual(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
-                                TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
+                                TimeZoneKey.UTC_KEY)))
                 .build();
         for (int i = 0; i < slotRefs.size(); i++) {
             final String colName = slotRefs.get(i).getColumnName();
@@ -529,7 +529,7 @@ public class TrinoConnectorPredicateTest {
                 //         0L))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
-                                TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
+                                TimeZoneKey.UTC_KEY)))
                 .build();
 
         for (int i = 0; i < slotRefs.size(); i++) {
@@ -556,7 +556,7 @@ public class TrinoConnectorPredicateTest {
         }
         // verify if `testTupleDomain` is equal to `expectTupleDomain`.
         for (int i = 0; i < expectInTupleDomain.size(); i++) {
-            Assert.assertTrue(expectInTupleDomain.get(i).contains(testTupleDomain.get(i)));
+            Assert.assertEquals(expectInTupleDomain.get(i), testTupleDomain.get(i));
         }
 
         testTupleDomain.clear();
@@ -568,7 +568,7 @@ public class TrinoConnectorPredicateTest {
         }
         // verify if `testTupleDomain` is equal to `expectTupleDomain`.
         for (int i = 0; i < expectNotInTupleDomain.size(); i++) {
-            Assert.assertTrue(expectNotInTupleDomain.get(i).contains(testTupleDomain.get(i)));
+            Assert.assertEquals(expectNotInTupleDomain.get(i), testTupleDomain.get(i));
         }
     }
 
@@ -773,7 +773,8 @@ public class TrinoConnectorPredicateTest {
                 .add(new DateLiteral("1969-12-31", Type.DATEV2))
                 .add(new DateLiteral("1970-01-01 00:00:01.000001", Type.DATETIMEV2))
                 // .add(new DateLiteral("1970-01-01 00:00:00.000000", Type.DATETIMEV2))
-                .add(new DateLiteral("1970-01-01 08:00:01.000001", Type.DATETIMEV2))
+                .add(new DateLiteral(java.time.LocalDateTime.parse("1970-01-01T00:00:01.000001"),
+                        org.apache.doris.catalog.ScalarType.createTimeStampTzType(6)))
                 .build();
     }
 
