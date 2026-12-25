@@ -889,13 +889,7 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem {
     }
 
     protected List<String> globListPrefixes(String globPattern, String listPrefix) {
-        List<String> prefixes = expandedGlobListPrefixes(globPattern);
-        // ObjectStorageUri strips leading key slashes; fall back to the safe static prefix
-        // so a slash-prefixed arm cannot list the wrong key or duplicate a sibling.
-        if (prefixes.stream().anyMatch(prefix -> prefix.startsWith(DIR_MARKER_SUFFIX))) {
-            return List.of(listPrefix);
-        }
-        return prefixes;
+        return expandedGlobListPrefixes(globPattern);
     }
 
     /** Compiles the same numeric-range and glob syntax used by LIST for matching raw object keys. */
@@ -1064,8 +1058,11 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem {
             return headListing;
         }
 
-        // Match raw object keys directly to preserve characters the host filesystem may reject or reinterpret.
         String expandedKeyPattern = ObjectStorageGlob.expandNumericRanges(keyPattern);
+        // Translate the glob to a regex and match against the raw object storage key. We do NOT
+        // route through java.nio.file.Paths because (a) on Windows the filesystem
+        // separator is '\' which would corrupt object storage keys, and (b) Paths.get rejects keys
+        // containing characters illegal in the host OS path syntax (':', '\', etc.).
         Pattern matcher = Pattern.compile(globToRegex(expandedKeyPattern));
         String listPrefix = globListPrefix(expandedKeyPattern);
         List<String> listPrefixes = globListPrefixes(expandedKeyPattern, listPrefix);
