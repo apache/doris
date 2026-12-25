@@ -30,7 +30,7 @@ mkdir -p "$sandbox/bin" "$ice/scripts" "$fixture/docker-compose/hive/scripts/boo
 cp "$root"/{run-thirdparties-docker.sh,prebake-common.sh,prebake-common.py,docker-command.sh,docker-health.sh,juicefs-helpers.sh,custom_settings.env} "$fixture"
 cp "$root/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh" "$fixture/docker-compose/hive/scripts/bootstrap"
 src="$root/docker-compose/iceberg"
-[[ $(python3 "$src/prebake.py" fingerprint) == 048462dd83266b70a143d1b69a9e3779406cf2c98a00e7dfe335a14157af2d07 ]]
+[[ $(python3 "$src/prebake.py" fingerprint) == 954057eae9db2c9b7d574ec62fd1a43878ddc04c0eb72796d2552c4919a274d1 ]]
 awk '
     /^  [a-z-]+:/ {service=$1}
     /ICEBERG_PREBAKE_RESTORED=/ {count[service]++; total++}
