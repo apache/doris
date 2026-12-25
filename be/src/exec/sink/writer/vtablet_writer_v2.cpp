@@ -39,6 +39,7 @@
 #include "common/signal_handler.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/value/quantile_state.h"
 #include "exec/sink/delta_writer_v2_pool.h"
 #include "load/delta_writer/delta_writer_v2.h"
 #include "runtime/descriptors.h"
@@ -69,6 +70,15 @@ VTabletWriterV2::VTabletWriterV2(const TDataSink& t_sink, const VExprContextSPtr
 }
 
 VTabletWriterV2::~VTabletWriterV2() = default;
+
+void VTabletWriterV2::_return_free_block(std::unique_ptr<Block> block) {
+    // Each MemTable now has its own digest. The producer builds the next batch
+    // before taking a free block, so do not let the pool pin the input as well.
+    if (QuantileState::has_digest(*block)) {
+        block->clear_column_data();
+    }
+    AsyncResultWriter::_return_free_block(std::move(block));
+}
 
 Status VTabletWriterV2::on_partitions_created(TCreatePartitionResult* result) {
     // add new tablet locations. it will use by address. so add to pool

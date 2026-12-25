@@ -54,7 +54,30 @@ struct QuantileState::TDigestHolder {
             : digest(compression, compression < QUANTILE_STATE_COMPRESSION_DEFAULT
                                           ? static_cast<Index>(std::ceil(compression))
                                           : 0) {}
-    TDigestHolder(const TDigestHolder& other) : digest(other.digest) {}
+    TDigestHolder(const TDigestHolder& other, bool keep_pending = false)
+            : digest(other.digest), preserve_pending(keep_pending) {}
+
+    using Copies = DorisMap<const TDigestHolder*, std::shared_ptr<TDigestHolder>>;
+
+    static void detach(QuantileState& state, Copies& copies, bool for_local_queue) {
+        if (state._type != TDIGEST) {
+            return;
+        }
+        auto& source = state._tdigest_ptr;
+        auto [it, inserted] = copies.try_emplace(source.get());
+        if (inserted) {
+            // A queue's serialization view only lives until the bytes are
+            // written. A compressed row mixed with pending ones can stay shared.
+            // A MemTable or Flight block can outlive the input and must detach.
+            std::shared_lock lock(source->mutex);
+            if (for_local_queue && !source->digest.have_unprocessed()) {
+                it->second = source;
+            } else {
+                it->second = std::make_shared<TDigestHolder>(*source, for_local_queue);
+            }
+        }
+        source = it->second;
+    }
 
     std::shared_lock<std::shared_mutex> lock_processed_digest() {
         std::shared_lock read_lock(mutex);
@@ -71,8 +94,18 @@ struct QuantileState::TDigestHolder {
         return read_lock;
     }
 
+    std::shared_lock<std::shared_mutex> lock_for_serialization() {
+        // Only a private queue snapshot can keep its pending run intact across
+        // sizing and writing. Other readers can compress a shared value.
+        if (preserve_pending) {
+            return std::shared_lock(mutex);
+        }
+        return lock_processed_digest();
+    }
+
     TDigest digest;
     std::shared_mutex mutex;
+    const bool preserve_pending = false;
 };
 
 namespace {
@@ -108,10 +141,13 @@ bool visit_quantiles(Column& column, size_t first, const Visit& visit) {
             }
         }
     }
-    // Both append paths materialize constants into mutable destination columns.
-    if constexpr (std::is_const_v<Column>) {
-        if (auto* constant = check_and_get_column<ColumnConst>(column)) {
+    if (auto* constant = check_and_get_column<ColumnConst>(column)) {
+        if constexpr (std::is_const_v<Column>) {
             return visit_quantiles(constant->get_data_column(), 0, visit);
+        } else {
+            // Queue snapshots own their subcolumns after scoped mutation.
+            // Visit the one physical row without expanding a repeated digest.
+            return visit_quantiles(constant->get_data_column().assert_mutable_ref(), 0, visit);
         }
     }
     return false;
@@ -147,21 +183,36 @@ Status QuantileState::prepare_for_serialization(const Block& block) {
     return Status::OK();
 }
 
+Block QuantileState::snapshot_for_local_queue(const Block& block) {
+    Block snapshot = block;
+    TDigestHolder::Copies copies;
+    for (size_t i = 0; i < block.columns(); ++i) {
+        const auto& column = block.get_by_position(i).column;
+        // Do not materialize the other columns of a wide load, or copy a
+        // digest that has already been compressed by a previous reader.
+        if (!visit_quantiles(*column, 0, [](const QuantileState& state) {
+                if (state._type != TDIGEST) {
+                    return false;
+                }
+                std::shared_lock lock(state._tdigest_ptr->mutex);
+                return state._tdigest_ptr->digest.have_unprocessed();
+            })) {
+            continue;
+        }
+        auto guard = snapshot.mutate_column_scoped(i);
+        visit_quantiles(*guard.mutable_column(), 0, [&](QuantileState& state) {
+            TDigestHolder::detach(state, copies, true);
+            return false;
+        });
+    }
+    return snapshot;
+}
+
 void QuantileState::detach_digests(MutableBlock& block, size_t first_row) {
-    DorisMap<const TDigestHolder*, std::shared_ptr<TDigestHolder>> copies;
+    TDigestHolder::Copies copies;
     for (auto& column : block.mutable_columns()) {
         visit_quantiles(*column, first_row, [&](QuantileState& state) {
-            if (state._type == TDIGEST) {
-                auto& source = state._tdigest_ptr;
-                auto [it, inserted] = copies.try_emplace(source.get());
-                if (inserted) {
-                    // Preserve pending samples. Compressing a shared partial here
-                    // can change a subsequent union in the source or another index.
-                    std::shared_lock lock(source->mutex);
-                    it->second = std::make_shared<TDigestHolder>(*source);
-                }
-                source = it->second;
-            }
+            TDigestHolder::detach(state, copies, false);
             return false;
         });
     }
@@ -229,9 +280,9 @@ size_t QuantileState::get_serialized_size() const {
         size += sizeof(uint16_t) + sizeof(double) * _explicit_data.size();
         break;
     case TDIGEST: {
-        // Compress before sizing so concurrent queries cannot change the size
-        // before serialize(); writes through shared copies detach via COW.
-        auto lock = _tdigest_ptr->lock_processed_digest();
+        // Sizing and serialization must see the same run. Only private local
+        // queue snapshots are guaranteed to have no concurrent readers.
+        auto lock = _tdigest_ptr->lock_for_serialization();
         size += _tdigest_ptr->digest.serialized_size();
         break;
     }
@@ -414,7 +465,7 @@ size_t QuantileState::serialize(uint8_t* dst) const {
     }
     case TDIGEST: {
         *ptr++ = TDIGEST;
-        auto lock = _tdigest_ptr->lock_processed_digest();
+        auto lock = _tdigest_ptr->lock_for_serialization();
         size_t tdigest_size = _tdigest_ptr->digest.serialize(ptr);
         ptr += tdigest_size;
         break;

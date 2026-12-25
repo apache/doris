@@ -82,8 +82,9 @@ template <typename ResultCtxType>
 class ResultBlockBuffer : public ResultBlockBufferBase {
 public:
     using InBlockType = typename ResultCtxType::ResultType;
-    ResultBlockBuffer(TUniqueId id, RuntimeState* state, int buffer_size);
-    ~ResultBlockBuffer() override;
+    ResultBlockBuffer(TUniqueId id, RuntimeState* state, int buffer_size,
+                      bool track_quantiles = false);
+    ~ResultBlockBuffer() override = default;
 
     Status add_batch(RuntimeState* state, std::shared_ptr<InBlockType>& result);
     Status get_batch(std::shared_ptr<ResultCtxType> ctx);

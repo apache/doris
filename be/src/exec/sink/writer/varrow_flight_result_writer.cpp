@@ -21,10 +21,16 @@
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gen_cpp/internal_service.pb.h>
 
+#include <algorithm>
 #include <utility>
 
 #include "common/cast_set.h"
 #include "core/block/block.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_struct.h"
+#include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/query_context.h"
 #include "runtime/result_block_buffer.h"
@@ -107,10 +113,33 @@ Status ArrowFlightResultBlockBuffer::get_schema(std::shared_ptr<arrow::Schema>* 
                                              print_id(_fragment_id), _status));
 }
 
+// Arrow maps QUANTILE_STATE, HLL and ordinary binary values to the same
+// storage type. Inspect the Doris expressions before the sender is published.
+static bool contains_quantile_state(const DataTypePtr& type) {
+    const auto nested = remove_nullable(type);
+    if (const auto* array = typeid_cast<const DataTypeArray*>(nested.get())) {
+        return contains_quantile_state(array->get_nested_type());
+    }
+    if (const auto* map = typeid_cast<const DataTypeMap*>(nested.get())) {
+        return contains_quantile_state(map->get_key_type()) ||
+               contains_quantile_state(map->get_value_type());
+    }
+    if (const auto* tuple = typeid_cast<const DataTypeStruct*>(nested.get())) {
+        return std::ranges::any_of(tuple->get_elements(), contains_quantile_state);
+    }
+    return nested->get_primitive_type() == TYPE_QUANTILE_STATE;
+}
+
 ArrowFlightResultBlockBuffer::ArrowFlightResultBlockBuffer(TUniqueId id, RuntimeState* state,
                                                            std::shared_ptr<arrow::Schema> schema,
-                                                           int buffer_size)
-        : ResultBlockBuffer<GetArrowResultBatchCtx>(id, state, buffer_size),
+                                                           int buffer_size,
+                                                           const VExprContextSPtrs& output_exprs)
+        : ResultBlockBuffer<GetArrowResultBatchCtx>(
+                  id, state, buffer_size,
+                  std::ranges::any_of(output_exprs,
+                                      [](const auto& expr) {
+                                          return contains_quantile_state(expr->root()->data_type());
+                                      })),
           _arrow_schema(std::move(schema)),
           _profile("ResultBlockBuffer " + print_id(_fragment_id)),
           _timezone_obj(state->timezone_obj()),

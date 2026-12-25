@@ -25,7 +25,11 @@
 #include <vector>
 
 #include "common/config.h"
+#include "core/block/block.h"
+#include "core/column/column_complex.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
+#include "core/value/quantile_state.h"
 #include "exec/operator/operator_helper.h"
 #include "exec/sink/delta_writer_v2_pool.h"
 #include "exec/sink/load_stream_map_pool.h"
@@ -34,6 +38,7 @@
 #include "io/fs/local_file_system.h"
 #include "load/memtable/memtable_memory_limiter.h"
 #include "runtime/exec_env.h"
+#include "runtime/thread_context.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/column_helper.h"
@@ -81,6 +86,56 @@ static std::unique_ptr<VTabletWriterV2> create_vtablet_writer(int num_replicas =
     writer->_tablet_replica_info[2] = std::make_pair(num_replicas, required_replicas);
 
     return writer;
+}
+
+TEST_F(TestVTabletWriterV2, ReleaseDigestBeforeReusingInputBlock) {
+    ScopedInitThreadContext context;
+    RuntimeProfile profile("writer");
+    auto writer = create_vtablet_writer();
+    writer->_memory_used_counter = profile.AddHighWaterMarkCounter("MemoryUsage", TUnit::BYTES);
+    auto input = Block::create_unique();
+    input->insert({ColumnQuantileState::create(), std::make_shared<DataTypeQuantileState>(), "q"});
+    for (int batch = 0; batch < 2; ++batch) {
+        QuantileState value;
+        for (int i = 0; i < 4096; ++i) {
+            value.add_value(i + batch);
+        }
+        std::weak_ptr<void> source = value._tdigest_ptr;
+        {
+            auto guard = input->mutate_column_scoped(0);
+            assert_cast<ColumnQuantileState&>(*guard.mutable_column())
+                    .insert_value(std::move(value));
+        }
+        const auto* storage = input->get_by_position(0).column.get();
+        writer->_return_free_block(std::move(input));
+        // The next batch is materialized before the producer takes a free block.
+        EXPECT_TRUE(source.expired());
+        ASSERT_TRUE(writer->_free_blocks.try_dequeue(input));
+        EXPECT_EQ(0, input->rows());
+        EXPECT_EQ(storage, input->get_by_position(0).column.get());
+    }
+}
+
+TEST_F(TestVTabletWriterV2, ReturningSharedInputKeepsSiblingRows) {
+    ScopedInitThreadContext context;
+    RuntimeProfile profile("writer");
+    auto writer = create_vtablet_writer();
+    writer->_memory_used_counter = profile.AddHighWaterMarkCounter("MemoryUsage", TUnit::BYTES);
+    auto column = ColumnQuantileState::create();
+    QuantileState value;
+    for (int i = 0; i < 4096; ++i) {
+        value.add_value(i);
+    }
+    std::weak_ptr<void> source = value._tdigest_ptr;
+    column->insert_value(std::move(value));
+    auto input = Block::create_unique();
+    input->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+    Block sibling = *input;
+    writer->_return_free_block(std::move(input));
+    ASSERT_EQ(1, sibling.rows());
+    EXPECT_FALSE(source.expired());
+    sibling.clear();
+    EXPECT_TRUE(source.expired());
 }
 
 static TColumn create_int_column_desc(bool is_nullable) {

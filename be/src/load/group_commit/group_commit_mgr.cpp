@@ -62,6 +62,16 @@ struct SerializedLoadBlock {
             : tracker(std::move(tracker)) {}
     ~SerializedLoadBlock() { tracker->release(bytes); }
 
+    Status encode(const VWalWriter& writer, const Block& block, bool write_wal) {
+        // WAL replay must see the exact payload delivered to the consumer.
+        // Without WAL, a later union used to receive the original pending run.
+        if (write_wal || config::group_commit_wait_replay_wal_finish) {
+            return writer.serialize_block(block, &data);
+        }
+        RETURN_IF_CATCH_EXCEPTION(return writer.serialize_block(
+                QuantileState::snapshot_for_local_queue(block), &data));
+    }
+
     std::shared_ptr<MemTrackerLimiter> tracker;
     PBlock data;
     size_t bytes = 0;
@@ -122,7 +132,7 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
             return Status::InternalError("Group commit queue is not initialized");
         }
         encoded = std::make_shared<SerializedLoadBlock>(_queue_tracker);
-        encode_status = _v_wal_writer->serialize_block(*block, &encoded->data);
+        encode_status = encoded->encode(*_v_wal_writer, *block, write_wal);
         encoded->bytes = encoded->data.SpaceUsedLong();
         _queue_tracker->consume(encoded->bytes);
     }

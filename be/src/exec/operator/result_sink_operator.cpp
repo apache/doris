@@ -64,7 +64,8 @@ Status ResultSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& info)
         VLOG_DEBUG << "create sender in INIT with instance id " << fragment_instance_id;
         RETURN_IF_ERROR(state->exec_env()->result_mgr()->create_sender(
                 fragment_instance_id, p._result_sink_buffer_size_rows, &_sender, state,
-                p._sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL, arrow_schema));
+                p._sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL, arrow_schema,
+                _output_vexpr_ctxs));
     }
     _sender->set_dependency(fragment_instance_id, _dependency->shared_from_this());
     return Status::OK();
@@ -143,7 +144,8 @@ Status ResultSinkOperatorX::prepare(RuntimeState* state) {
         VLOG_DEBUG << "create sender in prepare with query id " << state->query_id();
         RETURN_IF_ERROR(state->exec_env()->result_mgr()->create_sender(
                 state->query_id(), _result_sink_buffer_size_rows, &_sender, state,
-                _sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL, arrow_schema));
+                _sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL, arrow_schema,
+                _output_vexpr_ctxs));
     }
     return VExpr::open(_output_vexpr_ctxs, state);
 }

@@ -59,6 +59,25 @@ void ResultBufferMgr::stop() {
     if (_clean_thread) {
         _clean_thread->join();
     }
+
+    // A client may abandon its last batch before timeout. Drain it while the
+    // manager can still attach the result tracker. Attaching in a destructor
+    // can grow the thread's tracker stack during an allocation failure.
+    std::vector<std::shared_ptr<ResultBlockBufferBase>> unread;
+    {
+        std::unique_lock lock(_buffer_map_lock);
+        for (const auto& [_, ids] : _arrow_flight_query_buffers) {
+            for (const auto& id : ids) {
+                unread.emplace_back(std::move(_buffer_map.at(id)));
+                _buffer_map.erase(id);
+            }
+        }
+        _arrow_flight_query_buffers.clear();
+    }
+    // Completion callbacks can look up another sender.
+    for (const auto& buffer : unread) {
+        buffer->cancel(Status::Cancelled("Result buffer manager stopped"));
+    }
 }
 
 Status ResultBufferMgr::init() {
@@ -71,7 +90,8 @@ Status ResultBufferMgr::init() {
 Status ResultBufferMgr::create_sender(const TUniqueId& unique_id, int buffer_size,
                                       std::shared_ptr<ResultBlockBufferBase>* sender,
                                       RuntimeState* state, bool arrow_flight,
-                                      std::shared_ptr<arrow::Schema> schema) {
+                                      std::shared_ptr<arrow::Schema> schema,
+                                      const VExprContextSPtrs& output_exprs) {
     {
         std::shared_lock<std::shared_mutex> rlock(_buffer_map_lock);
         auto iter = _buffer_map.find(unique_id);
@@ -86,14 +106,23 @@ Status ResultBufferMgr::create_sender(const TUniqueId& unique_id, int buffer_siz
 
     if (arrow_flight) {
         control_block = std::make_shared<ArrowFlightResultBlockBuffer>(unique_id, state, schema,
-                                                                       buffer_size);
+                                                                       buffer_size, output_exprs);
     } else {
         control_block = std::make_shared<MySQLResultBlockBuffer>(unique_id, state, buffer_size);
     }
 
     {
         std::unique_lock<std::shared_mutex> wlock(_buffer_map_lock);
-        _buffer_map.insert(std::make_pair(unique_id, control_block));
+        // A sender published after the final drain would never be cancelled.
+        if (arrow_flight && _stop_background_threads_latch.count() == 0) {
+            return Status::Cancelled("Result buffer manager stopped");
+        }
+        // Another instance may have registered the same id during construction.
+        // Do not hand out an unregistered buffer that can outlive the manager.
+        if (!_buffer_map.emplace(unique_id, control_block).second) {
+            return Status::InternalError("ResultBlockBuffer already exist, id={}",
+                                         print_id(unique_id));
+        }
         if (arrow_flight) {
             _arrow_flight_query_buffers[state->query_id()].insert(unique_id);
         }

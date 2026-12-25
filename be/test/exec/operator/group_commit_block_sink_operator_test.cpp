@@ -38,6 +38,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/test_config.h"
+#include "util/tdigest.h"
 
 namespace doris {
 
@@ -72,7 +73,50 @@ static void verify_quantile_block(LoadBlockQueue& queue, RuntimeState& state,
     ASSERT_TRUE(found);
     ASSERT_EQ(1, output.rows());
     const auto& result = assert_cast<const ColumnQuantileState&>(*output.get_by_position(0).column);
+    // A synchronous load can merge the pending run with another tablet input.
+    // For 0..4095 and the even numbers 0..8190, early compression changes P75.
+    QuantileState actual = result.get_element(0);
+    EXPECT_EQ(4096, actual._mutable_tdigest().unprocessed().size());
+    QuantileState expected;
+    QuantileState tail;
+    for (int i = 0; i < 4096; ++i) {
+        expected.add_value(i);
+        tail.add_value(2 * i);
+    }
+    actual.merge(tail);
+    expected.merge(tail);
+    for (float q : {0.1F, 0.5F, 0.75F, 0.9F, 1.0F}) {
+        EXPECT_DOUBLE_EQ(expected.get_value_by_percentile(q), actual.get_value_by_percentile(q));
+    }
     EXPECT_DOUBLE_EQ(4095, result.get_element(0).get_value_by_percentile(1));
+}
+
+TEST(GroupCommitDigestTest, QueueSnapshotLeavesProducerAndWalIndependent) {
+    ScopedInitThreadContext context;
+    QuantileState source;
+    for (int i = 0; i < 4096; ++i) {
+        source.add_value(i);
+    }
+    auto column = ColumnQuantileState::create();
+    column->insert_value(source);
+    auto type = std::make_shared<DataTypeQuantileState>();
+    Block input;
+    input.insert({std::move(column), type, "q"});
+    input.insert({ColumnConst::create(input.get_by_position(0).column, 1), type, "alias"});
+    auto snapshot = QuantileState::snapshot_for_local_queue(input);
+    const auto& first =
+            assert_cast<const ColumnQuantileState&>(*snapshot.get_by_position(0).column);
+    const auto& repeated = assert_cast<const ColumnConst&>(*snapshot.get_by_position(1).column);
+    const auto& nested = assert_cast<const ColumnQuantileState&>(repeated.get_data_column());
+    EXPECT_EQ(first.get_element(0)._tdigest_ptr, nested.get_element(0)._tdigest_ptr);
+    EXPECT_NE(first.get_element(0)._tdigest_ptr, source._tdigest_ptr);
+    const auto pending_size = first.get_element(0).get_serialized_size();
+    // The ordinary WAL path still compresses. It cannot mutate the queue copy.
+    QuantileState probe = source;
+    EXPECT_EQ(4096, probe._mutable_tdigest().unprocessed().size());
+    (void)source.get_serialized_size();
+    EXPECT_TRUE(source._mutable_tdigest().unprocessed().empty());
+    EXPECT_EQ(pending_size, nested.get_element(0).get_serialized_size());
 }
 
 TEST(GroupCommitDigestTest, QueueDoesNotRetainProducerDigest) {
@@ -89,12 +133,12 @@ TEST(GroupCommitDigestTest, QueueDoesNotRetainProducerDigest) {
     auto dep = std::make_shared<Dependency>(0, 0, label, true);
     ASSERT_TRUE(queue.add_load_id(id, dep).ok());
     for (bool cancel : {false, true}) {
-        enqueue_quantile_block(queue, state, id, bytes, tracker);
+        ASSERT_NO_FATAL_FAILURE(enqueue_quantile_block(queue, state, id, bytes, tracker));
         EXPECT_FALSE(dep->ready());
         if (cancel) {
             queue.cancel(Status::Cancelled("end"));
         } else {
-            verify_quantile_block(queue, state, dep);
+            ASSERT_NO_FATAL_FAILURE(verify_quantile_block(queue, state, dep));
         }
         EXPECT_TRUE(dep->ready());
         EXPECT_EQ(0, bytes->load());

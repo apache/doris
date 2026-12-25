@@ -47,7 +47,7 @@ namespace doris {
 
 template <typename ResultCtxType>
 ResultBlockBuffer<ResultCtxType>::ResultBlockBuffer(TUniqueId id, RuntimeState* state,
-                                                    int buffer_size)
+                                                    int buffer_size, bool track_quantiles)
         : _fragment_id(std::move(id)),
           _is_close(false),
           _batch_size(state->batch_size()),
@@ -55,7 +55,9 @@ ResultBlockBuffer<ResultCtxType>::ResultBlockBuffer(TUniqueId id, RuntimeState* 
           _be_exec_version(state->be_exec_version()),
           _fragment_transmission_compression_type(state->fragement_transmission_compression_type()),
           _buffer_limit(buffer_size) {
-    if constexpr (std::is_same_v<InBlockType, Block>) {
+    // A Flight reader can fetch its tracker before the first result arrives.
+    // Choose it once from the output types, even if the first batch is all NULL.
+    if (track_quantiles) {
         if (auto* query = state->get_query_ctx()) {
             // Keep the query's accounting live for queued Flight blocks without
             // keeping its execution state or fragment graph alive.
@@ -67,17 +69,6 @@ ResultBlockBuffer<ResultCtxType>::ResultBlockBuffer(TUniqueId id, RuntimeState* 
     _mem_tracker = MemTrackerLimiter::create_shared(
             MemTrackerLimiter::Type::QUERY,
             fmt::format("ResultBlockBuffer#FragmentInstanceId={}", print_id(_fragment_id)));
-}
-
-template <typename ResultCtxType>
-ResultBlockBuffer<ResultCtxType>::~ResultBlockBuffer() {
-    if constexpr (std::is_same_v<InBlockType, Block>) {
-        // A reader may disappear without fetching or cancelling the last batch.
-        if (!_result_batch_queue.empty()) {
-            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_mem_tracker);
-            _result_batch_queue.clear();
-        }
-    }
 }
 
 template <typename ResultCtxType>
@@ -205,6 +196,19 @@ Status ResultBlockBuffer<ResultCtxType>::get_batch(std::shared_ptr<ResultCtxType
     return Status::OK();
 }
 
+// Keep the producer's columns alive through detachment, including on OOM.
+// The caller has already released the queue lock and attached the result tracker.
+static Status prepare_flight_batch(const Block& input, std::shared_ptr<Block>& owned) {
+    RETURN_IF_CATCH_EXCEPTION({
+        MutableBlock batch(input.clone_empty());
+        RETURN_IF_ERROR(batch.merge_ignore_overflow(input));
+        QuantileState::detach_digests(batch, 0);
+        owned = Block::create_shared();
+        owned->swap(batch.to_block());
+        return QuantileState::prepare_for_serialization(*owned);
+    });
+}
+
 template <typename ResultCtxType>
 Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
                                                    std::shared_ptr<InBlockType>& input) {
@@ -217,7 +221,7 @@ Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
         // An already waiting Flight RPC can consume the producer's block and
         // reservation directly. Compression can wait for GC, so leave the RPC
         // cancellable and recheck it after dropping the lock.
-        if (!_waiting_rpc.empty()) {
+        if (_result_resource && !_waiting_rpc.empty()) {
             l.unlock();
             auto st = QuantileState::prepare_for_serialization(*input);
             if (!st.ok()) {
@@ -227,21 +231,12 @@ Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
             l.lock();
             RETURN_IF_ERROR(_status);
         }
-        if (_waiting_rpc.empty()) {
+        // Ordinary Flight results keep their standalone limiter, including
+        // when an RPC is waiting. Only quantile output can borrow the producer.
+        if (!_result_resource || _waiting_rpc.empty()) {
             l.unlock();
             result_tracker.emplace(_mem_tracker);
-            // Materialize once, as the writer did before enqueue. Keep the
-            // producer's columns alive through detachment, including on OOM.
-            auto prepare = [&]() -> Status {
-                MutableBlock batch(input->clone_empty());
-                RETURN_IF_ERROR(batch.merge_ignore_overflow(*input));
-                QuantileState::detach_digests(batch, 0);
-                owned = Block::create_shared();
-                owned->swap(batch.to_block());
-                return QuantileState::prepare_for_serialization(*owned);
-            };
-            Status st;
-            ASSIGN_STATUS_IF_CATCH_EXCEPTION(st = prepare(), st);
+            auto st = prepare_flight_batch(*input, owned);
             if (!st.ok()) {
                 cancel(st);
                 return st;

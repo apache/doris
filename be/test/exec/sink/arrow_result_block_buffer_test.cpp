@@ -36,6 +36,8 @@
 #include "core/block/block.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_string.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
 #include "core/value/quantile_state.h"
@@ -45,6 +47,7 @@
 #include "exprs/vslot_ref.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/query_context.h"
+#include "runtime/result_buffer_mgr.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
@@ -403,9 +406,57 @@ static void drain_quantile_after_query(ArrowFlightResultBlockBuffer& buffer,
     ASSERT_TRUE(buffer.get_batch(ctx).ok());
 }
 
+static VExprContextSPtrs flight_output(const DataTypePtr& type) {
+    return {VExprContext::create_shared(VSlotRef::create_shared(0, 0, -1, type, "v"))};
+}
+
+TEST_F(ArrowResultBlockBufferTest, OrdinaryResultsKeepSeparateLimiter) {
+    MockRuntimeState state;
+    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16,
+                                        flight_output(std::make_shared<DataTypeString>()));
+    EXPECT_NE(state.get_query_ctx()->query_mem_tracker(), buffer.mem_tracker());
+}
+
+TEST_F(ArrowResultBlockBufferTest, NestedStateUsesQueryTrackerBeforeFirstBatch) {
+    MockRuntimeState state;
+    auto type = std::make_shared<DataTypeArray>(
+            make_nullable(std::make_shared<DataTypeQuantileState>()));
+    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16, flight_output(type));
+    EXPECT_EQ(state.get_query_ctx()->query_mem_tracker(), buffer.mem_tracker());
+}
+
+TEST_F(ArrowResultBlockBufferTest, StopDrainsUnreadDigestsWhileSenderIsAlive) {
+    ScopedInitThreadContext context;
+    MockRuntimeState state;
+    ResultBufferMgr manager;
+    std::shared_ptr<ResultBlockBufferBase> sender;
+    auto exprs = flight_output(std::make_shared<DataTypeQuantileState>());
+    ASSERT_TRUE(manager.create_sender(TUniqueId(), 16, &sender, &state, true, nullptr, exprs).ok());
+    ASSERT_EQ(state.get_query_ctx()->query_mem_tracker(), sender->mem_tracker());
+    auto buffer = std::static_pointer_cast<ArrowFlightResultBlockBuffer>(sender);
+    auto input = Block::create_shared();
+    auto column = ColumnQuantileState::create();
+    QuantileState value;
+    for (int i = 0; i < 4096; ++i) {
+        value.add_value(i);
+    }
+    column->insert_value(std::move(value));
+    input->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+    ASSERT_TRUE(buffer->add_batch(&state, input).ok());
+    ASSERT_EQ(1, buffer->_result_batch_queue.size());
+    manager.stop();
+    EXPECT_TRUE(buffer->_result_batch_queue.empty());
+    EXPECT_FALSE(buffer->add_batch(&state, input).ok());
+    EXPECT_FALSE(
+            manager.create_sender(TUniqueId(), 16, &sender, &state, true, nullptr, exprs).ok());
+    EXPECT_TRUE(buffer->mem_tracker()->_address_sanitizers.empty());
+    EXPECT_TRUE(buffer->mem_tracker()->_error_address_sanitizers.empty());
+}
+
 static void check_quantile_flight_fetch(bool waiter_first) {
     MockRuntimeState state;
-    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16);
+    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16,
+                                        flight_output(std::make_shared<DataTypeQuantileState>()));
     ASSERT_EQ(state.get_query_ctx()->query_mem_tracker(), buffer.mem_tracker());
     std::weak_ptr<ResourceContext> resource = state.get_query_ctx()->resource_ctx();
     PFetchArrowDataResult result;
