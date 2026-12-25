@@ -506,11 +506,16 @@ final class CdcClientWriteHarness implements AutoCloseable {
 
     @Override
     public void close() {
-        SourceReader reader = Env.getCurrentEnv().getReaderIfPresent(jobId);
-        if (reader != null) {
-            reader.close(baseConfig());
+        Env env = Env.getCurrentEnv();
+        try {
+            SourceReader reader = env.getReaderIfPresent(jobId);
+            if (reader != null) {
+                reader.close(baseConfig());
+            }
+        } finally {
+            env.close(jobId);
+            coordinator.closeJobStreamLoad(jobId);
         }
-        Env.getCurrentEnv().close(jobId);
     }
 
     private static Map<String, Object> toMap(SnapshotSplit split) {
