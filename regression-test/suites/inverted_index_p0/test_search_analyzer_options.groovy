@@ -175,6 +175,8 @@ suite("test_search_analyzer_options", "p0") {
     def database = sql("SELECT DATABASE()")[0][0]
     def url = getServerPrepareJdbcUrl(context.config.jdbcUrl, database, false) + "&emulateUnsupportedPstmts=false"
     connectToDoris(context.config.jdbcUser, context.config.jdbcPassword, url) {
+        // Fuzzy mode picks session variables again for a new connection.
+        sql "SET enable_common_expr_pushdown = true"
         def cases = [
             ["match", "MATCH(name, ?, ?)", "app", edge, '{"index_analyzer":"search_options_edge"}'],
             ["search", "SEARCH(?, ?)", "name:app", fields, '{"index_analyzers":{"name":"search_options_edge"}}']

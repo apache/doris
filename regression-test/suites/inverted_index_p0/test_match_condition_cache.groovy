@@ -18,6 +18,8 @@
 import org.apache.doris.regression.action.ProfileAction
 
 suite("test_match_condition_cache", "p0") {
+    // The condition cache is filled only when the filter is pushed down.
+    sql "SET enable_common_expr_pushdown = true"
     sql "SET enable_sql_cache = false"
     sql "SET enable_inverted_index_query_cache = false"
     sql "SET enable_profile = true"
