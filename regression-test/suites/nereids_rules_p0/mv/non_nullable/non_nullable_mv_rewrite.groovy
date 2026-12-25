@@ -20,8 +20,7 @@ import org.apache.doris.regression.util.Http
 suite("non_nullable_mv_rewrite") {
     sql "SET enable_sql_cache = false"
     sql "SET enable_segment_limit_pushdown = true"
-    sql "SET ann_index_candidate_rows_threshold = 0"
-    sql "SET ann_index_candidate_rows_percent_threshold = 0"
+    sql "SET ann_index_max_distance_computations = 0"
     sql "DROP MATERIALIZED VIEW IF EXISTS non_nullable_mv"
     sql "DROP MATERIALIZED VIEW IF EXISTS non_nullable_part_mv"
     sql "DROP TABLE IF EXISTS non_nullable_base"
@@ -85,8 +84,9 @@ suite("non_nullable_mv_rewrite") {
     String queryId = sql("SELECT last_query_id()")[0][0].toString()
     boolean searchedIndex = false
     for (int attempt = 0; attempt < 30 && !searchedIndex; attempt++) {
-        String profile = Http.GET("http://${context.config.feHttpAddress}/api/profile/text/?query_id=${queryId}",
-                false, false, context.config.feHttpUser, context.config.feHttpPassword).toString()
+        String profile = Http.opsGet("http://${context.config.feHttpAddress}/api/profile/text/?query_id=${queryId}",
+                false, false,
+                context.config.feHttpUser, context.config.feHttpPassword).toString()
         def counters = profile =~ /AnnIndexTopNSearchCnt:\s*([0-9]+)/
         searchedIndex = counters.any { it[1].toLong() > 0 }
         if (!searchedIndex) {
@@ -147,15 +147,16 @@ suite("non_nullable_mv_rewrite") {
         ) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")"""
     sql """INSERT INTO non_nullable_part_base VALUES
         (1, '2024-01-01', [1.0, 0.0, 0.0]), (2, '2024-01-02', NULL)"""
-    // Make a partial MV cheaper than scanning the whole source without overriding partition statistics.
+    // Make the base partition larger than the filtered MV.
     sql """INSERT INTO non_nullable_part_base SELECT number + 10, '2024-01-01', [1.0, 0.0, 0.0]
         FROM numbers("number" = "100")"""
     sql """CREATE MATERIALIZED VIEW non_nullable_part_mv
         BUILD DEFERRED REFRESH AUTO ON MANUAL PARTITION BY(d)
         DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")
-        AS SELECT id, d, non_nullable(vec) AS vec FROM non_nullable_part_base"""
+        AS SELECT id, d, non_nullable(vec) AS vec FROM non_nullable_part_base WHERE id < 3"""
     sql "REFRESH MATERIALIZED VIEW non_nullable_part_mv PARTITIONS(p_20240101_20240102)"
     waitingMTMVTaskFinishedByMvName("non_nullable_part_mv")
+    waitRowCountReady(context.dbName, "non_nullable_part_base", 102)
     sql "ANALYZE TABLE non_nullable_part_base WITH SYNC"
     // The unmaterialized partition still contains a NULL; only the MV branch is non-nullable.
     String partial = """SELECT /*+ use_mv(non_nullable_part_mv) */ id, d, vec

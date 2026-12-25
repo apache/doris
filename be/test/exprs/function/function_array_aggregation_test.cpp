@@ -21,11 +21,14 @@
 #include <utility>
 #include <vector>
 
+#include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/types.h"
+#include "exprs/aggregate/aggregate_function_product.h"
 #include "exprs/function/function_test_util.h"
 #include "testutil/any_type.h"
+#include "testutil/poisoned_storage.h"
 
 namespace doris {
 using namespace ut_type;
@@ -388,6 +391,132 @@ TEST(VFunctionArrayAggregationTest, TestArrayProductNullable) {
             func_name, data_set, PrimitiveType::TYPE_FLOAT, PrimitiveType::TYPE_FLOAT, true));
     static_cast<void>(check_function_array_wrapper<DataTypeFloat64, DataTypeFloat64>(
             func_name, data_set, PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_DOUBLE, true));
+}
+
+template <typename Data, typename Value>
+concept product_without_multiplier = requires(Data data, Value value) {
+    data.add(value);
+    data.merge(data);
+} && !requires(Data data, Value value) {
+    data.add(value, value);
+} && !requires(Data data, Value value) { data.merge(data, value); };
+
+template <typename Function>
+concept has_product_scale_field = requires(Function fn) { fn.scale; };
+
+template <typename Function>
+concept has_product_multiplier_field = requires(Function fn) { fn.multiplier; };
+
+template <typename Function>
+concept has_product_scale = requires(Function fn) { fn.test_scale(); };
+
+template <typename Function>
+concept has_product_multiplier = requires(Function fn) { fn.test_multiplier(); };
+
+TEST(VFunctionArrayAggregationTest, TestArrayProductDirectStateAndMerge) {
+    static_assert(
+            product_without_multiplier<AggregateFunctionProductData<TYPE_DECIMALV2>, Decimal128V2>);
+    static_assert(sizeof(AggregateFunctionProduct<TYPE_INT, TYPE_INT,
+                                                  AggregateFunctionProductData<TYPE_INT>>) <
+                  sizeof(AggregateFunctionProduct<TYPE_DECIMAL128I, TYPE_DECIMAL128I,
+                                                  AggregateFunctionProductData<TYPE_DECIMAL128I>>));
+
+    Arena arena;
+    auto merge_product = [&arena](auto& fn, const IColumn& input, IColumn& output) {
+        AggregateFunctionGuard state1(&fn);
+        AggregateFunctionGuard state2(&fn);
+        fn.reset(state1.data());
+        fn.reset(state2.data());
+
+        const IColumn* cols[] = {&input};
+        fn.add(state1.data(), cols, 0, arena);
+        fn.add(state1.data(), cols, 1, arena);
+        fn.add(state2.data(), cols, 2, arena);
+        fn.merge(state1.data(), state2.data(), arena);
+        fn.insert_result_into(state1.data(), output);
+    };
+
+    {
+        using Data = AggregateFunctionProductData<TYPE_INT>;
+        using Function = AggregateFunctionProduct<TYPE_INT, TYPE_INT, Data>;
+        static_assert(product_without_multiplier<Data, Int32>);
+        static_assert(!has_product_scale_field<Function>);
+        static_assert(!has_product_multiplier_field<Function>);
+        static_assert(!has_product_scale<Function>);
+        static_assert(!has_product_multiplier<Function>);
+
+        PoisonedStorage<Function> fn_storage(0xAA, DataTypes {std::make_shared<DataTypeInt32>()});
+        auto col = ColumnInt32::create();
+        col->insert_value(2);
+        col->insert_value(3);
+        col->insert_value(4);
+        auto out = ColumnInt32::create();
+        merge_product(*fn_storage, *col, *out);
+        ASSERT_EQ(out->size(), 1u);
+        EXPECT_EQ(out->get_data()[0], 24);
+    }
+
+    {
+        using Data = AggregateFunctionProductData<TYPE_DOUBLE>;
+        using Function = AggregateFunctionProduct<TYPE_DOUBLE, TYPE_DOUBLE, Data>;
+        static_assert(product_without_multiplier<Data, double>);
+        static_assert(!has_product_scale_field<Function>);
+        static_assert(!has_product_multiplier_field<Function>);
+        static_assert(!has_product_scale<Function>);
+        static_assert(!has_product_multiplier<Function>);
+
+        PoisonedStorage<Function> fn_storage(0xAA, DataTypes {std::make_shared<DataTypeFloat64>()});
+        auto col = ColumnFloat64::create();
+        col->insert_value(2.5);
+        col->insert_value(3.0);
+        col->insert_value(4.0);
+        auto out = ColumnFloat64::create();
+        merge_product(*fn_storage, *col, *out);
+        ASSERT_EQ(out->size(), 1u);
+        EXPECT_DOUBLE_EQ(out->get_data()[0], 30.0);
+    }
+
+    {
+        using Data = AggregateFunctionProductData<TYPE_DECIMAL128I>;
+        using Function = AggregateFunctionProduct<TYPE_DECIMAL128I, TYPE_DECIMAL128I, Data>;
+        static_assert(has_product_scale_field<Function>);
+        static_assert(has_product_multiplier_field<Function>);
+        PoisonedStorage<Function> dec_fn_storage(
+                0xAA, DataTypes {std::make_shared<DataTypeDecimal128>(10, 2)});
+        auto& dec_fn = *dec_fn_storage;
+        EXPECT_EQ(dec_fn.test_scale(), 2u);
+        ASSERT_EQ(dec_fn.test_multiplier().value, 100);
+
+        auto col = ColumnDecimal128V3::create(0, 2);
+        col->insert_value(Decimal128V3::from_int_frac(2, 0, 2));
+        col->insert_value(Decimal128V3::from_int_frac(3, 0, 2));
+        col->insert_value(Decimal128V3::from_int_frac(4, 0, 2));
+        auto out = ColumnDecimal128V3::create(0, 2);
+        merge_product(dec_fn, *col, *out);
+        ASSERT_EQ(out->size(), 1u);
+        EXPECT_EQ(out->get_data()[0].value, 2400);
+    }
+
+    {
+        using Data = AggregateFunctionProductData<TYPE_DECIMAL128I>;
+        using Function = AggregateFunctionProduct<TYPE_DECIMAL32, TYPE_DECIMAL128I, Data>;
+        static_assert(has_product_scale_field<Function>);
+        static_assert(has_product_multiplier_field<Function>);
+        PoisonedStorage<Function> widen_fn_storage(
+                0xAA, DataTypes {std::make_shared<DataTypeDecimal32>(9, 2)});
+        auto& widen_fn = *widen_fn_storage;
+        EXPECT_EQ(widen_fn.test_scale(), 2u);
+        ASSERT_EQ(widen_fn.test_multiplier().value, 100);
+
+        auto col = ColumnDecimal32::create(0, 2);
+        col->insert_value(Decimal32::from_int_frac(2, 0, 2));
+        col->insert_value(Decimal32::from_int_frac(3, 0, 2));
+        col->insert_value(Decimal32::from_int_frac(4, 0, 2));
+        auto out = ColumnDecimal128V3::create(0, 2);
+        merge_product(widen_fn, *col, *out);
+        ASSERT_EQ(out->size(), 1u);
+        EXPECT_EQ(out->get_data()[0].value, 2400);
+    }
 }
 
 } // namespace doris

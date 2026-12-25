@@ -26,10 +26,13 @@ networks:
 
 services:
   doris--fluss-zookeeper:
-    image: zookeeper:3.9.2
+    image: zookeeper:3.9.2@sha256:43d39109cbd4de394742efbfc162a8a0a93731e806374b71f3865f4ef4460a56
     container_name: doris--fluss-zookeeper
     hostname: doris--fluss-zookeeper
     restart: always
+    volumes:
+      - ./data/state/zk-data:/data
+      - ./data/state/zk-datalog:/datalog
     ports:
       - ${DOCKER_FLUSS_ZOOKEEPER_EXTERNAL_PORT}:2181
     healthcheck:
@@ -46,9 +49,10 @@ services:
   # Paimon snapshot, rather than accidentally accepting an older readable
   # snapshot plus a Fluss log tail.
   doris--fluss-zookeeper-probe:
-    image: zookeeper:3.9.2
+    image: zookeeper:3.9.2@sha256:43d39109cbd4de394742efbfc162a8a0a93731e806374b71f3865f4ef4460a56
     container_name: doris--fluss-zookeeper-probe
     hostname: doris--fluss-zookeeper-probe
+    init: true
     user: "0:0"
     depends_on:
       doris--fluss-zookeeper:
@@ -79,7 +83,7 @@ services:
     # bucket below without a second container to do it. From the Doris-owned
     # mirror like the others (#67908): the minio/minio repository on Docker Hub
     # is gone, and quay.io is not a registry the CI agents are known to reach.
-    image: doristhirdpartydocker/minio:RELEASE.2025-01-20T14-49-07Z
+    image: doristhirdpartydocker/minio:RELEASE.2025-01-20T14-49-07Z@sha256:ed9be66eb5f2636c18289c34c3b725ddf57815f2777c77b5938543b78a44f144
     container_name: doris--fluss-minio
     hostname: doris--fluss-minio
     restart: always
@@ -94,6 +98,7 @@ services:
       - FLUSS_LAKE_S3_BUCKET=${FLUSS_LAKE_S3_BUCKET}
     volumes:
       - ./scripts:/opt/fluss-scripts:ro
+      - ./data/state/minio:/data
       # The sql-client asks this container (which owns mc and the credentials)
       # to remove a failed attempt's object-store prefix before retrying.
       - ./data/minio-control:/tmp/fluss-minio-control
@@ -108,13 +113,16 @@ services:
       timeout: 10s
       retries: 60
     networks:
-      - doris--fluss--network
+      doris--fluss--network:
+        aliases:
+          - fluss-lake-minio
 
   doris--fluss-coordinator:
     image: ${FLUSS_SERVER_IMAGE}
     container_name: doris--fluss-coordinator
     hostname: doris--fluss-coordinator
     command: coordinatorServer
+    stop_grace_period: 60s
     # The image chowns all of /opt/fluss to uid 9999 but never declares USER, so
     # it runs as root unless told otherwise -- and then the paimon table
     # directories it creates in the shared warehouse belong to root, while the
@@ -175,7 +183,7 @@ services:
       # classloader of its own, and paimon finds its filesystems by ServiceLoader
       # within the one that holds it.
       - ${FLUSS_PAIMON_S3_JAR}:/opt/fluss/plugins/paimon/paimon-s3.jar:ro
-      - ${FLUSS_REMOTE_DATA_DIR}:${FLUSS_REMOTE_DATA_DIR}
+      - ${FLUSS_REMOTE_HOST_DIR}:${FLUSS_REMOTE_DATA_DIR}
       # Only used when the warehouse is switched back to a directory for
       # debugging; see FLUSS_PAIMON_WAREHOUSE in fluss.env.tpl. Left in place so
       # that the switch is one line and not four mounts.
@@ -193,6 +201,7 @@ services:
     container_name: doris--fluss-tablet-server
     hostname: doris--fluss-tablet-server
     command: tabletServer
+    stop_grace_period: 90s
     # Same uid as the coordinator and the flink containers; see there.
     user: "9999:9999"
     depends_on:
@@ -236,9 +245,10 @@ services:
         datalake.paimon.s3.access-key: ${FLUSS_LAKE_S3_ACCESS_KEY}
         datalake.paimon.s3.secret-key: ${FLUSS_LAKE_S3_SECRET_KEY}
     volumes:
+      - ./data/state/tablet:/tmp/fluss/data
       # See the coordinator.
       - ${FLUSS_PAIMON_S3_JAR}:/opt/fluss/plugins/paimon/paimon-s3.jar:ro
-      - ${FLUSS_REMOTE_DATA_DIR}:${FLUSS_REMOTE_DATA_DIR}
+      - ${FLUSS_REMOTE_HOST_DIR}:${FLUSS_REMOTE_DATA_DIR}
       # See the coordinator: kept for the directory warehouse, unused otherwise.
       - ${FLUSS_PAIMON_WAREHOUSE_DIR}:${FLUSS_PAIMON_WAREHOUSE_DIR}
     healthcheck:
@@ -277,7 +287,7 @@ services:
       # change log, straight out of remote.data.dir -- the same way Doris BE reads
       # them. Without this mount a log table tiers and a primary-key one fails
       # with FileNotFoundException for a file that plainly exists on the host.
-      - ${FLUSS_REMOTE_DATA_DIR}:${FLUSS_REMOTE_DATA_DIR}:ro
+      - ${FLUSS_REMOTE_HOST_DIR}:${FLUSS_REMOTE_DATA_DIR}:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8081/overview >/dev/null"]
       interval: 5s
@@ -306,7 +316,7 @@ services:
     # kv snapshots it tiers a primary-key table from (see the jobmanager).
     volumes:
       - ${FLUSS_PAIMON_WAREHOUSE_DIR}:${FLUSS_PAIMON_WAREHOUSE_DIR}
-      - ${FLUSS_REMOTE_DATA_DIR}:${FLUSS_REMOTE_DATA_DIR}:ro
+      - ${FLUSS_REMOTE_HOST_DIR}:${FLUSS_REMOTE_DATA_DIR}:ro
     # The taskmanager RPC port is ephemeral, so health means "registered with
     # the jobmanager": that is also exactly what submitting a job needs.
     healthcheck:
@@ -335,8 +345,10 @@ services:
     # its own: the script ends in the flink entrypoint, which is what turns
     # FLINK_PROPERTIES into the config the SQL client submits with.
     entrypoint: ["/opt/flink/init_paimon.sh"]
+    init: true
     command: ["/opt/fluss-scripts/run-init-sql.sh"]
     environment:
+      - FLUSS_SERVICES_START_EPOCH=${FLUSS_SERVICES_START_EPOCH:-0}
       - FLUSS_BOOTSTRAP_SERVERS=doris--fluss-coordinator:9123
       - FLUSS_JOBMANAGER_HOST=doris--fluss-jobmanager
       # Read-only, and only so that init can wait for the kv snapshots to be
@@ -360,7 +372,7 @@ services:
       - ./scripts:/opt/fluss-scripts:ro
       - ./data/minio-control:/tmp/fluss-minio-control
       - ./data/zookeeper-control:/tmp/fluss-zookeeper-control
-      - ${FLUSS_REMOTE_DATA_DIR}:${FLUSS_REMOTE_DATA_DIR}:ro
+      - ${FLUSS_REMOTE_HOST_DIR}:${FLUSS_REMOTE_DATA_DIR}:ro
       # Writable, not read-only like the one above: `flink run` builds the
       # tiering job graph in this container, and building it opens the lake
       # catalog, which creates the warehouse directory if it is not there yet.

@@ -48,7 +48,7 @@ suite("test_map_agg_v2_versioned_state", "nonConcurrent") {
         """
 
         def tablets = sql_return_maparray "SHOW TABLETS FROM test_map_agg_v2_versioned_state"
-        assertEquals(1, tablets.size())
+        assertEquals(1, tablets.collect { it.TabletId }.unique().size())
         def tabletId = tablets[0].TabletId
         def backendId = tablets[0].BackendId
         def backendIdToIp = [:]
@@ -67,7 +67,7 @@ suite("test_map_agg_v2_versioned_state", "nonConcurrent") {
         def beforeCount = countDataRowsets(showTabletCompaction())
         assertTrue(beforeCount >= 2)
 
-        sql "ADMIN COMPACT TABLE test_map_agg_v2_versioned_state PARTITION (test_map_agg_v2_versioned_state) WHERE type = 'full'"
+        sql "ADMIN COMPACT TABLE test_map_agg_v2_versioned_state PARTITION (test_map_agg_v2_versioned_state) PROPERTIES ('type' = 'full')"
         def deadline = System.currentTimeMillis() + 60000L
         def afterCompaction
         while (System.currentTimeMillis() < deadline) {

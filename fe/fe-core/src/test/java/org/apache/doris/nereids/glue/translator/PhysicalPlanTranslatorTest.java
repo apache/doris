@@ -75,6 +75,7 @@ import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.RepeatNode;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.planner.ScanNode;
+import org.apache.doris.planner.TableFunctionNode;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TOlapScanNode;
 import org.apache.doris.thrift.TPlanNode;
@@ -698,7 +699,12 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         distinctB.setUniqueId(2);
         Column sharedVariant = new Column("kv", org.apache.doris.catalog.Type.VARIANT);
         sharedVariant.setUniqueId(3);
+        Column hidden = new Column("hidden", org.apache.doris.catalog.Type.INT);
+        hidden.setUniqueId(4);
+        hidden.setIsVisible(false);
 
+        SlotReference hiddenSlot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                null, hidden, "alias", ImmutableList.of());
         SlotReference distinctSlotA = new SlotReference(StatementScopeIdGenerator.newExprId(), "a",
                 IntegerType.INSTANCE, true, ImmutableList.of(), null, distinctA, null, distinctA);
         SlotReference distinctSlotB = new SlotReference(StatementScopeIdGenerator.newExprId(), "b",
@@ -715,6 +721,10 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
 
         Assertions.assertTrue(PhysicalPlanTranslator.canUseRowStoreForLazySlots(
                 ImmutableList.of(distinctSlotA, distinctSlotB)));
+        Assertions.assertFalse(PhysicalPlanTranslator.canUseRowStoreForLazySlots(
+                ImmutableList.of(hiddenSlot)));
+        Assertions.assertFalse(PhysicalPlanTranslator.canUseRowStoreForLazySlots(
+                ImmutableList.of(distinctSlotA, hiddenSlot)));
         Assertions.assertFalse(PhysicalPlanTranslator.canUseRowStoreForLazySlots(
                 ImmutableList.of(singleVariantSubColumnSlot)));
         Assertions.assertFalse(PhysicalPlanTranslator.canUseRowStoreForLazySlots(
@@ -802,5 +812,74 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
             connectContext.getSessionVariable().topNLazyMaterializationThreshold =
                     originTopnLazyMaterializationThreshold;
         }
+    }
+
+    @Test
+    public void testTableFunctionChildPruning() throws Exception {
+        createTable("create table test_db.tf_pruning(id int, arr array<int>, k int) "
+                + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        String from = " from test_db.tf_pruning t, unnest(t.arr) u(x)";
+        // Both counts drop the child tuple. Only COUNT(x) reads the generated slot.
+        // In both plans the serialized UNNEST call must still resolve arr against the child.
+        for (String count : ImmutableList.of("count(x)", "count(*)")) {
+            Planner planner = getSQLPlanner("select " + count + from + " where t.id > 100");
+            TableFunctionNode node = getTableFunctionNode(planner);
+            TPlanNode plan = node.treeToThrift().getNodes().get(0);
+            Assertions.assertTrue(plan.table_function_node.isSetChildSlotIds());
+            Assertions.assertTrue(plan.table_function_node.getChildSlotIds().isEmpty());
+            Assertions.assertEquals(1, node.getTupleIds().size());
+            SlotDescriptor result = planner.getDescTable().getTupleDesc(node.getTupleIds().get(0)).getSlots().get(0);
+            Assertions.assertEquals(count.equals("count(*)") ? 0 : 1, plan.table_function_node.getOutputSlotIdsSize());
+            int argument = plan.table_function_node.getFnCallExprList().get(0).nodes.get(1).slot_ref.slot_id;
+            Assertions.assertNotEquals(result.getId().asInt(), argument);
+            Assertions.assertTrue(node.getChild(0).getOutputTupleIds().stream()
+                    .flatMap(id -> planner.getDescTable().getTupleDesc(id).getSlots().stream())
+                    .anyMatch(slot -> slot.getId().asInt() == argument));
+        }
+
+        // k is needed only by ON. The source list must identify the child's k while
+        // the serialized predicate must reference the new k in the expanded row.
+        Planner outer = getSQLPlanner("select count(*) from test_db.tf_pruning t "
+                + "left join lateral unnest(t.arr) u(x) on x > t.k");
+        TableFunctionNode node = getTableFunctionNode(outer);
+        TPlanNode plan = node.treeToThrift().getNodes().get(0);
+        Assertions.assertEquals(2, node.getTupleIds().size());
+        List<SlotDescriptor> retained = outer.getDescTable().getTupleDesc(node.getTupleIds().get(0)).getSlots();
+        Assertions.assertEquals(1, retained.size());
+        Assertions.assertEquals("k", retained.get(0).getLabel());
+        int output = retained.get(0).getId().asInt();
+        Assertions.assertEquals(1, plan.table_function_node.getChildSlotIdsSize());
+        Assertions.assertNotEquals(output, plan.table_function_node.getChildSlotIds().get(0).intValue());
+        Assertions.assertTrue(plan.table_function_node.getExpandConjuncts().get(0).nodes.stream()
+                .anyMatch(expr -> expr.slot_ref != null && expr.slot_ref.slot_id == output));
+
+        TableFunctionNode full = getTableFunctionNode(getSQLPlanner("select id, arr, k, x" + from));
+        Assertions.assertFalse(full.treeToThrift().getNodes().get(0).table_function_node.isSetChildSlotIds());
+    }
+
+    @Test
+    public void testTableFunctionCteProjectionOwnership() throws Exception {
+        createTable("create table test_db.tf_cte(id int, n int) "
+                + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        String generate = " from test_db.tf_cte lateral view explode_numbers(n) v as x) ";
+        // Both consumers must see the shared [id, n, x], even if the first sink only reads x.
+        TableFunctionNode shared = getTableFunctionNode(getSQLPlanner("with c as (select *" + generate
+                + "select x + 1 from c union all select id + n from c"));
+        Assertions.assertFalse(shared.treeToThrift().getNodes().get(0).table_function_node.isSetChildSlotIds());
+        Assertions.assertEquals(2, shared.getTupleIds().size());
+
+        // A project inside the producer can still remove n before the fragment is shared.
+        TableFunctionNode pruned = getTableFunctionNode(getSQLPlanner("with c as (select id, x" + generate
+                + "select x + 1 from c union all select id + 2 from c"));
+        Assertions.assertEquals(1, pruned.treeToThrift().getNodes().get(0).table_function_node.getChildSlotIdsSize());
+    }
+
+    private TableFunctionNode getTableFunctionNode(Planner planner) {
+        Set<TableFunctionNode> nodes = Sets.newHashSet();
+        for (PlanFragment fragment : planner.getFragments()) {
+            fragment.getPlanRoot().collect(TableFunctionNode.class, nodes);
+        }
+        Assertions.assertEquals(1, nodes.size());
+        return nodes.iterator().next();
     }
 }

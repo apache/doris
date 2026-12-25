@@ -246,7 +246,8 @@ public:
     std::promise<Status> load_status_promise;
     std::future<Status> load_status_future = load_status_promise.get_future();
 
-    Status status;
+    // Preserve the first failure across HTTP input and fragment completion.
+    AtomicStatus status;
 
     int64_t number_total_rows = 0;
     int64_t number_loaded_rows = 0;

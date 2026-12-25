@@ -23,7 +23,6 @@
 #include "common/symbol_index.h"
 
 #include <link.h>
-#include <pdqsort.h>
 
 #include <algorithm>
 #include <array>
@@ -36,6 +35,7 @@
 #include "common/logging.h"
 #include "common/stack_trace.h"
 #include "exec/common/hex.h"
+#include "util/sort.h"
 
 /**
 
@@ -642,10 +642,10 @@ void SymbolIndex::update() {
                      << " bytes; stack symbolization may be incomplete";
     }
 
-    ::pdqsort(data.objects.begin(), data.objects.end(),
-              [](const Object& a, const Object& b) { return a.address_begin < b.address_begin; });
-    ::pdqsort(data.symbols.begin(), data.symbols.end(),
-              [](const Symbol& a, const Symbol& b) { return a.address_begin < b.address_begin; });
+    doris::sort(data.objects.begin(), data.objects.end(),
+                [](const Object& a, const Object& b) { return a.address_begin < b.address_begin; });
+    doris::sort(data.symbols.begin(), data.symbols.end(),
+                [](const Symbol& a, const Symbol& b) { return a.address_begin < b.address_begin; });
     /// We found symbols both from loaded program headers and from ELF symbol tables.
     data.symbols.erase(std::unique(data.symbols.begin(), data.symbols.end(),
                                    [](const Symbol& a, const Symbol& b) {

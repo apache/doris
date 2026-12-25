@@ -21,7 +21,10 @@ import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.FunctionGenTable;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
+import org.apache.doris.datasource.scan.ExternalScanNode;
+import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.datasource.split.FileSplit;
 import org.apache.doris.datasource.split.FileSplitter;
@@ -30,6 +33,7 @@ import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.spi.Split;
+import org.apache.doris.system.Backend;
 import org.apache.doris.tablefunction.ExternalFileTableValuedFunction;
 import org.apache.doris.thrift.TBrokerFileStatus;
 import org.apache.doris.thrift.TFileAttributes;
@@ -238,6 +242,121 @@ public class TVFScanNodeTest {
                 Assertions.assertEquals(i * 512 * MB, splits.get(i).getStart());
                 Assertions.assertEquals(512 * MB, splits.get(i).getLength());
             }
+        }
+    }
+
+    @Test
+    public void largeAvroTvfsBoundPrefixReadsWithAtMostTwoRanges() throws Exception {
+        for (TFileType type : List.of(TFileType.FILE_S3, TFileType.FILE_HDFS)) {
+            String path = type == TFileType.FILE_S3 ? "s3://bucket/large.avro" : "hdfs://host/large.avro";
+            for (long explicitSize : new long[] {0, 16 * MB, 2048 * MB}) {
+                for (long fineSize : new long[] {64 * MB, 128 * MB, 768 * MB, 2048 * MB}) {
+                    SessionVariable sv = new SessionVariable();
+                    sv.setFileSplitSize(explicitSize);
+                    sv.setFileSplitSizeOnFe(512 * MB);
+                    sv.setFileSplitSizeOnBe(fineSize);
+                    TBrokerFileStatus file = splittableFile(path, 1024 * MB);
+                    file.setModificationTime(17);
+                    List<Split> splits = fileScanNode(sv, type, TFileFormatType.FORMAT_AVRO, file).getSplits(2);
+                    long requested = explicitSize > 0 ? explicitSize : sv.getMaxInitialSplitSize();
+                    Assertions.assertEquals(requested >= 1024 * MB ? 1 : 2, splits.size());
+                    long boundedSize = Math.max(requested, 512 * MB);
+                    long offset = 0;
+                    for (Split split : splits) {
+                        Assertions.assertEquals(offset, split.getStart());
+                        Assertions.assertEquals(Math.min(boundedSize, 1024 * MB - offset), split.getLength());
+                        offset += split.getLength();
+                    }
+                    Assertions.assertEquals(1024 * MB, offset);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void avroFineFeRangesPreserveMaxSplitAndCountPolicies() throws Exception {
+        SessionVariable sv = new SessionVariable();
+        sv.setFileSplitSizeOnBe(64 * MB);
+        TBrokerFileStatus file = splittableFile("s3://bucket/large.avro", 1024 * MB);
+        for (int maxSplits : new int[] {1, 2}) {
+            sv.setMaxFileSplitNum(maxSplits);
+            Assertions.assertEquals(maxSplits,
+                    fileScanNode(sv, TFileType.FILE_S3, TFileFormatType.FORMAT_AVRO, file).getSplits(2).size());
+        }
+
+        sv = new SessionVariable();
+        sv.setFileSplitSize(16 * MB);
+        sv.setFileSplitSizeOnBe(64 * MB);
+        TVFScanNode count = fileScanNode(sv, TFileType.FILE_S3, TFileFormatType.FORMAT_AVRO, file);
+        count.setPushDownAggNoGrouping(TPushAggOp.COUNT);
+        count.setPushDownCountSlotIds(List.of(new SlotId(7)));
+        Assertions.assertEquals(2, count.getSplits(2).size());
+        count.setPushDownCountSlotIds(Collections.emptyList());
+        sv.parallelExecInstanceNum = 1;
+        Assertions.assertEquals(1, count.getSplits(1).size());
+        Assertions.assertEquals(2, count.getSplits(2).size());
+    }
+
+    @Test
+    public void avroScansCheckAllAssignmentCandidates() throws Exception {
+        TVFScanNode node = fileScanNode(new SessionVariable(), TFileType.FILE_S3, TFileFormatType.FORMAT_AVRO,
+                splittableFile("s3://bucket/data.avro", 32));
+        FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+        java.lang.reflect.Field field = ExternalScanNode.class.getDeclaredField("backendPolicy");
+        field.setAccessible(true);
+        field.set(node, policy);
+        Backend capable = Mockito.mock(Backend.class);
+        Mockito.when(capable.getConnectorCapabilities()).thenReturn(Collections.singleton("native-avro-reader"));
+        Mockito.when(policy.getBackends()).thenReturn(List.of(capable, new Backend(2L, "127.0.0.1", 9050)));
+        Assertions.assertThrows(AnalysisException.class, node::initBackendPolicy);
+        Mockito.when(policy.getBackends()).thenReturn(List.of(capable));
+        Assertions.assertDoesNotThrow(node::initBackendPolicy);
+    }
+
+    @Test
+    public void avroFineFeSizingPreservesHttpAndSerialFallbacks() throws Exception {
+        SessionVariable sv = new SessionVariable();
+        sv.setFileSplitSize(16 * MB);
+        sv.setFileSplitSizeOnBe(64 * MB);
+        TBrokerFileStatus unknown = splittableFile("http://example.test/stream.avro", -1);
+        List<Split> ranges = fileScanNode(sv, TFileType.FILE_HTTP, TFileFormatType.FORMAT_AVRO, unknown)
+                .getSplits(2);
+        Assertions.assertEquals(1, ranges.size());
+        Assertions.assertEquals(0, ranges.get(0).getStart());
+        Assertions.assertEquals(-1, ranges.get(0).getLength());
+        unknown.setSize(0);
+        Assertions.assertTrue(fileScanNode(sv, TFileType.FILE_HTTP, TFileFormatType.FORMAT_AVRO, unknown)
+                .getSplits(2).isEmpty());
+        TBrokerFileStatus httpFile = splittableFile("http://example.test/large.avro", 1024 * MB);
+        Assertions.assertEquals(2,
+                fileScanNode(sv, TFileType.FILE_HTTP, TFileFormatType.FORMAT_AVRO, httpFile).getSplits(2).size());
+        TBrokerFileStatus file = splittableFile("s3://bucket/large.avro", 1024 * MB);
+        TVFScanNode limited = fileScanNode(sv, TFileType.FILE_S3, TFileFormatType.FORMAT_AVRO, file);
+        limited.setLimit(100);
+        Assertions.assertEquals(2, limited.getSplits(2).size());
+        sv.maxFileScannersConcurrency = 1;
+        Assertions.assertEquals(2,
+                fileScanNode(sv, TFileType.FILE_S3, TFileFormatType.FORMAT_AVRO, file).getSplits(2).size());
+    }
+
+    @Test
+    public void avroExplicitFallbackKeepsTheFeDescriptorLimit() throws Exception {
+        SessionVariable sv = new SessionVariable();
+        sv.setFileSplitSize(16);
+        sv.setFileSplitSizeOnFe(512);
+        sv.setFileSplitSizeOnBe(1);
+        sv.setMaxFileSplitNum(1);
+        TBrokerFileStatus file = splittableFile("s3://bucket/bounded.avro", 32);
+        List<Split> bounded = fileScanNode(sv, TFileType.FILE_S3, TFileFormatType.FORMAT_AVRO, file).getSplits(2);
+        Assertions.assertEquals(1, bounded.size());
+        Assertions.assertEquals(32, bounded.get(0).getLength());
+        sv.setMaxFileSplitNum(0);
+        Assertions.assertEquals(2,
+                fileScanNode(sv, TFileType.FILE_S3, TFileFormatType.FORMAT_AVRO, file).getSplits(2).size());
+        sv.setMaxFileSplitNum(1);
+        sv.setFileSplitSizeOnFe(0);
+        for (TFileFormatType format : List.of(TFileFormatType.FORMAT_PARQUET, TFileFormatType.FORMAT_ORC)) {
+            Assertions.assertEquals(2, fileScanNode(sv, TFileType.FILE_S3, format, file).getSplits(2).size());
         }
     }
 

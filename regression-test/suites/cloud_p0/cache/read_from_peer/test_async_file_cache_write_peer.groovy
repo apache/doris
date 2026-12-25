@@ -104,13 +104,11 @@ suite('test_async_file_cache_write_peer', 'docker') {
         def delta = { be, Map before, String name -> metric(be, name) - before[name] }
 
         def clearFileCache = { be ->
-            def (code, out, err) = curl('GET',
-                    "http://${be.Host}:${be.HttpPort}/api/file_cache?op=clear&sync=true")
+            def (code, out, err) = opsGet("http://${be.Host}:${be.HttpPort}/api/file_cache?op=clear&sync=true")
             assertTrue(code == 0 && out.contains('OK'), "clear file cache failed, out=${out}, err=${err}")
         }
         def setBeConfig = { be, String name, String value ->
-            def (code, out, err) = curl('POST',
-                    "http://${be.Host}:${be.HttpPort}/api/update_config?${name}=${value}")
+            def (code, out, err) = update_be_config(be.Host, be.HttpPort, name, value)
             assertTrue(code == 0 && out.contains('OK'),
                     "update_config ${name}=${value} failed, out=${out}, err=${err}")
         }

@@ -481,6 +481,11 @@ public class CreateTableInfo {
         Preconditions.checkState(!Strings.isNullOrEmpty(ctlName), "catalog name is null or empty");
         Preconditions.checkState(!Strings.isNullOrEmpty(dbName), "database name is null or empty");
 
+        // Only nested VARBINARY needs the connector's opt-in; ordinary DDL must not initialize a connector for it.
+        boolean allowNestedVarbinary = columns.stream().anyMatch(ColumnDefinition::containsNestedVarBinaryType)
+                && targetCatalog instanceof PluginDrivenExternalCatalog
+                && ((PluginDrivenExternalCatalog) targetCatalog)
+                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES);
         //check datatype: datev1, decimalv2
         for (ColumnDefinition columnDef : columns) {
             columnDef.analyzeType();
@@ -493,6 +498,7 @@ public class CreateTableInfo {
             if (targetIsInternalCatalog && columnDef.getType().isVarBinaryType()) {
                 throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
             }
+            columnDef.setAllowNestedVarbinary(allowNestedVarbinary);
             if (columnDef.getType().isDateType() && Config.disable_datev1) {
                 throw new AnalysisException(
                         "Disable to create table with `DATE` type columns, please use `DATEV2`.");
@@ -882,10 +888,8 @@ public class CreateTableInfo {
      * which data source: an explicitly written name is handed to the target catalog, which alone knows whether
      * it is its own ({@link CatalogIf#validateCreateTableEngine}). An omitted clause is always legal.</p>
      *
-     * <p>Only the internal catalog still needs a name downstream — {@code InternalCatalog.createTable}
-     * dispatches on it — so it keeps being padded with {@code olap}. An external target simply carries no
-     * engine name: nothing past analysis reads one (the connector request is built from columns, partitioning,
-     * bucketing and properties), which is why the engine can stop inventing one.</p>
+     * <p>InternalCatalog dispatches on the engine name, defaulting to {@code olap}. An external catalog
+     * receives the explicit name, if any, so a gateway can delegate creation to a sibling plugin.</p>
      */
     private CatalogIf<?> resolveTargetCatalog() {
         Preconditions.checkArgument(!Strings.isNullOrEmpty(ctlName));

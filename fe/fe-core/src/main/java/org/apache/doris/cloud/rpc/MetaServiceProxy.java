@@ -532,51 +532,6 @@ public class MetaServiceProxy {
                 Cloud.GetTabletStatsResponse::getStatus);
     }
 
-    public Cloud.CreateStageResponse createStage(Cloud.CreateStageRequest request) throws RpcException {
-        return executeWithMetrics("createStage", (client) -> client.createStage(request),
-                Cloud.CreateStageResponse::getStatus);
-    }
-
-    public Cloud.GetStageResponse getStage(Cloud.GetStageRequest request) throws RpcException {
-        return executeWithMetrics("getStage", (client) -> client.getStage(request), Cloud.GetStageResponse::getStatus);
-    }
-
-    public Cloud.DropStageResponse dropStage(Cloud.DropStageRequest request) throws RpcException {
-        return executeWithMetrics("dropStage", (client) -> client.dropStage(request),
-                Cloud.DropStageResponse::getStatus);
-    }
-
-    public Cloud.GetIamResponse getIam(Cloud.GetIamRequest request) throws RpcException {
-        return executeWithMetrics("getIam", (client) -> client.getIam(request), Cloud.GetIamResponse::getStatus);
-    }
-
-    public Cloud.BeginCopyResponse beginCopy(Cloud.BeginCopyRequest request) throws RpcException {
-        return executeWithMetrics("beginCopy", (client) -> client.beginCopy(request),
-                Cloud.BeginCopyResponse::getStatus);
-    }
-
-    public Cloud.FinishCopyResponse finishCopy(Cloud.FinishCopyRequest request) throws RpcException {
-        return executeWithMetrics("finishCopy", (client) -> client.finishCopy(request),
-                Cloud.FinishCopyResponse::getStatus);
-    }
-
-    public Cloud.GetCopyJobResponse getCopyJob(Cloud.GetCopyJobRequest request) throws RpcException {
-        return executeWithMetrics("getCopyJob", (client) -> client.getCopyJob(request),
-                Cloud.GetCopyJobResponse::getStatus);
-    }
-
-    public Cloud.GetCopyFilesResponse getCopyFiles(Cloud.GetCopyFilesRequest request)
-            throws RpcException {
-        return executeWithMetrics("getCopyFiles", (client) -> client.getCopyFiles(request),
-                Cloud.GetCopyFilesResponse::getStatus);
-    }
-
-    public Cloud.FilterCopyFilesResponse filterCopyFiles(Cloud.FilterCopyFilesRequest request)
-            throws RpcException {
-        return executeWithMetrics("filterCopyFiles", (client) -> client.filterCopyFiles(request),
-                Cloud.FilterCopyFilesResponse::getStatus);
-    }
-
     public Cloud.AlterClusterResponse alterCluster(Cloud.AlterClusterRequest request)
             throws RpcException {
         return executeWithMetrics("alterCluster", (client) -> client.alterCluster(request),

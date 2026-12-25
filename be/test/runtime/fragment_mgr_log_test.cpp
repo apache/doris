@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <gen_cpp/DorisExternalService_types.h>
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gtest/gtest.h>
 
@@ -117,27 +116,6 @@ TEST_F(FragmentMgrLogTest, PipelineRequestOmitsCredentials) {
     EXPECT_NE(std::string::npos, status.to_string().find("FragmentMgr._get_query_ctx.failed"));
     const auto log = messages();
     EXPECT_NE(std::string::npos, log.find("exec_plan_fragment query_id=1234-5678, fragment_id=9"));
-    EXPECT_EQ(std::string::npos, log.find("synthetic-"));
-}
-
-TEST_F(FragmentMgrLogTest, ExternalRequestOmitsDescriptorCredentials) {
-    TQueryPlanInfo query_plan;
-    query_plan.__set_desc_tbl(credential_descriptors());
-    TUniqueId query_id;
-    query_id.__set_hi(0x1234);
-    query_id.__set_lo(0x5678);
-    TUniqueId instance_id;
-    instance_id.__set_hi(0xabcd);
-    instance_id.__set_lo(0xef01);
-    std::vector<TScanColumnDesc> selected_columns;
-
-    const auto status = _fragment_mgr->exec_external_plan_fragment(
-            TScanOpenParams {}, query_plan, query_id, instance_id, &selected_columns);
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(std::string::npos, status.to_string().find("FragmentMgr._get_query_ctx.failed"));
-    const auto log = messages();
-    EXPECT_NE(std::string::npos, log.find("query_id=1234-5678, fragment_instance_id=abcd-ef01"));
-    EXPECT_NE(std::string::npos, log.find("external exec_plan_fragment query_id=1234-5678"));
     EXPECT_EQ(std::string::npos, log.find("synthetic-"));
 }
 

@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <limits>
 
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
@@ -41,12 +42,20 @@
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/mem_info.h"
 
 namespace doris {
 
 class FfiPaimonWriteBackendTest : public testing::Test {
 protected:
     void SetUp() override {
+        // Admission must depend on each test's limits, not the runner's current memory pressure.
+        _original_soft_mem_limit = MemInfo::soft_mem_limit();
+        _original_sys_mem_available =
+                MemInfo::set_sys_mem_available_for_test(std::numeric_limits<int64_t>::max() / 2);
+        _original_warning_watermark = MemInfo::sys_mem_available_warning_water_mark();
+        MemInfo::set_soft_mem_limit_for_test(std::numeric_limits<int64_t>::max() / 2);
+        MemInfo::_s_sys_mem_available_warning_water_mark = 0;
         _root = std::filesystem::current_path() /
                 ("paimon-rust-writer-" +
                  std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -95,6 +104,9 @@ protected:
         EXPECT_TRUE(status.ok()) << status;
         _state->finalize_external_file_report_cleanup(ExternalFileReportOutcome::ACKNOWLEDGED);
         EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
+        MemInfo::set_soft_mem_limit_for_test(_original_soft_mem_limit);
+        MemInfo::set_sys_mem_available_for_test(_original_sys_mem_available);
+        MemInfo::_s_sys_mem_available_warning_water_mark = _original_warning_watermark;
         std::filesystem::remove_all(_root);
     }
 
@@ -139,7 +151,36 @@ protected:
     FfiPaimonWriteBackend _backend;
     std::unique_ptr<IPaimonWriter> _writer;
     int64_t _initial_query_memory = 0;
+    int64_t _original_soft_mem_limit = 0;
+    int64_t _original_sys_mem_available = 0;
+    int64_t _original_warning_watermark = 0;
 };
+
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest,
+                  ProcessPressureRejectsAdmissionWithoutConsumingCreditAndCanRetry) {
+    // The retry must fail if rejected admission leaks even one writer slot.
+    config::paimon_rust_writer_max_concurrency = 1;
+}
+
+TEST_F(FfiPaimonWriteBackendTest,
+       ProcessPressureRejectsAdmissionWithoutConsumingCreditAndCanRetry) {
+    MemInfo::set_sys_mem_available_for_test(0);
+    MemInfo::_s_sys_mem_available_warning_water_mark = 1;
+    auto status = open();
+    EXPECT_TRUE(status.is<ErrorCode::PROCESS_MEMORY_EXCEEDED>()) << status;
+    EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
+
+    MemInfo::set_sys_mem_available_for_test(std::numeric_limits<int64_t>::max() / 2);
+    MemInfo::_s_sys_mem_available_warning_water_mark = 0;
+    // Each write attempt owns its profile child; retry with a fresh backend and profile.
+    RuntimeProfile retry_profile {"retry-writer-test"};
+    FfiPaimonWriteBackend retry_backend;
+    status = retry_backend.open(_sink, _state.get(), &retry_profile);
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_GT(_state->query_mem_tracker()->consumption(), _initial_query_memory);
+    EXPECT_TRUE(retry_backend.close().ok());
+    EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
+}
 
 TEST_F(FfiPaimonWriteBackendTest, WritesDpcmAndReleasesFixedBudget) {
     // Leave the file open until prepare_commit, unlike the rolled-file abort cases.
@@ -147,7 +188,8 @@ TEST_F(FfiPaimonWriteBackendTest, WritesDpcmAndReleasesFixedBudget) {
     json.replace(json.find("\"1 b\""), 5, "\"128 mb\"");
     _sink.table_desc.__set_schema_json(json);
     const auto before = _state->query_mem_tracker()->consumption();
-    ASSERT_TRUE(open().ok());
+    auto open_status = open();
+    ASSERT_TRUE(open_status.ok()) << open_status;
     EXPECT_GT(_state->query_mem_tracker()->consumption(), before);
     auto block = input();
     ASSERT_TRUE(write(block).ok());

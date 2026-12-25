@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/AgentService_types.h>
-#include <gen_cpp/Types_types.h>
 #include <gen_cpp/olap_common.pb.h>
 #include <gen_cpp/olap_file.pb.h>
 #include <gen_cpp/segment_v2.pb.h>
@@ -184,7 +182,6 @@ public:
     static std::string get_string_by_aggregation_type(FieldAggregationMethod aggregation_type);
     static FieldType get_field_type_by_string(const std::string& str);
     static FieldAggregationMethod get_aggregation_type_by_string(const std::string& str);
-    static uint32_t get_field_length_by_type(TPrimitiveType::type type, uint32_t string_length);
     bool is_row_store_column() const;
     std::string get_aggregation_name() const { return _aggregation_name; }
     bool get_result_is_nullable() const { return _result_is_nullable; }
@@ -301,9 +298,9 @@ private:
     // to string by 'EnumToString(TPrimitiveType, tcolumn.column_type.type, data_type);' (reference: TabletMeta::init_column_from_tcolumn)
     // to FieldType by 'TabletColumn::get_field_type_by_string' (reference: TabletColumn::init_from_pb).
     // And the _type in columnPB is string and it changed from FieldType by 'get_string_by_field_type' (reference: TabletColumn::to_schema_pb).
-    FieldType _type;
+    FieldType _type = FieldType::OLAP_FIELD_TYPE_NONE;
     bool _is_key = false;
-    FieldAggregationMethod _aggregation;
+    FieldAggregationMethod _aggregation = FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE;
     std::string _aggregation_name;
     bool _is_nullable = false;
     bool _is_auto_increment = false;

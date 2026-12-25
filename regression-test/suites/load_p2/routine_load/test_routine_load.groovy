@@ -1410,7 +1410,7 @@ suite("test_routine_load_p2","p2,nonConcurrent") {
             for (String id in backendId_to_backendIP.keySet()) {
                 def beIp = backendId_to_backendIP.get(id)
                 def bePort = backendId_to_backendHttpPort.get(id)
-                def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
+                def (code, out, err) = update_be_config(beIp, bePort, paramName, paramValue)
                 assertTrue(out.contains("OK"))
             }
         }

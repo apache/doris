@@ -17,6 +17,7 @@
 
 suite("ann_index_only_scan_compound_debug_point", "nonConcurrent") {
     sql "unset variable all;"
+    sql "set ann_index_max_distance_computations = 0;"
     sql "set enable_segment_limit_pushdown=true;"
     sql "set experimental_enable_virtual_slot_for_cse=true;"
     sql "set enable_no_need_read_data_opt=true;"
@@ -83,7 +84,7 @@ suite("ann_index_only_scan_compound_debug_point", "nonConcurrent") {
             from ann_index_only_scan_compound_debug_point
             where comment match_any 'people'
             order by l2_distance_approximate(embedding, ${v})
-            limit 5;
+            limit 2;
         """
 
         sql """
@@ -92,8 +93,20 @@ suite("ann_index_only_scan_compound_debug_point", "nonConcurrent") {
             where comment match_any 'people'
               and l2_distance_approximate(embedding, ${v}) < 200.0
             order by l2_distance_approximate(embedding, ${v})
-            limit 5;
+            limit 2;
         """
+
+        // Three rows match 'people'. k=2 still prunes via ANN; k=3 must read vectors.
+        test {
+            sql """
+                select id
+                from ann_index_only_scan_compound_debug_point
+                where comment match_any 'people'
+                order by l2_distance_approximate(embedding, ${v})
+                limit 3;
+            """
+            exception "does not need to read data"
+        }
 
         test {
             sql """

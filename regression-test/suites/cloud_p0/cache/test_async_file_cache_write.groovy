@@ -50,8 +50,7 @@ suite("test_async_file_cache_write", "docker") {
         def beBrpcPort = backends[0][5]
 
         def clearFileCache = {
-            def (code, out, err) = curl(
-                    "GET", "http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true")
+            def (code, out, err) = opsGet("http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true")
             assertTrue(code == 0 && out.contains("OK"),
                     "clear file cache failed, out=${out}, err=${err}")
         }
@@ -71,8 +70,7 @@ suite("test_async_file_cache_write", "docker") {
         }
 
         def setBeConfig = { String name, String value ->
-            def (code, out, err) = curl(
-                    "POST", "http://${beHost}:${beHttpPort}/api/update_config?${name}=${value}")
+            def (code, out, err) = update_be_config(beHost, beHttpPort, name, value)
             assertTrue(code == 0 && out.contains("OK"),
                     "update_config ${name}=${value} failed, out=${out}, err=${err}")
         }

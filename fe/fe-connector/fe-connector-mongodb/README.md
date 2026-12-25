@@ -78,6 +78,13 @@ and supported string comparisons, joins, or grouping. Direct VARBINARY operators
 retain Doris's existing analysis restrictions.
 The declared VARBINARY length is schema metadata; decoding preserves the full bytes,
 matching the existing VARBINARY readers.
+Explicit `UUID` maps only standard BSON binary subtype 4 with exactly 16 bytes in
+network byte order; subtype defaults to 4 for UUID leaves, including ARRAY/STRUCT
+children. Legacy subtype 3 remains explicitly pinned VARBINARY because its UUID
+byte order depends on the originating driver. Validator `binData` alone does not
+establish UUID semantics, so auto/validator schemas continue to use JSONB.
+UUID predicates remain local until BSON UUID pushdown semantics are supported.
+
 BinData mapped to VARBINARY requires an explicit subtype; arbitrary subtypes can be
 preserved in Extended JSON. Timestamp maps to
 `STRUCT<seconds:BIGINT,increment:BIGINT>`, preserving both unsigned 32-bit components.

@@ -53,6 +53,7 @@
 #include "storage/olap_define.h"
 #include "storage/tablet/tablet_column_object_pool.h"
 #include "storage/tablet/tablet_meta.h"
+#include "storage/tablet/tablet_schema_thrift.h"
 #include "storage/tablet_info.h"
 #include "storage/types.h"
 #include "storage/utils.h"
@@ -345,7 +346,7 @@ std::string TabletColumn::get_string_by_aggregation_type(FieldAggregationMethod 
     }
 }
 
-uint32_t TabletColumn::get_field_length_by_type(TPrimitiveType::type type, uint32_t string_length) {
+uint32_t get_field_length_by_type(TPrimitiveType::type type, uint32_t string_length) {
     switch (type) {
     case TPrimitiveType::TINYINT:
     case TPrimitiveType::BOOLEAN:
@@ -432,7 +433,7 @@ bool TabletColumn::has_char_type() const {
     }
 }
 
-TabletColumn::TabletColumn() : _aggregation(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE) {}
+TabletColumn::TabletColumn() = default;
 
 TabletColumn::TabletColumn(FieldAggregationMethod agg, FieldType type) {
     _aggregation = agg;
@@ -509,6 +510,9 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     if (column.has_aggregation()) {
         _aggregation = get_aggregation_type_by_string(column.aggregation());
         _aggregation_name = column.aggregation();
+    } else {
+        _aggregation = FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE;
+        _aggregation_name.clear();
     }
 
     if (_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {

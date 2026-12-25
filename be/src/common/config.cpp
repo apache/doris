@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream> // IWYU pragma: keep
 #include <functional>
 #include <iostream>
@@ -64,6 +65,9 @@ namespace doris::config {
 
 // Dir of custom config file
 DEFINE_String(custom_config_dir, "${DORIS_HOME}/conf");
+
+// Operations HTTP token for node-local http_token rotation endpoints.
+DEFINE_String(http_token, "");
 
 // Dir of jdbc drivers
 DEFINE_String(jdbc_drivers_dir, "${DORIS_HOME}/plugins/jdbc_drivers");
@@ -308,6 +312,10 @@ DEFINE_mInt32(dns_cache_max_consecutive_failures, "30");
 // DNS cache: after eviction, block re-resolve attempts for this many seconds.
 // Set <= 0 to disable the negative cache (legacy behavior).
 DEFINE_mInt32(dns_cache_negative_ttl_seconds, "60");
+// DNS cache: seconds between two background lookups of every cached hostname.
+DEFINE_mInt32(dns_cache_refresh_interval_seconds, "60");
+DEFINE_Validator(dns_cache_refresh_interval_seconds,
+                 [](const int config) -> bool { return config > 0; });
 
 DEFINE_String(sys_log_dir, "");
 DEFINE_String(user_function_dir, "${DORIS_HOME}/lib/udf");
@@ -448,7 +456,9 @@ DEFINE_mBool(disable_storage_row_cache, "true");
 // Parquet page cache: threshold ratio for caching decompressed vs compressed pages
 // If uncompressed_size / compressed_size <= threshold, cache decompressed;
 // otherwise cache compressed if enable_parquet_cache_compressed_pages = true
-DEFINE_Double(parquet_page_cache_decompress_threshold, "1.5");
+// Keep reusable decompressed pages across scans. StoragePageCache charges the full
+// decompressed payload against its existing byte budget.
+DEFINE_Double(parquet_page_cache_decompress_threshold, "32.0");
 // Parquet page cache: whether to enable caching compressed pages (when ratio exceeds threshold)
 DEFINE_Bool(enable_parquet_cache_compressed_pages, "false");
 // whether to disable pk page cache feature in storage
@@ -467,6 +477,7 @@ DEFINE_mBool(enable_low_cardinality_optimize, "true");
 DEFINE_Bool(enable_low_cardinality_cache_code, "true");
 
 DEFINE_mBool(enable_adaptive_batch_size, "true");
+DEFINE_mBool(enable_new_block_iterator, "true");
 
 // be policy
 // whether check compaction checksum
@@ -850,14 +861,6 @@ DEFINE_Int32(max_routine_load_thread_pool_size, "1024");
 // the timeout of condition variable wait in blocking_get and blocking_put
 DEFINE_mInt32(blocking_queue_cv_wait_timeout_ms, "1000");
 
-// max external scan cache batch count, means cache max_memory_cache_batch_count * batch_size row
-// default is 20, batch_size's default value is 1024 means 20 * 1024 rows will be cached
-DEFINE_mInt32(max_memory_sink_batch_count, "20");
-
-// This configuration is used for the context gc thread schedule period
-// note: unit is minute, default is 5min
-DEFINE_mInt32(scan_context_gc_interval_min, "5");
-
 // es scroll keep-alive
 DEFINE_String(es_scroll_keepalive, "5m");
 
@@ -1208,8 +1211,8 @@ DEFINE_String(python_conda_root_path, "");
 DEFINE_String(python_venv_root_path, "${DORIS_HOME}/lib/udf/python");
 // python interpreter paths used by venv, e.g. /usr/bin/python3.7:/usr/bin/python3.6
 DEFINE_String(python_venv_interpreter_paths, "");
-// max python processes in global shared pool, each version can have up to this many processes
-// 0 means use CPU core count as default, otherwise use the specified value
+// Maximum total number of Python UDF processes across all function pools on this BE.
+// Values <= 0 use the CPU core count as the default.
 DEFINE_mInt32(max_python_process_num, "0");
 // Memory limit in bytes for all Python UDF processes; warning is logged when exceeded
 // default is 10GB
@@ -1333,9 +1336,9 @@ DEFINE_mInt64(file_cache_background_block_lru_update_queue_max_size, "500000");
 DEFINE_mBool(enable_file_cache_async_touch_on_get_or_set, "false");
 DEFINE_mBool(enable_reader_dryrun_when_download_file_cache, "true");
 DEFINE_mInt64(file_cache_background_monitor_interval_ms, "5000");
-DEFINE_mInt64(file_cache_background_ttl_gc_interval_ms, "180000");
-DEFINE_mInt64(file_cache_background_ttl_info_update_interval_ms, "180000");
-DEFINE_mInt64(file_cache_background_tablet_id_flush_interval_ms, "1000");
+DEFINE_mInt64(file_cache_tablet_policy_refresh_interval_s, "1800");
+DEFINE_mInt64(file_cache_tablet_policy_refresh_batch, "64");
+DEFINE_mInt64(file_cache_queue_sweep_batch_blocks, "2000");
 DEFINE_mInt64(file_cache_background_lru_dump_interval_ms, "60000");
 // dump queue only if the queue update specific times through several dump intervals
 DEFINE_mInt64(file_cache_background_lru_dump_update_cnt_threshold, "1000");
@@ -1358,7 +1361,7 @@ DEFINE_Validator(file_cache_io_adaptor_skip_read_factor,
                  [](double v) { return std::isfinite(v) && v > 0; });
 
 // async file cache write
-DEFINE_mBool(enable_async_file_cache_write, "false");
+DEFINE_mBool(enable_async_file_cache_write, "true");
 DEFINE_mInt32(async_file_cache_write_workers_per_disk, "16");
 // A positive value is the BE-wide queued+active task ownership limit. The successfully initialized
 // cache instances receive equal shares. -1 selects max(1 GiB, 1% of the BE memory limit) before
@@ -1486,6 +1489,9 @@ DEFINE_mInt32(snii_inline_read_max_segments, "16");
 // of a larger fetch+decompress unit per cold dict-block miss. Write side
 // only; the block size is self-described by the on-disk directory.
 DEFINE_mInt32(snii_target_dict_block_bytes, "0");
+// The DICT gram summary costs about one byte per key and skips about 99 of 100 blocks for a
+// word-sized literal on tokenized text; it is not written where it could not skip blocks.
+DEFINE_mBool(snii_dict_gram_summary, "true");
 // SNII's index-build share of the process memory limit, as a percent -- the
 // index-build analogue of load_process_max_memory_limit_percent. Once live SNII
 // index-build memory crosses this share, the largest reclaimable posting arenas
@@ -1539,6 +1545,8 @@ DEFINE_mBool(inverted_index_ram_dir_enable_when_base_compaction, "true");
 // to omit norms by default on variant paths; an explicit index "norms" property takes precedence.
 // BM25 scoring (score()) on analyzed indexes written without norms then fails.
 DEFINE_mBool(inverted_index_skip_norms_for_variant, "false");
+// Store the norms of a variant path index only for the rows that hold the path. See config.h.
+DEFINE_mBool(inverted_index_sparse_norms_for_variant, "false");
 // use num_broadcast_buffer blocks as buffer to do broadcast
 DEFINE_Int32(num_broadcast_buffer, "32");
 
@@ -1706,6 +1714,11 @@ DEFINE_mInt32(group_commit_queue_mem_limit, "67108864");
 // group_commit_wal_max_disk_limit=1024 or group_commit_wal_max_disk_limit=10% can be automatically identified.
 DEFINE_String(group_commit_wal_max_disk_limit, "10%");
 DEFINE_Bool(group_commit_wait_replay_wal_finish, "false");
+// Startup flag: require async group commit ACKs to wait for a shared WAL sync on this BE.
+DEFINE_Bool(group_commit_wal_sync_before_ack, "false");
+DEFINE_Int32(group_commit_wal_sync_max_threads, "8");
+DEFINE_Validator(group_commit_wal_sync_max_threads, [](int32_t value) { return value > 0; });
+
 // Max WAL count for one table before rejecting async group commit loads.
 // 0 means no limit.
 DEFINE_mInt32(group_commit_max_wal_num_per_table, "10");
@@ -2184,6 +2197,10 @@ DEFINE_mBool(enable_prefill_all_dbm_agg_cache_after_compaction, "true");
 DEFINE_mInt64(ann_index_build_min_segment_rows, "0");
 DEFINE_Validator(ann_index_build_min_segment_rows,
                  [](const int64_t config) -> bool { return config >= 0; });
+// Maximum number of inverted lists derived from ivf_cluster_rows for one ANN segment.
+DEFINE_mInt32(ann_index_ivf_max_nlist, "65536");
+DEFINE_Validator(ann_index_ivf_max_nlist,
+                 [](const int32_t value) -> bool { return value > 0 && value <= 65536; });
 // Opt in to empty arrays in ANN-indexed columns after upgrading all FEs and BEs. Empty rows have no
 // vector and retain their physical rowids. Once such data is written, keep this enabled for
 // subsequent index writes, including compaction, index rebuilds and Group Commit WAL replay.
@@ -2488,6 +2505,7 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
     return out;
 }
 
+// A failed environment expansion can leave part of the HTTP token in raw_value.
 #define SET_FIELD(FIELD, TYPE, FILL_CONF_MAP, SET_TO_DEFAULT)                                  \
     if (strcmp((FIELD).type, #TYPE) == 0) {                                                    \
         TYPE new_value = TYPE();                                                               \
@@ -2495,6 +2513,9 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
         std::string raw_value;                                                                 \
         if (!props.get_or_default((FIELD).name, ((SET_TO_DEFAULT) ? (FIELD).defval : nullptr), \
                                   new_value, &is_newval_set, raw_value)) {                     \
+            if (strcmp((FIELD).name, "http_token") == 0) {                                     \
+                raw_value = "******";                                                          \
+            }                                                                                  \
             std::cerr << "config field error: " << (FIELD).name << " = \"" << raw_value << '"' \
                       << std::endl;                                                            \
             return false;                                                                      \
@@ -2579,6 +2600,13 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     // load properties file
     if (!props.load(conf_file, must_exist)) {
         return false;
+    }
+    if (conf_file != nullptr) {
+        if (set_to_default) {
+            set_base_conf_path(conf_file);
+        } else {
+            set_custom_conf_path(conf_file);
+        }
     }
     // fill full_conf_map ?
     if (fill_conf_map && full_conf_map == nullptr) {
@@ -2776,6 +2804,8 @@ Status set_fuzzy_configs() {
             ((distribution(*generator) % 2) == 0) ? "true" : "false";
     fuzzy_field_and_value["enable_compaction_segment_file_cache_prefetch"] =
             ((distribution(*generator) % 2) == 0) ? "true" : "false";
+    fuzzy_field_and_value["enable_new_block_iterator"] =
+            ((distribution(*generator) % 2) == 0) ? "true" : "false";
 
     // external
     if (config::fuzzy_test_type == "external") {
@@ -2844,7 +2874,8 @@ std::vector<std::vector<std::string>> get_config_info() {
         if (it.first == "sys_log_dir" && config_val == "") {
             config_val = fmt::format("{}/log", std::getenv("DORIS_HOME"));
         }
-        if (it.first == "tls_private_key_password") {
+        if (it.first == "tls_private_key_password" ||
+            (it.first == "http_token" && !config_val.empty())) {
             config_val = "******";
         }
 
@@ -2859,6 +2890,77 @@ std::vector<std::vector<std::string>> get_config_info() {
         configs.push_back(_config);
     }
     return configs;
+}
+
+namespace {
+std::mutex g_conf_paths_lock;
+std::string g_base_conf_path;
+std::string g_custom_conf_path;
+} // namespace
+
+void set_base_conf_path(const std::string& conf_path) {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    g_base_conf_path = conf_path;
+}
+
+std::string get_base_conf_path() {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    return g_base_conf_path;
+}
+
+void set_custom_conf_path(const std::string& conf_path) {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    g_custom_conf_path = conf_path;
+}
+
+std::string get_custom_conf_path() {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    return g_custom_conf_path;
+}
+
+Status read_effective_string_config(const std::string& key, std::string* value, bool* found,
+                                    const std::string& base_conf_path,
+                                    const std::string& custom_conf_path) {
+    *found = false;
+    value->clear();
+    std::string base_path = base_conf_path.empty() ? get_base_conf_path() : base_conf_path;
+    std::string custom_path = custom_conf_path.empty() ? get_custom_conf_path() : custom_conf_path;
+    if (custom_path.empty() && !config::custom_config_dir.empty()) {
+        custom_path = config::custom_config_dir + "/be_custom.conf";
+    }
+
+    std::error_code ec;
+    Properties props;
+    if (base_path.empty() || !std::filesystem::is_regular_file(base_path, ec) ||
+        !props.load(base_path.c_str(), true)) {
+        return Status::InternalError("Failed to read base config file");
+    }
+    std::string raw_val;
+    if (!custom_path.empty() && custom_path != base_path) {
+        bool custom_exists = std::filesystem::exists(custom_path, ec);
+        if (ec) {
+            return Status::InternalError("Failed to stat custom config file");
+        }
+        if (custom_exists) {
+            // Startup rejects an invalid base value even when the custom file overrides it.
+            std::string base_value;
+            bool base_found = false;
+            if (!props.get_or_default(key.c_str(), nullptr, base_value, &base_found, raw_val)) {
+                return Status::InternalError("Failed to resolve base config value");
+            }
+            if (!std::filesystem::is_regular_file(custom_path, ec) || ec ||
+                !props.load(custom_path.c_str(), true)) {
+                return Status::InternalError("Failed to read custom config file");
+            }
+        }
+    }
+
+    if (!props.get_or_default(key.c_str(), nullptr, *value, found, raw_val)) {
+        value->clear();
+        *found = false;
+        return Status::InternalError("Failed to resolve config value");
+    }
+    return Status::OK();
 }
 
 #include "common/compile_check_avoid_end.h"

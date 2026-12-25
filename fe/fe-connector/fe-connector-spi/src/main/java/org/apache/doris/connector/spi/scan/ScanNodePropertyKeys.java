@@ -66,7 +66,8 @@ public final class ScanNodePropertyKeys {
     /**
      * Comma-separated Doris column names that are encoded in the file PATH rather than in the file body,
      * so BE does not try to decode them from the data. Names are taken verbatim (same case the connector
-     * reported in its schema).
+     * reported in its schema). When names contain commas, also supply {@code path_partition_keys.json}
+     * as an ordered JSON array of strings. Engines that recognize the array prefer it to the legacy list.
      */
     public static final String PATH_PARTITION_KEYS = "path_partition_keys";
 
@@ -190,6 +191,12 @@ public final class ScanNodePropertyKeys {
      * tracking, or do not use this key.</p>
      */
     public static final String SYNTHETIC_ALL_CONJUNCTS_PUSHED = "__all_conjuncts_pushed";
+
+    /**
+     * True for COUNT(*)/COUNT(1) with no remaining engine value predicates. Output tuple carriers
+     * need no value interpretation. This does not authorize metadata aggregation or alter columns.
+     */
+    public static final String SYNTHETIC_COUNT_STAR_ONLY = "__count_star_only";
 
     private ScanNodePropertyKeys() {
     }

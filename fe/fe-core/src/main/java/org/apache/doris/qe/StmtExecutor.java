@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.ExprToStringValueVisitor;
@@ -25,7 +26,6 @@ import org.apache.doris.analysis.PlaceHolderExpr;
 import org.apache.doris.analysis.Queriable;
 import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.analysis.StringValueContext;
 import org.apache.doris.analysis.ToSqlParams;
@@ -996,6 +996,7 @@ public class StmtExecutor {
         context.getState().setNereids(true);
         LogicalPlanAdapter parsedPlan = (LogicalPlanAdapter) parsedStmt;
         LogicalPlan logicalPlan = parsedPlan.getLogicalPlan();
+        BootstrapPasswordGuard.check(context, logicalPlan);
         checkSqlBlocked(logicalPlan.getClass());
         if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
             if (isForwardToMaster()) {
@@ -1619,6 +1620,10 @@ public class StmtExecutor {
      */
     public void setCancelDelegate(Consumer<Status> cancelDelegate) {
         this.cancelDelegate = cancelDelegate;
+        Status pendingReason = pendingCoordinatorCancelReason.get();
+        if (pendingReason != null && cancelDelegate != null) {
+            cancelDelegate.accept(pendingReason);
+        }
     }
 
     public void clearCancelDelegate() {
@@ -1906,15 +1911,12 @@ public class StmtExecutor {
         }
 
         coordBase.setIsProfileSafeStmt(this.isProfileSafeStmt());
-        OutFileClause outFileClause = null;
-        if (isOutfileQuery) {
-            outFileClause = queryStmt.getOutFileClause();
-            Preconditions.checkState(outFileClause != null, "OUTFILE query must have OutFileClause");
-        }
-
         try {
-            if (outFileClause != null) {
-                deleteExistingOutfileFilesInFe(outFileClause);
+            // Cleanup, writers and the success marker must use the same resource snapshot,
+            // even if ALTER RESOURCE runs after planning.
+            ResultFileSink fileSink = isOutfileQuery ? getResultFileSink() : null;
+            if (fileSink != null) {
+                prepareOutfile(fileSink);
             }
             coordBase.exec();
             profile.getSummaryProfile().setQueryScheduleFinishTime(TimeUtils.getStartTimeMs());
@@ -1976,8 +1978,8 @@ public class StmtExecutor {
                             sender.sendFields(queryStmt.getColLabels(), queryStmt.getFieldInfos(),
                                     getReturnTypes(queryStmt));
                         } else {
-                            if (!Strings.isNullOrEmpty(outFileClause.getSuccessFileName())) {
-                                outfileWriteSuccess(outFileClause);
+                            if (!Strings.isNullOrEmpty(fileSink.getOutFileClause().getSuccessFileName())) {
+                                outfileWriteSuccess(fileSink);
                             }
                             sender.sendFields(OutFileClause.RESULT_COL_NAMES, null, OutFileClause.RESULT_COL_TYPES);
                         }
@@ -2075,16 +2077,15 @@ public class StmtExecutor {
         }
     }
 
-    private void outfileWriteSuccess(OutFileClause outFileClause) throws Exception {
+    private void outfileWriteSuccess(ResultFileSink fileSink) throws Exception {
         // 1. set TResultFileSinkOptions
-        TResultFileSinkOptions sinkOptions = outFileClause.toSinkOptions();
+        TResultFileSinkOptions sinkOptions = fileSink.getSuccessFileOptions();
 
         // 2. set brokerNetAddress
-        StorageType storageType = outFileClause.getBrokerDesc() == null
-                ? StorageBackend.StorageType.LOCAL : outFileClause.getBrokerDesc().getStorageType();
+        StorageType storageType = fileSink.getStorageType();
         if (storageType == StorageType.BROKER) {
             // set the broker address for OUTFILE sink
-            String brokerName = outFileClause.getBrokerDesc().getName();
+            String brokerName = fileSink.getBrokerName();
             FsBroker broker = Env.getCurrentEnv().getBrokerMgr().getAnyBroker(brokerName);
             sinkOptions.setBrokerAddresses(Lists.newArrayList(new TNetworkAddress(broker.host, broker.port)));
         }
@@ -2131,28 +2132,35 @@ public class StmtExecutor {
         }
     }
 
-    private void deleteExistingOutfileFilesInFe(OutFileClause outFileClause) throws UserException {
+    void prepareOutfile(ResultFileSink fileSink) throws UserException {
+        OutFileClause outFileClause = fileSink.getOutFileClause();
+        BrokerDesc execution = outFileClause.getBrokerDesc();
         // Handle directory cleanup once in FE so parallel outfile writers never race on deletion.
         if (!outFileClause.shouldDeleteExistingFiles()) {
             return;
         }
-        Preconditions.checkState(outFileClause.getBrokerDesc() != null,
+        Preconditions.checkState(execution != null,
                 "delete_existing_files requires a remote outfile sink");
-        Preconditions.checkState(outFileClause.getBrokerDesc().storageType() != StorageType.LOCAL,
+        Preconditions.checkState(execution.storageType() != StorageType.LOCAL,
                 "delete_existing_files is not supported for local outfile sinks");
         // Concrete filesystems only accept their native schemes; normalize legacy compatibility
         // schemes (e.g. cos:// with s3.* properties) before crossing the plugin boundary.
-        String filePath = outFileClause.getBrokerDesc().getFileLocation(outFileClause.getFilePath());
+        String filePath = execution.getFileLocation(outFileClause.getFilePath());
         try (org.apache.doris.filesystem.FileSystem fs =
-                FileSystemFactory.getFileSystem(outFileClause.getBrokerDesc())) {
+                FileSystemFactory.getFileSystem(execution)) {
+            // Recheck cancellation before deleting output that the query can no longer replace.
+            Status cancelReason = getPendingCancelReason();
+            if (cancelReason != null) {
+                throw new UserException(cancelReason.getErrorMsg());
+            }
             fs.delete(Location.of(FileSystemUtil.extractParentDirectory(filePath)), true);
         } catch (java.io.IOException e) {
             throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
         }
-        clearDeleteExistingFilesInPlan();
+        fileSink.setDeleteExistingFiles(false);
     }
 
-    private void clearDeleteExistingFilesInPlan() {
+    private ResultFileSink getResultFileSink() {
         ResultFileSink resultFileSink = null;
         for (PlanFragment fragment : planner.getFragments()) {
             if (fragment.getSink() instanceof ResultFileSink) {
@@ -2161,7 +2169,7 @@ public class StmtExecutor {
             }
         }
         Preconditions.checkState(resultFileSink != null, "OUTFILE query must have ResultFileSink");
-        resultFileSink.setDeleteExistingFiles(false);
+        return resultFileSink;
     }
 
     public static void syncLoadForTablets(List<List<Backend>> backendsList, List<Long> allTabletIds) {
@@ -2502,19 +2510,22 @@ public class StmtExecutor {
             }
             return httpStreamParams;
         } catch (QueryStateException e) {
-            LOG.debug("Command({}) process failed.", getStmtForLogging(originStmt.originStmt), e);
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
             context.setState(e.getQueryState());
             throw new NereidsException("Command(" + getStmtForLogging(originStmt.originStmt) + ") process failed",
                     new AnalysisException(e.getMessage(), e));
         } catch (UserException e) {
             // Return message to info client what happened.
-            LOG.debug("Command({}) process failed.", getStmtForLogging(originStmt.originStmt), e);
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
             context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
             throw new NereidsException("Command (" + getStmtForLogging(originStmt.originStmt) + ") process failed",
                     new AnalysisException(e.getMessage(), e));
         } catch (Exception e) {
             // Maybe our bug
-            LOG.debug("Command({}) process failed.", getStmtForLogging(originStmt.originStmt), e);
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
             context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, e.getMessage());
             throw new NereidsException("Command (" + getStmtForLogging(originStmt.originStmt) + ") process failed.",
                     new AnalysisException(e.getMessage(), e));
@@ -2535,12 +2546,12 @@ public class StmtExecutor {
                         LOG.debug("nereids cannot parse statement\n{} ({})",
                                 getStmtForLoggingBeforeParse(), e.getClass().getSimpleName());
                     } else {
-                        ExceptionDiagnosticUtils.log(LOG, Level.DEBUG, "nereids cannot process statement\n{}",
-                                getStmtForLogging(originStmt.originStmt), e);
+                        LOG.debug("nereids cannot process statement\n{} ({})",
+                                getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
                     }
                 }
                 if (e instanceof NereidsException) {
-                    LOG.warn("Analyze failed. {}", context.getQueryIdentifier(), e);
+                    LOG.warn("Analyze failed. {} ({})", context.getQueryIdentifier(), e.getClass().getSimpleName());
                 }
                 throw e;
             } catch (Exception e) {
