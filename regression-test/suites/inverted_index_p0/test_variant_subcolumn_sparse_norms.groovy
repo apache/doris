@@ -244,6 +244,7 @@ suite("test_variant_subcolumn_sparse_norms", "p0,nonConcurrent") {
                     "replication_allocation" = "tag.location.default: 1",
                     "disable_auto_compaction" = "true",
                     "enable_unique_key_merge_on_write" = "true",
+                    "enable_mow_light_delete" = "false",
                     "inverted_index_storage_format" = "V3"
                 )
             """
