@@ -169,19 +169,6 @@ public:
     MutableColumnPtr convert_presence(const DataTypeAggState& target, const IColumn& input,
                                       const UInt8* null_map) const;
 
-    DataTypePtr get_finalized_type() const {
-        auto result = _agg_function->get_return_type();
-        // Only functions with a recoverable empty state can add NULL to a non-nullable
-        // result. COUNT and BITMAP_INTERSECT retain their native empty-set identities.
-        if (_be_exec_version >= AGG_STATE_PRESENCE_VERSION && _result_is_nullable &&
-            (has_presence_flag() || _function_name == "avg" || _function_name == "min" ||
-             _function_name == "max" || _function_name == "any_value" ||
-             _function_name == "group_concat")) {
-            return make_nullable(result);
-        }
-        return result;
-    }
-
     AggregateFunctionPtr get_nested_function() const { return _agg_function; }
 
     int64_t get_uncompressed_serialized_bytes(const IColumn& column,

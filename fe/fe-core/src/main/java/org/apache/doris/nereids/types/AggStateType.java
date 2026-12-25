@@ -20,7 +20,6 @@ package org.apache.doris.nereids.types;
 import org.apache.doris.catalog.BuiltinAggregateFunctions;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
-import org.apache.doris.common.Config;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
@@ -200,16 +199,6 @@ public class AggStateType extends DataType {
 
     public String getFunctionName() {
         return functionName;
-    }
-
-    /** A serialized state can have no inputs even in a nonempty group. */
-    public boolean nullableOnEmpty() {
-        if (hasPresenceFlag) {
-            return returnNullable;
-        }
-        return Config.be_exec_version >= Config.AGG_STATE_PRESENCE_VERSION && returnNullable
-                && ("avg".equals(functionName) || "min".equals(functionName) || "max".equals(functionName)
-                    || "any_value".equals(functionName) || "group_concat".equals(functionName));
     }
 
     @Override

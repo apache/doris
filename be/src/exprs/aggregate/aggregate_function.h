@@ -312,12 +312,8 @@ public:
 
     virtual DataTypePtr get_serialized_type() const { return std::make_shared<DataTypeString>(); }
 
-    // A group containing one serialized empty state still has one row. Only consumers
-    // of AGG_STATE need this distinction when the raw aggregate returns a non-nullable type.
+    // COMBINE and UNION use the nested validity flag for groups with only NULL inputs.
     virtual bool has_agg_state_value(ConstAggregateDataPtr place) const { return true; }
-
-    void insert_agg_state_result(ConstAggregateDataPtr place, IColumn& to,
-                                 bool wrap_nullable) const;
 
     // AGG_STATE persists the historical nullable flag + nested byte stream, independently
     // of the native intermediate column used by query execution.

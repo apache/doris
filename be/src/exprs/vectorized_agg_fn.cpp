@@ -238,7 +238,7 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
             } else if (type_function_name + AGG_MERGE_SUFFIX == _fn.name.function_name) {
                 // As for UNION, let the unary adapter track SQL NULL states only when
                 // the nested function does not already produce a nullable result.
-                const auto type = state_type->get_finalized_type();
+                const auto type = nested->get_return_type();
                 _function = creator_without_type::create_unary_arguments<AggregateStateMerge>(
                         argument_types, _data_type->is_nullable() && !type->is_nullable(), attr,
                         nested, type);

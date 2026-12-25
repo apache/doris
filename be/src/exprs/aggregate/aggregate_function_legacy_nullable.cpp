@@ -16,27 +16,10 @@
 // under the License.
 
 #include "agent/be_exec_version_manager.h"
-#include "core/column/column_nullable.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "exprs/aggregate/aggregate_function.h"
 
 namespace doris {
-
-void IAggregateFunction::insert_agg_state_result(ConstAggregateDataPtr place, IColumn& to,
-                                                 bool wrap_nullable) const {
-    if (!wrap_nullable) {
-        insert_result_into(place, to);
-        return;
-    }
-    // For example, AVG has no result until its serialized count becomes positive.
-    if (!has_agg_state_value(place)) {
-        to.insert_default();
-        return;
-    }
-    auto& nullable = assert_cast<ColumnNullable&>(to);
-    insert_result_into(place, nullable.get_nested_column());
-    nullable.get_null_map_data().push_back(0);
-}
 
 namespace {
 

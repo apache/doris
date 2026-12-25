@@ -78,8 +78,7 @@ public class FinalizeCombinator extends ScalarFunction
 
     @Override
     public boolean nullable() {
-        AggStateType state = (AggStateType) getArgument(0).getDataType();
-        return getArgument(0).nullable() || nested.nullable() || state.nullableOnEmpty();
+        return getArgument(0).nullable() || nested.nullable();
     }
 
     @Override

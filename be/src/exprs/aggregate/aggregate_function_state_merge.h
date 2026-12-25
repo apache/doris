@@ -24,11 +24,7 @@ const static std::string AGG_MERGE_SUFFIX = "_merge";
 
 class AggregateStateMerge : public AggregateStateUnion {
 public:
-    AggregateStateMerge(AggregateFunctionPtr function, DataTypePtr return_type,
-                        const DataTypes& argument_types_)
-            : AggregateStateUnion(std::move(function), std::move(return_type), argument_types_),
-              _wrap_nullable(_return_type->is_nullable() &&
-                             !_function->get_return_type()->is_nullable()) {}
+    using AggregateStateUnion::AggregateStateUnion;
     using AggregateStateUnion::create;
 
     static AggregateFunctionPtr create(AggregateFunctionPtr function,
@@ -49,11 +45,8 @@ public:
     String get_name() const override { return _function->get_name() + AGG_MERGE_SUFFIX; }
 
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
-        _function->insert_agg_state_result(place, to, _wrap_nullable);
+        _function->insert_result_into(place, to);
     }
-
-private:
-    const bool _wrap_nullable;
 };
 
 } // namespace doris

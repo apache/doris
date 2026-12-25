@@ -97,9 +97,7 @@ public class MergeCombinator extends NullableAggregateFunction
 
     @Override
     public boolean nullable() {
-        // The payload can be empty independently of the rows passed to MERGE.
-        return nested.nullable() || inputType.nullableOnEmpty()
-                || (nested instanceof NullableAggregateFunction && super.nullable());
+        return nested.nullable() || (nested instanceof NullableAggregateFunction && super.nullable());
     }
 
     @Override
