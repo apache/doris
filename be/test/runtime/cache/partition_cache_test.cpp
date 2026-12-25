@@ -291,6 +291,55 @@ TEST_F(ResultCacheMemoryTest, TightIndexBudgetStillLeavesRoomForNextInsert) {
     EXPECT_LE(cache.get_cache_size(), cache._max_size);
 }
 
+TEST_F(ResultCacheMemoryTest, TightElasticRefillAvoidsResizeRoundTrips) {
+    // Fill a table to its actual bucket count. Three writes fit in the elasticity band.
+    cache._node_map.reserve(64);
+    const size_t capacity = cache._node_map.bucket_count();
+    value->set_rows(0, std::string(2048, 'x'));
+    value->set_data_size(2048);
+    for (size_t key = 1; key <= capacity; ++key) {
+        set_sql_key(request.mutable_sql_key(), key, 1);
+        update();
+    }
+    ASSERT_EQ(capacity, cache._node_map.size());
+    ASSERT_EQ(capacity, cache._node_map.bucket_count());
+    cache._elasticity_size = 3 * (cache._entry_bytes / capacity);
+    cache._max_size = cache.get_cache_size() - cache._elasticity_size;
+
+    // Sampling only the end of update() misses a grow and shrink in the same write.
+    auto* sp = SyncPoint::get_instance();
+    const bool was_enabled = sp->get_enable();
+    sp->enable_processing();
+    Defer restore {[&] {
+        if (!was_enabled) {
+            sp->disable_processing();
+        }
+    }};
+    size_t after_insert = 0;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "ResultCache::update:after_insert",
+            [&](auto&&) { after_insert = cache._node_map.bucket_count(); }, &guard);
+
+    size_t growths = 0;
+    size_t round_trips = 0;
+    for (size_t key = capacity + 1; key <= capacity + 40; ++key) {
+        const size_t before = cache._node_map.bucket_count();
+        after_insert = 0;
+        set_sql_key(request.mutable_sql_key(), key, 1);
+        update();
+        ASSERT_GE(after_insert, before);
+        if (after_insert > before) {
+            ++growths;
+            round_trips += cache._node_map.bucket_count() < after_insert;
+        }
+        EXPECT_LE(cache.get_cache_size(), cache._max_size + cache._elasticity_size);
+    }
+    EXPECT_EQ(0, round_trips);
+    EXPECT_EQ(1, growths);
+    EXPECT_FALSE(cache._node_map.empty());
+}
+
 TEST_F(ResultCacheMemoryTest, ClearBetweenFetchAndPromotion) {
     update();
     PFetchCacheRequest fetch;
@@ -404,6 +453,32 @@ TEST_F(ResultCacheMemoryTest, ManyTinyResultsRespectConfiguredBudget) {
     EXPECT_GT(cache._node_map.size(), 0);
     EXPECT_LT(cache._node_map.size(), 4096);
     EXPECT_LE(cache.get_cache_size(), 1024 * 1024);
+}
+
+TEST_F(ResultCacheMemoryTest, ChargeTerminatorsOnlyForHeapRows) {
+    // Keep the row count and all index sizes fixed across replacements.
+    value->add_rows("");
+    value->add_rows("");
+    value->add_rows("");
+    update();
+    const size_t inline_bytes = cache.get_cache_size();
+
+    value->set_rows(2, std::string(64, 'x'));
+    value->set_rows(3, std::string(128, '\0'));
+    value->set_data_size(194);
+    update();
+    const auto* stored = cache._node_map.at(UniqueId(1, 1))->_partition_list.front()->get_value();
+    const size_t expected =
+            inline_bytes + stored->rows(2).capacity() + 1 + stored->rows(3).capacity() + 1;
+    EXPECT_EQ(expected, cache.get_cache_size());
+    EXPECT_EQ(expected, cache._mem_tracker->consumption());
+    EXPECT_EQ(expected, metrics->query_cache_memory_total_byte->value());
+
+    value->set_rows(2, "");
+    value->set_rows(3, "");
+    value->set_data_size(2);
+    update();
+    EXPECT_EQ(inline_bytes, cache.get_cache_size());
 }
 
 TEST_F(ResultCacheMemoryTest, SmallAndEmptyResultsUseCapacity) {

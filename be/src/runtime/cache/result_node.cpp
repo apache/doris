@@ -20,6 +20,7 @@
 #include <gen_cpp/types.pb.h>
 #include <glog/logging.h>
 
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <utility>
@@ -47,6 +48,14 @@ void PartitionRowBatch::set_row_batch(const PCacheValue& value) {
     // Even an empty result retains the protobuf and its partition metadata. Size the
     // owned copy once, since a replacement can have different row capacities.
     _memory_size = sizeof(*this) + _cache_value->SpaceUsedLong();
+    // Protobuf counts a heap string's capacity but omits its trailing NUL.
+    // An inline string already owns that byte inside the string object.
+    for (const auto& row : _cache_value->rows()) {
+        const auto object = reinterpret_cast<uintptr_t>(&row);
+        const auto data = reinterpret_cast<uintptr_t>(row.data());
+        const bool inline_buffer = data >= object && data < object + sizeof(row);
+        _memory_size += !inline_buffer;
+    }
     _cache_stat.update();
     LOG(INFO) << "finish set row batch, row num:" << _cache_value->rows_size()
               << ", data size:" << _cache_value->data_size();

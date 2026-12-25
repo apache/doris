@@ -19,7 +19,6 @@
 #include <gen_cpp/internal_service.pb.h>
 #include <glog/logging.h>
 
-#include <algorithm>
 #include <iostream>
 #include <list>
 #include <utility>
@@ -144,6 +143,7 @@ void ResultCache::update(const PUpdateCacheRequest* request, PCacheResponse* res
         }
         _node_list.push_back(node);
         _node_map.emplace(sql_key, node);
+        TEST_SYNC_POINT("ResultCache::update:after_insert");
     } else if (update_first) {
         _node_list.move_tail(node);
     }
@@ -278,14 +278,13 @@ void ResultCache::prune() {
               << ", max_size : " << _max_size << ", elasticity_size : " << _elasticity_size;
     ResultNode* result_node = _node_list.get_head();
     while (get_cache_size() > _max_size) {
-        // Erasing keys leaves the bucket array allocated. Reclaim it once the entries fit.
+        // Growth roughly halves the load. Wait until it falls below 40% before
+        // shrinking, or a short elastic refill can undo a growth in the same update.
         const size_t keys = _node_map.size();
-        if (_entry_bytes <= _max_size && _node_map.bucket_count() > 2 * keys) {
-            // A full table would grow again on the next insert. Leave room for 25% more
-            // keys when possible and at least one insert even on a tight budget.
-            const size_t budget = (_max_size - _entry_bytes) / sizeof(void*);
-            _node_map.rehash(std::clamp(budget, keys + 1, keys + (keys + 3) / 4));
-            // The library can round up the bucket count. Evict again if it doesn't fit.
+        if (_entry_bytes <= _max_size && 5 * keys < 2 * _node_map.bucket_count()) {
+            // Aim for at most 80% load. Keep the spare slots even on a tight budget
+            // and evict more entries if the actual bucket array still doesn't fit.
+            _node_map.rehash((5 * keys + 3) / 4);
             if (get_cache_size() <= _max_size) {
                 break;
             }
