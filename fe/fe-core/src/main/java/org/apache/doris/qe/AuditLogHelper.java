@@ -355,6 +355,13 @@ public class AuditLogHelper {
                             statistics == null ? 0 : statistics.getScanBytesFromLocalStorage())
                     .setScanBytesFromRemoteStorage(
                             statistics == null ? 0 : statistics.getScanBytesFromRemoteStorage());
+        } else if (!ctx.getState().isInternal() && elapseMs > Config.sql_digest_generation_threshold_ms
+                && parsedStmt instanceof LogicalPlanAdapter) {
+            LogicalPlan plan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+            if (plan instanceof InsertIntoTableCommand && isInsertSuccessful(ctx)) {
+                ((InsertIntoTableCommand) plan).getSelectDigest()
+                        .ifPresent(digest -> auditEventBuilder.setSqlDigest(DigestUtils.md5Hex(digest)));
+            }
         }
 
         boolean isSyntaxErr = ctx.getState().getStateType() == MysqlStateType.ERR
@@ -404,6 +411,20 @@ public class AuditLogHelper {
         if (LOG.isDebugEnabled()) {
             LOG.debug("submit audit event: {}", event.queryId);
         }
+    }
+
+    private static boolean isInsertSuccessful(ConnectContext ctx) {
+        MysqlStateType state = ctx.getState().getStateType();
+        if (state != MysqlStateType.OK && state != MysqlStateType.EOF) {
+            return false;
+        }
+        // The local state can still be OK when the master rejected a forwarded INSERT.
+        StmtExecutor executor = ctx.getExecutor();
+        if (executor != null && executor.hasForwardedToMaster()) {
+            String status = executor.getProxyStatus();
+            return MysqlStateType.OK.name().equals(status) || MysqlStateType.EOF.name().equals(status);
+        }
+        return true;
     }
 
     private static long getQueueTimeMs(ConnectContext ctx) {
