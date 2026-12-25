@@ -245,8 +245,14 @@ public:
     void release_resources();
 
 private:
+    // Rows of a way to sample at least. The first block can be as small as 32 rows, which is too
+    // few to size the batches of the tablet's next compaction.
+    static constexpr size_t MIN_SAMPLE_ROWS = 992;
+
     // Load next block into _block
     Status _load_next_block();
+    // Add _block to the sample until the sample has enough rows of this way.
+    void _sample_block();
     void _mark_active();
     void _mark_inactive();
 
@@ -261,6 +267,9 @@ private:
     bool _inited = false;
     mutable bool _is_same = false;
     int32_t _index_in_block = -1;
+    size_t _block_row_max = 0;
+    CompactionSampleInfo* _sample_info = nullptr;
+    size_t _sampled_rows = 0;
     int64_t _num_key_columns;
     const bool _use_insert_order_when_same = false;
     const std::vector<uint32_t> _key_group_cluster_key_idxes;

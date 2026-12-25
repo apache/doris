@@ -55,6 +55,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
+#include "storage/compaction/merge_way_block_recorder.h"
 #include "storage/delete/delete_handler.h"
 #include "storage/iterator/vertical_merge_iterator.h"
 #include "storage/merger.h"
@@ -1999,6 +2000,7 @@ TEST_F(VerticalCompactionTest, WideRowsShareCompactionMemoryLimit) {
             create_rowset_writer_context(tablet_schema, NONOVERLAPPING, UINT32_MAX, {0, kWays - 1});
     auto output_res = RowsetFactory::create_rowset_writer(*engine_ref, output_context, true);
     ASSERT_TRUE(output_res.has_value()) << output_res.error();
+    MergeWayBlockRecorder blocks;
     Merger::Statistics stats;
     auto st = Merger::vertical_merge_rowsets(tablet, ReaderType::READER_BASE_COMPACTION,
                                              *tablet_schema, input_rs_readers,
@@ -2006,11 +2008,9 @@ TEST_F(VerticalCompactionTest, WideRowsShareCompactionMemoryLimit) {
     ASSERT_TRUE(st.ok()) << st;
     EXPECT_EQ(stats.output_rows, kWays * kRowsPerWay);
 
-    // The value group's sample adds up the first block of every way.
-    const auto& samples = tablet->get_sample_infos(ReaderType::READER_BASE_COMPACTION);
-    ASSERT_EQ(samples.size(), 2);
-    EXPECT_GT(samples[1].rows, 0);
-    EXPECT_LE(samples[1].rows * kPayloadBytes, kMemoryLimit);
+    ASSERT_EQ(blocks.group(), "payload");
+    EXPECT_GT(blocks.max_rows(), 0);
+    EXPECT_LE(kWays * blocks.max_rows() * kPayloadBytes, kMemoryLimit);
 }
 
 // Test that raw_data_bytes in segment footer accurately reflects the original data size

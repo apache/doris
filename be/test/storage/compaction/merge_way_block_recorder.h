@@ -1,0 +1,69 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#pragma once
+
+#include <algorithm>
+#include <any>
+#include <string>
+#include <vector>
+
+#include "core/block/block.h"
+#include "cpp/sync_point.h"
+
+namespace doris {
+
+// Records the largest block that a merge way loads during vertical compaction. Column groups are
+// compacted one after another, and only the numbers of the last group are kept.
+class MergeWayBlockRecorder {
+public:
+    MergeWayBlockRecorder() {
+        auto* sync_point = SyncPoint::get_instance();
+        sync_point->set_call_back(
+                "VerticalMergeIteratorContext::_load_next_block",
+                [this](std::vector<std::any>&& args) { _record(*try_any_cast<Block*>(args[0])); },
+                &_guard);
+        sync_point->enable_processing();
+    }
+    ~MergeWayBlockRecorder() { SyncPoint::get_instance()->disable_processing(); }
+
+    MergeWayBlockRecorder(const MergeWayBlockRecorder&) = delete;
+    MergeWayBlockRecorder& operator=(const MergeWayBlockRecorder&) = delete;
+
+    // The first column of the recorded group.
+    const std::string& group() const { return _group; }
+    size_t max_rows() const { return _max_rows; }
+    size_t max_bytes() const { return _max_bytes; }
+
+private:
+    void _record(const Block& block) {
+        if (block.get_by_position(0).name != _group) {
+            _group = block.get_by_position(0).name;
+            _max_rows = 0;
+            _max_bytes = 0;
+        }
+        _max_rows = std::max(_max_rows, block.rows());
+        _max_bytes = std::max(_max_bytes, block.bytes());
+    }
+
+    SyncPoint::CallbackGuard _guard;
+    std::string _group;
+    size_t _max_rows = 0;
+    size_t _max_bytes = 0;
+};
+
+} // namespace doris

@@ -37,6 +37,7 @@
 #include "core/data_type/data_type.h"
 #include "core/string_ref.h"
 #include "core/types.h"
+#include "cpp/sync_point.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
@@ -365,9 +366,11 @@ void VerticalMergeIteratorContext::_mark_inactive() {
 Status VerticalMergeIteratorContext::block_reset(const std::shared_ptr<Block>& block) {
     if (!block->columns()) {
         const ReadSchema& schema = _iter->schema();
-        // The iterator reserves the rows it reads. Reserving more here would inflate the bytes per
-        // row that init() samples from a small first block.
         *block = schema.create_read_block();
+        auto columns_guard = block->mutate_columns_scoped();
+        for (auto& column : columns_guard.mutable_columns()) {
+            column->reserve(_block_row_max);
+        }
     } else {
         block->clear_column_data();
     }
@@ -449,11 +452,9 @@ Status VerticalMergeIteratorContext::init(const StorageReadOptions& opts,
     if (LIKELY(_inited)) {
         return Status::OK();
     }
+    _block_row_max = opts.block_row_max;
+    _sample_info = sample_info;
     RETURN_IF_ERROR(_load_next_block());
-    if (sample_info != nullptr) {
-        sample_info->bytes += bytes();
-        sample_info->rows += rows();
-    }
     if (valid()) {
         _mark_active();
         RETURN_IF_ERROR(advance());
@@ -511,6 +512,16 @@ Status VerticalMergeIteratorContext::advance_by(size_t n) {
     return Status::OK();
 }
 
+void VerticalMergeIteratorContext::_sample_block() {
+    if (_sample_info == nullptr || _sampled_rows >= MIN_SAMPLE_ROWS) {
+        return;
+    }
+    // A later block can reuse the larger memory of an earlier one, so count only what it uses.
+    _sample_info->bytes += _sampled_rows == 0 ? bytes() : _block->bytes();
+    _sample_info->rows += rows();
+    _sampled_rows += rows();
+}
+
 Status VerticalMergeIteratorContext::_load_next_block() {
     do {
         if (_block != nullptr) {
@@ -551,6 +562,8 @@ Status VerticalMergeIteratorContext::_load_next_block() {
     } while (_block->rows() == 0);
     _index_in_block = -1;
     _valid = true;
+    _sample_block();
+    TEST_SYNC_POINT_CALLBACK("VerticalMergeIteratorContext::_load_next_block", _block.get());
     return Status::OK();
 }
 
