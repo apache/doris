@@ -60,7 +60,6 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 
 import java.math.BigDecimal;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -68,7 +67,6 @@ import java.util.TimeZone;
 
 
 public class TrinoConnectorPredicateConverter {
-    private static final String EPOCH_DATE = "1970-01-01";
     private static final String GMT = "GMT";
     private final Map<String, ColumnHandle> trinoConnectorColumnHandleMap;
 
@@ -101,8 +99,8 @@ public class TrinoConnectorPredicateConverter {
 
     // Only independent equalities can be used to recover Hive partition pruning after fallback.
     // getConjuncts splits AND only. Never extract an arm of OR or remove a cast.
-    Map<String, TupleDomain<ColumnHandle>> partitionCandidates(List<Expr> conjuncts) {
-        Map<String, TupleDomain<ColumnHandle>> candidates = new HashMap<>();
+    TupleDomain<ColumnHandle> hivePartitionDomain(List<Expr> conjuncts, List<?> partitionColumns, boolean glue) {
+        TupleDomain<ColumnHandle> partitions = TupleDomain.all();
         for (Expr conjunct : conjuncts) {
             for (Expr term : conjunct.getConjuncts()) {
                 if (!(term instanceof BinaryPredicate) || term.getOpcode() != TExprOpcode.EQ
@@ -110,19 +108,28 @@ public class TrinoConnectorPredicateConverter {
                     continue;
                 }
                 String name = ((SlotRef) term.getChild(0)).getColumnName();
+                if (!partitionColumns.contains(trinoConnectorColumnHandleMap.get(name))) {
+                    continue;
+                }
                 Type type = trinoConnectorColumnMetadataMap.get(name).getType();
-                if (!isExactPartitionLiteral(type, (LiteralExpr) term.getChild(1))) {
+                LiteralExpr literal = (LiteralExpr) term.getChild(1);
+                if (!isExactPartitionLiteral(type, literal)) {
+                    continue;
+                }
+                // Trino 435 GlueExpressionUtil puts raw names and quoted values into a Glue expression.
+                if (glue && (!name.matches("[a-zA-Z_][a-zA-Z_0-9]*") || (literal instanceof StringLiteral
+                        && (literal.getStringValue().contains("'") || literal.getStringValue().contains("\\"))))) {
                     continue;
                 }
                 try {
-                    candidates.merge(name, binaryPredicateConverter((BinaryPredicate) term), TupleDomain::intersect);
+                    partitions = partitions.intersect(binaryPredicateConverter((BinaryPredicate) term));
                 } catch (AnalysisException e) {
                     // An inexact decimal must stay local even if another partition key is usable.
                     continue;
                 }
             }
         }
-        return candidates;
+        return partitions;
     }
 
     private static boolean isExactPartitionLiteral(Type type, LiteralExpr literal) {
@@ -323,7 +330,8 @@ public class TrinoConnectorPredicateConverter {
                 }
                 return Slices.utf8Slice(literalExpr.getStringValue());
             case "DateType":
-                return ((DateLiteral) literalExpr).daynr() - new DateLiteral(EPOCH_DATE).daynr();
+                // Match TrinoConnectorColumnValue.getDate(). Doris daynr differs in January and February of year 0.
+                return ((DateLiteral) literalExpr).getTimeFormatter().toLocalDate().toEpochDay();
             case "ShortTimestampType": {
                 DateLiteral dateLiteral = (DateLiteral) literalExpr;
                 // unixTimestamp already includes milliseconds; only add the sub-millisecond remainder.
