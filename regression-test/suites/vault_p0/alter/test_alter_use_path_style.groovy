@@ -131,7 +131,8 @@ suite("test_alter_use_path_style", "nonConcurrent") {
             test {
                 sql """INSERT INTO ${s3VaultName} VALUES (${key++}, 2)"""
                 check { rows, error, startTime, endTime ->
-                    if (error != null && !error.message?.contains("failed to put object")) {
+                    // Check the BE permission-denied prefix before the potentially truncated SDK details.
+                    if (error != null && !error.message?.contains("[E-256]failed to put object")) {
                         throw error
                     }
                     rejected = error != null
