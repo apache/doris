@@ -1872,6 +1872,8 @@ message StartTabletJobRequest {
     optional string cloud_unique_id = 1; // For auth
     optional TabletJobInfoPB job = 2;
     optional string request_ip = 3;
+    // Compute group of the BE requesting compaction, supplied by the FE heartbeat.
+    optional string requester_cluster_id = 4;
 }
 
 message StartTabletJobResponse {

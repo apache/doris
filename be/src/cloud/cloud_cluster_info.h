@@ -44,14 +44,14 @@ public:
     bool is_in_standby() const { return _is_in_standby; }
     void set_is_in_standby(bool flag) { _is_in_standby = flag; }
 
-    // Get this BE's cluster ID
-    std::string my_cluster_id() const {
+    // The FE heartbeat supplies this BE's compute group, which can change while it is running.
+    std::string cloud_compute_group_id() const {
         std::shared_lock lock(_mutex);
-        return _my_cluster_id;
+        return _cloud_compute_group_id;
     }
-    void set_my_cluster_id(const std::string& id) {
+    void set_cloud_compute_group_id(const std::string& id) {
         std::unique_lock lock(_mutex);
-        _my_cluster_id = id;
+        _cloud_compute_group_id = id;
     }
 
     // Get cached cluster status, returns false if not found
@@ -97,18 +97,15 @@ public:
     // Whether the tablet owner cached by the last sync_rowsets is too old to steer compaction
     // scheduling. Such a tablet is synced again before it is skipped.
     static bool owner_cache_expired(const CloudTablet* tablet);
-    const std::string& cloud_compute_group_id() const { return _cloud_compute_group_id; }
-    void set_cloud_compute_group_id(const std::string& id) { _cloud_compute_group_id = id; }
 
 private:
     void _bg_worker_func();
     void _refresh_cluster_status();
 
     bool _is_in_standby = false;
-    std::string _cloud_compute_group_id;
 
     mutable std::shared_mutex _mutex;
-    std::string _my_cluster_id;
+    std::string _cloud_compute_group_id;
     std::unordered_map<std::string, ClusterStatusCache> _cluster_status_cache;
 
     // Background worker

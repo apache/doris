@@ -1503,7 +1503,7 @@ TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
     constexpr int64_t index_id = 102;
     constexpr int64_t partition_id = 103;
     constexpr int64_t tablet_id = 104;
-    constexpr int num_tablets = 11;
+    constexpr int num_tablets = 12;
     for (int i = 0; i < num_tablets; ++i) {
         create_tablet(meta_service.get(), table_id, index_id, partition_id, tablet_id + i, false);
     }
@@ -1540,13 +1540,13 @@ TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
                 owner->set_cluster_status_mtime(owner_status_mtime_s);
             }
             owner->set_mtime(owner_mtime_s);
-            owner->add_nodes()->set_cloud_unique_id("owner-a-node");
+            owner->add_nodes()->set_cloud_unique_id("shared-node");
         }
         auto* other = instance.add_clusters();
         other->set_cluster_id("owner-b");
         other->set_type(ClusterPB::COMPUTE);
         other->set_cluster_status(ClusterStatus::NORMAL);
-        other->add_nodes()->set_cloud_unique_id("owner-b-node");
+        other->add_nodes()->set_cloud_unique_id("shared-node");
         std::unique_ptr<Transaction> instance_txn;
         ASSERT_EQ(meta_service->txn_kv()->create_txn(&instance_txn), TxnErrorCode::TXN_OK);
         instance_txn->put(instance_key({test_instance_id}), instance.SerializeAsString());
@@ -1554,13 +1554,16 @@ TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
     };
 
     int tablet_offset = 0;
-    auto start = [&](std::string_view cloud_unique_id,
+    auto start = [&](std::string_view requester_cluster_id,
                      TabletCompactionJobPB::CompactionType type = TabletCompactionJobPB::CUMULATIVE,
                      bool skip_owner_check = false) {
         EXPECT_LT(tablet_offset, num_tablets);
         const int64_t target_tablet_id = tablet_id + tablet_offset++;
         StartTabletJobRequest req;
-        req.set_cloud_unique_id(std::string(cloud_unique_id));
+        req.set_cloud_unique_id("shared-node");
+        if (!requester_cluster_id.empty()) {
+            req.set_requester_cluster_id(std::string(requester_cluster_id));
+        }
         req.mutable_job()->mutable_idx()->set_tablet_id(target_tablet_id);
         auto* compaction = req.mutable_job()->add_compaction();
         compaction->set_id(fmt::format("job-{}", target_tablet_id));
@@ -1590,40 +1593,41 @@ TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
         return res.status().code();
     };
 
-    // The owner is NORMAL: only the owner may compact.
+    // Both groups share a cloud unique ID. Only the healthy owner may compact.
     ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::NORMAL, now_s, now_s));
-    EXPECT_EQ(start("owner-a-node"), MetaServiceCode::OK);
-    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::STALE_TABLET_CACHE);
-    // A requester that belongs to no compute cluster is not the owner either.
-    EXPECT_EQ(start("unknown-node"), MetaServiceCode::STALE_TABLET_CACHE);
+    EXPECT_EQ(start("owner-a"), MetaServiceCode::OK);
+    EXPECT_EQ(start("owner-b"), MetaServiceCode::STALE_TABLET_CACHE);
+    // Neither a missing group nor an unknown group identifies the owner.
+    EXPECT_EQ(start(""), MetaServiceCode::STALE_TABLET_CACHE);
+    EXPECT_EQ(start("unknown-group"), MetaServiceCode::STALE_TABLET_CACHE);
     // Near the version-count limit, and for index change, the BE skips the owner check.
-    EXPECT_EQ(start("owner-b-node", TabletCompactionJobPB::CUMULATIVE, true), MetaServiceCode::OK);
+    EXPECT_EQ(start("owner-b", TabletCompactionJobPB::CUMULATIVE, true), MetaServiceCode::OK);
     // STOP_TOKEN is a schema-change lock marker, not a compaction.
-    EXPECT_EQ(start("owner-b-node", TabletCompactionJobPB::STOP_TOKEN), MetaServiceCode::OK);
+    EXPECT_EQ(start("owner-b", TabletCompactionJobPB::STOP_TOKEN), MetaServiceCode::OK);
 
     // A suspended owner keeps its tablets until the takeover timeout has passed since its status
     // changed, measured by cluster_status_mtime rather than by mtime.
     ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::SUSPENDED, now_s, expired_s));
-    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::STALE_TABLET_CACHE);
+    EXPECT_EQ(start("owner-b"), MetaServiceCode::STALE_TABLET_CACHE);
     ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::SUSPENDED, expired_s, now_s));
-    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::OK);
+    EXPECT_EQ(start("owner-b"), MetaServiceCode::OK);
     // A cluster that never had its status change recorded falls back to mtime.
     ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::MANUAL_SHUTDOWN, -1, expired_s));
-    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::OK);
+    EXPECT_EQ(start("owner-b"), MetaServiceCode::OK);
 
     // A dropped owner is taken over at once.
     ASSERT_NO_FATAL_FAILURE(put_instance(false, ClusterStatus::NORMAL, now_s, now_s));
-    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::OK);
+    EXPECT_EQ(start("owner-b"), MetaServiceCode::OK);
 
     // With read-write separation disabled on meta-service, anyone may compact.
     ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::NORMAL, now_s, now_s));
     config::enable_compaction_rw_separation = false;
-    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::OK);
+    EXPECT_EQ(start("owner-b"), MetaServiceCode::OK);
     config::enable_compaction_rw_separation = true;
 
     // A tablet without an owner may be compacted by anyone.
     ASSERT_EQ(tablet_offset, num_tablets - 1);
-    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::OK);
+    EXPECT_EQ(start("owner-b"), MetaServiceCode::OK);
 }
 
 // GoogleTest assertions inflate this linear test's complexity metric.
@@ -1666,6 +1670,7 @@ TEST(MetaServiceJobVersionedReadTest, // NOLINT(readability-function-cognitive-c
 
     StartTabletJobRequest req;
     req.set_cloud_unique_id("canonical-owner-node");
+    req.set_requester_cluster_id("canonical-owner");
     req.mutable_job()->mutable_idx()->set_tablet_id(tablet_id);
     auto* compaction = req.mutable_job()->add_compaction();
     compaction->set_id("canonical-owner-job");

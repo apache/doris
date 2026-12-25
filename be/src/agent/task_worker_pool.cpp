@@ -2650,11 +2650,12 @@ void make_cloud_committed_rs_visible_callback(CloudStorageEngine& engine,
         // tablet for compaction. Mark it locally, so that this BE need not wait for a sync to
         // compact the tablet.
         if (has_data_change && config::enable_compaction_rw_separation) {
-            const std::string my_cluster_id =
+            const std::string compute_group_id =
                     static_cast<CloudClusterInfo*>(ExecEnv::GetInstance()->cluster_info())
-                            ->my_cluster_id();
-            if (!my_cluster_id.empty()) {
-                cloud_tablet->set_last_active_cluster_info(my_cluster_id, version_update_time_ms);
+                            ->cloud_compute_group_id();
+            if (!compute_group_id.empty()) {
+                cloud_tablet->set_last_active_cluster_info(compute_group_id,
+                                                           version_update_time_ms);
             }
         }
     }

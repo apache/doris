@@ -44,6 +44,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "cloud/cloud_cluster_info.h"
 #include "cloud/cloud_ms_backpressure_handler.h"
 #include "cloud/cloud_ms_rpc_rate_limiters.h"
 #include "cloud/cloud_storage_engine.h"
@@ -1597,6 +1598,14 @@ Status CloudMetaMgr::do_commit_rowset(RowsetMeta& rs_meta, const std::string& jo
 
     RowsetMetaPB rs_meta_pb = rs_meta.get_rowset_pb();
     doris_rowset_meta_to_cloud(req.mutable_rowset_meta(), std::move(rs_meta_pb));
+    if (job_id.empty()) {
+        auto group_id = static_cast<CloudClusterInfo*>(ExecEnv::GetInstance()->cluster_info())
+                                ->cloud_compute_group_id();
+        if (!group_id.empty()) {
+            req.mutable_rowset_meta()->set_load_writer_cluster_id(std::move(group_id));
+        }
+    }
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("CloudMetaMgr::commit_rowset.before_rpc", Status::OK(), &req);
     Status st =
             retry_rpc(MetaServiceRPC::COMMIT_ROWSET, req, &resp, &MetaService_Stub::commit_rowset,
                       {
@@ -1944,6 +1953,15 @@ Status CloudMetaMgr::prepare_tablet_job(const TabletJobInfoPB& job, StartTabletJ
     StartTabletJobRequest req;
     req.mutable_job()->CopyFrom(job);
     req.set_cloud_unique_id(config::cloud_unique_id);
+    if (job.compaction_size() > 0) {
+        auto group_id = static_cast<CloudClusterInfo*>(ExecEnv::GetInstance()->cluster_info())
+                                ->cloud_compute_group_id();
+        if (!group_id.empty()) {
+            req.set_requester_cluster_id(std::move(group_id));
+        }
+    }
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("CloudMetaMgr::prepare_tablet_job.before_rpc", Status::OK(),
+                                      &req);
     return retry_rpc(MetaServiceRPC::START_TABLET_JOB, req, res,
                      &MetaService_Stub::start_tablet_job,
                      {
@@ -2752,8 +2770,7 @@ int64_t CloudMetaMgr::cluster_status_mtime_ms(const ClusterPB& cluster) {
 }
 
 Status CloudMetaMgr::get_cluster_status(
-        std::unordered_map<std::string, std::pair<int32_t, int64_t>>* result,
-        std::string* my_cluster_id) {
+        std::unordered_map<std::string, std::pair<int32_t, int64_t>>* result) {
     GetClusterStatusRequest req;
     GetClusterStatusResponse resp;
     req.add_cloud_unique_ids(config::cloud_unique_id);
@@ -2771,10 +2788,6 @@ Status CloudMetaMgr::get_cluster_status(
             (*result)[cluster.cluster_id()] = {static_cast<int32_t>(cluster.cluster_status()),
                                                cluster_status_mtime_ms(cluster)};
         }
-    }
-
-    if (my_cluster_id && resp.has_requester_cluster_id()) {
-        *my_cluster_id = resp.requester_cluster_id();
     }
 
     return Status::OK();

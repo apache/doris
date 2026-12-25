@@ -34,6 +34,7 @@
 #include "cloud/cloud_cluster_info.h"
 #include "cloud/cloud_cumulative_compaction.h"
 #include "cloud/cloud_index_change_compaction.h"
+#include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_rowset_builder.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
@@ -800,6 +801,51 @@ TEST_F(CloudCompactionTest, RowTtlCompactionFetchesCurrentPolicy) {
     EXPECT_FALSE(compaction.build_basic_info().ok());
 }
 
+TEST_F(CloudCompactionTest, load_and_compaction_use_heartbeat_compute_group) {
+    auto* sp = SyncPoint::get_instance();
+    Defer cleanup([&] {
+        sp->disable_processing();
+        sp->clear_all_call_backs();
+    });
+    cloud::CreateRowsetRequest load;
+    cloud::StartTabletJobRequest start;
+    sp->set_call_back("CloudMetaMgr::commit_rowset.before_rpc", [&](auto&& args) {
+        load.CopyFrom(*try_any_cast<cloud::CreateRowsetRequest*>(args[0]));
+        *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+    });
+    sp->set_call_back("CloudMetaMgr::prepare_tablet_job.before_rpc", [&](auto&& args) {
+        start.CopyFrom(*try_any_cast<cloud::StartTabletJobRequest*>(args[0]));
+        *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+    });
+    sp->enable_processing();
+
+    auto rowset = std::make_shared<RowsetMeta>();
+    init_rs_meta(rowset, 2, 2);
+    cloud::TabletJobInfoPB job;
+    job.add_compaction()->set_type(cloud::TabletCompactionJobPB::CUMULATIVE);
+    cloud::StartTabletJobResponse res;
+    auto& mgr = _engine.meta_mgr();
+    // The cloud unique ID stays the same when a heartbeat moves the BE to another group.
+    for (const auto* group : {"cluster_a", "cluster_b"}) {
+        _cluster_info->set_cloud_compute_group_id(group);
+        ASSERT_TRUE(mgr.commit_rowset(*rowset, "", 1).ok());
+        ASSERT_TRUE(mgr.prepare_tablet_job(job, &res).ok());
+        EXPECT_EQ(load.rowset_meta().load_writer_cluster_id(), group);
+        EXPECT_EQ(start.requester_cluster_id(), group);
+        EXPECT_EQ(load.cloud_unique_id(), config::cloud_unique_id);
+        EXPECT_EQ(start.cloud_unique_id(), config::cloud_unique_id);
+    }
+
+    // Compaction output must never claim load ownership.
+    ASSERT_TRUE(mgr.commit_rowset(*rowset, "compaction", 1).ok());
+    EXPECT_FALSE(load.rowset_meta().has_load_writer_cluster_id());
+    _cluster_info->set_cloud_compute_group_id("");
+    ASSERT_TRUE(mgr.commit_rowset(*rowset, "", 1).ok());
+    ASSERT_TRUE(mgr.prepare_tablet_job(job, &res).ok());
+    EXPECT_FALSE(load.rowset_meta().has_load_writer_cluster_id());
+    EXPECT_FALSE(start.has_requester_cluster_id());
+}
+
 // Meta-service checks the owner of a regular compaction, unless the tablet is near the
 // version-count limit.
 DORIS_TEST_CONFIG(CloudCompactionTest, cumulative_start_sets_skip_owner_check) {
@@ -833,7 +879,7 @@ TEST_F(CloudCompactionTest, cumulative_start_sets_skip_owner_check) {
     });
     sync_point->enable_processing();
 
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
     EXPECT_TRUE(compaction->request_global_lock().ok());
 
     int64_t cur = tablet->fetch_add_approximate_num_rowsets(0);
@@ -848,7 +894,7 @@ DORIS_TEST_CONFIG(CloudCompactionTest, index_change_start_skips_owner_check) {
 }
 
 TEST_F(CloudCompactionTest, index_change_start_skips_owner_check) {
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
 
     auto tablet = create_cloud_tablet_with_rowsets(
             _engine, create_cloud_compaction_test_tablet_meta(10010), 2, {2});

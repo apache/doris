@@ -157,10 +157,9 @@ static void remove_delete_bitmap_update_lock(std::unique_ptr<Transaction>& txn,
 // cluster may take over when the owner has been dropped, or when the owner has not been NORMAL for
 // longer than the takeover timeout.
 static void check_compaction_owner(MetaServiceCode& code, std::string& msg, Transaction* txn,
-                                   const std::string& instance_id,
-                                   const std::string& cloud_unique_id, int64_t tablet_id,
-                                   const std::string& owner) {
-    if (owner.empty()) {
+                                   const std::string& instance_id, const std::string& requester,
+                                   int64_t tablet_id, const std::string& owner) {
+    if (owner.empty() || requester == owner) {
         return;
     }
     // The owner only steers which cluster compacts the tablet, so a snapshot read is enough and
@@ -181,20 +180,10 @@ static void check_compaction_owner(MetaServiceCode& code, std::string& msg, Tran
         return;
     }
 
-    std::string requester;
-    const ClusterPB* owner_cluster = nullptr;
-    for (const auto& cluster : instance.clusters()) {
-        if (cluster.cluster_id() == owner) {
-            owner_cluster = &cluster;
-        }
-        if (cluster.type() == ClusterPB::COMPUTE && requester.empty() &&
-            std::ranges::any_of(cluster.nodes(), [&](const auto& node) {
-                return node.cloud_unique_id() == cloud_unique_id;
-            })) {
-            requester = cluster.cluster_id();
-        }
-    }
-    if (requester == owner || owner_cluster == nullptr) {
+    const auto& clusters = instance.clusters();
+    auto owner_cluster = std::ranges::find_if(
+            clusters, [&](const auto& cluster) { return cluster.cluster_id() == owner; });
+    if (owner_cluster == clusters.end()) {
         return;
     }
     const int64_t status_mtime_s = owner_cluster->has_cluster_status_mtime()
@@ -296,7 +285,7 @@ void start_compaction_job(MetaServiceCode& code, std::string& msg, std::stringst
             }
             copy_last_active_cluster_info(load_stats, stats);
         }
-        check_compaction_owner(code, msg, txn.get(), instance_id, request->cloud_unique_id(),
+        check_compaction_owner(code, msg, txn.get(), instance_id, request->requester_cluster_id(),
                                tablet_id, stats.last_active_cluster_id());
         if (code != MetaServiceCode::OK) {
             return;

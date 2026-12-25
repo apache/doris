@@ -56,15 +56,15 @@ protected:
     std::shared_ptr<CloudTablet> _tablet;
 };
 
-// Test my_cluster_id get/set
-TEST_F(CloudClusterInfoTest, MyClusterId) {
-    EXPECT_EQ(_cluster_info->my_cluster_id(), "");
+// Test cloud_compute_group_id get/set
+TEST_F(CloudClusterInfoTest, CloudComputeGroupId) {
+    EXPECT_EQ(_cluster_info->cloud_compute_group_id(), "");
 
-    _cluster_info->set_my_cluster_id("cluster_a");
-    EXPECT_EQ(_cluster_info->my_cluster_id(), "cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
+    EXPECT_EQ(_cluster_info->cloud_compute_group_id(), "cluster_a");
 
-    _cluster_info->set_my_cluster_id("cluster_b");
-    EXPECT_EQ(_cluster_info->my_cluster_id(), "cluster_b");
+    _cluster_info->set_cloud_compute_group_id("cluster_b");
+    EXPECT_EQ(_cluster_info->cloud_compute_group_id(), "cluster_b");
 }
 
 // Test cluster status cache get/set/clear
@@ -105,7 +105,7 @@ TEST_F(CloudClusterInfoTest, IsInStandby) {
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionDisabled) {
     test::set_config(config::enable_compaction_rw_separation, false);
 
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
 
     EXPECT_FALSE(_cluster_info->should_skip_compaction(_tablet.get()));
@@ -115,7 +115,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionDisabled) {
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionNoActiveCluster) {
     test::set_config(config::enable_compaction_rw_separation, true);
 
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
     // tablet has no last_active_cluster set (empty)
 
     EXPECT_FALSE(_cluster_info->should_skip_compaction(_tablet.get()));
@@ -125,7 +125,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionNoActiveCluster) {
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionSameCluster) {
     test::set_config(config::enable_compaction_rw_separation, true);
 
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_a", UnixMillis());
 
     EXPECT_FALSE(_cluster_info->should_skip_compaction(_tablet.get()));
@@ -135,7 +135,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionSameCluster) {
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionClusterDeleted) {
     test::set_config(config::enable_compaction_rw_separation, true);
 
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_deleted", UnixMillis());
     // cluster_deleted is not in cache
 
@@ -146,11 +146,15 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionClusterDeleted) {
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionActiveClusterNormal) {
     test::set_config(config::enable_compaction_rw_separation, true);
 
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
     _cluster_info->set_cluster_status("cluster_b", cloud::ClusterStatus::NORMAL, UnixMillis());
 
     EXPECT_TRUE(_cluster_info->should_skip_compaction(_tablet.get()));
+
+    // A heartbeat can move this BE to the owner without a status refresh.
+    _cluster_info->set_cloud_compute_group_id("cluster_b");
+    EXPECT_FALSE(_cluster_info->should_skip_compaction(_tablet.get()));
 }
 
 // Case 6: Active cluster SUSPENDED, timeout not reached, skip
@@ -158,7 +162,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionSuspendedNotTimedOut) {
     test::set_config(config::enable_compaction_rw_separation, true);
     test::set_config(config::compaction_cluster_takeover_timeout_ms, 60000); // 60s
 
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
     // Set suspended just now — timeout not reached
     _cluster_info->set_cluster_status("cluster_b", cloud::ClusterStatus::SUSPENDED, UnixMillis());
@@ -171,7 +175,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionSuspendedTimedOut) {
     test::set_config(config::enable_compaction_rw_separation, true);
     test::set_config(config::compaction_cluster_takeover_timeout_ms, 1000); // 1s
 
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
     // Set suspended long ago
     _cluster_info->set_cluster_status("cluster_b", cloud::ClusterStatus::SUSPENDED,
@@ -185,7 +189,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionManualShutdownTimedOut) {
     test::set_config(config::enable_compaction_rw_separation, true);
     test::set_config(config::compaction_cluster_takeover_timeout_ms, 1000);
 
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
     _cluster_info->set_cluster_status("cluster_b", cloud::ClusterStatus::MANUAL_SHUTDOWN,
                                       UnixMillis() - 5000);
@@ -212,7 +216,7 @@ TEST_F(CloudClusterInfoTest, TabletLastActiveClusterInfo) {
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionForceOnHighVersionCount) {
     test::set_config(config::enable_compaction_rw_separation, true);
 
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
     _cluster_info->set_cluster_status("cluster_b", cloud::ClusterStatus::NORMAL, UnixMillis());
 
@@ -232,7 +236,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionForceOnHighVersionCountSuspende
     test::set_config(config::enable_compaction_rw_separation, true);
     test::set_config(config::compaction_cluster_takeover_timeout_ms, 60000); // 60s
 
-    _cluster_info->set_my_cluster_id("cluster_a");
+    _cluster_info->set_cloud_compute_group_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
     _cluster_info->set_cluster_status("cluster_b", cloud::ClusterStatus::SUSPENDED, UnixMillis());
 

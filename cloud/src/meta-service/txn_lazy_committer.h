@@ -24,7 +24,6 @@
 #include <memory>
 
 #include "common/simple_thread_pool.h"
-#include "meta-service/meta_service_tablet_stats.h"
 #include "meta-store/clone_chain_reader.h"
 #include "meta-store/txn_kv.h"
 #include "resource-manager/resource_manager.h"
@@ -56,7 +55,6 @@ private:
             const std::vector<std::pair<std::string, doris::RowsetMetaCloudPB>>& tmp_rowset_metas,
             bool is_versioned_read, bool is_versioned_write,
             bool defer_deleting_pending_delete_bitmaps, int64_t commit_tso,
-            const TabletLoadWriters& load_writers, const LoadWriterClusters& load_writer_clusters,
             int64_t last_active_time_ms);
 
     std::string instance_id_;

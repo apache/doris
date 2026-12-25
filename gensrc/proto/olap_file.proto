@@ -206,8 +206,9 @@ message RowsetMetaPB {
     // Actual inverted-index format used by this rowset's files. It is independent
     // from the shared (index_id, schema_version) schema key.
     optional InvertedIndexStorageFormatPB inverted_index_storage_format = 1018;
-    // Meta-service only, mirrors RowsetMetaCloudPB.load_writer_cloud_unique_id.
-    optional string load_writer_cloud_unique_id = 1019;
+    reserved 1019; // Former load writer cloud unique ID.
+    // Mirrors RowsetMetaCloudPB.load_writer_cluster_id.
+    optional string load_writer_cluster_id = 1020;
 
     // For cloud segment-list rowset layout.
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
@@ -340,11 +341,10 @@ message RowsetMetaCloudPB {
     // Actual inverted-index format used by this rowset's files. It is independent
     // from the shared (index_id, schema_version) schema key.
     optional InvertedIndexStorageFormatPB inverted_index_storage_format = 117;
-    // Meta-service only: cloud_unique_id of the BE that committed this load rowset. It is set on
-    // the tmp rowset by commit_rowset, used by commit_txn to resolve the compute group that owns
-    // the tablet for compaction read-write separation, and cleared when the rowset becomes
-    // visible.
-    optional string load_writer_cloud_unique_id = 118;
+    reserved 118; // Former load writer cloud unique ID.
+    // Compute group of the BE that committed the load. Only kept on the temporary rowset
+    // until commit_txn records the tablet's compaction owner.
+    optional string load_writer_cluster_id = 119;
     // For cloud segment-list rowset layout.
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
     repeated int64 segment_ids = 200;

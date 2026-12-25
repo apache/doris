@@ -186,9 +186,7 @@ public:
 
     // Get all cluster status for the instance
     // Returns cluster_id -> (status, mtime_ms)
-    // If my_cluster_id is not null, also returns the requesting node's cluster_id
-    Status get_cluster_status(std::unordered_map<std::string, std::pair<int32_t, int64_t>>* result,
-                              std::string* my_cluster_id = nullptr);
+    Status get_cluster_status(std::unordered_map<std::string, std::pair<int32_t, int64_t>>* result);
 
     // When the status of the cluster last changed, in ms: cluster_status_mtime, else mtime for a
     // cluster that has not changed status since it was created by an older meta-service. Without

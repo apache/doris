@@ -60,26 +60,11 @@ bool has_valid_last_active_cluster(const TabletStatsPB& stats);
 // but still does.
 bool rowset_has_data_change(const RowsetMetaCloudPB& rowset);
 
-// tablet_id -> cloud_unique_id of the BE that wrote data to the tablet in a transaction.
+// tablet_id -> compute group of the last BE to change the tablet's data in this transaction.
 using TabletLoadWriters = std::unordered_map<int64_t, std::string>;
-// cloud_unique_id of a load writer -> id of the compute cluster it belongs to.
-using LoadWriterClusters = std::unordered_map<std::string, std::string>;
 
-// Record the writer of a load rowset that changes the tablet's data, including a
-// delete-predicate-only rowset, and clear the writer from the rowset before it becomes visible.
-void take_load_writer(doris::RowsetMetaCloudPB& rowset, TabletLoadWriters* writers);
-
-// Resolve load writers to their compute clusters with one snapshot read of the instance. A writer
-// that is no longer registered in exactly one compute cluster is left out: the load succeeds and
-// simply does not change the tablet owner.
-void resolve_load_writer_clusters(MetaServiceCode& code, std::string& msg, Transaction* txn,
-                                  const std::string& instance_id, const TabletLoadWriters& writers,
-                                  LoadWriterClusters* clusters);
-
-// The compute cluster that owns `tablet_id` after this transaction, or empty if the transaction
-// does not change the owner.
-std::string get_tablet_load_owner(int64_t tablet_id, const TabletLoadWriters& writers,
-                                  const LoadWriterClusters& clusters);
+// Consume the temporary writer before publishing the rowset.
+void take_load_writer(RowsetMetaCloudPB& rowset, TabletLoadWriters* writers);
 
 void set_tablet_last_active_cluster(TabletStatsPB* stats, const std::string& cluster_id,
                                     int64_t last_active_time_ms);

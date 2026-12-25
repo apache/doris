@@ -2614,16 +2614,6 @@ static bool check_transaction_status(TxnStatusPB expect_status, Transaction* txn
     return true;
 }
 
-// Record the BE that writes a load rowset. commit_txn resolves it to the compute group that owns
-// the tablet for compaction read-write separation. Compaction and schema change rowsets carry a
-// tablet job id and do not change the owner.
-static void set_load_writer(const CreateRowsetRequest& request,
-                            doris::RowsetMetaCloudPB* rowset_meta) {
-    if (request.tablet_job_id().empty()) {
-        rowset_meta->set_load_writer_cloud_unique_id(request.cloud_unique_id());
-    }
-}
-
 /**
  * 1. Check and confirm tmp rowset kv does not exist
  * 2. Construct recycle rowset kv which contains object path
@@ -2846,7 +2836,10 @@ void MetaServiceImpl::commit_rowset(::google::protobuf::RpcController* controlle
         return;
     }
     RPC_RATE_LIMIT(commit_rowset)
-    set_load_writer(*request, &rowset_meta);
+    // Job output becomes visible without passing through commit_txn.
+    if (!request->tablet_job_id().empty()) {
+        rowset_meta.clear_load_writer_cluster_id();
+    }
 
     int64_t tablet_id = rowset_meta.tablet_id();
     const auto& rowset_id = rowset_meta.rowset_id_v2();
@@ -3086,7 +3079,6 @@ void MetaServiceImpl::update_tmp_rowset(::google::protobuf::RpcController* contr
         return;
     }
     RPC_RATE_LIMIT(update_tmp_rowset)
-    set_load_writer(*request, &rowset_meta);
     int64_t tablet_id = rowset_meta.tablet_id();
 
     std::string update_key;
@@ -3112,6 +3104,12 @@ void MetaServiceImpl::update_tmp_rowset(::google::protobuf::RpcController* contr
             code = MetaServiceCode::PROTOBUF_PARSE_ERR;
             msg = fmt::format("malformed rowset meta value. key={}", hex(update_key));
             return;
+        }
+        // A partial update may rewrite the rowset on a different BE. Keep the original writer.
+        if (existed_rowset_meta->has_load_writer_cluster_id()) {
+            rowset_meta.set_load_writer_cluster_id(existed_rowset_meta->load_writer_cluster_id());
+        } else {
+            rowset_meta.clear_load_writer_cluster_id();
         }
     } else if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
         code = MetaServiceCode::ROWSET_META_NOT_FOUND;

@@ -1569,80 +1569,11 @@ void scan_tmp_rowset(
     return;
 }
 
-void take_load_writer(doris::RowsetMetaCloudPB& rowset, TabletLoadWriters* writers) {
-    if (rowset.has_load_writer_cloud_unique_id()) {
-        if (rowset_has_data_change(rowset) && !rowset.load_writer_cloud_unique_id().empty()) {
-            (*writers)[rowset.tablet_id()] = rowset.load_writer_cloud_unique_id();
-        }
-        rowset.clear_load_writer_cloud_unique_id();
+void take_load_writer(RowsetMetaCloudPB& rowset, TabletLoadWriters* writers) {
+    if (!rowset.load_writer_cluster_id().empty() && rowset_has_data_change(rowset)) {
+        (*writers)[rowset.tablet_id()] = rowset.load_writer_cluster_id();
     }
-}
-
-void resolve_load_writer_clusters(MetaServiceCode& code, std::string& msg, Transaction* txn,
-                                  const std::string& instance_id, const TabletLoadWriters& writers,
-                                  LoadWriterClusters* clusters) {
-    clusters->clear();
-    if (writers.empty()) {
-        return;
-    }
-    // The owner only steers which compute cluster compacts the tablet, so a snapshot read is
-    // enough and keeps the commit free of conflicts with cluster changes.
-    std::string instance_val;
-    TxnErrorCode err = txn->get(instance_key({instance_id}), &instance_val, true);
-    if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
-        // The owner is metadata for compaction scheduling: never fail a load because of it.
-        LOG(WARNING) << "instance not found, skip updating tablet owners of the load, instance_id="
-                     << instance_id;
-        return;
-    }
-    if (err != TxnErrorCode::TXN_OK) {
-        code = cast_as<ErrCategory::READ>(err);
-        msg = fmt::format("failed to get instance to resolve load writers, instance_id={}, err={}",
-                          instance_id, err);
-        return;
-    }
-    InstanceInfoPB instance;
-    if (!instance.ParseFromString(instance_val)) {
-        code = MetaServiceCode::PROTOBUF_PARSE_ERR;
-        msg = fmt::format("malformed instance info, instance_id={}", instance_id);
-        return;
-    }
-    std::unordered_set<std::string> writer_ids;
-    for (const auto& [_, writer] : writers) {
-        writer_ids.insert(writer);
-    }
-    std::unordered_set<std::string> ambiguous;
-    for (const auto& cluster : instance.clusters()) {
-        if (cluster.type() != ClusterPB::COMPUTE) {
-            continue;
-        }
-        for (const auto& node : cluster.nodes()) {
-            if (!writer_ids.contains(node.cloud_unique_id())) {
-                continue;
-            }
-            auto [it, inserted] = clusters->emplace(node.cloud_unique_id(), cluster.cluster_id());
-            if (!inserted && it->second != cluster.cluster_id()) {
-                ambiguous.insert(node.cloud_unique_id());
-            }
-        }
-    }
-    for (const auto& writer : ambiguous) {
-        LOG(WARNING)
-                << "load writer belongs to multiple compute clusters, skip updating its tablet "
-                   "owner, cloud_unique_id="
-                << writer;
-        clusters->erase(writer);
-    }
-}
-
-std::string get_tablet_load_owner(int64_t tablet_id, const TabletLoadWriters& writers,
-                                  const LoadWriterClusters& clusters) {
-    auto writer = writers.find(tablet_id);
-    if (writer == writers.end()) {
-        return "";
-    }
-    auto cluster = clusters.find(writer->second);
-    return cluster == clusters.end() ? "" : cluster->second;
+    rowset.clear_load_writer_cluster_id();
 }
 
 void set_tablet_last_active_cluster(TabletStatsPB* stats, const std::string& cluster_id,
@@ -2506,13 +2437,6 @@ void MetaServiceImpl::commit_txn_immediately(
                       << " versioned tablet stats, txn_id=" << txn_id;
         }
 
-        // The tablet owner is the compute cluster of the BE that wrote the rowset. commit_txn is
-        // called by FE, whose cloud_unique_id does not identify that cluster.
-        LoadWriterClusters load_writer_clusters;
-        resolve_load_writer_clusters(code, msg, txn.get(), instance_id, load_writers,
-                                     &load_writer_clusters);
-        if (code != MetaServiceCode::OK) return;
-
         // Update stats of affected tablet
         for (auto& [tablet_id, stats] : tablet_stats) {
             DCHECK(tablet_ids.count(tablet_id));
@@ -2528,9 +2452,8 @@ void MetaServiceImpl::commit_txn_immediately(
                 merge_tablet_stats(versioned_stats, stats);
             }
 
-            const std::string owner =
-                    get_tablet_load_owner(tablet_id, load_writers, load_writer_clusters);
-            if (!owner.empty()) {
+            if (auto it = load_writers.find(tablet_id); it != load_writers.end()) {
+                const auto& owner = it->second;
                 update_tablet_last_active_cluster(info, owner, version_update_time_ms, txn, code,
                                                   msg);
                 if (code != MetaServiceCode::OK) return;
@@ -3801,12 +3724,6 @@ void MetaServiceImpl::commit_txn_with_sub_txn(const CommitTxnRequest* request,
                       << " versioned tablet stats, txn_id=" << txn_id;
         }
 
-        // The tablet owner is the compute cluster of the BE that wrote the rowset.
-        LoadWriterClusters load_writer_clusters;
-        resolve_load_writer_clusters(code, msg, txn.get(), instance_id, load_writers,
-                                     &load_writer_clusters);
-        if (code != MetaServiceCode::OK) return;
-
         // Update stats of affected tablet
         for (auto& [tablet_id, stats] : tablet_stats) {
             DCHECK(tablet_ids.count(tablet_id));
@@ -3822,9 +3739,8 @@ void MetaServiceImpl::commit_txn_with_sub_txn(const CommitTxnRequest* request,
                 merge_tablet_stats(versioned_stats, stats);
             }
 
-            const std::string owner =
-                    get_tablet_load_owner(tablet_id, load_writers, load_writer_clusters);
-            if (!owner.empty()) {
+            if (auto it = load_writers.find(tablet_id); it != load_writers.end()) {
+                const auto& owner = it->second;
                 update_tablet_last_active_cluster(info, owner, version_update_time_ms, txn, code,
                                                   msg);
                 if (code != MetaServiceCode::OK) return;

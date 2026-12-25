@@ -88,8 +88,7 @@ void CloudClusterInfo::_refresh_cluster_status() {
     }
 
     std::unordered_map<std::string, std::pair<int32_t, int64_t>> cluster_status;
-    std::string resolved_cluster_id;
-    Status st = cloud_engine->meta_mgr().get_cluster_status(&cluster_status, &resolved_cluster_id);
+    Status st = cloud_engine->meta_mgr().get_cluster_status(&cluster_status);
     if (!st.ok()) {
         LOG(WARNING) << "Failed to refresh cluster status: " << st;
         return;
@@ -105,14 +104,6 @@ void CloudClusterInfo::_refresh_cluster_status() {
     }
 
     VLOG_DEBUG << "Refreshed cluster status cache, " << cluster_status.size() << " clusters";
-
-    // Resolve our own cluster_id on every refresh, since a node can be moved to another cluster.
-    const std::string previous_cluster_id = my_cluster_id();
-    if (!resolved_cluster_id.empty() && resolved_cluster_id != previous_cluster_id) {
-        set_my_cluster_id(resolved_cluster_id);
-        LOG(INFO) << "Resolved my cluster_id: " << previous_cluster_id << " -> "
-                  << resolved_cluster_id;
-    }
 }
 
 bool CloudClusterInfo::exceeds_version_threshold(CloudTablet* tablet) {
@@ -140,7 +131,7 @@ bool CloudClusterInfo::should_skip_compaction(CloudTablet* tablet) const {
     }
 
     std::string last_active_cluster = tablet->last_active_cluster_id();
-    std::string my_cluster = my_cluster_id();
+    const std::string my_cluster = cloud_compute_group_id();
     int64_t tablet_id = tablet->tablet_id();
 
     // Case 1: No active cluster record, any cluster can compact

@@ -1236,35 +1236,16 @@ TEST(MetaServiceVersionedReadTest, GetRowsetMetas) {
     LOG(INFO) << "GetRowsetMetas test completed successfully";
 }
 
-// Registers a compute cluster with one node in the instance, so that loads committed by that node
-// make the cluster the owner of the tablets they write.
-static void add_compute_cluster(MetaServiceProxy* service, const std::string& instance_id,
-                                const std::string& cluster_id, const std::string& cloud_unique_id) {
-    std::unique_ptr<Transaction> txn;
-    ASSERT_EQ(service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
-    std::string value;
-    ASSERT_EQ(txn->get(instance_key(instance_id), &value), TxnErrorCode::TXN_OK);
-    InstanceInfoPB instance;
-    ASSERT_TRUE(instance.ParseFromString(value));
-    auto* cluster = instance.add_clusters();
-    cluster->set_cluster_id(cluster_id);
-    cluster->set_type(ClusterPB::COMPUTE);
-    cluster->add_nodes()->set_cloud_unique_id(cloud_unique_id);
-    txn->put(instance_key(instance_id), instance.SerializeAsString());
-    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-}
-
-// Loads one rowset into the tablet from the BE with the given cloud_unique_id.
 static void load_rowset_from(MetaServiceProxy* service, int64_t db_id, int64_t table_id,
                              int64_t partition_id, int64_t tablet_id,
-                             const std::string& cloud_unique_id) {
+                             const std::string& cluster_id) {
     brpc::Controller cntl;
     BeginTxnRequest begin_req;
     BeginTxnResponse begin_res;
-    begin_req.set_cloud_unique_id(cloud_unique_id);
+    begin_req.set_cloud_unique_id("writer-node");
     auto* txn_info = begin_req.mutable_txn_info();
     txn_info->set_db_id(db_id);
-    txn_info->set_label(fmt::format("load_from_{}_{}", cloud_unique_id, tablet_id));
+    txn_info->set_label(fmt::format("load_from_{}_{}", cluster_id, tablet_id));
     txn_info->add_table_ids(table_id);
     txn_info->set_timeout_ms(36000);
     service->begin_txn(&cntl, &begin_req, &begin_res, nullptr);
@@ -1275,11 +1256,12 @@ static void load_rowset_from(MetaServiceProxy* service, int64_t db_id, int64_t t
         brpc::Controller rowset_cntl;
         CreateRowsetRequest req;
         CreateRowsetResponse res;
-        req.set_cloud_unique_id(cloud_unique_id);
+        req.set_cloud_unique_id("writer-node");
         req.mutable_rowset_meta()->CopyFrom(rowset);
         if (prepare) {
             service->prepare_rowset(&rowset_cntl, &req, &res, nullptr);
         } else {
+            req.mutable_rowset_meta()->set_load_writer_cluster_id(cluster_id);
             service->commit_rowset(&rowset_cntl, &req, &res, nullptr);
         }
         ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().msg();
@@ -1288,7 +1270,7 @@ static void load_rowset_from(MetaServiceProxy* service, int64_t db_id, int64_t t
     brpc::Controller commit_cntl;
     CommitTxnRequest commit_req;
     CommitTxnResponse commit_res;
-    commit_req.set_cloud_unique_id(cloud_unique_id);
+    commit_req.set_cloud_unique_id("writer-node");
     commit_req.set_db_id(db_id);
     commit_req.set_txn_id(begin_res.txn_id());
     service->commit_txn(&commit_cntl, &commit_req, &commit_res, nullptr);
@@ -1357,11 +1339,9 @@ TEST(MetaServiceVersionedReadTest, // NOLINT(readability-function-cognitive-comp
 
     MOCK_GET_INSTANCE_ID(instance_id);
     create_and_refresh_instance(service.get(), instance_id);
-    ASSERT_NO_FATAL_FAILURE(
-            add_compute_cluster(service.get(), instance_id, "write_cluster_id", "writer-node"));
     create_tablet(service.get(), table_id, index_id, partition_id, tablet_id);
     ASSERT_NO_FATAL_FAILURE(load_rowset_from(service.get(), db_id, table_id, partition_id,
-                                             tablet_id, "writer-node"));
+                                             tablet_id, "write_cluster_id"));
 
     const std::string aggregate_key =
             stats_tablet_key({instance_id, table_id, index_id, partition_id, tablet_id});
@@ -1421,11 +1401,9 @@ TEST(MetaServiceVersionedReadTest, // NOLINT(readability-function-cognitive-comp
 
     MOCK_GET_INSTANCE_ID(instance_id);
     create_and_refresh_instance(service.get(), instance_id);
-    ASSERT_NO_FATAL_FAILURE(
-            add_compute_cluster(service.get(), instance_id, "initial-owner", "writer-node"));
     create_tablet(service.get(), table_id, index_id, partition_id, tablet_id);
     ASSERT_NO_FATAL_FAILURE(load_rowset_from(service.get(), db_id, table_id, partition_id,
-                                             tablet_id, "writer-node"));
+                                             tablet_id, "initial-owner"));
 
     const std::string aggregate_key =
             stats_tablet_key({instance_id, table_id, index_id, partition_id, tablet_id});
