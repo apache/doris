@@ -895,13 +895,13 @@ TEST_F(DorisFSDirectoryTest, FSIndexInputSetIoContextPropagatesQueryLimiter) {
     query_id.hi = 1;
     query_id.lo = 2;
     io::FileCacheStatistics stats;
-    io::RemoteScanCacheWriteLimiter limiter(query_id, 0);
+    auto limiter = std::make_shared<io::RemoteScanCacheWriteLimiter>(query_id, 0);
     io::IOContext io_ctx;
     io_ctx.reader_type = ReaderType::READER_QUERY;
     io_ctx.query_id = &query_id;
     io_ctx.file_cache_stats = &stats;
     io_ctx.file_cache_miss_policy = io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS;
-    io_ctx.remote_scan_cache_write_limiter = &limiter;
+    io_ctx.remote_scan_cache_write_limiter = limiter;
 
     fs_input->setIndexFile(true);
     fs_input->setIoContext(&io_ctx);
@@ -911,7 +911,7 @@ TEST_F(DorisFSDirectoryTest, FSIndexInputSetIoContextPropagatesQueryLimiter) {
     EXPECT_EQ(actual->query_id, &query_id);
     EXPECT_EQ(actual->file_cache_stats, &stats);
     EXPECT_EQ(actual->file_cache_miss_policy, io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS);
-    EXPECT_EQ(actual->remote_scan_cache_write_limiter, &limiter);
+    EXPECT_EQ(actual->remote_scan_cache_write_limiter, limiter);
     EXPECT_TRUE(actual->is_inverted_index);
     EXPECT_TRUE(actual->is_index_data);
 

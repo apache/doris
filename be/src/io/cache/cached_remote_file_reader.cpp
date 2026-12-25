@@ -118,7 +118,7 @@ static bool use_remote_only_on_cache_miss(const IOContext* io_ctx) {
     if (io_ctx->file_cache_miss_policy == FileCacheMissPolicy::REMOTE_ONLY_ON_MISS) {
         return true;
     }
-    auto* limiter = io_ctx->remote_scan_cache_write_limiter;
+    const auto& limiter = io_ctx->remote_scan_cache_write_limiter;
     return limiter != nullptr && limiter->remote_only_on_miss();
 }
 
@@ -165,7 +165,8 @@ std::shared_ptr<RangeCacheWriteback> CachedRemoteFileReader::make_range_cache_wr
             .cache_hash = _cache_hash,
             .file_size = size(),
             .block_size = static_cast<size_t>(config::file_cache_each_block_size),
-            .admission_ctx = CacheAdmissionContext::from_cache_context(cache_context, _tablet_id),
+            .admission_ctx =
+                    CacheAdmissionContext::from_cache_context(cache_context, _tablet_id, *_cache),
             .io_context = FileRangeReadIOContext::from_caller(io_context),
     });
 }
@@ -1620,7 +1621,7 @@ Status CachedRemoteFileReader::read_at_impl(size_t offset, Slice result, size_t*
             if (io_ctx->file_cache_stats) {
                 _update_stats(stats, source_read_breakdown, io_ctx->file_cache_stats,
                               file_cache_read_type);
-                auto* limiter = io_ctx->remote_scan_cache_write_limiter;
+                const auto& limiter = io_ctx->remote_scan_cache_write_limiter;
                 if (limiter != nullptr) {
                     io_ctx->file_cache_stats->remote_only_on_miss_triggered =
                             io_ctx->file_cache_stats->remote_only_on_miss_triggered ||
