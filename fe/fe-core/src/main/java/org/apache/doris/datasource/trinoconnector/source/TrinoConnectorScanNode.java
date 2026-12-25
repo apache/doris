@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.trinoconnector.source;
 
+import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.TableIf;
@@ -81,6 +82,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -121,21 +123,26 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
         TrinoConnectorPredicateConverter trinoConnectorPredicateConverter = new TrinoConnectorPredicateConverter(
                 source.getTargetTable().getColumnHandleMap(),
                 source.getTargetTable().getColumnMetadataMap());
-        for (int i = 0; i < conjuncts.size(); ++i) {
-            try {
-                summary = summary.intersect(
-                        trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(conjuncts.get(i)));
-            } catch (AnalysisException e) {
-                LOG.debug("Trino predicate is not eligible for pushdown: {}", e.getMessage());
-            } catch (RuntimeException e) {
-                LOG.warn("Failed to convert a predicate to a Trino tuple domain", e);
+        try {
+            for (Expr conjunct : conjuncts) {
+                summary = summary.intersect(trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(conjunct));
             }
+            constraint = new Constraint(summary);
+        } catch (AnalysisException e) {
+            LOG.debug("Trino predicate is not eligible for pushdown: {}", e.getMessage());
+            constraint = Constraint.alwaysTrue();
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to convert predicates to a Trino tuple domain", e);
+            constraint = Constraint.alwaysTrue();
         }
-        constraint = new Constraint(summary);
     }
 
     @Override
     public List<Split> getSplits(int numBackends) throws UserException {
+        // Trino applyFilter does not accept an unsatisfiable constraint.
+        if (constraint.getSummary().isNone()) {
+            return Collections.emptyList();
+        }
         // 1. Get necessary objects
         Connector connector = source.getConnector();
         connectorMetadata = source.getConnectorMetadata();

@@ -57,7 +57,6 @@ import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.DoubleType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.IntegerType;
-import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.RealType;
 import io.trino.spi.type.SmallintType;
@@ -81,7 +80,7 @@ public class TrinoConnectorPredicateTest {
     @Test
     public void testTimestampDomainsPreserveUtcAndFraction() throws Exception {
         java.lang.reflect.Method convert = TrinoConnectorPredicateConverter.class.getDeclaredMethod(
-                "convertLiteralToDomainValues", Class.class, LiteralExpr.class);
+                "convertLiteralToDomainValues", io.trino.spi.type.Type.class, LiteralExpr.class);
         convert.setAccessible(true);
         TrinoConnectorPredicateConverter converter = new TrinoConnectorPredicateConverter(
                 ImmutableMap.of(), ImmutableMap.of());
@@ -90,23 +89,23 @@ public class TrinoConnectorPredicateTest {
             long millis = utc.toInstant(java.time.ZoneOffset.UTC).toEpochMilli();
             DateLiteral zoned = new DateLiteral(utc, org.apache.doris.catalog.ScalarType.createTimeStampTzType(6));
             LongTimestampWithTimeZone actual = (LongTimestampWithTimeZone) convert.invoke(converter,
-                    TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS.getClass(), zoned);
+                    TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS, zoned);
             Assert.assertEquals(millis, actual.getEpochMillis());
             Assert.assertEquals((utc.getNano() % 1_000_000) * 1000, actual.getPicosOfMilli());
             long packed = (long) convert.invoke(converter,
-                    TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS.getClass(),
+                    TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS,
                     new DateLiteral(utc.withNano(utc.getNano() / 1_000_000 * 1_000_000),
                             org.apache.doris.catalog.ScalarType.createTimeStampTzType(3)));
             Assert.assertEquals(millis, io.trino.spi.type.DateTimeEncoding.unpackMillisUtc(packed));
             try {
-                convert.invoke(converter, TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS.getClass(), zoned);
+                convert.invoke(converter, TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS, zoned);
                 Assert.fail("A non-representable range endpoint must remain a residual predicate");
             } catch (java.lang.reflect.InvocationTargetException e) {
                 Assert.assertTrue(e.getCause() instanceof AnalysisException);
             }
             DateLiteral local = new DateLiteral(utc, org.apache.doris.catalog.ScalarType.createDatetimeV2Type(6));
             Assert.assertEquals(millis * 1000 + utc.getNano() / 1000 % 1000,
-                    convert.invoke(converter, TimestampType.TIMESTAMP_MICROS.getClass(), local));
+                    convert.invoke(converter, TimestampType.TIMESTAMP_MICROS, local));
         }
     }
 
@@ -127,6 +126,7 @@ public class TrinoConnectorPredicateTest {
                      .put("c_double", new MockColumnHandle("c_double"))
                      .put("c_short_timestamp", new MockColumnHandle("c_short_timestamp"))
                      // .put("c_short_timestamp_timezone", new MockColumnHandle("c_short_timestamp_timezone"))
+                     .put("c_fine_timestamp_timezone", new MockColumnHandle("c_fine_timestamp_timezone"))
                      .put("c_long_timestamp", new MockColumnHandle("c_long_timestamp"))
                      .put("c_long_timestamp_timezone", new MockColumnHandle("c_long_timestamp_timezone"))
                      .build();
@@ -153,10 +153,12 @@ public class TrinoConnectorPredicateTest {
                             TimestampType.TIMESTAMP_MICROS))
                     // .put("c_short_timestamp_timezone", new ColumnMetadata("c_short_timestamp_timezone",
                     //         TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS))
+                    .put("c_fine_timestamp_timezone", new ColumnMetadata("c_fine_timestamp_timezone",
+                            TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS))
                     .put("c_long_timestamp", new ColumnMetadata("c_long_timestamp",
                             TimestampType.TIMESTAMP_PICOS))
                     .put("c_long_timestamp_timezone", new ColumnMetadata("c_long_timestamp_timezone",
-                            TimestampWithTimeZoneType.TIMESTAMP_TZ_PICOS))
+                            TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS))
                     .build();
 
     private static TrinoConnectorPredicateConverter trinoConnectorPredicateConverter;
@@ -187,7 +189,7 @@ public class TrinoConnectorPredicateTest {
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_double").getType(), 3.1415926456))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_short_decimal").getType(), 12345623L))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_decimal").getType(),
-                        Int128.valueOf(new BigInteger("12345678901234567890123123"))))
+                        Int128.valueOf(new BigInteger("12345678901234567890123123000000000000"))))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_char").getType(),
                         Slices.utf8Slice("trino connector char test")))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_varchar").getType(),
@@ -199,8 +201,6 @@ public class TrinoConnectorPredicateTest {
                         1000001L))
                 // .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_short_timestamp_timezone").getType(),
                 //         0L))
-                .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_timestamp").getType(),
-                        new LongTimestamp(1000001L, 0)))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
                                 TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
@@ -248,7 +248,7 @@ public class TrinoConnectorPredicateTest {
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_double").getType(), 3.1415926456))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_short_decimal").getType(), 12345623L))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_decimal").getType(),
-                        Int128.valueOf(new BigInteger("12345678901234567890123123"))))
+                        Int128.valueOf(new BigInteger("12345678901234567890123123000000000000"))))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_char").getType(),
                         Slices.utf8Slice("trino connector char test")))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_varchar").getType(),
@@ -260,8 +260,6 @@ public class TrinoConnectorPredicateTest {
                         1000001L))
                 // .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_short_timestamp_timezone").getType(),
                 //         0L))
-                .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_timestamp").getType(),
-                        new LongTimestamp(1000001L, 0)))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
                                 TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
@@ -300,6 +298,19 @@ public class TrinoConnectorPredicateTest {
         Assert.assertTrue(expectNullTupleDomain.contains(testNullTupleDomain));
     }
 
+    private void assertOrderingDomains(Operator op, List<SlotRef> slots, List<LiteralExpr> literals,
+            List<TupleDomain<ColumnHandle>> expected) throws AnalysisException {
+        for (int i = 0; i < slots.size(); i++) {
+            BinaryPredicate expr = new BinaryPredicate(op, slots.get(i), literals.get(i));
+            if (slots.get(i).getColumnName().equals("c_char")) {
+                assertRejected(expr);
+            } else {
+                Assert.assertEquals(expected.get(i),
+                        trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(expr));
+            }
+        }
+    }
+
     @Test
     public void testBinaryLessThanPredicate() throws AnalysisException {
         // construct slotRefs and literalLists
@@ -319,7 +330,7 @@ public class TrinoConnectorPredicateTest {
                 .add(Range.lessThan(trinoConnectorColumnMetadataMap.get("c_double").getType(), 3.1415926456))
                 .add(Range.lessThan(trinoConnectorColumnMetadataMap.get("c_short_decimal").getType(), 12345623L))
                 .add(Range.lessThan(trinoConnectorColumnMetadataMap.get("c_long_decimal").getType(),
-                        Int128.valueOf(new BigInteger("12345678901234567890123123"))))
+                        Int128.valueOf(new BigInteger("12345678901234567890123123000000000000"))))
                 .add(Range.lessThan(trinoConnectorColumnMetadataMap.get("c_char").getType(),
                         Slices.utf8Slice("trino connector char test")))
                 .add(Range.lessThan(trinoConnectorColumnMetadataMap.get("c_varchar").getType(),
@@ -331,8 +342,6 @@ public class TrinoConnectorPredicateTest {
                         1000001L))
                 // .add(Range.lessThan(trinoConnectorColumnMetadataMap.get("c_short_timestamp_timezone").getType(),
                 //         0L))
-                .add(Range.lessThan(trinoConnectorColumnMetadataMap.get("c_long_timestamp").getType(),
-                        new LongTimestamp(1000001L, 0)))
                 .add(Range.lessThan(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
                                 TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
@@ -345,20 +354,7 @@ public class TrinoConnectorPredicateTest {
             expectTupleDomain.add(tupleDomain);
         }
 
-        // test results, construct lessThan binary predicate
-        List<TupleDomain<ColumnHandle>> testTupleDomain = Lists.newArrayList();
-        for (int i = 0; i < slotRefs.size(); i++) {
-            BinaryPredicate expr = new BinaryPredicate(Operator.LT, slotRefs.get(i),
-                    literalList.get(i));
-            TupleDomain<ColumnHandle> tupleDomain = trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(
-                    expr);
-            testTupleDomain.add(tupleDomain);
-        }
-
-        // verify if `testTupleDomain` is equal to `expectTupleDomain`.
-        for (int i = 0; i < expectTupleDomain.size(); i++) {
-            Assert.assertTrue(expectTupleDomain.get(i).contains(testTupleDomain.get(i)));
-        }
+        assertOrderingDomains(Operator.LT, slotRefs, literalList, expectTupleDomain);
     }
 
     @Test
@@ -380,7 +376,7 @@ public class TrinoConnectorPredicateTest {
                 .add(Range.lessThanOrEqual(trinoConnectorColumnMetadataMap.get("c_double").getType(), 3.1415926456))
                 .add(Range.lessThanOrEqual(trinoConnectorColumnMetadataMap.get("c_short_decimal").getType(), 12345623L))
                 .add(Range.lessThanOrEqual(trinoConnectorColumnMetadataMap.get("c_long_decimal").getType(),
-                        Int128.valueOf(new BigInteger("12345678901234567890123123"))))
+                        Int128.valueOf(new BigInteger("12345678901234567890123123000000000000"))))
                 .add(Range.lessThanOrEqual(trinoConnectorColumnMetadataMap.get("c_char").getType(),
                         Slices.utf8Slice("trino connector char test")))
                 .add(Range.lessThanOrEqual(trinoConnectorColumnMetadataMap.get("c_varchar").getType(),
@@ -392,8 +388,6 @@ public class TrinoConnectorPredicateTest {
                         1000001L))
                 // .add(Range.lessThanOrEqual(trinoConnectorColumnMetadataMap.get("c_short_timestamp_timezone").getType(),
                 //         0L))
-                .add(Range.lessThanOrEqual(trinoConnectorColumnMetadataMap.get("c_long_timestamp").getType(),
-                        new LongTimestamp(1000001L, 0)))
                 .add(Range.lessThanOrEqual(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
                                 TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
@@ -406,20 +400,7 @@ public class TrinoConnectorPredicateTest {
             expectTupleDomain.add(tupleDomain);
         }
 
-        // test results, construct lessThanOrEqual binary predicate
-        List<TupleDomain<ColumnHandle>> testTupleDomain = Lists.newArrayList();
-        for (int i = 0; i < slotRefs.size(); i++) {
-            BinaryPredicate expr = new BinaryPredicate(Operator.LE, slotRefs.get(i),
-                    literalList.get(i));
-            TupleDomain<ColumnHandle> tupleDomain = trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(
-                    expr);
-            testTupleDomain.add(tupleDomain);
-        }
-
-        // verify if `testTupleDomain` is equal to `expectTupleDomain`.
-        for (int i = 0; i < expectTupleDomain.size(); i++) {
-            Assert.assertTrue(expectTupleDomain.get(i).contains(testTupleDomain.get(i)));
-        }
+        assertOrderingDomains(Operator.LE, slotRefs, literalList, expectTupleDomain);
     }
 
     @Test
@@ -441,7 +422,7 @@ public class TrinoConnectorPredicateTest {
                 .add(Range.greaterThan(trinoConnectorColumnMetadataMap.get("c_double").getType(), 3.1415926456))
                 .add(Range.greaterThan(trinoConnectorColumnMetadataMap.get("c_short_decimal").getType(), 12345623L))
                 .add(Range.greaterThan(trinoConnectorColumnMetadataMap.get("c_long_decimal").getType(),
-                        Int128.valueOf(new BigInteger("12345678901234567890123123"))))
+                        Int128.valueOf(new BigInteger("12345678901234567890123123000000000000"))))
                 .add(Range.greaterThan(trinoConnectorColumnMetadataMap.get("c_char").getType(),
                         Slices.utf8Slice("trino connector char test")))
                 .add(Range.greaterThan(trinoConnectorColumnMetadataMap.get("c_varchar").getType(),
@@ -453,8 +434,6 @@ public class TrinoConnectorPredicateTest {
                         1000001L))
                 // .add(Range.greaterThan(trinoConnectorColumnMetadataMap.get("c_short_timestamp_timezone").getType(),
                 //         0L))
-                .add(Range.greaterThan(trinoConnectorColumnMetadataMap.get("c_long_timestamp").getType(),
-                        new LongTimestamp(1000001L, 0)))
                 .add(Range.greaterThan(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
                                 TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
@@ -467,20 +446,7 @@ public class TrinoConnectorPredicateTest {
             expectTupleDomain.add(tupleDomain);
         }
 
-        // test results, construct greaterThan binary predicate
-        List<TupleDomain<ColumnHandle>> testTupleDomain = Lists.newArrayList();
-        for (int i = 0; i < slotRefs.size(); i++) {
-            BinaryPredicate expr = new BinaryPredicate(Operator.GT, slotRefs.get(i),
-                    literalList.get(i));
-            TupleDomain<ColumnHandle> tupleDomain = trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(
-                    expr);
-            testTupleDomain.add(tupleDomain);
-        }
-
-        // verify if `testTupleDomain` is equal to `expectTupleDomain`.
-        for (int i = 0; i < expectTupleDomain.size(); i++) {
-            Assert.assertTrue(expectTupleDomain.get(i).contains(testTupleDomain.get(i)));
-        }
+        assertOrderingDomains(Operator.GT, slotRefs, literalList, expectTupleDomain);
     }
 
     @Test
@@ -502,7 +468,7 @@ public class TrinoConnectorPredicateTest {
                 .add(Range.greaterThanOrEqual(trinoConnectorColumnMetadataMap.get("c_double").getType(), 3.1415926456))
                 .add(Range.greaterThanOrEqual(trinoConnectorColumnMetadataMap.get("c_short_decimal").getType(), 12345623L))
                 .add(Range.greaterThanOrEqual(trinoConnectorColumnMetadataMap.get("c_long_decimal").getType(),
-                        Int128.valueOf(new BigInteger("12345678901234567890123123"))))
+                        Int128.valueOf(new BigInteger("12345678901234567890123123000000000000"))))
                 .add(Range.greaterThanOrEqual(trinoConnectorColumnMetadataMap.get("c_char").getType(),
                         Slices.utf8Slice("trino connector char test")))
                 .add(Range.greaterThanOrEqual(trinoConnectorColumnMetadataMap.get("c_varchar").getType(),
@@ -514,8 +480,6 @@ public class TrinoConnectorPredicateTest {
                         1000001L))
                 // .add(Range.greaterThanOrEqual(trinoConnectorColumnMetadataMap.get("c_short_timestamp_timezone").getType(),
                 //         0L))
-                .add(Range.greaterThanOrEqual(trinoConnectorColumnMetadataMap.get("c_long_timestamp").getType(),
-                        new LongTimestamp(1000001L, 0)))
                 .add(Range.greaterThanOrEqual(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
                                 TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
@@ -528,20 +492,7 @@ public class TrinoConnectorPredicateTest {
             expectTupleDomain.add(tupleDomain);
         }
 
-        // test results, construct greaterThanOrEqual binary predicate
-        List<TupleDomain<ColumnHandle>> testTupleDomain = Lists.newArrayList();
-        for (int i = 0; i < slotRefs.size(); i++) {
-            BinaryPredicate expr = new BinaryPredicate(Operator.GE, slotRefs.get(i),
-                    literalList.get(i));
-            TupleDomain<ColumnHandle> tupleDomain = trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(
-                    expr);
-            testTupleDomain.add(tupleDomain);
-        }
-
-        // verify if `testTupleDomain` is equal to `expectTupleDomain`.
-        for (int i = 0; i < expectTupleDomain.size(); i++) {
-            Assert.assertTrue(expectTupleDomain.get(i).contains(testTupleDomain.get(i)));
-        }
+        assertOrderingDomains(Operator.GE, slotRefs, literalList, expectTupleDomain);
     }
 
     @Test
@@ -564,7 +515,7 @@ public class TrinoConnectorPredicateTest {
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_double").getType(), 3.1415926456))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_short_decimal").getType(), 12345623L))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_decimal").getType(),
-                        Int128.valueOf(new BigInteger("12345678901234567890123123"))))
+                        Int128.valueOf(new BigInteger("12345678901234567890123123000000000000"))))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_char").getType(),
                         Slices.utf8Slice("trino connector char test")))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_varchar").getType(),
@@ -576,8 +527,6 @@ public class TrinoConnectorPredicateTest {
                         1000001L))
                 // .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_short_timestamp_timezone").getType(),
                 //         0L))
-                .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_timestamp").getType(),
-                        new LongTimestamp(1000001L, 0)))
                 .add(Range.equal(trinoConnectorColumnMetadataMap.get("c_long_timestamp_timezone").getType(),
                         LongTimestampWithTimeZone.fromEpochMillisAndFraction(1000L, 1000000,
                                 TimeZoneKey.getTimeZoneKey("Asia/Shanghai"))))
@@ -651,22 +600,9 @@ public class TrinoConnectorPredicateTest {
             }
         }
 
-        // valid AND invalid
-        CompoundPredicate andPredicate = new CompoundPredicate(CompoundPredicate.Operator.AND,
-                validExprs.get(0), invalidExpr);
-        trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(andPredicate);
-
-        // invalid AND valid
-        andPredicate = new CompoundPredicate(CompoundPredicate.Operator.AND, invalidExpr, validExprs.get(0));
-        trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(andPredicate);
-
-        // invalid AND invalid
-        andPredicate = new CompoundPredicate(CompoundPredicate.Operator.AND, invalidExpr, invalidExpr);
-        try {
-            trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(andPredicate);
-        } catch (AnalysisException e) {
-            Assert.assertTrue(e.getMessage().contains("Can not convert both sides of compound predicate"));
-        }
+        assertRejected(new CompoundPredicate(CompoundPredicate.Operator.AND, validExprs.get(0), invalidExpr));
+        assertRejected(new CompoundPredicate(CompoundPredicate.Operator.AND, invalidExpr, validExprs.get(0)));
+        assertRejected(new CompoundPredicate(CompoundPredicate.Operator.AND, invalidExpr, invalidExpr));
 
         // OR
         // valid OR valid
@@ -678,14 +614,54 @@ public class TrinoConnectorPredicateTest {
             }
         }
 
-        // // valid OR valid
-        try {
-            CompoundPredicate orPredicate = new CompoundPredicate(CompoundPredicate.Operator.AND,
-                    validExprs.get(0), invalidExpr);
-            trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(orPredicate);
-        } catch (AnalysisException e) {
-            Assert.assertTrue(e.getMessage().contains("slotRef is null in binaryPredicateConverter"));
+        assertRejected(new CompoundPredicate(CompoundPredicate.Operator.OR, validExprs.get(0), invalidExpr));
+    }
+
+    @Test
+    public void testDecimalColumnScale() throws AnalysisException {
+        SlotRef slot = new SlotRef(new TableName("t"), "c_short_decimal");
+        BinaryPredicate eq = new BinaryPredicate(Operator.EQ, slot, new DecimalLiteral(new BigDecimal("1.2")));
+        Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(
+                trinoConnectorColumnHandleMap.get("c_short_decimal"),
+                Domain.singleValue(DecimalType.createDecimalType(9, 2), 120L))),
+                trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(eq));
+        assertRejected(new BinaryPredicate(Operator.EQ, slot, new DecimalLiteral(new BigDecimal("1.234"))));
+    }
+
+    @Test
+    public void testHighScaleDecimalIsExact() throws AnalysisException {
+        DecimalType type = DecimalType.createDecimalType(25, 24);
+        ColumnHandle handle = new MockColumnHandle("d");
+        TrinoConnectorPredicateConverter converter = new TrinoConnectorPredicateConverter(
+                ImmutableMap.of("d", handle), ImmutableMap.of("d", new ColumnMetadata("d", type)));
+        BinaryPredicate eq = new BinaryPredicate(Operator.EQ, new SlotRef(new TableName("t"), "d"),
+                new DecimalLiteral(new BigDecimal("1.000000000000000000000000")));
+        Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(handle,
+                Domain.singleValue(type, Int128.valueOf(BigInteger.TEN.pow(24))))),
+                converter.convertExprToTrinoTupleDomain(eq));
+    }
+
+    @Test
+    public void testFineTimestampsStayLocal() throws AnalysisException {
+        for (String name : ImmutableList.of("c_long_timestamp", "c_fine_timestamp_timezone")) {
+            SlotRef slot = new SlotRef(new TableName("t"), name);
+            DateLiteral value = new DateLiteral("2022-11-24 00:00:00", Type.DATETIMEV2);
+            assertRejected(new BinaryPredicate(Operator.EQ, slot, value));
+            assertRejected(new InPredicate(slot, ImmutableList.of(value), false));
         }
+    }
+
+    @Test
+    public void testCharRangeStaysLocal() {
+        SlotRef slot = new SlotRef(new TableName("t"), "c_char");
+        for (Operator op : ImmutableList.of(Operator.LT, Operator.LE, Operator.GT, Operator.GE)) {
+            assertRejected(new BinaryPredicate(op, slot, new StringLiteral("abc\0")));
+        }
+    }
+
+    private void assertRejected(Expr predicate) {
+        Assert.assertThrows(AnalysisException.class,
+                () -> trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(predicate));
     }
 
     @Test
@@ -702,14 +678,20 @@ public class TrinoConnectorPredicateTest {
 
         BinaryPredicate safeComparison = new BinaryPredicate(Operator.EQ,
                 new SlotRef(new TableName("test_table"), "c_int"), new IntLiteral(1, Type.INT));
-        TupleDomain<ColumnHandle> safeDomain = trinoConnectorPredicateConverter
-                .convertExprToTrinoTupleDomain(safeComparison);
-        CompoundPredicate andPredicate = new CompoundPredicate(CompoundPredicate.Operator.AND,
-                safeComparison, castComparison);
-        Assert.assertEquals(safeDomain, trinoConnectorPredicateConverter
-                .convertExprToTrinoTupleDomain(andPredicate));
+        assertCastPredicateRejected(new CompoundPredicate(CompoundPredicate.Operator.AND,
+                safeComparison, castComparison));
         assertCastPredicateRejected(new CompoundPredicate(CompoundPredicate.Operator.OR,
                 safeComparison, castComparison));
+    }
+
+    @Test
+    public void testIntegerToStringOrderingAndNestedCastsStayLocal() throws AnalysisException {
+        SlotRef slot = new SlotRef(new TableName("t"), "c_int");
+        Expr text = new CastExpr(Type.STRING, slot, null);
+        // For k = 10, '10' < '2' is true but 10 < 2 is false.
+        assertCastPredicateRejected(new BinaryPredicate(Operator.LT, text, new StringLiteral("2")));
+        Expr nested = new CastExpr(Type.BIGINT, text, null);
+        assertCastPredicateRejected(new InPredicate(nested, ImmutableList.of(new IntLiteral(10, Type.BIGINT)), false));
     }
 
     @Test
@@ -764,7 +746,6 @@ public class TrinoConnectorPredicateTest {
                 .add(new SlotRef(new TableName("test_table"), "c_date"))
                 .add(new SlotRef(new TableName("test_table"), "c_short_timestamp"))
                 // .add(new SlotRef(new TableName("test_table"), "c_short_timestamp_timezone"))
-                .add(new SlotRef(new TableName("test_table"), "c_long_timestamp"))
                 .add(new SlotRef(new TableName("test_table"), "c_long_timestamp_timezone"))
                 .build();
     }
@@ -792,7 +773,6 @@ public class TrinoConnectorPredicateTest {
                 .add(new DateLiteral("1969-12-31", Type.DATEV2))
                 .add(new DateLiteral("1970-01-01 00:00:01.000001", Type.DATETIMEV2))
                 // .add(new DateLiteral("1970-01-01 00:00:00.000000", Type.DATETIMEV2))
-                .add(new DateLiteral("1970-01-01 00:00:01.000001", Type.DATETIMEV2))
                 .add(new DateLiteral("1970-01-01 08:00:01.000001", Type.DATETIMEV2))
                 .build();
     }
