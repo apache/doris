@@ -29,18 +29,12 @@
 #include <vector>
 
 #include "common/object_pool.h"
-#include "core/data_type/data_type_array.h"
-#include "core/data_type/data_type_number.h"
-#include "core/data_type/data_type_string.h"
-#include "core/data_type/data_type_struct.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/shared_state.h"
 #include "exec/scan/file_scanner_v2.h"
 #include "exec/scan/scanner.h"
 #include "exec/scan/scanner_scheduler.h"
-#include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/PlanNodes_types.h"
-#include "gen_cpp/Types_types.h"
 #include "runtime/descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
 
@@ -103,67 +97,6 @@ void expect_scanners_share_node_cache(FileScanLocalState* local_state, MockRunti
 }
 
 } // namespace
-
-TEST(FileScanOperatorTest, OnlyIsolatedArrayFieldFilterRunsInScanner) {
-    ObjectPool pool;
-    DescriptorTbl* descriptors = nullptr;
-    ASSERT_TRUE(create_one_tuple_descriptors(&pool, &descriptors).ok());
-    MockRuntimeState state;
-    state.set_desc_tbl(descriptors);
-
-    const auto integer = std::make_shared<DataTypeInt32>();
-    const auto item = std::make_shared<DataTypeStruct>(DataTypes {integer}, Strings {"price"});
-    const auto expr_node = [](TExprNodeType::type kind, const DataTypePtr& type, int children,
-                              const std::string& name = "") {
-        TExprNode node;
-        node.__set_node_type(kind);
-        node.__set_type(type->to_thrift());
-        node.__set_num_children(children);
-        if (!name.empty()) {
-            TFunction fn;
-            fn.name.__set_function_name(name);
-            fn.__set_binary_type(TFunctionBinaryType::BUILTIN);
-            node.__set_fn(fn);
-        }
-        return node;
-    };
-    auto field = expr_node(TExprNodeType::STRING_LITERAL, std::make_shared<DataTypeString>(), 0);
-    TStringLiteral key;
-    key.__set_value("price");
-    field.__set_string_literal(key);
-    auto value = expr_node(TExprNodeType::INT_LITERAL, integer, 0);
-    TIntLiteral price;
-    price.__set_value(100);
-    value.__set_int_literal(price);
-    TExpr predicate;
-    predicate.nodes = {expr_node(TExprNodeType::FUNCTION_CALL, std::make_shared<DataTypeUInt8>(), 2,
-                                 "array_contains"),
-                       expr_node(TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR,
-                                 std::make_shared<DataTypeArray>(integer), 2, "array_map"),
-                       expr_node(TExprNodeType::LAMBDA_FUNCTION_EXPR, integer, 1),
-                       expr_node(TExprNodeType::FUNCTION_CALL, integer, 2, "element_at"),
-                       expr_node(TExprNodeType::COLUMN_REF, item, 0),
-                       field,
-                       expr_node(TExprNodeType::SLOT_REF, std::make_shared<DataTypeArray>(item), 0),
-                       value};
-    auto plan = file_scan_plan_node();
-    plan.__set_conjuncts({predicate});
-    const auto check = [&](bool expected) {
-        FileScanOperatorX op(&pool, plan, 0, *descriptors, /*parallel_tasks=*/2);
-        ASSERT_TRUE(op.init(plan, &state).ok());
-        EXPECT_EQ(op._scanner_only_filter != nullptr, expected);
-    };
-    check(true);
-    // Registered, but no runtime filter has arrived at operator initialization.
-    plan.runtime_filters.emplace_back();
-    check(false);
-    plan.runtime_filters.clear();
-    plan.__set_conjuncts({predicate, predicate});
-    check(false);
-    plan.__set_conjuncts({predicate});
-    plan.conjuncts.front().nodes[3].fn.__set_binary_type(TFunctionBinaryType::PYTHON_UDF);
-    check(false);
-}
 
 // All instances of a node share cached log-tail and delete-file data. A per-instance cache
 // would reload the same entry when splits referencing it are assigned to different instances.

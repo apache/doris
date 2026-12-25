@@ -227,7 +227,7 @@ suite("test_outfile_parquet_one_nested_type", "p0") {
             )"""
         qt_select_load5 "SELECT * FROM ${nestedFile} ORDER BY user_id"
 
-        // Compare the scanner filter with the source table, including a match after NULLs.
+        // Compare file-local lambda filters with the source table, including a match after NULLs.
         ["array_contains(array_map(e -> e.i_info, ss_info), 2)",
          "array_contains(array_map(e -> e.s_info, ss_info), 'doris-nereids-5')"].each { predicate ->
             check_sqls_result_equal(
@@ -235,10 +235,9 @@ suite("test_outfile_parquet_one_nested_type", "p0") {
                 "SELECT user_id FROM ${export_table_name} WHERE ${predicate} ORDER BY user_id")
         }
 
-        // Other lambda bodies, enclosing expressions and sibling predicates stay unsupported.
+        // A safe lambda does not make its enclosing expression or another conjunct safe.
         def matches = "array_contains(array_map(e -> e.i_info, ss_info), 2)"
         ["element_at(array_map(e -> e.i_info, ss_info), 1) > random()",
-         "array_contains(array_map(e -> try_cast(e AS STRING), ss_info), 'other')",
          "assert_true(${matches}, 'missing')",
          "${matches} AND assert_true(user_id != 2, 'missing')"].each { predicate ->
             test {

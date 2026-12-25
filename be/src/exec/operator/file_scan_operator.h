@@ -17,10 +17,7 @@
 
 #pragma once
 
-#include <gen_cpp/Exprs_types.h>
-
 #include <cstdint>
-#include <memory>
 #include <string>
 
 #include "common/logging.h"
@@ -100,7 +97,6 @@ private:
             const std::set<std::string> fn_name) const override;
     std::shared_ptr<SplitSourceConnector> _split_source = nullptr;
     std::unique_ptr<format::parquet::ParquetProfileCache> _parquet_profile_cache;
-    bool _filter_in_scanner_only = false;
     int _max_scanners;
     TupleId _output_tuple_id = -1;
 };
@@ -115,7 +111,6 @@ public:
         _output_tuple_id = tnode.file_scan_node.tuple_id;
     }
 
-    Status init(const TPlanNode& tnode, RuntimeState* state) override;
     Status prepare(RuntimeState* state) override;
 
     // There's only one scan range for each backend in batch split mode. Each backend only starts up one ScanNode instance.
@@ -128,7 +123,6 @@ public:
 private:
     friend class FileScanLocalState;
 
-    std::unique_ptr<TExpr> _scanner_only_filter;
     const std::string _table_name;
     bool _batch_split_mode = false;
     // What this scan node's readers parse once and reuse across splits: iceberg delete files,

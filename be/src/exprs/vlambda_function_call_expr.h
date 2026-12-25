@@ -32,9 +32,23 @@ class VLambdaFunctionCallExpr : public VExpr {
 
 public:
     VLambdaFunctionCallExpr(const TExprNode& node) : VExpr(node) {}
+    VLambdaFunctionCallExpr(CloneNodeTag tag, const VLambdaFunctionCallExpr& other)
+            : VExpr(tag, other), _expr_name(other._expr_name) {}
     ~VLambdaFunctionCallExpr() override = default;
 
     const std::string& expr_name() const override { return _expr_name; }
+
+    Status clone_node(VExprSPtr* cloned_expr) const override {
+        DORIS_CHECK(cloned_expr != nullptr);
+        // A file reader may evaluate a copy before Scanner evaluates the original.
+        // Only allow one array (no length mismatch) and a deterministic, total expression.
+        if (_fn.name.function_name != "array_map" || _children.size() != 2 ||
+            !is_safe_to_execute_on_selected_rows()) {
+            return VExpr::clone_node(cloned_expr);
+        }
+        *cloned_expr = VLambdaFunctionCallExpr::create_shared(CloneNodeTag {}, *this);
+        return Status::OK();
+    }
 
     Status prepare(RuntimeState* state, const RowDescriptor& desc, VExprContext* context) override {
         RETURN_IF_ERROR_OR_PREPARED(VExpr::prepare(state, desc, context));
