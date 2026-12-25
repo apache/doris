@@ -48,7 +48,7 @@ final class PaimonReaderSelector {
     final PaimonNativeReadChecks nativeChecks;
     private final PaimonRustReadChecks rust;
     private final boolean forceJniScanner;
-    private final boolean requiresLogicalRead;
+    private final boolean requiresPaimonSdkReader;
     private final boolean testRustReader;
     private final Set<Long> variantSchemas;
     final boolean audit;
@@ -61,12 +61,12 @@ final class PaimonReaderSelector {
         this.projection = projection;
         nativeChecks = new PaimonNativeReadChecks(tables, table, handle);
         forceJniScanner = PaimonScanUtils.isForceJniScannerEnabled(session);
-        requiresLogicalRead = handle.requiresPaimonSdkReader();
+        requiresPaimonSdkReader = handle.requiresPaimonSdkReader();
         audit = "audit_log".equals(handle.getSysTableName());
         variantSchemas = projection.hasVariant
                 ? nativeChecks.physicalVariantSchemaIds(table, handle, table.rowType(), request.getColumns(), splits)
                 : Collections.emptySet();
-        nativeBlob = projection.hasBlob && !requiresLogicalRead && !forceJniScanner
+        nativeBlob = projection.hasBlob && !requiresPaimonSdkReader && !forceJniScanner
                 && !PaimonScanUtils.usesFallbackRead(table, handle);
         blobDescriptorIds = nativeBlob ? PaimonBlobScanPlanner.descriptorFieldIds(table, projection.projectedNames)
                 : Collections.emptyList();
@@ -105,7 +105,7 @@ final class PaimonReaderSelector {
 
     private boolean canReadRawFiles(Optional<List<RawFile>> files) {
         // System-table row kinds and nanosecond precision require a logical reader.
-        if (requiresLogicalRead || projection.needsNanosecondReader) {
+        if (requiresPaimonSdkReader || projection.needsNanosecondReader) {
             return false;
         }
         // Only raw Parquet or ORC files qualify. ORC cannot decode a physical Variant field.
