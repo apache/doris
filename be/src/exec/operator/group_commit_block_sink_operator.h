@@ -41,6 +41,10 @@ public:
         _finish_dependency =
                 std::make_shared<Dependency>(parent->operator_id(), parent->node_id(),
                                              parent->get_name() + "_FINISH_DEPENDENCY", true);
+        _create_plan_dependency = Dependency::create_shared(
+                parent->operator_id(), parent->node_id(), "CreateGroupCommitPlanDependency", true);
+        _put_block_dependency = Dependency::create_shared(parent->operator_id(), parent->node_id(),
+                                                          "GroupCommitPutBlockDependency", true);
     }
 
     ~GroupCommitBlockSinkLocalState() override;

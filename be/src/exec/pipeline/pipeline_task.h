@@ -271,7 +271,8 @@ private:
     OperatorXBase* _root;
     DataSinkOperatorPtr _sink;
 
-    // `_read_dependencies` is stored as same order as `_operators`
+    // After prepare(), the task retains the same dependencies until destruction.
+    // Read dependencies follow the order of _operators.
     std::vector<std::vector<DependencySPtr>> _read_dependencies;
     std::vector<DependencySPtr> _write_dependencies;
     std::vector<DependencySPtr> _finish_dependencies;

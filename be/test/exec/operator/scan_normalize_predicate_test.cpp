@@ -54,7 +54,7 @@ struct ScanNormalizePredicate : public ::testing::Test {
     }
     void check_nullable_constant_conjunct(bool wrap_const, uint8_t is_null, bool value) {
         auto local_state = std::make_shared<MockScanLocalState>(state.get(), op.get());
-        local_state->_scan_dependency = Dependency::create_shared(0, 0, "DEPENDENCY");
+        ASSERT_NE(local_state->_scan_dependency, nullptr);
         ColumnPtr column = ColumnHelper::create_nullable_column<DataTypeBool>({value}, {is_null});
         if (wrap_const) {
             column = ColumnConst::create(column, 1);
@@ -99,7 +99,7 @@ TEST_F(ScanNormalizePredicate, test_eval_const_conjuncts1) {
             ColumnConst::create(ColumnHelper::create_column<DataTypeBool>({false}), 1));
     EXPECT_TRUE(fn_eq->is_constant());
 
-    local_state->_scan_dependency = Dependency::create_shared(0, 0, "DEPENDENCY");
+    ASSERT_NE(local_state->_scan_dependency, nullptr);
 
     EXPECT_FALSE(local_state->_scan_dependency->ready());
     EXPECT_FALSE(local_state->_eos);
@@ -129,7 +129,7 @@ TEST_F(ScanNormalizePredicate, test_eval_const_conjuncts2) {
     fn_eq->set_const_expr_col(ColumnHelper::create_column<DataTypeBool>({false}));
     EXPECT_TRUE(fn_eq->is_constant());
 
-    local_state->_scan_dependency = Dependency::create_shared(0, 0, "DEPENDENCY");
+    ASSERT_NE(local_state->_scan_dependency, nullptr);
 
     EXPECT_FALSE(local_state->_scan_dependency->ready());
     EXPECT_FALSE(local_state->_eos);
@@ -320,7 +320,7 @@ TEST_F(ScanNormalizePredicate, test_is_predicate_acting_on_slot3) {
     local_state->_slot_id_to_predicates[SlotId] = std::vector<std::shared_ptr<ColumnPredicate>>();
     op->_slot_id_to_slot_desc[SlotId] = &slot_desc;
 
-    local_state->_scan_dependency = Dependency::create_shared(0, 0, "DEPENDENCY");
+    ASSERT_NE(local_state->_scan_dependency, nullptr);
 
     EXPECT_FALSE(local_state->_scan_dependency->ready());
     EXPECT_FALSE(local_state->_eos);
@@ -560,7 +560,7 @@ TEST_F(ScanNormalizePredicate, test_is_predicate_acting_on_slot7) {
         state->use_set = true;
         state->hybrid_set->insert(nullptr, 0);
 
-        local_state->_scan_dependency = Dependency::create_shared(0, 0, "DEPENDENCY");
+        ASSERT_NE(local_state->_scan_dependency, nullptr);
 
         EXPECT_FALSE(local_state->_scan_dependency->ready());
         EXPECT_FALSE(local_state->_eos);

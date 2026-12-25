@@ -237,8 +237,10 @@ class ScanOperatorX;
 template <typename Derived>
 class ScanLocalState : public ScanLocalStateBase {
     ENABLE_FACTORY_CREATOR(ScanLocalState);
-    ScanLocalState(RuntimeState* state, OperatorXBase* parent)
-            : ScanLocalStateBase(state, parent) {}
+    ScanLocalState(RuntimeState* state, OperatorXBase* parent) : ScanLocalStateBase(state, parent) {
+        _scan_dependency = Dependency::create_shared(parent->operator_id(), parent->node_id(),
+                                                     parent->get_name() + "_DEPENDENCY");
+    }
     ~ScanLocalState() override = default;
 
     Status init(RuntimeState* state, LocalStateInfo& info) override;

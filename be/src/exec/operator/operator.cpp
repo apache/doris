@@ -782,8 +782,6 @@ template <typename Writer, typename Parent>
     requires(std::is_base_of_v<AsyncResultWriter, Writer>)
 Status AsyncWriterSink<Writer, Parent>::init(RuntimeState* state, LocalSinkStateInfo& info) {
     RETURN_IF_ERROR(Base::init(state, info));
-    _async_writer_dependency = Dependency::create_shared(_parent->operator_id(), _parent->node_id(),
-                                                         "AsyncWriterDependency", true);
     _writer.reset(new Writer(info.tsink, _output_vexpr_ctxs, _async_writer_dependency,
                              _finish_dependency));
 

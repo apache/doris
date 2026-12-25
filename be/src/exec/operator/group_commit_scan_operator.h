@@ -34,7 +34,10 @@ public:
     using Parent = GroupCommitOperatorX;
     ENABLE_FACTORY_CREATOR(GroupCommitLocalState);
     GroupCommitLocalState(RuntimeState* state, OperatorXBase* parent)
-            : ScanLocalState(state, parent) {}
+            : ScanLocalState(state, parent) {
+        _get_block_dependency = Dependency::create_shared(parent->operator_id(), parent->node_id(),
+                                                          "GroupCommitGetBlockDependency", true);
+    }
     Status init(RuntimeState* state, LocalStateInfo& info) override;
     std::shared_ptr<LoadBlockQueue> load_block_queue = nullptr;
     std::vector<Dependency*> dependencies() const override {

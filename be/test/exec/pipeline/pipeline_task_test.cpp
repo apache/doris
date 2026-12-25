@@ -330,9 +330,25 @@ TEST_F(PipelineTaskTest, TEST_PREPARE) {
         std::vector<TScanRangeParams> scan_range;
         int sender_id = 0;
         TDataSink tsink;
-        EXPECT_TRUE(task->prepare(scan_range, sender_id, tsink).ok());
+        ASSERT_TRUE(task->prepare(scan_range, sender_id, tsink).ok());
         EXPECT_EQ(task->_exec_state, PipelineTask::State::RUNNABLE);
     }
+
+    // A downstream task can finish before this task has opened its operators.
+    auto* source = _runtime_state->get_local_state(task->_source->operator_id());
+    auto* sink = _runtime_state->get_sink_local_state();
+    auto* read = source->dependencies().front();
+    auto* write = sink->dependencies().front();
+    auto* finish = sink->finishdependency();
+    read->block();
+    write->block();
+    finish->block();
+    task->unblock_all_dependencies(PipelineId {1});
+    EXPECT_FALSE(task->_opened);
+    EXPECT_TRUE(task->_wake_up_early);
+    EXPECT_TRUE(read->ready());
+    EXPECT_TRUE(write->ready());
+    EXPECT_TRUE(finish->ready());
 }
 
 TEST_F(PipelineTaskTest, TEST_PREPARE_ERROR) {
@@ -516,9 +532,14 @@ TEST_F(PipelineTaskTest, TEST_EXECUTE) {
         EXPECT_FALSE(task->_opened);
         EXPECT_FALSE(task->_execution_dependencies.back()->ready());
         EXPECT_FALSE(task->_execution_dependencies.back()->_callbacks.empty());
-        EXPECT_TRUE(task->_read_dependencies.empty());
-        EXPECT_TRUE(task->_write_dependencies.empty());
-        EXPECT_TRUE(task->_finish_dependencies.empty());
+        ASSERT_EQ(task->_read_dependencies.size(), 1);
+        ASSERT_EQ(task->_read_dependencies.front().size(), 1);
+        EXPECT_EQ(task->_read_dependencies.front().front().get(), read_dep);
+        ASSERT_EQ(task->_write_dependencies.size(), 1);
+        EXPECT_EQ(task->_write_dependencies.front().get(), write_dep);
+        ASSERT_EQ(task->_finish_dependencies.size(), 2);
+        EXPECT_EQ(task->_finish_dependencies.back().get(),
+                  _runtime_state->get_sink_local_state()->finishdependency());
         EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
     }
     constexpr size_t batch = SpillFile::MIN_SPILL_WRITE_BATCH_MEM;
