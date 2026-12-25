@@ -128,3 +128,19 @@
 1	10	\N
 1	99	\N
 
+-- !null_equal --
+1
+
+-- !null_inserted --
+\N	\N
+\N	10
+1	20
+
+-- !null_safe --
+2
+
+-- !null_updated --
+\N	1
+\N	11
+1	20
+

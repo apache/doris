@@ -119,23 +119,23 @@
 -- !cdf_mr_mixed --
 5	505	b	insert	2
 
--- !rows_mr_sync --
+-- !rows_mr_mixed_cdf --
 1	10	a
 2	20	a
 3	30	a
 4	40	b
 5	505	b
 
--- !old_mr_sync --
+-- !old_mr_mixed_cdf --
 1	10	a
 2	20	a
 3	30	a
 4	40	b
 
--- !history_mr_sync --
+-- !history_mr_mixed_cdf --
 2	WRITE	1
 
--- !cdf_mr_sync --
+-- !cdf_mr_mixed_cdf --
 5	505	b	insert	2
 
 -- !winner_schema --

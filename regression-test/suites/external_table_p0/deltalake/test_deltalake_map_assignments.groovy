@@ -52,7 +52,7 @@ suite("test_deltalake_map_assignments", "p0,external,deltalake,external_docker")
                     "on t.id=s.id when matched then update set codes=s.codes",
                     "on t.id=s.id when matched then update set codes='{01:X,1:Y}'",
                     "on false when not matched then insert(id,codes) values(s.id,s.codes)",
-                    "on false when not matched by source then update set codes=t.raw_keys"]) {
+                    "on t.id=s.id when matched then update set codes=t.raw_keys"]) {
                 test {
                     sql "merge into ${table} t using ${src} s ${action}"
                     exception collision

@@ -90,16 +90,6 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     @Override
-    public boolean supportsMergeStar() {
-        return true;
-    }
-
-    @Override
-    public boolean supportsMergeNotMatchedBySource() {
-        return true;
-    }
-
-    @Override
     public boolean requiresStrictRowLevelAssignments() {
         return true;
     }

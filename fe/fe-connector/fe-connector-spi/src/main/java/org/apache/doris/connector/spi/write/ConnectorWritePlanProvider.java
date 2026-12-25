@@ -239,11 +239,6 @@ public interface ConnectorWritePlanProvider {
         return false;
     }
 
-    /** Whether a MERGE can change target rows for which there is no matching source row. */
-    default boolean supportsMergeNotMatchedBySource() {
-        return false;
-    }
-
     /**
      * Fail a selected UPDATE or MERGE assignment when its value cannot be converted to the
      * target type, even when the session allows a failed cast to produce NULL. This applies
@@ -259,11 +254,6 @@ public interface ConnectorWritePlanProvider {
      * This does not authorize adding or dropping fields.
      */
     default boolean matchesRowLevelStructFieldsByName() {
-        return false;
-    }
-
-    /** Bind UPDATE SET * and INSERT * by name against the existing target columns. */
-    default boolean supportsMergeStar() {
         return false;
     }
 

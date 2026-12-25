@@ -85,8 +85,8 @@ suite("test_deltalake_assignment_casts", "p0,external,deltalake,external_docker"
                 exception "out of range for type int"
             }
             test {
-                sql """merge into ${table} t using (select 2 id) s on t.id=s.id
-                        when not matched by source then update set n=t.wide"""
+                sql """merge into ${table} t using (select 1 id) s on t.id=s.id
+                        when matched then update set n=t.wide"""
                 exception "out of range for type int"
             }
             quickTest("${mode}_unchanged", history)

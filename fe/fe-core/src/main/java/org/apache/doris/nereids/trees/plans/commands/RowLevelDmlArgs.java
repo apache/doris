@@ -20,12 +20,10 @@ package org.apache.doris.nereids.trees.plans.commands;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.plans.commands.merge.MergeClauses;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeMatchedClause;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeNotMatchedClause;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 
-import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
@@ -36,8 +34,9 @@ import java.util.Optional;
  * <p>The dispatching command ({@code UpdateCommand}/{@code DeleteFromCommand}/{@code MergeIntoCommand})
  * resolves the table (preserving its own swallow/throw discipline) and builds the matching variant via the
  * {@code forDelete}/{@code forUpdate}/{@code forMerge} factories. Fields are a union across the three
- * operations; only the relevant ones are populated per factory. UPDATE and MERGE forward their
- * optional CTE. DELETE supplies the complete logical query.</p>
+ * operations; only the relevant ones are populated per factory. {@code cte} is forwarded for MERGE only —
+ * UPDATE/DELETE drop it, faithful to {@code ExternalRowLevelUpdatePlanBuilder}/
+ * {@code ExternalRowLevelDeletePlanBuilder}, which carry no CTE.</p>
  */
 public final class RowLevelDmlArgs {
 
@@ -60,13 +59,15 @@ public final class RowLevelDmlArgs {
     private final Optional<LogicalPlan> cte;
     private final LogicalPlan source;
     private final Expression onClause;
-    private final MergeClauses mergeClauses;
+    private final List<MergeMatchedClause> matchedClauses;
+    private final List<MergeNotMatchedClause> notMatchedClauses;
 
     private RowLevelDmlArgs(TableIf table, List<String> nameParts, String tableAlias, LogicalPlan logicalQuery,
             boolean isTempPart, List<String> partitions, List<EqualTo> assignments,
             boolean deduplicateTargetRows,
             List<String> targetNameParts, Optional<String> targetAlias, Optional<LogicalPlan> cte, LogicalPlan source,
-            Expression onClause, MergeClauses mergeClauses) {
+            Expression onClause, List<MergeMatchedClause> matchedClauses,
+            List<MergeNotMatchedClause> notMatchedClauses) {
         this.table = table;
         this.nameParts = nameParts;
         this.tableAlias = tableAlias;
@@ -80,21 +81,22 @@ public final class RowLevelDmlArgs {
         this.cte = cte;
         this.source = source;
         this.onClause = onClause;
-        this.mergeClauses = mergeClauses;
+        this.matchedClauses = matchedClauses;
+        this.notMatchedClauses = notMatchedClauses;
     }
 
     /** Arguments for a DELETE (mirrors the legacy {@code ExternalRowLevelDeletePlanBuilder} constructor inputs). */
     public static RowLevelDmlArgs forDelete(TableIf table, List<String> nameParts, String tableAlias,
             boolean isTempPart, List<String> partitions, LogicalPlan logicalQuery) {
         return new RowLevelDmlArgs(table, nameParts, tableAlias, logicalQuery, isTempPart, partitions,
-                null, false, null, null, null, null, null, null);
+                null, false, null, null, null, null, null, null, null);
     }
 
     public static RowLevelDmlArgs forDelete(TableIf table, List<String> nameParts, String tableAlias,
             boolean isTempPart, List<String> partitions, LogicalPlan logicalQuery,
             boolean deduplicateTargetRows) {
         return new RowLevelDmlArgs(table, nameParts, tableAlias, logicalQuery, isTempPart, partitions,
-                null, deduplicateTargetRows, null, null, null, null, null, null);
+                null, deduplicateTargetRows, null, null, null, null, null, null, null);
     }
 
     /** Arguments for an UPDATE (mirrors the legacy {@code ExternalRowLevelUpdatePlanBuilder} constructor inputs). */
@@ -106,21 +108,15 @@ public final class RowLevelDmlArgs {
     public static RowLevelDmlArgs forUpdate(TableIf table, List<String> nameParts, String tableAlias,
             List<EqualTo> assignments, LogicalPlan logicalQuery, Optional<LogicalPlan> cte) {
         return new RowLevelDmlArgs(table, nameParts, tableAlias, logicalQuery, false, null,
-                assignments, false, null, null, cte, null, null, null);
+                assignments, false, null, null, cte, null, null, null, null);
     }
 
     /** Arguments for a MERGE INTO (mirrors the legacy {@code ExternalRowLevelMergePlanBuilder} constructor inputs). */
     public static RowLevelDmlArgs forMerge(TableIf table, List<String> targetNameParts, Optional<String> targetAlias,
             Optional<LogicalPlan> cte, LogicalPlan source, Expression onClause,
             List<MergeMatchedClause> matchedClauses, List<MergeNotMatchedClause> notMatchedClauses) {
-        return forMerge(table, targetNameParts, targetAlias, cte, source, onClause,
-                new MergeClauses(matchedClauses, notMatchedClauses, Collections.emptyList()));
-    }
-
-    public static RowLevelDmlArgs forMerge(TableIf table, List<String> targetNameParts, Optional<String> targetAlias,
-            Optional<LogicalPlan> cte, LogicalPlan source, Expression onClause, MergeClauses clauses) {
         return new RowLevelDmlArgs(table, null, null, null, false, null, null,
-                false, targetNameParts, targetAlias, cte, source, onClause, clauses);
+                false, targetNameParts, targetAlias, cte, source, onClause, matchedClauses, notMatchedClauses);
     }
 
     public TableIf getTable() {
@@ -175,15 +171,11 @@ public final class RowLevelDmlArgs {
         return onClause;
     }
 
-    public MergeClauses getMergeClauses() {
-        return mergeClauses;
-    }
-
     public List<MergeMatchedClause> getMatchedClauses() {
-        return mergeClauses.getMatched();
+        return matchedClauses;
     }
 
     public List<MergeNotMatchedClause> getNotMatchedClauses() {
-        return mergeClauses.getNotMatched();
+        return notMatchedClauses;
     }
 }

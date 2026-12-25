@@ -53,41 +53,7 @@ suite("test_deltalake_catalog_row_changes", "p0,external,deltalake,external_dock
                 byName ? "table_changes('${spark}',${first},${last})" :
                         "table_changes_by_path('${location}',${first},${last})"
             }
-            quickTest("update_${name}", "update ${target} set n=n+10,p='moved' where id=1")
-            quickTest("mixed_${name}", """merge into ${target} t using
-                    (select 2 id,0 n union all select 3,31 union all select 5,50) s on t.id=s.id
-                    when matched and s.n=0 then delete
-                    when matched then update set n=s.n,p='new'
-                    when not matched then insert (id,n,p) values(s.id,s.n,null)
-                    when not matched by source and id=4 then update set n=-n""")
-            quickTest("vectors_${name}", "select sum(deletion_vector_cardinality) from ${files}")
-            String cols = "id,n,p,_change_type,_commit_version"
-            String order = "order by _commit_version,id,_change_type"
-            String before = """select ${cols} from table_changes('table'='${target}',
-                    'start_version'='2','end_version'='3') ${order}"""
-            quickTest("changes_${name}", before)
-            if (byName || location) {
-                assertSparkDorisResultEquals(reference("select ${cols} from ${feed(2,3)} ${order}"), sql(before))
-            }
-
-            // Rewrite a file which still has a DV, preserving the untouched row and its identity.
-            sql "alter table ${ddlTarget} set ('delta.enableDeletionVectors'='false')"
-            sql "refresh table ${target}"
-            quickTest("cow_${name}", """merge into ${target} t using
-                    (select 5 id,cast(4000000000 as bigint) n,'evolved' note,cast(null as string) p union all
-                        select 6,600,'extra',null union all select 7,700,'old-vector','a') s
-                    on s.id=t.id when matched then update set * when not matched then insert *""")
-            quickTest("consumed_${name}", "select count(*) from ${files} where has_deletion_vector")
-            quickTest("history_${name}", """select version,operation,readVersion from ${history}
-                    where operation in ('UPDATE','MERGE') order by version""")
-            quickTest("old_${name}", "select id,n,p from ${target} for version as of 1 order by id")
-            String latest = "select * from ${target} order by id"
-            quickTest("rows_${name}", latest)
-            String full = "id,n,p,note,_change_type,_commit_version"
-            String changes = """select ${full} from table_changes('table'='${target}',
-                    'start_version'='5','end_version'='5') ${order}"""
-            quickTest("late_cdf_${name}", changes)
-            if (name == "uc_managed") {
+            def checkManagedLog = { boolean publicationDue ->
                 String api = "${uri}/api/2.1/unity-catalog/delta/v1/catalogs/doris_delta/schemas/${db}/tables/${name}"
                 def window = new JsonSlurper().parse(new URL(api))
                 assertEquals(sql("select max(version) from ${history}")[0][0] as long,
@@ -98,13 +64,67 @@ suite("test_deltalake_catalog_row_changes", "p0,external,deltalake,external_dock
                 assertNotNull(pending)
                 if (window.metadata.location.startsWith("file:")) {
                     def log = new File(new File(new URI(window.metadata.location)), "_delta_log")
-                    assertTrue(new File(log, "_staged_commits/${pending['file-name']}").isFile())
-                    assertFalse(new File(log, String.format("%020d.json", pending.version)).exists())
+                    File staged = new File(log, "_staged_commits/${pending['file-name']}")
+                    File numbered = new File(log, String.format("%020d.json", pending.version))
+                    assertTrue(staged.isFile())
+                    if (publicationDue) {
+                        assertTrue(numbered.isFile())
+                        assertEquals(-1L, java.nio.file.Files.mismatch(staged.toPath(), numbered.toPath()))
+                    } else {
+                        assertFalse(numbered.exists())
+                    }
                 }
+            }
+            quickTest("update_${name}", "update ${target} set n=n+10,p='moved' where id=1")
+            quickTest("mixed_${name}", """merge into ${target} t using
+                    (select 2 id,0 n union all select 3,31 union all select 4,40 union all select 5,50) s on t.id=s.id
+                    when matched and s.n=0 then delete
+                    when matched and s.id=4 then update set n=-t.n
+                    when matched then update set n=s.n,p='new'
+                    when not matched then insert (id,n,p) values(s.id,s.n,null)""")
+            quickTest("vectors_${name}", "select sum(deletion_vector_cardinality) from ${files}")
+            String cols = "id,n,p,_change_type,_commit_version"
+            String order = "order by _commit_version,id,_change_type"
+            String before = """select ${cols} from table_changes('table'='${target}',
+                    'start_version'='2','end_version'='3') ${order}"""
+            quickTest("changes_${name}", before)
+            if (name == "uc_managed") {
+                checkManagedLog(false)
+            }
+            if (byName || location) {
+                assertSparkDorisResultEquals(reference("select ${cols} from ${feed(2,3)} ${order}"), sql(before))
+            }
+
+            // UC requires deletion vectors on managed tables. External tables exercise
+            // a CoW rewrite over an existing vector. Both paths must preserve the survivor's ID.
+            boolean managed = name == "uc_managed"
+            if (!managed) {
+                sql "alter table ${ddlTarget} set ('delta.enableDeletionVectors'='false')"
+                sql "refresh table ${target}"
+            }
+            int mergeVersion = managed ? 4 : 5
+            quickTest("merge_again_${name}", """merge into ${target} t using
+                    (select 5 id,cast(4000000000 as bigint) n,'updated' note,cast(null as string) p union all
+                        select 6,600,'extra',null union all select 7,700,'old-vector','a') s
+                    on s.id=t.id when matched then update set n=s.n,p=s.p,note=s.note
+                    when not matched then insert (id,n,p,note) values (s.id,s.n,s.p,s.note)""")
+            quickTest("remaining_vectors_${name}", "select count(*) from ${files} where has_deletion_vector")
+            quickTest("history_${name}", """select version,operation,readVersion from ${history}
+                    where operation in ('UPDATE','MERGE') order by version""")
+            quickTest("old_${name}", "select id,n,p from ${target} for version as of 1 order by id")
+            String latest = "select * from ${target} order by id"
+            quickTest("rows_${name}", latest)
+            String full = "id,n,p,note,_change_type,_commit_version"
+            String changes = """select ${full} from table_changes('table'='${target}',
+                    'start_version'='${mergeVersion}','end_version'='${mergeVersion}') ${order}"""
+            quickTest("late_cdf_${name}", changes)
+            if (managed) {
+                // The fourth pending commit triggers publication of the numbered log files.
+                checkManagedLog(true)
             }
             if (byName || location) {
                 assertSparkDorisResultEquals(reference("select * from ${spark} order by id"), sql(latest))
-                assertSparkDorisResultEquals(reference("select ${full} from ${feed(5,5)} ${order}"), sql(changes))
+                assertSparkDorisResultEquals(reference("select ${full} from ${feed(mergeVersion,mergeVersion)} ${order}"), sql(changes))
                 String lineage = "select id,_metadata.row_id,_metadata.row_commit_version from ${spark}"
                 def original = reference("${lineage} version as of 1 order by id")
                 def after = reference("${lineage} order by id")

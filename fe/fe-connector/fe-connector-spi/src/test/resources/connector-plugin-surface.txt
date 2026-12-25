@@ -362,8 +362,6 @@ org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#requiresPartitio
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#requiresRowLevelWriteDistribution():boolean
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#requiresStrictRowLevelAssignments():boolean
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#supportedOperations():java.util.Set
-org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#supportsMergeNotMatchedBySource():boolean
-org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#supportsMergeStar():boolean
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#supportsWriteBranch():boolean
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#validateRowLevelDml(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle,org.apache.doris.connector.spi.write.ConnectorRowLevelDmlRequest):void
 org.apache.doris.extension.spi.Plugin#close():void

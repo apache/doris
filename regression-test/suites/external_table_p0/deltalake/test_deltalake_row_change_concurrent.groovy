@@ -28,7 +28,7 @@ suite("test_deltalake_row_change_concurrent", "p0,external,deltalake,external_do
     String warehouse = support.warehouse
     String db = "m5_concurrent"
     def modes = [up_same:true, up_disjoint:false, up_dv_disjoint:true, up_self:false,
-                 mr_absent:true, mr_mixed:false, mr_sync:true, mr_schema:false,
+                 mr_absent:true, mr_mixed:false, mr_mixed_cdf:true, mr_schema:false,
                  up_cancel:true, mr_cancel:false, up_replaced:false]
     support.filesystem("delta_change_seed", db)
     for (def scenario in modes) {
@@ -71,9 +71,10 @@ suite("test_deltalake_row_change_concurrent", "p0,external,deltalake,external_do
                                 when not matched then insert values(s.id,s.n,'c')"""
                         if (name == "mr_absent") {
                             statement = "${merge} when not matched then insert values(s.id,s.n,'c')"
-                        } else if (name == "mr_sync") {
-                            statement = """${merge} when not matched by source and id=2 then update set n=-n
-                                    when not matched by source and id=3 then delete"""
+                        } else if (name == "mr_mixed_cdf") {
+                            statement = """merge into ${target} t using (select 2 id union all select 3) s
+                                    on t.id=s.id when matched and s.id=2 then update set n=-t.n
+                                    when matched then delete"""
                         }
                     }
                     String error = update ? "UPDATE conflicts with version" : "MERGE conflicts with target version"
@@ -90,7 +91,7 @@ suite("test_deltalake_row_change_concurrent", "p0,external,deltalake,external_do
                     def closed = new CountDownLatch(1)
                     def release = new CountDownLatch(1)
                     def connection = new AtomicLong()
-                    // mr_sync has one DV, a data file, a postimage and one combined old-image file.
+                    // mr_mixed_cdf has one DV, a data file, a postimage and one combined old-image file.
                     int minimum = [mr_absent:2, mr_mixed:6, mr_cancel:6].get(name, 4)
                     callback.set({ entry ->
                         if (entry.Name == name && closed.count
@@ -123,7 +124,7 @@ suite("test_deltalake_row_change_concurrent", "p0,external,deltalake,external_do
                         assertEquals(pending, inventory(location, true) - original)
                         assertTrue(pending.any { it.endsWith(".parquet") })
                         assertTrue(pending.any { it.startsWith("_change_data/") })
-                        if (name == "mr_sync") {
+                        if (name == "mr_mixed_cdf") {
                             def events = pending.findAll { it.startsWith("_change_data/") }.collect { file ->
                                 reference("""select _change_type from parquet.`${location}/${file}`
                                         order by _change_type""").collect { it[0] }

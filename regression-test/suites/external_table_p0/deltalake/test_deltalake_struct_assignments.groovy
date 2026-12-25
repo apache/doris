@@ -68,12 +68,14 @@ suite("test_deltalake_struct_assignments", "p0,external,deltalake,external_docke
             // A nullable source slot, an all-null struct, a null array element and a missing target row.
             String child = """named_struct('b',cast(number*10+2 as int),'a',cast(number*10+1 as int))"""
             String absent = "named_struct('b',cast(null as int),'a',cast(null as int))"
-            quickTest("${mode}_star", """merge into ${table} t using
+            quickTest("${mode}_explicit", """merge into ${table} t using
                     (select cast(number+1 as int) id,
                         case when number=1 then null when number=2 then ${absent} else ${child} end obj,
                         if(number=1,null,array(${child},null)) items, map('x',${child}) labels,cast(null as string) memo
                      from numbers('number'='3')) s on t.id=s.id
-                    when matched then update set * when not matched then insert *""")
+                    when matched then update set obj=s.obj,items=s.items,labels=s.labels,memo=s.memo
+                    when not matched then insert (id,obj,items,labels,memo)
+                        values (s.id,s.obj,s.items,s.labels,s.memo)""")
             quickTest("${mode}_aligned", "select ${projection} from ${table} order by id")
             quickTest("${mode}_named", """merge into ${table} t using
                     (select 1 id, ${pair} obj, 'new' memo) s on t.id=s.id

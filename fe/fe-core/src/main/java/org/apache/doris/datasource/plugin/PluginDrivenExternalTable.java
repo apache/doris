@@ -439,14 +439,6 @@ public class PluginDrivenExternalTable extends ExternalTable {
         return withRowLevelWriteProvider(ConnectorWritePlanProvider::requiresMergeMatchTracking);
     }
 
-    public boolean supportsMergeStar() {
-        return withRowLevelWriteProvider(ConnectorWritePlanProvider::supportsMergeStar);
-    }
-
-    public boolean supportsMergeNotMatchedBySource() {
-        return withRowLevelWriteProvider(ConnectorWritePlanProvider::supportsMergeNotMatchedBySource);
-    }
-
     public boolean requiresStrictRowLevelAssignments() {
         return withRowLevelWriteProvider(ConnectorWritePlanProvider::requiresStrictRowLevelAssignments);
     }

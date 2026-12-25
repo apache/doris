@@ -426,13 +426,13 @@ nonExplainableDmlStatement
     ;
 
 mergeMatchedClause
-    : WHEN (MATCHED | NOT MATCHED BY SOURCE) (AND casePredicate=expression)? THEN
-        (UPDATE SET (updateAssignmentSeq | ASTERISK) | DELETE)
+    : WHEN MATCHED (AND casePredicate=expression)? THEN
+        (UPDATE SET updateAssignmentSeq | DELETE)
     ;
 
 mergeNotMatchedClause
     : WHEN NOT MATCHED (AND casePredicate=expression)? THEN
-        INSERT (ASTERISK | cols=identifierList? VALUES rowConstructor)
+        INSERT cols=identifierList? VALUES rowConstructor
     ;
 
 createStatement
@@ -2653,7 +2653,6 @@ nonReserved
     | SNAPSHOT
     | SNAPSHOTS
     | SONAME
-    | SOURCE
     | SPLIT
     | SQL
     | STAGE

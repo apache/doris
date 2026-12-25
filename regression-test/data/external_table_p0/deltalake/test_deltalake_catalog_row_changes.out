@@ -18,16 +18,16 @@
 4	40	b	update_preimage	3
 5	50	\N	insert	3
 
--- !cow_uc_managed --
+-- !merge_again_uc_managed --
 3
 
--- !consumed_uc_managed --
-0
+-- !remaining_vectors_uc_managed --
+1
 
 -- !history_uc_managed --
 2	UPDATE	1
 3	MERGE	2
-5	MERGE	4
+4	MERGE	3
 
 -- !old_uc_managed --
 1	10	a
@@ -41,23 +41,23 @@
 1	20	moved	\N
 3	31	new	\N
 4	-40	b	\N
-5	4000000000	\N	evolved
+5	4000000000	\N	updated
 6	600	\N	extra
 7	700	a	old-vector
 8	80	a	\N
 
 -- !late_cdf_uc_managed --
-5	4000000000	\N	evolved	update_postimage	5
-5	50	\N	\N	update_preimage	5
-6	600	\N	extra	insert	5
-7	700	a	old-vector	update_postimage	5
-7	70	a	\N	update_preimage	5
+5	4000000000	\N	updated	update_postimage	4
+5	50	\N	\N	update_preimage	4
+6	600	\N	extra	insert	4
+7	700	a	old-vector	update_postimage	4
+7	70	a	\N	update_preimage	4
 
 -- !after_spark_uc_managed --
 1	20	moved	\N
 3	31	new	\N
 4	-40	b	\N
-5	4000000001	\N	evolved
+5	4000000001	\N	updated
 6	600	\N	extra
 7	700	a	old-vector
 8	80	a	\N
@@ -81,10 +81,10 @@
 4	40	b	update_preimage	3
 5	50	\N	insert	3
 
--- !cow_uc_external --
+-- !merge_again_uc_external --
 3
 
--- !consumed_uc_external --
+-- !remaining_vectors_uc_external --
 0
 
 -- !history_uc_external --
@@ -104,13 +104,13 @@
 1	20	moved	\N
 3	31	new	\N
 4	-40	b	\N
-5	4000000000	\N	evolved
+5	4000000000	\N	updated
 6	600	\N	extra
 7	700	a	old-vector
 8	80	a	\N
 
 -- !late_cdf_uc_external --
-5	4000000000	\N	evolved	update_postimage	5
+5	4000000000	\N	updated	update_postimage	5
 5	50	\N	\N	update_preimage	5
 6	600	\N	extra	insert	5
 7	700	a	old-vector	update_postimage	5
@@ -120,7 +120,7 @@
 1	20	moved	\N
 3	31	new	\N
 4	-40	b	\N
-5	4000000001	\N	evolved
+5	4000000001	\N	updated
 6	600	\N	extra
 7	700	a	old-vector
 8	80	a	\N
@@ -144,10 +144,10 @@
 4	40	b	update_preimage	3
 5	50	\N	insert	3
 
--- !cow_glue_rows --
+-- !merge_again_glue_rows --
 3
 
--- !consumed_glue_rows --
+-- !remaining_vectors_glue_rows --
 0
 
 -- !history_glue_rows --
@@ -167,13 +167,13 @@
 1	20	moved	\N
 3	31	new	\N
 4	-40	b	\N
-5	4000000000	\N	evolved
+5	4000000000	\N	updated
 6	600	\N	extra
 7	700	a	old-vector
 8	80	a	\N
 
 -- !late_cdf_glue_rows --
-5	4000000000	\N	evolved	update_postimage	5
+5	4000000000	\N	updated	update_postimage	5
 5	50	\N	\N	update_preimage	5
 6	600	\N	extra	insert	5
 7	700	a	old-vector	update_postimage	5
@@ -183,7 +183,8 @@
 1	20	moved	\N
 3	31	new	\N
 4	-40	b	\N
-5	4000000001	\N	evolved
+5	4000000001	\N	updated
 6	600	\N	extra
 7	700	a	old-vector
 8	80	a	\N
+

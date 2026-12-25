@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.action.ProfileAction
+
 suite("test_deltalake_merge", "p0,external,deltalake,external_docker") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableDeltaLakeTest"))) {
         return
@@ -136,16 +138,93 @@ suite("test_deltalake_merge", "p0,external,deltalake,external_docker") {
             "qt_${mode}_continued"(current)
             assertSparkDorisResultEquals(reference("select * from delta.`${path}` order by id"), sql(current))
         }
+
+        // Keep the batch below writer scaling thresholds. Random routing used to put
+        // every new partition on one writer, exceeding its default limit of 128.
+        def live = sql_return_maparray("show backends").count { it.Alive.toString().equalsIgnoreCase("true") }
+        if (live >= 2) {
+            sql "set enable_strict_consistency_dml=false"
+            sql "set enable_iceberg_merge_partitioning=false"
+            sql "set parallel_pipeline_task_num=2"
+            sql "set enable_profile=true"
+            sql "set profile_level=2"
+            def profiles = new ProfileAction(context)
+            for (String mode in ["dv", "cow"]) {
+                String table = "route_${mode}"
+                String path = "${support.warehouse}/m5_merge/${table}"
+                String spark = "delta.`${path}`"
+                sql "drop table if exists ${table}"
+                sql """create table ${table} (id int,n int,p string) partition by list(p) ()
+                        properties ('delta.enableDeletionVectors'='${mode == "dv"}',
+                            'delta.enableRowTracking'='true','delta.enableChangeDataFeed'='true')"""
+                sql """insert into ${table} select number,number,concat('old',cast(number%12 as string))
+                        from numbers('number'='384')"""
+                String move = """update ${table} set p=concat('new',cast(id as string)) where id<192"""
+                String token = "m5_route_" + UUID.randomUUID().toString().replace("-", "")
+                String mixed = """merge into ${table} t using
+                        (select cast(number+192 as int) id from numbers('number'='216')) s on t.id=s.id
+                        when matched and s.id%3=0 then delete
+                        when matched then update set n=-t.n,p=concat('m',cast(s.id%48 as string))
+                        when not matched then insert (id,n,p) values(s.id,0,null)"""
+                for (String statement in [move, mixed]) {
+                    String plan = sql("explain verbose ${statement}").collect { it[0] }.join("\n")
+                    def exchange = plan.readLines().find { it.contains("MERGE_PARTITIONED") }
+                    assertTrue(exchange != null && exchange.contains("insert=p") && exchange.contains("delete="), plan)
+                    logger.info("M5_ROUTE ${table} ${exchange}")
+                }
+                sql move
+                assertEquals(192, actions(table, 2).find { it.commitInfo }.commitInfo.operationMetrics.numUpdatedRows as int)
+                sql "${mixed} /* ${token} */"
+                String profile = profiles.getProfileBySql(token, ["DeltaNewRows", "WrittenRows"], 90000L)
+                def writers = [:].withDefault { 0 }
+                String host
+                profile.eachLine { line ->
+                    def pipeline = line =~ /Pipeline \d+\(host=TNetworkAddress\(([^)]+)\)/
+                    if (pipeline.find()) {
+                        host = pipeline.group(1)
+                    }
+                    def rows = line =~ /- WrittenRows: (\d+)/
+                    if (host && rows.find()) {
+                        writers[host] += rows.group(1) as int
+                    }
+                }
+                logger.info("M5_ROUTE ${table} ${token} rows by writer backend ${writers}")
+                assertTrue(writers.values().count { it > 0 } >= 2, writers.toString())
+                assertEquals(128 + 24, writers.values().sum())
+                // Each source partition supplies another match for the same target row.
+                test {
+                    sql """merge into ${table} t using (select id from ${table} where id<192) s
+                            on t.id=s.id%2 when matched then update set n=s.id"""
+                    exception "Multiple source rows matched"
+                }
+                assertEquals(3L, sql("select max(version) from `${table}\$history`")[0][0] as long)
+                String rows = "select id,n,p from ${table} order by id"
+                def result = sql(rows)
+                assertEquals(384 - 64 + 24, result.size())
+                assertSparkDorisResultEquals(reference("select id,n,p from ${spark} order by id"), result)
+                String ids = "select id,_metadata.row_id,_metadata.row_commit_version from ${spark}"
+                def before = reference("${ids} version as of 1 order by id")
+                def after = reference("${ids} order by id")
+                assertEquals(before.findAll { it[0]<192 || it[0]%3!=0 }.collect { it.take(2) },
+                        after.findAll { it[0]<384 }.collect { it.take(2) })
+                assertTrue(after.every { it[2] == (it[0]<192 ? 2L : 3L) })
+                assertEquals(after.size(), after.collect { it[1] }.toSet().size())
+                String changes = "id,n,p,_commit_version,_change_type"
+                String order = "order by _commit_version,id,_change_type"
+                def events = sql("""select ${changes} from table_changes('table'='delta_merges.m5_merge.${table}',
+                        'start_version'='2','end_version'='3') ${order}""")
+                assertEquals(192*2 + 64 + 128*2 + 24, events.size())
+                assertSparkDorisResultEquals(reference("""select ${changes}
+                        from table_changes_by_path('${path}',2,3) ${order}"""), events)
+            }
+            sql "set enable_profile=false"
+            sql "set enable_iceberg_merge_partitioning=true"
+        }
     }
 
     sql "drop table if exists insert_only"
     sql "create table insert_only (id int, n int, p string)"
     String insert = "when not matched then insert (id,n) values (s.id,s.n)"
-    test {
-        sql """merge into insert_only t using (select 1 id, 10 n) s on t.id=s.id
-                when not matched then insert *"""
-        exception "Unknown column"
-    }
     qt_empty_target """merge into insert_only t using (select 1 id,10 n) s on t.id=s.id ${insert}"""
     qt_insert_only """merge into insert_only t using
             (select 1 id,11 n union all select 1,12 union all select 2,20 union all select 2,21) s
@@ -190,4 +269,18 @@ suite("test_deltalake_merge", "p0,external,deltalake,external_docker") {
         exception "Column count"
     }
     qt_final "select * from insert_only order by id,n"
+
+    // An all-NULL source row is still present. Equality inserts it, null-safe equality matches it.
+    sql "drop table if exists null_keys"
+    sql "create table null_keys (id int, n int)"
+    sql "insert into null_keys values (null,10),(1,20)"
+    String nullSource = "(select cast(null as int) id, cast(null as int) n)"
+    qt_null_equal """merge into null_keys t using ${nullSource} s on t.id=s.id
+            when matched then update set n=-1
+            when not matched and s.n is null then insert (id,n) values (s.id,s.n)"""
+    qt_null_inserted "select id,n from null_keys order by id,n"
+    qt_null_safe """merge into null_keys t using ${nullSource} s on t.id<=>s.id
+            when matched then update set n=ifnull(t.n,0)+1
+            when not matched then insert (id,n) values (s.id,s.n)"""
+    qt_null_updated "select id,n from null_keys order by id,n"
 }

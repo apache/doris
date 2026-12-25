@@ -164,8 +164,6 @@ class DeltaLakeWritePlanProviderTest {
         var writes = connector.getWritePlanProvider(table);
         Assertions.assertTrue(writes.requiresRowLevelWriteDistribution());
         Assertions.assertTrue(writes.requiresMergeMatchTracking());
-        Assertions.assertTrue(writes.supportsMergeStar());
-        Assertions.assertTrue(writes.supportsMergeNotMatchedBySource());
         Assertions.assertTrue(writes.requiresStrictRowLevelAssignments());
         Assertions.assertTrue(writes.matchesRowLevelStructFieldsByName());
         var update = new Request(table, bound.columns(), bound.identity(), Map.of(),

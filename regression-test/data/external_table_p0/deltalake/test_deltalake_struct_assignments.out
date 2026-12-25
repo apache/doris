@@ -10,7 +10,7 @@
 2	true	\N	\N	\N
 9	true	\N	\N	\N
 
--- !dv_star --
+-- !dv_explicit --
 3
 
 -- !dv_aligned --
@@ -56,7 +56,7 @@
 2	true	\N	\N	\N
 9	true	\N	\N	\N
 
--- !cow_star --
+-- !cow_explicit --
 3
 
 -- !cow_aligned --
