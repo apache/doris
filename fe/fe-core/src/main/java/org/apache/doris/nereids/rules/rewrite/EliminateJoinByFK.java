@@ -109,11 +109,11 @@ public class EliminateJoinByFK extends OneRewriteRuleFactory {
         for (Map.Entry<Slot, Slot> entry : outputToForeign.entrySet()) {
             Slot forgeinSlot = entry.getValue();
             Expression replacedExpr = compensationForeignSlots.contains(forgeinSlot)
-                    ? new NonNullable(forgeinSlot) : forgeinSlot;
+                    ? NonNullable.fromOptimizer(forgeinSlot) : forgeinSlot;
             replacedSlots.put(entry.getKey(), replacedExpr);
         }
         for (Slot forgeinSlot : compensationForeignSlots) {
-            replacedSlots.put(forgeinSlot, new NonNullable(forgeinSlot));
+            replacedSlots.put(forgeinSlot, NonNullable.fromOptimizer(forgeinSlot));
         }
         return replacedSlots;
     }

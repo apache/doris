@@ -126,7 +126,8 @@ public class PushDownFilterThroughProject implements RewriteRuleFactory {
             if (childOutputs.containsAll(conjunctSlots)
                     && conjunctSlots.stream().map(childAlias::get).filter(Objects::nonNull)
                             .noneMatch(expression -> expression.containsVolatileOrNoneMovableExpression()
-                                    || ExpressionUtils.requiresDateArithmeticProtection(expression, input))) {
+                                    || ExpressionUtils.requiresDateArithmeticProtection(expression, input)
+                                    || ExpressionUtils.requiresNonNullableProtection(expression, input))) {
                 pushDownPredicates.add(conjunct);
             } else {
                 remainPredicates.add(conjunct);

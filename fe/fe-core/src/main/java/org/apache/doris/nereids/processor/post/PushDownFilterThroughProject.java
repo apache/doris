@@ -46,7 +46,8 @@ public class PushDownFilterThroughProject extends PlanPostProcessor {
         Map<Slot, Expression> childAlias = project.getAliasToProducer();
         if (filter.getInputSlots().stream().map(childAlias::get).filter(Objects::nonNull)
                 .anyMatch(expression -> expression.containsVolatileOrNoneMovableExpression()
-                        || ExpressionUtils.requiresDateArithmeticProtection(expression, project.child()))) {
+                        || ExpressionUtils.requiresDateArithmeticProtection(expression, project.child())
+                        || ExpressionUtils.requiresNonNullableProtection(expression, project.child()))) {
             return filter;
         }
         PhysicalFilter<? extends Plan> newFilter = filter.withConjunctsAndChild(
