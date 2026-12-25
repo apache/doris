@@ -18,6 +18,8 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.filesystem.properties.BackendStorageKind;
+import org.apache.doris.filesystem.properties.BackendStorageProperties;
 import org.apache.doris.thrift.TPaimonTableDesc;
 
 import org.apache.paimon.CoreOptions;
@@ -131,6 +133,73 @@ public class PaimonRustReaderSelectorTest {
         conflicting.put("AWS_TOKEN", "session-token");
         Assertions.assertFalse(selector(enabledSession(), true, table, conflicting,
                 false, false, false).canRead(split));
+    }
+
+    @Test
+    public void keylessOssDefaultUsesNativeReaderWhileExplicitAnonymousAllowsS3Rust() throws Exception {
+        Map<String, String> ossBackendProps = new HashMap<>();
+        ossBackendProps.put("provider", "OSS");
+        ossBackendProps.put("AWS_ENDPOINT", "https://oss-cn-beijing.aliyuncs.com");
+        ossBackendProps.put("AWS_REGION", "cn-beijing");
+
+        FileStoreTable s3Table = table("s3://bucket/table", Collections.emptyMap(), DataTypes.INT());
+        DataSplit s3Split = split(file("data.parquet", s3Table.schema().id(), null));
+        PaimonRustReaderSelector s3Selector = selector(enabledSession(), true, s3Table,
+                ossBackendProps, false, false, false);
+        Assertions.assertFalse(s3Selector.canPlanVectorSearch());
+        Assertions.assertFalse(s3Selector.canRead(s3Split));
+
+        Map<String, String> normalizedS3 = PaimonTableDescriptor.normalizeStorage(
+                "s3://bucket/table", ossBackendProps);
+        Assertions.assertNull(normalizedS3.get("s3.anonymous"));
+        Assertions.assertFalse(ossBackendProps.containsKey("AWS_CREDENTIALS_PROVIDER_TYPE"));
+
+        Map<String, String> explicitAnonymousOss = new HashMap<>(ossBackendProps);
+        explicitAnonymousOss.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
+        PaimonRustReaderSelector anonS3Selector = selector(enabledSession(), true, s3Table,
+                explicitAnonymousOss, false, false, false);
+        Assertions.assertTrue(anonS3Selector.canPlanVectorSearch());
+        Assertions.assertTrue(anonS3Selector.canRead(s3Split));
+        Assertions.assertEquals("true", PaimonTableDescriptor.normalizeStorage(
+                "s3://bucket/table", explicitAnonymousOss).get("s3.anonymous"));
+
+        FileStoreTable ossTable = table("oss://bucket/table", Collections.emptyMap(), DataTypes.INT());
+        DataSplit ossSplit = split(file("data.parquet", ossTable.schema().id(), null));
+        PaimonRustReaderSelector ossSelector = selector(enabledSession(), true, ossTable,
+                ossBackendProps, false, false, false);
+        Assertions.assertFalse(ossSelector.canPlanVectorSearch());
+        Assertions.assertFalse(ossSelector.canRead(ossSplit));
+
+        Map<String, String> staticOssProps = new HashMap<>(ossBackendProps);
+        staticOssProps.put("AWS_ACCESS_KEY", "oss-ak");
+        staticOssProps.put("AWS_SECRET_KEY", "oss-sk");
+        Assertions.assertTrue(selector(enabledSession(), true, ossTable, staticOssProps,
+                false, false, false).canRead(ossSplit));
+        Assertions.assertNull(PaimonTableDescriptor.normalizeStorage(
+                "s3://bucket/table", staticOssProps).get("s3.anonymous"));
+
+        Map<String, String> merged = new HashMap<>();
+        BackendStorageProperties.mergeInto(merged, s3Backend(ossBackendProps));
+        BackendStorageProperties.mergeInto(merged, s3Backend(Map.of(
+                "AWS_ENDPOINT", "https://s3.us-east-1.amazonaws.com",
+                "AWS_REGION", "us-east-1",
+                "AWS_CREDENTIALS_PROVIDER_TYPE", "ENV")));
+        Assertions.assertFalse(merged.containsKey("provider"), merged.toString());
+        Assertions.assertEquals("ENV", merged.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+    }
+
+    private static BackendStorageProperties s3Backend(Map<String, String> props) {
+        return new BackendStorageProperties() {
+            @Override
+            public BackendStorageKind backendKind() {
+                return BackendStorageKind.S3_COMPATIBLE;
+            }
+
+            @Override
+            public Map<String, String> toMap() {
+                return props;
+            }
+        };
     }
 
     @Test

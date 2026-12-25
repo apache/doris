@@ -36,6 +36,8 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
+import org.apache.doris.filesystem.properties.BackendStorageProperties;
+import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.foundation.format.AvroFileSplitSize;
 import org.apache.doris.kerberos.HadoopAuthenticator;
@@ -2674,23 +2676,23 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             Map<String, String> backendStorageProps = new HashMap<>();
             for (StorageProperties sp : IcebergCatalogFactory.selectEffectiveStorages(
                     storage().getStorageProperties())) {
-                sp.toBackendProperties().ifPresent(b -> backendStorageProps.putAll(b.toMap()));
+                sp.toBackendProperties().ifPresent(b -> BackendStorageProperties.mergeInto(backendStorageProps, b));
+            }
+            // Vended-credential overlay (T09, REST per-table token): the raw token is extracted from the live,
+            // snapshot-pinned table's FileIO (gated on the catalog flag iceberg.rest.vended-credentials-enabled,
+            // legacy IcebergVendedCredentialsProvider parity), then normalized to BE-facing AWS_* keys by the engine
+            // (the connector cannot import fe-core's StorageProperties). Vended overlays static (legacy precedence —
+            // a colliding location.* key takes the vended value). Skipped when no context (offline tests) or the
+            // table yields no vended token (flag off / non-REST -> empty -> no-op).
+            // Labels are carried in the task and an empty pin produces no ranges. Neither should
+            // depend on a storage credential request. Table admission above still applies to both.
+            boolean emptyScan = iceHandle.isResolvedEmptySnapshot() && !isSnapshotIndependentSystemTable(iceHandle);
+            if (!emptyScan && !IcebergLabelsSysTable.isLabels(iceHandle)) {
+                Map<String, String> vendedBeProps =
+                        storage().vendStorageCredentials(extractVendedToken(table, restVendedCredentialsEnabled()));
+                overlayVendedBackendProperties(backendStorageProps, vendedBeProps);
             }
             backendStorageProps.forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
-        }
-        // Vended-credential overlay (T09, REST per-table token): the raw token is extracted from the live,
-        // snapshot-pinned table's FileIO (gated on the catalog flag iceberg.rest.vended-credentials-enabled,
-        // legacy IcebergVendedCredentialsProvider parity), then normalized to BE-facing AWS_* keys by the engine
-        // (the connector cannot import fe-core's StorageProperties). Vended overlays static (legacy precedence —
-        // a colliding location.* key takes the vended value). Skipped when no context (offline tests) or the
-        // table yields no vended token (flag off / non-REST -> empty -> no-op).
-        // Labels are carried in the task and an empty pin produces no ranges. Neither should
-        // depend on a storage credential request. Table admission above still applies to both.
-        boolean emptyScan = iceHandle.isResolvedEmptySnapshot() && !isSnapshotIndependentSystemTable(iceHandle);
-        if (context != null && !emptyScan && !IcebergLabelsSysTable.isLabels(iceHandle)) {
-            Map<String, String> vendedBeProps =
-                    storage().vendStorageCredentials(extractVendedToken(table, restVendedCredentialsEnabled()));
-            vendedBeProps.forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
         }
         // Field-id schema dictionary (T06). Under a time-travel pin (T07, Option A): the query slots carry the
         // PINNED schema's names, but the generic node builds the column handles from the LATEST schema (the pin
@@ -4355,6 +4357,27 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // stay local. Plain metadata still serializes the SDK's original IO-bearing task to JNI.
         return IcebergEncryptionRead.isEncrypted(base)
                 ? wrapTableForScan(base) : IcebergSnapshotTableOperations.v4ReadTable(base);
+    }
+
+    static void overlayVendedBackendProperties(Map<String, String> target, Map<String, String> vendedBeProps) {
+        if (vendedBeProps == null || vendedBeProps.isEmpty()) {
+            return;
+        }
+        if (!vendedBeProps.containsKey(S3CompatibleFileSystemProperties.PROP_PROVIDER)
+                && hasS3BackendKeys(vendedBeProps)) {
+            target.remove(S3CompatibleFileSystemProperties.PROP_PROVIDER);
+        }
+        target.putAll(vendedBeProps);
+    }
+
+    private static boolean hasS3BackendKeys(Map<String, String> backendProps) {
+        for (String key : backendProps.keySet()) {
+            if (key != null && (key.startsWith("AWS_")
+                    || S3CompatibleFileSystemProperties.PROP_USE_PATH_STYLE.equals(key))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** This catalog's engine-owned storage services (see {@link ConnectorContext#getStorageContext()}). */

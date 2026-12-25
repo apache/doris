@@ -82,10 +82,17 @@ struct AwsObjStorageAuthConfig {
     bool operator==(const AwsObjStorageAuthConfig&) const = default;
 };
 
-// OSS/COS/BOS/OBS/TOS share these authentication modes. A provider adding native
+// COS/BOS/OBS/TOS share these authentication modes. A provider adding native
 // authentication can replace its own auth type without changing other providers.
 using AccessKeyOrAnonymousObjStorageAuth =
         std::variant<AnonymousObjStorageAuth, AccessKeyObjStorageAuth>;
+
+// OSS credential-less requests resolve OSS_* environment credentials before anonymous access.
+struct OssDefaultObjStorageAuth {
+    bool operator==(const OssDefaultObjStorageAuth&) const = default;
+};
+using OssObjStorageAuthConfig =
+        std::variant<AnonymousObjStorageAuth, AccessKeyObjStorageAuth, OssDefaultObjStorageAuth>;
 
 struct GcpHmacObjStorageAuth {
     std::string access_id;
@@ -135,7 +142,7 @@ struct AwsObjStorageConfig {
 struct OssObjStorageConfig {
     static constexpr auto provider = ObjStorageProvider::OSS;
     ObjStorageConnectionConfig connection;
-    AccessKeyOrAnonymousObjStorageAuth auth;
+    OssObjStorageAuthConfig auth;
     std::string region;
     bool use_path_style = false;
     bool retry_slow_down = false;

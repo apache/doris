@@ -8323,6 +8323,37 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
+    public void getScanNodePropertiesDropsSupersededOssProviderOnS3VendedOverlay() {
+        FakeIcebergTable table = fakeTable("t1");
+        table.setIo(new PropsOnlyFileIO(Collections.singletonMap("s3.endpoint", "https://s3.us-east-1.amazonaws.com")));
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        Map<String, String> staticOss = new HashMap<>();
+        staticOss.put("provider", "OSS");
+        staticOss.put("AWS_ENDPOINT", "https://oss-cn-beijing.aliyuncs.com");
+        staticOss.put("AWS_REGION", "cn-beijing");
+        context.storageProperties = Collections.singletonList(fakeBackendStorage(staticOss));
+        Map<String, String> vendedAws = new HashMap<>();
+        vendedAws.put("AWS_ENDPOINT", "https://s3.us-east-1.amazonaws.com");
+        vendedAws.put("AWS_REGION", "us-east-1");
+        vendedAws.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ENV");
+        context.vendedBeProps = vendedAws;
+
+        Map<String, String> restVended = new HashMap<>();
+        restVended.put(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, IcebergCatalogProperties.TYPE_REST);
+        restVended.put("iceberg.rest.vended-credentials-enabled", "true");
+        IcebergScanPlanProvider provider =
+                new IcebergScanPlanProvider(IcebergCatalogProperties.of(restVended), opsReturning(table), context);
+
+        Map<String, String> props = provider.getScanNodeProperties(
+                null, new IcebergTableHandle("db1", "t1"), Collections.emptyList(), Optional.empty());
+
+        Assertions.assertFalse(props.containsKey("location.provider"), props.toString());
+        Assertions.assertEquals("https://s3.us-east-1.amazonaws.com", props.get("location.AWS_ENDPOINT"));
+        Assertions.assertEquals("us-east-1", props.get("location.AWS_REGION"));
+        Assertions.assertEquals("ENV", props.get("location.AWS_CREDENTIALS_PROVIDER_TYPE"));
+    }
+
+    @Test
     public void planScanThreadsVendedTokenIntoDataAndDeletePathNormalize() {
         Map<String, String> v2 = Collections.singletonMap(TableProperties.FORMAT_VERSION, "2");
         Table table = createTable("t1", SCHEMA, PartitionSpec.unpartitioned(), v2);

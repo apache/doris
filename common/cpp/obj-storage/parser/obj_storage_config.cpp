@@ -99,6 +99,9 @@ Error validate_auth(const AccessKeyObjStorageAuth& keys) {
 Error validate_auth(const AnonymousObjStorageAuth&) {
     return {};
 }
+Error validate_auth(const OssDefaultObjStorageAuth&) {
+    return {};
+}
 Error validate_auth(AwsCredentialChainType) {
     return {};
 }
@@ -158,6 +161,9 @@ size_t fields(const Inputs&... inputs) {
     return seed;
 }
 size_t auth_hash(const AnonymousObjStorageAuth&) {
+    return 0;
+}
+size_t auth_hash(const OssDefaultObjStorageAuth&) {
     return 0;
 }
 size_t auth_hash(AwsCredentialChainType chain) {

@@ -711,6 +711,27 @@ public class HiveWritePlanProviderTest {
                 "the backend-storage passthrough (fs.<scheme>.impl) must reach the BE writer hadoopConfig");
     }
 
+    @Test
+    public void planWriteHadoopConfigClearsSupersededProviderWhenS3FollowsOss() {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().build();
+        RecordingConnectorContext ctx = new RecordingConnectorContext();
+        ctx.storageProperties = Arrays.asList(
+                fakeBackendStorage(Map.of(
+                        "provider", "OSS",
+                        "AWS_ENDPOINT", "https://oss-cn-beijing.aliyuncs.com",
+                        "AWS_REGION", "cn-beijing")),
+                fakeBackendStorage(Map.of(
+                        "AWS_ENDPOINT", "https://s3.us-east-1.amazonaws.com",
+                        "AWS_REGION", "us-east-1",
+                        "AWS_CREDENTIALS_PROVIDER_TYPE", "ENV")));
+
+        Map<String, String> hadoopConfig = planSink(client, ctx, handle()).getHadoopConfig();
+        Assertions.assertEquals("https://s3.us-east-1.amazonaws.com", hadoopConfig.get("AWS_ENDPOINT"));
+        Assertions.assertEquals("ENV", hadoopConfig.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertFalse(hadoopConfig.containsKey("provider"), hadoopConfig.toString());
+    }
+
     // ───────────────────────────── no transaction ─────────────────────────────
 
     @Test

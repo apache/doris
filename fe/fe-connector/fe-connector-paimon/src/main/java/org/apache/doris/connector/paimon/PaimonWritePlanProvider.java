@@ -31,6 +31,7 @@ import org.apache.doris.connector.spi.write.ConnectorRowLevelDmlRequest;
 import org.apache.doris.connector.spi.write.ConnectorSinkPlan;
 import org.apache.doris.connector.spi.write.ConnectorWriteDistribution;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
+import org.apache.doris.filesystem.properties.BackendStorageProperties;
 import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
@@ -171,7 +172,8 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
         for (StorageProperties storage : context.getStorageContext().getStorageProperties()) {
             // The provider still identifies OSS-HDFS when a custom endpoint obscures the namespace.
             ossHdfs |= "OSS_HDFS".equals(storage.providerName());
-            storage.toBackendProperties().ifPresent(properties -> storageOptions.putAll(properties.toMap()));
+            storage.toBackendProperties()
+                    .ifPresent(properties -> BackendStorageProperties.mergeInto(storageOptions, properties));
         }
         storageOptions.putAll(table.options());
         TPaimonWriteMode mode = writeMode(handle);

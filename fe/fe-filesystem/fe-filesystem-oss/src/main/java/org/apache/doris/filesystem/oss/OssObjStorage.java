@@ -33,11 +33,7 @@ import com.aliyun.oss.HttpMethod;
 import com.aliyun.oss.OSS;
 import com.aliyun.oss.OSSClientBuilder;
 import com.aliyun.oss.OSSException;
-import com.aliyun.oss.common.auth.Credentials;
 import com.aliyun.oss.common.auth.CredentialsProvider;
-import com.aliyun.oss.common.auth.DefaultCredentials;
-import com.aliyun.oss.common.utils.HttpHeaders;
-import com.aliyun.oss.internal.OSSHeaders;
 import com.aliyun.oss.model.AbortMultipartUploadRequest;
 import com.aliyun.oss.model.CompleteMultipartUploadRequest;
 import com.aliyun.oss.model.CopyObjectRequest;
@@ -59,6 +55,7 @@ import com.aliyuncs.auth.StaticCredentialsProvider;
 import com.aliyuncs.auth.sts.AssumeRoleRequest;
 import com.aliyuncs.auth.sts.AssumeRoleResponse;
 import com.aliyuncs.profile.DefaultProfile;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -87,14 +84,13 @@ public class OssObjStorage implements ObjStorage<OSS> {
 
     private static final int SESSION_EXPIRE_SECONDS = 3600;
     private static final int DELETE_BATCH_SIZE = 1000;
-    private static final Credentials ANONYMOUS_CREDENTIALS =
-            new DefaultCredentials("anonymous", "anonymous");
     // A bucket name that can serve as a virtual-hosted subdomain: 3-63 chars, lowercase
     // letters/digits/hyphens, must start and end with an alphanumeric.
     private static final java.util.regex.Pattern VIRTUAL_HOST_BUCKET_NAME =
             java.util.regex.Pattern.compile("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]");
 
     private final OssFileSystemProperties properties;
+    private final CredentialsProvider environmentCredentialsProvider;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile OSS ossClient;
 
@@ -103,7 +99,12 @@ public class OssObjStorage implements ObjStorage<OSS> {
     }
 
     public OssObjStorage(OssFileSystemProperties properties) {
+        this(properties, new OssEnvironmentCredentialsProvider());
+    }
+
+    OssObjStorage(OssFileSystemProperties properties, CredentialsProvider environmentCredentialsProvider) {
         this.properties = properties;
+        this.environmentCredentialsProvider = environmentCredentialsProvider;
     }
 
     /** Whether path-style (vs virtual-hosted-style) bucket access is explicitly configured. */
@@ -194,15 +195,17 @@ public class OssObjStorage implements ObjStorage<OSS> {
 
     protected OSS buildOssClient(boolean pathStyle) throws IOException {
         String endpoint = ObjectStorageEndpoint.resolveForPlugin(properties.getEndpoint(), null);
+        ClientBuilderConfiguration config = clientConfiguration(pathStyle);
+        if (!properties.hasStaticCredentials()) {
+            CredentialsProvider provider = properties.isExplicitAnonymous()
+                    ? OssEnvironmentCredentialsProvider.anonymousProvider()
+                    : environmentCredentialsProvider;
+            return new OSSClientBuilder().build(endpoint, provider, config);
+        }
         String accessKey = properties.getAccessKey();
         String secretKey = properties.getSecretKey();
-        if (!hasText(accessKey)) {
-            return new OSSClientBuilder().build(endpoint, anonymousCredentialsProvider(),
-                    anonymousClientConfiguration(pathStyle));
-        }
-        ClientBuilderConfiguration config = clientConfiguration(pathStyle);
         String token = properties.getSessionToken();
-        if (hasText(token)) {
+        if (StringUtils.isNotBlank(token)) {
             return new OSSClientBuilder().build(endpoint, accessKey, secretKey, token, config);
         }
         return new OSSClientBuilder().build(endpoint, accessKey, secretKey, config);
@@ -574,32 +577,10 @@ public class OssObjStorage implements ObjStorage<OSS> {
         return value != null && !value.isEmpty();
     }
 
-    private static CredentialsProvider anonymousCredentialsProvider() {
-        return new CredentialsProvider() {
-            @Override
-            public void setCredentials(Credentials credentials) {
-            }
-
-            @Override
-            public Credentials getCredentials() {
-                return ANONYMOUS_CREDENTIALS;
-            }
-        };
-    }
-
     private static ClientBuilderConfiguration clientConfiguration(boolean pathStyle) {
         ClientBuilderConfiguration config = new ClientBuilderConfiguration();
         // SLD (second-level-domain) access is the OSS SDK's name for path-style addressing.
         config.setSLDEnabled(pathStyle);
-        return config;
-    }
-
-    static ClientBuilderConfiguration anonymousClientConfiguration(boolean pathStyle) {
-        ClientBuilderConfiguration config = clientConfiguration(pathStyle);
-        config.setSignerHandlers(Collections.singletonList(request -> {
-            request.getHeaders().remove(HttpHeaders.AUTHORIZATION);
-            request.getHeaders().remove(OSSHeaders.OSS_SECURITY_TOKEN);
-        }));
         return config;
     }
 }

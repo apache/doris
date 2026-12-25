@@ -18,9 +18,11 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.thrift.TPaimonCatalogContext;
 import org.apache.doris.thrift.TPaimonTableDesc;
 
+import org.apache.commons.lang3.StringUtils;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
@@ -134,10 +136,18 @@ public final class PaimonTableDescriptor {
         for (String[] alias : aliases) {
             copyIfMissing(result, alias[0], alias[1]);
         }
-        if ("ANONYMOUS".equals(original.get("AWS_CREDENTIALS_PROVIDER_TYPE"))) {
+        String providerType = original.get("AWS_CREDENTIALS_PROVIDER_TYPE");
+        if ("ANONYMOUS".equalsIgnoreCase(StringUtils.trimToEmpty(providerType))) {
             result.put("s3.anonymous", "true");
         }
         return result;
+    }
+
+    static boolean isKeylessOssDefault(Map<String, String> properties) {
+        return "OSS".equalsIgnoreCase(properties.get(S3CompatibleFileSystemProperties.PROP_PROVIDER))
+                && StringUtils.isBlank(properties.get("AWS_ACCESS_KEY"))
+                && StringUtils.isBlank(properties.get("AWS_SECRET_KEY"))
+                && StringUtils.isBlank(properties.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
     }
 
     private static void copyIfMissing(Map<String, String> options, String source, String target) {

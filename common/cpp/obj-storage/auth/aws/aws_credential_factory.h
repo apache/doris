@@ -65,6 +65,7 @@ public:
     static AwsCredentialResult create(const AwsObjStorageAuthConfig& auth,
                                       const ObjStorageConnectionConfig& connection);
     static AwsCredentialResult create(const AccessKeyOrAnonymousObjStorageAuth& auth);
+    static AwsCredentialResult create(const OssObjStorageAuthConfig& auth);
 };
 
 } // namespace doris

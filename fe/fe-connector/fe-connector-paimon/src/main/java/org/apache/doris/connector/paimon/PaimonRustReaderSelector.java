@@ -291,10 +291,8 @@ final class PaimonRustReaderSelector {
     private static boolean isCredentialProviderTranslatable(
             String location, Map<String, String> properties) {
         String provider = properties.get("AWS_CREDENTIALS_PROVIDER_TYPE");
-        String mode = provider == null ? "DEFAULT" : provider.trim().toUpperCase(Locale.ROOT);
-        if (mode.isEmpty()) {
-            mode = "DEFAULT";
-        }
+        String mode = StringUtils.isBlank(provider) ? "DEFAULT" : provider.trim().toUpperCase(Locale.ROOT);
+        boolean keylessOssDefault = PaimonTableDescriptor.isKeylessOssDefault(properties);
         if (location != null && (location.startsWith("s3://") || location.startsWith("s3a://"))) {
             boolean staticKeys = StringUtils.isNotBlank(properties.get("AWS_ACCESS_KEY"))
                     && StringUtils.isNotBlank(properties.get("AWS_SECRET_KEY"));
@@ -304,10 +302,8 @@ final class PaimonRustReaderSelector {
             return !conflictingSettings
                     && ("ANONYMOUS".equals(mode) || ("DEFAULT".equals(mode) && staticKeys));
         }
-        if (provider == null) {
-            return true;
-        }
-        if ("ANONYMOUS".equals(mode) && location != null && location.startsWith("oss://")) {
+        if (location != null && location.startsWith("oss://")
+                && ("ANONYMOUS".equals(mode) || keylessOssDefault)) {
             return false;
         }
         return "DEFAULT".equals(mode) || "ANONYMOUS".equals(mode);

@@ -22,6 +22,7 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.S3Util;
+import org.apache.doris.filesystem.oss.OssFileSystemProperties;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.NotSupportedException;
@@ -162,6 +163,24 @@ public class S3TableValuedFunctionTest {
         Assertions.assertEquals(first.hashCode(), same.hashCode());
         Assertions.assertNotEquals(first, other);
         Assertions.assertNotEquals(first, new S3(new Properties(PROPERTIES)));
+    }
+
+    @Test
+    public void testMixedCaseAnonymousCredentialsProviderAppliesToBothBeMapAndFeListing() throws Exception {
+        Map<String, String> props = Map.of(
+                "uri", "s3://public-bucket/orders.csv",
+                "format", "csv",
+                "s3.endpoint", "https://oss-cn-beijing.aliyuncs.com",
+                "s3.CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
+        S3TableValuedFunction tvf = new S3TableValuedFunction(props);
+
+        Assertions.assertEquals("OSS", tvf.getBackendConnectProperties().get("provider"));
+        Assertions.assertEquals("ANONYMOUS", tvf.getBackendConnectProperties().get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertInstanceOf(OssFileSystemProperties.class,
+                tvf.getBrokerDesc().getStorageAdapter().getSpiProperties());
+        OssFileSystemProperties feListingProps =
+                (OssFileSystemProperties) tvf.getBrokerDesc().getStorageAdapter().getSpiProperties();
+        Assertions.assertTrue(feListingProps.isExplicitAnonymous());
     }
 
     private void assertSchemaFailure(TStatusCode code) throws Exception {

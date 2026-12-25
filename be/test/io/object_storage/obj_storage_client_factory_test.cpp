@@ -1914,4 +1914,174 @@ TEST_F(S3ClientFactoryTest, ContainerProviderTypeIsUsableAsStsBaseProvider) {
     EXPECT_EQ(auth_headers.back(), "token-one");
 }
 
+namespace {
+class OssCredentialsEnvGuard {
+public:
+    OssCredentialsEnvGuard() {
+        for (const auto* name : {"OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET", "OSS_SESSION_TOKEN",
+                                 "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}) {
+            const char* value = std::getenv(name);
+            _saved[name] = value ? std::optional<std::string>(value) : std::nullopt;
+            unsetenv(name);
+        }
+    }
+
+    ~OssCredentialsEnvGuard() {
+        for (const auto& [name, value] : _saved) {
+            if (value) {
+                setenv(name.c_str(), value->c_str(), 1);
+            } else {
+                unsetenv(name.c_str());
+            }
+        }
+    }
+
+private:
+    std::map<std::string, std::optional<std::string>> _saved;
+};
+} // namespace
+
+TEST_F(S3ClientFactoryTest, OssEnvironmentChainResolvesOssKeysAndFallsBackToAnonymous) {
+    OssCredentialsEnvGuard env_guard;
+    setenv("AWS_ACCESS_KEY_ID", "aws-ak", 1);
+    setenv("AWS_SECRET_ACCESS_KEY", "aws-sk", 1);
+
+    auto cred = AwsCredentialFactory::create(OssObjStorageAuthConfig {OssDefaultObjStorageAuth {}});
+    ASSERT_TRUE(cred) << cred.error;
+    ASSERT_NE(cred.provider, nullptr);
+    EXPECT_TRUE(cred.provider->GetAWSCredentials().IsEmpty());
+
+    setenv("OSS_ACCESS_KEY_ID", "oss-ak", 1);
+    EXPECT_TRUE(cred.provider->GetAWSCredentials().IsEmpty());
+
+    setenv("OSS_ACCESS_KEY_SECRET", "", 1);
+    EXPECT_TRUE(cred.provider->GetAWSCredentials().IsEmpty());
+
+    setenv("OSS_ACCESS_KEY_SECRET", "oss-sk", 1);
+    auto credentials = cred.provider->GetAWSCredentials();
+    EXPECT_EQ("oss-ak", credentials.GetAWSAccessKeyId());
+    EXPECT_EQ("oss-sk", credentials.GetAWSSecretKey());
+    EXPECT_TRUE(credentials.GetSessionToken().empty());
+
+    setenv("OSS_SESSION_TOKEN", "oss-token", 1);
+    EXPECT_EQ("oss-token", cred.provider->GetAWSCredentials().GetSessionToken());
+
+    unsetenv("OSS_ACCESS_KEY_ID");
+    EXPECT_TRUE(cred.provider->GetAWSCredentials().IsEmpty());
+}
+
+TEST_F(S3ClientFactoryTest, OssClientFactoryUsesOssChainAndPreservesExplicitCredentials) {
+    OssCredentialsEnvGuard env_guard;
+    setenv("OSS_ACCESS_KEY_ID", "oss-ak", 1);
+    setenv("OSS_ACCESS_KEY_SECRET", "oss-sk", 1);
+    setenv("OSS_SESSION_TOKEN", "oss-token", 1);
+
+    SyncPointProcessingGuard sync_point_guard;
+    std::shared_ptr<Aws::Auth::AWSCredentialsProvider> captured_provider;
+    SyncPoint::CallbackGuard provider_callback;
+    SyncPoint::get_instance()->set_call_back(
+            "S3ObjStorageClient::credentials_provider",
+            [&](auto&& args) {
+                captured_provider =
+                        *try_any_cast<std::shared_ptr<Aws::Auth::AWSCredentialsProvider>*>(args[0]);
+            },
+            &provider_callback);
+
+    for (auto impl : {AwsCredentialImplementation::V1, AwsCredentialImplementation::V2}) {
+        SCOPED_TRACE(impl == AwsCredentialImplementation::V1 ? "v1" : "v2");
+        ObjStorageProperties properties {{"provider", "oSs"},
+                                         {"AWS_ENDPOINT", "oss-cn-beijing.aliyuncs.com"},
+                                         {"AWS_REGION", "cn-beijing"}};
+        auto parsed = ObjStorageConfigParser::from_properties(
+                properties, "customer-import-demo", impl, EmptyCredentialsBehavior::ANONYMOUS);
+        ASSERT_TRUE(std::holds_alternative<ObjStorageResourceConfig>(parsed))
+                << std::get<std::string>(parsed);
+        auto resource = std::get<ObjStorageResourceConfig>(std::move(parsed));
+        ASSERT_TRUE(std::holds_alternative<OssObjStorageConfig>(resource.client));
+        const auto& oss_conf = std::get<OssObjStorageConfig>(resource.client);
+        EXPECT_TRUE(std::holds_alternative<OssDefaultObjStorageAuth>(oss_conf.auth));
+
+        captured_provider.reset();
+        auto built = OssObjStorageClient::create(oss_conf);
+        ASSERT_NE(built.client, nullptr) << built.error;
+        ASSERT_NE(captured_provider, nullptr);
+        auto credentials = captured_provider->GetAWSCredentials();
+        EXPECT_EQ("oss-ak", credentials.GetAWSAccessKeyId());
+        EXPECT_EQ("oss-sk", credentials.GetAWSSecretKey());
+        EXPECT_EQ("oss-token", credentials.GetSessionToken());
+
+        // Explicit AK/SK takes precedence and does not mix OSS_SESSION_TOKEN from environment.
+        properties["AWS_ACCESS_KEY"] = "explicit-ak";
+        properties["AWS_SECRET_KEY"] = "explicit-sk";
+        auto explicit_parsed = ObjStorageConfigParser::from_properties(
+                properties, "customer-import-demo", impl, EmptyCredentialsBehavior::ANONYMOUS);
+        ASSERT_TRUE(std::holds_alternative<ObjStorageResourceConfig>(explicit_parsed))
+                << std::get<std::string>(explicit_parsed);
+        const auto& explicit_oss = std::get<OssObjStorageConfig>(
+                std::get<ObjStorageResourceConfig>(explicit_parsed).client);
+        captured_provider.reset();
+        built = OssObjStorageClient::create(explicit_oss);
+        ASSERT_NE(built.client, nullptr) << built.error;
+        ASSERT_NE(captured_provider, nullptr);
+        credentials = captured_provider->GetAWSCredentials();
+        EXPECT_EQ("explicit-ak", credentials.GetAWSAccessKeyId());
+        EXPECT_EQ("explicit-sk", credentials.GetAWSSecretKey());
+        EXPECT_TRUE(credentials.GetSessionToken().empty());
+
+        properties["AWS_TOKEN"] = "explicit-token";
+        auto token_parsed = ObjStorageConfigParser::from_properties(
+                properties, "customer-import-demo", impl, EmptyCredentialsBehavior::ANONYMOUS);
+        ASSERT_TRUE(std::holds_alternative<ObjStorageResourceConfig>(token_parsed))
+                << std::get<std::string>(token_parsed);
+        captured_provider.reset();
+        built = OssObjStorageClient::create(std::get<OssObjStorageConfig>(
+                std::get<ObjStorageResourceConfig>(token_parsed).client));
+        ASSERT_NE(built.client, nullptr) << built.error;
+        ASSERT_NE(captured_provider, nullptr);
+        EXPECT_EQ("explicit-token", captured_provider->GetAWSCredentials().GetSessionToken());
+
+        // Explicit ANONYMOUS on OSS stays anonymous even when OSS_* env vars are set.
+        ObjStorageProperties anon_oss_props {{"provider", "OSS"},
+                                             {"AWS_ENDPOINT", "oss-cn-beijing.aliyuncs.com"},
+                                             {"AWS_REGION", "cn-beijing"},
+                                             {"AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS"}};
+        auto anon_parsed = ObjStorageConfigParser::from_properties(
+                anon_oss_props, "customer-import-demo", impl, EmptyCredentialsBehavior::ANONYMOUS);
+        ASSERT_TRUE(std::holds_alternative<ObjStorageResourceConfig>(anon_parsed))
+                << std::get<std::string>(anon_parsed);
+        const auto& anon_oss = std::get<OssObjStorageConfig>(
+                std::get<ObjStorageResourceConfig>(anon_parsed).client);
+        EXPECT_TRUE(std::holds_alternative<AnonymousObjStorageAuth>(anon_oss.auth));
+        captured_provider.reset();
+        built = OssObjStorageClient::create(anon_oss);
+        ASSERT_NE(built.client, nullptr) << built.error;
+        ASSERT_NE(captured_provider, nullptr);
+        EXPECT_TRUE(captured_provider->GetAWSCredentials().IsEmpty());
+
+        const std::string cache_bucket =
+                impl == AwsCredentialImplementation::V1 ? "oss-env-cache-v1" : "oss-env-cache-v2";
+        auto cached_default =
+                ObjStorageClientFactory::instance().create(oss_conf, true, cache_bucket);
+        ASSERT_NE(cached_default.client, nullptr) << cached_default.error;
+        auto cached_anon = ObjStorageClientFactory::instance().create(anon_oss, true, cache_bucket);
+        ASSERT_NE(cached_anon.client, nullptr) << cached_anon.error;
+        EXPECT_NE(cached_default.client, cached_anon.client);
+
+        // AWS anonymous provider must not consult OSS_* environment variables.
+        ObjStorageProperties aws_anon_props {{"provider", "AWS"},
+                                             {"AWS_ENDPOINT", "s3.us-east-1.amazonaws.com"},
+                                             {"AWS_REGION", "us-east-1"},
+                                             {"AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS"}};
+        auto aws_parsed = ObjStorageConfigParser::from_properties(
+                aws_anon_props, "bucket", impl, EmptyCredentialsBehavior::ANONYMOUS);
+        ASSERT_TRUE(std::holds_alternative<ObjStorageResourceConfig>(aws_parsed))
+                << std::get<std::string>(aws_parsed);
+        const auto& aws_conf = std::get<AwsObjStorageConfig>(
+                std::get<ObjStorageResourceConfig>(aws_parsed).client);
+        auto aws_cred = AwsCredentialFactory::create(aws_conf.auth, aws_conf.connection);
+        ASSERT_TRUE(aws_cred);
+        EXPECT_TRUE(aws_cred.provider->GetAWSCredentials().IsEmpty());
+    }
+}
+
 } // namespace doris

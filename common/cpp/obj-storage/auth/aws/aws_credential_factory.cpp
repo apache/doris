@@ -21,6 +21,7 @@
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/auth/AWSCredentialsProviderChain.h>
 #include <aws/core/auth/STSCredentialsProvider.h>
+#include <aws/core/platform/Environment.h>
 #include <aws/identity-management/auth/STSAssumeRoleCredentialsProvider.h>
 #include <aws/sts/STSClient.h>
 
@@ -34,6 +35,21 @@ namespace doris {
 namespace {
 
 using Provider = Aws::Auth::AWSCredentialsProvider;
+
+// Match the native OSS SDK's environment variable names while using the AWS SDK
+// to sign requests. Returning empty credentials falls back to unsigned anonymous
+// access without consulting AWS environment variables, profiles, or metadata.
+class OssEnvironmentCredentialsProvider : public Provider {
+public:
+    Aws::Auth::AWSCredentials GetAWSCredentials() override {
+        auto ak = Aws::Environment::GetEnv("OSS_ACCESS_KEY_ID");
+        auto sk = Aws::Environment::GetEnv("OSS_ACCESS_KEY_SECRET");
+        if (ak.empty() || sk.empty()) {
+            return {};
+        }
+        return {ak, sk, Aws::Environment::GetEnv("OSS_SESSION_TOKEN")};
+    }
+};
 
 std::shared_ptr<Provider> create_v2_base_provider(CredProviderType type) {
     switch (type) {
@@ -145,6 +161,21 @@ AwsCredentialResult AwsCredentialFactory::create(const AccessKeyOrAnonymousObjSt
             []<typename T>(const T& value) -> AwsCredentialResult {
                 if constexpr (std::is_same_v<T, AccessKeyObjStorageAuth>) {
                     return {.provider = sdk_credentials(value)};
+                } else {
+                    return {.provider =
+                                    std::make_shared<Aws::Auth::AnonymousAWSCredentialsProvider>()};
+                }
+            },
+            auth);
+}
+
+AwsCredentialResult AwsCredentialFactory::create(const OssObjStorageAuthConfig& auth) {
+    return std::visit(
+            []<typename T>(const T& value) -> AwsCredentialResult {
+                if constexpr (std::is_same_v<T, AccessKeyObjStorageAuth>) {
+                    return {.provider = sdk_credentials(value)};
+                } else if constexpr (std::is_same_v<T, OssDefaultObjStorageAuth>) {
+                    return {.provider = std::make_shared<OssEnvironmentCredentialsProvider>()};
                 } else {
                     return {.provider =
                                     std::make_shared<Aws::Auth::AnonymousAWSCredentialsProvider>()};

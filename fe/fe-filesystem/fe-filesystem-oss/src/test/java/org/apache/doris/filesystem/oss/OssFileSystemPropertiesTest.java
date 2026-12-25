@@ -187,18 +187,23 @@ class OssFileSystemPropertiesTest {
                 "oss.access_key", "oss-ak",
                 "oss.secret_key", "oss-sk",
                 "OSS_BUCKET", "oss-bucket",
-                "OSS_ROLE_ARN", "oss-role"));
+                "OSS_ROLE_ARN", "oss-role",
+                "AWS_EXTERNAL_ID", "oss-external-id"));
 
         BackendStorageProperties backend = properties.toBackendProperties().orElseThrow();
         Map<String, String> backendMap = backend.toMap();
 
         Assertions.assertEquals(BackendStorageKind.S3_COMPATIBLE, backend.backendKind());
+        Assertions.assertEquals("OSS", backendMap.get("provider"));
         Assertions.assertEquals("https://oss-cn-hangzhou.aliyuncs.com", backendMap.get("AWS_ENDPOINT"));
         Assertions.assertEquals("cn-hangzhou", backendMap.get("AWS_REGION"));
         Assertions.assertEquals("oss-ak", backendMap.get("AWS_ACCESS_KEY"));
         Assertions.assertEquals("oss-sk", backendMap.get("AWS_SECRET_KEY"));
         Assertions.assertEquals("oss-bucket", backendMap.get("AWS_BUCKET"));
-        Assertions.assertEquals("oss-role", backendMap.get("AWS_ROLE_ARN"));
+        Assertions.assertEquals("oss-role", properties.getRoleArn());
+        Assertions.assertEquals("oss-external-id", properties.getExternalId());
+        Assertions.assertFalse(backendMap.containsKey("AWS_ROLE_ARN"));
+        Assertions.assertFalse(backendMap.containsKey("AWS_EXTERNAL_ID"));
         Assertions.assertFalse(backendMap.keySet().stream().anyMatch(key -> key.startsWith("OSS_")));
         // Parity with fe-core AbstractS3CompatibleProperties#getAwsCredentialsProviderTypeForBackend:
         // when static credentials are present the type is omitted (BE uses SimpleAWSCredentialsProvider).
@@ -206,15 +211,86 @@ class OssFileSystemPropertiesTest {
     }
 
     @Test
-    void toBackendProperties_emitsAnonymousProviderTypeWhenNoStaticCredentials() {
+    void toBackendProperties_omitsOrphanSessionTokenAndRoleMetadataWithoutStaticKeys() {
+        Map<String, String> defaultKeyless = Map.of(
+                "oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "s3.session_token", "leftover-token",
+                "OSS_ROLE_ARN", "oss-role",
+                "AWS_EXTERNAL_ID", "leftover-external-id");
+        Map<String, String> defaultMap = OssFileSystemProperties.of(defaultKeyless)
+                .toBackendProperties().orElseThrow().toMap();
+        Assertions.assertEquals("OSS", defaultMap.get("provider"));
+        Assertions.assertFalse(defaultMap.containsKey("AWS_TOKEN"));
+        Assertions.assertFalse(defaultMap.containsKey("AWS_ROLE_ARN"));
+        Assertions.assertFalse(defaultMap.containsKey("AWS_EXTERNAL_ID"));
+        Assertions.assertFalse(defaultMap.containsKey("AWS_CREDENTIALS_PROVIDER_TYPE"));
+
+        Map<String, String> explicitAnonymous = new HashMap<>(defaultKeyless);
+        explicitAnonymous.put("s3.credentials_provider_type", "ANONYMOUS");
+        Map<String, String> anonMap = OssFileSystemProperties.of(explicitAnonymous)
+                .toBackendProperties().orElseThrow().toMap();
+        Assertions.assertEquals("OSS", anonMap.get("provider"));
+        Assertions.assertEquals("ANONYMOUS", anonMap.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertFalse(anonMap.containsKey("AWS_TOKEN"));
+        Assertions.assertFalse(anonMap.containsKey("AWS_ROLE_ARN"));
+        Assertions.assertFalse(anonMap.containsKey("AWS_EXTERNAL_ID"));
+    }
+
+    @Test
+    void toBackendProperties_emitsOssProviderWithoutForcingAnonymousWhenNoStaticCredentials() {
         OssFileSystemProperties properties = OssFileSystemProperties.of(Map.of(
                 "oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com"));
 
         Map<String, String> backendMap = properties.toBackendProperties().orElseThrow().toMap();
 
-        // Parity with fe-core AbstractS3CompatibleProperties#getAwsCredentialsProviderTypeForBackend:
-        // both access key and secret key blank => anonymous access.
-        Assertions.assertEquals("ANONYMOUS", backendMap.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertEquals("OSS", backendMap.get("provider"));
+        Assertions.assertNull(backendMap.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertNull(backendMap.get("AWS_ACCESS_KEY"));
+        Assertions.assertNull(backendMap.get("AWS_SECRET_KEY"));
+        Assertions.assertNull(backendMap.get("AWS_TOKEN"));
+    }
+
+    @Test
+    void toBackendProperties_preservesExplicitAnonymousAndGivesStaticKeysPrecedence() {
+        OssFileSystemProperties defaultProps = OssFileSystemProperties.of(Map.of(
+                "oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com"));
+        OssFileSystemProperties explicitAnonymous = OssFileSystemProperties.of(Map.of(
+                "oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "s3.credentials_provider_type", " anonymous "));
+        OssFileSystemProperties envAliasAnonymous = OssFileSystemProperties.of(Map.of(
+                "oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS"));
+        OssFileSystemProperties lowercaseEnvAliasAnonymous = OssFileSystemProperties.of(Map.of(
+                "oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "aws_credentials_provider_type", "ANONYMOUS"));
+        OssFileSystemProperties staticWithAnonymous = OssFileSystemProperties.of(Map.of(
+                "oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "oss.access_key", "oss-ak",
+                "oss.secret_key", "oss-sk",
+                "s3.credentials_provider_type", "ANONYMOUS"));
+
+        Assertions.assertFalse(defaultProps.isExplicitAnonymous());
+        Assertions.assertTrue(explicitAnonymous.isExplicitAnonymous());
+        Assertions.assertTrue(envAliasAnonymous.isExplicitAnonymous());
+        Assertions.assertTrue(lowercaseEnvAliasAnonymous.isExplicitAnonymous());
+        Assertions.assertFalse(staticWithAnonymous.isExplicitAnonymous());
+        Assertions.assertNotEquals(defaultProps.fsCacheFingerprint(), explicitAnonymous.fsCacheFingerprint());
+        Assertions.assertNotEquals(defaultProps.fsCacheFingerprint(), lowercaseEnvAliasAnonymous.fsCacheFingerprint());
+
+        Map<String, String> anonMap = explicitAnonymous.toBackendProperties().orElseThrow().toMap();
+        Assertions.assertEquals("OSS", anonMap.get("provider"));
+        Assertions.assertEquals("ANONYMOUS", anonMap.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertEquals("ANONYMOUS",
+                envAliasAnonymous.toBackendProperties().orElseThrow().toMap().get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertEquals("ANONYMOUS",
+                lowercaseEnvAliasAnonymous.toBackendProperties().orElseThrow().toMap()
+                        .get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+
+        Map<String, String> staticMap = staticWithAnonymous.toBackendProperties().orElseThrow().toMap();
+        Assertions.assertEquals("OSS", staticMap.get("provider"));
+        Assertions.assertEquals("oss-ak", staticMap.get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals("oss-sk", staticMap.get("AWS_SECRET_KEY"));
+        Assertions.assertNull(staticMap.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
     }
 
     @Test

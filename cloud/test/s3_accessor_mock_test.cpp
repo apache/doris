@@ -279,6 +279,15 @@ TEST(S3AccessorLocationTest, location_distinguishes_provider_credentials) {
     CosObjStorageConfig cos;
     EXPECT_NE(location(aws), location(cos));
 
+    OssObjStorageConfig oss;
+    oss.auth = AnonymousObjStorageAuth {};
+    auto oss_anonymous = location(oss);
+    oss.auth = OssDefaultObjStorageAuth {};
+    auto oss_default = location(oss);
+    EXPECT_NE(oss_anonymous, oss_default);
+    oss.auth = AccessKeyObjStorageAuth {"oss-ak", "oss-sk", "oss-token"};
+    EXPECT_NE(oss_default, location(oss));
+
     GcpObjStorageConfig gcp;
     GcpNativeObjStorageAuth native;
     gcp.auth = native;
