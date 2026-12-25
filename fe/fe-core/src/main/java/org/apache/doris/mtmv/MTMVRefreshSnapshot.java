@@ -98,20 +98,6 @@ public class MTMVRefreshSnapshot {
         partitionSnapshots.keySet().removeAll(mvPartitionNames);
     }
 
-    /**
-     * Re-keys a single partition snapshot when an unpartitioned MV's default partition is renamed
-     * along with the MV table itself (e.g. during RENAME or REPLACE).
-     */
-    public void renamePartition(String oldPartitionName, String newPartitionName) {
-        if (oldPartitionName == null || newPartitionName == null || oldPartitionName.equals(newPartitionName)) {
-            return;
-        }
-        MTMVRefreshPartitionSnapshot snapshot = partitionSnapshots.remove(oldPartitionName);
-        if (snapshot != null) {
-            partitionSnapshots.put(newPartitionName, snapshot);
-        }
-    }
-
     public Map<String, MTMVRefreshPartitionSnapshot> getPartitionSnapshots() {
         return partitionSnapshots;
     }

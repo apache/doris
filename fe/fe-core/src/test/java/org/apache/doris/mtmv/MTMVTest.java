@@ -1585,7 +1585,7 @@ public class MTMVTest {
     }
 
     @Test
-    public void testSetNameRekeysUnpartitionedPartitionStatesAndSnapshots() {
+    public void testSetNameRekeysUnpartitionedPartitionStates() {
         MTMV mtmv = buildSerializableMTMV();
         mtmv.getIvmInfo().setEnableIvm(true);
         Deencapsulation.setField(mtmv, "name", "mv_old");
@@ -1595,9 +1595,6 @@ public class MTMVTest {
 
         MTMVPartitionState cleanState = new MTMVPartitionState(1L, 1L);
         mtmv.alterPartitionStates(Collections.singletonMap("mv_old", cleanState));
-        MTMVRefreshPartitionSnapshot partSnap = new MTMVRefreshPartitionSnapshot();
-        mtmv.getRefreshSnapshot().updateSnapshots(
-                Collections.singletonMap("mv_old", partSnap), Collections.singleton("mv_old"));
 
         // Direct rename: mv_old -> mv_new
         mtmv.setName("mv_new");
@@ -1607,8 +1604,6 @@ public class MTMVTest {
         Assertions.assertEquals(1L, renamedState.getRefreshEpoch());
         Assertions.assertEquals(1L, renamedState.getLatestEpoch());
         Assertions.assertFalse(renamedState.isDirty());
-        Assertions.assertFalse(mtmv.getRefreshSnapshot().getPartitionSnapshots().containsKey("mv_old"));
-        Assertions.assertSame(partSnap, mtmv.getRefreshSnapshot().getPartitionSnapshots().get("mv_new"));
 
         // Chained rename (simulating REPLACE swap via temporary name): mv_new -> mv_tmp -> mv_swapped
         mtmv.setName("mv_tmp");
@@ -1617,7 +1612,6 @@ public class MTMVTest {
         Assertions.assertNotNull(swappedState);
         Assertions.assertEquals(1L, swappedState.getRefreshEpoch());
         Assertions.assertEquals(1L, swappedState.getLatestEpoch());
-        Assertions.assertSame(partSnap, mtmv.getRefreshSnapshot().getPartitionSnapshots().get("mv_swapped"));
     }
 
     /** Runs {@code action} against a mocked edit log and collects the payloads it journals. */
