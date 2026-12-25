@@ -2524,8 +2524,8 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
         } else {
             // Decode and validate every ID before compacting dense or fragmented selections.
             _selected_dictionary_indices.resize(num_values);
-            RETURN_IF_ERROR(
-                    dictionary_decoder.decode_dictionary_indices_into(_selected_dictionary_indices, row_offset));
+            RETURN_IF_ERROR(dictionary_decoder.decode_dictionary_indices_into(
+                    _selected_dictionary_indices, row_offset));
             if (select_vector.has_filter()) {
                 _selected_dictionary_indices.resize(
                         select_vector.compact_non_null_indices(_selected_dictionary_indices));
@@ -2578,8 +2578,8 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
                        select_vector.num_values() - select_vector.num_filtered());
         SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
         _selected_dictionary_indices.resize(selection.selected_values);
-        RETURN_IF_ERROR(dictionary_decoder.decode_selected_dictionary_indices_into(selection,
-                                                                     _selected_dictionary_indices));
+        RETURN_IF_ERROR(dictionary_decoder.decode_selected_dictionary_indices_into(
+                selection, _selected_dictionary_indices));
         DORIS_CHECK_EQ(_selected_dictionary_indices.size(), selection.selected_values);
     }
 

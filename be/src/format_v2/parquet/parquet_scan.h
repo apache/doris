@@ -359,6 +359,7 @@ private:
             _current_dictionary_filters; // local id -> dict entry bitmap
     std::map<format::LocalColumnId, std::vector<std::pair<VExprContextSPtr, VExprSPtr>>>
             _current_dictionary_residual_conjuncts; // local id -> row-level residual conjuncts
+    int64_t _current_join_selection_rows = 0;       // extra sparse join bound for flat reader maps
     int64_t _current_row_group_rows = 0;            // current row group row count
     int _current_row_group_id = -1;                 // current row group id in parquet metadata
     int64_t _current_row_group_rows_read = 0;       // rows read in the current row group (cursor)

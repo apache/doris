@@ -37,8 +37,12 @@ public:
     static constexpr int DISABLE_SAMPLING = -1;
 
     void set_sampling_frequency(int frequency) { _sampling_frequency = frequency; }
+    // A prefiltered input is not a sample of the filter's selectivity. Keep the
+    // existing learned decision, and do not advance its observation window.
+    void set_sampling_paused(bool paused) { _sampling_paused = paused; }
 
     void update_judge_counter() {
+        if (_sampling_paused) return;
         if ((_judge_counter++) >= _sampling_frequency) {
             reset_judge_selectivity();
         }
@@ -46,6 +50,7 @@ public:
 
     void update_judge_selectivity(int filter_id, uint64_t filter_rows, uint64_t input_rows,
                                   double ignore_thredhold) {
+        if (_sampling_paused) return;
         if (!_always_true) {
             _judge_filter_rows += filter_rows;
             _judge_input_rows += input_rows;
@@ -92,6 +97,7 @@ private:
     int64_t _judge_filter_rows = 0;
     int _judge_counter = 0;
     bool _always_true = false;
+    bool _sampling_paused = false;
     int _sampling_frequency = -1;
 
     constexpr static int64_t min_judge_input_rows = 4096 * 10;
