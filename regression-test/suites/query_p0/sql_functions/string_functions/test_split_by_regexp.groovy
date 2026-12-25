@@ -79,5 +79,27 @@ suite("test_split_by_regexp") {
     qt_select_alias2 "select regexp_split_to_array('a12bc23de345f','\\\\d+');"
     qt_select_alias3 "select regexp_split_to_array('a12bc23de345f',NULL);"
     qt_select_alias4 "select regexp_split_to_array(NULL, 'a12bc23de345f');"
+
+    // IF can return a constant pattern when only the first row survives the filter.
+    sql "set short_circuit_evaluation = false"
+    sql """insert into test_split_by_regexp values
+           (12, 'abc', '['), (13, 'x,y', ','), (14, '中文', '')"""
+    def split = """
+        select k1, split_by_regexp(v1, if(k1 = 12, '[', ','), 1),
+               element_at(split_by_regexp(v1, if(k1 = 12, '[', ','), 1), 1)
+        from test_split_by_regexp
+    """
+    qt_mixed_patterns "${split} where k1 in (12, 13) order by k1"
+    qt_filtered_pattern "${split} where k1 = 12 order by k1"
+    qt_invalid_constant """
+        select k1, split_by_regexp(v1, '['), split_by_regexp(v1, '[', 1),
+               split_by_regexp(v1, '[', 2), regexp_split_to_array(v1, '[')
+        from test_split_by_regexp where k1 in (10, 12, 13) order by k1
+    """
+    qt_pattern_column """
+        select k1, split_by_regexp(v1, v2), split_by_regexp(v1, v2, 2),
+               split_by_regexp('a,b', v2, 2)
+        from test_split_by_regexp where k1 >= 12 order by k1
+    """
 }
 
