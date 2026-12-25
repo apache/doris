@@ -30,6 +30,7 @@ import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
@@ -166,8 +167,12 @@ public class ExecuteCommand extends Command {
         // following execution/result-sending uses it instead of the previous execution's context.
         executor.setStatementContext(statementContext);
         executor.setParsedStmt(planAdapter);
+        // These fast paths serialize literals without expression evaluation. Non-UTF-8 string
+        // parameters contain a binary-to-string Cast that must be evaluated by the normal plan.
+        boolean hasLiteralBindings = statementContext.getIdToPlaceholderRealExpr().values().stream()
+                .allMatch(Literal.class::isInstance);
         boolean hasShortCircuitContext = preparedStmtCtx.shortCircuitQueryContext.isPresent();
-        boolean shortCircuitContextReusable = hasShortCircuitContext
+        boolean shortCircuitContextReusable = hasLiteralBindings && hasShortCircuitContext
                 && !hasShortCircuitRoutingHint(logicalPlan)
                 && preparedStmtCtx.shortCircuitQueryContext.get().isReusable(ctx);
         // Reuse the cached short-circuit plan only when table metadata is unchanged and the statement
@@ -184,7 +189,7 @@ public class ExecuteCommand extends Command {
             PointQueryExecutor.directExecuteShortCircuitQuery(executor, preparedStmtCtx, statementContext);
             return;
         }
-        if (ctx.getSessionVariable().enableGroupCommitFullPrepare) {
+        if (hasLiteralBindings && ctx.getSessionVariable().enableGroupCommitFullPrepare) {
             if (preparedStmtCtx.groupCommitPlanner.isPresent()) {
                 OlapGroupCommitInsertExecutor.fastAnalyzeGroupCommit(ctx, prepareCommand);
             } else {
