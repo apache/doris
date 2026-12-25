@@ -140,16 +140,16 @@ public class MTMVCache {
         if (mvOwnerIdentity != null) {
             mvSqlStatementContext.setMvCacheOwnerIdentity(mvOwnerIdentity);
         }
-        if (mvSqlStatementContext.getConnectContext().getStatementContext() == null) {
-            mvSqlStatementContext.getConnectContext().setStatementContext(mvSqlStatementContext);
-        }
-        createCacheContext.getStatementContext().setForceRecordTmpPlan(true);
-        mvSqlStatementContext.setForceRecordTmpPlan(true);
         boolean originalRewriteFlag = createCacheContext.getSessionVariable().enableMaterializedViewRewrite;
-        createCacheContext.getSessionVariable().enableMaterializedViewRewrite = false;
-        LogicalPlan unboundMvPlan = new NereidsParser().parseSingle(defSql);
-        NereidsPlanner planner = new NereidsPlanner(mvSqlStatementContext);
         try {
+            if (mvSqlStatementContext.getConnectContext().getStatementContext() == null) {
+                mvSqlStatementContext.getConnectContext().setStatementContext(mvSqlStatementContext);
+            }
+            createCacheContext.getStatementContext().setForceRecordTmpPlan(true);
+            mvSqlStatementContext.setForceRecordTmpPlan(true);
+            createCacheContext.getSessionVariable().enableMaterializedViewRewrite = false;
+            LogicalPlan unboundMvPlan = new NereidsParser().parseSingle(defSql);
+            NereidsPlanner planner = new NereidsPlanner(mvSqlStatementContext);
             // Can not convert to table sink, because use the same column from different table when self join
             // the out slot is wrong
             if (needCost) {
@@ -197,11 +197,15 @@ public class MTMVCache {
                     ? cascadesContext.getMemo().getRoot().getStatistics() : null, tmpPlanUsedForRewrite,
                     outputPredicates);
         } finally {
-            createCacheContext.getStatementContext().setForceRecordTmpPlan(false);
+            if (createCacheContext.getStatementContext() != null) {
+                createCacheContext.getStatementContext().setForceRecordTmpPlan(false);
+            }
             mvSqlStatementContext.setForceRecordTmpPlan(false);
             createCacheContext.getSessionVariable().enableMaterializedViewRewrite = originalRewriteFlag;
             if (currentContext != null) {
                 currentContext.setThreadLocalInfo();
+            } else {
+                ConnectContext.remove();
             }
         }
     }

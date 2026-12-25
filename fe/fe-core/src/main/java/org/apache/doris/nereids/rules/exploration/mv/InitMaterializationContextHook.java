@@ -206,6 +206,7 @@ public class InitMaterializationContextHook implements PlannerHook {
                     + "is {}", cascadesContext.getConnectContext().getQueryIdentifier());
             return ImmutableList.of();
         }
+        ConnectContext previousContext = ConnectContext.get();
         List<MaterializationContext> asyncMaterializationContext = new ArrayList<>();
         for (MTMV materializedView : availableMTMVs) {
             MTMVCache mtmvCache = null;
@@ -232,6 +233,12 @@ public class InitMaterializationContextHook implements PlannerHook {
             } catch (Exception e) {
                 LOG.warn(String.format("MaterializationContext init mv cache generate fail, current queryId is %s",
                         cascadesContext.getConnectContext().getQueryIdentifier()), e);
+            } finally {
+                if (previousContext != null) {
+                    previousContext.setThreadLocalInfo();
+                } else {
+                    ConnectContext.remove();
+                }
             }
         }
         return getMaterializationContextByHint(asyncMaterializationContext);

@@ -538,8 +538,9 @@ public class MTMVTask extends AbstractTask {
                 // synchronous external directory role lookups while holding source-table read locks.
                 ConnectContext prevCtx = ConnectContext.get();
                 try {
-                    ConnectContext adminCtx = MTMVPlanUtil.createMTMVContext(
-                            mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, UserIdentity.ADMIN);
+                    ConnectContext adminCtx = MTMVPlanUtil.createMTMVRefreshContext(
+                            mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK,
+                            taskContext.getSessionVariables(), UserIdentity.ADMIN);
                     MTMVPlanUtil.ensureMTMVQueryUsable(mtmv, adminCtx);
                 } finally {
                     if (prevCtx != null) {

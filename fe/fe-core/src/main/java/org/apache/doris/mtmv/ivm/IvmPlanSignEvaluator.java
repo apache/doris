@@ -160,6 +160,7 @@ public final class IvmPlanSignEvaluator {
                 stmtCtx.setConnectContext(internalCtx);
                 stmtCtx.setIvmRewriteContext(Optional.of(IvmRewriteContext.normalize(mtmv)));
                 stmtCtx.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
+                stmtCtx.setMvCacheOwnerIdentity(mtmv.getOwner());
 
                 LogicalPlan sinkPlan = new IvmIncrRefreshManager().buildInsertCommand(mtmv).getLogicalQuery();
                 NereidsPlanner planner = new NereidsPlanner(stmtCtx);
