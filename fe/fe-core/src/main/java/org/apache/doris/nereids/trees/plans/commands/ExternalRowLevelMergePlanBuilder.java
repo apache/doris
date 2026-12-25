@@ -290,11 +290,6 @@ public class ExternalRowLevelMergePlanBuilder {
 
     static List<NamedExpression> generateFinalProjections(List<String> colNames,
             List<DataType> outputTypes, List<List<Expression>> finalProjections) {
-        return generateFinalProjections(colNames, outputTypes, finalProjections, RowLevelAssignments.DEFAULT);
-    }
-
-    static List<NamedExpression> generateFinalProjections(List<String> colNames,
-            List<DataType> outputTypes, List<List<Expression>> finalProjections, RowLevelAssignments assignments) {
         for (List<Expression> projection : finalProjections) {
             if (projection.size() != finalProjections.get(0).size()) {
                 throw new AnalysisException("Column count doesn't match each other");
@@ -308,10 +303,7 @@ public class ExternalRowLevelMergePlanBuilder {
             DataType outputType = outputTypes.get(i);
             Expression project = new NullLiteral(outputType);
             for (int j = 0; j < finalProjections.size(); j++) {
-                Expression value = finalProjections.get(j).get(i);
-                // Keep checked casts inside the selected action so an inactive branch cannot fail the write.
-                Expression branch = i < 2 ? TypeCoercionUtils.castUnbound(value, outputType)
-                        : assignments.cast(value, outputType);
+                Expression branch = TypeCoercionUtils.castUnbound(finalProjections.get(j).get(i), outputType);
                 project = MergeUtils.selectBranch(
                         new EqualTo(new UnboundSlot(BRANCH_LABEL), new IntegerLiteral(j)),
                         branch, project);
@@ -386,8 +378,7 @@ public class ExternalRowLevelMergePlanBuilder {
                 outputTypes.add(DataType.fromCatalogType(column.getType()));
             }
         }
-        plan = new LogicalProject<>(generateFinalProjections(colNames, outputTypes, finalProjections,
-                RowLevelAssignments.forTable(table)), plan);
+        plan = new LogicalProject<>(generateFinalProjections(colNames, outputTypes, finalProjections), plan);
 
         if (cte.isPresent()) {
             plan = (LogicalPlan) cte.get().withChildren(plan);

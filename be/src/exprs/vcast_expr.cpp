@@ -66,8 +66,7 @@ doris::Status VCastExpr::prepare(doris::RuntimeState* state, const doris::RowDes
             .strict_mode = function_context->enable_strict_mode(),
             .check_overflow_for_decimal = function_context->check_overflow_for_decimal(),
             .string_as_jsonb_string = function_context->string_as_jsonb_string(),
-            .jsonb_string_as_string = function_context->jsonb_string_as_string(),
-            .reject_duplicate_map_keys = _is_strict_cast};
+            .jsonb_string_as_string = function_context->jsonb_string_as_string()};
     _cast_executor =
             CastWrapper::bind_cast_executor(options, child->data_type(), _target_data_type);
     _expr_name = fmt::format("({} {}({}) TO {})", cast_name(), child_name,
@@ -86,11 +85,7 @@ doris::Status VCastExpr::open(doris::RuntimeState* state, VExprContext* context,
     for (auto& i : _children) {
         RETURN_IF_ERROR(i->open(state, context, scope));
     }
-    // A checked cast below a conditional can fail on a branch that never runs. Let the
-    // parent select rows first. Functions requiring a constant argument request it via
-    // get_const_col during their own initialization. Keep eager caching for root casts.
-    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL &&
-        (!_is_strict_cast || context->root().get() == this)) {
+    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
         RETURN_IF_ERROR(VExpr::get_const_col(context, nullptr));
     }
     _open_finished = true;

@@ -36,7 +36,6 @@ import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeMatchedClause;
@@ -49,8 +48,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.types.ConnectorComputeVariantType;
 import org.apache.doris.nereids.types.IntegerType;
-import org.apache.doris.nereids.types.StringType;
-import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.qe.ConnectContext;
 
@@ -153,7 +150,6 @@ public class ExternalRowLevelMergePlanBuilderTest {
         Mockito.doReturn(Optional.of(ImmutableList.of(data))).when(table).resolveWriteColumns(Optional.empty());
         Mockito.doReturn(ImmutableList.of(data, rowId)).when(table).getFullSchema();
         Mockito.when(table.requiresMergeMatchTracking()).thenReturn(true);
-        Mockito.when(table.requiresStrictRowLevelAssignments()).thenReturn(true);
         LogicalPlan source = new LogicalOneRowRelation(new RelationId(0),
                 ImmutableList.of(new UnboundAlias(new IntegerLiteral(1), "id")));
         MergeMatchedClause update = new MergeMatchedClause(Optional.of(BooleanLiteral.TRUE),
@@ -173,7 +169,7 @@ public class ExternalRowLevelMergePlanBuilderTest {
                         builder.buildMergePlan(ctx, table);
                 Assertions.assertTrue(sink.isWritesDataFiles());
                 LogicalProject<?> top = (LogicalProject<?>) sink.child(0);
-                Assertions.assertTrue(top.getProjects().get(2).anyMatch(
+                Assertions.assertFalse(top.getProjects().get(2).anyMatch(
                         expr -> expr instanceof Cast && ((Cast) expr).isStrict()));
                 Assertions.assertEquals(matched, top.getProjects().get(0).anyMatch(expr ->
                         isLiteral(expr, Byte.toString(MergeOperation.MATCH_ONLY_OPERATION_NUMBER))));
@@ -313,16 +309,5 @@ public class ExternalRowLevelMergePlanBuilderTest {
         Assertions.assertEquals(ConnectorComputeVariantType.INSTANCE, insertedBranch.getDataType());
         Assertions.assertEquals(IntegerType.INSTANCE, insertedBranch.child(0).getDataType());
         Assertions.assertEquals(ConnectorComputeVariantType.INSTANCE, selection.child(2).child(1).getDataType());
-    }
-
-    @Test
-    void checkedAssignmentCastsStayInsideTheBranch() {
-        List<NamedExpression> output = ExternalRowLevelMergePlanBuilder.generateFinalProjections(
-                ImmutableList.of("operation", "locator", "id"),
-                ImmutableList.of(TinyIntType.INSTANCE, StringType.INSTANCE, IntegerType.INSTANCE),
-                ImmutableList.of(ImmutableList.of(new TinyIntLiteral((byte) 3), new UnboundSlot("locator"),
-                        new UnboundSlot("s", "id"))), new RowLevelAssignments(true, false));
-        Assertions.assertTrue(output.get(2).child(0).child(1) instanceof Cast);
-        Assertions.assertTrue(((Cast) output.get(2).child(0).child(1)).isStrict());
     }
 }

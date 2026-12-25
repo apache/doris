@@ -80,7 +80,7 @@ public class ExternalRowLevelUpdatePlanBuilder {
 
     @VisibleForTesting
     LogicalPlan buildMergeProjectPlan(ConnectContext ctx, LogicalPlan logicalQuery,
-            List<EqualTo> assignments, List<Column> columns, String tableName, RowLevelAssignments policy) {
+                                      List<EqualTo> assignments, List<Column> columns, String tableName) {
         Map<String, Expression> colNameToExpression = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
         for (EqualTo equalTo : assignments) {
             List<String> colNameParts = ((UnboundSlot) equalTo.left()).getNameParts();
@@ -90,8 +90,7 @@ public class ExternalRowLevelUpdatePlanBuilder {
                 throw new AnalysisException("Duplicate UPDATE assignment for column: " + name);
             }
         }
-        List<NamedExpression> updateColumns = buildUpdateSelectItems(
-                colNameToExpression, columns, tableName, policy);
+        List<NamedExpression> updateColumns = buildUpdateSelectItems(colNameToExpression, columns, tableName);
         LogicalPlan planWithRowId = RowLevelDmlRowIdUtils.injectRowIdColumn(logicalQuery);
         // A self-join in UPDATE ... FROM exposes a locator on both relations.
         List<String> qualifier = tableAlias == null ? nameParts : ImmutableList.of(tableAlias);
@@ -131,8 +130,7 @@ public class ExternalRowLevelUpdatePlanBuilder {
                                 ctx, nameParts, tableAlias))))
                 .collect(Collectors.toList());
         LogicalPlan queryPlan = buildMergeProjectPlan(
-                ctx, logicalQuery, resolvedAssignments, writeColumns, tableName,
-                RowLevelAssignments.forTable(table));
+                ctx, logicalQuery, resolvedAssignments, writeColumns, tableName);
 
         List<NamedExpression> outputExprs;
         if (!RowLevelDmlRowIdUtils.hasUnboundPlan(queryPlan)) {
@@ -160,14 +158,14 @@ public class ExternalRowLevelUpdatePlanBuilder {
 
     @VisibleForTesting
     List<NamedExpression> buildUpdateSelectItems(Map<String, Expression> colNameToExpression,
-            List<Column> columns, String tableName, RowLevelAssignments policy) {
+                                                 List<Column> columns, String tableName) {
         List<NamedExpression> selectItems = new ArrayList<>();
         for (Column column : columns) {
             if (!column.isVisible()) {
                 continue;
             }
             if (colNameToExpression.containsKey(column.getName())) {
-                Expression expr = policy.update(colNameToExpression.get(column.getName()), column);
+                Expression expr = colNameToExpression.get(column.getName());
                 selectItems.add(expr instanceof UnboundSlot
                         ? ((NamedExpression) expr)
                         : new UnboundAlias(expr));

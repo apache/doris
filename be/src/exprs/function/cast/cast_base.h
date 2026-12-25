@@ -50,7 +50,6 @@
 
 namespace doris {
 
-class ColumnMap;
 class RuntimeState;
 
 struct CastOptions {
@@ -58,8 +57,6 @@ struct CastOptions {
     bool check_overflow_for_decimal = false;
     bool string_as_jsonb_string = false;
     bool jsonb_string_as_string = false;
-    // A checked conversion must preserve distinct keys. Ordinary CAST remains last-wins.
-    bool reject_duplicate_map_keys = false;
 };
 
 enum class DatelikeParseMode {
@@ -146,10 +143,17 @@ Status cast_from_string_to_generic(RuntimeState* state, const ColumnWithTypeAndN
                                    ColumnWithTypeAndName& target_column, size_t input_rows_count,
                                    const NullMap::value_type* null_map = nullptr);
 
-WrapperType create_string_to_complex_wrapper(const CastOptions& options);
+Status cast_from_string_to_complex_type(RuntimeState* state,
+                                        const ColumnWithTypeAndName& source_column,
+                                        ColumnWithTypeAndName& target_column,
+                                        size_t input_rows_count,
+                                        const NullMap::value_type* null_map = nullptr);
 
-Status normalize_cast_map(ColumnMap& map, bool reject_duplicates,
-                          const NullMap::value_type* parent_null_map = nullptr);
+Status cast_from_string_to_complex_type_strict_mode(RuntimeState* state,
+                                                    const ColumnWithTypeAndName& source_column,
+                                                    ColumnWithTypeAndName& target_column,
+                                                    size_t input_rows_count,
+                                                    const NullMap::value_type* null_map = nullptr);
 
 // bind_cast_executor -> prepare_remove_nullable -> prepare_impl
 

@@ -82,7 +82,7 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
 
         List<Column> columns = ImmutableList.of(new Column("c1", ScalarType.createType(PrimitiveType.INT)));
         LogicalPlan plan = command.buildMergeProjectPlan(
-                ctx, basePlan, ImmutableList.of(), columns, "t", RowLevelAssignments.DEFAULT);
+                ctx, basePlan, ImmutableList.of(), columns, "t");
         Assertions.assertTrue(plan instanceof LogicalProject);
         List<NamedExpression> projects = ((LogicalProject<?>) plan).getProjects();
         Assertions.assertEquals(3, projects.size());
@@ -120,14 +120,14 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
         List<Column> columns = ImmutableList.of(new Column("c1", ScalarType.createType(PrimitiveType.INT)));
         EqualTo assignment = new EqualTo(new UnboundSlot("c1"), new IntegerLiteral(1));
         LogicalProject<?> project = (LogicalProject<?>) builder.buildMergeProjectPlan(
-                ctx, input, ImmutableList.of(assignment), columns, "dest", RowLevelAssignments.DEFAULT);
+                ctx, input, ImmutableList.of(assignment), columns, "dest");
         Assertions.assertFalse(project.getProjects().get(2).anyMatch(e -> e instanceof Cast));
         Assertions.assertEquals(ImmutableList.of("dest", Column.ICEBERG_ROWID_COL),
                 ((UnboundSlot) project.getProjects().get(1)).getNameParts());
         EqualTo duplicate = new EqualTo(new UnboundSlot("C1"), new IntegerLiteral(2));
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                 () -> builder.buildMergeProjectPlan(ctx, input, ImmutableList.of(assignment, duplicate),
-                        columns, "dest", RowLevelAssignments.DEFAULT));
+                        columns, "dest"));
         Assertions.assertTrue(error.getMessage().contains("Duplicate UPDATE assignment"));
     }
 
@@ -195,14 +195,12 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
         Mockito.doReturn(writeSchema).when(table).getWriteSchemaSnapshot();
         Mockito.doReturn(Optional.of(ImmutableList.of(assigned, unassigned)))
                 .when(table).resolveWriteColumns(Optional.empty());
-        Mockito.when(table.requiresStrictRowLevelAssignments()).thenReturn(true);
 
         LogicalPlan plan = builder.buildMergePlan(ctx, basePlan,
                 ImmutableList.of(new EqualTo(new UnboundSlot("c1"), new IntegerLiteral(1))), table);
 
         List<NamedExpression> outputs = ((LogicalProject<?>) plan.child(0)).getProjects();
-        Cast assignment = Assertions.assertInstanceOf(Cast.class, outputs.get(2).child(0));
-        Assertions.assertTrue(assignment.isStrict());
+        Assertions.assertFalse(outputs.get(2).anyMatch(e -> e instanceof Cast));
         Assertions.assertInstanceOf(UnboundSlot.class, outputs.get(3));
         Assertions.assertTrue(outputs.stream().anyMatch(output -> output instanceof UnboundSlot
                 && "c2".equalsIgnoreCase(((UnboundSlot) output).getNameParts().get(
@@ -231,8 +229,7 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
         Column col2 = new Column("c2", ScalarType.createType(PrimitiveType.INT));
         List<Column> columns = Arrays.asList(col1, hidden, col2);
 
-        List<NamedExpression> selectItems = command.buildUpdateSelectItems(
-                assignments, columns, "t", RowLevelAssignments.DEFAULT);
+        List<NamedExpression> selectItems = command.buildUpdateSelectItems(assignments, columns, "t");
         Assertions.assertEquals(2, selectItems.size());
 
         boolean hasRowId = selectItems.stream()
