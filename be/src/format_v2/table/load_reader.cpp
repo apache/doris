@@ -20,6 +20,7 @@
 #include <cmath>
 #include <unordered_map>
 
+#include "common/compiler_util.h"
 #include "core/column/column_array.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_map.h"
@@ -755,6 +756,9 @@ Status LoadTableReader::_reject_row(size_t row, const std::string& reason) {
 }
 
 Status LoadTableReader::_materialize_missing_values() {
+    if (_skip_bitmap_position < 0 && _source_defaults.empty()) {
+        return Status::OK();
+    }
     const size_t rows = _source.rows();
     std::map<size_t, const std::vector<uint8_t>*> missing;
     // Translate presence metadata only through the mapper, while the physical reader is alive.
@@ -834,7 +838,15 @@ Status LoadTableReader::_convert(Block* output) {
         }
     }
     const size_t rows = _source.rows();
-    auto keep = ColumnUInt8::create(rows, 1);
+    ColumnUInt8::MutablePtr keep;
+    UInt8* keep_data = nullptr;
+    bool has_rejected_rows = false;
+    auto ensure_keep_column = [&]() {
+        if (!keep) {
+            keep = ColumnUInt8::create(rows, 1);
+            keep_data = keep->get_data().data();
+        }
+    };
     const std::vector<BitmapValue>* skip = nullptr;
     if (_skip_bitmap_position >= 0) {
         const auto& nullable = assert_cast<const ColumnNullable&>(
@@ -847,29 +859,57 @@ Status LoadTableReader::_convert(Block* output) {
         const auto& expr = _avro_load ? _avro_load->destinations[i] : _destination_exprs[i];
         RETURN_IF_ERROR(expr->execute(&_source, column));
         column = column->convert_to_full_column_if_const();
-        for (size_t row = 0; row < rows; ++row) {
-            if (!keep->get_data()[row] || !column->is_null_at(row) ||
-                (skip != nullptr && (*skip)[row].contains(slot->col_unique_id()))) {
-                continue;
-            }
-            const int source_position = _direct_source_positions[i];
-            const bool invalid_cast =
-                    _scan_params->strict_mode && source_position >= 0 &&
-                    !_source.get_by_position(source_position).column->is_null_at(row);
-            if (invalid_cast || !slot->is_nullable()) {
-                RETURN_IF_ERROR(_reject_row(
-                        row, fmt::format("Column {} {}", slot->col_name(),
-                                         invalid_cast ? "cannot be converted in strict mode"
-                                                      : "is NULL but is not nullable")));
-                keep->get_data()[row] = 0;
+
+        const int source_position = _direct_source_positions[i];
+        const bool check_strict = _scan_params->strict_mode && source_position >= 0;
+        const bool check_not_null = !slot->is_nullable();
+        if ((check_strict || check_not_null) && column->is_nullable()) {
+            const auto* nullable_col = assert_cast<const ColumnNullable*>(column.get());
+            if (nullable_col->has_null()) {
+                const IColumn* src_col_ptr = nullptr;
+                bool skip_row_check = false;
+                if (check_strict) {
+                    src_col_ptr = _source.get_by_position(source_position).column.get();
+                    if (!check_not_null &&
+                        (src_col_ptr == column.get() ||
+                         (src_col_ptr->is_nullable() &&
+                          assert_cast<const ColumnNullable*>(src_col_ptr)->only_null()))) {
+                        // When dest is nullable, strict mode only rejects rows where src was
+                        // non-null and cast produced null. Skip when src is identical or all-null.
+                        skip_row_check = true;
+                    }
+                }
+                if (!skip_row_check) {
+                    const auto* null_map = nullable_col->get_null_map_data().data();
+                    const auto col_uid = slot->col_unique_id();
+                    for (size_t row = 0; row < rows; ++row) {
+                        if ((keep_data && !keep_data[row]) || !null_map[row] ||
+                            (skip != nullptr && (*skip)[row].contains(col_uid))) {
+                            continue;
+                        }
+                        const bool invalid_cast = check_strict && !src_col_ptr->is_null_at(row);
+                        if (invalid_cast || check_not_null) {
+                            RETURN_IF_ERROR(_reject_row(
+                                    row,
+                                    fmt::format("Column {} {}", slot->col_name(),
+                                                invalid_cast ? "cannot be converted in strict mode"
+                                                             : "is NULL but is not nullable")));
+                            ensure_keep_column();
+                            keep_data[row] = 0;
+                            has_rejected_rows = true;
+                        }
+                    }
+                }
             }
         }
         column = slot->is_nullable() ? make_nullable(column) : remove_nullable(column);
         output->replace_by_position(i, std::move(column));
     }
-    const auto size = output->columns();
-    output->insert({std::move(keep), std::make_shared<DataTypeUInt8>(), "load_valid"});
-    RETURN_IF_ERROR(Block::filter_block(output, size, size));
+    if (UNLIKELY(has_rejected_rows)) {
+        const auto size = output->columns();
+        output->insert({std::move(keep), std::make_shared<DataTypeUInt8>(), "load_valid"});
+        RETURN_IF_ERROR(Block::filter_block(output, size, size));
+    }
     return Status::OK();
 }
 

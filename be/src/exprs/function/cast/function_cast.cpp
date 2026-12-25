@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "core/column/column_const.h"
+#include "core/column/column_nullable.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_file.h"
@@ -264,13 +265,26 @@ WrapperType prepare_remove_nullable(const CastOptions& options, const DataTypePt
         auto nested_wrapper = prepare_impl(options, from_type_not_nullable, to_type_not_nullable);
 
         return [nested_wrapper = std::move(nested_wrapper), from_type_not_nullable,
-                to_type_not_nullable, replace_null_data_to_default](
+                to_type_not_nullable, to_type, replace_null_data_to_default](
                        RuntimeState* state, const ColumnWithTypeAndName& source,
                        ColumnWithTypeAndName& target, size_t input_rows_count,
                        const NullMap::value_type* parent_null_map = nullptr) {
             NullableColumnInfo source_info;
             if (source.type->is_nullable()) {
                 source_info = source.get_nullable_column_info();
+            }
+            if (source_info.has_null && !from_type_not_nullable->equals(*to_type_not_nullable) &&
+                is_string_type(from_type_not_nullable->get_primitive_type())) {
+                const auto to_pt = to_type_not_nullable->get_primitive_type();
+                if (is_number(to_pt) || is_date_type(to_pt)) {
+                    const auto* src_nullable = check_and_get_column<ColumnNullable>(*source.column);
+                    if (src_nullable != nullptr && src_nullable->only_null()) {
+                        auto res_col = to_type->create_column();
+                        res_col->insert_many_defaults(input_rows_count);
+                        target.column = std::move(res_col);
+                        return Status::OK();
+                    }
+                }
             }
             auto nested_source =
                     source_info.is_nullable
