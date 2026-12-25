@@ -1480,6 +1480,20 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
         }
     }
 
+    if (expr->node_type() == TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR) {
+        // A lambda can observe the whole element (e.g. TRY_CAST(e AS STRING)). Equal
+        // struct types can still require field reordering before evaluating the lambda.
+        std::set<int> slot_ids;
+        expr->collect_slot_column_ids(slot_ids);
+        for (const auto& mapping : filter_mappings) {
+            if (!mapping.is_trivial && !mapping.child_mappings.empty() &&
+                slot_ids.contains(cast_set<int>(mapping.global_index.value()))) {
+                *can_localize = false;
+                return expr;
+            }
+        }
+    }
+
     VExprSPtrs rewritten_children;
     rewritten_children.reserve(expr->children().size());
     for (const auto& child : expr->children()) {
