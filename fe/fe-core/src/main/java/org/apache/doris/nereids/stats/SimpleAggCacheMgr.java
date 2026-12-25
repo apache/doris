@@ -477,6 +477,7 @@ public class SimpleAggCacheMgr {
         Optional<RowCountValue> value = future.getNow(Optional.empty());
         return !value.isPresent() || value.get().isStale();
     }
+
     /**
      * Get the cached row count for a table.
      *
