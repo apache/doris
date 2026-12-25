@@ -74,6 +74,9 @@ public:
         return std::make_shared<DataTypeUInt8>();
     }
 
+    // The query text is analyzed once per block, so it cannot vary by row.
+    ColumnNumbers get_arguments_that_are_always_constant() const override { return {1}; }
+
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override;
 

@@ -27,6 +27,7 @@
 
 #include "core/block/block.h"
 #include "core/column/column_array.h"
+#include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -898,6 +899,55 @@ TEST(FunctionMatchTest, null_array_elements_do_not_match_hidden_payload) {
         EXPECT_EQ(result.get_element(0), 0);
         EXPECT_EQ(result.get_element(1), 1);
         EXPECT_EQ(result.get_element(2), 0);
+    };
+
+    check_match(FunctionMatchAny {});
+    check_match(FunctionMatchAll {});
+    check_match(FunctionMatchRegexp {});
+    check_match(FunctionMatchPhrase {});
+    check_match(FunctionMatchPhrasePrefix {});
+    check_match(FunctionMatchPhraseEdge {});
+}
+
+// The query text is analyzed once per block, so a query that varies by row must be refused.
+TEST(FunctionMatchTest, rejects_query_that_varies_by_row) {
+    TQueryOptions query_options;
+    query_options.__set_enable_match_without_inverted_index(true);
+    RuntimeState runtime_state(query_options, TQueryGlobals {});
+    auto string_type = std::make_shared<DataTypeString>();
+    auto result_type = std::make_shared<DataTypeUInt8>();
+    auto context = FunctionContext::create_context(&runtime_state, result_type,
+                                                   {string_type, string_type});
+    auto analyzer_ctx = std::make_shared<InvertedIndexAnalyzerCtx>();
+    analyzer_ctx->parser_type = InvertedIndexParserType::PARSER_NONE;
+    context->set_function_state(FunctionContext::FunctionStateScope::FRAGMENT_LOCAL, analyzer_ctx);
+
+    auto strings = [](const std::vector<std::string>& values) {
+        auto column = ColumnString::create();
+        for (const auto& value : values) {
+            column->insert_data(value.data(), value.size());
+        }
+        return column;
+    };
+    auto check_match = [&](const FunctionMatchBase& function) {
+        SCOPED_TRACE(function.get_name());
+        auto execute = [&](ColumnPtr query, Block& block) {
+            block.insert({strings({"apple", "banana", "apple"}), string_type, "txt"});
+            block.insert({std::move(query), string_type, "query"});
+            block.insert({nullptr, result_type, "result"});
+            return function.execute(context.get(), block, {0, 1}, 2, 3);
+        };
+
+        Block varying;
+        const auto status = execute(strings({"apple", "banana", "banana"}), varying);
+        EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+
+        Block constant;
+        ASSERT_TRUE(execute(ColumnConst::create(strings({"apple"}), 3), constant).ok());
+        const auto& result = assert_cast<const ColumnUInt8&>(*constant.get_by_position(2).column);
+        EXPECT_EQ(result.get_element(0), 1);
+        EXPECT_EQ(result.get_element(1), 0);
+        EXPECT_EQ(result.get_element(2), 1);
     };
 
     check_match(FunctionMatchAny {});
