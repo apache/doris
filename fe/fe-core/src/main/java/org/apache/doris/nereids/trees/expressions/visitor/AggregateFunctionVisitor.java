@@ -465,7 +465,7 @@ public interface AggregateFunctionVisitor<R, C> {
     }
 
     default R visitCombineCombinator(CombineCombinator combinator, C context) {
-        return visitAggregateFunction(combinator, context);
+        return visitNullableAggregateFunction(combinator, context);
     }
 
     default R visitUnionCombinator(UnionCombinator combinator, C context) {

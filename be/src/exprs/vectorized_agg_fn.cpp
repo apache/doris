@@ -173,17 +173,13 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
         _function = AggregateRpcUdaf::create(_fn, argument_types, _data_type);
     } else if (_fn.binary_type == TFunctionBinaryType::AGG_STATE) {
         if (match_suffix(_fn.name.function_name, AGG_COMBINE_SUFFIX)) {
-            if (_data_type->is_nullable()) {
-                return Status::InternalError(
-                        "Combine function return type must be not nullable, real={}",
-                        _data_type->get_name());
-            }
-            if (_data_type->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
+            const auto state_data_type = remove_nullable(_data_type);
+            if (state_data_type->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
                 return Status::InternalError(
                         "Combine function return type must be AGG_STATE, real={}",
                         _data_type->get_name());
             }
-            const auto* state_type = assert_cast<const DataTypeAggState*>(_data_type.get());
+            const auto* state_type = assert_cast<const DataTypeAggState*>(state_data_type.get());
             if (state_type->get_function_name() + AGG_COMBINE_SUFFIX != _fn.name.function_name) {
                 return Status::InternalError("{} not match return type {}", _fn.name.function_name,
                                              _data_type->get_name());
@@ -202,8 +198,12 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                             argument_types[i]->get_name());
                 }
             }
+            // For SUM_COMBINE(non_null_col) without keys, the ordinary aggregate source
+            // supplies SQL NULL on zero rows. Nullable inputs can also form all-NULL groups.
+            const auto& result_type =
+                    _without_key && !have_nullable(argument_types) ? state_data_type : _data_type;
             _function = AggregateStateCombine::create(state_type->get_nested_function(),
-                                                      argument_types, _data_type);
+                                                      argument_types, result_type);
         } else {
             if (argument_types.size() != 1) {
                 return Status::InternalError("Agg state Function must input 1 argument but get {}",

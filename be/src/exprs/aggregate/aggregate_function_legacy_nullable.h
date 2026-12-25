@@ -52,6 +52,9 @@ public:
         return nullptr;
     }
     DataTypePtr get_return_type() const override { return _function->get_return_type(); }
+    bool has_agg_state_value(ConstAggregateDataPtr place) const override {
+        return _function->has_agg_state_value(place);
+    }
     void set_version(int version_) override {
         Base::set_version(version_);
         _function->set_version(version_);

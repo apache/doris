@@ -214,6 +214,8 @@ public:
 
     bool is_trivial() const override { return false; }
 
+    bool has_agg_state_value(ConstAggregateDataPtr place) const override { return get_flag(place); }
+
     bool has_legacy_nullable_state_format() const override { return true; }
 
     AggregateFunctionPtr create_legacy_nullable_codec(
