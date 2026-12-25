@@ -457,6 +457,10 @@ public class MaterializedViewUtils {
         if (childOutputs.size() != targetOutputs.size()) {
             return null;
         }
+        Set<ExprId> targetExprIds = new HashSet<>(targetOutputs.size());
+        for (Slot targetSlot : targetOutputs) {
+            targetExprIds.add(targetSlot.getExprId());
+        }
         boolean needProject = false;
         List<NamedExpression> normalizedProjects = new ArrayList<>(childOutputs.size());
         for (int i = 0; i < childOutputs.size(); i++) {
@@ -464,7 +468,10 @@ public class MaterializedViewUtils {
             Slot targetSlot = targetOutputs.get(i);
             if (childSlot.nullable() && !targetSlot.nullable()) {
                 needProject = true;
-                normalizedProjects.add(new Alias(new NonNullable(childSlot), childSlot.getName()));
+                normalizedProjects.add(new Alias(NonNullable.fromOptimizer(childSlot), childSlot.getName()));
+            } else if (targetExprIds.contains(childSlot.getExprId())) {
+                needProject = true;
+                normalizedProjects.add(new Alias(childSlot, childSlot.getName()));
             } else {
                 normalizedProjects.add(childSlot);
             }
@@ -632,7 +639,8 @@ public class MaterializedViewUtils {
             }
             Expression inner = rewrittenSlot.nullable() == originSlot.nullable()
                     ? rewrittenSlot
-                    : (originSlot.nullable() ? new Nullable(rewrittenSlot) : new NonNullable(rewrittenSlot));
+                    : (originSlot.nullable()
+                            ? new Nullable(rewrittenSlot) : NonNullable.fromOptimizer(rewrittenSlot));
             alignedOutputs.add(new Alias(originSlot.getExprId(), inner, originSlot.getName()));
         }
         if (rewrittenPlan instanceof LogicalSink) {
@@ -725,7 +733,7 @@ public class MaterializedViewUtils {
             // If the slot is at null generate side, the nullable maybe different between query and view
             // So need to force to consistent.
             innerExpression = sourceExpression.nullable()
-                    ? new Nullable(replacedExpression) : new NonNullable(replacedExpression);
+                    ? new Nullable(replacedExpression) : NonNullable.fromOptimizer(replacedExpression);
         }
         return new Alias(sourceExpression.getExprId(), innerExpression, sourceExpression.getName());
     }

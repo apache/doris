@@ -181,7 +181,8 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
             return false;
         }
 
-        Set<Slot> inputSlots = ctx.probeExpr.getInputSlots();
+        Expression probeExpr = unwrapSafeNonNullable(ctx.probeExpr);
+        Set<Slot> inputSlots = probeExpr.getInputSlots();
         if (inputSlots.size() != 1) {
             return false;
         }
@@ -193,7 +194,7 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
         // For non-numeric types, reject function expressions (e.g. substring()) as RF targets
         // because evaluating such functions at scan time is too expensive.
         // Only bare slots or cast-wrapped slots are allowed for non-numeric types.
-        if (!isScanAcceptableProbeExpr(ctx.probeExpr, scanSlot)) {
+        if (!isScanAcceptableProbeExpr(probeExpr, scanSlot, scan)) {
             return false;
         }
 
@@ -230,7 +231,7 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
         }
 
         RuntimeFilter filter = new RuntimeFilter(ctx.rfContext.getRuntimeFilterIdGen().getNextId(),
-                ctx.srcExpr, scanSlot, ctx.probeExpr,
+                ctx.srcExpr, scanSlot, probeExpr,
                 type, ctx.exprOrder, ctx.builderNode, ctx.buildSideNdv,
                 !ctx.hasUnknownColStats, ctx.singleSideMinMax, scan);
         filter.setNonBlocking(ctx.nonBlocking);
@@ -246,12 +247,14 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
      * For non-numeric types, only bare slots or cast-wrapped slots are acceptable
      * as RF probe expressions at scan level. Function calls like substring() are too
      * expensive to evaluate per-row at scan time.
-     * For numeric types, any single-slot expression is acceptable.
+     * For numeric types, any single-slot expression is acceptable except unguarded
+     * {@link NonNullable} (or virtual columns backed by {@link NonNullable}).
      */
-    private boolean isScanAcceptableProbeExpr(Expression probeExpr, Slot scanSlot) {
-        // Never push NonNullable into scan-level runtime filters: the scan block may still contain
-        // NULLs from rows that a higher filter has not yet eliminated, which causes NonNullable to fail.
-        if (probeExpr.containsType(NonNullable.class)) {
+    private boolean isScanAcceptableProbeExpr(Expression probeExpr, Slot scanSlot, PhysicalRelation scan) {
+        // Never push remaining (unguarded) NonNullable or NonNullable-backed virtual columns into
+        // scan-level runtime filters: the scan block may still contain NULLs from rows that a
+        // higher filter has not yet eliminated, which causes NonNullable to fail.
+        if (probeExpr.containsType(NonNullable.class) || referencesNonNullableVirtualColumn(scan, probeExpr)) {
             return false;
         }
         if (scanSlot.getDataType() instanceof NumericType) {
@@ -446,8 +449,8 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
         }
         // Rewrite probeExpr through project aliases using v2-style replaceMap
         Map<Slot, Expression> replaceMap = ExpressionUtils.generateReplaceMap(project.getProjects());
-        Expression newProbeExpr = ctx.probeExpr.rewriteDownShortCircuit(
-                e -> replaceMap.getOrDefault(e, e));
+        Expression newProbeExpr = unwrapSafeNonNullable(ctx.probeExpr.rewriteDownShortCircuit(
+                e -> replaceMap.getOrDefault(e, e)));
         if (newProbeExpr.getInputSlots().size() == 1) {
             return pushDown(project.child(), ctx.withNewProbeExpression(newProbeExpr));
         }

@@ -102,13 +102,15 @@ suite("partition_union_nullability") {
     """
     sql """
         CREATE TABLE mtmv_union_nullability_lookup (
-            metric INT NOT NULL
+            metric INT NOT NULL,
+            keep_flag INT NOT NULL,
+            tag VARCHAR(8) NOT NULL
         )
         DUPLICATE KEY(metric)
         DISTRIBUTED BY HASH(metric) BUCKETS 1
         PROPERTIES ("replication_num" = "1")
     """
-    sql "INSERT INTO mtmv_union_nullability_lookup VALUES (10), (20)"
+    sql "INSERT INTO mtmv_union_nullability_lookup VALUES (10, 1, 'x'), (20, 1, 'x'), (30, 0, 'y')"
     sql "SYNC"
 
     def unionQuery = """
@@ -130,7 +132,8 @@ suite("partition_union_nullability") {
     order_qt_union_rewrite_not_in_rbo unionQuery
 
     // Exercise a parent hash join probing on a narrowed numeric column with a non-trivial null-rejecting
-    // filter over a block that contains both matched rows and unmatched (NULL) rows in the MV.
+    // filter over a block that contains both matched rows and unmatched (NULL) rows in the MV,
+    // plus a selective lookup filter so RuntimeFilterPruner retains the join runtime filter.
     def probeQuery = """
         SELECT /*+ USE_MV(mtmv_union_nullability_mv) */
                f.event_date, f.row_id, d.metric
@@ -141,8 +144,52 @@ suite("partition_union_nullability") {
           AND f.event_date < '2026-02-04'
           AND f.selected_flag = 1
           AND d.metric > d.dim_id
+          AND l.keep_flag = 1
     """
+    explain {
+        sql probeQuery
+        contains "VUNION"
+        contains "mtmv_union_nullability_mv(mtmv_union_nullability_mv)"
+        contains "CBO."
+        contains "runtime filters:"
+    }
     order_qt_union_rewrite_probe_not_in_rbo probeQuery
+
+    // Exercise TopN filter pushdown over a narrowed column with a non-storage null-rejecting guard.
+    def topnQuery = """
+        SELECT /*+ USE_MV(mtmv_union_nullability_mv) */
+               f.event_date, f.row_id, d.metric
+        FROM mtmv_union_nullability_fact f
+        INNER JOIN mtmv_union_nullability_dim d ON f.dim_id = d.dim_id
+        WHERE f.event_date >= '2026-02-01'
+          AND f.event_date < '2026-02-04'
+          AND f.selected_flag = 1
+          AND d.metric > d.dim_id
+        ORDER BY d.metric, f.row_id
+        LIMIT 2
+    """
+    explain {
+        sql topnQuery
+        contains "VUNION"
+        contains "mtmv_union_nullability_mv(mtmv_union_nullability_mv)"
+        contains "CBO."
+    }
+    qt_union_rewrite_topn_not_in_rbo topnQuery
+
+    // Exercise outer/inferred filter pushdown protection through Project[NonNullable] under FORCE_IN_RBO.
+    def filterPushdownQuery = """
+        SELECT /*+ USE_MV(mtmv_union_nullability_mv) */
+               f.event_date, f.row_id, d.marker
+        FROM mtmv_union_nullability_fact f
+        INNER JOIN mtmv_union_nullability_dim d ON f.dim_id = d.dim_id
+        INNER JOIN mtmv_union_nullability_lookup l ON d.metric = l.metric
+        WHERE f.event_date >= '2026-02-01'
+          AND f.event_date < '2026-02-04'
+          AND f.selected_flag = 1
+          AND d.metric > d.dim_id
+          AND l.tag = 'x'
+          AND concat(d.marker, l.tag) = 'd1x'
+    """
 
     sql "SET pre_materialized_view_rewrite_strategy = FORCE_IN_RBO"
     explain {
@@ -152,9 +199,29 @@ suite("partition_union_nullability") {
         contains "RBO."
     }
     order_qt_union_rewrite_force_in_rbo unionQuery
+
+    explain {
+        sql probeQuery
+        contains "VUNION"
+        contains "mtmv_union_nullability_mv(mtmv_union_nullability_mv)"
+        contains "RBO."
+        contains "runtime filters:"
+    }
     order_qt_union_rewrite_probe_force_in_rbo probeQuery
+
+    qt_union_rewrite_topn_force_in_rbo topnQuery
+
+    explain {
+        sql filterPushdownQuery
+        contains "VUNION"
+        contains "mtmv_union_nullability_mv(mtmv_union_nullability_mv)"
+        contains "RBO."
+    }
+    order_qt_union_rewrite_filter_pushdown_force_in_rbo filterPushdownQuery
 
     sql "SET enable_materialized_view_rewrite = false"
     order_qt_base_query unionQuery
     order_qt_base_probe_query probeQuery
+    qt_base_topn_query topnQuery
+    order_qt_base_filter_pushdown_query filterPushdownQuery
 }

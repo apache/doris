@@ -164,6 +164,19 @@ public class ExpressionUtils {
                         || plan instanceof LogicalCTEConsumer || plan instanceof PhysicalCTEConsumer);
     }
 
+    /**
+     * Whether {@code expression} contains a {@link NonNullable} over a nullable child whose
+     * evaluation must not be pushed down below a filter or other row-eliminating operator in
+     * {@code input}, because uncompacted NULL rows would make {@code non_nullable} fail at runtime.
+     */
+    public static boolean requiresNonNullableProtection(Expression expression, Plan input) {
+        return expression.anyMatch(expr -> expr instanceof NonNullable
+                        && ((NonNullable) expr).child().nullable())
+                && input.anyMatch(plan -> plan instanceof Filter || plan instanceof Join || plan instanceof Limit
+                        || plan instanceof Except || plan instanceof Intersect || plan instanceof Generate
+                        || plan instanceof LogicalCTEConsumer || plan instanceof PhysicalCTEConsumer);
+    }
+
     private static boolean isUnsafeDateArithmetic(Expression expression) {
         if (expression instanceof DateCeilFloorMonotonic) {
             return true;

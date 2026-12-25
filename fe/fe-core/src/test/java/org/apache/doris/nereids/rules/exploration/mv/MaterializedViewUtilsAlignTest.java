@@ -297,6 +297,33 @@ public class MaterializedViewUtilsAlignTest {
     }
 
     @Test
+    public void testNormalizeUnionChildNullabilityRealiasesCollidingExprId() {
+        ExprId collidingId = new ExprId(100);
+        ExprId nonCollidingId = new ExprId(201);
+        List<Slot> targetOutputs = ImmutableList.of(
+                new SlotReference(collidingId, "fk", IntegerType.INSTANCE, false, ImmutableList.of()),
+                new SlotReference(new ExprId(101), "other", IntegerType.INSTANCE, false, ImmutableList.of()));
+        SlotReference collidingChild = new SlotReference(
+                collidingId, "fk", IntegerType.INSTANCE, false, ImmutableList.of());
+        SlotReference nonCollidingChild = new SlotReference(
+                nonCollidingId, "other", IntegerType.INSTANCE, false, ImmutableList.of());
+        Plan childPlan = project(collidingChild, nonCollidingChild);
+
+        Plan normalized = MaterializedViewUtils.normalizeUnionChildNullability(childPlan, targetOutputs);
+
+        Assertions.assertNotNull(normalized);
+        Assertions.assertTrue(normalized instanceof LogicalProject);
+        LogicalProject<?> project = (LogicalProject<?>) normalized;
+        Assertions.assertTrue(project.getProjects().get(0) instanceof Alias);
+        Alias realiased = (Alias) project.getProjects().get(0);
+        Assertions.assertEquals(collidingChild, realiased.child());
+        Assertions.assertNotEquals(collidingId, realiased.getExprId());
+        Assertions.assertFalse(project.getOutput().get(0).nullable());
+        Assertions.assertEquals(nonCollidingChild, project.getProjects().get(1));
+        Assertions.assertEquals(nonCollidingId, project.getOutput().get(1).getExprId());
+    }
+
+    @Test
     public void testNormalizeUnionChildNullabilityReturnsNullOnSizeMismatch() {
         List<Slot> targetOutputs = ImmutableList.of(
                 new SlotReference(new ExprId(100), "c1", IntegerType.INSTANCE, false, ImmutableList.of()),
