@@ -280,8 +280,15 @@ PCacheStatus ResultNode::fetch_partition(const PFetchCacheRequest* request,
 size_t ResultNode::get_memory_size() const {
     // Each partition has a list entry (value and two links) and a hash entry (value
     // and chain link). The bucket array stays allocated even after partial eviction.
+    // Unlike libstdc++, libc++ stores the hash even for integer partition keys.
+#ifdef _LIBCPP_VERSION
+    constexpr size_t cached_hash_bytes = sizeof(size_t);
+#else
+    constexpr size_t cached_hash_bytes = 0;
+#endif
     constexpr size_t index_bytes = sizeof(PartitionRowBatchList::value_type) + 2 * sizeof(void*) +
-                                   sizeof(PartitionRowBatchMap::value_type) + sizeof(void*);
+                                   sizeof(PartitionRowBatchMap::value_type) + sizeof(void*) +
+                                   cached_hash_bytes;
     return sizeof(*this) + _partition_bytes + _partition_list.size() * index_bytes +
            _partition_map.bucket_count() * sizeof(void*);
 }

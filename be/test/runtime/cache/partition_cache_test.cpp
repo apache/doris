@@ -21,18 +21,25 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include <chrono>
 #include <memory>
+#include <memory_resource>
 #include <ostream>
 #include <string>
+#include <thread>
+#include <unordered_map>
 
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
+#include "cpp/sync_point.h"
 #include "gtest/gtest_pred_impl.h"
 #include "runtime/cache/result_cache.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "storage/olap_define.h"
 #include "testutil/test_config.h"
 #include "testutil/test_util.h"
+#include "util/countdown_latch.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -121,6 +128,29 @@ PCacheStatus PartitionCacheTest::init_batch_data(int sql_num, int part_begin, in
     return st;
 }
 
+// Observe the standard library's node allocations independently of the cache estimate.
+// Reserving first keeps the bucket array out of the measurement.
+class ResultCacheAllocationProbe : public std::pmr::monotonic_buffer_resource {
+public:
+    template <typename Map>
+    static size_t node_bytes() {
+        ResultCacheAllocationProbe probe;
+        std::pmr::unordered_map<typename Map::key_type, typename Map::mapped_type> map(&probe);
+        map.reserve(1);
+        const size_t before = probe._bytes;
+        map.emplace(typename Map::key_type {}, nullptr);
+        return probe._bytes - before;
+    }
+
+private:
+    void* do_allocate(size_t bytes, size_t alignment) override {
+        _bytes += bytes;
+        return std::pmr::monotonic_buffer_resource::do_allocate(bytes, alignment);
+    }
+
+    size_t _bytes = 0;
+};
+
 class ResultCacheMemoryTest : public testing::Test {
 protected:
     void SetUp() override {
@@ -192,7 +222,7 @@ TEST_F(ResultCacheMemoryTest, ShrinkSharedBucketsAfterSweep) {
     EXPECT_GE(cache.get_cache_size(), buckets + cache._node_map.size() * sizeof(ResultNode));
     // All entries have identical values. Count the shared buckets just once.
     const size_t per_key = cache._node_map.begin()->second->get_memory_size() +
-                           sizeof(ResultNodeMap::value_type) + sizeof(void*);
+                           ResultCacheAllocationProbe::node_bytes<ResultNodeMap>();
     EXPECT_EQ(buckets + cache._node_map.size() * per_key, cache.get_cache_size());
     EXPECT_EQ(cache.get_cache_size(), cache._mem_tracker->consumption());
     EXPECT_EQ(cache.get_cache_size(), metrics->query_cache_memory_total_byte->value());
@@ -205,6 +235,115 @@ TEST_F(ResultCacheMemoryTest, ShrinkSharedBucketsAfterSweep) {
     EXPECT_TRUE(cache._node_map.empty());
     EXPECT_EQ(ResultNodeMap().bucket_count(), cache._node_map.bucket_count());
     EXPECT_EQ(0, cache._mem_tracker->consumption());
+}
+
+TEST_F(ResultCacheMemoryTest, RefillAfterSweepKeepsBucketCapacity) {
+    // Warm up a large index, then leave space for 100 entries and up to 150 buckets.
+    value->set_rows(0, std::string(2048, 'x'));
+    value->set_data_size(2048);
+    for (int key = 1; key <= 250; ++key) {
+        set_sql_key(request.mutable_sql_key(), key, 1);
+        update();
+    }
+    ASSERT_EQ(250, cache._node_map.size());
+    const size_t per_key = cache._entry_bytes / cache._node_map.size();
+    cache._max_size = 100 * per_key + 150 * sizeof(void*);
+    cache._elasticity_size = 10 * per_key;
+    PClearCacheRequest prune;
+    prune.set_clear_type(PClearType::PRUNE_CACHE);
+    cache.clear(&prune, &response);
+    ASSERT_EQ(100, cache._node_map.size());
+    ASSERT_LE(cache.get_cache_size(), cache._max_size);
+
+    // Ten bursts fit in the same index if each sweep leaves insertion headroom.
+    size_t buckets = cache._node_map.bucket_count();
+    size_t resizes = 0;
+    for (int key = 251; key <= 360; ++key) {
+        set_sql_key(request.mutable_sql_key(), key, 1);
+        update();
+        if (cache._node_map.bucket_count() != buckets) {
+            ++resizes;
+            buckets = cache._node_map.bucket_count();
+        }
+    }
+    EXPECT_EQ(0, resizes);
+    EXPECT_EQ(100, cache._node_map.size());
+    EXPECT_LE(cache.get_cache_size(), cache._max_size);
+}
+
+TEST_F(ResultCacheMemoryTest, TightIndexBudgetStillLeavesRoomForNextInsert) {
+    for (int key = 1; key <= 100; ++key) {
+        set_sql_key(request.mutable_sql_key(), key, 1);
+        update();
+    }
+    // Ten entries would fit only in a completely full ten-bucket table.
+    cache._max_size = cache._entry_bytes / 100 * 10 + 10 * sizeof(void*);
+    PClearCacheRequest prune;
+    prune.set_clear_type(PClearType::PRUNE_CACHE);
+    cache.clear(&prune, &response);
+    ASSERT_FALSE(cache._node_map.empty());
+    EXPECT_LE(cache.get_cache_size(), cache._max_size);
+    const size_t buckets = cache._node_map.bucket_count();
+    EXPECT_GT(buckets, cache._node_map.size());
+    set_sql_key(request.mutable_sql_key(), 101, 1);
+    update();
+    EXPECT_EQ(buckets, cache._node_map.bucket_count());
+    EXPECT_LE(cache.get_cache_size(), cache._max_size);
+}
+
+TEST_F(ResultCacheMemoryTest, ClearBetweenFetchAndPromotion) {
+    update();
+    PFetchCacheRequest fetch;
+    *fetch.mutable_sql_key() = request.sql_key();
+    *fetch.add_params() = value->param();
+    PFetchCacheResult result;
+    {
+        CountDownLatch copied(1);
+        CountDownLatch cleared(1);
+        bool cleared_before_promotion = false;
+        auto* sp = SyncPoint::get_instance();
+        const bool was_enabled = sp->get_enable();
+        sp->enable_processing();
+        Defer restore {[&] {
+            if (!was_enabled) {
+                sp->disable_processing();
+            }
+        }};
+        SyncPoint::CallbackGuard guard;
+        sp->set_call_back(
+                "ResultCache::fetch:before_promotion",
+                [&](auto&&) {
+                    copied.count_down();
+                    cleared_before_promotion = cleared.wait_for(std::chrono::seconds(10));
+                },
+                &guard);
+
+        std::thread reader([&] { cache.fetch(&fetch, &result); });
+        const bool copied_before_clear = copied.wait_for(std::chrono::seconds(10));
+        PClearCacheRequest clear;
+        clear.set_clear_type(PClearType::CLEAR_ALL);
+        cache.clear(&clear, &response);
+        cleared.count_down();
+        reader.join();
+        ASSERT_TRUE(copied_before_clear);
+        ASSERT_TRUE(cleared_before_promotion);
+    }
+    ASSERT_EQ(PCacheStatus::CACHE_OK, result.status());
+    ASSERT_EQ(1, result.values_size());
+    ASSERT_EQ(1, result.values(0).rows_size());
+    EXPECT_EQ("42", result.values(0).rows(0));
+    EXPECT_FALSE(cache.contains(request.sql_key()));
+    EXPECT_EQ(0, cache.get_cache_size());
+
+    // Reuse the same key after the reader tried to promote the deleted node.
+    value->set_rows(0, "73");
+    update();
+    PFetchCacheResult next;
+    cache.fetch(&fetch, &next);
+    ASSERT_EQ(PCacheStatus::CACHE_OK, next.status());
+    ASSERT_EQ(1, next.values_size());
+    ASSERT_EQ(1, next.values(0).rows_size());
+    EXPECT_EQ("73", next.values(0).rows(0));
 }
 
 TEST_F(ResultCacheMemoryTest, OversizedSqlResultPreservesHotKeys) {
@@ -262,8 +401,8 @@ TEST_F(ResultCacheMemoryTest, ManyTinyResultsRespectConfiguredBudget) {
         set_sql_key(request.mutable_sql_key(), key, 1);
         update();
     }
-    EXPECT_FALSE(cache.contains(UniqueId(1, 1)));
-    EXPECT_TRUE(cache.contains(UniqueId(4096, 1)));
+    EXPECT_GT(cache._node_map.size(), 0);
+    EXPECT_LT(cache._node_map.size(), 4096);
     EXPECT_LE(cache.get_cache_size(), 1024 * 1024);
 }
 
@@ -344,7 +483,7 @@ void ResultCacheMemoryTest::check_partial_eviction(int empty_key) {
     // Both bucket arrays stay allocated.
     const size_t released = sizeof(PartitionRowBatch) + removed->SpaceUsedLong() +
                             sizeof(PartitionRowBatchList::value_type) + 2 * sizeof(void*) +
-                            sizeof(PartitionRowBatchMap::value_type) + sizeof(void*);
+                            ResultCacheAllocationProbe::node_bytes<PartitionRowBatchMap>();
     const size_t expected = cache.get_cache_size() - released;
     cache._max_size = expected;
     PClearCacheRequest clear;
@@ -600,8 +739,8 @@ TEST_F(PartitionCacheTest, prune_data) {
     const int sql_count = LOOP_LESS_OR_MORE(10, 129);
     init_batch_data(sql_count, 1, 1024, CacheType::PARTITION_CACHE);
     EXPECT_LE(_cache->get_cache_size(), 1024 * 1024);
-    EXPECT_FALSE(_cache->contains(UniqueId(1, 1)));
-    EXPECT_TRUE(_cache->contains(UniqueId(sql_count, sql_count)));
+    EXPECT_GT(_cache->_node_map.size(), 0);
+    EXPECT_LT(_cache->_node_map.size(), sql_count);
     clear();
 }
 

@@ -19,11 +19,13 @@
 #include <gen_cpp/internal_service.pb.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <iostream>
 #include <list>
 #include <utility>
 
 #include "common/metrics/doris_metrics.h"
+#include "cpp/sync_point.h"
 #include "runtime/cache/cache_utils.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "storage/olap_define.h"
@@ -95,8 +97,10 @@ ResultCache::~ResultCache() {
 }
 
 static size_t cache_entry_size(const ResultNode& node) {
-    // The map node owns the key/value pair and a chain link.
-    return node.get_memory_size() + sizeof(ResultNodeMap::value_type) + sizeof(void*);
+    // libc++ stores a hash in each node. libstdc++ also caches it for the
+    // potentially throwing std::hash<UniqueId>.
+    return node.get_memory_size() + sizeof(ResultNodeMap::value_type) + sizeof(void*) +
+           sizeof(size_t);
 }
 
 size_t ResultCache::get_cache_size() const {
@@ -188,6 +192,7 @@ void ResultCache::fetch(const PFetchCacheRequest* request, PFetchCacheResult* re
     }
 
     if (hit_first) {
+        TEST_SYNC_POINT("ResultCache::fetch:before_promotion");
         CacheWriteLock write_lock(_cache_mtx);
         // An update may have evicted the key or rehashed the map between locks.
         auto it = _node_map.find(sql_key);
@@ -273,10 +278,14 @@ void ResultCache::prune() {
               << ", max_size : " << _max_size << ", elasticity_size : " << _elasticity_size;
     ResultNode* result_node = _node_list.get_head();
     while (get_cache_size() > _max_size) {
-        // Erasing keys does not shrink the buckets. Once the entries fit, reclaim
-        // a sparse index before evicting more data. Avoid rehashing on every erase.
-        if (_entry_bytes <= _max_size && _node_map.bucket_count() > 2 * _node_map.size()) {
-            _node_map.rehash(_node_map.size());
+        // Erasing keys leaves the bucket array allocated. Reclaim it once the entries fit.
+        const size_t keys = _node_map.size();
+        if (_entry_bytes <= _max_size && _node_map.bucket_count() > 2 * keys) {
+            // A full table would grow again on the next insert. Leave room for 25% more
+            // keys when possible and at least one insert even on a tight budget.
+            const size_t budget = (_max_size - _entry_bytes) / sizeof(void*);
+            _node_map.rehash(std::clamp(budget, keys + 1, keys + (keys + 3) / 4));
+            // The library can round up the bucket count. Evict again if it doesn't fit.
             if (get_cache_size() <= _max_size) {
                 break;
             }
