@@ -68,38 +68,69 @@ public final class PaimonRustWriteSupport {
         if (!postpone && coreOptions.bucket() != -1 && coreOptions.bucket() < 1) {
             return Optional.of("bucket_mode");
         }
-        // Rust's cross-partition assigner rejects TTL-based index state.
-        if (table.bucketMode() == BucketMode.KEY_DYNAMIC
-                && options.containsKey("cross-partition-upsert.index-ttl")) {
-            return Optional.of("cross_partition_index_ttl");
+        // Rust requires an explicit hash key even for legacy single-bucket append tables.
+        if (append && coreOptions.bucket() > 0 && table.schema().bucketKeys().isEmpty()) {
+            return Optional.of("missing_bucket_key");
+        }
+        // The Rust global assigner loads all existing keys outside the writer memory budget.
+        if (table.bucketMode() == BucketMode.KEY_DYNAMIC) {
+            return Optional.of(options.containsKey("cross-partition-upsert.index-ttl")
+                    ? "cross_partition_index_ttl" : "cross_partition_index");
         }
         // The C writer emits level-0 files without compaction. First-row batch
         // scans skip those files, so a successful INSERT would remain invisible.
         if (coreOptions.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW) {
             return Optional.of("first_row_requires_compaction");
         }
+        // The Java writer resolves both serialized maps and dotted level keys. Rust
+        // ignores these overrides and also omits the configured compression suffix.
+        if (!coreOptions.fileFormatPerLevel().isEmpty()) {
+            return Optional.of("table_option:file.format.per.level");
+        }
+        if (!coreOptions.fileCompressionPerLevel().isEmpty()) {
+            return Optional.of("table_option:file.compression.per.level");
+        }
+        if (coreOptions.fileSuffixIncludeCompression()) {
+            return Optional.of("table_option:file.suffix.include.compression");
+        }
         String compression = options.get("file.compression");
         // Java lets orc.compress override the generic codec. Rust only writes uncompressed ORC.
         boolean orc = "orc".equalsIgnoreCase(coreOptions.formatType())
-                && ("none".equalsIgnoreCase(compression) || "uncompressed".equalsIgnoreCase(compression))
-                && "none".equalsIgnoreCase(options.getOrDefault("orc.compress", "none"))
-                && options.keySet().stream().noneMatch(key -> key.startsWith("file.compression.per.level"));
+                && isUncompressed(compression)
+                && "none".equalsIgnoreCase(options.getOrDefault("orc.compress", "none"));
         if (!orc && !"parquet".equalsIgnoreCase(coreOptions.formatType())) {
             return Optional.of("file_format");
         }
         if (!columns.equals(table.schema().fields().stream().map(DataField::name).collect(Collectors.toList()))) {
             return Optional.of("column_mapping");
         }
-        // Changelog files can override the data format. In particular, compressed ORC
-        // would fail at flush even though the primary-key data files are Parquet.
+        // INPUT inherits each setting independently. Only an ORC-compatible schema
+        // with an uncompressed log can use the native ORC writer for both roles.
+        String changelogFormat = StringUtils.defaultIfBlank(options.get("changelog-file.format"),
+                coreOptions.formatType());
+        boolean orcChangelog = orc && "orc".equalsIgnoreCase(changelogFormat)
+                && isUncompressed(options.getOrDefault("changelog-file.compression", compression));
         boolean inputChangelog = !append && "input".equals(options.get("changelog-producer"))
-                && "parquet".equalsIgnoreCase(options.getOrDefault("changelog-file.format", "parquet"));
+                && ("parquet".equalsIgnoreCase(changelogFormat) || orcChangelog);
         // The C writer prepares level-0 files. DV tables need merge-on-read to
         // expose them before compaction, even after a successful Java commit.
         boolean mergeOnRead = !append && Boolean.parseBoolean(options.get("deletion-vectors.merge-on-read"));
         boolean expandedRoute = orc || !"main".equals(CoreOptions.branch(options));
         for (Map.Entry<String, String> option : options.entrySet()) {
             String key = option.getKey();
+            // The SDK validates the changelog format even for an append table with no changelog.
+            if (key.startsWith("fields.") && key.endsWith(".map.storage-layout")
+                    && "shared-shredding".equalsIgnoreCase(option.getValue())
+                    && (!"parquet".equalsIgnoreCase(changelogFormat) || postpone
+                            || !supportsMapCompression(compression)
+                            || !supportsMapCompression(options.get("changelog-file.compression")))) {
+                return Optional.of("shared_map_format");
+            }
+            // Java uses '#' for column-specific Parquet codecs. Rust applies a table codec.
+            if (key.equals("parquet.compression") || key.startsWith("parquet.compression.")
+                    || key.startsWith("parquet.compression#")) {
+                return Optional.of("table_option:" + key);
+            }
             if ((mergeOnRead && key.equals("deletion-vectors.enabled") && Boolean.parseBoolean(option.getValue()))
                     || (!append && key.equals("rowkind.field") && supportsRowKind(table, option.getValue()))
                     || supportedIndex(table, key, option.getValue())
@@ -131,8 +162,14 @@ public final class PaimonRustWriteSupport {
             }
         }
         for (DataField field : table.schema().fields()) {
-            // Routing happens before the SDK substitutes defaults for explicit NULLs.
-            if (field.defaultValue() != null && (!supportsDefault(field)
+            // The SDK cannot encode VECTOR values in its bucket hash.
+            if (field.type().getTypeRoot() == DataTypeRoot.VECTOR
+                    && table.schema().bucketKeys().contains(field.name())) {
+                return Optional.of("vector_bucket_key");
+            }
+            // Routing precedes default substitution. Java also fills defaults before decoding
+            // row kinds, while Rust skips +U and could pick the wrong sequence winner.
+            if (field.defaultValue() != null && (options.containsKey("rowkind.field") || !supportsDefault(field)
                     || table.schema().partitionKeys().contains(field.name())
                     || table.schema().primaryKeys().contains(field.name())
                     || table.schema().bucketKeys().contains(field.name()))) {
@@ -174,6 +211,9 @@ public final class PaimonRustWriteSupport {
             return Optional.of("oss_hdfs");
         }
         if (!oss) {
+            if (!compatibleS3Endpoint(normalized)) {
+                return Optional.of("s3_endpoint");
+            }
             String bucket = table.location().toUri().getAuthority();
             // The SDK collapses all three prefixes into a single flat S3 configuration.
             // Check each spelling before a different alias can hide a conflicting setting.
@@ -213,6 +253,34 @@ public final class PaimonRustWriteSupport {
         return staticKeys ? Optional.empty() : Optional.of("s3_credentials_or_region");
     }
 
+    private static boolean isUncompressed(String codec) {
+        return "".equals(codec) || "none".equalsIgnoreCase(codec) || "uncompressed".equalsIgnoreCase(codec);
+    }
+
+    private static boolean supportsMapCompression(String codec) {
+        return StringUtils.isEmpty(codec) || "none".equalsIgnoreCase(codec)
+                || "lz4".equalsIgnoreCase(codec) || "zstd".equalsIgnoreCase(codec);
+    }
+
+    private static boolean compatibleS3Endpoint(Map<String, String> options) {
+        // Hadoop can retain an explicit endpoint while the SDK picks a generated regional alias.
+        String endpoint = null;
+        boolean ssl = true;
+        for (String prefix : List.of("fs.s3a.", "s3a.", "s3.")) {
+            String value = options.get(prefix + "endpoint");
+            if (StringUtils.isNotBlank(value)) {
+                if (endpoint != null && !endpoint.equals(value)) {
+                    return false;
+                }
+                endpoint = value;
+            }
+            // Hadoop Configuration.getBoolean trims values from XML and explicit properties.
+            ssl &= !"false".equalsIgnoreCase(StringUtils.trim(options.get(prefix + "connection.ssl.enabled")));
+        }
+        // OpenDAL assumes HTTPS for bare hosts even when S3A has disabled SSL.
+        return ssl || (endpoint != null && (endpoint.startsWith("http://") || endpoint.startsWith("https://")));
+    }
+
     private static boolean supportsRowKind(FileStoreTable table, String name) {
         // The C binding checks nullability before parsing the event. Java allows a
         // deduplicate delete to omit non-key values even when they are NOT NULL.
@@ -229,26 +297,23 @@ public final class PaimonRustWriteSupport {
     }
 
     private static boolean supportedIndex(FileStoreTable table, String key, String columns) {
-        if (!key.equals("file-index.bloom-filter.columns") && !key.equals("file-index.bitmap.columns")) {
+        // Bitmap retains distinct keys until file close, outside the Rust writer's budget.
+        if (!key.equals("file-index.bloom-filter.columns")) {
             return false;
         }
         for (String name : columns.split(",", -1)) {
             if (table.schema().fields().stream().noneMatch(field -> field.name().equals(name.trim())
-                    && supportsIndexType(field.type(), key.equals("file-index.bitmap.columns")))) {
+                    && supportsBloomFilter(field.type()))) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean supportsIndexType(DataType type, boolean bitmap) {
-        // The SDK's bitmap codec supports booleans, while only Bloom has a byte-array hash.
+    private static boolean supportsBloomFilter(DataType type) {
         switch (type.getTypeRoot()) {
-            case BOOLEAN:
-                return bitmap;
             case BINARY:
             case VARBINARY:
-                return !bitmap;
             case FLOAT:
             case DOUBLE:
             case DATE:
@@ -270,7 +335,8 @@ public final class PaimonRustWriteSupport {
         String literal = field.defaultValue();
         switch (field.type().getTypeRoot()) {
             case VARCHAR:
-                return literal.length() >= 2 && literal.startsWith("'") && literal.endsWith("'");
+                // Rust replicates the literal for every row even if only one value is missing.
+                return "''".equals(literal);
             case BOOLEAN:
                 return "true".equalsIgnoreCase(literal) || "false".equalsIgnoreCase(literal);
             case TINYINT:

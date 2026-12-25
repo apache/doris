@@ -71,6 +71,14 @@ suite("test_hive_paimon_sibling", "p0,external") {
     String ddl = sql("SHOW CREATE TABLE events")[0][1]
     assertTrue(ddl.toLowerCase().contains("engine=paimon"), ddl)
     assertTrue(ddl.contains("file.format"), ddl)
+    // A shared planning bug can make both catalogs agree on the same incomplete result.
+    checkPaimonReaders { check ->
+        check("SELECT id,name,region FROM events WHERE region='east' ORDER BY id",
+                [[1,"alice","east"],[3,"charlie","east"]])
+        check("SELECT id,name FROM events FOR VERSION AS OF 1 ORDER BY id", [[1,"alice"],[2,null]])
+        check("SELECT id FROM events@incr('startSnapshotId'=1,'endSnapshotId'=2) ORDER BY id", [[3],[4]])
+        check("SELECT id FROM events WHERE amount IS NULL OR name IS NULL ORDER BY id", [[2],[4]])
+    }
     for (boolean jni : [false, true]) {
         sql "SET force_jni_scanner=${jni}"
         String query = "SELECT id, name, amount, region FROM events ORDER BY id"

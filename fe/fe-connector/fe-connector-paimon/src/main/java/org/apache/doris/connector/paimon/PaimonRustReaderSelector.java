@@ -108,6 +108,7 @@ final class PaimonRustReaderSelector {
                 && !options.queryAuthEnabled() && !restTokenTable
                 && !unsupportedMergeOption && scanModeSupported
                 && isRustVerifiedLocationScheme(location)
+                && !isOssHdfs(location, backendStorageProperties)
                 && (!isHdfsLocationScheme(location)
                         || isRustVerifiedHdfsBackend(backendStorageProperties))
                 && isCredentialProviderTranslatable(location, backendStorageProperties);
@@ -146,6 +147,26 @@ final class PaimonRustReaderSelector {
         }
         int separator = location.indexOf("://");
         return separator <= 0 || VERIFIED_LOCATION_SCHEMES.contains(location.substring(0, separator));
+    }
+
+    private static boolean isOssHdfs(String location, Map<String, String> properties) {
+        // Both OSS providers can use JindoOssFileSystem. Only the object namespace is accessible
+        // to the Rust OSS client, even if the hierarchical namespace uses the same URI scheme.
+        if (!location.startsWith("oss://")) {
+            return false;
+        }
+        if (Boolean.parseBoolean(properties.get("fs.oss-hdfs.support"))
+                || Boolean.parseBoolean(properties.get("oss.hdfs.enabled"))) {
+            return true;
+        }
+        for (String endpoint : Arrays.asList(location, properties.get("fs.oss.endpoint"),
+                properties.get("oss.endpoint"), properties.get("AWS_ENDPOINT"))) {
+            if (endpoint != null && endpoint.toLowerCase(Locale.ROOT)
+                    .matches("(?:[a-z]+://)?[^/]+[.]oss-dls[.]aliyuncs[.]com(:[0-9]+)?(/.*)?")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isHdfsLocationScheme(String location) {

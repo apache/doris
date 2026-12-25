@@ -356,6 +356,11 @@ Status write_array_column_to_target(const IColumn& column, const NullMap* null_m
                 return Status::InvalidArgument(
                         "Paimon vector dimension mismatch: expected {}, got {}", dimension, actual);
             }
+            // Java rejects a null element when materializing a vector, even if its Arrow
+            // child field is nullable. Null parents above do not expose their children.
+            if (nested_data.has_null(offsets[array_idx - 1], offsets[array_idx])) {
+                return Status::InvalidArgument("Paimon vector cannot contain a null element");
+            }
         }
         RETURN_IF_ERROR(checkArrowStatus(builder.Append(), column, *array_builder));
         RETURN_IF_ERROR(write_nested(nested_data, nested_builder, offsets[array_idx - 1],
