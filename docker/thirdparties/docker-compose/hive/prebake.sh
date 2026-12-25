@@ -45,7 +45,7 @@ fetch_snapshot() {
     mount_snapshot
     values=$(metadata validate "$work" "$pg_major" "$pg_owner")
     read -r size sha <<<"$values"
-    docker run --rm --network none "${snapshot_mount[@]}" alpine:3.20 sh -ec '
+    docker_run_ephemeral --network none "${snapshot_mount[@]}" alpine:3.20 sh -ec '
         file=/snapshot/snapshot.tar.gz
         test -f "$file" && test ! -L "$file" || exit 1
         test "$(stat -c %s "$file")" = "$1"
@@ -54,7 +54,7 @@ fetch_snapshot() {
 }
 
 check_postgres() {
-    docker run --rm --network none --entrypoint pg_controldata -e LC_ALL=C \
+    docker_run_ephemeral --network none --entrypoint pg_controldata -e LC_ALL=C \
         -v "$prefix-pgdata:/pg:ro" "$pg_image" /pg |
         grep -E '^Database cluster state: +shut down$'
 }
@@ -65,7 +65,7 @@ restore() {
     fetch_snapshot "$ref"
     # Only the launcher may discard old volumes. Never overlay a running or
     # partially populated stack, even when invoked directly.
-    docker run --rm --network none --security-opt no-new-privileges \
+    docker_run_ephemeral --network none --security-opt no-new-privileges \
         "${snapshot_mount[@]}" "${mounts[@]}" alpine:3.20 sh -ec '
         cd /vol
         for d in namenode datanode pgdata state; do test -z "$(ls -A "$d")"; done
@@ -122,7 +122,7 @@ export_snapshot() {
     check_postgres
     compose down --remove-orphans
     teardown=0
-    docker run --rm --network none "${mounts[@]}" alpine:3.20 sh -ec '
+    docker_run_ephemeral --network none "${mounts[@]}" alpine:3.20 sh -ec '
         cd /vol
         test -f state/source-hashes-v1 && test -s state/modules/multi_catalog.sha || exit 1
         test "$(cat pgdata/PG_VERSION)" = "$2"
@@ -131,7 +131,7 @@ export_snapshot() {
         du -sk namenode datanode pgdata state
     ' sh "$pg_owner" "$pg_major"
     mkdir "$context"
-    docker run --rm --network none "${mounts[@]}" alpine:3.20 \
+    docker_run_ephemeral --network none "${mounts[@]}" alpine:3.20 \
         tar -cf - -C /vol namenode datanode pgdata state | compress >"$context/snapshot.tar.gz"
     metadata manifest "$context" "$pg_major" "$pg_owner"
     [[ $(metadata fingerprint) == "$fingerprint" ]] || fail "inputs changed during export"
@@ -169,7 +169,7 @@ trap 'exit 130' INT TERM HUP
 setup_registry "$version"
 fingerprint=$(metadata fingerprint)
 pg_image=$(metadata postgres-image)
-identity=$(docker run --rm --network none --entrypoint sh "$pg_image" -ec '
+identity=$(docker_run_ephemeral --network none --entrypoint sh "$pg_image" -ec '
     printf "%s:%s " "$(id -u postgres)" "$(id -g postgres)"
     postgres -V | cut -d" " -f3 | cut -d. -f1,2')
 read -r pg_owner pg_major <<<"$identity"
