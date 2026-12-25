@@ -21,22 +21,26 @@
 #include <gen_cpp/Exprs_types.h>
 #include <gtest/gtest.h>
 
+#include <map>
 #include <memory>
 #include <roaring/roaring.hh>
 #include <string>
 #include <unordered_map>
 
+#include "common/config.h"
 #include "common/exception.h"
 #include "core/block/block.h"
 #include "exprs/function/search/function_search.h"
 #include "exprs/function/search/variant_inverted_index_search.h"
 #include "runtime/exec_env.h"
 #include "runtime/index_policy/index_policy_mgr.h"
+#include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/query/engine/bit_set_query/bit_set_query.h"
 #include "storage/index/inverted/query/engine/query.h"
 #include "storage/index/inverted/query/engine/weight.h"
 #include "storage/segment/variant/nested_group_provider.h"
 #include "storage/segment/variant/variant_column_reader.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -721,6 +725,27 @@ TEST(SearchAnalyzerContextTest, ReportsWrongFamilyComponentAsStatus) {
 
     const std::map<std::string, std::string> valid = {{"parser", "english"}};
     EXPECT_TRUE(build_search_analyzer_context(valid, "english").has_value());
+}
+
+// The writers lowercase for a builtin analyzer unless lower_case is "false", so SEARCH must cut its
+// query the same way when the index properties leave lower_case out.
+TEST(SearchAnalyzerContextTest, BuiltinAnalyzerLowercasesWithoutLowerCaseProperty) {
+    // Unit tests run from the source root.
+    test::set_config(config::inverted_index_dict_path,
+                     "./contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
+
+    const auto query_term = [](std::map<std::string, std::string> properties) {
+        auto analyzer_ctx = build_search_analyzer_context(properties, "");
+        EXPECT_TRUE(analyzer_ctx.has_value());
+        const auto terms = segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
+                "APP", *analyzer_ctx.value()->get_analyzer());
+        return terms.size() == 1 ? terms[0].get_single_term() : std::string();
+    };
+    for (const std::string analyzer : {"chinese", "standard", "english", "unicode", "basic"}) {
+        SCOPED_TRACE(analyzer);
+        EXPECT_EQ(query_term({{"analyzer", analyzer}}), "app");
+        EXPECT_EQ(query_term({{"analyzer", analyzer}, {"lower_case", "false"}}), "APP");
+    }
 }
 
 } // namespace doris

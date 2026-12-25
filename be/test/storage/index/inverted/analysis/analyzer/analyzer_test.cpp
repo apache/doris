@@ -486,6 +486,15 @@ TEST_F(AnalyzerTest, TestNormalizeMatchesTheTermsOfBuiltinParsers) {
                     << properties[INVERTED_INDEX_PARSER_KEY] << " " << value
                     << " lower_case=" << lower_case;
         }
+        // Without lower_case the writers lowercase, so the terms and normalize must do so too.
+        properties[INVERTED_INDEX_PARSER_LOWERCASE_KEY] = INVERTED_INDEX_PARSER_TRUE;
+        const auto lowered = InvertedIndexAnalyzer::normalize(value, properties);
+        properties.erase(INVERTED_INDEX_PARSER_LOWERCASE_KEY);
+        const auto terms = InvertedIndexAnalyzer::get_analyse_result(value, properties);
+        ASSERT_EQ(terms.size(), 1) << properties[INVERTED_INDEX_PARSER_KEY] << " " << value;
+        EXPECT_EQ(terms[0].get_single_term(), lowered) << properties[INVERTED_INDEX_PARSER_KEY];
+        EXPECT_EQ(InvertedIndexAnalyzer::normalize(value, properties), lowered)
+                << properties[INVERTED_INDEX_PARSER_KEY];
     };
     for (const auto& [parser, value] :
          std::vector<std::pair<std::string, std::string>> {{INVERTED_INDEX_PARSER_STANDARD, eclair},
@@ -495,6 +504,9 @@ TEST_F(AnalyzerTest, TestNormalizeMatchesTheTermsOfBuiltinParsers) {
                                                            {INVERTED_INDEX_PARSER_ICU, eclair}}) {
         expect_term({{INVERTED_INDEX_PARSER_KEY, parser}}, value);
     }
+    test::set_config(config::inverted_index_dict_path,
+                     "./contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
+    expect_term({{INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_CHINESE}}, "Clair");
     expect_term({{INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_STANDARD},
                  {INVERTED_INDEX_PARSER_CHAR_FILTER_TYPE, INVERTED_INDEX_CHAR_FILTER_CHAR_REPLACE},
                  {INVERTED_INDEX_PARSER_CHAR_FILTER_PATTERN, "-"},

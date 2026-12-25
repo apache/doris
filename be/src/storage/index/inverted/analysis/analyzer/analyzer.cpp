@@ -347,7 +347,7 @@ std::vector<TermInfo> InvertedIndexAnalyzer::get_analyse_result(
     config.parser_type = get_inverted_index_parser_type_from_string(
             get_parser_string_from_properties(properties));
     config.parser_mode = get_parser_mode_string_from_properties(properties);
-    config.lower_case = get_parser_lowercase_from_properties(properties);
+    config.lower_case = get_parser_lowercase_from_properties<true>(properties);
     config.stop_words = get_parser_stopwords_from_properties(properties);
     config.char_filter_map = get_parser_char_filter_map_from_properties(properties);
     return get_analyse_result(search_str, *create_analyzer(&config));

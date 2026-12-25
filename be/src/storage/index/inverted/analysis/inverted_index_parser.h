@@ -173,6 +173,8 @@ CharFilterMap get_parser_char_filter_map_from_properties(
 std::string get_parser_ignore_above_value_from_properties(
         const std::map<std::string, std::string>& properties);
 
+// The index writers lowercase when lower_case is absent, but an empty value makes the chinese
+// analyzer keep case. Whatever analyzes a query for an index must therefore pass ReturnTrue.
 template <bool ReturnTrue = false>
 std::string get_parser_lowercase_from_properties(
         const std::map<std::string, std::string>& properties) {
