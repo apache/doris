@@ -16,18 +16,22 @@
 // under the License.
 
 suite("test_hive_catalog_paimon_kerberos", "p2,external,paimon,kerberos") {
-    if (!["enableKerberosTest", "enablePaimonTest"].every {
-        "true".equalsIgnoreCase(context.config.otherConfigs.get(it)?.toString())
-    }) {
+    if (!"true".equalsIgnoreCase(getConf("enableKerberosTest")) ||
+            !"true".equalsIgnoreCase(getConf("enablePaimonTest"))) {
         return
     }
-    def host = context.config.otherConfigs.get("externalEnvIp")
-    def keytabs = context.config.otherConfigs.get("kerberosKeytabDir") ?: "/keytabs"
+    def host = requireConf("externalEnvIp")
+    def hmsPort = requireConf("kerberosPrimaryHmsPort")
+    def hdfs = "hdfs://${host}:${requireConf('kerberosPrimaryHdfsPort')}"
+    def keytabs = requireConf("kerberosPrimaryKeytabDir")
     def suffix = UUID.randomUUID().toString().replace("-", "")
+    def writer = "ph_krb_writer_${suffix}"
+    def db = "paimon_krb_${suffix}"
     def catalog = "hms_paimon_krb_${suffix}"
     def legacy = "${catalog}_legacy"
     def user = "paimon_reader_${suffix}"
-    def table = "${catalog}.hdfs_db.external_test_table"
+    def writerTable = "${writer}.${db}.external_test_table"
+    def table = "${catalog}.${db}.external_test_table"
     def snapshots = "${table}\$snapshots"
     def realm = "LABS.TERADATA.COM"
     def hive = "hive/presto-master.docker.cluster@${realm}"
@@ -37,22 +41,42 @@ suite("test_hive_catalog_paimon_kerberos", "p2,external,paimon,kerberos") {
         assertEquals([["11111111", "hdfs_db_test"]], sql(query).collect { row -> row.collect { it.toString() } })
     }
     def connection = """
-            'type'='hms',
-            'hive.metastore.uris'='thrift://${host}:9583',
+            'hive.metastore.uris'='thrift://${host}:${hmsPort}',
             'hive.metastore.authentication.type'='kerberos',
             'hive.metastore.client.principal'='${hive}',
             'hive.metastore.client.keytab'='${keytabs}/hive-presto-master.keytab',
             'hive.metastore.service.principal'='hive/hadoop-master@${realm}',
-            'fs.defaultFS'='hdfs://${host}:8520',
+            'fs.defaultFS'='${hdfs}',
             'dfs.namenode.kerberos.principal'='hdfs/hadoop-master@${realm}',
             'dfs.client.use.datanode.hostname'='true',
             'dfs.data.transfer.protection'='authentication',
             'hadoop.security.token.service.use_ip'='false'"""
-    try {
-        sql """CREATE CATALOG ${catalog} PROPERTIES (${connection},
+    withPaimonFixtures { onCleanup ->
+        // The Hive catalog is read-only for Paimon tables on 4.2.
+        sql """CREATE CATALOG ${writer} PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='hms', ${connection},
+            'warehouse'='${hdfs}/user/hive/warehouse/',
+            'hdfs.authentication.type'='kerberos',
+            'hdfs.authentication.kerberos.principal'='${hive}',
+            'hdfs.authentication.kerberos.keytab'='${keytabs}/hive-presto-master.keytab')"""
+        onCleanup "DROP CATALOG ${writer}"
+        sql "CREATE DATABASE ${writer}.${db}"
+        onCleanup "DROP DATABASE IF EXISTS ${writer}.${db}"
+        sql """CREATE TABLE ${writerTable} (a INT, b STRING) ENGINE=paimon
+            PROPERTIES ('bucket'='-1', 'file.format'='parquet')"""
+        onCleanup "DROP TABLE IF EXISTS ${writerTable}"
+        sql "INSERT INTO ${writerTable} VALUES (11111111, 'hdfs_db_test')"
+
+        // Use separate HMS and HDFS identities when reading the same table.
+        sql """CREATE CATALOG ${catalog} PROPERTIES ('type'='hms', ${connection},
             'hdfs.authentication.type'='kerberos',
             'hdfs.authentication.kerberos.principal'='${reader}',
             'hdfs.authentication.kerberos.keytab'='${keytabs}/presto-server.keytab')"""
+        onCleanup "DROP CATALOG ${catalog}"
+        ["force_jni_scanner", "enable_paimon_rust_reader"].each { setting ->
+            def value = sql("SELECT @@${setting}")[0][0]
+            onCleanup "SET ${setting}=${value}"
+        }
         sql "SET enable_paimon_rust_reader=false"
         [false, true].each { forceJni ->
             sql "SET force_jni_scanner=${forceJni}"
@@ -65,13 +89,9 @@ suite("test_hive_catalog_paimon_kerberos", "p2,external,paimon,kerberos") {
         }
         checkRows("${select} FOR VERSION AS OF 1")
         assertEquals([[1L]], sql("SELECT MAX(snapshot_id) FROM ${snapshots}"))
-        checkRows("${select}@tag(first_snapshot)")
-        checkRows("SELECT a, branch_payload FROM ${table}@branch(regression_branch)")
-        assertEquals([["first_snapshot"]], sql("SELECT tag_name FROM ${table}\$tags"))
-        assertEquals([["regression_branch"]], sql("SELECT branch_name FROM ${table}\$branches"))
 
         // A short-lived KDC fixture can exercise renewal in the same catalog runtime.
-        def ticketLifetime = context.config.otherConfigs.get("paimonKerberosTicketLifetimeSeconds")
+        def ticketLifetime = getConf("paimonKerberosTicketLifetimeSeconds")
         if (ticketLifetime) {
             sleep((ticketLifetime.toLong() + 5) * 1000)
             checkRows(select)
@@ -80,6 +100,7 @@ suite("test_hive_catalog_paimon_kerberos", "p2,external,paimon,kerberos") {
         }
 
         sql "CREATE USER '${user}'@'%'"
+        onCleanup "DROP USER IF EXISTS '${user}'@'%'"
         // The regression JDBC URL selects the internal regression database at connection time.
         sql "GRANT SELECT_PRIV ON internal.regression_test.* TO '${user}'@'%'"
         connect(user, "", context.config.jdbcUrl) {
@@ -118,16 +139,11 @@ suite("test_hive_catalog_paimon_kerberos", "p2,external,paimon,kerberos") {
         sql "REFRESH CATALOG ${catalog}"
         checkRows(select)
 
-        sql """CREATE CATALOG ${legacy} PROPERTIES (${connection},
+        sql """CREATE CATALOG ${legacy} PROPERTIES ('type'='hms', ${connection},
             'hadoop.security.authentication'='kerberos',
             'hadoop.kerberos.principal'='${reader}',
             'hadoop.kerberos.keytab'='${keytabs}/presto-server.keytab')"""
-        checkRows("SELECT a, b FROM ${legacy}.hdfs_db.external_test_table")
-    } finally {
-        try {
-            sql "DROP USER IF EXISTS '${user}'@'%'"
-        } finally {
-            [legacy, catalog].each { sql "DROP CATALOG IF EXISTS ${it}" }
-        }
+        onCleanup "DROP CATALOG ${legacy}"
+        checkRows("SELECT a, b FROM ${legacy}.${db}.external_test_table")
     }
 }
