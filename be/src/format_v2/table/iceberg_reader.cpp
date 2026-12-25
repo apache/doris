@@ -22,6 +22,8 @@
 #include <algorithm>
 #include <memory>
 #include <sstream>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include "common/cast_set.h"
@@ -48,6 +50,7 @@
 #include "format/format_common.h"
 #include "format/table/deletion_vector_reader.h"
 #include "format_v2/avro/avro_reader.h"
+#include "format_v2/column_mapper.h"
 #include "format_v2/expr/equality_delete_predicate.h"
 #include "format_v2/expr/evolution_cast.h"
 #include "format_v2/native_table_reader.h"
@@ -320,10 +323,61 @@ Status IcebergTableReader::validate_variant_file_mappings(
             file_format_name(format));
 }
 
+// For ORC and Avro, Iceberg derives the missing IDs from exact names in the read schema.
+// Match each sibling set independently so repeated leaf names cannot cross struct boundaries.
+static void apply_name_ids(const std::vector<format::ColumnDefinition>& fields,
+                           std::vector<format::ColumnDefinition>* file_schema) {
+    std::unordered_map<std::string_view, const format::ColumnDefinition*> by_name;
+    for (const auto& field : fields) {
+        // Older FEs only send normalized child names. Leave the entire complex field
+        // missing as before: a partial match can bind the wrong child or reject a required one.
+        if (std::ranges::any_of(field.children,
+                                [](const auto& child) { return child.name_mapping.size() != 1; })) {
+            continue;
+        }
+        if (field.has_identifier_field_id() && !field.is_synthesized) {
+            // FE may normalize a struct child's SQL name while carrying its original case.
+            const auto& name =
+                    field.name_mapping.size() == 1 ? field.name_mapping.front() : field.name;
+            by_name.try_emplace(name, &field);
+        }
+    }
+    for (auto& column : *file_schema) {
+        const auto& physical_name =
+                column.has_identifier_name() ? column.get_identifier_name() : column.name;
+        const auto it = by_name.find(physical_name);
+        if (column.column_type != format::ColumnType::DATA_COLUMN || it == by_name.end()) {
+            continue;
+        }
+        column.identifier = it->second->identifier;
+        if (!column.children.empty()) {
+            apply_name_ids(it->second->children, &column.children);
+        }
+    }
+}
+
 Status IcebergTableReader::annotate_file_schema(
         std::vector<format::ColumnDefinition>* file_schema) {
     if (file_schema == nullptr || file_schema->empty()) {
         return Status::OK();
+    }
+    if ((_format == FileFormat::ORC || _format == FileFormat::AVRO) &&
+        supports_iceberg_scan_semantics_v2(_scan_params) &&
+        !schema_has_any_field_id(*file_schema) && !_scan_has_any_authoritative_name_mapping()) {
+        // The full schema also includes unprojected equality keys.
+        const auto* schema = format::find_current_schema(_scan_params);
+        if (schema != nullptr && schema->__isset.root_field && schema->root_field.__isset.fields) {
+            std::vector<format::ColumnDefinition> fields;
+            fields.reserve(schema->root_field.fields.size());
+            for (const auto& ptr : schema->root_field.fields) {
+                if (const auto* field = format::get_field_ptr(ptr)) {
+                    fields.push_back(format::build_schema_identity_from_external_field(*field));
+                }
+            }
+            apply_name_ids(fields, file_schema);
+        } else {
+            apply_name_ids(_projected_columns, file_schema);
+        }
     }
     // Positional fallback remains Parquet-only. Avro carries field IDs, but also needs the
     // table's timestamp markers so equality deletes compare instants across DST transitions.
@@ -1810,12 +1864,73 @@ Status IcebergTableReader::_resolve_missing_equality_delete_key(
     return Status::OK();
 }
 
+// Hidden equality keys have no scanner slot. Bind an identity constant to its current
+// top-level source ID before looking in the data file, which may omit that column.
+static Status identity_partition_key(const TFileScanRangeParams* params,
+                                     const TFileRangeDesc& range, int32_t field_id,
+                                     const DataTypePtr& type, RuntimeState* state,
+                                     std::optional<Field>* result) {
+    if (!range.__isset.columns_from_path_keys || !range.__isset.columns_from_path ||
+        range.columns_from_path_keys.empty()) {
+        return Status::OK();
+    }
+    if (range.columns_from_path_keys.size() != range.columns_from_path.size()) {
+        return Status::InvalidArgument("Iceberg partition key and value counts differ");
+    }
+    const auto* schema = format::find_current_schema(params);
+    if (schema == nullptr || !schema->__isset.root_field || !schema->root_field.__isset.fields) {
+        return Status::OK();
+    }
+    const auto& fields = schema->root_field.fields;
+    for (size_t i = 0; i < range.columns_from_path_keys.size(); ++i) {
+        // Current fields precede retained delete-only fields with reused names.
+        const auto source = std::ranges::find_if(fields, [&](const auto& ptr) {
+            const auto* field = format::get_field_ptr(ptr);
+            return field && field->__isset.name && field->name == range.columns_from_path_keys[i];
+        });
+        if (source == fields.end()) {
+            continue;
+        }
+        const auto* field = format::get_field_ptr(*source);
+        if (field->__isset.id && field->id == field_id) {
+            const bool is_null = range.__isset.columns_from_path_is_null &&
+                                 i < range.columns_from_path_is_null.size() &&
+                                 range.columns_from_path_is_null[i];
+            return format::parse_partition_value(type, range.columns_from_path[i], is_null, state,
+                                                 &result->emplace());
+        }
+    }
+    return Status::OK();
+}
+
 Status IcebergTableReader::_resolve_equality_delete_key(format::FileScanRequest* request,
                                                         EqualityDeleteKeyBinding* binding) {
     const auto& key = binding->key;
     if (key.table_type->is_null_literal()) {
         // An Iceberg UNKNOWN key is NULL even if the file still stores the same field ID.
         binding->use_null();
+        return Status::OK();
+    }
+    std::optional<Field> partition;
+    RETURN_IF_ERROR(identity_partition_key(_scan_params, _current_file_range_desc, key.field_id,
+                                           key.table_type, _runtime_state, &partition));
+    if (partition.has_value()) {
+        if (partition->is_null()) {
+            binding->use_null();
+            return Status::OK();
+        }
+        // Identity TIME values use the same ISO text as initial defaults, including when
+        // the delete file stores microseconds as an ORC BIGINT.
+        binding->comparison_type =
+                equality_delete_placeholder_default_type(key.table_type, key.delete_type);
+        if (!binding->comparison_type) {
+            RETURN_IF_ERROR(equality_delete_comparison_type(
+                    key.field_id, key.delete_type, key.table_type, key.table_type,
+                    _data_file_path(), &binding->comparison_type));
+        }
+        binding->default_expr = cast_equality_delete_key(
+                VLiteral::create_shared(make_nullable(key.table_type), *partition),
+                binding->comparison_type);
         return Status::OK();
     }
     auto& path = binding->data_path;

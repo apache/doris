@@ -42,7 +42,6 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
-#include "core/data_type_serde/data_type_serde.h"
 #include "core/string_ref.h"
 #include "cpp/sync_point.h"
 #include "exec/common/util.hpp"
@@ -890,7 +889,12 @@ Status FileScannerV2::_generate_partition_values(
     if (!range.__isset.columns_from_path_keys || !range.__isset.columns_from_path) {
         return Status::OK();
     }
-    DORIS_CHECK(range.columns_from_path_keys.size() == range.columns_from_path.size());
+    // Split metadata comes from the planner. Reject misaligned values before binding any slot.
+    if (range.columns_from_path_keys.size() != range.columns_from_path.size()) {
+        return Status::InvalidArgument("Partition key and value counts differ: {} keys, {} values",
+                                       range.columns_from_path_keys.size(),
+                                       range.columns_from_path.size());
+    }
     for (size_t idx = 0; idx < range.columns_from_path_keys.size(); ++idx) {
         const auto& key = range.columns_from_path_keys[idx];
         const auto it = _partition_slot_descs.find(key);
@@ -913,24 +917,7 @@ Status FileScannerV2::_parse_partition_value(const SlotDescriptor* slot_desc,
                                              const std::string& value, bool is_null,
                                              Field* field) const {
     DORIS_CHECK(slot_desc != nullptr);
-    DORIS_CHECK(field != nullptr);
-    if (is_null) {
-        *field = Field::create_field<TYPE_NULL>(Null());
-        return Status::OK();
-    }
-    const auto data_type = remove_nullable(slot_desc->type());
-    auto column = data_type->create_column();
-    auto serde = data_type->get_serde();
-    DataTypeSerDe::FormatOptions options;
-    // FE partition keys interpret offset-free TIMESTAMPTZ text in the session zone. Use the same
-    // zone here so runtime partition pruning compares the same instant as the FE and row reader.
-    options.timezone = &_state->timezone_obj();
-    options.converted_from_string = true;
-    StringRef ref(value.data(), value.size());
-    RETURN_IF_ERROR(serde->from_string(ref, *column, options));
-    DORIS_CHECK(column->size() == 1);
-    *field = (*column)[0];
-    return Status::OK();
+    return format::parse_partition_value(slot_desc->type(), value, is_null, _state, field);
 }
 
 Status FileScannerV2::_init_expr_ctxes() {
@@ -1001,10 +988,12 @@ Status FileScannerV2::_build_projected_columns(const format::ITableReader& table
             _partition_slot_descs.emplace(
                     column.name,
                     PartitionSlotInfo {.slot_desc = it->second, .canonical_name = column.name});
-            for (const auto& alias : column.name_mapping) {
-                _partition_slot_descs.emplace(
-                        alias,
-                        PartitionSlotInfo {.slot_desc = it->second, .canonical_name = column.name});
+            if (column.accepts_partition_aliases()) {
+                for (const auto& alias : column.name_mapping) {
+                    _partition_slot_descs.emplace(
+                            alias, PartitionSlotInfo {.slot_desc = it->second,
+                                                      .canonical_name = column.name});
+                }
             }
         } else if (is_data_file_slot(slot_info, column.name)) {
             _file_slot_descs.push_back(const_cast<SlotDescriptor*>(it->second));

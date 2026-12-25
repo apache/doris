@@ -247,8 +247,7 @@ struct ColumnDefinition {
     int32_t local_id = -1;
     // Logical table column name. This is also the matching name for by-name file formats.
     std::string name;
-    // Historical or external names for the same logical field. Table formats such as Iceberg can
-    // use this to resolve partition path keys after column rename.
+    // Historical or external names for the same logical field in a physical file.
     std::vector<std::string> name_mapping {};
     // Distinguishes no table-level mapping from an explicit empty field mapping. The latter must
     // not fall back to the current name when matching fields in legacy files.
@@ -309,6 +308,12 @@ struct ColumnDefinition {
     ColumnType column_type = ColumnType::DATA_COLUMN;
 
     bool has_identifier() const { return !identifier.is_null(); }
+    // Identity split keys use current source names. Historical aliases of ID-bound fields
+    // describe physical files and may now name a different partition source.
+    bool accepts_partition_aliases() const {
+        return !has_name_mapping && !has_identifier_field_id();
+    }
+
     bool has_identifier_field_id() const { return identifier.get_type() == TYPE_INT; }
     bool has_identifier_name() const { return identifier.get_type() == TYPE_STRING; }
 
