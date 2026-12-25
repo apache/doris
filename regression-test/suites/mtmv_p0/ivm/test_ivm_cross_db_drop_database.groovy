@@ -96,40 +96,27 @@ suite("test_ivm_cross_db_drop_database") {
     sql """REFRESH MATERIALIZED VIEW `${mvDb}`.mv_ivm_normal COMPLETE"""
     waitingMTMVTaskFinishedByMvName("mv_ivm_normal", mvDb)
 
-    // 1. DROP DATABASE ... FORCE must transition downstream cross-db MVs to SCHEMA_CHANGE.
+    // 1. DROP DATABASE ... FORCE must transition downstream cross-db MVs to SCHEMA_CHANGE
+    //    while leaving unrelated MVs in NORMAL.
     sql """DROP DATABASE `${srcDbForce}` FORCE"""
 
-    def ivmForceInfo = sql_return_maparray """
-        SELECT State, SchemaChangeDetail
+    order_qt_after_force_drop """
+        SELECT Name, State, SchemaChangeDetail, SyncWithBaseTables
         FROM mv_infos('database' = '${mvDb}')
-        WHERE Name = 'mv_ivm_force'
+        WHERE Name IN ('mv_ivm_force', 'mv_complete_force', 'mv_ivm_normal')
     """
-    assertEquals(1, ivmForceInfo.size())
-    assertEquals("SCHEMA_CHANGE", ivmForceInfo[0].State)
-    assertTrue(ivmForceInfo[0].SchemaChangeDetail.toString().contains("The base table has been deleted:"))
-
-    def completeForceInfo = sql_return_maparray """
-        SELECT State, SchemaChangeDetail
-        FROM mv_infos('database' = '${mvDb}')
-        WHERE Name = 'mv_complete_force'
-    """
-    assertEquals(1, completeForceInfo.size())
-    assertEquals("SCHEMA_CHANGE", completeForceInfo[0].State)
-    assertTrue(completeForceInfo[0].SchemaChangeDetail.toString().contains("The base table has been deleted:"))
 
     // 2. Non-FORCE DROP DATABASE must also transition downstream cross-db MVs to SCHEMA_CHANGE.
     sql """DROP DATABASE `${srcDbNormal}`"""
 
-    def ivmNormalInfo = sql_return_maparray """
-        SELECT State, SchemaChangeDetail
+    order_qt_after_normal_drop """
+        SELECT Name, State, SchemaChangeDetail, SyncWithBaseTables
         FROM mv_infos('database' = '${mvDb}')
         WHERE Name = 'mv_ivm_normal'
     """
-    assertEquals(1, ivmNormalInfo.size())
-    assertEquals("SCHEMA_CHANGE", ivmNormalInfo[0].State)
-    assertTrue(ivmNormalInfo[0].SchemaChangeDetail.toString().contains("The base table has been deleted:"))
 
-    // 3. Recreating the dropped database and table keeps the MV in SCHEMA_CHANGE (does not stay NORMAL).
+    // 3. Recreating the dropped database and table keeps the MV in SCHEMA_CHANGE until refreshed,
+    //    and a subsequent INCREMENTAL refresh recovers to NORMAL and resumes incremental tracking.
     sql """CREATE DATABASE `${srcDbForce}`"""
     sql """
         CREATE TABLE `${srcDbForce}`.t_base (
@@ -145,9 +132,30 @@ suite("test_ivm_cross_db_drop_database") {
             'changelog.need_historical_value' = 'true'
         )
     """
-    def afterRecreate = sql_return_maparray """
-        SELECT State FROM mv_infos('database' = '${mvDb}') WHERE Name = 'mv_ivm_force'
+    order_qt_after_recreate """
+        SELECT Name, State, SchemaChangeDetail, SyncWithBaseTables
+        FROM mv_infos('database' = '${mvDb}')
+        WHERE Name = 'mv_ivm_force'
     """
-    assertEquals(1, afterRecreate.size())
-    assertEquals("SCHEMA_CHANGE", afterRecreate[0].State)
+
+    sql """INSERT INTO `${srcDbForce}`.t_base VALUES (1, 1, 300), (3, 3, 400)"""
+    sql """REFRESH MATERIALIZED VIEW `${mvDb}`.mv_ivm_force INCREMENTAL"""
+    waitingMTMVTaskFinishedByMvName("mv_ivm_force", mvDb)
+
+    order_qt_after_recover_info """
+        SELECT Name, State, SchemaChangeDetail, SyncWithBaseTables
+        FROM mv_infos('database' = '${mvDb}')
+        WHERE Name = 'mv_ivm_force'
+    """
+    order_qt_after_recover_data """
+        SELECT k, sv FROM `${mvDb}`.mv_ivm_force
+    """
+
+    sql """INSERT INTO `${srcDbForce}`.t_base VALUES (4, 1, 50)"""
+    sql """REFRESH MATERIALIZED VIEW `${mvDb}`.mv_ivm_force INCREMENTAL"""
+    waitingMTMVTaskFinishedByMvName("mv_ivm_force", mvDb)
+
+    order_qt_after_followup_inc """
+        SELECT k, sv FROM `${mvDb}`.mv_ivm_force
+    """
 }

@@ -29,6 +29,7 @@ import org.apache.doris.event.ReplacePartitionEvent;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
+import org.apache.doris.persist.EditLog.EditLogItem;
 
 import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Assertions;
@@ -36,8 +37,10 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 
 public class MTMVServiceTest {
@@ -233,7 +236,7 @@ public class MTMVServiceTest {
     }
 
     @Test
-    public void testDropTableByBaseTableInfoDispatchesToHooks() {
+    public void testDropTableDispatchesToHooks() {
         MTMVRelationManager relationManager = Mockito.mock(MTMVRelationManager.class);
         MTMVJobManager jobManager = Mockito.mock(MTMVJobManager.class);
         MTMVService service = new MTMVService(relationManager, jobManager);
@@ -245,5 +248,28 @@ public class MTMVServiceTest {
         service.dropTable(tableInfo);
         Mockito.verify(relationManager, Mockito.times(1)).dropTable(tableInfo);
         Mockito.verify(jobManager, Mockito.times(1)).dropTable(tableInfo);
+    }
+
+    @Test
+    public void testDropTablesAsyncDispatchesToHooks() {
+        MTMVRelationManager relationManager = Mockito.mock(MTMVRelationManager.class);
+        MTMVJobManager jobManager = Mockito.mock(MTMVJobManager.class);
+        MTMVService service = new MTMVService(relationManager, jobManager);
+
+        MTMV baseTable1 = mockMv(InternalCatalog.INTERNAL_CATALOG_ID, 10L, 100L, "db_src", "t_base1",
+                RefreshTrigger.MANUAL);
+        MTMV baseTable2 = mockMv(InternalCatalog.INTERNAL_CATALOG_ID, 10L, 101L, "db_src", "t_base2",
+                RefreshTrigger.MANUAL);
+        BaseTableInfo info1 = new BaseTableInfo(baseTable1);
+        BaseTableInfo info2 = new BaseTableInfo(baseTable2);
+        List<BaseTableInfo> infos = Arrays.asList(info1, info2);
+        EditLogItem edit = Mockito.mock(EditLogItem.class);
+        Mockito.when(relationManager.dropTablesAsync(infos)).thenReturn(Collections.singletonList(edit));
+
+        List<EditLogItem> result = service.dropTablesAsync(infos);
+        Assertions.assertEquals(Collections.singletonList(edit), result);
+        Mockito.verify(relationManager, Mockito.times(1)).dropTablesAsync(infos);
+        Mockito.verify(jobManager, Mockito.times(1)).dropTable(info1);
+        Mockito.verify(jobManager, Mockito.times(1)).dropTable(info2);
     }
 }

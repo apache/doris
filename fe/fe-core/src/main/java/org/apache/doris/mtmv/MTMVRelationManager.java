@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.ResumeMTMVInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalApply;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
+import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -58,9 +59,11 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -393,7 +396,45 @@ public class MTMVRelationManager implements MTMVHookService {
         // because a dropped table is the one change whose query is gone beyond doubt. What the two record
         // is the same state either way. Unlike a rename it stays an invalidation: the table is gone for
         // good, so the state is not something a later alter can make obsolete.
-        processBaseTableChange(baseTableInfo, "The base table has been deleted:", null);
+        for (EditLogItem edit : dropTablesAsync(Collections.singletonList(baseTableInfo))) {
+            edit.await();
+        }
+    }
+
+    /**
+     * Invalidate every MV referencing any of {@code baseTableInfos}, deduplicating MVs that read multiple
+     * dropped tables, and return the submitted edit-log handles so callers holding an outer catalog lock
+     * can await journal flush outside the lock.
+     */
+    public List<EditLogItem> dropTablesAsync(Collection<BaseTableInfo> baseTableInfos) {
+        if (CollectionUtils.isEmpty(baseTableInfos)) {
+            return Collections.emptyList();
+        }
+        List<EditLogItem> edits = new ArrayList<>();
+        Set<BaseTableInfo> invalidatedMtmvs = new HashSet<>();
+        for (BaseTableInfo baseTableInfo : baseTableInfos) {
+            Set<BaseTableInfo> mtmvsByBaseTable = getMtmvsByBaseTableOneLevelAndFromView(baseTableInfo);
+            if (CollectionUtils.isEmpty(mtmvsByBaseTable)) {
+                continue;
+            }
+            for (BaseTableInfo mtmvInfo : mtmvsByBaseTable) {
+                if (!invalidatedMtmvs.add(mtmvInfo)) {
+                    continue;
+                }
+                Table mvTable;
+                try {
+                    mvTable = (Table) MTMVUtil.getTable(mtmvInfo);
+                } catch (AnalysisException e) {
+                    LOG.warn(e);
+                    continue;
+                }
+                if (!(mvTable instanceof MTMV)) {
+                    continue;
+                }
+                edits.add(((MTMV) mvTable).invalidateWholeMv("The base table has been deleted:" + baseTableInfo));
+            }
+        }
+        return edits;
     }
 
     /**
