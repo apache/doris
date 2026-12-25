@@ -37,6 +37,7 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.BranchChange;
@@ -104,6 +105,7 @@ import org.apache.iceberg.expressions.ExpressionUtil;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.expressions.StrictMetricsEvaluator;
+import org.apache.iceberg.hadoop.ConfigProperties;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
@@ -629,6 +631,50 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         } catch (Exception e) {
             throw new DorisConnectorException("Failed to drop Iceberg view "
                     + dbName + "." + viewName + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Writes Doris SQL into an Iceberg view for ALTER VIEW ... ADD/MODIFY DIALECT ({@link IcebergViewDialectWriter}).
+     * Only an HMS catalog in dialect mode writes, and the engine calls this only for one, which declares
+     * SUPPORTS_VIEW_DIALECT_WRITE. The check stays here too, because the commit is what protects a REST view from an
+     * overwrite: its commit asserts only the view's UUID, so a statement that reached a REST catalog would replace a
+     * version another engine committed meanwhile.
+     *
+     * <p>The write also requires Iceberg's metastore lock. With {@code iceberg.engine.hive.lock-enabled=false},
+     * Iceberg leaves the comparison of the metadata location to the metastore: Hive 3 ignores it, so a version another
+     * engine committed meanwhile is overwritten, and when a metastore that compares it (HIVE-26882) loses its reply
+     * to the update and the client sends the update again, the metastore refuses the second attempt and Iceberg
+     * 1.12.0's view commit treats that as a lost race and deletes the metadata file that the first attempt made
+     * current, so no engine can read the view (apache/iceberg#17074; the fix, apache/iceberg#18692, is in no
+     * release yet).</p>
+     */
+    @Override
+    public void alterViewDialect(ConnectorSession session, String dbName, String viewName,
+            ConnectorViewDialectChange change) {
+        String name = dbName + "." + viewName;
+        if (!catalogProps.viewDialectWritesEnabled()) {
+            throw new DorisConnectorException("ALTER VIEW ... DIALECT on " + name + " requires an Iceberg catalog with "
+                    + "iceberg.catalog.type=hms and iceberg.view.dialect-mode=true");
+        }
+        if (!catalogOps.hmsLockEnabled()) {
+            throw new DorisConnectorException("ALTER VIEW ... DIALECT on " + name + " requires Iceberg's metastore "
+                    + "lock, which the catalog's Hive configuration disables with "
+                    + ConfigProperties.LOCK_HIVE_ENABLED + "=false");
+        }
+        try {
+            executeAuthenticated(() -> {
+                IcebergViewDialectWriter.write(catalogOps.loadView(dbName, viewName), name, change);
+                return null;
+            });
+        } catch (DorisConnectorException e) {
+            throw e;
+        } catch (Exception e) {
+            if (ExceptionUtils.indexOfType(e, NoSuchViewException.class) >= 0) {
+                throw new DorisConnectorException("View " + name + " changed after the query was validated: it is no "
+                        + "longer an Iceberg view. Run the statement again", e);
+            }
+            throw new DorisConnectorException("Failed to change Iceberg view " + name + ": " + e.getMessage(), e);
         }
     }
 
@@ -1189,7 +1235,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     }
 
     /** Row count from a specific snapshot's summary (shared by the latest and at-snapshot paths). */
-    private static long computeRowCount(Snapshot snapshot) {
+    static long computeRowCount(Snapshot snapshot) {
         if (snapshot == null) {
             return -1;
         }
@@ -3049,7 +3095,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // SQL result-cache identity and column binding must describe the same read generation. The engine
         // must not combine this snapshot/schema pin with an independently expiring name-keyed schema cache.
         ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder()
-                .snapshotId(pin.snapshotId).schemaId(pin.schemaId).retainSchema(true);
+                .snapshotId(pin.snapshotId).schemaId(pin.schemaId).retainSchema(true)
+                .statistics(pin.statistics);
         if (pin.snapshotId < 0) {
             snapshot.property(EMPTY_PARTITION_STYLE_PROPERTY, pin.emptyPartitionStyle.name());
         }
@@ -3097,7 +3144,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 ? ConnectorMvccPartitionView.Style.RANGE
                 : ConnectorMvccPartitionView.Style.UNPARTITIONED;
         return new IcebergLatestSnapshotCache.CachedSnapshot(
-                current == null ? -1L : current.snapshotId(), table.schema().schemaId(), emptyPartitionStyle);
+                current == null ? -1L : current.snapshotId(), table.schema().schemaId(), emptyPartitionStyle,
+                IcebergPuffinStatistics.read(table, current));
     }
 
     /**
@@ -3134,6 +3182,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 }
                 return Optional.of(ConnectorMvccSnapshot.builder()
                         .snapshotId(id)
+                        .statistics(IcebergPuffinStatistics.read(table, snapshot))
                         .schemaId(snapshot.schemaId())
                         .build());
             }
@@ -3147,9 +3196,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     // empty-if-none, and fe-core renders "can't find snapshot earlier than or equal to time").
                     return Optional.empty();
                 }
+                Snapshot snapshot = table.snapshot(snapshotId);
                 return Optional.of(ConnectorMvccSnapshot.builder()
                         .snapshotId(snapshotId)
-                        .schemaId(table.snapshot(snapshotId).schemaId())
+                        .statistics(IcebergPuffinStatistics.read(table, snapshot))
+                        .schemaId(snapshot.schemaId())
                         .build());
             }
             case TAG:
@@ -3184,6 +3235,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         long schemaId = SnapshotUtil.schemaFor(table, refName).schemaId();
         return Optional.of(ConnectorMvccSnapshot.builder()
                 .snapshotId(ref.snapshotId())
+                .statistics(IcebergPuffinStatistics.read(table, table.snapshot(ref.snapshotId())))
                 .schemaId(schemaId)
                 .property(REF_PROPERTY, refName)
                 .build());

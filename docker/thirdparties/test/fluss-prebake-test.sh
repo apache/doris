@@ -25,7 +25,7 @@ export PYTHONDONTWRITEBYTECODE=1 IP_HOST=192.0.2.10 CONTAINER_UID=fixture-
 export THIRD_PARTY_PREBAKE_ENABLED=1 THIRD_PARTY_PREBAKE_REGISTRY=registry.invalid
 unset THIRD_PARTY_PREBAKE_USER THIRD_PARTY_PREBAKE_PASSWORD DOCKER_CONTEXT DOCKER_DEFAULT_PLATFORM
 unset FLUSS_PREBAKE_CANDIDATE FLUSS_PREBAKE_IMAGE_REPO FLUSS_HOST_IP FLUSS_REMOTE_DATA_DIR
-unset HIVE_BOOTSTRAP_GROUPS FS_PORT enablePaimonHms ICEBERG_POSTGRES_IMAGE
+unset HIVE_BOOTSTRAP_GROUPS FS_PORT ICEBERG_POSTGRES_IMAGE
 export HIVE_HOST_ALIAS=localhost
 . "$root/prebake-common.sh"
 unset THIRD_PARTY_PREBAKE_NAMESPACE
@@ -34,9 +34,9 @@ if prebake_repository fluss; then exit 1; fi
 export THIRD_PARTY_PREBAKE_NAMESPACE=doris-prebake
 [[ $(prebake_repository fluss) == doris-prebake/fluss ]]
 [[ $(FLUSS_PREBAKE_IMAGE_REPO=team/snapshot prebake_repository fluss) == team/snapshot ]]
-[[ $(python3 "$root/docker-compose/iceberg/prebake.py" fingerprint) == dfd9f977dc6972bac890edf0a6a74e5ef9a193ea760343ba8b94390b2ec3ba33 ]]
-[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive2) == 56252d8b4dfe2bd5f5ec58e2744ade1bbb18e608fd2310d2e17f73056ad8ff0a ]]
-[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive3) == cb4745263174efbb0b41116a64cdd9eab20b25079fcc2b367b648960718e6ce0 ]]
+[[ $(python3 "$root/docker-compose/iceberg/prebake.py" fingerprint) == 635385a166755363448d6f64c1746b7e97c4c26853d4f9ab75059e53c185da10 ]]
+[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive2) == 1e4f856987fd8e63f99b093318aa973c45c20d4a02b6f0c80fcd97bd663c4dc5 ]]
+[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive3) == cabc2df4450dedfb23bc4fa4fa2d3178fb0612b7b0d8b1b8e6f5d11000b95ebf ]]
 [[ $(python3 "$root/docker-compose/fluss/prebake.py" fingerprint) == 079de2e3c9afcab1575426bd205f188dbd5d0e24ecbf0df55b46fba3d6ad8f62 ]]
 echo 'PASS: namespace precedence and published fingerprints'
 

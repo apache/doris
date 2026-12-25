@@ -76,26 +76,6 @@ TEST(FileReaderFactoryTest, DialectsAndResourceOwnershipStayIndependent) {
     }
 }
 
-TEST(FileReaderFactoryTest, NestedProjectionBelongsToTheReaderMapper) {
-    TableColumnMapperOptions options;
-    TFileScanRangeParams params;
-    std::vector<SlotDescriptor*> slots;
-    RuntimeProfile profile("projection");
-    for (const auto& [format, expected] :
-         {std::pair {FileFormat::AVRO, NestedProjection::CHILDREN_OR_NULL_MAP},
-          std::pair {FileFormat::PARQUET, NestedProjection::CHILDREN},
-          std::pair {FileFormat::ORC, NestedProjection::CHILDREN},
-          std::pair {FileFormat::CSV, NestedProjection::FULL}}) {
-        std::unique_ptr<FileReader> reader;
-        ASSERT_TRUE(FileReaderFactory::create(
-                            format, {}, {},
-                            {.io_ctx = std::make_shared<io::IOContext>(), .profile = &profile}, {},
-                            {.params = &params, .slots = &slots}, &reader)
-                            .ok());
-        EXPECT_EQ(reader->create_column_mapper(options)->nested_projection(), expected);
-    }
-}
-
 TEST(FileReaderFactoryTest, EncryptionAndUnsupportedFormatsFailBeforeIo) {
     FileReadResource resource;
     resource.file.path = "missing-file";

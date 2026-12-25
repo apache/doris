@@ -3325,6 +3325,13 @@ public class Config extends ConfigBase {
     @ConfField(description = "Whether to enable proxy protocol")
     public static boolean enable_proxy_protocol = false;
 
+    @ConfField(description = "Trusted TCP peer IP addresses or CIDR networks for the MySQL PROXY protocol, "
+            + "separated by semicolons. An empty list disables the peer address check. This setting is read at startup "
+            + "when enable_proxy_protocol is true. Connections with a PROXY header or from listed peers are ineligible "
+            + "for local password recovery. IPv4-mapped IPv6 addresses are treated as IPv4, and their CIDR "
+            + "prefixes must be between 96 and 128. IPv6 zone identifiers are not supported.")
+    public static String proxy_protocol_networks = "";
+
     @ConfField(description = "Profile async collect expire time. After the query is completed, if the profile is not "
             + "collected within the time specified by this parameter, the uncompleted profile will be " + "abandoned.")
     public static int profile_async_collect_expire_time_secs = 5;
@@ -3465,6 +3472,10 @@ public class Config extends ConfigBase {
     @ConfField
     public static String deploy_mode = "";
 
+    @ConfField(sensitive = true,
+            description = "Operations HTTP token for node-local http_token rotation endpoints.")
+    public static volatile String http_token = "";
+
     // compatibily with elder version.
     // cloud_unique_id has higher priority than cluster_id.
     @ConfField
@@ -3555,43 +3566,6 @@ public class Config extends ConfigBase {
     // For example, a batch size of -1 moves the snapshot or tablet cursor backwards.
     @ConfField(minValue = "1")
     public static int cloud_txn_tablet_batch_size = 50;
-
-    /**
-     * Default number of waiting copy jobs for the whole cluster
-     */
-    @ConfField(mutable = true)
-    public static int cluster_max_waiting_copy_jobs = 100;
-
-    /**
-     * Default number of max file num for per copy into job
-     */
-    @ConfField(mutable = true)
-    public static int max_file_num_per_copy_into_job = 50;
-
-    /**
-     * Default number of max meta size for per copy into job
-     */
-    @ConfField(mutable = true)
-    public static int max_meta_size_per_copy_into_job = 51200;
-
-    // 0 means no limit
-    @ConfField(mutable = true)
-    public static int cloud_max_copy_job_per_table = 10000;
-
-    @ConfField(mutable = true)
-    public static int cloud_filter_copy_file_num_limit = 100;
-
-    @ConfField(mutable = true, masterOnly = true)
-    public static boolean cloud_delete_loaded_internal_stage_files = false;
-
-    @ConfField(mutable = false)
-    public static int cloud_copy_txn_conflict_error_retry_num = 5;
-
-    @ConfField(mutable = false)
-    public static int cloud_copy_into_statement_submitter_threads_num = 64;
-
-    @ConfField
-    public static int drop_user_notify_ms_max_times = 86400;
 
     @ConfField(mutable = true, masterOnly = true)
     public static long cloud_tablet_rebalancer_interval_second = 1;

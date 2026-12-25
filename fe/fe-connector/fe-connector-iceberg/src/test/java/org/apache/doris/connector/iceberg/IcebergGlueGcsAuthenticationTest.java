@@ -17,7 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
-import org.apache.doris.connector.iceberg.glue.ConfigurationAWSCredentialsProvider2x;
+import org.apache.doris.connector.iceberg.glue.GlueAwsClientFactory;
 import org.apache.doris.filesystem.gcs.GcsFileSystemProperties;
 
 import com.sun.net.httpserver.HttpServer;
@@ -67,11 +67,10 @@ class IcebergGlueGcsAuthenticationTest {
     void anonymousGcsPreservesGlueCredentialsAndSendsUnsignedObjectRequests() throws Exception {
         try (RequestRecorder recorder = new RequestRecorder()) {
             Map<String, String> options = catalogOptions(properties("ANONYMOUS", recorder.endpoint()));
-            Assertions.assertEquals(ConfigurationAWSCredentialsProvider2x.class.getName(),
-                    options.get(AwsClientProperties.CLIENT_CREDENTIALS_PROVIDER));
+            Assertions.assertEquals(GlueAwsClientFactory.class.getName(), options.get("client.factory"));
             assertGlueRequestIsSigned(options, recorder);
             assertObjectRequestsAreUnsigned(options, recorder);
-            // Initializing FileIO must leave the catalog's credential provider intact.
+            // Initializing FileIO must leave the catalog's authentication intact.
             assertGlueRequestIsSigned(options, recorder);
         }
     }

@@ -82,6 +82,9 @@ public class ColumnStatistic {
     public final double ndv;
     @SerializedName("numNulls")
     public final double numNulls;
+    // A sketch can supply NDV alone. Keep the numeric field usable for arithmetic without asserting zero nulls.
+    @SerializedName("nullCountUnknown")
+    public final boolean nullCountUnknown;
     @SerializedName("dataSize")
     public final double dataSize;
     @SerializedName("avgSizeByte")
@@ -122,6 +125,15 @@ public class ColumnStatistic {
             double numNulls, double dataSize, double minValue, double maxValue,
             LiteralExpr minExpr, LiteralExpr maxExpr, boolean isUnKnown,
             String updatedTime, Map<Literal, Float> hotValues) {
+        this(count, ndv, original, avgSizeByte, numNulls, dataSize, minValue, maxValue,
+                minExpr, maxExpr, isUnKnown, updatedTime, hotValues, false);
+    }
+
+    ColumnStatistic(double count, double ndv, ColumnStatistic original, double avgSizeByte,
+            double numNulls, double dataSize, double minValue, double maxValue,
+            LiteralExpr minExpr, LiteralExpr maxExpr, boolean isUnKnown,
+            String updatedTime, Map<Literal, Float> hotValues, boolean nullCountUnknown) {
+        this.nullCountUnknown = nullCountUnknown;
         this.count = count;
         this.ndv = ndv;
         this.original = original;
@@ -246,7 +258,7 @@ public class ColumnStatistic {
                 builder.setNdv(this.ndv);
             }
         }
-        builder.setNumNulls((long) Math.ceil(numNulls * selectivity));
+        builder.setDerivedNullCount((long) Math.ceil(numNulls * selectivity), nullCountUnknown);
         return builder.build();
     }
 

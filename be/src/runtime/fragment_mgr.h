@@ -19,7 +19,6 @@
 
 #include <brpc/closure_guard.h>
 #include <gen_cpp/FrontendService_types.h>
-#include <gen_cpp/QueryPlanExtra_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/types.pb.h>
 
@@ -60,8 +59,6 @@ class RuntimeProfile;
 class RuntimeState;
 class TPipelineFragmentParams;
 class TPipelineInstanceParams;
-class TScanColumnDesc;
-class TScanOpenParams;
 class Thread;
 class WorkloadQueryInfo;
 
@@ -139,15 +136,6 @@ public:
 
     void debug(std::stringstream& ss) override;
 
-    // input: TQueryPlanInfo fragment_instance_id
-    // output: selected_columns
-    // execute external query, all query info are packed in TScanOpenParams
-    Status exec_external_plan_fragment(const TScanOpenParams& params,
-                                       const TQueryPlanInfo& t_query_plan_info,
-                                       const TUniqueId& query_id,
-                                       const TUniqueId& fragment_instance_id,
-                                       std::vector<TScanColumnDesc>* selected_columns);
-
     Status apply_filterv2(const PPublishFilterRequestV2* request,
                           butil::IOBufAsZeroCopyInputStream* attach_data);
 
@@ -216,10 +204,6 @@ private:
 
     void _check_brpc_available(const std::shared_ptr<PBackendService_Stub>& brpc_stub,
                                const BrpcItem& brpc_item);
-
-    static Status _build_external_scan_selected_columns(
-            const TPlanFragment& plan_fragment, const DescriptorTbl& desc_tbl,
-            std::vector<TScanColumnDesc>* selected_columns);
 
     // This is input params
     ExecEnv* _exec_env = nullptr;

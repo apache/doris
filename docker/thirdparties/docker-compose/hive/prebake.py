@@ -67,12 +67,10 @@ def inputs(version, *, exporting=False):
     excluded = set()
     for path in (ROOT / "scripts/bootstrap").glob(f"{other}_only.*.list"):
         excluded.update(lines(path.relative_to(ROOT)))
-    for pattern in ("scripts/auxlib/*.tar.gz", "scripts/create_external_paimon_scripts/*.hql",
+    for pattern in ("scripts/auxlib/*.tar.gz",
                     "scripts/bootstrap/*.list", "scripts/create_preinstalled_scripts/*.hql",
                     "scripts/data/*/*/run.sh", "scripts/data/*/*/*.hql", "scripts/data/*/*/data.tar.gz"):
         for path in ROOT.glob(pattern):
-            if version == "hive2" and path.parent.name == "create_external_paimon_scripts":
-                continue
             name = path.relative_to(ROOT).as_posix()
             relative = path.relative_to(ROOT / "scripts")
             if relative.as_posix() not in excluded and relative.with_name("run.sh").as_posix() not in excluded:
@@ -118,8 +116,7 @@ def identity(version):
     files, archives = inputs(version)
     fields = {"component": version, "platform": "linux/amd64", "images": images,
               "schema_version": SNAPSHOT_FORMAT, "builder_revision": BUILDER_REVISION,
-              "fs_port": port, "host_alias": alias, "groups": groups,
-              "paimon_hms": setting("enablePaimonHms", "false")}
+              "fs_port": port, "host_alias": alias, "groups": groups}
     digest = common.file_hash(ROOT, files)
     fields["fingerprint"] = common.hash_fields(digest, [("archives", "\n".join(archives)),
                                                        *sorted(fields.items())])

@@ -488,7 +488,7 @@ public class AuthenticatorManager {
         if (Env.getCurrentEnv().getAuth().isSecureInitialization()) {
             try {
                 AuthenticationProtocol protocol = AuthenticationProtocol.MYSQL;
-                if (context.getMysqlChannel().hasProxyProtocol()) {
+                if (context.getMysqlChannel().isProxiedConnection()) {
                     protocol = AuthenticationProtocol.PROXIED_MYSQL;
                 }
                 boolean resetRequired = Env.getCurrentEnv().getAuth().checkBootstrapAuthentication(

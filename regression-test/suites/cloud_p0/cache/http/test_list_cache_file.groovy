@@ -78,7 +78,7 @@ suite("test_list_cache_file") {
         var ret = []
         httpTest {
             endpoint ""
-            uri backendSockets[0] + "/api/compaction/show?tablet_id=" + tablet_id
+            opsUri backendSockets[0] + "/api/compaction/show?tablet_id=" + tablet_id
             op "get"
             check {respCode, body ->
                 assertEquals(respCode, 200)
@@ -103,7 +103,7 @@ suite("test_list_cache_file") {
     backendSockets.each { socket ->
         httpTest {
             endpoint ""
-            uri socket + "/api/file_cache?op=list_cache&value=" + segment_file
+            opsUri socket + "/api/file_cache?op=list_cache&value=" + segment_file
             op "get"
             check {respCode, body ->
                 assertEquals(respCode, 200)
@@ -118,7 +118,7 @@ suite("test_list_cache_file") {
     backendSockets.each { socket ->
         httpTest {
             endpoint ""
-            uri socket + "/api/file_cache?op=clear&value=" + segment_file
+            opsUri socket + "/api/file_cache?op=clear&value=" + segment_file
             op "get"
             check {respCode, body ->
                 assertEquals(respCode, 200, "clear local cache fail, maybe you can find something in respond: " + parseJson(body))
@@ -132,7 +132,7 @@ suite("test_list_cache_file") {
     backendSockets.each { socket ->
         httpTest {
             endpoint ""
-            uri socket + "/api/file_cache?op=list_cache&value=" + segment_file
+            opsUri socket + "/api/file_cache?op=list_cache&value=" + segment_file
             op "get"
             check {respCode, body ->
                 assertEquals(respCode, 200)

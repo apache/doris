@@ -329,13 +329,11 @@
 suite("test_external_catalog_maxcompute", "p2,external") {
     String enabled = context.config.otherConfigs.get("enableMaxComputeTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String endpoint = context.config.otherConfigs.get("mcEndpoint")
-        assertTrue(endpoint != null && !endpoint.trim().isEmpty(),
-                "Configure mcEndpoint before enabling MaxCompute suites")
-        String ak = context.config.otherConfigs.get("ak")
-        String sk = context.config.otherConfigs.get("sk");
-        String crossProject = context.config.otherConfigs.get("mcCrossProject") ?: "other_mc_datalake_test"
-        String mc_db = context.config.otherConfigs.get("mcDefaultProject") ?: "mc_datalake"
+        String endpoint = requireConf("mcEndpoint")
+        String ak = requireConf("mcAccessKey")
+        String sk = requireConf("mcSecretKey");
+        String crossProject = requireConf("mcCrossProject")
+        String mc_db = requireConf("mcDefaultProject")
         String mc_catalog_name = "test_external_mc_catalog"
 
         sql """drop catalog if exists ${mc_catalog_name};"""
@@ -346,6 +344,7 @@ suite("test_external_catalog_maxcompute", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}",
                 "test_connection" = "true"
             );
         """
@@ -385,6 +384,7 @@ suite("test_external_catalog_maxcompute", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}",
                 "test_connection" = "true"
             );
         """
@@ -422,7 +422,8 @@ suite("test_external_catalog_maxcompute", "p2,external") {
                 "mc.default.project" = "${crossProject}",
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
-                "mc.endpoint" = "${endpoint}"
+                "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}"
             );
         """
         sql """ switch `${mc_catalog_name}_2` """

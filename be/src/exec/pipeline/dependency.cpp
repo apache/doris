@@ -19,66 +19,97 @@
 
 #include <fmt/format.h>
 
-#include "common/logging.h"
+#include <exception>
+
+#include "common/exception.h"
 #include "common/status.h"
-#include "exec/pipeline/pipeline_task.h"
 #include "util/time.h"
 
 namespace doris {
 
-void Dependency::_add_block_task(std::shared_ptr<PipelineTask> task) {
-    DCHECK(_blocked_task.empty() || _blocked_task[_blocked_task.size() - 1].lock() == nullptr ||
-           _blocked_task[_blocked_task.size() - 1].lock().get() != task.get())
-            << "Duplicate task: " << task->debug_string();
-    _blocked_task.push_back(task);
+bool Dependency::is_blocked(const Callback& callback) {
+    if (!callback) [[unlikely]] {
+        throw Exception(ErrorCode::INVALID_ARGUMENT,
+                        "Dependency::is_blocked requires a non-empty callback for {}", _name);
+    }
+    std::lock_guard lock(_lock);
+    if (_ready) {
+        return false;
+    }
+    // Keep our own copy because the task's callback member may be destroyed before
+    // notification. The lambda captures a weak_ptr by value, so it skips the wake-up
+    // if the task has already been destroyed.
+    _callbacks.push_back(callback);
+    _watcher.start();
+    return true;
 }
 
 void Dependency::set_ready() {
+    std::unique_lock lock(_lock);
+    _set_ready(std::move(lock));
+}
+
+void Dependency::set_always_ready() {
+    std::unique_lock lock(_lock);
+    _always_ready = true;
+    _set_ready(std::move(lock));
+}
+
+void Dependency::_set_ready(std::unique_lock<std::mutex> lock) {
     if (_ready) {
         return;
     }
-    std::vector<std::weak_ptr<PipelineTask>> local_block_task {};
-    {
-        std::unique_lock<std::mutex> lc(_task_lock);
-        if (_ready) {
-            return;
+    _watcher.stop();
+    _ready = true;
+    std::vector<Callback> callbacks;
+    callbacks.swap(_callbacks);
+    lock.unlock();
+
+    // The waiters have already been detached. A failed notification must not strand
+    // the other waiters, even if the dependency is never signalled again.
+    std::exception_ptr failure;
+    for (auto& callback : callbacks) {
+        try {
+            callback();
+        } catch (...) {
+            if (!failure) {
+                failure = std::current_exception();
+            }
         }
-        _watcher.stop();
-        _ready = true;
-        local_block_task.swap(_blocked_task);
     }
-    for (auto task : local_block_task) {
-        if (auto t = task.lock()) {
-            std::unique_lock<std::mutex> lc(_task_lock);
-            t->wake_up(this, lc);
-        }
+    if (failure) {
+        std::rethrow_exception(failure);
     }
 }
 
-Dependency* Dependency::is_blocked_by(std::shared_ptr<PipelineTask> task) {
-    std::unique_lock<std::mutex> lc(_task_lock);
-    auto ready = _ready.load();
-    if (!ready && task) {
-        _add_block_task(task);
-        start_watcher();
-        THROW_IF_ERROR(task->blocked(this, lc));
+void CountedFinishDependency::sub() {
+    std::unique_lock lock(_lock);
+    // Underflow would leave the query waiting forever.
+    if (_counter == 0) [[unlikely]] {
+        lock.unlock();
+        throw Exception(ErrorCode::INTERNAL_ERROR, "CountedFinishDependency::sub() underflow on {}",
+                        debug_string());
     }
-    return ready ? nullptr : this;
+    if (--_counter == 0) {
+        _set_ready(std::move(lock));
+    }
 }
 
 std::string Dependency::debug_string(int indentation_level) {
+    std::lock_guard lock(_lock);
     fmt::memory_buffer debug_string_buffer;
     fmt::format_to(debug_string_buffer, "{}{}: id={}, block task = {}, ready={}, _always_ready={}",
-                   std::string(indentation_level * 2, ' '), _name, _node_id, _blocked_task.size(),
+                   std::string(indentation_level * 2, ' '), _name, _node_id, _callbacks.size(),
                    _ready, _always_ready);
     return fmt::to_string(debug_string_buffer);
 }
 
 std::string CountedFinishDependency::debug_string(int indentation_level) {
+    std::lock_guard lock(_lock);
     fmt::memory_buffer debug_string_buffer;
     fmt::format_to(debug_string_buffer,
                    "{}{}: id={}, block_task={}, ready={}, _always_ready={}, count={}",
-                   std::string(indentation_level * 2, ' '), _name, _node_id, _blocked_task.size(),
+                   std::string(indentation_level * 2, ' '), _name, _node_id, _callbacks.size(),
                    _ready, _always_ready, _counter);
     return fmt::to_string(debug_string_buffer);
 }
@@ -129,7 +160,7 @@ void RuntimeFilterTimerQueue::start() {
                 if (it.use_count() == 1) {
                     // `use_count == 1` means this runtime filter has been released
                 } else if (it->should_be_check_timeout()) {
-                    if (it->force_wait_timeout() || it->_parent->is_blocked_by()) {
+                    if (it->force_wait_timeout() || !it->_parent->ready()) {
                         // This means runtime filter is not ready, so we call timeout or continue to poll this timer.
                         int64_t ms_since_registration = MonotonicMillis() - it->registration_time();
                         if (ms_since_registration > it->wait_time_ms()) {

@@ -44,9 +44,9 @@ suite('test_compaction_rw_separation', 'docker') {
     options.cloudMode = true
 
     def getTabletStatus = { ip, port, tablet_id ->
-        def url = "http://${ip}:${port}/api/compaction/show?tablet_id=${tablet_id}"
-        def response = new URL(url).text
-        return new JsonSlurper().parseText(response)
+        def (code, out, err) = be_show_tablet_status(ip, port.toString(), tablet_id.toString())
+        assertEquals(0, code, err)
+        return new JsonSlurper().parseText(out)
     }
 
     def getBeIpAndPort = { cluster_name ->
@@ -115,13 +115,9 @@ suite('test_compaction_rw_separation', 'docker') {
         // (Using BE config instead of table property because ALTER TABLE disable_auto_compaction
         // has a known bug and may not take effect immediately)
         logger.info("Enabling auto compaction on both BEs...")
-        def (code1, out1, err1) = curl("POST",
-            String.format("http://%s:%s/api/update_config?disable_auto_compaction=false",
-                writeBe.ip, writeBe.http_port))
+        def (code1, out1, err1) = update_be_config(writeBe.ip, writeBe.http_port, "disable_auto_compaction", "false")
         logger.info("Update write BE config response: code=${code1}, out=${out1}")
-        def (code2, out2, err2) = curl("POST",
-            String.format("http://%s:%s/api/update_config?disable_auto_compaction=false",
-                readBe.ip, readBe.http_port))
+        def (code2, out2, err2) = update_be_config(readBe.ip, readBe.http_port, "disable_auto_compaction", "false")
         logger.info("Update read BE config response: code=${code2}, out=${out2}")
 
         // Wait for auto compaction to run on both clusters

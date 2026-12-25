@@ -873,9 +873,15 @@ Status TableFunctionOperatorX::prepare(doris::RuntimeState* state) {
     // The ON predicate, e.g. x > k, needs the expanded layout with the generated x.
     const auto& input_desc = _child->operator_row_desc_after_projection();
     RETURN_IF_ERROR(VExpr::prepare(_vfn_ctxs, state, input_desc));
+    // Argument expressions can explicitly read FILE content through fl_get_binary.
+    // Resolve their IO policy before the task is first scheduled.
+    _blockable |= VExpr::contains_blockable_function(_vfn_ctxs);
 
     RETURN_IF_ERROR(
             VExpr::prepare(_expand_conjuncts_ctxs, state, operator_row_desc_before_projection()));
+    // LATERAL ON predicates such as length(fl_get_binary(x)) > 0 read remote content too.
+    // Classify them after preparation resolves the functions, before the task is scheduled.
+    _blockable |= VExpr::contains_blockable_function(_expand_conjuncts_ctxs);
 
     // Flatten row_tuples in descriptor order. The generated columns always come last.
     for (const auto& tuple_desc : operator_row_desc_before_projection().tuple_descriptors()) {

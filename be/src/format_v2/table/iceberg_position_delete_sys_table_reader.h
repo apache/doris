@@ -57,6 +57,7 @@ private:
         DataTypePtr type;
     };
 
+    Status _read_block(Block* block, bool* eos);
     Status _init_split();
     Status _init_position_delete_reader();
     Status _init_deletion_vector_reader();

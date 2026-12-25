@@ -39,9 +39,7 @@ suite("test_jdbc_refresh_catalog_table_names_refresh_non_blocking", "p0,external
 
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     String mysqlPort = context.config.otherConfigs.get("mysql_57_port")
-    String s3Endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driverUrl = "https://${bucket}.${s3Endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+    String driverUrl = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     String nameSuffix = UUID.randomUUID().toString().replace("-", "")
     String catalogName = "jdbc_table_names_refresh_" + nameSuffix
     String remoteDbName = "jdbc_table_names_refresh_db_" + nameSuffix.substring(0, 12)

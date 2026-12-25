@@ -182,6 +182,7 @@ import org.apache.doris.nereids.trees.plans.commands.AdminSetReplicaStatusComman
 import org.apache.doris.nereids.trees.plans.commands.AdminSetReplicaVersionCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBindings;
 import org.apache.doris.nereids.trees.plans.commands.AlterViewCommand;
 import org.apache.doris.nereids.trees.plans.commands.AnalyzeCommand;
 import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
@@ -4063,8 +4064,8 @@ public class Env {
     private static void addMTMVPropertyInfo(MTMV mtmv, StringBuilder sb) {
         Map<String, String> mvProperties = mtmv.getMvProperties();
         for (Entry<String, String> entry : mvProperties.entrySet()) {
-            sb.append(",\n\"").append(entry.getKey()).append("\" = \"");
-            sb.append(entry.getValue()).append("\"");
+            sb.append(",\n\"").append(entry.getKey()).append("\" = ");
+            sb.append(SqlLiteralUtils.quoteStringLiteral(entry.getValue()));
         }
     }
 
@@ -5826,7 +5827,12 @@ public class Env {
     }
 
     public void alterTable(AlterTableCommand command) throws UserException {
-        this.alter.processAlterTable(command);
+        alterTable(command, null);
+    }
+
+    /** Executes an ALTER TABLE command with its authorized replacement operands, if present. */
+    public void alterTable(AlterTableCommand command, ReplaceTableBindings bindings) throws UserException {
+        this.alter.processAlterTable(command, bindings);
     }
 
     /**

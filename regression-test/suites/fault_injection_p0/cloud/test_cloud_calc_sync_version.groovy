@@ -57,7 +57,7 @@ suite("test_cloud_calc_sync_version","docker") {
 
         def check_rs_metas = { tbl, check_func -> 
             def compactionUrl = sql_return_maparray("show tablets from ${tbl};").get(0).CompactionStatus
-            def (code, out, err) = curl("GET", compactionUrl)
+            def (code, out, err) = opsGet(compactionUrl)
             assert code == 0
             def jsonMeta = parseJson(out.trim())
             logger.info("==== rowsets: ${jsonMeta.rowsets}, cumu point: ${jsonMeta["cumulative point"]}")

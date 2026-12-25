@@ -18,6 +18,12 @@
 package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.analysis.ColumnAccessPathType;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper;
+import org.apache.doris.catalog.TableProperty;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.rules.rewrite.AccessPathExpressionCollector.CollectAccessPathResult;
 import org.apache.doris.nereids.rules.rewrite.AccessPathExpressionCollector.CollectorContext;
@@ -389,16 +395,48 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
     @Override
     public Void visitLogicalOlapScan(LogicalOlapScan olapScan, StatementContext context) {
+        OlapTable table = olapScan.getTable();
+        KeysType keysType = table.getIndexMetaByIndexId(olapScan.getSelectedIndexId()).getKeysType();
+        if (table instanceof OlapTableWrapper) {
+            table = ((OlapTableWrapper) table).getOriginTable();
+        } else if (table instanceof OlapTableStreamWrapper) {
+            table = ((OlapTableStreamWrapper) table).getBaseTable();
+        }
         for (Slot slot : olapScan.getOutput()) {
             if (!shouldCollectAccessPath(slot)) {
                 continue;
             }
             Collection<CollectAccessPathResult> accessPaths = allSlotToAccessPaths.get(slot.getExprId().asInt());
             if (!accessPaths.isEmpty()) {
-                scanSlotToAccessPaths.put(slot, new ArrayList<>(accessPaths));
+                Column column = slot instanceof SlotReference
+                        ? ((SlotReference) slot).getOriginalColumn().orElse(null) : null;
+                scanSlotToAccessPaths.put(slot, column != null && requiresStorageData(table, keysType, column)
+                        ? normalizeDataSkippingOnlyAccessPaths(accessPaths) : new ArrayList<>(accessPaths));
             }
         }
         return null;
+    }
+
+    // Storage compares keys and sequences and aggregates values before evaluating the SQL expressions.
+    private static boolean requiresStorageData(OlapTable table, KeysType keysType, Column column) {
+        if (!column.isVisible()) {
+            return true;
+        }
+        if (keysType == KeysType.AGG_KEYS) {
+            // REPLACE selects by row order; REPLACE_IF_NOT_NULL also needs the null map, not the payload.
+            return column.isKey() || !column.getAggregationType().isReplaceFamily();
+        }
+        if (keysType != KeysType.UNIQUE_KEYS) {
+            return false;
+        }
+        if (column.isKey() && !table.getEnableUniqueKeyMergeOnWrite()) {
+            return true;
+        }
+        String name = column.getName();
+        TableProperty properties = table.getTableProperty();
+        return name.equalsIgnoreCase(table.getSequenceMapCol())
+                || (properties != null && properties.hasColumnSeqMapping()
+                        && properties.getColumnSeqMapping().keySet().stream().anyMatch(name::equalsIgnoreCase));
     }
 
     @Override
@@ -459,9 +497,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         for (CollectAccessPathResult accessPath : accessPaths) {
             List<String> path = accessPath.getPath();
             if (path.size() > 1 && accessPath.getType() == ColumnAccessPathType.META) {
-                // NULL/OFFSET suffixes are OLAP segment-reader-only optimizations. External
-                // table and TVF readers use access paths as real nested field paths, so read
-                // the referenced column/sub-column normally instead of sending a pseudo field.
+                // Drop just the synthetic NULL/OFFSET suffix so ordinary subfield pruning still applies.
                 normalizedAccessPaths.add(new CollectAccessPathResult(
                         new ArrayList<>(path.subList(0, path.size() - 1)),
                         accessPath.isPredicate(),

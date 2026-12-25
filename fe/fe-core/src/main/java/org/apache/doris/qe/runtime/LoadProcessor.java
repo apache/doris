@@ -164,10 +164,10 @@ public class LoadProcessor extends AbstractJobProcessor {
 
 
     @Override
-    protected void doProcessReportExecStatus(TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {
+    protected boolean acceptReportExecStatus(TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {
         if (params.isSetLoadedRows() && jobId != -1) {
             if (LOG.isDebugEnabled()) {
-                LOG.debug("doProcessReportExecStatus: forwarding load progress to LoadManager, "
+                LOG.debug("acceptReportExecStatus: forwarding load progress to LoadManager, "
                                 + "jobId={}, beId={}, queryId={}, loadedRows={}, loadedBytes={}, isDone={}",
                         jobId, params.getBackendId(), DebugUtil.printId(params.getQueryId()),
                         params.getLoadedRows(), params.getLoadedBytes(), params.isDone());
@@ -195,9 +195,13 @@ public class LoadProcessor extends AbstractJobProcessor {
             }
             LOG.debug("Fragment {} is not done, ignore report status: {}",
                     params.getFragmentId(), params.toString());
-            return;
+            return false;
         }
+        return true;
+    }
 
+    @Override
+    protected void completeReportExecStatus(TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {
         if (fragmentTask.isDone()) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Query {} fragment {} is marked done",

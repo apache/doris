@@ -187,7 +187,7 @@ TEST_F(SpillSortSinkOperatorTest, Sink) {
     st = sink_operator->sink(_helper.runtime_state.get(), &empty_block, true);
     ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
 
-    ASSERT_TRUE(source_dependency->is_blocked_by(nullptr) == nullptr);
+    ASSERT_TRUE(source_dependency->ready());
 
     auto* inner_shared_state = shared_state->in_mem_shared_state;
 
@@ -298,7 +298,7 @@ TEST_F(SpillSortSinkOperatorTest, SinkWithSpill) {
     ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
 
     /// After the sink operator revoke memory, the source dependency should be ready.
-    ASSERT_TRUE(source_dependency->is_blocked_by(nullptr) == nullptr);
+    ASSERT_TRUE(source_dependency->ready());
 }
 
 TEST_F(SpillSortSinkOperatorTest, SinkWithSpill2) {
@@ -354,7 +354,7 @@ TEST_F(SpillSortSinkOperatorTest, SinkWithSpill2) {
     st = sink_operator->sink(_helper.runtime_state.get(), &empty_block, true);
     ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
 
-    ASSERT_TRUE(source_dependency->is_blocked_by(nullptr) == nullptr);
+    ASSERT_TRUE(source_dependency->ready());
 }
 
 TEST_F(SpillSortSinkOperatorTest, SinkWithSpillError) {
