@@ -39,7 +39,9 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
     sql "DROP DATABASE IF EXISTS ${database} FORCE"
     sql "CREATE DATABASE ${database}"
     sql "USE ${database}"
+    def rustPoint = "PaimonScan.testRustReader.${catalog}"
     try {
+        GetDebugPoint().enableDebugPointForAllFEs(rustPoint, [timeout: 600])
         sql "set enable_profile=true"
         sql "set time_zone='+00:00'"
         sql "set enable_prune_nested_column=true"
@@ -584,6 +586,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             check("select min(id),max(id),count(*) from merge_history where v='ccc'", [[2,511,510]], false)
         }
     } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(rustPoint)
         saved.each { name, value -> sql "set ${name}='${value}'" }
         sql "DROP DATABASE IF EXISTS ${database} FORCE"
         sql "DROP CATALOG IF EXISTS ${catalog}"

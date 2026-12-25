@@ -64,7 +64,9 @@ suite("test_paimon_rust_reader_schema_evolution", "p0,external,paimon") {
     def originalV2 = sql("select @@enable_file_scanner_v2")[0][0]
     def originalEnableProfile = sql("select @@enable_profile")[0][0]
 
+    def rustPoint = "PaimonScan.testRustReader.${catalogName}"
     try {
+        GetDebugPoint().enableDebugPointForAllFEs(rustPoint, [timeout: 600])
         sql "set enable_profile=true"
         def profileAction = new ProfileAction(context)
         def profileTextOf = { String query ->
@@ -121,6 +123,7 @@ suite("test_paimon_rust_reader_schema_evolution", "p0,external,paimon") {
         assertTrue(rustResults[0].every { row -> row[2] == null })
         assertEquals(2, rustResults[2][0][0])
     } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(rustPoint)
         sql "set enable_profile=${originalEnableProfile}"
         sql """SET enable_paimon_rust_reader=${originalRust}"""
         sql """SET force_jni_scanner=${originalForceJni}"""

@@ -26,7 +26,7 @@
 // (`CAST(s AS INT) IS NULL`) are covered the same way.
 //
 // The baseline explicitly forces JNI. The Rust leg clears that escape hatch
-// and enables the Rust reader, which is preferred over native raw-file reads
+// and uses a catalog-scoped debug point to exercise Rust on raw files
 // when compatible. The actual reader path is verified per leg through the
 // query profile (the Rust reader's PaimonRustReader timer group).
 import org.apache.doris.regression.action.ProfileAction
@@ -89,7 +89,9 @@ suite("test_paimon_rust_reader_cast_predicates", "p0,external,paimon") {
     def originalEnableProfile = sql("select @@enable_profile")[0][0]
     def originalTruncate = sql("select @@truncate_char_or_varchar_columns")[0][0]
 
+    def rustPoint = "PaimonScan.testRustReader.${catalogName}"
     try {
+        GetDebugPoint().enableDebugPointForAllFEs(rustPoint, [timeout: 600])
         sql """switch ${catalogName}"""
         sql """use ${dbName}"""
         sql """set enable_file_scanner_v2=true"""
@@ -179,6 +181,7 @@ suite("test_paimon_rust_reader_cast_predicates", "p0,external,paimon") {
             assertEquals(expectedResults[i].toString(), rustResults[i].toString())
         }
     } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(rustPoint)
         sql """set enable_paimon_rust_reader=false"""
         sql """set force_jni_scanner=${originalForceJni}"""
         sql """set enable_profile=${originalEnableProfile}"""

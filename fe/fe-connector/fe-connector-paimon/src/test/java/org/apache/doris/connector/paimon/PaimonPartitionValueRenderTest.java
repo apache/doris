@@ -45,7 +45,7 @@ public class PaimonPartitionValueRenderTest {
     @Test
     public void dateRendersAsIsoDateNotEpochDays() {
         int epochDays = (int) LocalDate.of(2024, 1, 1).toEpochDay();
-        String rendered = PaimonScanPlanProvider.serializePartitionValue(
+        String rendered = PaimonScanUtils.serializePartitionValue(
                 DataTypes.DATE(), Integer.valueOf(epochDays), "UTC");
 
         // WHY: RowDataToObjectArrayConverter yields a boxed Integer epoch-days for DATE; a raw
@@ -59,9 +59,9 @@ public class PaimonPartitionValueRenderTest {
         // Paimon stores LTZ as the UTC instant; build the UTC wall clock 2024-01-01T01:02:03.
         Timestamp utcWallClock = Timestamp.fromLocalDateTime(LocalDateTime.of(2024, 1, 1, 1, 2, 3));
 
-        String shanghai = PaimonScanPlanProvider.serializePartitionValue(
+        String shanghai = PaimonScanUtils.serializePartitionValue(
                 DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(), utcWallClock, "Asia/Shanghai");
-        String utc = PaimonScanPlanProvider.serializePartitionValue(
+        String utc = PaimonScanUtils.serializePartitionValue(
                 DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(), utcWallClock, "UTC");
 
         // The BE applies the session zone; transport must retain an unambiguous instant.
@@ -77,7 +77,7 @@ public class PaimonPartitionValueRenderTest {
                 LocalDateTime.of(2021, 11, 7, 5, 30, 0, 123456000),
                 LocalDateTime.of(2021, 11, 7, 6, 30, 0, 123456000))) {
             for (String zone : Arrays.asList("UTC", "Asia/Shanghai", "America/New_York")) {
-                String value = PaimonScanPlanProvider.serializePartitionValue(
+                String value = PaimonScanUtils.serializePartitionValue(
                         DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6), Timestamp.fromLocalDateTime(utc), zone);
                 Assertions.assertEquals(utc.toInstant(ZoneOffset.UTC),
                         OffsetDateTime.parse(value).toInstant(), utc + " " + zone);
@@ -88,7 +88,7 @@ public class PaimonPartitionValueRenderTest {
     @Test
     public void ntzRendersIsoNoZoneShift() {
         Timestamp ts = Timestamp.fromLocalDateTime(LocalDateTime.of(2024, 1, 1, 1, 2, 3));
-        String rendered = PaimonScanPlanProvider.serializePartitionValue(
+        String rendered = PaimonScanUtils.serializePartitionValue(
                 DataTypes.TIMESTAMP(), ts, "Asia/Shanghai");
 
         // WHY: TIMESTAMP_WITHOUT_TIME_ZONE is a wall clock and must NOT be zone-shifted, regardless
@@ -102,10 +102,10 @@ public class PaimonPartitionValueRenderTest {
         // Path values must decode into the same bytes as a Fluss log partition key.
         for (org.apache.paimon.types.DataType type : new org.apache.paimon.types.DataType[] {
                 DataTypes.BINARY(4), DataTypes.VARBINARY(4)}) {
-            Assertions.assertEquals("0x00017FFF", PaimonScanPlanProvider.serializePartitionValue(
+            Assertions.assertEquals("0x00017FFF", PaimonScanUtils.serializePartitionValue(
                     type, new byte[] {0, 1, 127, (byte) 255}, "UTC"));
-            Assertions.assertEquals("0x", PaimonScanPlanProvider.serializePartitionValue(type, new byte[0], "UTC"));
-            Assertions.assertNull(PaimonScanPlanProvider.serializePartitionValue(type, null, "UTC"));
+            Assertions.assertEquals("0x", PaimonScanUtils.serializePartitionValue(type, new byte[0], "UTC"));
+            Assertions.assertNull(PaimonScanUtils.serializePartitionValue(type, null, "UTC"));
         }
     }
 
@@ -114,9 +114,9 @@ public class PaimonPartitionValueRenderTest {
         // WHY: parity with legacy Float.toString / Double.toString. MUTATION: a different numeric
         // render -> red.
         Assertions.assertEquals("1.5",
-                PaimonScanPlanProvider.serializePartitionValue(DataTypes.FLOAT(), 1.5f, "UTC"));
+                PaimonScanUtils.serializePartitionValue(DataTypes.FLOAT(), 1.5f, "UTC"));
         Assertions.assertEquals("2.25",
-                PaimonScanPlanProvider.serializePartitionValue(DataTypes.DOUBLE(), 2.25d, "UTC"));
+                PaimonScanUtils.serializePartitionValue(DataTypes.DOUBLE(), 2.25d, "UTC"));
     }
 
     @Test
@@ -124,7 +124,7 @@ public class PaimonPartitionValueRenderTest {
         // WHY: scalar types (the common partition case) go through value.toString(); pins the
         // base-case parity. MUTATION: mis-routing INTEGER to a typed branch -> red.
         Assertions.assertEquals("42",
-                PaimonScanPlanProvider.serializePartitionValue(DataTypes.INT(), 42, "UTC"));
+                PaimonScanUtils.serializePartitionValue(DataTypes.INT(), 42, "UTC"));
     }
 
     @Test
@@ -132,10 +132,10 @@ public class PaimonPartitionValueRenderTest {
         // WHY: every case null-guards (returns null), preserved from legacy; PaimonScanRange handles the
         // null entries downstream. MUTATION: NPE or "null" string -> red.
         Assertions.assertNull(
-                PaimonScanPlanProvider.serializePartitionValue(DataTypes.INT(), null, "UTC"));
+                PaimonScanUtils.serializePartitionValue(DataTypes.INT(), null, "UTC"));
         Assertions.assertNull(
-                PaimonScanPlanProvider.serializePartitionValue(DataTypes.DATE(), null, "UTC"));
-        Assertions.assertNull(PaimonScanPlanProvider.serializePartitionValue(
+                PaimonScanUtils.serializePartitionValue(DataTypes.DATE(), null, "UTC"));
+        Assertions.assertNull(PaimonScanUtils.serializePartitionValue(
                 DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(), null, "Asia/Shanghai"));
     }
 }

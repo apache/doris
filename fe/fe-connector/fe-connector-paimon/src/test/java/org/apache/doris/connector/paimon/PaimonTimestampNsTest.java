@@ -44,16 +44,16 @@ public class PaimonTimestampNsTest {
 
     @Test
     public void nestedNanosecondsRequireTheLosslessReader() {
-        Assertions.assertTrue(PaimonScanPlanProvider.containsNanosecondTimestamp(new TimestampType(9)));
-        Assertions.assertTrue(PaimonScanPlanProvider.containsNanosecondTimestamp(
+        Assertions.assertTrue(PaimonScanProjection.containsNanosecondTimestamp(new TimestampType(9)));
+        Assertions.assertTrue(PaimonScanProjection.containsNanosecondTimestamp(
                 new ArrayType(new TimestampType(8))));
-        Assertions.assertTrue(PaimonScanPlanProvider.containsNanosecondTimestamp(
+        Assertions.assertTrue(PaimonScanProjection.containsNanosecondTimestamp(
                 new MapType(new IntType(), new TimestampType(7))));
-        Assertions.assertTrue(PaimonScanPlanProvider.containsNanosecondTimestamp(
+        Assertions.assertTrue(PaimonScanProjection.containsNanosecondTimestamp(
                 RowType.of(new IntType(), new ArrayType(new TimestampType(9)))));
-        Assertions.assertFalse(PaimonScanPlanProvider.containsNanosecondTimestamp(
+        Assertions.assertFalse(PaimonScanProjection.containsNanosecondTimestamp(
                 new ArrayType(new TimestampType(6))));
-        Assertions.assertFalse(PaimonScanPlanProvider.containsNanosecondTimestamp(
+        Assertions.assertFalse(PaimonScanProjection.containsNanosecondTimestamp(
                 new LocalZonedTimestampType(9)));
     }
 }
