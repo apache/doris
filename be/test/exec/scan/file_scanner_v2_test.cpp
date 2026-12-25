@@ -1404,7 +1404,7 @@ TEST_F(AvroLoadSourceTest, SafeWideningOfASiblingRetainsNestedBinaryBytes) {
         for (bool added : {false, true}) {
             SCOPED_TRACE(widen_to_double);
             SCOPED_TRACE(added);
-            check_widened_record(path, widen_to_double, added);
+            ASSERT_NO_FATAL_FAILURE(check_widened_record(path, widen_to_double, added));
         }
     }
 }
@@ -1451,8 +1451,9 @@ TEST_F(AvroLoadSourceTest, TextCastPreservesNestedBytesWithoutChangingRawAlias) 
         ASSERT_TRUE(status.ok()) << status;
         ASSERT_EQ(output.rows(), 1);
         const std::string expected_bytes(bytes.begin(), bytes.end());
-        check_cast_array(output, 0, expected_bytes);
-        check_cast_array(output, 1, expected_bytes);
+        for (size_t i = 0; i < 2; ++i) {
+            ASSERT_NO_FATAL_FAILURE(check_cast_array(output, i, expected_bytes));
+        }
         EXPECT_NE(output.get_by_position(2).column->get_data_at(0).to_string().find(
                           "0xAB0022275C2C7D"),
                   std::string::npos);

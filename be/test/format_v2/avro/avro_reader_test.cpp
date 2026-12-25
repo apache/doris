@@ -184,6 +184,8 @@ protected:
                 R"({"type":"record","name":"r","fields":[{"name":"id","type":"int"}]})";
         auto payload = bytes;
         payload.resize(static_cast<size_t>(static_cast<int>(bytes.size()) + delta));
+        // Use distinct file identities so a cached valid frame cannot mask a corrupt one.
+        path = (temp.path() / (codec + "_" + std::to_string(delta) + ".avro")).string();
         write_header_json(json, payload, 1, 0, codec);
         auto input = reader();
         ASSERT_TRUE(initialize(input.get()).ok());
@@ -2873,7 +2875,7 @@ TEST_F(AvroReaderTest, Bzip2AndXzBlocksRequireCompleteFrames) {
         SCOPED_TRACE(codec);
         for (int delta : {0, -1, 1}) {
             SCOPED_TRACE(delta);
-            check_compressed_frame(codec, bytes, delta);
+            ASSERT_NO_FATAL_FAILURE(check_compressed_frame(codec, bytes, delta));
         }
     }
 }
