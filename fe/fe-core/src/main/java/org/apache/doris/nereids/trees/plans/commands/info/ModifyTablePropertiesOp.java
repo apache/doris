@@ -108,6 +108,11 @@ public class ModifyTablePropertiesOp extends AlterTableOp {
             return;
         }
 
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_TDE_ALGORITHM)) {
+            throw new AnalysisException("Property " + PropertyAnalyzer.PROPERTIES_TDE_ALGORITHM
+                    + " can only be set when creating the table and cannot be modified afterwards");
+        }
+
         if (properties.size() != 1
                 && !TableProperty.isSamePrefixProperties(
                         properties, DynamicPartitionProperty.DYNAMIC_PARTITION_PROPERTY_PREFIX)

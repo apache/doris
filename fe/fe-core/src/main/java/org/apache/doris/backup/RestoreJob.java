@@ -67,6 +67,7 @@ import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.encryption.TdeAlgorithmPolicy;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.commands.BackupCommand;
 import org.apache.doris.nereids.trees.plans.commands.RestoreCommand;
@@ -781,6 +782,24 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                             }
                         }
 
+                        // The signature does not cover the tde algorithm, but the restored replicas are created
+                        // with the algorithm of the local table, so the data files must be encrypted the same way.
+                        if (localOlapTbl.getTDEAlgorithm() != remoteOlapTbl.getTDEAlgorithm()) {
+                            if (isForceReplace) {
+                                LOG.info("Table {} already exists but with different tde algorithm, will force "
+                                        + "replace, local: {}, remote: {}", tableName,
+                                        localOlapTbl.getTDEAlgorithm(), remoteOlapTbl.getTDEAlgorithm());
+                                isSchemaChanged = true;
+                            } else {
+                                String alias = jobInfo.getAliasByOriginNameIfSet(tableName);
+                                status = new Status(ErrCode.COMMON_ERROR, "Table " + alias
+                                        + " already exist but with different tde algorithm, local: "
+                                        + localOlapTbl.getTDEAlgorithm() + ", remote: "
+                                        + remoteOlapTbl.getTDEAlgorithm());
+                                return;
+                            }
+                        }
+
                         st = remoteOlapTbl.checkPropertiesForRestore();
                         if (!st.ok()) {
                             status = st;
@@ -916,6 +935,16 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     // Reset properties to correct values.
                     remoteOlapTbl.resetPropertiesForRestore(reserveDynamicPartitionEnable, reserveReplica,
                                                             replicaAlloc, isBeingSynced);
+
+                    // The restored table is checked like a new table: its tde algorithm, which comes from the
+                    // backup, must obey the instance level policy and the master key of it must be ready.
+                    try {
+                        TdeAlgorithmPolicy.checkRestoredTable(remoteOlapTbl);
+                    } catch (Exception e) {
+                        status = new Status(ErrCode.COMMON_ERROR, "Failed to restore table "
+                                + remoteOlapTbl.getName() + ": " + e.getMessage());
+                        return;
+                    }
 
                     // DO NOT set remote table's new name here, cause we will still need the origin name later
                     // remoteOlapTbl.setName(jobInfo.getAliasByOriginNameIfSet(tblInfo.name));

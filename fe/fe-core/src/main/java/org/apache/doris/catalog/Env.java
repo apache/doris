@@ -298,6 +298,7 @@ import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.CompactionTask;
 import org.apache.doris.task.MasterTaskExecutor;
 import org.apache.doris.task.PriorityMasterTaskExecutor;
+import org.apache.doris.thrift.TEncryptionAlgorithm;
 import org.apache.doris.thrift.TFrontendInfo;
 import org.apache.doris.thrift.TGetMetaDBMeta;
 import org.apache.doris.thrift.TGetMetaIndexMeta;
@@ -4303,6 +4304,12 @@ public class Env {
         if (olapTable.storageDictPageSize() != PropertyAnalyzer.STORAGE_DICT_PAGE_SIZE_DEFAULT_VALUE) {
             sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_STORAGE_DICT_PAGE_SIZE).append("\" = \"");
             sb.append(olapTable.storageDictPageSize()).append("\"");
+        }
+
+        // tde algorithm, only printed for encrypted tables so that the DDL recreates an encrypted table
+        if (olapTable.getTDEAlgorithm() != TEncryptionAlgorithm.PLAINTEXT) {
+            sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_TDE_ALGORITHM).append("\" = \"");
+            sb.append(olapTable.getTDEAlgorithm().name()).append("\"");
         }
 
         // skip inverted index on load

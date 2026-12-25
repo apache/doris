@@ -4111,8 +4111,9 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, description = "The Hadoop XML configuration directory for TDE Hadoop KMS")
     public static String doris_tde_hadoop_conf_dir = "";
 
-    @ConfField(mutable = true, description = "The encryption algorithm used for data. Default is AES256; may be set "
-            + "to empty later for KMS to decide.")
+    @ConfField(mutable = true, description = "Default TDE algorithm for new tables. PLAINTEXT allows a table to "
+            + "choose its own algorithm. AES256 or SM4 requires every new table to use that algorithm.",
+            options = {"PLAINTEXT", "AES256", "SM4"}, callback = OptionsConfHandler.class)
     public static String doris_tde_algorithm = "PLAINTEXT";
 
     @ConfField(mutable = true, description = "The time interval for automatic rotation of the master key in data "
