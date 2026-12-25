@@ -461,15 +461,6 @@ protected:
         }
     }
 
-    // A split can clone a shared predicate while another scanner calls open(THREAD_LOCAL).
-    // Copy only stable node metadata, never the lifecycle flags written by open().
-    struct CloneNodeTag {};
-    VExpr(CloneNodeTag, const VExpr& source)
-            : _node_type(source._node_type),
-              _opcode(source._opcode),
-              _data_type(source._data_type),
-              _fn(source._fn) {}
-
     TExprNode clone_texpr_node() const;
 
     /// Simple debug string that provides no expr subclass-specific information

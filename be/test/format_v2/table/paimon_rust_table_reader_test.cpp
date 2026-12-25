@@ -330,32 +330,8 @@ TEST_F(PaimonRustTableReaderTest, AuditReadsRowKindWithoutPhysicalColumns) {
 }
 
 TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
-    const auto fixture = std::filesystem::path("be/test/exec/test_data/paimon_rust_batch_size");
-    const auto read_file = [](const std::filesystem::path& path) {
-        std::ifstream input(path, std::ios::binary);
-        return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-    };
-    auto split = read_file(fixture / "split.bin");
-    const auto placeholder = split.find("__BUCKET__");
-    ASSERT_NE(placeholder, std::string::npos);
-    ASSERT_GE(placeholder, 2);
-    const auto bucket = std::filesystem::canonical(fixture / "bucket-0").string();
-    ASSERT_LT(bucket.size(), 65536);
-    // The Java DataSplit fixture uses a neutral bucket path, encoded with writeUTF.
-    const std::string length = {static_cast<char>(bucket.size() >> 8),
-                                static_cast<char>(bucket.size() & 0xff)};
-    split.replace(placeholder - 2, 2 + std::string("__BUCKET__").size(), length + bucket);
-    std::string encoded;
-    base64_encode(split, &encoded);
     SplitReadOptions options;
-    options.current_range = make_rust_range();
-    options.current_split_format = FileFormat::JNI;
-    options.all_runtime_filters_applied = true;
-    auto& params = options.current_range.table_format_params.paimon_params;
-    _scan_params.paimon_table_desc.__set_table_path(std::filesystem::canonical(fixture).string());
-    _scan_params.paimon_table_desc.__set_schema_json(read_file(fixture / "schema/schema-0"));
-    params.__set_paimon_split(encoded);
-
+    ASSERT_NO_FATAL_FAILURE(load_batch_fixture(options));
     const auto value_column = make_column("v", std::make_shared<DataTypeString>());
     PaimonRustTableReader reader;
     ASSERT_TRUE(reader.init({.projected_columns = {_projected_column, value_column},

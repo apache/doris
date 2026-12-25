@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <memory>
+#include <string_view>
+#include <utility>
 
 #include "common/cast_set.h"
 #include "exec/operator/olap_scan_operator.h"
@@ -28,8 +30,12 @@
 #include "exec/scan/file_scan_range_utils.h"
 #include "exec/scan/file_scanner_v2.h"
 #include "exec/scan/scanner_context.h"
+#include "exprs/vexpr.h"
+#include "exprs/vexpr_context.h"
 #include "format/format_common.h"
 #include "format_v2/parquet/parquet_profile.h"
+#include "runtime/descriptors.h"
+#include "runtime/runtime_state.h"
 #include "storage/id_manager.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_manager.h"
@@ -41,6 +47,32 @@ namespace {
 // session variable, 16 when it is not set.
 int file_scanners_per_instance(RuntimeState* state) {
     return state->max_file_scanners_concurrency() > 0 ? state->max_file_scanners_concurrency() : 16;
+}
+
+// Only handle array_contains(array_map(e -> e.field, array_slot), literal).
+// In particular, a UDF with a built-in name must not qualify.
+bool is_array_field_filter(const VExpr& root) {
+    const auto builtin = [](const VExpr& expr, std::string_view name) {
+        return expr.fn().binary_type == TFunctionBinaryType::BUILTIN &&
+               expr.fn().name.function_name == name && expr.get_num_children() == 2;
+    };
+    if (!builtin(root, "array_contains") || !root.get_child(1)->is_literal()) {
+        return false;
+    }
+    const auto& map = *root.get_child(0);
+    if (map.node_type() != TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR || !builtin(map, "array_map") ||
+        map.get_child(1)->node_type() != TExprNodeType::SLOT_REF) {
+        return false;
+    }
+    const auto& lambda = *map.get_child(0);
+    if (lambda.node_type() != TExprNodeType::LAMBDA_FUNCTION_EXPR ||
+        lambda.get_num_children() != 1) {
+        return false;
+    }
+    const auto& field = *lambda.get_child(0);
+    return builtin(field, "element_at") &&
+           field.get_child(0)->node_type() == TExprNodeType::COLUMN_REF &&
+           field.get_child(0)->result_type() == TYPE_STRUCT && field.get_child(1)->is_literal();
 }
 
 } // namespace
@@ -173,6 +205,18 @@ Status FileScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
         scan_params = _split_source->get_params();
     }
     RETURN_IF_ERROR(validate_file_scan_support(*scan_params));
+    if (p._scanner_only_filter &&
+        state()->desc_tbl().get_tuple_descriptor(scan_params->src_tuple_id) == nullptr) {
+        // Context clones share the root. Build a private tree before starting this task's
+        // scanners so another task opening its contexts cannot modify the tree we execute.
+        DORIS_CHECK(_conjuncts.size() == 1);
+        VExprContextSPtr filter;
+        RETURN_IF_ERROR(VExpr::create_expr_tree(*p._scanner_only_filter, filter));
+        RETURN_IF_ERROR(filter->prepare(state(), p.operator_row_desc_before_projection()));
+        RETURN_IF_ERROR(filter->open(state()));
+        _conjuncts.front() = std::move(filter);
+        _filter_in_scanner_only = true;
+    }
     _parquet_profile_cache =
             std::make_unique<format::parquet::ParquetProfileCache>(_scanner_profile.get());
     for (int i = 0; i < _max_scanners; ++i) {
@@ -286,6 +330,18 @@ Status FileScanLocalState::_process_conjuncts(RuntimeState* state) {
         return Status::OK();
     }
     // TODO: Push conjuncts down to reader.
+    return Status::OK();
+}
+
+Status FileScanOperatorX::init(const TPlanNode& tnode, RuntimeState* state) {
+    RETURN_IF_ERROR(ScanOperatorX<FileScanLocalState>::init(tnode, state));
+    // A late filter can replace the scanner's conjuncts. Keep the usual path for any
+    // scan that can acquire additional predicates, even if none have arrived yet.
+    if (conjuncts().size() == 1 && _runtime_filter_descs.empty() &&
+        _topn_filter_source_node_ids.empty() && _push_down_agg_type == TPushAggOp::NONE &&
+        is_array_field_filter(*conjuncts().front()->root())) {
+        _scanner_only_filter = std::make_unique<TExpr>(tnode.conjuncts.front());
+    }
     return Status::OK();
 }
 

@@ -39,13 +39,6 @@ public:
               _column_id(node.column_ref.column_id),
               _column_name(node.column_ref.column_name) {}
 
-    // A lambda argument can be a STRUCT. Keep its complete type instead of rebuilding a scalar.
-    VColumnRef(CloneNodeTag tag, const VColumnRef& other)
-            : VExpr(tag, other),
-              _column_id(other._column_id),
-              _gap(other._gap.load()),
-              _column_name(other._column_name) {}
-
     Status prepare(RuntimeState* state, const RowDescriptor& desc, VExprContext* context) override {
         RETURN_IF_ERROR_OR_PREPARED(VExpr::prepare(state, desc, context));
         DCHECK_EQ(_children.size(), 0);
@@ -104,7 +97,14 @@ public:
 
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
-        *cloned_expr = VColumnRef::create_shared(CloneNodeTag {}, *this);
+        auto node = clone_texpr_node();
+        TColumnRef column_ref;
+        column_ref.__set_column_id(_column_id);
+        column_ref.__set_column_name(_column_name);
+        node.__set_column_ref(column_ref);
+        auto cloned = VColumnRef::create_shared(node);
+        cloned->set_gap(_gap.load());
+        *cloned_expr = std::move(cloned);
         return Status::OK();
     }
 
