@@ -41,6 +41,7 @@
 #include "core/block/columns_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_const.h"
+#include "core/column/column_execute_util.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
@@ -62,6 +63,7 @@
 #include "exprs/function/function.h"
 #include "exprs/function/function_helpers.h"
 #include "exprs/function/function_needs_to_handle_null.h"
+#include "exprs/function/function_null_map.h"
 #include "exprs/function_context.h"
 #include "runtime/runtime_state.h"
 #include "util/string_parser.hpp"
@@ -1419,73 +1421,63 @@ public:
     String get_name() const override { return name; }
     size_t get_number_of_arguments() const override { return 3; }
 
+    bool use_default_implementation_for_nulls() const override { return false; }
+
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
+        for (const auto& arg : arguments) {
+            if (arg->is_nullable()) {
+                return make_nullable(std::make_shared<DataTypeFloat64>());
+            }
+        }
         return std::make_shared<DataTypeFloat64>();
     }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         CHECK_EQ(arguments.size(), 3);
+        const auto& result_type = block.get_by_position(result).type;
+        const auto nulls = FunctionNullMap::collect<3>(block, arguments);
+        if (nulls.only_null) {
+            block.replace_by_position(result,
+                                      result_type->create_column_const(input_rows_count, Field()));
+            return Status::OK();
+        }
         auto res = ColumnFloat64::create();
-
-        bool date_consts[2];
-        date_consts[0] = is_column_const(*block.get_by_position(arguments[0]).column);
-        date_consts[1] = is_column_const(*block.get_by_position(arguments[1]).column);
-        ColumnPtr date_cols[2];
-        // convert const columns to full columns if necessary
-        default_preprocess_parameter_columns(date_cols, date_consts, {0, 1}, block, arguments);
-
-        const auto& [col3, col3_const] =
-                unpack_if_const(block.get_by_position(arguments[2]).column);
-
-        const auto& date1_col = *assert_cast<const ColumnDateV2*>(date_cols[0].get());
-        const auto& date2_col = *assert_cast<const ColumnDateV2*>(date_cols[1].get());
-        const auto& round_off_col = *assert_cast<const ColumnBool*>(col3.get());
-
-        if (date_consts[0] && date_consts[1]) {
-            execute_vector<true, false>(input_rows_count, date1_col, date2_col, round_off_col,
-                                        *res);
-        } else if (col3_const) {
-            execute_vector<false, true>(input_rows_count, date1_col, date2_col, round_off_col,
-                                        *res);
+        const auto date1 =
+                ColumnView<TYPE_DATEV2>::create(block.get_by_position(arguments[0]).column);
+        const auto date2 =
+                ColumnView<TYPE_DATEV2>::create(block.get_by_position(arguments[1]).column);
+        const auto round_off =
+                ColumnView<TYPE_BOOLEAN>::create(block.get_by_position(arguments[2]).column);
+        if (nulls.column) {
+            execute_typed<true>(input_rows_count, date1, date2, round_off, *res);
         } else {
-            execute_vector<false, false>(input_rows_count, date1_col, date2_col, round_off_col,
-                                         *res);
+            execute_typed<false>(input_rows_count, date1, date2, round_off, *res);
         }
 
-        block.replace_by_position(result, std::move(res));
+        if (result_type->is_nullable()) {
+            block.replace_by_position(result, nulls.wrap(std::move(res)));
+        } else {
+            block.replace_by_position(result, std::move(res));
+        }
         return Status::OK();
     }
 
 private:
-    template <bool is_date_const, bool is_round_off_const>
-    static void execute_vector(const size_t input_rows_count, const ColumnDateV2& date1_col,
-                               const ColumnDateV2& date2_col, const ColumnBool& round_off_col,
-                               ColumnFloat64& res) {
+    template <bool has_null>
+    static void execute_typed(size_t input_rows_count, const ColumnView<TYPE_DATEV2>& date1,
+                              const ColumnView<TYPE_DATEV2>& date2,
+                              const ColumnView<TYPE_BOOLEAN>& round_off, ColumnFloat64& res) {
+        // A hidden DateV2 month can be 15. Substitute each argument independently so a
+        // NULL round_off still computes the unrounded difference of the two valid dates.
+        auto read = []<PrimitiveType T>(const ColumnView<T>& input, size_t i) {
+            return has_null && input.is_null_at(i) ? ColumnVector<T>::default_value()
+                                                   : input.value_at(i);
+        };
         res.reserve(input_rows_count);
-        double months_between;
-        bool round_off;
-
-        if constexpr (is_date_const) {
-            auto dtv1 = date1_col.get_element(0);
-            auto dtv2 = date2_col.get_element(0);
-            months_between = calc_months_between(dtv1, dtv2);
-        }
-
-        if constexpr (is_round_off_const) {
-            round_off = round_off_col.get_element(0);
-        }
-
-        for (int i = 0; i < input_rows_count; ++i) {
-            if constexpr (!is_date_const) {
-                auto dtv1 = date1_col.get_element(i);
-                auto dtv2 = date2_col.get_element(i);
-                months_between = calc_months_between(dtv1, dtv2);
-            }
-            if constexpr (!is_round_off_const) {
-                round_off = round_off_col.get_element(i);
-            }
-            if (round_off) {
+        for (size_t i = 0; i < input_rows_count; ++i) {
+            auto months_between = calc_months_between(read(date1, i), read(date2, i));
+            if (read(round_off, i)) {
                 months_between = round_months_between(months_between);
             }
             res.insert_value(months_between);
