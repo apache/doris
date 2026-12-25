@@ -101,6 +101,8 @@ protected:
     ResultBlockBuffer(RuntimeState* state)
             : ResultBlockBuffer<ResultCtxType>(TUniqueId(), state, 0) {}
     void _update_dependency();
+    // Called with _lock held and no RPC waiting for a result.
+    void _enqueue_batch(RuntimeState* state, std::shared_ptr<InBlockType>& result);
 
     using ResultQueue = std::list<std::shared_ptr<InBlockType>>;
 

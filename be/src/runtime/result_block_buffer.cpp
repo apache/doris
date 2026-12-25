@@ -253,58 +253,7 @@ Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
     auto& result = owned ? owned : input;
 
     if (_waiting_rpc.empty()) {
-        auto sz = 0;
-        auto num_rows = 0;
-        size_t batch_size = 0;
-        if constexpr (std::is_same_v<InBlockType, Block>) {
-            num_rows = cast_set<int>(result->rows());
-            batch_size = result->bytes();
-        } else if constexpr (std::is_same_v<InBlockType, TFetchDataResult>) {
-            num_rows = cast_set<int>(result->result_batch.rows.size());
-            for (const auto& row : result->result_batch.rows) {
-                batch_size += row.size();
-            }
-        }
-        if (!_result_batch_queue.empty()) {
-            if constexpr (std::is_same_v<InBlockType, Block>) {
-                sz = cast_set<int>(_result_batch_queue.back()->rows());
-            } else if constexpr (std::is_same_v<InBlockType, TFetchDataResult>) {
-                sz = cast_set<int>(_result_batch_queue.back()->result_batch.rows.size());
-            }
-            if (sz + num_rows < _buffer_limit &&
-                (batch_size + _last_batch_bytes) <= config::thrift_max_message_size) {
-                if constexpr (std::is_same_v<InBlockType, Block>) {
-                    auto last_block = _result_batch_queue.back();
-                    auto mutable_columns_guard = last_block->mutate_columns_scoped();
-                    auto& mutable_columns = mutable_columns_guard.mutable_columns();
-                    for (size_t i = 0; i < last_block->columns(); i++) {
-                        mutable_columns[i]->insert_range_from(*result->get_by_position(i).column, 0,
-                                                              num_rows);
-                    }
-                } else {
-                    std::vector<std::string>& back_rows =
-                            _result_batch_queue.back()->result_batch.rows;
-                    std::vector<std::string>& result_rows = result->result_batch.rows;
-                    back_rows.insert(back_rows.end(), std::make_move_iterator(result_rows.begin()),
-                                     std::make_move_iterator(result_rows.end()));
-                }
-                _last_batch_bytes += batch_size;
-            } else {
-                _instance_rows_in_queue.emplace_back();
-                _result_batch_queue.push_back(std::move(result));
-                _last_batch_bytes = batch_size;
-                _arrow_data_arrival
-                        .notify_one(); // Only valid for get_arrow_batch(std::shared_ptr<Block>,)
-            }
-        } else {
-            _instance_rows_in_queue.emplace_back();
-            _result_batch_queue.push_back(std::move(result));
-            _last_batch_bytes = batch_size;
-            _arrow_data_arrival
-                    .notify_one(); // Only valid for get_arrow_batch(std::shared_ptr<Block>,)
-        }
-        _instance_rows[state->fragment_instance_id()] += num_rows;
-        _instance_rows_in_queue.back()[state->fragment_instance_id()] += num_rows;
+        _enqueue_batch(state, result);
     } else {
         auto ctx = _waiting_rpc.front();
         _waiting_rpc.pop_front();
@@ -314,6 +263,61 @@ Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
 
     _update_dependency();
     return Status::OK();
+}
+
+template <typename ResultCtxType>
+void ResultBlockBuffer<ResultCtxType>::_enqueue_batch(RuntimeState* state,
+                                                      std::shared_ptr<InBlockType>& result) {
+    auto sz = 0;
+    auto num_rows = 0;
+    size_t batch_size = 0;
+    if constexpr (std::is_same_v<InBlockType, Block>) {
+        num_rows = cast_set<int>(result->rows());
+        batch_size = result->bytes();
+    } else if constexpr (std::is_same_v<InBlockType, TFetchDataResult>) {
+        num_rows = cast_set<int>(result->result_batch.rows.size());
+        for (const auto& row : result->result_batch.rows) {
+            batch_size += row.size();
+        }
+    }
+    if (!_result_batch_queue.empty()) {
+        if constexpr (std::is_same_v<InBlockType, Block>) {
+            sz = cast_set<int>(_result_batch_queue.back()->rows());
+        } else if constexpr (std::is_same_v<InBlockType, TFetchDataResult>) {
+            sz = cast_set<int>(_result_batch_queue.back()->result_batch.rows.size());
+        }
+        if (sz + num_rows < _buffer_limit &&
+            (batch_size + _last_batch_bytes) <= config::thrift_max_message_size) {
+            if constexpr (std::is_same_v<InBlockType, Block>) {
+                auto last_block = _result_batch_queue.back();
+                auto mutable_columns_guard = last_block->mutate_columns_scoped();
+                auto& mutable_columns = mutable_columns_guard.mutable_columns();
+                for (size_t i = 0; i < last_block->columns(); i++) {
+                    mutable_columns[i]->insert_range_from(*result->get_by_position(i).column, 0,
+                                                          num_rows);
+                }
+            } else {
+                std::vector<std::string>& back_rows = _result_batch_queue.back()->result_batch.rows;
+                std::vector<std::string>& result_rows = result->result_batch.rows;
+                back_rows.insert(back_rows.end(), std::make_move_iterator(result_rows.begin()),
+                                 std::make_move_iterator(result_rows.end()));
+            }
+            _last_batch_bytes += batch_size;
+        } else {
+            _instance_rows_in_queue.emplace_back();
+            _result_batch_queue.push_back(std::move(result));
+            _last_batch_bytes = batch_size;
+            _arrow_data_arrival
+                    .notify_one(); // Only valid for get_arrow_batch(std::shared_ptr<Block>,)
+        }
+    } else {
+        _instance_rows_in_queue.emplace_back();
+        _result_batch_queue.push_back(std::move(result));
+        _last_batch_bytes = batch_size;
+        _arrow_data_arrival.notify_one(); // Only valid for get_arrow_batch(std::shared_ptr<Block>,)
+    }
+    _instance_rows[state->fragment_instance_id()] += num_rows;
+    _instance_rows_in_queue.back()[state->fragment_instance_id()] += num_rows;
 }
 
 template class ResultBlockBuffer<GetArrowResultBatchCtx>;

@@ -392,46 +392,56 @@ public:
     }
 };
 
+static void drain_quantile_after_query(ArrowFlightResultBlockBuffer& buffer,
+                                       MockRuntimeState& state,
+                                       const std::shared_ptr<GetArrowResultBatchCtx>& ctx,
+                                       const std::weak_ptr<ResourceContext>& resource) {
+    ASSERT_EQ(1, buffer._result_batch_queue.size());
+    state._query_ctx = nullptr;
+    state._query_ctx_uptr.reset();
+    EXPECT_FALSE(resource.expired());
+    ASSERT_TRUE(buffer.get_batch(ctx).ok());
+}
+
+static void check_quantile_flight_fetch(bool waiter_first) {
+    MockRuntimeState state;
+    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16);
+    ASSERT_EQ(state.get_query_ctx()->query_mem_tracker(), buffer.mem_tracker());
+    std::weak_ptr<ResourceContext> resource = state.get_query_ctx()->resource_ctx();
+    PFetchArrowDataResult result;
+    int calls = 0;
+    MockClosure done([&] { ++calls; });
+    auto ctx = GetArrowResultBatchCtx::create_shared(&result, &done);
+    auto input = Block::create_shared();
+    auto column = ColumnQuantileState::create();
+    QuantileState value;
+    for (int i = 0; i < 4096; ++i) {
+        value.add_value(i);
+    }
+    std::weak_ptr<void> source = value._tdigest_ptr;
+    column->insert_value(std::move(value));
+    input->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+    if (waiter_first) {
+        ASSERT_TRUE(buffer.get_batch(ctx).ok());
+    }
+    ASSERT_TRUE(buffer.add_batch(&state, input).ok());
+    input.reset();
+    EXPECT_TRUE(source.expired());
+    if (!waiter_first) {
+        drain_quantile_after_query(buffer, state, ctx, resource);
+    }
+    EXPECT_EQ(1, calls);
+    EXPECT_TRUE(result.has_block());
+    EXPECT_TRUE(buffer._result_batch_queue.empty());
+    buffer.cancel(Status::Cancelled("end"));
+    EXPECT_TRUE(buffer.mem_tracker()->_address_sanitizers.empty());
+    EXPECT_TRUE(buffer.mem_tracker()->_error_address_sanitizers.empty());
+}
+
 TEST_F(ArrowResultBlockBufferTest, QueuedDigestIsIndependentOfProducer) {
     ScopedInitThreadContext context;
-    for (bool waiter_first : {false, true}) {
-        MockRuntimeState state;
-        ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16);
-        ASSERT_EQ(state.get_query_ctx()->query_mem_tracker(), buffer.mem_tracker());
-        std::weak_ptr<ResourceContext> resource = state.get_query_ctx()->resource_ctx();
-        PFetchArrowDataResult result;
-        int calls = 0;
-        MockClosure done([&] { ++calls; });
-        auto ctx = GetArrowResultBatchCtx::create_shared(&result, &done);
-        auto input = Block::create_shared();
-        auto column = ColumnQuantileState::create();
-        QuantileState value;
-        for (int i = 0; i < 4096; ++i) {
-            value.add_value(i);
-        }
-        std::weak_ptr<void> source = value._tdigest_ptr;
-        column->insert_value(std::move(value));
-        input->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
-        if (waiter_first) {
-            ASSERT_TRUE(buffer.get_batch(ctx).ok());
-        }
-        ASSERT_TRUE(buffer.add_batch(&state, input).ok());
-        input.reset();
-        EXPECT_TRUE(source.expired());
-        if (!waiter_first) {
-            ASSERT_EQ(1, buffer._result_batch_queue.size());
-            state._query_ctx = nullptr;
-            state._query_ctx_uptr.reset();
-            EXPECT_FALSE(resource.expired());
-            ASSERT_TRUE(buffer.get_batch(ctx).ok());
-        }
-        EXPECT_EQ(1, calls);
-        EXPECT_TRUE(result.has_block());
-        EXPECT_TRUE(buffer._result_batch_queue.empty());
-        buffer.cancel(Status::Cancelled("end"));
-        EXPECT_TRUE(buffer.mem_tracker()->_address_sanitizers.empty());
-        EXPECT_TRUE(buffer.mem_tracker()->_error_address_sanitizers.empty());
-    }
+    check_quantile_flight_fetch(false);
+    check_quantile_flight_fetch(true);
 }
 
 TEST_F(ArrowResultBlockBufferTest, SerializeFailureCompletesFetchWaiter) {

@@ -125,6 +125,39 @@ DORIS_TEST_SUITE_CONFIG(QuantileMemTableTest) {
     config::enable_address_sanitizers_with_stack_trace = true;
 }
 
+static void verify_quantile_destinations(const QuantileState& source,
+                                         std::unique_ptr<MemTable> first,
+                                         std::unique_ptr<MemTable> second,
+                                         const std::shared_ptr<MemTrackerLimiter>& load) {
+    const auto cell = [](MemTable& table, size_t row) -> const QuantileState& {
+        return assert_cast<const ColumnQuantileState&>(
+                       *table._input_mutable_block.get_column_by_position(1))
+                .get_element(row);
+    };
+    EXPECT_NE(source._tdigest_ptr, cell(*first, 0)._tdigest_ptr);
+    EXPECT_EQ(cell(*first, 0)._tdigest_ptr, cell(*first, 1)._tdigest_ptr);
+    EXPECT_NE(cell(*first, 0)._tdigest_ptr, cell(*second, 0)._tdigest_ptr);
+    auto tracker = first->mem_tracker();
+    EXPECT_GE(tracker->consumption(), 4096 * sizeof(Centroid));
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(load->write_tracker());
+        SCOPED_CONSUME_MEM_TRACKER(tracker);
+        EXPECT_GT(cell(*first, 0).get_serialized_size(), 0);
+    }
+    std::thread destroyer([table = std::move(first)]() mutable { table.reset(); });
+    destroyer.join();
+    EXPECT_EQ(0, tracker->consumption());
+    // Compressing either input before this union changes the median to 4094.5.
+    QuantileState merged = cell(*second, 0);
+    QuantileState singleton;
+    singleton.add_value(4095);
+    merged.merge(singleton);
+    EXPECT_DOUBLE_EQ(4095, merged.get_value_by_percentile(0.5));
+    second.reset();
+    EXPECT_TRUE(load->write_tracker()->_address_sanitizers.empty());
+    EXPECT_TRUE(load->write_tracker()->_error_address_sanitizers.empty());
+}
+
 TEST(QuantileMemTableTest, SharesOnlyWithinOneDestinationBatch) {
     ScopedInitThreadContext context;
     auto resource = ResourceContext::create_shared();
@@ -135,7 +168,10 @@ TEST(QuantileMemTableTest, SharesOnlyWithinOneDestinationBatch) {
     TabletSchemaPB pb;
     pb.set_keys_type(DUP_KEYS);
     testutil::add_column_pb(&pb, 0, "k", "INT", true, false);
-    testutil::add_column_pb(&pb, 1, "q", "QUANTILE_STATE", false, false)->set_aggregation("NONE");
+    TabletColumn value(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                       FieldType::OLAP_FIELD_TYPE_QUANTILE_STATE, false, 1, 16);
+    value.set_name("q");
+    value.to_schema_pb(pb.add_column());
     auto schema = std::make_shared<TabletSchema>();
     schema->init_from_pb(pb);
     ObjectPool pool;
@@ -171,33 +207,7 @@ TEST(QuantileMemTableTest, SharesOnlyWithinOneDestinationBatch) {
     auto second = make_table(2);
     ASSERT_TRUE(first->insert(&input, rows).ok());
     ASSERT_TRUE(second->insert(&input, rows).ok());
-    const auto cell = [](MemTable& table, size_t row) -> const QuantileState& {
-        return assert_cast<const ColumnQuantileState&>(
-                       *table._input_mutable_block.get_column_by_position(1))
-                .get_element(row);
-    };
-    EXPECT_NE(source._tdigest_ptr, cell(*first, 0)._tdigest_ptr);
-    EXPECT_EQ(cell(*first, 0)._tdigest_ptr, cell(*first, 1)._tdigest_ptr);
-    EXPECT_NE(cell(*first, 0)._tdigest_ptr, cell(*second, 0)._tdigest_ptr);
-    auto tracker = first->mem_tracker();
-    EXPECT_GE(tracker->consumption(), 4096 * sizeof(Centroid));
-    {
-        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(load->write_tracker());
-        SCOPED_CONSUME_MEM_TRACKER(tracker);
-        EXPECT_GT(cell(*first, 0).get_serialized_size(), 0);
-    }
-    std::thread destroyer([table = std::move(first)]() mutable { table.reset(); });
-    destroyer.join();
-    EXPECT_EQ(0, tracker->consumption());
-    // Compressing either input before this union changes the median to 4094.5.
-    QuantileState merged = cell(*second, 0);
-    QuantileState singleton;
-    singleton.add_value(4095);
-    merged.merge(singleton);
-    EXPECT_DOUBLE_EQ(4095, merged.get_value_by_percentile(0.5));
-    second.reset();
-    EXPECT_TRUE(load->write_tracker()->_address_sanitizers.empty());
-    EXPECT_TRUE(load->write_tracker()->_error_address_sanitizers.empty());
+    verify_quantile_destinations(source, std::move(first), std::move(second), load);
 }
 
 TEST_P(MemTableMemoryTrackingTest, BatchedAllocationDiagnostics) {

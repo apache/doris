@@ -102,7 +102,6 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
                       << ", load_id=" << load_id.to_string() << ", waited_ms=" << waited_ms;
         }
     });
-    const bool has_digest = QuantileState::has_digest(*block);
     std::shared_ptr<SerializedLoadBlock> encoded;
     std::unique_lock l(mutex);
     auto check_open = [&]() -> Status {
@@ -113,27 +112,28 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
         return runtime_state->is_cancelled() ? runtime_state->cancel_reason() : Status::OK();
     };
     RETURN_IF_ERROR(check_open());
-    if (has_digest) {
+    l.unlock();
+    Status encode_status;
+    if (QuantileState::has_digest(*block)) {
         // An async producer may exit before the internal load reads its block.
         // Reuse the WAL representation, so no native holder crosses tasks.
         // Encoding can wait for memory. Let the consumer drain earlier blocks.
         if (!_queue_tracker || !_v_wal_writer) {
             return Status::InternalError("Group commit queue is not initialized");
         }
-        l.unlock();
         encoded = std::make_shared<SerializedLoadBlock>(_queue_tracker);
-        auto st = _v_wal_writer->serialize_block(*block, &encoded->data);
+        encode_status = _v_wal_writer->serialize_block(*block, &encoded->data);
         encoded->bytes = encoded->data.SpaceUsedLong();
         _queue_tracker->consume(encoded->bytes);
-        l.lock();
-        RETURN_IF_ERROR(check_open());
-        if (!st.ok()) {
-            WakeupDeps wakeups;
-            _cancel_without_lock(st, wakeups);
-            l.unlock();
-            _notify_wal_waiters(wakeups);
-            return st;
-        }
+    }
+    l.lock();
+    RETURN_IF_ERROR(check_open());
+    if (!encode_status.ok()) {
+        WakeupDeps wakeups;
+        _cancel_without_lock(encode_status, wakeups);
+        l.unlock();
+        _notify_wal_waiters(wakeups);
+        return encode_status;
     }
     LOG(INFO) << "query_id: " << print_id(runtime_state->query_id())
               << ", add block rows=" << block->rows() << ", use group_commit label=" << label;

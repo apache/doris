@@ -689,7 +689,7 @@ private:
 
     // append all unprocessed centroids into current unprocessed vector
     void _merge_unprocessed(const std::vector<const TDigest*>& tdigests) {
-        if (tdigests.size() == 0) {
+        if (tdigests.empty()) {
             return;
         }
 
@@ -705,7 +705,7 @@ private:
 
     // merge all processed centroids together into a single sorted vector
     void _merge_processed(const std::vector<const TDigest*>& tdigests) {
-        if (tdigests.size() == 0) {
+        if (tdigests.empty()) {
             return;
         }
 
