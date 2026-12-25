@@ -23,6 +23,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export PATH="$tmp:$PATH" EVENTS="$tmp/events"
 echo 'prepare_hive_aux_lib() { echo aux >>"$EVENTS"; }' >"$tmp/hive-common-lib.sh"
+echo 'configure_hive_gcs() { echo gcs >>"$EVENTS"; }' >>"$tmp/hive-common-lib.sh"
 sed -e "s|/mnt/scripts/|$tmp/|g" -e "s|/opt/hive/bin/hive|$tmp/hive|g" \
     "$hive/scripts/start-hive-server.sh" >"$tmp/start.sh"
 cat >"$tmp/timeout" <<'STUB'
@@ -34,7 +35,7 @@ printf '#!/bin/sh\necho "$*" >>"$EVENTS"\n' >"$tmp/hive"
 chmod +x "$tmp/timeout" "$tmp/hive"
 export HIVE_BOOTSTRAP_GROUPS=common,hive2_only
 bash "$tmp/start.sh"
-diff -u <(printf '%s\n' aux '90s hdfs dfsadmin -safemode wait' '--service hiveserver2') "$EVENTS"
+diff -u <(printf '%s\n' aux '90s hdfs dfsadmin -safemode wait' gcs '--service hiveserver2') "$EVENTS"
 : >"$EVENTS"
 status=0
 WAIT_RESULT=124 bash "$tmp/start.sh" || status=$?

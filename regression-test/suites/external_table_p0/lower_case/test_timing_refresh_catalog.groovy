@@ -24,9 +24,7 @@ suite("test_timing_refresh_catalog", "p0,external,doris,external_docker,external
     String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = "test_timing_refresh_catalog_user"
     String jdbcPassword = "C123_567p"
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+    String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
 
     def wait_table_sync = { String db ->
         Awaitility.await().atMost(10, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until{

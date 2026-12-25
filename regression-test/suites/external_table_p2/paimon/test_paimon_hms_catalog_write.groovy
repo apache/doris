@@ -25,32 +25,29 @@ suite("test_paimon_hms_catalog_write", "p2,external,paimon,new_catalog_property"
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     String hmsPort = context.config.otherConfigs.get("hive3HmsPort")
     String hdfsPort = context.config.otherConfigs.get("hive3HdfsPort")
-    String catalogName = "test_paimon_hms_catalog_write"
-    String mixedCatalog = "test_hive_catalog_paimon_write_reader"
-    String dbName = "hdfs_db"
+    String runId = UUID.randomUUID().toString().replace("-", "")
+    String catalogName = "ph_hdfs_write_${runId}"
+    String mixedCatalog = "mh_hdfs_write_${runId}"
+    String dbName = "paimon_hms_write_${runId}"
     String appendTable = "test_paimon_hms_write_append"
     String primaryKeyTable = "test_paimon_hms_write_pk"
 
-    sql """DROP CATALOG IF EXISTS `${catalogName}`"""
-    sql """
-        CREATE CATALOG `${catalogName}` PROPERTIES (
-            'type' = 'paimon',
-            'paimon.catalog.type' = 'hms',
-            'hive.metastore.uris' = 'thrift://${externalEnvIp}:${hmsPort}',
-            'warehouse' = 'hdfs://${externalEnvIp}:${hdfsPort}/user/hive/warehouse',
-            'fs.defaultFS' = 'hdfs://${externalEnvIp}:${hdfsPort}'
-        )
-    """
-    sql "DROP CATALOG IF EXISTS ${mixedCatalog}"
-    sql """CREATE CATALOG ${mixedCatalog} PROPERTIES (
-        'type'='hms', 'hive.metastore.uris'='thrift://${externalEnvIp}:${hmsPort}',
-        'fs.defaultFS'='hdfs://${externalEnvIp}:${hdfsPort}')"""
-    sql """SWITCH `${catalogName}`"""
-    sql """USE `${dbName}`"""
-
-    try {
-        sql """DROP TABLE IF EXISTS `${appendTable}`"""
-        sql """DROP TABLE IF EXISTS `${primaryKeyTable}`"""
+    withPaimonFixtures { onCleanup ->
+        sql """
+            CREATE CATALOG `${catalogName}` PROPERTIES (
+                'type' = 'paimon',
+                'paimon.catalog.type' = 'hms',
+                'hive.metastore.uris' = 'thrift://${externalEnvIp}:${hmsPort}',
+                'warehouse' = 'hdfs://${externalEnvIp}:${hdfsPort}/user/hive/warehouse/ci/paimon-hms/${runId}',
+                'fs.defaultFS' = 'hdfs://${externalEnvIp}:${hdfsPort}'
+            )
+        """
+        onCleanup "DROP CATALOG ${catalogName}"
+        sql """SWITCH `${catalogName}`"""
+        onCleanup "SWITCH internal"
+        sql """CREATE DATABASE `${dbName}`"""
+        onCleanup "DROP DATABASE IF EXISTS ${catalogName}.${dbName}"
+        sql """USE `${dbName}`"""
 
         sql """
             CREATE TABLE `${appendTable}` (
@@ -61,6 +58,7 @@ suite("test_paimon_hms_catalog_write", "p2,external,paimon,new_catalog_property"
             ) ENGINE=paimon
             PARTITION BY (region) ()
         """
+        onCleanup "DROP TABLE IF EXISTS ${catalogName}.${dbName}.${appendTable}"
         sql """
             INSERT INTO `${appendTable}` VALUES
                 (1, 'alice', 95.5, 'east'),
@@ -98,6 +96,7 @@ suite("test_paimon_hms_catalog_write", "p2,external,paimon,new_catalog_property"
                 'bucket-key' = 'user_id'
             )
         """
+        onCleanup "DROP TABLE IF EXISTS ${catalogName}.${dbName}.${primaryKeyTable}"
         sql """
             INSERT INTO `${primaryKeyTable}` VALUES
                 (1, 100, 'click', 1.0),
@@ -110,15 +109,14 @@ suite("test_paimon_hms_catalog_write", "p2,external,paimon,new_catalog_property"
             FROM `${primaryKeyTable}`
             ORDER BY user_id, event_time
         """
+        sql """CREATE CATALOG ${mixedCatalog} PROPERTIES (
+            'type'='hms', 'hive.metastore.uris'='thrift://${externalEnvIp}:${hmsPort}',
+            'fs.defaultFS'='hdfs://${externalEnvIp}:${hdfsPort}')"""
+        onCleanup "DROP CATALOG ${mixedCatalog}"
         [appendTable, primaryKeyTable].each { name ->
             def orderBy = name == appendTable ? "id" : "user_id, event_time"
             assertEquals(sql("SELECT * FROM ${catalogName}.${dbName}.${name} ORDER BY ${orderBy}"),
                     sql("SELECT * FROM ${mixedCatalog}.${dbName}.${name} ORDER BY ${orderBy}"))
         }
-    } finally {
-        sql """DROP TABLE IF EXISTS `${appendTable}`"""
-        sql """DROP TABLE IF EXISTS `${primaryKeyTable}`"""
-        sql "DROP CATALOG IF EXISTS ${mixedCatalog}"
-        sql """DROP CATALOG IF EXISTS `${catalogName}`"""
     }
 }

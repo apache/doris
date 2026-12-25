@@ -20,9 +20,7 @@ suite("test_upgrade_lower_case_catalog_prepare", "p0,external,doris,external_doc
     String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = "test_upgrade_lower_case_catalog_user"
     String jdbcPassword = "C123_567p"
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+    String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
 
     def wait_table_sync = { String db ->
         // Poll on the suite thread to reuse its thread-local JDBC connection.

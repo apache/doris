@@ -32,7 +32,7 @@ cp -R "$src"/scripts/{bootstrap,auxlib} "$scripts/"
 
 # An HTTP failure writes a body just like a failed download. No caller may publish it.
 export HIVE_FIXTURE_URL_PREFIX="file://$tmp/objects" PATH="$tmp/bin:$PATH"
-unset JUICEFS_THIRDPARTY_REPOSITORY_URL REPOSITORY_URL
+unset HIVE_FIXTURE_ARTIFACT_DIR JUICEFS_THIRDPARTY_REPOSITORY_URL REPOSITORY_URL
 export HIVE_BOOTSTRAP_GROUPS=common,hive2_only LOAD_PARALLEL=2
 export REQUESTS="$tmp/requests"
 cat >"$tmp/bin/curl" <<'EOF'
@@ -83,11 +83,11 @@ dir=$(cat "$tmp/dir1")
     echo juicefs-hadoop-1.3.1.jar
     echo json-serde-1.3.9-SNAPSHOT-jar-with-dependencies.jar
 } | sort >"$tmp/expected-jars"
-[[ $(wc -l <"$tmp/expected-jars") -eq 17 ]]
+[[ $(wc -l <"$tmp/expected-jars") -eq 16 ]]
 diff -u "$tmp/expected-jars" <(cd "$dir" && printf '%s\n' *.jar | sort)
 [[ -z $(find "$scripts/auxlib" -name '*.jar') ]]
 [[ -z $(find "$hive/cache" -name '.auxlib.*') ]]
-if command -v flock >/dev/null; then [[ $(wc -l <"$REQUESTS") -eq 16 ]]; fi
+if command -v flock >/dev/null; then [[ $(wc -l <"$REQUESTS") -eq 15 ]]; fi
 echo "PASS: bad digest, HTTP 404 and concurrent auxlib preparation"
 
 while read -r path _; do

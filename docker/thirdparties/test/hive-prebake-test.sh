@@ -25,9 +25,9 @@ trap 'rm -rf "$tmp"' EXIT
 export PYTHONDONTWRITEBYTECODE=1
 unset THIRD_PARTY_PREBAKE_USER THIRD_PARTY_PREBAKE_PASSWORD DOCKER_CONTEXT DOCKER_DEFAULT_PLATFORM
 unset ICEBERG_PREBAKE_IMAGE_REPO HIVE2_PREBAKE_IMAGE_REPO HIVE3_PREBAKE_IMAGE_REPO
-unset HIVE_HOST_ALIAS HIVE_BOOTSTRAP_GROUPS FS_PORT enablePaimonHms ICEBERG_POSTGRES_IMAGE
-[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive2) == 0876ec728f26ffe1623fab94c14a80159c09444bf2c4fb8812b58510666e168a ]]
-[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive3) == f8d5a1ec5ab74fae23b7c945c6803973e18fd738274e3ea16f81ff507b679ebe ]]
+unset HIVE_HOST_ALIAS HIVE_BOOTSTRAP_GROUPS FS_PORT ICEBERG_POSTGRES_IMAGE
+[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive2) == 071ea2ba85ec8d5091cd588e0dffab8e27345114bec2fbc74fe3c37065e86b7e ]]
+[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive3) == 34901690c45ba87c26b1a04141a55c534c83fb06df2aa80758d189bc70105167 ]]
 export HIVE_HOST_ALIAS=localhost IP_HOST=127.0.0.1 CONTAINER_UID=ci-
 export HIVE_SHARED_ID=isolated MINIO_API_PORT=9001 JFS_CLUSTER_META=redis://localhost:6379/0
 export THIRD_PARTY_PREBAKE_REGISTRY=registry.invalid THIRD_PARTY_PREBAKE_ENABLED=1

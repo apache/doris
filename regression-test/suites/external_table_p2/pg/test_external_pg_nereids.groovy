@@ -29,9 +29,7 @@ suite("test_external_pg_nereids", "p2,external,pg,external_remote,external_remot
         String extPgPort = context.config.otherConfigs.get("extPgPort")
         String extPgUser = context.config.otherConfigs.get("extPgUser")
         String extPgPassword = context.config.otherConfigs.get("extPgPassword")
-        String s3_endpoint = getS3Endpoint()
-        String bucket = getS3BucketName()
-        String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/postgresql-42.5.0.jar"
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/postgresql-42.5.0.jar"
         String jdbcResourcePg14 = "jdbc_resource_pg_14_n"
         String jdbcPg14Database1 = "jdbc_pg_14_database1_n"
         String pgTableNameLineOrder = "jdbc_pg_14_table1_n"
