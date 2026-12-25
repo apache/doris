@@ -334,7 +334,7 @@ public final class PaimonIncrementalScanParams {
      * {@code $partitions}, the one table that both re-plans on the BE and accepts {@code @incr}.
      * Paimon selects the incremental scanner from {@code incremental-between*} and never reads
      * {@code scan.snapshot-id} in that mode, so the snapshot pin
-     * ({@code PaimonScanPlanProvider#pinCatalogSnapshot}) cannot bound this scan - and
+     * ({@code PaimonScanTableResolver#pinCatalogSnapshot}) cannot bound this scan - and
      * {@link PaimonScanParams#isolateIncrementalRead} clears it anyway, so one relation's read state
      * cannot leak into another's.
      *

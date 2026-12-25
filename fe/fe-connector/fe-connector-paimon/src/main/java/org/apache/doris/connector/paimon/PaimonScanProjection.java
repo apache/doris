@@ -41,7 +41,8 @@ final class PaimonScanProjection {
     final Set<String> projectedNames;
     final Set<Integer> readFieldIds;
     final boolean hasBlob;
-    final boolean hasVariant;
+    final Set<Integer> variantFieldIds;
+    final boolean readsTimestamp;
     final boolean needsNanosecondReader;
 
     PaimonScanProjection(RowType rowType, List<ConnectorColumnHandle> columns,
@@ -62,11 +63,18 @@ final class PaimonScanProjection {
         hasBlob = rowType.getFields().stream().anyMatch(field ->
                 projectedNames.contains(field.name().toLowerCase(Locale.ROOT))
                         && PaimonBlobScanPlanner.containsBlob(field.type()));
-        hasVariant = Arrays.stream(projected).anyMatch(index -> containsVariant(rowType.getTypeAt(index)));
+        variantFieldIds = Arrays.stream(projected).mapToObj(rowType.getFields()::get)
+                .filter(field -> containsVariant(field.type())).map(DataField::id).collect(Collectors.toSet());
         readFieldIds = scanReadFieldIds(rowType, columns, filter);
+        readsTimestamp = readsTimestamp(rowType, readFieldIds);
         // Native timestamp conversion can narrow nested or filter-only fields to microseconds.
         needsNanosecondReader = rowType.getFields().stream()
                 .anyMatch(field -> readFieldIds.contains(field.id()) && containsNanosecondTimestamp(field.type()));
+    }
+
+    static boolean readsTimestamp(RowType rowType, Set<Integer> readFieldIds) {
+        return rowType.getFields().stream().anyMatch(field -> readFieldIds.contains(field.id())
+                && PaimonScanTableResolver.containsTimestampType(field.type()));
     }
 
     static boolean containsNanosecondTimestamp(DataType type) {

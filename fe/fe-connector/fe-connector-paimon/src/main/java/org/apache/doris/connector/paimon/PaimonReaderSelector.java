@@ -17,13 +17,14 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.spi.DorisConnectorException;
+
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.RawFile;
 
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 
 /**
  * Selects a reader for each ordinary Paimon split.
@@ -41,19 +42,19 @@ final class PaimonReaderSelector {
     private final PaimonRustReadChecks rust;
     private final boolean forceJniScanner;
     private final boolean testRustReader;
-    private final Set<Long> variantSchemas;
+    private final boolean requireMetadata;
     private final boolean audit;
 
     PaimonReaderSelector(PaimonScanProjection projection, PaimonNativeReadChecks nativeChecks,
             PaimonRustReadChecks rust, boolean forceJniScanner, boolean audit, boolean testRustReader,
-            Set<Long> variantSchemas) {
+            boolean requireMetadata) {
         this.projection = projection;
         this.nativeChecks = nativeChecks;
         this.rust = rust;
         this.forceJniScanner = forceJniScanner;
         this.audit = audit;
         this.testRustReader = testRustReader;
-        this.variantSchemas = variantSchemas;
+        this.requireMetadata = requireMetadata;
     }
 
     Reader select(DataSplit split, Optional<List<RawFile>> files) {
@@ -83,21 +84,29 @@ final class PaimonReaderSelector {
     }
 
     private boolean canUseNativeReader(DataSplit split, Optional<List<RawFile>> files) {
-        return nativeChecks.canReadRawFiles(files, variantSchemas)
-                && nativeChecks.supportsAvroSplit(split, files.get())
-                && !nativeChecks.requiresSdkCast(split, files.get(), projection.readFieldIds);
-    }
-
-    // For metadata projections, JNI can preserve positions only on the SDK cast fallback path.
-    boolean supportsJniMetadata(DataSplit split, Optional<List<RawFile>> files) {
-        return (projection.needsNanosecondReader || (nativeChecks.canReadRawFiles(files, variantSchemas)
-                && nativeChecks.supportsAvroSplit(split, files.get())))
-                && nativeChecks.supportsJniPhysicalMetadata(split);
+        boolean raw = nativeChecks.canReadRawFiles(files) && nativeChecks.supportsAvroSplit(split, files.get());
+        if (raw && !nativeChecks.requiresSdkCast(split, files.get())) {
+            return true;
+        }
+        // Only SDK cast fallback can preserve physical positions through the JNI reader.
+        if (requireMetadata) {
+            validateMetadataColumnReader(true, (raw || projection.needsNanosecondReader)
+                    && nativeChecks.supportsJniPhysicalMetadata(split));
+        }
+        return false;
     }
 
     private boolean canUseRustReader(DataSplit planned, DataSplit split) {
         // A null checker means the scan is ineligible. Streaming audit logs need JNI to reconstruct row kinds.
         return rust != null && (audit ? rust.canReadAudit(split) : rust.canRead(planned, split));
+    }
+
+    static void validateMetadataColumnReader(boolean requiresMetadataColumns, boolean supportsMetadata) {
+        if (requiresMetadataColumns && !supportsMetadata) {
+            throw new DorisConnectorException(
+                    "Paimon metadata columns are only supported by FileScannerV2 native Parquet/ORC/Avro "
+                            + "reader; actual reader is JNI");
+        }
     }
 
     // Native file ranges cannot represent the row selections in an IndexedSplit.

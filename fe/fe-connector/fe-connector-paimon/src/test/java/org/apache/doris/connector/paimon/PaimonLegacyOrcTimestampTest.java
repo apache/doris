@@ -117,7 +117,7 @@ class PaimonLegacyOrcTimestampTest {
             files.add(new RawFile(path, 0L, 100L, 1L, path.substring(path.lastIndexOf('.') + 1),
                     table.schema().id(), 0L));
         }
-        return PaimonNativeReadChecks.requiresLegacyOrcTimestampReader(
+        return PaimonNativeReadChecks.requiresOrcTimestampReader(
                 table, Optional.of(files), readFieldIds, new HashMap<>());
     }
 }

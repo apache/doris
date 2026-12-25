@@ -456,8 +456,7 @@ public class PaimonRustReadChecksTest extends PaimonReaderTestBase {
         Assertions.assertFalse(reader.canRead(split(false, false, files[0],
                 keyedFile("bytes.parquet", 0, 0L, 1, 1024 * 1024))));
         PaimonTableHandle handle = new PaimonTableHandle("db", "nested-sequence", List.of(), List.of());
-        PaimonReaderSelector forced = PaimonReaderSelectorTest.readers(session(true, true, true), handle,
-                table, List.of(small));
+        PaimonReaderSelector forced = PaimonReaderSelectorTest.readers(session(true, true, true), handle, table);
         Assertions.assertEquals(PaimonReaderSelector.Reader.JNI, forced.select(small, small.convertToRawFiles()));
 
         // A cast admitted by the expanded path still needs compatible sequence ordering.

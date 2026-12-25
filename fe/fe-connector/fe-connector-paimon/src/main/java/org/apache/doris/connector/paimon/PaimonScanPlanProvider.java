@@ -123,7 +123,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             Table table) {
         PaimonTableHandle handle = (PaimonTableHandle) request.getTableHandle();
         boolean metadata = PaimonScanUtils.requiresMetadataColumns(request.getColumns());
-        PaimonNormalScanPlanner.validateMetadataColumnReader(metadata,
+        PaimonReaderSelector.validateMetadataColumnReader(metadata,
                 !handle.requiresPaimonSdkReader() && !PaimonScanUtils.isForceJniScannerEnabled(session));
         if (PaimonScanParams.isPinnedEmptyScan(handle.getScanOptions())) {
             return Collections.emptyList();

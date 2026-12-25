@@ -18,14 +18,12 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
-import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
-import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
@@ -44,12 +42,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
@@ -63,13 +59,13 @@ final class PaimonNativeReadChecks {
     private final Supplier<Table> schemaTable;
     private final PaimonTableHandle historyHandle;
     private final boolean fallback;
-    private final boolean hasTimestamp;
     private final Map<FileStoreTable, PaimonScanTableResolver.NativeCastChecks> branchChecks = new IdentityHashMap<>();
     private final Map<FileStoreTable, Map<Long, Boolean>> nativeCastSchemas = new IdentityHashMap<>();
     private final PaimonScanProjection projection;
     private final boolean requiresPaimonSdkReader;
     final boolean nativeBlob;
     final List<Integer> blobDescriptorIds;
+    private final Map<Long, Boolean> orcVariantSchemas = new HashMap<>();
 
     PaimonNativeReadChecks(PaimonScanTableResolver tables, Table table, PaimonTableHandle handle,
             PaimonScanProjection projection, boolean forceJniScanner) {
@@ -82,17 +78,21 @@ final class PaimonNativeReadChecks {
         this.tables = tables;
         this.table = table;
         this.schemaTable = com.google.common.base.Suppliers.memoize(() -> tables.resolveSchemaDictTable(table, handle));
-        hasTimestamp = PaimonScanTableResolver.containsTimestampType(table.rowType());
         historyHandle = handle.isSystemTable() || fallback ? null : handle;
     }
 
-    boolean canReadRawFiles(Optional<List<RawFile>> files, Set<Long> variantSchemas) {
+    boolean canReadRawFiles(Optional<List<RawFile>> files) {
         // System-table row kinds and nanosecond precision require a logical reader.
         if (requiresPaimonSdkReader || projection.needsNanosecondReader) {
             return false;
         }
-        // ORC cannot decode a physical Variant field.
-        if (!supportsRawFiles(files, projection.hasVariant, variantSchemas)) {
+        if (!supportNativeReader(files)) {
+            return false;
+        }
+        // ORC files written before the projected Variant field was added can still be read natively.
+        if (!projection.variantFieldIds.isEmpty() && files.get().stream().anyMatch(file ->
+                file.path().toLowerCase().endsWith(".orc")
+                        && orcVariantSchemas.computeIfAbsent(file.schemaId(), this::hasPhysicalVariant))) {
             return false;
         }
         // Raw BLOB reads require Parquet files with descriptor columns.
@@ -109,7 +109,8 @@ final class PaimonNativeReadChecks {
                 || (!fallback && supportsJniPhysicalMetadata(split));
     }
 
-    boolean requiresSdkCast(DataSplit split, List<RawFile> files, Set<Integer> readFieldIds) {
+    boolean requiresSdkCast(DataSplit split, List<RawFile> files) {
+        Set<Integer> readFieldIds = projection.readFieldIds;
         if (readFieldIds.isEmpty() || !(schemaTable.get() instanceof FileStoreTable source)) {
             return false;
         }
@@ -118,7 +119,7 @@ final class PaimonNativeReadChecks {
                 tables.new NativeCastChecks(historyHandle, branch,
                         nativeCastSchemas.computeIfAbsent(branch, ignored -> new HashMap<>()),
                         () -> branchReadType(table.rowType(), branch, readFieldIds)));
-        return casts.requiresSdkCast(files, hasTimestamp);
+        return casts.requiresSdkCast(files, projection.readsTimestamp);
     }
 
     boolean supportsBlobAnchor(FileStoreTable table, RowType readType, DataFileMeta anchor) {
@@ -135,53 +136,17 @@ final class PaimonNativeReadChecks {
                 || split.dataFiles().stream().allMatch(file -> file.deleteRowCount().isPresent());
     }
 
-    static boolean supportsRawFiles(Optional<List<RawFile>> files, boolean hasVariantProjection,
-            Set<Long> physicalVariantSchemaIds) {
-        // An ORC schema that predates the projected Variant field needs no schema override.
-        return hasVariantProjection
-                ? supportNativeVariantReader(files, physicalVariantSchemaIds)
-                : supportNativeReader(files);
-    }
-
-    Set<Long> physicalVariantSchemaIds(Table table, PaimonTableHandle handle,
-            RowType currentRowType, List<ConnectorColumnHandle> columns, List<DataSplit> dataSplits) {
-        Set<Integer> projectedVariantFieldIds = columns.stream()
-                .filter(PaimonColumnHandle.class::isInstance)
-                .map(PaimonColumnHandle.class::cast)
-                .map(column -> currentRowType.getFields().stream()
-                        .filter(field -> field.name().equalsIgnoreCase(column.getName()))
-                        .findFirst().orElse(null))
-                .filter(Objects::nonNull)
-                .filter(field -> PaimonScanProjection.containsVariant(field.type()))
-                .map(DataField::id)
-                .collect(Collectors.toSet());
-        if (projectedVariantFieldIds.isEmpty()) {
-            return Collections.emptySet();
-        }
-
-        Set<Long> rawSchemaIds = new HashSet<>();
-        for (DataSplit split : dataSplits) {
-            split.convertToRawFiles()
-                    .ifPresent(files -> files.forEach(file -> rawSchemaIds.add(file.schemaId())));
-        }
-        // $ro wraps the pinned base FileStoreTable but reads that base table's schema ids. Using the
-        // wrapper here would conservatively label every historical ORC schema as physical Variant.
-        Table physicalSchemaTable = tables.resolveSchemaDictTable(table, handle);
-        if (!(physicalSchemaTable instanceof FileStoreTable)) {
-            return rawSchemaIds;
-        }
-
-        Set<Long> physicalVariantSchemaIds = new HashSet<>();
-        SchemaManager schemaManager = ((FileStoreTable) physicalSchemaTable).schemaManager();
-        for (long schemaId : rawSchemaIds) {
-            TableSchema physicalSchema = schemaManager.schema(schemaId);
-            if (physicalSchema == null || physicalSchema.fields().stream()
-                    .anyMatch(field -> projectedVariantFieldIds.contains(field.id())
-                            && PaimonScanProjection.containsVariant(field.type()))) {
-                physicalVariantSchemaIds.add(schemaId);
+    private boolean hasPhysicalVariant(long schemaId) {
+        return tables.withSchemaHistoryAuthentication(() -> {
+            // $ro reads files from its pinned base table, which owns their schema IDs.
+            if (!(schemaTable.get() instanceof FileStoreTable source)) {
+                return true;
             }
-        }
-        return physicalVariantSchemaIds;
+            TableSchema schema = source.schemaManager().schema(schemaId);
+            return schema == null || schema.fields().stream().anyMatch(field ->
+                    projection.variantFieldIds.contains(field.id())
+                            && PaimonScanProjection.containsVariant(field.type()));
+        });
     }
 
     static RowType branchReadType(RowType scanType, FileStoreTable branch, Set<Integer> readFieldIds) {
@@ -351,12 +316,6 @@ final class PaimonNativeReadChecks {
                 || PaimonScanTableResolver.hasTimestampPrecisionNarrowing(historicalType, readType, 7);
     }
 
-    // Keep the package-visible helper name used by tests added on the target branch.
-    static boolean requiresLegacyOrcTimestampReader(Table table, Optional<List<RawFile>> rawFiles,
-            Set<Integer> readFieldIds, Map<Long, Boolean> schemaTimestamps) {
-        return requiresOrcTimestampReader(table, rawFiles, readFieldIds, schemaTimestamps);
-    }
-
     private static boolean readsTimestampLtz(RowType rowType, Set<Integer> readFieldIds) {
         return rowType.getFields().stream().anyMatch(
                 field -> readFieldIds.contains(field.id()) && PaimonScanUtils.containsTimestampLtz(field.type()));
@@ -377,14 +336,5 @@ final class PaimonNativeReadChecks {
             }
         }
         return true;
-    }
-
-    private static boolean supportNativeVariantReader(Optional<List<RawFile>> optRawFiles,
-            Set<Long> physicalVariantSchemaIds) {
-        return optRawFiles.isPresent() && !optRawFiles.get().isEmpty()
-                && optRawFiles.get().stream()
-                        .allMatch(file -> file.path().toLowerCase().endsWith(".parquet")
-                                || (file.path().toLowerCase().endsWith(".orc")
-                                && !physicalVariantSchemaIds.contains(file.schemaId())));
     }
 }
