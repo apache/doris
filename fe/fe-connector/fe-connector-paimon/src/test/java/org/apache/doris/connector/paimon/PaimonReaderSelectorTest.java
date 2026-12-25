@@ -34,10 +34,8 @@ import org.apache.paimon.utils.Range;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
 
 public class PaimonReaderSelectorTest extends PaimonReaderTestBase {
     @Test
@@ -50,15 +48,14 @@ public class PaimonReaderSelectorTest extends PaimonReaderTestBase {
         DataSplit logical = split(false, false, file);
         DataSplit external = split(false, false, file("external.parquet", table.schema().id(),
                 "s3://other/external.parquet"));
-        List<DataSplit> splits = Arrays.asList(raw, logical, external);
-        PaimonReaderSelector readers = readers(enabledSession(), handle, table, splits);
+        PaimonReaderSelector readers = readers(enabledSession(), handle, table);
         Assertions.assertEquals(PaimonReaderSelector.Reader.NATIVE, readers.select(raw, raw.convertToRawFiles()));
         Assertions.assertEquals(PaimonReaderSelector.Reader.RUST, readers.select(logical, logical.convertToRawFiles()));
         Assertions.assertEquals(PaimonReaderSelector.Reader.JNI,
                 readers.select(external, external.convertToRawFiles()));
         IndexedSplit indexed = new IndexedSplit(raw, Collections.singletonList(new Range(0, 0)), null);
         Assertions.assertEquals(PaimonReaderSelector.Reader.RUST, readers.select(indexed));
-        PaimonReaderSelector disabled = readers(session(false, true), handle, table, splits);
+        PaimonReaderSelector disabled = readers(session(false, true), handle, table);
         Assertions.assertEquals(PaimonReaderSelector.Reader.JNI, disabled.select(indexed));
         Assertions.assertEquals(PaimonReaderSelector.Reader.JNI, disabled.select(logical, logical.convertToRawFiles()));
     }
@@ -71,7 +68,7 @@ public class PaimonReaderSelectorTest extends PaimonReaderTestBase {
         DataFileMeta file = file("data.parquet", table.schema().id(), null);
         DataSplit raw = split(file);
         DataSplit logical = split(false, false, file);
-        PaimonReaderSelector forced = readers(session(true, true, true), handle, table, Arrays.asList(raw, logical));
+        PaimonReaderSelector forced = readers(session(true, true, true), handle, table);
         Assertions.assertEquals(PaimonReaderSelector.Reader.JNI, forced.select(raw, raw.convertToRawFiles()));
         Assertions.assertEquals(PaimonReaderSelector.Reader.JNI, forced.select(logical, logical.convertToRawFiles()));
     }
@@ -80,20 +77,19 @@ public class PaimonReaderSelectorTest extends PaimonReaderTestBase {
     public void systemTableForceDisablesOnlyNative() throws Exception {
         FileStoreTable table = table(fileLocation("system-force"), Collections.emptyMap(), DataTypes.INT());
         DataSplit raw = split(file("data.parquet", table.schema().id(), null));
-        List<DataSplit> splits = Collections.singletonList(raw);
         PaimonTableHandle audit = PaimonTableHandle.forSystemTable("db", "t", "audit_log", true);
         audit.setSystemTableSource(table);
         PaimonTableHandle binlog = PaimonTableHandle.forSystemTable("db", "t", "binlog", true);
         Assertions.assertEquals(PaimonReaderSelector.Reader.RUST,
-                readers(enabledSession(), audit, table, splits).select(raw, raw.convertToRawFiles()));
+                readers(enabledSession(), audit, table).select(raw, raw.convertToRawFiles()));
         Assertions.assertEquals(PaimonReaderSelector.Reader.JNI,
-                readers(enabledSession(), binlog, table, splits).select(raw, raw.convertToRawFiles()));
+                readers(enabledSession(), binlog, table).select(raw, raw.convertToRawFiles()));
         Assertions.assertEquals(PaimonReaderSelector.Reader.JNI,
-                readers(session(true, true, true), audit, table, splits).select(raw, raw.convertToRawFiles()));
+                readers(session(true, true, true), audit, table).select(raw, raw.convertToRawFiles()));
     }
 
     @Test
-    public void forceJniAlsoAppliesToVariantProjection() throws Exception {
+    public void physicalVariantRequiresJniForOrcOnly() throws Exception {
         LocalFileIO fileIO = LocalFileIO.create();
         Path location = new Path(fileLocation("variant-force"));
         new FileSystemSchemaManager(fileIO, location).createTable(Schema.newBuilder()
@@ -101,19 +97,36 @@ public class PaimonReaderSelectorTest extends PaimonReaderTestBase {
         FileStoreTable table = FileStoreTableFactory.create(fileIO, location);
         PaimonTableHandle handle = new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList());
         DataSplit raw = split(file("data.parquet", table.schema().id(), null));
-        PaimonReaderSelector normal = readers(enabledSession(), handle, table, Collections.singletonList(raw));
+        PaimonReaderSelector normal = readers(enabledSession(), handle, table);
         Assertions.assertEquals(PaimonReaderSelector.Reader.NATIVE, normal.select(raw, raw.convertToRawFiles()));
-        PaimonReaderSelector forced = readers(session(true, true, true), handle, table, Collections.singletonList(raw));
+        DataSplit orc = split(file("data.orc", table.schema().id(), null));
+        Assertions.assertEquals(PaimonReaderSelector.Reader.JNI, normal.select(orc, orc.convertToRawFiles()));
+        PaimonReaderSelector forced = readers(session(true, true, true), handle, table);
         Assertions.assertEquals(PaimonReaderSelector.Reader.JNI, forced.select(raw, raw.convertToRawFiles()));
     }
 
+    @Test
+    public void skipVariantSchemaLookupForParquetAndForcedJni() throws Exception {
+        // No schema file is persisted. Any attempt to read the historical ORC schema would fail.
+        FileStoreTable table = table(fileLocation("no-history"), Collections.emptyMap(),
+                new org.apache.paimon.types.VariantType());
+        PaimonTableHandle handle = new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList());
+        DataSplit parquet = split(file("data.parquet", 42, null));
+        DataSplit orc = split(file("data.orc", 42, null));
+        PaimonReaderSelector normal = readers(enabledSession(), handle, table);
+        Assertions.assertEquals(PaimonReaderSelector.Reader.NATIVE,
+                normal.select(parquet, parquet.convertToRawFiles()));
+        PaimonReaderSelector forced = readers(session(true, true, true), handle, table);
+        Assertions.assertEquals(PaimonReaderSelector.Reader.JNI, forced.select(orc, orc.convertToRawFiles()));
+    }
+
     private static PaimonReaderSelector readers(ConnectorSession session, PaimonTableHandle handle,
-            FileStoreTable table, List<DataSplit> splits) {
+            FileStoreTable table) {
         ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
                 Collections.singletonList(new PaimonColumnHandle("v", 0)))
                 .backendCapabilities(Collections.singleton(PaimonRustReadChecks.BACKEND_CAPABILITY)).build();
         PaimonScanTableResolver tables = new PaimonScanTableResolver(PaimonCatalogProperties.of(new HashMap<>()),
                 new RecordingPaimonCatalogOps(), null);
-        return new PaimonNormalScanPlanner(tables, null, session, request, table, false).readerSelector(splits);
+        return new PaimonNormalScanPlanner(tables, null, session, request, table, false).readerSelector();
     }
 }

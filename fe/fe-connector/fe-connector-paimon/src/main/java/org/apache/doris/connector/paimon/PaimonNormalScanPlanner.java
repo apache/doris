@@ -50,17 +50,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /** Plans one ordinary scan, from SDK split enumeration through per-split reader selection and range creation. */
 final class PaimonNormalScanPlanner {
-    // Session variable name (byte-identical to SessionVariable.IGNORE_SPLIT_TYPE) surfaced through the same
-    // VariableMgr.toMap channel. A debugging escape hatch to isolate reader bugs: IGNORE_JNI drops every JNI
-    // split, IGNORE_NATIVE drops every native split (legacy PaimonScanNode.getSplits). IGNORE_PAIMON_CPP is a
-    // documented option but was NEVER consulted by legacy getSplits, so it stays a no-op here (legacy parity).
-    // Default NONE, so normal reads are unaffected.
+    // Diagnostic filters. IGNORE_JNI skips both SDK readers because they share the same transport.
     private static final String IGNORE_SPLIT_TYPE = "ignore_split_type";
     private static final String IGNORE_SPLIT_TYPE_JNI = "IGNORE_JNI";
     private static final String IGNORE_SPLIT_TYPE_NATIVE = "IGNORE_NATIVE";
@@ -117,7 +112,7 @@ final class PaimonNormalScanPlanner {
                 logicalSplits.add(split);
             }
         }
-        PaimonReaderSelector readers = readerSelector(dataSplits);
+        PaimonReaderSelector readers = readerSelector();
         List<ConnectorScanRange> ranges = new ArrayList<>();
         for (Split split : logicalSplits) {
             addLogicalRange(split, readers, ranges);
@@ -127,17 +122,13 @@ final class PaimonNormalScanPlanner {
         return ranges;
     }
 
-    PaimonReaderSelector readerSelector(List<DataSplit> splits) {
-        Set<Long> variantSchemas = projection.hasVariant
-                ? nativeChecks.physicalVariantSchemaIds(table, paimonHandle, table.rowType(),
-                        request.getColumns(), splits)
-                : Collections.emptySet();
+    PaimonReaderSelector readerSelector() {
         PaimonRustReadChecks rust = rustChecks();
         // Keep Rust regression coverage scoped to the fixture catalog. Footer aggregates stay native.
         boolean testRustReader = rust != null && !request.isAggregatePushdown() && context != null
                 && context.isDebugPointEnabled("PaimonScan.testRustReader." + context.getCatalogName());
         return new PaimonReaderSelector(projection, nativeChecks, rust, forceJniScanner,
-                audit, testRustReader, variantSchemas);
+                audit, testRustReader, metadata && !ignoreJni);
     }
 
     private PaimonRustReadChecks rustChecks() {
@@ -156,7 +147,8 @@ final class PaimonNormalScanPlanner {
                 || options.containsKey("incremental-between-timestamp");
         return new PaimonRustReadChecks(source,
                 PaimonScanUtils.backendStorageProperties(context),
-                PaimonScanUtils.usesFallbackRead(table, paimonHandle), incremental, projection.hasVariant);
+                PaimonScanUtils.usesFallbackRead(table, paimonHandle), incremental,
+                !projection.variantFieldIds.isEmpty());
     }
 
     private List<Split> planTableSplits() {
@@ -269,15 +261,14 @@ final class PaimonNormalScanPlanner {
         if (ignoreJni) {
             return;
         }
-        validateMetadataColumnReader(metadata, false);
+        PaimonReaderSelector.validateMetadataColumnReader(metadata, false);
         // Resolved index ranges must survive serialization. Deferred queries need Java evaluation.
         if (split instanceof IndexedSplit indexed && readers.select(indexed) == PaimonReaderSelector.Reader.RUST) {
             DataSplit data = indexed.dataSplit();
-            ranges.add(buildRustScanRange(data, defaultFileFormat, partitionValues(data),
-                    weightDenominator, indexed::serialize, false));
+            ranges.add(buildRustScanRange(data, partitionValues(data), indexed::serialize));
             return;
         }
-        ranges.add(buildJniScanRange(split, defaultFileFormat, Collections.emptyMap(), false, weightDenominator));
+        ranges.add(buildJniScanRange(split, Collections.emptyMap()));
     }
 
     private Map<String, String> partitionValues(DataSplit split) {
@@ -300,8 +291,7 @@ final class PaimonNormalScanPlanner {
             }
         }
         if (representative != null) {
-            ranges.add(buildCountRange(representative, defaultFileFormat,
-                    partitionValues(representative), count, weightDenominator));
+            ranges.add(buildCountRange(representative, count));
         }
     }
 
@@ -362,7 +352,7 @@ final class PaimonNormalScanPlanner {
                 }
             }
 
-            Optional<List<RawFile>> files = split.convertToRawFiles();
+            Optional<List<RawFile>> files = forceJniScanner ? Optional.empty() : split.convertToRawFiles();
             PaimonReaderSelector.Reader reader = readers.select(split, files);
             if (reader == PaimonReaderSelector.Reader.NATIVE) {
                 if (!ignoreNative) {
@@ -378,14 +368,10 @@ final class PaimonNormalScanPlanner {
                 return;
             }
             if (reader == PaimonReaderSelector.Reader.RUST) {
-                ranges.add(buildRustScanRange(split, defaultFileFormat, partition,
-                        weightDenominator, split::serialize, audit));
+                ranges.add(buildRustScanRange(split, partition, split::serialize));
                 return;
             }
-            if (metadata) {
-                validateMetadataColumnReader(true, readers.supportsJniMetadata(split, files));
-            }
-            ranges.add(buildJniScanRange(split, defaultFileFormat, partition, true, weightDenominator));
+            ranges.add(buildJniScanRange(split, partition));
         }
     }
 
@@ -411,89 +397,40 @@ final class PaimonNormalScanPlanner {
                         || scanOptions.containsKey("incremental-between-timestamp"));
     }
 
-    static void validateMetadataColumnReader(boolean requiresMetadataColumns,
-            boolean nativeReader) {
-        if (requiresMetadataColumns && !nativeReader) {
-            throw new DorisConnectorException(
-                    "Paimon metadata columns are only supported by FileScannerV2 native Parquet/ORC "
-                            + "reader; actual reader is JNI");
-        }
-    }
-
-    private PaimonScanRange buildJniScanRange(Split split, String defaultFileFormat,
-            Map<String, String> partitionValues, boolean isDataSplit, long weightDenominator) {
-        long splitWeight = 0;
-        if (isDataSplit) {
-            splitWeight = PaimonScanUtils.computeSplitWeight((DataSplit) split);
-        } else {
-            splitWeight = split.rowCount();
-        }
-
-        String serializedSplit = PaimonScanUtils.encodeSplit(split);
-
-        // Emit the real data-file format (orc/parquet/avro), not the reader transport name "jni".
-        // JNI routing is gated by the paimon.split property. For a
-        // DataSplit the format is the FIRST data-file suffix (falling back to the table default); a
-        // non-DataSplit has no data file and falls back to the table default (legacy DUMMY_PATH -> orElse).
-        String fileFormat = isDataSplit
-                ? PaimonScanUtils.dataSplitFileFormat((DataSplit) split, defaultFileFormat)
-                : defaultFileFormat;
-        PaimonScanRange.Builder builder = new PaimonScanRange.Builder()
-                .fileFormat(fileFormat)
-                .paimonSplit(serializedSplit)
-                .partitionValues(partitionValues)
-                .selfSplitWeight(splitWeight)
-                .targetSplitSize(weightDenominator);
-        if (isDataSplit) {
-            // Same bucket property as the native arm: which reader BE ends up using must not change
-            // what a sibling connector can learn about the split (see PaimonScanRange's props).
-            builder.bucket(((DataSplit) split).bucket());
-        }
-        return builder.build();
-    }
-
-    private PaimonScanRange buildRustScanRange(DataSplit split, String defaultFileFormat,
-            Map<String, String> partitionValues, long weightDenominator, SplitEncoder encoder, boolean audit) {
-        String payload = encodeRustSplit(encoder);
-        PaimonScanRange.Builder builder = new PaimonScanRange.Builder();
-        return (audit ? builder.rustAuditSplit(payload) : builder.rustSplit(payload))
+    private PaimonScanRange.Builder dataRange(DataSplit split, Map<String, String> partition) {
+        return new PaimonScanRange.Builder()
                 .fileFormat(PaimonScanUtils.dataSplitFileFormat(split, defaultFileFormat))
-                .partitionValues(partitionValues)
+                .partitionValues(partition)
                 .selfSplitWeight(PaimonScanUtils.computeSplitWeight(split))
-                .targetSplitSize(weightDenominator)
-                .bucket(split.bucket())
-                .build();
+                .targetSplitSize(weightDenominator);
     }
 
-    /**
-     * Whether a {@link DataSplit} contributes a precomputed COUNT(*)-pushdown row count: true iff count
-     * pushdown is active for this scan AND the split's merged (post-merge / post-deletion-vector) row
-     * count is precomputed by the paimon SDK. Mirrors legacy {@code PaimonScanNode}'s count gate
-     * ({@code applyCountPushdown && dataSplit.mergedRowCount().isPresent()}, the FIRST routing arm).
-     * Extracted as a pure static so the correctness-critical count routing decision is unit-testable
-     * with a real {@link DataSplit}, like {@link PaimonNativeReadChecks#supportsRawFiles}.
-     */
+    private PaimonScanRange buildJniScanRange(Split split, Map<String, String> partition) {
+        PaimonScanRange.Builder builder = split instanceof DataSplit data
+                ? dataRange(data, partition).bucket(data.bucket())
+                : new PaimonScanRange.Builder()
+                        .fileFormat(defaultFileFormat)
+                        .partitionValues(partition)
+                        .selfSplitWeight(split.rowCount())
+                        .targetSplitSize(weightDenominator);
+        return builder.paimonSplit(PaimonScanUtils.encodeSplit(split)).build();
+    }
+
+    private PaimonScanRange buildRustScanRange(DataSplit split, Map<String, String> partition, SplitEncoder encoder) {
+        String payload = encodeRustSplit(encoder);
+        PaimonScanRange.Builder builder = dataRange(split, partition).bucket(split.bucket());
+        return (audit ? builder.rustAuditSplit(payload) : builder.rustSplit(payload)).build();
+    }
+
+    // The SDK's merged count accounts for row merging and deletion vectors.
     static boolean isCountPushdownSplit(boolean countPushdown, DataSplit dataSplit) {
         return countPushdown && dataSplit.mergedRowCount().isPresent();
     }
 
-    /**
-     * Builds the single collapsed COUNT(*)-pushdown range: a JNI-serialized {@link DataSplit} (legacy
-     * {@code new PaimonSplit(dataSplit)}) carrying the summed merged row count via {@code paimon.row_count}
-     * &rarr; BE's {@code table_level_row_count} &rarr; {@code CountReader}, so BE emits the count without
-     * reading data. Uses the same Java-object split serialization as {@link #buildJniScanRange}.
-     */
-    private PaimonScanRange buildCountRange(DataSplit dataSplit, String defaultFileFormat,
-            Map<String, String> partitionValues, long rowCount, long weightDenominator) {
-        String serializedSplit = PaimonScanUtils.encodeSplit(dataSplit);
-        // FIX-JNI-FILE-FORMAT (P7-1) + FIX-L11: real data-file format from the first data-file suffix, not
-        // "jni" and not the bare table default (see buildJniScanRange / PaimonScanUtils.dataSplitFileFormat).
-        return new PaimonScanRange.Builder()
-                .fileFormat(PaimonScanUtils.dataSplitFileFormat(dataSplit, defaultFileFormat))
-                .paimonSplit(serializedSplit)
-                .partitionValues(partitionValues)
-                .selfSplitWeight(PaimonScanUtils.computeSplitWeight(dataSplit))
-                .targetSplitSize(weightDenominator)
+    // CountReader consumes the sum across splits. The representative split supplies the range metadata only.
+    private PaimonScanRange buildCountRange(DataSplit split, long rowCount) {
+        return dataRange(split, partitionValues(split))
+                .paimonSplit(PaimonScanUtils.encodeSplit(split))
                 .rowCount(rowCount)
                 .build();
     }

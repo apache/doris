@@ -54,6 +54,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /** Shared scan utilities for file ranges, partition values and storage properties. */
 final class PaimonScanUtils {
@@ -254,21 +255,28 @@ final class PaimonScanUtils {
         }
     }
 
-    /**
-     * The real data-file format of a {@link DataSplit}: the suffix of its FIRST data file (legacy
-     * {@code PaimonSplit} path = {@code "/" + dataFiles().get(0).fileName()}), falling back to the table
-     * default when the suffix is unrecognized or the split carries no data file. Ports legacy
-     * {@code PaimonScanNode.getFileFormat(getPathString())} for the JNI/COUNT arms, where HEAD had regressed
-     * to the bare table-level {@code file.format} default (wrong when the option differs from the on-disk
-     * files, e.g. an altered/mixed-format table). Package-private static so the suffix-over-default decision
-     * is unit-testable, like {@link PaimonNormalScanPlanner#isCountPushdownSplit}.
-     */
+    static Optional<String> getFileFormatBySuffix(String path) {
+        if (path == null) {
+            return Optional.empty();
+        }
+        String lower = path.toLowerCase();
+        if (lower.endsWith(".avro")) {
+            return Optional.of("avro");
+        } else if (lower.endsWith(".orc")) {
+            return Optional.of("orc");
+        } else if (lower.endsWith(".parquet") || lower.endsWith(".parq")) {
+            return Optional.of("parquet");
+        }
+        return Optional.empty();
+    }
+
+    // A table's default format may have changed since the first file of this split was written.
     static String dataSplitFileFormat(DataSplit dataSplit, String defaultFileFormat) {
         List<DataFileMeta> files = dataSplit.dataFiles();
         if (files == null || files.isEmpty()) {
             return defaultFileFormat;
         }
-        return PaimonNativeRangePlanner.getFileFormatBySuffix("/" + files.get(0).fileName()).orElse(defaultFileFormat);
+        return getFileFormatBySuffix(files.get(0).fileName()).orElse(defaultFileFormat);
     }
 
     static boolean containsTimestampLtz(DataType type) {

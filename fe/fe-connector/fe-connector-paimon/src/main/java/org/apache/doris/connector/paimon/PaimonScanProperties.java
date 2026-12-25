@@ -187,9 +187,7 @@ final class PaimonScanProperties {
         backendOptions.put(CoreOptions.BLOB_AS_DESCRIPTOR.key(),
                 String.valueOf(new Options(table.options()).get(CoreOptions.BLOB_AS_DESCRIPTOR)));
         Set<Integer> readFieldIds = PaimonScanProjection.scanReadFieldIds(table.rowType(), columns, filter);
-        boolean readsTimestamp = table.rowType().getFields().stream().anyMatch(field ->
-                readFieldIds.contains(field.id())
-                        && PaimonScanTableResolver.containsTimestampType(field.type()));
+        boolean readsTimestamp = PaimonScanProjection.readsTimestamp(table.rowType(), readFieldIds);
         backendOptions.put(DORIS_TIMESTAMP_PRECISION_REPAIR, String.valueOf(
                 (readsTimestamp || hasTimestampPolicy(table, paimonHandle))
                         && tables.requiresTimestampPrecisionRepair(session, table, paimonHandle)));

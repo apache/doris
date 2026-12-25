@@ -2329,6 +2329,49 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void oneScanRoutesEachPartitionByItsMergeRequirements(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "mixed_readers");
+            catalog.createTable(id, Schema.newBuilder()
+                    .column("pt", DataTypes.INT())
+                    .column("id", DataTypes.INT())
+                    .partitionKeys("pt").primaryKey("pt", "id")
+                    .option("bucket", "1").option("write-only", "true")
+                    .option("file.format", "parquet").build(), false);
+            Table table = catalog.getTable(id);
+            // Partition 1 stays raw. Overlapping keys in partitions 2 and 3 require merging.
+            // Partition 3 exceeds the Rust reader's 1024-row merge budget.
+            commitRows(table, GenericRow.of(1, 0), GenericRow.of(2, 0), GenericRow.of(3, 0));
+            GenericRow[] updates = new GenericRow[1025];
+            updates[0] = GenericRow.of(2, 0);
+            for (int i = 1; i < updates.length; i++) {
+                updates[i] = GenericRow.of(3, i - 1);
+            }
+            commitRows(table, updates);
+
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle(
+                    "db", "mixed_readers", table.partitionKeys(), table.primaryKeys());
+            ConnectorScanRequest request = ConnectorScanRequest.builder(
+                    handle, List.of(new PaimonColumnHandle("id", 1)))
+                    .backendCapabilities(Collections.singleton(PaimonRustReadChecks.BACKEND_CAPABILITY)).build();
+            List<ConnectorScanRange> ranges = provider.planScan(PaimonReaderTestBase.enabledSession(), request);
+            Assertions.assertEquals(3, ranges.size());
+            Map<String, String> readers = new HashMap<>();
+            for (ConnectorScanRange range : ranges) {
+                readers.put(range.getPartitionValues().get("pt"), range.isNativeReadRange()
+                        ? "PAIMON_NATIVE" : range.getProperties().get("paimon.reader_type"));
+            }
+            Assertions.assertEquals(Map.of("1", "PAIMON_NATIVE", "2", "PAIMON_RUST", "3", "PAIMON_JNI"), readers);
+        }
+    }
+
+    @Test
     public void nativePrecedesEnabledRustAndForceJniStillWins(
             @TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
@@ -2485,21 +2528,10 @@ public class PaimonScanPlanProviderTest {
     @Test
     public void nativeFilesRequireSupportedFormat() {
         Optional<List<RawFile>> parquet = Optional.of(Collections.singletonList(parquetRawFile("/data/f.parquet")));
-        Assertions.assertTrue(PaimonNativeReadChecks.supportsRawFiles(parquet, false, Collections.emptySet()));
-        Assertions.assertFalse(PaimonNativeReadChecks.supportsRawFiles(
-                Optional.empty(), false, Collections.emptySet()));
-    }
-
-    @Test
-    public void nativeVariantRequiresCompatiblePhysicalSchema() {
-        Optional<List<RawFile>> parquet = Optional.of(Collections.singletonList(parquetRawFile("/data/f.parquet")));
-        Optional<List<RawFile>> orc = Optional.of(Collections.singletonList(
-                new RawFile("/data/f.orc", 0L, 100L, 100L, "orc", 0L, 0L)));
-        Assertions.assertTrue(PaimonNativeReadChecks.supportsRawFiles(parquet, true, Collections.singleton(0L)));
-        Assertions.assertTrue(PaimonNativeReadChecks.supportsRawFiles(orc, true, Collections.emptySet()),
-                "an ORC file without a physical Variant field needs no schema override");
-        Assertions.assertFalse(PaimonNativeReadChecks.supportsRawFiles(orc, true, Collections.singleton(0L)),
-                "a physical Variant field in ORC remains unsupported");
+        Assertions.assertTrue(PaimonNativeReadChecks.supportNativeReader(parquet));
+        Assertions.assertFalse(PaimonNativeReadChecks.supportNativeReader(Optional.empty()));
+        Assertions.assertFalse(PaimonNativeReadChecks.supportNativeReader(
+                Optional.of(Collections.singletonList(parquetRawFile("/data/f.avro")))));
     }
 
     // ---- FIX-URI-NORMALIZE (B-7DF data file + B-7DV deletion vector) ----

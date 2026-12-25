@@ -38,19 +38,8 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * Scan range for Paimon tables.
- *
- * <p>Supports three read paths:
- * <ul>
- *   <li><b>JNI reader</b> (default): The entire Paimon {@code Split} object is serialized
- *       and sent to BE. BE calls back into Paimon Java code via JNI.
- *       Properties carry {@code paimon.split} (serialized split).</li>
- *   <li><b>Native reader</b>: When {@code DataSplit.convertToRawFiles()} succeeds and
- *       all files are ORC/Parquet. Properties carry {@code paimon.schema_id} and
- *       optional {@code paimon.deletion_file.*}.</li>
- *   <li><b>COUNT pushdown</b>: When the query is a simple COUNT(*) and the split
- *       has pre-computed merged row count. Properties carry {@code paimon.row_count}.</li>
- * </ul>
+ * A native file range, a Rust or Java SDK split, or a precomputed COUNT(*) range.
+ * Both SDKs use the JNI transport format. The reader type determines which BE reader opens the split.
  */
 public class PaimonScanRange implements ConnectorScanRange {
 
@@ -201,14 +190,6 @@ public class PaimonScanRange implements ConnectorScanRange {
         return rowCountStr != null ? Long.parseLong(rowCountStr) : -1;
     }
 
-    /**
-     * Whether this range takes BE's native (ORC/Parquet) reader: true iff it is NOT a JNI split
-     * (no {@code paimon.split} property — that property gates the JNI path in
-     * {@link #populateRangeParams}) AND it has a data-file path. Drives the native/total split
-     * accounting for the EXPLAIN {@code paimonNativeReadSplits=<native>/<total>} line. Under
-     * {@code force_jni_scanner=true} every range carries {@code paimon.split}, so all return false
-     * &rarr; native count 0.
-     */
     @Override
     public boolean isNativeReadRange() {
         return !properties.containsKey("paimon.split") && path != null;

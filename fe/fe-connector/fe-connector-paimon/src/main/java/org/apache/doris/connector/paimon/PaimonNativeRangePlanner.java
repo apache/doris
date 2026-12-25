@@ -86,7 +86,7 @@ final class PaimonNativeRangePlanner {
 
     PaimonScanRange buildRange(RawFile file, DeletionFile deletionFile, Map<String, String> partitionValues,
             int bucket, long start, long length, long weightDenominator) {
-        String fileFormat = getFileFormatBySuffix(file.path()).orElse(defaultFileFormat);
+        String fileFormat = PaimonScanUtils.getFileFormatBySuffix(file.path()).orElse(defaultFileFormat);
         long selfSplitWeight = length + (deletionFile != null ? deletionFile.length() : 0);
         PaimonScanRange.Builder builder = new PaimonScanRange.Builder()
                 .path(normalizeUri.apply(file.path()))
@@ -135,23 +135,8 @@ final class PaimonNativeRangePlanner {
         if (coarseSize <= 0) {
             return -1;
         }
-        String format = getFileFormatBySuffix(path).orElse(defaultFileFormat);
+        String format = PaimonScanUtils.getFileFormatBySuffix(path).orElse(defaultFileFormat);
         return "parquet".equals(format) || "orc".equals(format) ? coarseSize : -1;
-    }
-
-    static Optional<String> getFileFormatBySuffix(String path) {
-        if (path == null) {
-            return Optional.empty();
-        }
-        String lower = path.toLowerCase();
-        if (lower.endsWith(".avro")) {
-            return Optional.of("avro");
-        } else if (lower.endsWith(".orc")) {
-            return Optional.of("orc");
-        } else if (lower.endsWith(".parquet") || lower.endsWith(".parq")) {
-            return Optional.of("parquet");
-        }
-        return Optional.empty();
     }
 
     static long determineTargetSplitSize(long fileSplitSize, long maxInitialSplitSize, long maxSplitSize,
