@@ -55,25 +55,24 @@ Status BaseDictDecoder::set_data(Slice* data) {
     return Status::OK();
 }
 
-Status BaseDictDecoder::decode_dictionary_indices(size_t num_values,
-                                                  std::vector<uint32_t>* indices) {
+Status BaseDictDecoder::decode_dictionary_indices(size_t num_values, std::vector<uint32_t>* indices) {
     DORIS_CHECK(indices != nullptr);
     indices->resize(num_values);
-    return decode_dictionary_indices_into(*indices, 0);
+    return decode_dictionary_indices_into(*indices, _advance_run(num_values));
 }
 
-Status BaseDictDecoder::decode_dictionary_indices_into(std::span<uint32_t> indices,
-                                                       size_t row_offset) {
+Status BaseDictDecoder::decode_dictionary_indices_into(std::span<uint32_t> indices, size_t row_offset) {
     const size_t num_values = indices.size();
     const auto decoded =
             _index_batch_decoder->GetBatch(indices.data(), cast_set<uint32_t>(num_values));
     if (UNLIKELY(decoded != num_values)) {
-        return Status::IOError("Can't read enough Parquet dictionary indices at row {}: {} of {}",
-                               row_offset, decoded, num_values);
+        return Status::IOError(
+                "Can't read enough Parquet dictionary indices at row {}: {} of {}",
+                _page_row(row_offset), decoded, num_values);
     }
     const size_t num_dictionary_values = dictionary_size();
-    if (UNLIKELY(
-                !dictionary_indices_in_bounds(indices.data(), num_values, num_dictionary_values))) {
+    if (UNLIKELY(!dictionary_indices_in_bounds(indices.data(), num_values,
+                                               num_dictionary_values))) {
         // The SIMD common path only computes a bound; recover the exact corrupt row for the
         // diagnostic after the batch has already been proven invalid.
         for (size_t row = 0; row < num_values; ++row) {
@@ -82,28 +81,26 @@ Status BaseDictDecoder::decode_dictionary_indices_into(std::span<uint32_t> indic
             }
             return Status::Corruption(
                     "Parquet dictionary index {} at row {} exceeds dictionary size {}",
-                    indices[row], row_offset + row, num_dictionary_values);
+                    indices[row], _page_row(row_offset + row), num_dictionary_values);
         }
     }
     return Status::OK();
 }
 
 Status BaseDictDecoder::decode_selected_dictionary_indices(const ParquetSelection& selection,
-                                                           std::vector<uint32_t>* indices) {
+                                          std::vector<uint32_t>* indices) {
     DORIS_CHECK(indices != nullptr);
     indices->resize(selection.selected_values);
     return decode_selected_dictionary_indices_into(selection, *indices);
 }
 
 Status BaseDictDecoder::decode_selected_dictionary_indices_into(const ParquetSelection& selection,
-                                                                std::span<uint32_t> indices,
-                                                                size_t row_offset) {
+                                               std::span<uint32_t> indices,
+                                               size_t row_offset) {
     DCHECK_EQ(indices.size(), selection.selected_values);
     const size_t num_dictionary_values = dictionary_size();
     if (_is_fragmented_selection(selection)) {
-        RETURN_IF_ERROR(_decode_fragmented_selection(selection, row_offset));
-        std::copy_n(_skip_indices.begin(), selection.selected_values, indices.begin());
-        return Status::OK();
+        return _decode_fragmented_selection(selection, row_offset, indices, nullptr);
     }
     size_t cursor = 0;
     size_t output = 0;
@@ -123,38 +120,86 @@ Status BaseDictDecoder::decode_selected_dictionary_indices_into(const ParquetSel
     return Status::OK();
 }
 
-Status BaseDictDecoder::_decode_fragmented_selection(const ParquetSelection& selection,
-                                                     size_t row_offset) {
-    // Decode and validate the page batch once when predicate survivors alternate in tiny runs.
-    // Walking each range separately turns one RLE batch into millions of decoder calls for
-    // low-cardinality predicates such as TPC-DS quantity buckets.
-    _skip_indices.resize(selection.total_values);
-    RETURN_IF_ERROR(decode_dictionary_indices_into(_skip_indices, row_offset));
-    size_t output = 0;
-    constexpr size_t MAX_INLINE_COPY_VALUES = 4;
-    for (const auto& range : selection.ranges) {
-        DORIS_CHECK(range.first + range.count <= selection.total_values);
-        // Alternating predicates mostly produce one-row spans; inline tiny forward copies so
-        // range compaction does not replace decoder calls with equally numerous libc calls.
-        if (range.count <= MAX_INLINE_COPY_VALUES) {
-            for (size_t row = 0; row < range.count; ++row) {
-                _skip_indices[output + row] = _skip_indices[range.first + row];
-            }
-        } else {
-            memmove(_skip_indices.data() + output, _skip_indices.data() + range.first,
-                    range.count * sizeof(uint32_t));
-        }
-        output += range.count;
+Status BaseDictDecoder::_decode_fragmented_selection(const ParquetSelection& selection, size_t row_offset,
+                                    std::span<uint32_t> indices,
+                                    ParquetDictionaryValueConsumer* consumer) {
+    // Keep the original dense gather intact. Only the physical ID stream is windowed:
+    // the reader plans NULLs, sizes the destination and selects a projection once.
+    const size_t total = selection.total_values;
+    const bool bounded_sparse = selection.selected_values <= total / MAX_DECODE_EXPANSION;
+    const size_t batch = bounded_sparse ? std::min(total, MAX_SPARSE_BATCH_VALUES) : total;
+    // resize() can double the retained capacity when two consecutive batches differ by
+    // one NULL. The old IDs are dead, so avoid relocating them during growth.
+    if (batch > _skip_indices.capacity() && batch <= MAX_SPARSE_BATCH_VALUES) {
+        _skip_indices.clear();
+        // A fresh one-window request only needs its actual batch size. On subsequent
+        // growth, round up explicitly to keep the 8191 -> 8192 transition bounded.
+        _skip_indices.reserve(_skip_indices.capacity() == 0 ? batch : std::bit_ceil(batch));
     }
-    DORIS_CHECK_EQ(output, selection.selected_values);
-    return Status::OK();
+    _bounded_index_window_consumed = false;
+    _skip_indices.resize(batch);
+    // A short final decode can use the unused suffix after the compact output. For longer
+    // fragments, keep a separate query-accounted compact array and gather only once.
+    const size_t tail = total - batch;
+    const bool reuse_short_tail =
+            consumer && tail != 0 && tail < batch && selection.selected_values <= batch - tail;
+    DorisVector<uint32_t> compact;
+    if (consumer && tail != 0 && !reuse_short_tail) {
+        compact.resize(selection.selected_values);
+        indices = compact;
+    } else if (consumer) {
+        indices = _skip_indices;
+    }
+    size_t next = 0;
+    size_t written = 0;
+    for (size_t start = 0; start < total;) {
+        const size_t count = std::min(total - start, batch);
+        const size_t end = start + count;
+        auto window =
+                std::span(_skip_indices)
+                        .subspan(reuse_short_tail && start != 0 ? selection.selected_values : 0,
+                                 count);
+        RETURN_IF_ERROR(decode_dictionary_indices_into(window, row_offset + start));
+        // An in-place window compacts only into its own prefix or before the short tail.
+        auto* dst = indices.data() + written;
+        size_t kept = 0;
+        while (next < selection.ranges.size() && selection.ranges[next].first < end) {
+            const auto& range = selection.ranges[next];
+            DORIS_CHECK_LE(range.count, total - range.first);
+            const size_t first = std::max(start, range.first);
+            const size_t limit = range.first + range.count;
+            const size_t length = std::min(end, limit) - first;
+            const auto* src = window.data() + (first - start);
+            if (length <= 4) {
+                for (size_t i = 0; i < length; ++i) {
+                    dst[kept + i] = src[i];
+                }
+            } else {
+                memmove(dst + kept, src, length * sizeof(uint32_t));
+            }
+            kept += length;
+            if (limit > end) {
+                break;
+            }
+            ++next;
+        }
+        written += kept;
+        start = end;
+    }
+    DORIS_CHECK_EQ(written, selection.selected_values);
+    auto status = consumer ? consumer->consume_indices(indices.data(), written) : Status::OK();
+    // A completed bounded ID window is not current batch demand. Keep its initialized
+    // storage and charge for the next decode without letting it pin old level buffers.
+    _bounded_index_window_consumed = bounded_sparse;
+    return status;
 }
 
 Status BaseDictDecoder::_decode_and_validate_skipped(size_t num_values, size_t row_offset,
-                                                     size_t num_dictionary_values) {
+                                    size_t num_dictionary_values) {
     constexpr size_t kSkipBatchSize = 4096;
     // Skipped dictionary ids are still external input and must be bounds-checked, but keeping
     // only one bounded gap buffer avoids the page-sized scratch used by sparse selections.
+    _bounded_index_window_consumed = false;
     _skip_indices.resize(std::min(num_values, kSkipBatchSize));
     size_t skipped_values = 0;
     while (skipped_values < num_values) {
@@ -164,7 +209,7 @@ Status BaseDictDecoder::_decode_and_validate_skipped(size_t num_values, size_t r
         if (UNLIKELY(skipped != batch_size)) {
             return Status::IOError(
                     "Can't skip enough Parquet dictionary indices at row {}: {} of {}",
-                    row_offset + skipped_values, skipped, batch_size);
+                    _page_row(row_offset + skipped_values), skipped, batch_size);
         }
         // Filter gaps may be huge RLE runs; validate them in bounded SIMD-sized batches.
         if (UNLIKELY(!dictionary_indices_in_bounds(_skip_indices.data(), batch_size,
@@ -176,7 +221,7 @@ Status BaseDictDecoder::_decode_and_validate_skipped(size_t num_values, size_t r
                 return Status::Corruption(
                         "Parquet dictionary index {} at skipped row {} exceeds dictionary "
                         "size {}",
-                        _skip_indices[row], row_offset + skipped_values + row,
+                        _skip_indices[row], _page_row(row_offset + skipped_values + row),
                         num_dictionary_values);
             }
         }
@@ -186,19 +231,20 @@ Status BaseDictDecoder::_decode_and_validate_skipped(size_t num_values, size_t r
 }
 
 Status BaseDictDecoder::_decode_dictionary_values(size_t num_values, size_t row_offset,
-                                                  size_t num_dictionary_values,
-                                                  ParquetDictionaryValueConsumer& consumer) {
+                                 size_t num_dictionary_values,
+                                 ParquetDictionaryValueConsumer& consumer) {
     constexpr size_t kLiteralBatchSize = 1024;
     size_t decoded_values = 0;
     while (decoded_values < num_values) {
         const int32_t repeats = _index_batch_decoder->NextNumRepeats();
         if (repeats > 0) {
             const size_t run = std::min<size_t>(repeats, num_values - decoded_values);
-            const uint32_t index = _index_batch_decoder->GetRepeatedValue(cast_set<int32_t>(run));
+            const uint32_t index =
+                    _index_batch_decoder->GetRepeatedValue(cast_set<int32_t>(run));
             if (UNLIKELY(static_cast<size_t>(index) >= num_dictionary_values)) {
                 return Status::Corruption(
-                        "Parquet dictionary index {} at row {} exceeds dictionary size {}", index,
-                        row_offset + decoded_values, num_dictionary_values);
+                        "Parquet dictionary index {} at row {} exceeds dictionary size {}",
+                        index, _page_row(row_offset + decoded_values), num_dictionary_values);
             }
             RETURN_IF_ERROR(consumer.consume_repeated(index, run));
             decoded_values += run;
@@ -209,8 +255,9 @@ Status BaseDictDecoder::_decode_dictionary_values(size_t num_values, size_t row_
         if (UNLIKELY(literals == 0)) {
             return Status::IOError("Can't read enough Parquet dictionary indices");
         }
-        const size_t batch = std::min(
-                {static_cast<size_t>(literals), num_values - decoded_values, kLiteralBatchSize});
+        const size_t batch = std::min({static_cast<size_t>(literals),
+                                       num_values - decoded_values, kLiteralBatchSize});
+        _bounded_index_window_consumed = false;
         _skip_indices.resize(batch);
         if (UNLIKELY(!_index_batch_decoder->GetLiteralValues(cast_set<int32_t>(batch),
                                                              _skip_indices.data()))) {
@@ -224,7 +271,7 @@ Status BaseDictDecoder::_decode_dictionary_values(size_t num_values, size_t row_
                 }
                 return Status::Corruption(
                         "Parquet dictionary index {} at row {} exceeds dictionary size {}",
-                        _skip_indices[row], row_offset + decoded_values + row,
+                        _skip_indices[row], _page_row(row_offset + decoded_values + row),
                         num_dictionary_values);
             }
         }

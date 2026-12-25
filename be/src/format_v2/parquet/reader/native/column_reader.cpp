@@ -827,14 +827,25 @@ void ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::release_batch_scratch(
         size_t max_retained_bytes) {
     const size_t retained_bytes = retained_batch_scratch_bytes();
     const size_t active_bytes = active_batch_scratch_bytes();
-    if (retained_bytes <= max_retained_bytes || active_bytes > max_retained_bytes) {
-        _oversized_scratch_idle_batches = 0;
-        return;
-    }
     // An adaptive probe or one repeated outlier must not pin memory forever, but immediately
     // dropping a large steady-state buffer makes every following batch allocate it again. Require
     // three ordinary batches before treating an oversized capacity as idle.
     constexpr uint8_t OVERSIZED_SCRATCH_IDLE_BATCHES = 3;
+    // Both ordinary and dictionary-assisted idle observations age the same oversized page buffer.
+    // Keep the aggregate scratch counter independent so busy dictionary scratch is not released.
+    if (_chunk_reader != nullptr &&
+        _chunk_reader->can_age_decompression_scratch(active_bytes, max_retained_bytes)) {
+        if (++_oversized_decompression_idle_batches >= OVERSIZED_SCRATCH_IDLE_BATCHES) {
+            _oversized_decompression_idle_batches = 0;
+            _chunk_reader->release_decompression_scratch(max_retained_bytes);
+        }
+    } else {
+        _oversized_decompression_idle_batches = 0;
+    }
+    if (retained_bytes <= max_retained_bytes || active_bytes > max_retained_bytes) {
+        _oversized_scratch_idle_batches = 0;
+        return;
+    }
     if (++_oversized_scratch_idle_batches < OVERSIZED_SCRATCH_IDLE_BATCHES) {
         return;
     }
@@ -1119,11 +1130,19 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
     DORIS_CHECK(_serde != nullptr);
     // Keep selected-row cardinality stable: non-strict conversion failures append a nested
     // default and mark this matching nullable output row instead of shortening the column.
-    IColumn::Filter compatibility_scratch;
-    _materialization_state.conversion_failure_null_map =
-            conversion_failure_map(*_field_schema, type, _materialization_state.enable_strict_mode,
-                                   map_data_column, &compatibility_scratch);
     const size_t materialization_start_row = data_column->size();
+    IColumn::Filter compatibility_scratch;
+    // An empty selection still validates dictionary IDs but cannot report conversion failures.
+    if (map_data_column && map_data_column->size() > materialization_start_row) {
+        _materialization_state.conversion_failure_null_map = conversion_failure_map(
+                *_field_schema, type, _materialization_state.enable_strict_mode, map_data_column,
+                &compatibility_scratch);
+    }
+    const bool filtered_dict =
+            filter_map.has_filter() &&
+            _chunk_reader->current_encoding() == tparquet::Encoding::RLE_DICTIONARY;
+    BaseDictDecoder::RowWindow window(filtered_dict ? _chunk_reader->dictionary_decoder() : nullptr,
+                                      _chunk_reader->remaining_num_values(), _null_run_lengths);
     const auto status =
             use_fused_nullable_selection
                     ? _chunk_reader->materialize_fused_nullable_values(
@@ -1136,6 +1155,13 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
         mark_local_timestamp_defaults(*_field_schema, type,
                                       _materialization_state.enable_strict_mode, *data_column,
                                       map_data_column, materialization_start_row);
+    } else if (filtered_dict && map_data_column) {
+        // Selection appends null bits before decoding. A bad ID in a later window
+        // must not leave them (or an earlier window's values) in the output.
+        map_data_column->resize(materialization_start_row);
+        if (data_column->size() > materialization_start_row) {
+            data_column->pop_back(data_column->size() - materialization_start_row);
+        }
     }
     return status;
 }
@@ -1500,6 +1526,10 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_dictionary_filter_
                                         _filter_map_index));
     _filter_map_index += num_values;
     bool used_filter = false;
+    // Without NULLs the predicate decoder already receives an explicit page offset.
+    BaseDictDecoder::RowWindow window(
+            _select_vector.num_nulls() ? _chunk_reader->dictionary_decoder() : nullptr,
+            _chunk_reader->remaining_num_values(), _null_run_lengths);
     RETURN_IF_ERROR(_chunk_reader->filter_dictionary_indices(
             dictionary_filter, _select_vector, typed_dictionary, projected_values,
             matched_dictionary_ids, row_filter, survivor_count, projected_directly, &used_filter));

@@ -480,6 +480,7 @@ private:
     FilterMap _nested_filter_map;
     ColumnSelectVector _select_vector;
     uint8_t _oversized_scratch_idle_batches = 0;
+    uint8_t _oversized_decompression_idle_batches = 0;
 
     size_t retained_batch_scratch_bytes() const;
     size_t active_batch_scratch_bytes() const;
