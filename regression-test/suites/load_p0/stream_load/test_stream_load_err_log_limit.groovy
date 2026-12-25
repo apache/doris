@@ -35,22 +35,33 @@ suite("test_stream_load_err_log_limit", "p0, nonConcurrent") {
     def backendId_to_backendHttpPort = [:]
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
 
-    def set_be_param = { paramName, paramValue ->
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            if ((context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false) {
-                def (code, out, err) = curl("POST", String.format("https://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue) + " --cert " + context.config.otherConfigs.get("trustCert") + " --cacert " + context.config.otherConfigs.get("trustCACert") + " --key " + context.config.otherConfigs.get("trustCAKey"))
-                assertTrue(out.contains("OK"))
-            } else {
-                def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
-                assertTrue(out.contains("OK"))
-            }
+    def paramName = "load_error_log_limit_bytes"
+    def useTLS = context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true") ?: false
+    def beRequest = { method, id, path ->
+        def scheme = useTLS ? "https" : "http"
+        def url = "${scheme}://${backendId_to_backendIP[id]}:${backendId_to_backendHttpPort[id]}${path}".toString()
+        if (useTLS) {
+            url += " --cert " + context.config.otherConfigs.get("trustCert") +
+                    " --cacert " + context.config.otherConfigs.get("trustCACert") +
+                    " --key " + context.config.otherConfigs.get("trustCAKey")
         }
+        curl(method, url)
+    }
+    def originalValues = backendId_to_backendIP.keySet().collectEntries { id ->
+        def (code, out, err) = beRequest("GET", id, "/api/show_config?conf_item=${paramName}")
+        assertEquals(0, code)
+        def item = parseJson(out).find { it[0] == paramName }
+        assertNotNull(item, "Cannot read ${paramName} on BE ${id}")
+        [(id): item[2]]
+    }
+    def setBeParam = { id, value ->
+        def (code, out, err) = beRequest("POST", id, "/api/update_config?${paramName}=${value}")
+        assertEquals(0, code)
+        assertTrue(out.contains("OK"))
     }
 
     try {
-        set_be_param.call("load_error_log_limit_bytes", "50")
+        originalValues.each { id, value -> setBeParam(id, "50") }
 
         streamLoad {
             table "${tableName}"
@@ -72,7 +83,7 @@ suite("test_stream_load_err_log_limit", "p0, nonConcurrent") {
             }
         }
     } finally {
-        set_be_param.call("load_error_log_limit_bytes", "209715200")
+        originalValues.each { id, value -> setBeParam(id, value) }
     }
 
     sql "sync"
