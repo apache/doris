@@ -242,7 +242,8 @@ public:
             } else {
                 const char* end = str.end();
                 for (size_t ni = 0, char_size = 0; ni < len && p < end; ++ni, p += char_size) {
-                    char_size = UTF8_BYTE_LENGTH[static_cast<uint8_t>(*p)];
+                    char_size = std::min<size_t>(UTF8_BYTE_LENGTH[static_cast<uint8_t>(*p)],
+                                                 static_cast<size_t>(end - p));
                 }
             }
 

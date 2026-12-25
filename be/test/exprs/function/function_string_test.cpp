@@ -668,6 +668,17 @@ TEST(function_string_test, function_string_strleft_test) {
     }
 }
 
+TEST(function_string_test, function_string_left_truncated_utf8_test) {
+    const InputTypeSet input_types = {PrimitiveType::TYPE_VARCHAR, PrimitiveType::TYPE_INT};
+    const DataSet data_set = {
+            {{std::string("\xE4\xBD\xA0\xE5", 4), 2}, std::string("\xE4\xBD\xA0\xE5", 4)},
+            {{std::string("ABCDEF"), 2}, std::string("AB")},
+            {{std::string("\xE4\xBD\xA0\xE5\xA5\xBD", 6), 2},
+             std::string("\xE4\xBD\xA0\xE5\xA5\xBD", 6)},
+            {{std::string("A\xF0", 2), 2}, std::string("A\xF0", 2)}};
+    check_function_all_arg_comb<DataTypeString, true>("left", input_types, data_set);
+}
+
 TEST(function_string_test, function_string_lower_test) {
     std::string func_name = "lower";
     {
