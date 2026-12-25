@@ -143,7 +143,8 @@ final class PaimonScanProperties {
                         ((PaimonColumnHandle) column).getName().equalsIgnoreCase(field.name())));
         boolean blobDescriptorReading = hasBlobProjection
                 && new Options(table.options()).get(CoreOptions.BLOB_AS_DESCRIPTOR);
-        if (hasBlobProjection && !paimonHandle.isForceJni() && !PaimonScanUtils.isForceJniScannerEnabled(session)) {
+        if (hasBlobProjection && !paimonHandle.requiresPaimonSdkReader()
+                && !PaimonScanUtils.isForceJniScannerEnabled(session)) {
             props.put("paimon.blob.reading", "true");
         }
         if (PaimonScanUtils.requiresMetadataColumns(columns) || hasBlobProjection) {
@@ -263,7 +264,7 @@ final class PaimonScanProperties {
     private void putNativeSchema(Map<String, String> props, ConnectorSession session,
             PaimonTableHandle paimonHandle, Table table, List<ConnectorColumnHandle> columns) {
         // Native readers match renamed or reordered columns by field ID.
-        if (!paimonHandle.isForceJni() && !PaimonScanUtils.isForceJniScannerEnabled(session)) {
+        if (!paimonHandle.requiresPaimonSdkReader() && !PaimonScanUtils.isForceJniScannerEnabled(session)) {
             // The schema dict must be built from a FileStoreTable. A normal data table IS one; a $ro
             // (read-optimized) system table is a ReadOptimizedTable that WRAPS a FileStoreTable and reads
             // its data files with its field ids, so resolve the underlying base FileStoreTable here.
@@ -278,7 +279,10 @@ final class PaimonScanProperties {
     private void putRustDescriptor(Map<String, String> props, ConnectorSession session,
             PaimonTableHandle paimonHandle, Table table, Map<String, String> backendOptions) {
         // Offline metadata callers have no session and cannot select a Rust split.
-        FileStoreTable source = tables.rustSource(session, table, paimonHandle);
+        if (!PaimonRustReadChecks.isEnabled(session)) {
+            return;
+        }
+        FileStoreTable source = tables.rustSource(table, paimonHandle);
         if (source != null) {
             Map<String, String> storageOptions = new LinkedHashMap<>(backendOptions);
             String locationPrefix = ScanNodePropertyKeys.LOCATION_PREFIX;

@@ -108,7 +108,7 @@ final class PaimonRustReaderCapabilities {
     private boolean requiresMerge(DataSplit split) {
         // Mirror TableRead::read_pk. Streaming and materialized DV splits bypass sort-merge.
         return !schema.primaryKeys().isEmpty() && !split.isStreaming() && (deletionVectors
-                ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
+                ? !PaimonRustReadChecks.isFullyMaterializedPkDvSplit(split)
                 : requiresReduction || !split.rawConvertible());
     }
 

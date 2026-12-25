@@ -968,23 +968,23 @@ public class PaimonRustReaderCompatibilityTest {
                 .withBucket(original.bucket()).withBucketPath(original.bucketPath())
                 .withTotalBuckets(original.totalBuckets()).withDataFiles(original.dataFiles())
                 .rawConvertible(true).build();
-        DataSplit corrected = PaimonScanPlanProvider.normalizePrimaryKeySplit(raw);
+        DataSplit corrected = PaimonRowScan.normalizePrimaryKeySplit(raw);
         Assertions.assertTrue(raw.rawConvertible(), "do not mutate a cached plan");
         Assertions.assertFalse(corrected.rawConvertible());
-        Assertions.assertFalse(PaimonScanPlanProvider.isCountPushdownSplit(true, corrected));
+        Assertions.assertFalse(PaimonNormalScanPlanner.isCountPushdownSplit(true, corrected));
         Assertions.assertTrue(corrected.convertToRawFiles().isEmpty());
         Assertions.assertTrue(new PaimonRustReaderCapabilities(table).canRead(corrected));
 
         DataSplit rust = DataSplit.deserialize(new DataInputDeserializer(
-                Base64.getDecoder().decode(PaimonScanPlanProvider.encodeDataSplit(corrected))));
+                Base64.getDecoder().decode(PaimonNormalScanPlanner.encodeDataSplit(corrected))));
         DataSplit jni = InstantiationUtil.deserializeObject(
-                Base64.getDecoder().decode(PaimonScanPlanProvider.encodeSplit(corrected)), getClass().getClassLoader());
+                Base64.getDecoder().decode(PaimonScanUtils.encodeSplit(corrected)), getClass().getClassLoader());
         TableQueryAuthResult policy = new TableQueryAuthResult(null, null);
         QueryAuthSplit auth = Assertions.assertInstanceOf(QueryAuthSplit.class,
-                PaimonScanPlanProvider.normalizePrimaryKeySplit(new QueryAuthSplit(raw, policy)));
+                PaimonRowScan.normalizePrimaryKeySplit(new QueryAuthSplit(raw, policy)));
         Assertions.assertSame(policy, auth.authResult());
         QueryAuthSplit wrapped = InstantiationUtil.deserializeObject(
-                Base64.getDecoder().decode(PaimonScanPlanProvider.encodeSplit(auth)), getClass().getClassLoader());
+                Base64.getDecoder().decode(PaimonScanUtils.encodeSplit(auth)), getClass().getClassLoader());
         for (Split split : List.of(rust, jni, wrapped)) {
             List<Integer> values = new ArrayList<>();
             try (RecordReader<InternalRow> reader = table.newReadBuilder().newRead().createReader(split)) {

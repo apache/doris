@@ -216,7 +216,7 @@ public class PaimonConnectorSearchTest {
 
         @Override
         public Set<String> getBackendCapabilities() {
-            return backend ? Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY) : Collections.emptySet();
+            return backend ? Collections.singleton(PaimonRustReadChecks.BACKEND_CAPABILITY) : Collections.emptySet();
         }
 
         @Override
