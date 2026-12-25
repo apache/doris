@@ -50,6 +50,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -74,6 +75,9 @@ final class PaimonNormalScanPlanner {
     private final Table table;
     private final PaimonTableHandle paimonHandle;
     private final PaimonScanProjection projection;
+    private final PaimonNativeReadChecks nativeChecks;
+    private final boolean audit;
+    private final boolean forceJniScanner;
     private final boolean metadata;
     private final boolean countPushdown;
     private final boolean ignoreNative;
@@ -94,6 +98,9 @@ final class PaimonNormalScanPlanner {
         Map<String, String> options = paimonHandle.getScanOptions();
         projection = new PaimonScanProjection(table.rowType(), request.getColumns(), request.getFilter(),
                 PaimonScanParams.isOptionsPin(options));
+        audit = "audit_log".equals(paimonHandle.getSysTableName());
+        forceJniScanner = PaimonScanUtils.isForceJniScannerEnabled(session);
+        nativeChecks = new PaimonNativeReadChecks(tables, table, paimonHandle, projection, forceJniScanner);
         // Metadata needs physical positions. Binlog can combine two physical rows into one update.
         countPushdown = request.isCountPushdown() && !metadata && request.getFilter().isEmpty()
                 && !isIncrementalBinlogScan(paimonHandle, options);
@@ -114,8 +121,7 @@ final class PaimonNormalScanPlanner {
                 logicalSplits.add(split);
             }
         }
-        PaimonReaderSelector readers = new PaimonReaderSelector(
-                context, session, request, table, projection, tables, dataSplits);
+        PaimonReaderSelector readers = readerSelector(dataSplits);
         List<ConnectorScanRange> ranges = new ArrayList<>();
         for (Split split : logicalSplits) {
             addLogicalRange(split, readers, ranges);
@@ -123,6 +129,39 @@ final class PaimonNormalScanPlanner {
         // Native split sizing needs the total size across all raw files in this scan.
         addDataRanges(dataSplits, readers, ranges);
         return ranges;
+    }
+
+    PaimonReaderSelector readerSelector(List<DataSplit> splits) {
+        Set<Long> variantSchemas = projection.hasVariant
+                ? nativeChecks.physicalVariantSchemaIds(table, paimonHandle, table.rowType(),
+                        request.getColumns(), splits)
+                : Collections.emptySet();
+        PaimonRustReadChecks rust = rustChecks();
+        // Keep Rust regression coverage scoped to the fixture catalog. Footer aggregates stay native.
+        boolean testRustReader = rust != null && !request.isAggregatePushdown() && context != null
+                && context.isDebugPointEnabled("PaimonScan.testRustReader." + context.getCatalogName());
+        return new PaimonReaderSelector(projection, nativeChecks, rust, forceJniScanner,
+                audit, testRustReader, variantSchemas);
+    }
+
+    private PaimonRustReadChecks rustChecks() {
+        boolean rustEnabled = PaimonRustReadChecks.isEnabled(session,
+                request.allBackendsSupport(PaimonRustReadChecks.BACKEND_CAPABILITY));
+        // Rust cannot return BLOB or physical metadata columns.
+        if (!rustEnabled || projection.hasBlob || metadata) {
+            return null;
+        }
+        FileStoreTable source = tables.rustSource(table, paimonHandle);
+        if (source == null) {
+            return null;
+        }
+        Map<String, String> options = paimonHandle.getScanOptions();
+        boolean incremental = options.containsKey("incremental-between")
+                || options.containsKey("incremental-between-timestamp");
+        return new PaimonRustReadChecks(source,
+                PaimonScanUtils.rustStorageProperties(context),
+                PaimonScanUtils.usesFallbackRead(table, paimonHandle), incremental, projection.hasVariant,
+                projection.projected.length > 0 ? projection.readFieldIds : Collections.emptySet());
     }
 
     private List<Split> planTableSplits() {
@@ -264,7 +303,7 @@ final class PaimonNormalScanPlanner {
         validateMetadataColumnReader(metadata, false);
         // Resolved index ranges must survive serialization. Deferred queries need Java evaluation.
         Table source = rowScan.splitSource(planned);
-        Split split = !readers.audit && !source.primaryKeys().isEmpty()
+        Split split = !audit && !source.primaryKeys().isEmpty()
                 ? PaimonRowScan.normalizePrimaryKeySplit(planned) : planned;
         if (split instanceof IndexedSplit indexed
                 && readers.select((IndexedSplit) planned, indexed.dataSplit()) == PaimonReaderSelector.Reader.RUST) {
@@ -288,7 +327,7 @@ final class PaimonNormalScanPlanner {
         long count = 0;
         for (DataSplit planned : splits) {
             // Rust admission needs the original raw flag. Count and dispatch need corrected delete statistics.
-            DataSplit split = !readers.audit && !rowScan.splitSource(planned).primaryKeys().isEmpty()
+            DataSplit split = !audit && !rowScan.splitSource(planned).primaryKeys().isEmpty()
                     ? PaimonRowScan.normalizePrimaryKeySplit(planned) : planned;
             if (isCountPushdownSplit(countPushdown, split)) {
                 count += split.mergedRowCount().getAsLong();
@@ -321,30 +360,32 @@ final class PaimonNormalScanPlanner {
             partitionTable = paimonHandle.requiresPaimonSdkReader()
                     ? com.google.common.base.Suppliers.memoize(() -> tables.withSchemaHistoryAuthentication(
                             () -> tables.resolveTimestampHistoryTable(table, paimonHandle)))
-                    : readers.nativeChecks::schemaTable;
+                    : nativeChecks::schemaTable;
             long coarse = request.getCoarseSplitSize();
             Map<String, String> token = context == null
                     ? Collections.emptyMap() : PaimonScanUtils.extractVendedToken(table);
-            blobPlanner = readers.nativeBlob && !projection.needsNanosecondReader && table instanceof FileStoreTable
+            blobPlanner = nativeChecks.nativeBlob && !projection.needsNanosecondReader
+                    && table instanceof FileStoreTable
                     ? createBlobPlanner((FileStoreTable) table, token) : null;
-            blobTargetSize = blobPlanner == null ? -1 : PaimonScanUtils.resolveTargetSplitSize(session, splits, coarse);
+            blobTargetSize = blobPlanner == null ? -1
+                    : PaimonNativeRangePlanner.resolveTargetSplitSize(session, splits, coarse);
             // A COUNT(*) split without a reliable merged row count must keep the entire file.
             nativePlanner = new PaimonNativeRangePlanner(defaultFileFormat,
                     path -> PaimonScanUtils.normalizeUri(context, path, token),
-                    readers.blobDescriptorIds, weightDenominator, countPushdown ? -1 : coarse,
-                    size -> countPushdown ? 0 : PaimonScanUtils.resolveTargetSplitSize(session, splits, size));
+                    nativeChecks.blobDescriptorIds, weightDenominator, countPushdown ? -1 : coarse,
+                    size -> countPushdown ? 0 : PaimonNativeRangePlanner.resolveTargetSplitSize(session, splits, size));
         }
 
         private PaimonBlobScanPlanner createBlobPlanner(FileStoreTable source, Map<String, String> token) {
             RowType readType = new RowType(table.rowType().getFields().stream()
                     .filter(field -> projection.readFieldIds.contains(field.id())).collect(Collectors.toList()));
             return new PaimonBlobScanPlanner(source, path -> PaimonScanUtils.normalizeUri(context, path, token),
-                    anchor -> readers.nativeChecks.supportsBlobAnchor(source, readType, anchor));
+                    anchor -> nativeChecks.supportsBlobAnchor(source, readType, anchor));
         }
 
         void addRanges(DataSplit planned, DataSplit split, List<ConnectorScanRange> ranges) {
             if (binaryFields.length > 0) {
-                readers.nativeChecks.checkBinaryPartitionFiles(paimonHandle, table, split, binaryFields,
+                nativeChecks.checkBinaryPartitionFiles(paimonHandle, table, split, binaryFields,
                         partitionTable, partitionSchemas, fileExistence);
             }
             Map<String, String> partition = partitionValues(split);
@@ -377,7 +418,7 @@ final class PaimonNormalScanPlanner {
             }
             if (reader == PaimonReaderSelector.Reader.RUST) {
                 ranges.add(buildRustScanRange(split, defaultFileFormat, partition,
-                        weightDenominator, split::serialize, readers.audit));
+                        weightDenominator, split::serialize, audit));
                 return;
             }
             DataSplit jniSplit = rowScan.jniSplit(split, metadata, projection);

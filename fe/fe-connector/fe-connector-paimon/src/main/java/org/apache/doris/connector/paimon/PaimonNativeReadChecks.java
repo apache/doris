@@ -36,7 +36,6 @@ import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
-import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.RowType;
 
@@ -67,14 +66,38 @@ final class PaimonNativeReadChecks {
     private final boolean hasTimestamp;
     private final Map<FileStoreTable, PaimonScanTableResolver.NativeCastChecks> branchChecks = new IdentityHashMap<>();
     private final Map<FileStoreTable, Map<Long, Boolean>> nativeCastSchemas = new IdentityHashMap<>();
+    private final PaimonScanProjection projection;
+    private final boolean requiresPaimonSdkReader;
+    final boolean nativeBlob;
+    final List<Integer> blobDescriptorIds;
 
-    PaimonNativeReadChecks(PaimonScanTableResolver tables, Table table, PaimonTableHandle handle) {
+    PaimonNativeReadChecks(PaimonScanTableResolver tables, Table table, PaimonTableHandle handle,
+            PaimonScanProjection projection, boolean forceJniScanner) {
+        this.projection = projection;
+        requiresPaimonSdkReader = handle.requiresPaimonSdkReader();
+        fallback = PaimonScanUtils.usesFallbackRead(table, handle);
+        nativeBlob = projection.hasBlob && !requiresPaimonSdkReader && !forceJniScanner && !fallback;
+        blobDescriptorIds = nativeBlob ? PaimonBlobScanPlanner.descriptorFieldIds(table, projection.projectedNames)
+                : Collections.emptyList();
         this.tables = tables;
         this.table = table;
         this.schemaTable = com.google.common.base.Suppliers.memoize(() -> tables.resolveSchemaDictTable(table, handle));
         hasTimestamp = PaimonScanTableResolver.containsTimestampType(table.rowType());
-        fallback = PaimonScanUtils.usesFallbackRead(table, handle);
         historyHandle = handle.isSystemTable() || fallback ? null : handle;
+    }
+
+    boolean canReadRawFiles(Optional<List<RawFile>> files, Set<Long> variantSchemas) {
+        // System-table row kinds and nanosecond precision require a logical reader.
+        if (requiresPaimonSdkReader || projection.needsNanosecondReader) {
+            return false;
+        }
+        // ORC cannot decode a physical Variant field.
+        if (!supportsRawFiles(files, projection.hasVariant, variantSchemas)) {
+            return false;
+        }
+        // Raw BLOB reads require Parquet files with descriptor columns.
+        return !projection.hasBlob || (!blobDescriptorIds.isEmpty()
+                && files.get().stream().allMatch(file -> file.path().endsWith(".parquet")));
     }
 
     Table schemaTable() {
@@ -336,25 +359,7 @@ final class PaimonNativeReadChecks {
 
     private static boolean readsTimestampLtz(RowType rowType, Set<Integer> readFieldIds) {
         return rowType.getFields().stream().anyMatch(
-                field -> readFieldIds.contains(field.id()) && containsTimestampLtz(field.type()));
-    }
-
-    private static boolean containsTimestampLtz(DataType type) {
-        if (type instanceof org.apache.paimon.types.LocalZonedTimestampType) {
-            return true;
-        }
-        if (type instanceof org.apache.paimon.types.ArrayType) {
-            return containsTimestampLtz(((org.apache.paimon.types.ArrayType) type).getElementType());
-        }
-        if (type instanceof org.apache.paimon.types.MapType) {
-            org.apache.paimon.types.MapType map = (org.apache.paimon.types.MapType) type;
-            return containsTimestampLtz(map.getKeyType()) || containsTimestampLtz(map.getValueType());
-        }
-        if (type instanceof org.apache.paimon.types.MultisetType) {
-            return containsTimestampLtz(((org.apache.paimon.types.MultisetType) type).getElementType());
-        }
-        return type instanceof RowType
-                && ((RowType) type).getFieldTypes().stream().anyMatch(PaimonNativeReadChecks::containsTimestampLtz);
+                field -> readFieldIds.contains(field.id()) && PaimonScanUtils.containsTimestampLtz(field.type()));
     }
 
     static boolean isAvro(RawFile file) {
