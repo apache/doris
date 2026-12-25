@@ -74,6 +74,13 @@ public class TransactionScopeCachingDirectoryLister implements DirectoryLister {
     }
 
     @Override
+    public RemoteIterator<RemoteFile> listFilesUncached(FileSystem fs, boolean recursive, TableIf table,
+            String location, java.util.function.BooleanSupplier cancelled) throws FileSystemIOException {
+        // FetchingValueHolder retains the whole directory even when global caching is abandoned.
+        return delegate.listFilesUncached(fs, recursive, table, location, cancelled);
+    }
+
+    @Override
     public RemoteIterator<RemoteFile> listFiles(FileSystem fs, boolean recursive, TableIf table, String location,
             Runnable checkCancelled) throws FileSystemIOException {
         checkCancelled.run();
