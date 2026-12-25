@@ -318,6 +318,13 @@ PInternalServiceImpl::PInternalServiceImpl(StorageEngine& engine, ExecEnv* exec_
 PInternalServiceImpl::~PInternalServiceImpl() = default;
 
 PInternalService::~PInternalService() {
+    if (_exec_env != nullptr && _exec_env->load_stream_mgr() != nullptr) {
+        _exec_env->load_stream_mgr()->clear_heavy_work_pool(&_heavy_work_pool);
+    }
+    // Drain queued tasks before shutdown so in-flight TabletStream::_run_in_heavy_work_pool
+    // flush-wait/close tasks finish cleanly during graceful exit (CompletionGuard still unblocks
+    // waiters if a pool is torn down without draining).
+    _heavy_work_pool.drain_and_shutdown();
     DEREGISTER_HOOK_METRIC(load_light_work_pool_queue_size);
     DEREGISTER_HOOK_METRIC(load_light_work_active_threads);
     DEREGISTER_HOOK_METRIC(load_light_work_pool_max_queue_size);
@@ -497,6 +504,10 @@ void PInternalService::open_load_stream(google::protobuf::RpcController* control
         auto st = _exec_env->load_stream_mgr()->open_load_stream(request, load_stream);
         if (!st.ok()) {
             st.to_protobuf(response->mutable_status());
+            // Fail the brpc controller (matching tablet lookup and StreamAccept failures)
+            // to preserve compatibility with older LoadStreamStub::open callers during rolling
+            // upgrades that only check cntl.Failed(); newer callers also check response.status().
+            cntl->SetFailed(st.to_string());
             return;
         }
 
@@ -505,9 +516,11 @@ void PInternalService::open_load_stream(google::protobuf::RpcController* control
         DBUG_EXECUTE_IF("PInternalServiceImpl.open_load_stream.set_idle_timeout",
                         { stream_options.idle_timeout_ms = 1; });
 
-        StreamId streamid;
+        StreamId streamid = brpc::INVALID_STREAM_ID;
         if (brpc::StreamAccept(&streamid, *cntl, &stream_options) != 0) {
-            st = Status::Cancelled("Fail to accept stream {}", streamid);
+            load_stream->on_accept_failed(request->src_id());
+            st = Status::Cancelled("Fail to accept stream, load_id={}, src_id={}",
+                                   UniqueId(request->load_id()).to_string(), request->src_id());
             st.to_protobuf(response->mutable_status());
             cntl->SetFailed(st.to_string());
             return;

@@ -15,14 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <brpc/controller.h>
 #include <gen_cpp/DataSinks_types.h>
 #include <google/protobuf/stubs/callback.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -33,6 +36,7 @@
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/thrift_util.h"
+#include "util/uid_util.h"
 
 namespace doris {
 namespace {
@@ -89,7 +93,7 @@ protected:
 
     void TearDown() override {
         _paused_pools.clear();
-        _exec_env.load_stream_mgr()->set_heavy_work_pool(nullptr);
+        _exec_env.load_stream_mgr()->clear_heavy_work_pool(&_service->_heavy_work_pool);
         _service.reset();
         _exec_env._load_stream_mgr.reset();
     }
@@ -176,8 +180,48 @@ INSTANTIATE_TEST_SUITE_P(HeavyLoadRequests, InternalServiceLoadWorkPoolTest,
                          testing::Values(0, 1, 2));
 
 TEST_F(InternalServiceLoadWorkPoolTest, StreamingCloseKeepsUsingHeavyPool) {
-    EXPECT_EQ(_exec_env.load_stream_mgr()->heavy_work_pool(), &_service->_heavy_work_pool);
-    EXPECT_NE(_exec_env.load_stream_mgr()->heavy_work_pool(), &_service->_load_light_work_pool);
+    EXPECT_EQ(_exec_env.load_stream_mgr()->_heavy_work_pool, &_service->_heavy_work_pool);
+    EXPECT_NE(_exec_env.load_stream_mgr()->_heavy_work_pool, &_service->_load_light_work_pool);
+}
+
+TEST_F(InternalServiceLoadWorkPoolTest, OpenLoadStreamFailsControllerWhenClosing) {
+    auto* mgr = _exec_env.load_stream_mgr();
+    UniqueId closing_id(42, 7);
+    {
+        std::lock_guard<std::mutex> lock(mgr->_lock);
+        mgr->_closing_loads.insert(closing_id);
+    }
+    struct ClosingGuard {
+        LoadStreamMgr* mgr;
+        UniqueId id;
+        ~ClosingGuard() {
+            std::lock_guard<std::mutex> lock(mgr->_lock);
+            mgr->_closing_loads.erase(id);
+            mgr->_closing_cv.notify_all();
+        }
+    } closing_guard {mgr, closing_id};
+
+    POpenLoadStreamRequest request;
+    request.mutable_load_id()->set_hi(closing_id.hi);
+    request.mutable_load_id()->set_lo(closing_id.lo);
+    request.set_src_id(0);
+    request.set_total_streams(1);
+
+    POpenLoadStreamResponse response;
+    brpc::Controller cntl;
+    std::promise<void> completed;
+    auto done = completed.get_future();
+    _service->open_load_stream(
+            &cntl, &request, &response,
+            google::protobuf::NewCallback(&completed, &std::promise<void>::set_value));
+    ASSERT_EQ(done.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+
+    EXPECT_TRUE(cntl.Failed());
+    EXPECT_NE(cntl.ErrorText().find("is closing"), std::string::npos) << cntl.ErrorText();
+    ASSERT_TRUE(response.has_status());
+    EXPECT_EQ(response.status().status_code(), TStatusCode::INTERNAL_ERROR);
+    ASSERT_GE(response.status().error_msgs_size(), 1);
+    EXPECT_NE(response.status().error_msgs(0).find("is closing"), std::string::npos);
 }
 
 TEST_F(InternalServiceLoadWorkPoolTest, RejectsLegacyLocalOutfileMarker) {
