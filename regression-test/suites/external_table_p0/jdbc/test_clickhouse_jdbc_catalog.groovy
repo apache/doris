@@ -26,10 +26,8 @@ suite("test_clickhouse_jdbc_catalog", "p0,external,clickhouse,external_docker,ex
         String ex_db_name = "doris_test";
         String clickhouse_port = context.config.otherConfigs.get("clickhouse_22_port");
         String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-        String s3_endpoint = getS3Endpoint()
-        String bucket = getS3BucketName()
-        String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/clickhouse-jdbc-0.4.2-all.jar"
-        String driver_url_7 = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/clickhouse-jdbc-0.7.1-patch1-all.jar"
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/clickhouse-jdbc-0.4.2-all.jar"
+        String driver_url_7 = "${getS3Url('https')}/regression/jdbc_driver/clickhouse-jdbc-0.7.1-patch1-all.jar"
 
         String inDorisTable = "test_clickhouse_jdbc_doris_in_tb";
 

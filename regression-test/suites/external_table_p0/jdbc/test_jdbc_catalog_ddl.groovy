@@ -22,9 +22,6 @@ suite("test_jdbc_catalog_ddl", "p0,external,mysql,external_docker,external_docke
 
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-java-5.1.49.jar"
     String mysql_port = context.config.otherConfigs.get("mysql_57_port");
 
     def wait_db_sync = { String ctl ->
@@ -52,6 +49,7 @@ suite("test_jdbc_catalog_ddl", "p0,external,mysql,external_docker,external_docke
     }
     // String driver_url = "mysql-connector-java-5.1.49.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-java-5.1.49.jar"
         String catalog_name = "test_jdbc_catalog_ddl";
         String temp_db = "test_jdbc_catalog_ddl_tmp_db"
 

@@ -54,3 +54,8 @@ regenerate the committed fixtures in a clean output directory. The MinIO setup
 mirrors that directory into `warehouse/lance_uuid` before `test_lance_uuid`. The
 generator independently reopens both canonical and metadata-only Arrow inputs
 and verifies scalar/list/struct/map UUIDs, NULLs, and ordinary fixed16 controls.
+
+## Iceberg REST storage selection
+
+Use `-c iceberg-rest-hdfs` for the local HDFS catalog, NameNode and DataNode.
+The full `-c iceberg-rest` stack requires the AWS, OSS, COS and OBS bucket settings.

@@ -104,7 +104,7 @@ enableKafkaTest=true
 enableTrinoConnectorTest = false
 
 s3Source = "aliyun"
-s3Endpoint = "oss-cn-hongkong-internal.aliyuncs.com"
+
 recycleServiceHttpAddress = "127.0.0.1:6000"
 
 pythonUdfRuntimeVersion = "3.12.11"
@@ -184,10 +184,7 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
 // Reviewed defaults for CI using the unmodified framework and rootless runtime.
 // Preserve other environments; addresses, local paths, credentials and build IDs are injected at deployment.
 if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
-    // Use the existing read-only regression fixtures in Hong Kong.
-    s3BucketName = "doris-regression-hk"
-    s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-    s3Region = "oss-cn-hongkong"
+    // The deployment supplies the fixture bucket and endpoint.
     s3Provider = "S3"
 }
 

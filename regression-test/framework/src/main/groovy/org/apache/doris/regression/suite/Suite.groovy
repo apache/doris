@@ -41,6 +41,7 @@ import org.apache.doris.regression.util.RowsetMetaUtils
 import org.apache.doris.thrift.TNetworkAddress
 import org.apache.doris.thrift.TSyncLoadForTabletsRequest
 import org.apache.doris.regression.RegressionTest
+import org.apache.doris.regression.StorageConfig
 import org.apache.doris.regression.action.FlightRecordAction
 import org.apache.doris.regression.action.BenchmarkAction
 import org.apache.doris.regression.action.ProfileAction
@@ -130,17 +131,25 @@ class Suite implements GroovyInterceptable {
         this.debugPoint = new DebugPoint(this)
     }
 
-    String getConf(String key, String defaultValue = null) {
-        String value = context.config.otherConfigs.get(key)
-        return value == null ? defaultValue : value
+    String getConf(String key) {
+        return context.config.otherConfigs.get(key)
+    }
+
+    String requireConf(String key) {
+        String value = getConf(key)
+        if (value == null || value.trim().isEmpty()) {
+            throw new IllegalArgumentException("Missing regression config: ${key}")
+        }
+        return value
     }
 
     String getSuiteConf(String key, String defaultValue = null) {
-        return getConf("suites." + name + "." + key, defaultValue)
+        String value = getConf("suites." + name + "." + key)
+        return value == null ? defaultValue : value
     }
 
     boolean isDorisTlsEnabled() {
-        return Boolean.parseBoolean(getConf("enableTLS", "false"))
+        return Boolean.parseBoolean(getConf("enableTLS"))
     }
 
     String getDorisHttpScheme() {
@@ -164,7 +173,7 @@ class Suite implements GroovyInterceptable {
     }
 
     List<String> getDorisConnectorTlsArgs() {
-        if (!Boolean.parseBoolean(getConf("enableTLS", "false"))) {
+        if (!isDorisTlsEnabled()) {
             return Collections.emptyList()
         }
 
@@ -186,7 +195,7 @@ class Suite implements GroovyInterceptable {
     }
 
     String getPythonUdfRuntimeVersion() {
-        return getConf("pythonUdfRuntimeVersion", "3.8.10")
+        return getConf("pythonUdfRuntimeVersion") ?: "3.8.10"
     }
 
     void onSuccess(Closure callback) {
@@ -1421,16 +1430,13 @@ class Suite implements GroovyInterceptable {
         return context.config.otherConfigs.get("s3SessionToken")
     }
 
-    String getS3Url() {
-        String s3BucketName = context.config.otherConfigs.get("s3BucketName");
-        if (context.config.otherConfigs.get("s3Provider").toUpperCase() == "AZURE") {
-            String accountName = context.config.otherConfigs.get("ak");
-            String s3Url = "http://${accountName}.blob.core.windows.net/${s3BucketName}"
-            return s3Url
-        }
-        String s3Endpoint = context.config.otherConfigs.get("s3Endpoint");
-        String s3Url = "http://${s3BucketName}.${s3Endpoint}"
-        return s3Url
+    String storageEndpoint(String key) {
+        return StorageConfig.endpointUrl(requireConf(key))
+    }
+
+    String getS3Url(String defaultScheme = "http") {
+        return StorageConfig.fixtureUrl(requireConf("s3Provider"), requireConf("s3BucketName"),
+                requireConf("s3Endpoint"), defaultScheme)
     }
 
     synchronized AmazonS3 getS3Client() {

@@ -18,10 +18,8 @@
 suite("test_oracle_all_types_select", "p0,external,oracle,external_docker,external_docker_oracle") {
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/ojdbc8.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/ojdbc8.jar"
         String oracle_port = context.config.otherConfigs.get("oracle_11_port");
         String SID = "XE";
 

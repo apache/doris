@@ -142,7 +142,6 @@ es_8_port=39200
 cacheDataPath = "/data/regression/"
 
 s3Source = "aliyun"
-s3Endpoint = "oss-cn-hongkong-internal.aliyuncs.com"
 
 //arrow flight sql test config
 extArrowFlightSqlHost = "127.0.0.1"
@@ -182,9 +181,16 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
 // Reviewed defaults for CI using the unmodified framework and rootless runtime.
 // Preserve other environments; addresses, local paths, credentials and build IDs are injected at deployment.
 if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
-    // Use the existing read-only regression fixtures in Hong Kong.
-    s3BucketName = "doris-regression-hk"
-    s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-    s3Region = "oss-cn-hongkong"
+    // The deployment supplies the fixture bucket and endpoint.
     s3Provider = "S3"
+}
+
+pythonUdfRuntimeVersion = "3.8.10"
+
+// Import fixture settings through the conf file so storage suites never read the runner environment.
+["s3BucketName", "s3Endpoint", "s3Region", "ossBucket", "ossEndpoint", "ossRegion"].each { key ->
+    String value = System.getenv(key)
+    if (value?.trim()) {
+        this.setProperty(key, value)
+    }
 }

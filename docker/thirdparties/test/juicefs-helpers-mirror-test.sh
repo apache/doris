@@ -19,6 +19,7 @@
 set -eo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
+unset s3BucketName s3Endpoint JUICEFS_THIRDPARTY_REPOSITORY_URL REPOSITORY_URL JUICEFS_DEFAULT_THIRDPARTY_REPOSITORY_URL
 . "${ROOT}/juicefs-helpers.sh"
 
 fail() {
@@ -40,17 +41,17 @@ assert_lines() {
     [[ "${actual}" == "${expected}" ]] || fail "expected lines:\n${expected}\nactual:\n${actual}"
 }
 
-assert_lines $'https://doris-thirdparty-repo.bj.bcebos.com/thirdparty/juicefs-hadoop-1.3.1.jar\nhttps://repo1.maven.org/maven2/io/juicefs/juicefs-hadoop/1.3.1/juicefs-hadoop-1.3.1.jar' \
+assert_lines $'https://repo1.maven.org/maven2/io/juicefs/juicefs-hadoop/1.3.1/juicefs-hadoop-1.3.1.jar' \
     juicefs_hadoop_jar_download_urls 1.3.1
 
 (
     unset JUICEFS_THIRDPARTY_REPOSITORY_URL
     unset REPOSITORY_URL
     unset JUICEFS_DEFAULT_THIRDPARTY_REPOSITORY_URL
-    s3BucketName="doris-regression-bj"
-    s3Endpoint="oss-cn-beijing.aliyuncs.com"
+    s3BucketName="fixture-bucket"
+    s3Endpoint="oss.example.com"
     . "${ROOT}/juicefs-helpers.sh"
-    assert_eq "https://doris-regression-bj.oss-cn-beijing.aliyuncs.com/regression/datalake/thirdparty/juicefs" \
+    assert_eq "https://fixture-bucket.oss.example.com/regression/datalake/thirdparty/juicefs" \
         "$(juicefs_thirdparty_repository_url)"
 )
 
@@ -58,7 +59,7 @@ REPOSITORY_URL="https://mirror.example.com/thirdparty/" \
 assert_lines $'https://mirror.example.com/thirdparty/juicefs-hadoop-1.3.1.jar\nhttps://repo1.maven.org/maven2/io/juicefs/juicefs-hadoop/1.3.1/juicefs-hadoop-1.3.1.jar' \
     juicefs_hadoop_jar_download_urls 1.3.1
 
-assert_eq "https://doris-thirdparty-repo.bj.bcebos.com/thirdparty/juicefs-1.3.1-linux-amd64.tar.gz" \
+assert_eq "" \
     "$(juicefs_cli_archive_mirror_url 1.3.1)"
 
 REPOSITORY_URL="https://mirror.example.com/thirdparty/" \

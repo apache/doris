@@ -20,14 +20,12 @@ import java.sql.DriverManager
 suite("test_mysql_jdbc_catalog_write_transaction", "p0,external") {
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = context.config.otherConfigs.get("jdbcDriverUrl") ?:
-            "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         return;
     }
 
+    String driver_url = context.config.otherConfigs.get("jdbcDriverUrl") ?:
+            "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     String catalog_name = "mysql_jdbc_write_transaction_test";
     String ex_db_name = "doris_test";
     String mysql_port = context.config.otherConfigs.get("mysql_57_port");
