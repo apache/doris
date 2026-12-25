@@ -66,14 +66,24 @@ suite("test_agg_state_empty_partials") {
         ) aggregate key(k) distributed by hash(k) buckets 1
         properties("replication_num"="1", "disable_auto_compaction"="true")
     """
-    // Store empty, real zero, cancellation, and a mixture of empty and nonempty
-    // states in different rowsets. The nullable column also covers all-NULL input.
+    def emptyStates = """
+        select sum_combine(number) s, sum_combine(nullable(number)) n,
+               bitmap_intersect_combine(bitmap_empty()) b
+        from numbers("number"="3") where number * number = 5
+    """
+    // Empty SUM_COMBINE produces SQL NULL. GENERIC columns require a serialized state.
+    test {
+        sql "insert into agg_state_empty_partials select 1, s, n, b from (${emptyStates}) t"
+        exception "null value for not null column"
+    }
+
+    // UNION skips NULL inputs and materializes a storable empty state. Mix these
+    // with zero, cancellation and nonempty states in separate rowsets below.
     for (def key : [1, 2, 3, 4]) {
         sql """
             insert into agg_state_empty_partials
-            select ${key}, sum_combine(number), sum_combine(nullable(number)),
-                   bitmap_intersect_combine(bitmap_empty())
-            from numbers("number"="3") where number * number = 5
+            select ${key}, sum_union(s), sum_union(n), bitmap_intersect_union(b)
+            from (${emptyStates}) t
         """
     }
     sql """
