@@ -64,6 +64,7 @@
 #include "storage/olap_common.h"
 #include "storage/segment/variant/nested_group_provider.h"
 #include "util/defer_op.h"
+#include "util/hash_util.hpp"
 #include "util/thrift_util.h"
 
 namespace doris {
@@ -120,6 +121,16 @@ namespace {
 InvertedIndexQueryCache::CacheKey dsl_cache_key(const std::string& seg_prefix,
                                                 const std::string& signature) {
     return {seg_prefix, "__search_dsl_2vl__", InvertedIndexQueryType::SEARCH_DSL_QUERY, signature};
+}
+
+// Names the rows a SEARCH was restricted to. Its result holds matches among those rows only, so
+// the cache may serve it to a run restricted to exactly the same rows and to no other.
+std::string candidate_signature(const roaring::Roaring& candidates) {
+    std::string rows(candidates.getSizeInBytes(), '\0');
+    candidates.write(rows.data());
+    const auto digest = XXH_INLINE_XXH128(rows.data(), rows.size(), 0);
+    return fmt::format("|candidates={}:{:016x}{:016x}", candidates.cardinality(), digest.high64,
+                       digest.low64);
 }
 
 bool lookup_dsl_result(InvertedIndexQueryCache* cache, const std::string& seg_prefix,
@@ -504,6 +515,8 @@ Status FunctionSearch::_evaluate_search_param(
     const bool coalesce = !enable_scoring && !is_nested_query && root_candidates == nullptr;
     std::string seg_prefix;
     std::string dsl_sig;
+    // The signature the result of this run is cached under.
+    std::string result_sig;
     bool cache_usable = false;
     if (dsl_cache != nullptr || coalesce) {
         seg_prefix = extract_segment_prefix(iterators);
@@ -517,7 +530,14 @@ Status FunctionSearch::_evaluate_search_param(
                 int64_t lookup_dummy = 0;
                 SCOPED_RAW_TIMER(outer_stats ? &outer_stats->inverted_index_lookup_timer
                                              : &lookup_dummy);
+                // The rows of the whole segment also answer a run within candidates, which reads
+                // its result only within them.
                 dsl_hit = lookup_dsl_result(dsl_cache, seg_prefix, dsl_sig, &bitmap_result);
+                result_sig = dsl_sig;
+                if (!dsl_hit && root_candidates != nullptr && !is_nested_query) {
+                    result_sig += candidate_signature(*root_candidates);
+                    dsl_hit = lookup_dsl_result(dsl_cache, seg_prefix, result_sig, &bitmap_result);
+                }
             }
             if (dsl_hit) {
                 if (outer_stats) {
@@ -683,9 +703,9 @@ Status FunctionSearch::_evaluate_search_param(
         flight_rows = std::make_shared<const roaring::Roaring>(*bitmap_result.get_data_bitmap());
     }
 
-    // A result read within candidates is partial and stays out of the cache.
-    if (dsl_cache && cache_usable && root_candidates == nullptr) {
-        insert_dsl_result(dsl_cache, seg_prefix, dsl_sig, bitmap_result);
+    // A result read within candidates is partial; its signature names the candidates.
+    if (dsl_cache && cache_usable) {
+        insert_dsl_result(dsl_cache, seg_prefix, result_sig, bitmap_result);
     }
 
     return Status::OK();
