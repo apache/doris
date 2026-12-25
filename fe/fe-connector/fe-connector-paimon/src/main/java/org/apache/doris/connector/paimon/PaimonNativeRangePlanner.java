@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 
 import org.apache.paimon.table.source.DataSplit;
@@ -34,6 +35,13 @@ import java.util.function.UnaryOperator;
 
 /** Expands the raw files of a native DataSplit, keeping each deletion vector with its file. */
 final class PaimonNativeRangePlanner {
+    private static final String MAX_INITIAL_FILE_SPLIT_SIZE = "max_initial_file_split_size";
+    private static final String MAX_INITIAL_FILE_SPLIT_NUM = "max_initial_file_split_num";
+    private static final String MAX_FILE_SPLIT_NUM = "max_file_split_num";
+    private static final long DEFAULT_MAX_INITIAL_FILE_SPLIT_SIZE = 32L * 1024 * 1024;
+    private static final long DEFAULT_MAX_INITIAL_FILE_SPLIT_NUM = 200L;
+    private static final long DEFAULT_MAX_FILE_SPLIT_NUM = 100000L;
+
     private final String defaultFileFormat;
     private final UnaryOperator<String> normalizeUri;
     private final List<Integer> blobDescriptorFieldIds;
@@ -144,5 +152,48 @@ final class PaimonNativeRangePlanner {
             return Optional.of("parquet");
         }
         return Optional.empty();
+    }
+
+    static long determineTargetSplitSize(long fileSplitSize, long maxInitialSplitSize, long maxSplitSize,
+            long maxInitialSplitNum, long maxFileSplitNum, long totalNativeFileSize) {
+        if (fileSplitSize > 0) {
+            return fileSplitSize;
+        }
+        long result = (totalNativeFileSize >= maxSplitSize * maxInitialSplitNum)
+                ? maxSplitSize : maxInitialSplitSize;
+        if (maxFileSplitNum > 0 && totalNativeFileSize > 0) {
+            long minSplitSizeForMaxNum = (totalNativeFileSize + maxFileSplitNum - 1L) / maxFileSplitNum;
+            result = Math.max(result, minSplitSizeForMaxNum);
+        }
+        return result;
+    }
+
+    // Bound the number of ranges using the total size of all native-eligible files in this scan.
+    static long resolveTargetSplitSize(ConnectorSession session, List<DataSplit> dataSplits, long coarseSplitSize) {
+        long totalNativeFileSize = 0;
+        for (DataSplit dataSplit : dataSplits) {
+            Optional<List<RawFile>> rawFiles = dataSplit.convertToRawFiles();
+            if (!PaimonNativeReadChecks.supportNativeReader(rawFiles)) {
+                continue;
+            }
+            for (RawFile file : rawFiles.get()) {
+                totalNativeFileSize += file.fileSize();
+            }
+        }
+        long maxFileSplitNum = PaimonScanUtils.sessionLong(session, MAX_FILE_SPLIT_NUM, DEFAULT_MAX_FILE_SPLIT_NUM);
+        if (coarseSplitSize > 0) {
+            // The dedicated target replaces file_split_size, but keeps the count-derived bound.
+            return maxFileSplitNum > 0 && totalNativeFileSize > 0
+                    ? Math.max(coarseSplitSize, (totalNativeFileSize + maxFileSplitNum - 1L) / maxFileSplitNum)
+                    : coarseSplitSize;
+        }
+        return determineTargetSplitSize(
+                PaimonScanUtils.sessionLong(session, PaimonScanUtils.FILE_SPLIT_SIZE, 0L),
+                PaimonScanUtils.sessionLong(session, MAX_INITIAL_FILE_SPLIT_SIZE, DEFAULT_MAX_INITIAL_FILE_SPLIT_SIZE),
+                PaimonScanUtils.sessionLong(session, PaimonScanUtils.MAX_FILE_SPLIT_SIZE,
+                        PaimonScanUtils.DEFAULT_MAX_FILE_SPLIT_SIZE),
+                PaimonScanUtils.sessionLong(session, MAX_INITIAL_FILE_SPLIT_NUM, DEFAULT_MAX_INITIAL_FILE_SPLIT_NUM),
+                maxFileSplitNum,
+                totalNativeFileSize);
     }
 }

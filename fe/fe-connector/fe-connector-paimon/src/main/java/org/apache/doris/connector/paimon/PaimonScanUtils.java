@@ -34,9 +34,12 @@ import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.DataSplit;
-import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.RowDataToObjectArrayConverter;
@@ -51,7 +54,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 /** Shared scan utilities for file ranges, partition values and storage properties. */
 final class PaimonScanUtils {
@@ -65,20 +67,9 @@ final class PaimonScanUtils {
 
     static final String SCAN_REUSE_NAMESPACE = "paimon.scan-reuse";
 
-    // FIX-NATIVE-SUBSPLIT (M-3): file-split session vars (byte-identical to SessionVariable.{FILE_SPLIT_SIZE,
-    // MAX_INITIAL_FILE_SPLIT_SIZE, MAX_FILE_SPLIT_SIZE, MAX_INITIAL_FILE_SPLIT_NUM, MAX_FILE_SPLIT_NUM}),
-    // read via the same VariableMgr.toMap channel as FORCE_JNI_SCANNER. They drive the native
-    // sub-split target size, mirroring legacy PaimonScanNode.determineTargetFileSplitSize without
-    // importing fe-core SessionVariable/FileSplitter. Defaults below are byte-identical to SessionVariable.
-    private static final String FILE_SPLIT_SIZE = "file_split_size";
-    private static final String MAX_INITIAL_FILE_SPLIT_SIZE = "max_initial_file_split_size";
-    private static final String MAX_FILE_SPLIT_SIZE = "max_file_split_size";
-    private static final String MAX_INITIAL_FILE_SPLIT_NUM = "max_initial_file_split_num";
-    private static final String MAX_FILE_SPLIT_NUM = "max_file_split_num";
-    private static final long DEFAULT_MAX_INITIAL_FILE_SPLIT_SIZE = 32L * 1024 * 1024;
-    private static final long DEFAULT_MAX_FILE_SPLIT_SIZE = 64L * 1024 * 1024;
-    private static final long DEFAULT_MAX_INITIAL_FILE_SPLIT_NUM = 200L;
-    private static final long DEFAULT_MAX_FILE_SPLIT_NUM = 100000L;
+    static final String FILE_SPLIT_SIZE = "file_split_size";
+    static final String MAX_FILE_SPLIT_SIZE = "max_file_split_size";
+    static final long DEFAULT_MAX_FILE_SPLIT_SIZE = 64L * 1024 * 1024;
 
     static final String PAIMON_BINLOG_SYSTEM_TABLE = "binlog";
 
@@ -142,70 +133,7 @@ final class PaimonScanUtils {
         return raw == null ? Collections.emptyMap() : new HashMap<>(raw);
     }
 
-    /**
-     * Computes the native target file split size, porting legacy
-     * {@code PaimonScanNode.determineTargetFileSplitSize} + {@code FileQueryScanNode.applyMaxFileSplitNumLimit}
-     * with plain longs (the connector cannot import {@code SessionVariable}). The legacy
-     * {@code isBatchMode -> 0} branch is omitted: paimon is never batch-mode on the plugin path. Pure
-     * static so the heuristic is unit-testable.
-     */
-    static long determineTargetSplitSize(long fileSplitSize, long maxInitialSplitSize, long maxSplitSize,
-            long maxInitialSplitNum, long maxFileSplitNum, long totalNativeFileSize) {
-        if (fileSplitSize > 0) {
-            return fileSplitSize;
-        }
-        long result = (totalNativeFileSize >= maxSplitSize * maxInitialSplitNum)
-                ? maxSplitSize : maxInitialSplitSize;
-        if (maxFileSplitNum > 0 && totalNativeFileSize > 0) {
-            long minSplitSizeForMaxNum = (totalNativeFileSize + maxFileSplitNum - 1L) / maxFileSplitNum;
-            result = Math.max(result, minSplitSizeForMaxNum);
-        }
-        return result;
-    }
-
-    /**
-     * Reads the 5 file-split session vars (VariableMgr.toMap channel) and sums the native-eligible
-     * file sizes across {@code dataSplits}, then delegates to the pure-static
-     * {@link #determineTargetSplitSize}. Mirrors legacy {@code determineTargetFileSplitSize}'s
-     * once-per-scan computation (summing eligible raw files, like
-     * {@code PaimonScanNode.java:552-564}).
-     */
-    static long resolveTargetSplitSize(ConnectorSession session, List<DataSplit> dataSplits, long coarseSplitSize) {
-        long totalNativeFileSize = 0;
-        for (DataSplit dataSplit : dataSplits) {
-            Optional<List<RawFile>> rawFiles = dataSplit.convertToRawFiles();
-            if (!PaimonNativeReadChecks.supportNativeReader(rawFiles)) {
-                continue;
-            }
-            for (RawFile file : rawFiles.get()) {
-                totalNativeFileSize += file.fileSize();
-            }
-        }
-        long maxFileSplitNum = sessionLong(session, MAX_FILE_SPLIT_NUM, DEFAULT_MAX_FILE_SPLIT_NUM);
-        if (coarseSplitSize > 0) {
-            // The dedicated target replaces file_split_size, but keeps the count-derived bound.
-            return maxFileSplitNum > 0 && totalNativeFileSize > 0
-                    ? Math.max(coarseSplitSize, (totalNativeFileSize + maxFileSplitNum - 1L) / maxFileSplitNum)
-                    : coarseSplitSize;
-        }
-        return determineTargetSplitSize(
-                sessionLong(session, FILE_SPLIT_SIZE, 0L),
-                sessionLong(session, MAX_INITIAL_FILE_SPLIT_SIZE, DEFAULT_MAX_INITIAL_FILE_SPLIT_SIZE),
-                sessionLong(session, MAX_FILE_SPLIT_SIZE, DEFAULT_MAX_FILE_SPLIT_SIZE),
-                sessionLong(session, MAX_INITIAL_FILE_SPLIT_NUM, DEFAULT_MAX_INITIAL_FILE_SPLIT_NUM),
-                maxFileSplitNum,
-                totalNativeFileSize);
-    }
-
-    /**
-     * The proportional-weight denominator (FIX-A1) = legacy scan-level {@code targetSplitSize}
-     * ({@code PaimonScanNode:497-500}): {@code file_split_size} when set ({@code > 0}), else
-     * {@code max_file_split_size} (default 64 MB). Exact parity with legacy
-     * {@code getFileSplitSize() > 0 ? getFileSplitSize() : getMaxSplitSize()}. This is DISTINCT from
-     * {@link #resolveTargetSplitSize} (the native file-splitting granularity); it is the divisor for the FE
-     * {@code FileSplit} proportional split weight and is applied to EVERY split type (native / JNI / count),
-     * even under COUNT(*) pushdown where the file-splitting size is 0.
-     */
+    // All readers use the same weight denominator, independent of native range sizing.
     static long resolveSplitWeightDenominator(ConnectorSession session) {
         long fileSplitSize = sessionLong(session, FILE_SPLIT_SIZE, 0L);
         return fileSplitSize > 0
@@ -218,7 +146,7 @@ final class PaimonScanUtils {
      * back to {@code defaultValue} when absent/blank/unparseable. Mirrors the null-tolerant
      * {@link #isForceJniScannerEnabled} pattern.
      */
-    private static long sessionLong(ConnectorSession session, String key, long defaultValue) {
+    static long sessionLong(ConnectorSession session, String key, long defaultValue) {
         if (session == null) {
             return defaultValue;
         }
@@ -341,6 +269,30 @@ final class PaimonScanUtils {
             return defaultFileFormat;
         }
         return PaimonNativeRangePlanner.getFileFormatBySuffix("/" + files.get(0).fileName()).orElse(defaultFileFormat);
+    }
+
+    static boolean containsTimestampLtz(DataType type) {
+        if (type == null) {
+            return false;
+        }
+        if (type.getTypeRoot() == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
+            return true;
+        }
+        if (type instanceof ArrayType) {
+            return containsTimestampLtz(((ArrayType) type).getElementType());
+        }
+        if (type instanceof MapType) {
+            MapType map = (MapType) type;
+            return containsTimestampLtz(map.getKeyType()) || containsTimestampLtz(map.getValueType());
+        }
+        if (type instanceof MultisetType) {
+            return containsTimestampLtz(((MultisetType) type).getElementType());
+        }
+        if (type instanceof RowType) {
+            return ((RowType) type).getFields().stream()
+                    .anyMatch(field -> containsTimestampLtz(field.type()));
+        }
+        return false;
     }
 
     static boolean requiresMetadataColumns(List<ConnectorColumnHandle> columns) {

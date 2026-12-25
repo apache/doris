@@ -87,8 +87,12 @@ final class PaimonVectorScanPlanner {
             return Optional.empty();
         }
         FileStoreTable table = (FileStoreTable) resolved;
-        PaimonRustReadChecks checks = new PaimonRustReadChecks(session,
-                backendCapabilities.contains(PaimonRustReadChecks.BACKEND_CAPABILITY), table,
+        boolean rustEnabled = PaimonRustReadChecks.isEnabled(session,
+                backendCapabilities.contains(PaimonRustReadChecks.BACKEND_CAPABILITY));
+        if (!rustEnabled) {
+            return Optional.empty();
+        }
+        PaimonRustReadChecks checks = new PaimonRustReadChecks(table,
                 PaimonScanUtils.backendStorageProperties(context),
                 PaimonScanUtils.usesFallbackRead(table, paimonHandle), false, false);
         if (!checks.canPlanVectorSearch()) {
@@ -225,7 +229,7 @@ final class PaimonVectorScanPlanner {
             DataSplit data = bucket.dataSplit();
             if (PaimonRustReadChecks.splitHasExternalFiles(data)
                     || (PaimonRustReadChecks.splitHasOrcFile(data) && table.schema().fields().stream()
-                            .anyMatch(field -> PaimonRustReadChecks.containsTimestampLtz(field.type())))) {
+                            .anyMatch(field -> PaimonScanUtils.containsTimestampLtz(field.type())))) {
                 throw new IllegalArgumentException("Unsupported storage layout for Paimon vector search");
             }
             ranges.add(new PaimonScanRange.Builder()

@@ -4068,17 +4068,17 @@ public class PaimonScanPlanProviderTest {
 
         // file_split_size > 0 wins outright (legacy: the explicit override short-circuit).
         Assertions.assertEquals(7L,
-                PaimonScanUtils.determineTargetSplitSize(7L, init, max, initNum, maxNum, 999L * MB));
+                PaimonNativeRangePlanner.determineTargetSplitSize(7L, init, max, initNum, maxNum, 999L * MB));
         // total below max*initNum (64MB*200 = 12800MB) -> initial split size (32MB).
         Assertions.assertEquals(init,
-                PaimonScanUtils.determineTargetSplitSize(0L, init, max, initNum, maxNum, 1024L * MB));
+                PaimonNativeRangePlanner.determineTargetSplitSize(0L, init, max, initNum, maxNum, 1024L * MB));
         // total at/above max*initNum -> max split size (64MB).
         Assertions.assertEquals(max,
-                PaimonScanUtils.determineTargetSplitSize(0L, init, max, initNum, maxNum, 20000L * MB));
+                PaimonNativeRangePlanner.determineTargetSplitSize(0L, init, max, initNum, maxNum, 20000L * MB));
         // max_file_split_num floor raises the size above the heuristic: ceil(total/maxNum) > 64MB.
         long hugeTotal = 10_000_000L * MB;   // ceil(/100000) = 100MB > 64MB
         Assertions.assertEquals((hugeTotal + maxNum - 1L) / maxNum,
-                PaimonScanUtils.determineTargetSplitSize(0L, init, max, initNum, maxNum, hugeTotal),
+                PaimonNativeRangePlanner.determineTargetSplitSize(0L, init, max, initNum, maxNum, hugeTotal),
                 "max_file_split_num floor (ceil(total/maxNum)) must raise the target above 64MB");
     }
 

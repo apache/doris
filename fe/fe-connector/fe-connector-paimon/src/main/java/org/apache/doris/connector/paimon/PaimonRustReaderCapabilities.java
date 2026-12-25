@@ -40,6 +40,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -82,7 +83,7 @@ final class PaimonRustReaderCapabilities {
         // Mirror TableRead::read_pk. Streaming files and materialized DV splits bypass
         // sort-merge entirely. Even a single non-raw file can retain batches during reduction.
         boolean merge = primaryKey && !split.isStreaming() && (deletionVectors
-                ? !PaimonRustReadChecks.isFullyMaterializedPkDvSplit(split)
+                ? !isFullyMaterializedPkDvSplit(split)
                 : requiresReduction || !split.rawConvertible());
         if (merge && split.dataFiles().size() > MAX_MERGE_FILES) {
             return false;
@@ -121,6 +122,19 @@ final class PaimonRustReaderCapabilities {
             // Failure to establish compatibility must not opt a historical file into Rust.
             return false;
         }
+    }
+
+    static boolean isFullyMaterializedPkDvSplit(DataSplit split) {
+        if (!split.rawConvertible()) {
+            return false;
+        }
+        for (DataFileMeta file : split.dataFiles()) {
+            Optional<Long> deleteRowCount = file.deleteRowCount();
+            if (file.level() == 0 || !deleteRowCount.isPresent() || deleteRowCount.get() != 0L) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean hasCompatibleSchemaVersion(TableSchema schema) {
