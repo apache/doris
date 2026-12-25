@@ -64,6 +64,7 @@ import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.tvf.source.TVFScanNode;
 import org.apache.doris.filesystem.FileEntry;
 import org.apache.doris.filesystem.Location;
+import org.apache.doris.filesystem.properties.HadoopClientOptions;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -306,6 +307,7 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
 
     // The keys in properties map need to be lowercase.
     protected Map<String, String> parseCommonProperties(Map<String, String> properties) throws AnalysisException {
+        properties = HadoopClientOptions.forStatement(properties);
         Map<String, String> mergedProperties = Maps.newHashMap();
         if (properties.containsKey("resource")) {
             String name = properties.get("resource");

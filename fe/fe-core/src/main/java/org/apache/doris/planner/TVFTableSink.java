@@ -25,6 +25,10 @@ import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.OrcFileFormatProperties;
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.datasource.storage.StorageTypeId;
+import org.apache.doris.filesystem.Location;
+import org.apache.doris.filesystem.properties.HadoopClientOptions;
+import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
@@ -35,10 +39,13 @@ import org.apache.doris.thrift.TTVFTableSink;
 import org.apache.doris.thrift.TTVFWriterType;
 
 import com.google.common.collect.Maps;
+import org.apache.commons.lang3.StringUtils;
 
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * TVFTableSink is used for INSERT INTO tvf_name(properties) SELECT ...
@@ -52,6 +59,7 @@ public class TVFTableSink extends DataSink {
     // (the "file_name_padding" property). _file_idx on the BE is a 32-bit int, so 10 digits
     // covers its full range.
     private static final int MAX_FILE_NAME_PADDING = 10;
+    private static final Pattern HIERARCHICAL_SCHEME = Pattern.compile("[a-zA-Z][a-zA-Z0-9+.-]*:/");
 
     private final PlanNodeId exchNodeId;
     private final String tvfName;
@@ -114,6 +122,7 @@ public class TVFTableSink extends DataSink {
         tSink.setFileType(fileType);
 
         // --- 2. Parse storage/connection properties (reuse read-side storage adapter) ---
+        String filePath = properties.get("file_path");
         Map<String, String> backendConnectProps;
         if (tvfName.equals("local")) {
             // Local TVF: pass properties as-is (same as the local backend config map)
@@ -122,14 +131,21 @@ public class TVFTableSink extends DataSink {
             // S3/HDFS: use the storage adapter to normalize connection property keys
             // (e.g. "s3.endpoint" -> "AWS_ENDPOINT", "hadoop.username" -> hadoop config)
             try {
-                StorageAdapter storageAdapter = StorageAdapter.of(propsCopy);
+                propsCopy.remove("file_path");
+                StorageAdapter storageAdapter = bindRemoteStorage(tvfName, propsCopy, filePath);
                 backendConnectProps = storageAdapter.getBackendConfigProperties();
+                if (fileType == TFileType.FILE_HDFS) {
+                    filePath = normalizeSinkPath(storageAdapter, filePath, backendConnectProps);
+                    // OSS-HDFS expands the bucket authority. The native writer strips this exact prefix.
+                    if (storageAdapter.getType() == StorageTypeId.OSS_HDFS) {
+                        backendConnectProps.put("fs.defaultFS", ossHdfsRoot(filePath));
+                    }
+                }
             } catch (Exception e) {
                 throw new AnalysisException("Failed to parse storage properties: " + e.getMessage(), e);
             }
         }
 
-        String filePath = properties.get("file_path");
         tSink.setFilePath(filePath);
 
         // Set normalized properties for BE
@@ -202,6 +218,80 @@ public class TVFTableSink extends DataSink {
 
         tDataSink = new TDataSink(TDataSinkType.TVF_TABLE_SINK);
         tDataSink.setTvfTableSink(tSink);
+    }
+
+    public static StorageAdapter bindRemoteStorage(String tvfName, Map<String, String> properties, String filePath) {
+        if ("hdfs".equals(tvfName)) {
+            if (HadoopClientOptions.isRemoteHadoopUri(filePath)) {
+                properties.put("uri", filePath);
+            }
+            HadoopClientOptions.bindViewFsRoot(properties, List.of(filePath));
+        }
+        StorageAdapter adapter = StorageAdapter.of(properties);
+        adapter.checkStorageKind("hdfs".equals(tvfName) ? StorageKind.HDFS_COMPATIBLE : StorageKind.OBJECT_STORAGE);
+        return adapter;
+    }
+
+    /** Resolve unqualified paths against the bound provider before both cleanup and writing. */
+    public static String normalizeSinkPath(StorageAdapter adapter, String filePath) {
+        String location = normalizeSinkPath(adapter, filePath, adapter.getBackendConfigProperties());
+        if (!StringUtils.startsWithIgnoreCase(location, "viewfs://")) {
+            return location;
+        }
+        // The writer consumes a URI, while cleanup uses Hadoop Path(String) with a literal
+        // authority. If the decoded name contains '/', let Hadoop qualify the absolute path
+        // with the bound default URI instead of treating part of the name as a directory.
+        URI root = HadoopClientOptions.fileSystemRoot(location);
+        if (root.getRawAuthority() == null || root.getRawAuthority().equals(root.getAuthority())) {
+            return location;
+        }
+        String path = location.substring(root.toString().length());
+        return root.getAuthority().contains("/") ? path : root.getScheme() + "://" + root.getAuthority() + path;
+    }
+
+    private static String normalizeSinkPath(StorageAdapter adapter, String filePath,
+            Map<String, String> backendConnectProps) {
+        // Match scheme:/ and scheme:// without parsing the filename. A relative directory can
+        // contain a literal colon, as in snapshot:2026-12-18/out_.
+        if (adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE
+                && StringUtils.isNotBlank(filePath) && !HIERARCHICAL_SCHEME.matcher(filePath).lookingAt()) {
+            String defaultFs = backendConnectProps.get("fs.defaultFS");
+            // The native writer strips the root before Hadoop parses the remaining path.
+            // A leading // would turn the first directory into an authority.
+            if (StringUtils.isNotBlank(defaultFs) && filePath.startsWith("//")) {
+                filePath = "/" + StringUtils.stripStart(filePath, "/");
+            }
+            boolean viewFs = StringUtils.startsWithIgnoreCase(defaultFs, "viewfs:/");
+            if ((viewFs || StringUtils.startsWithIgnoreCase(defaultFs, "hdfs://"))
+                    && adapter.getSpiProperties().getSupportedSchemes().contains(viewFs ? "viewfs" : "hdfs")) {
+                URI uri = URI.create(defaultFs);
+                // HDFS and ViewFS ignore directories in their default URI. Use the same root
+                // for cleanup and both writer configurations. ViewFS also has an unnamed table.
+                if ((viewFs || uri.getRawAuthority() != null) && uri.getPath().length() > 1) {
+                    defaultFs = HadoopClientOptions.defaultFsFromUri(uri);
+                    backendConnectProps.put("fs.defaultFS", defaultFs);
+                }
+                // Whole-URI encoding would turn the IPv6 brackets into path characters.
+                if (StringUtils.startsWithIgnoreCase(defaultFs, "hdfs://[")) {
+                    return Location.of(defaultFs).resolve(filePath).uri();
+                }
+            }
+            if (StringUtils.isNotBlank(defaultFs)) {
+                filePath = Location.of(defaultFs).resolve(filePath).uri();
+            }
+        }
+        if (adapter.getType() == StorageTypeId.OSS_HDFS) {
+            // Only the authority needs endpoint normalization. Hadoop paths can contain literal
+            // spaces, percent signs and other characters that a URI parser would reject or reinterpret.
+            String root = ossHdfsRoot(filePath);
+            return adapter.validateAndNormalizeUri(root) + filePath.substring(root.length());
+        }
+        return adapter.validateAndNormalizeUri(filePath);
+    }
+
+    private static String ossHdfsRoot(String filePath) {
+        int pathStart = filePath.indexOf('/', "oss://".length());
+        return pathStart < 0 ? filePath : filePath.substring(0, pathStart);
     }
 
     private TFileType getFileType(String tvfName) throws AnalysisException {

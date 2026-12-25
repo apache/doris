@@ -19,10 +19,14 @@ package org.apache.doris.filesystem.hdfs.properties;
 
 import org.apache.doris.filesystem.hdfs.HdfsConfigBuilder;
 
+import org.apache.hadoop.fs.viewfs.ViewFileSystem;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -34,6 +38,185 @@ class HdfsPropertiesTest {
         HdfsProperties props = new HdfsProperties(raw);
         props.initNormalizeAndCheckProps();
         return props.getBackendConfigProperties();
+    }
+
+    @Test
+    void resolvesSiteSelectorAgainstResourceOverrides(@TempDir Path tmp) throws Exception {
+        String selector = "fs.viewfs.mounttable.default.name.key";
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        Path site = tmp.resolve("core-site.xml");
+        Files.writeString(site, "<configuration><property><name>dfs.nameservices</name><value>team</value></property>"
+                + "<property><name>" + selector + "</name><value>${dfs.nameservices}</value></property></configuration>");
+        Map<String, String> resolved = resolve(Map.of(
+                "hadoop.config.resources", site.toString(), "fs.defaultFS", "viewfs:///",
+                "dfs.nameservices", "team.reporting", "dfs.ha.namenodes.team.reporting", "nn1,nn2",
+                "dfs.namenode.rpc-address.team.reporting.nn1", "host1:8020",
+                "dfs.namenode.rpc-address.team.reporting.nn2", "host2:8020",
+                "dfs.client.failover.proxy.provider.team.reporting",
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider",
+                mount, "hdfs://nn/reports"));
+        Assertions.assertEquals("${dfs.nameservices}", resolved.get(selector));
+        Assertions.assertEquals("team.reporting", HdfsConfigBuilder.build(resolved).get(selector));
+        Assertions.assertEquals("hdfs://nn/reports", resolved.get(mount));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "viewfs://team%2Freporting/, team/reporting",
+            "viewfs://team.linkNfly.prod%2Farchive/, team.linkNfly.prod/archive",
+            "viewfs://team.linkNfly.prod/, team.linkNfly.prod",
+            "viewfs://team%2ElinkRegex.prod/, team.linkRegex.prod",
+            "viewfs:///, team"
+    })
+    void selectsSameMountAsHadoop(String path, String table) throws Exception {
+        String mount = "fs.viewfs.mounttable." + table + ".link./warehouse";
+        String target = "hdfs://nn/reports,2026";
+        Map<String, String> props = resolve(Map.of(
+                "uri", path + "warehouse/file", "fs.defaultFS", "viewfs://other",
+                "fs.viewfs.mounttable.default.name.key", "team", mount, target));
+        try (ViewFileSystem fs = new ViewFileSystem()) {
+            fs.initialize(URI.create(path), HdfsConfigBuilder.build(props));
+            ViewFileSystem.MountPoint[] points = fs.getMountPoints();
+            Assertions.assertEquals(1, points.length);
+            Assertions.assertEquals("/warehouse", points[0].getMountedOnPath().toString());
+            Assertions.assertArrayEquals(new URI[] {URI.create(target)}, points[0].getTargetFileSystemURIs());
+        }
+    }
+
+    @Test
+    void selectsSupportedClientOptions() {
+        Map<String, String> resolved = resolve(Map.of("dfs.replication", "2", "dfs.fixture.option", "unused"));
+        Assertions.assertEquals("2", resolved.get("dfs.replication"));
+        Assertions.assertFalse(resolved.containsKey("dfs.fixture.option"));
+    }
+
+    @Test
+    void recognizesCompleteViewFsTableNameBeforeParsingLinkTypes() {
+        for (String table : new String[] {"team.linkRegex.prod", "team.linkNfly.prod"}) {
+            String prefix = "fs.viewfs.mounttable." + table + ".";
+            Map<String, String> resource = Map.of(
+                    "fs.defaultFS", "viewfs:///",
+                    "fs.viewfs.mounttable.default.name.key", table,
+                    prefix + "homedir", "/users",
+                    prefix + "link./warehouse", "hdfs://nn/data,2026",
+                    prefix + "linkRegex.^/dir.linkNfly.(.*)", "hdfs://nn/data/$1,2026");
+            Map<String, String> resolved = resolve(resource);
+            resource.forEach((key, value) -> Assertions.assertEquals(value, resolved.get(key)));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(Map.of(
+                    "fs.viewfs.mounttable.default.name.key", table,
+                    prefix + "linkMerge./dir.linkRegex.test", "hdfs://one/data,relative")));
+        }
+    }
+
+    @Test
+    void hdfsOverloadsUseTheNamedMountTableBeforeTheDefaultTable() {
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        for (String impl : new String[] {"org.apache.hadoop.fs.viewfs.ViewFileSystemOverloadScheme",
+                "org.apache.hadoop.hdfs.ViewDistributedFileSystem"}) {
+            Map<String, String> resource = Map.of(
+                    "fs.hdfs.impl", impl,
+                    "fs.defaultFS", "hdfs://team.reporting:8020",
+                    "fs.viewfs.mounttable.default.name.key", "team",
+                    mount, "hdfs://nn/reports");
+            Assertions.assertEquals(resource.get(mount), resolve(resource).get(mount), impl);
+        }
+    }
+
+    @Test
+    void hdfsOverloadValidatesTheTableSelectedByThePathAndPortSetting() {
+        Map<String, String> resource = new HashMap<>(Map.of(
+                "fs.hdfs.impl", "org.apache.hadoop.hdfs.ViewDistributedFileSystem",
+                "fs.defaultFS", "hdfs://other",
+                "uri", "hdfs://team.linkRegex.prod:8020/warehouse/file",
+                "fs.viewfs.mounttable.default.name.key", "team"));
+        for (boolean ignorePort : new boolean[] {true, false}) {
+            resource.put("fs.viewfs.ignore.port.in.mount.table.name", Boolean.toString(ignorePort));
+            String table = ignorePort ? "team.linkRegex.prod" : "team.linkRegex.prod:8020";
+            String mount = "fs.viewfs.mounttable." + table + ".linkMerge./warehouse";
+            resource.put(mount, "hdfs://one/data,hdfs://two/data");
+            Assertions.assertEquals(resource.get(mount), resolve(resource).get(mount));
+            resource.put(mount, "hdfs://one/data,relative");
+            Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(resource));
+            resource.remove(mount);
+        }
+    }
+
+    @Test
+    void selectsViewFsTableFromSiteDefaults(@TempDir Path tmp) throws Exception {
+        Path site = tmp.resolve("core-site.xml");
+        Files.write(site, config("fs.defaultFS", "viewfs://team.reporting"));
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        Map<String, String> resource = Map.of("hadoop.config.resources", site.toString(),
+                "fs.viewfs.mounttable.default.name.key", "team", mount, "hdfs://nn/reports");
+        Assertions.assertEquals(resource.get(mount), resolve(resource).get(mount));
+    }
+
+    @Test
+    void selectsOverloadFromSiteReference(@TempDir Path tmp) throws Exception {
+        Path site = tmp.resolve("core-site.xml");
+        Files.writeString(site, "<configuration><property><name>fs.hdfs.impl</name><value>${impl}</value></property>"
+                + "<property><name>impl</name><value>org.apache.hadoop.fs.viewfs.ViewFileSystemOverloadScheme"
+                + "</value></property></configuration>");
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        Map<String, String> resource = Map.of("hadoop.config.resources", site.toString(),
+                "fs.defaultFS", "hdfs://team.reporting:8020", "fs.viewfs.mounttable.default.name.key", "team",
+                mount, "hdfs://nn/reports");
+        Assertions.assertEquals(resource.get(mount), resolve(resource).get(mount));
+    }
+
+    @Test
+    void hdfsOverloadUsesQualifiedHaNameservice() {
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        Map<String, String> resource = new HashMap<>(Map.of(
+                "fs.hdfs.impl", "org.apache.hadoop.hdfs.ViewDistributedFileSystem",
+                "fs.defaultFS", "hdfs://team.reporting", "fs.viewfs.mounttable.default.name.key", "team",
+                "dfs.nameservices", "team.reporting", "dfs.ha.namenodes.team.reporting", "nn1,nn2",
+                "dfs.namenode.rpc-address.team.reporting.nn1", "host1:8020",
+                "dfs.namenode.rpc-address.team.reporting.nn2", "host2:8020",
+                "dfs.client.failover.proxy.provider.team.reporting",
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider",
+                mount, "hdfs://nn/reports"));
+        for (String uri : new String[] {"hdfs://team.reporting/warehouse/file", "hdfs:///warehouse/file"}) {
+            resource.put("uri", uri);
+            HdfsProperties props = new HdfsProperties(resource);
+            props.initNormalizeAndCheckProps();
+            Assertions.assertEquals("hdfs://team.reporting/warehouse/file", props.validateAndNormalizeUri(uri));
+            Assertions.assertEquals(resource.get(mount), props.getBackendConfigProperties().get(mount), uri);
+        }
+    }
+
+    @Test
+    void sharedViewFsConfigurationPreservesOtherMountTables() {
+        String active = "fs.viewfs.mounttable.reporting.link./warehouse";
+        String archived = "fs.viewfs.mounttable.archive.linkNfly.prod.link./warehouse";
+        String home = "fs.viewfs.mounttable.archive.linkRegex.prod.homedir";
+        Map<String, String> resource = new HashMap<>(Map.of(
+                active, "hdfs://nn/reports", archived, "hdfs://nn/archive,2026", home, "/users"));
+        for (String root : new String[] {"viewfs://reporting/", "viewfs:///"}) {
+            resource.put("fs.defaultFS", root);
+            resource.put("fs.viewfs.mounttable.default.name.key", "reporting");
+            Map<String, String> resolved = resolve(resource);
+            resource.forEach((key, value) -> Assertions.assertEquals(value, resolved.get(key)));
+        }
+    }
+
+    @Test
+    void preservesNflyTargetsWithTrailingCommaInViewFsResource() {
+        String prefix = "fs.viewfs.mounttable.reporting.";
+        Map<String, String> resource = Map.of(
+                "fs.defaultFS", "viewfs://reporting/",
+                prefix + "linkFallback", "hdfs://nn1:8020/shared",
+                prefix + "linkNfly.minReplication=2./warehouse", "hdfs://nn1:8020/data,hdfs://nn2:8020/data,");
+        Map<String, String> resolved = resolve(resource);
+        resource.forEach((key, value) -> Assertions.assertEquals(value, resolved.get(key)));
+    }
+
+    @Test
+    void rejectsUnrecognizedViewFsImplementations() {
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> resolve(Map.of("fs.hdfs.impl", "test.Unconfigured")));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> resolve(Map.of("fs.viewfs.overload.scheme.target.hdfs.impl", "test.Unconfigured")));
     }
 
     @Test
