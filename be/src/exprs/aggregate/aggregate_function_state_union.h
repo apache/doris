@@ -19,6 +19,7 @@
 
 #include <utility>
 
+#include "core/column/column_nullable.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "exprs/aggregate/aggregate_function.h"
 
@@ -99,7 +100,13 @@ public:
     }
 
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
-        _function->serialize_without_key_to_column(place, to);
+        if (_return_type->is_nullable()) {
+            auto& nullable = assert_cast<ColumnNullable&>(to);
+            _function->serialize_without_key_to_column(place, nullable.get_nested_column());
+            nullable.get_null_map_data().push_back(!_function->has_agg_state_value(place));
+        } else {
+            _function->serialize_without_key_to_column(place, to);
+        }
     }
 
     void destroy(AggregateDataPtr __restrict place) const noexcept override {

@@ -237,6 +237,42 @@ TEST_F(AggregateStateUnionTest, AllNullSum) {
                                                               {1, 1, 1, 1, 1, 1}));
 }
 
+TEST_F(AggregateStateUnionTest, NullableResultDistinguishesEmptyPayloadFromZero) {
+    auto arg = make_nullable(std::make_shared<DataTypeInt64>());
+    auto state = std::make_shared<DataTypeAggState>(DataTypes {arg}, true, "sum",
+                                                    BeExecVersionManager::get_newest_version(),
+                                                    std::make_shared<DataTypeInt64>());
+    auto nested = state->get_nested_function();
+    auto input = ColumnHelper::create_nullable_column<DataTypeInt64>({0, 0}, {1, 0});
+    const IColumn* columns[] = {input.get()};
+    Arena arena;
+    auto states = state->create_column();
+    nested->streaming_agg_serialize_to_column(columns, states, input->size(), arena);
+    ASSERT_EQ(states->size(), 2);
+    ASSERT_FALSE(states->is_nullable());
+
+    auto fn = AggregateStateUnion::create(nested, {state}, make_nullable(state));
+    auto* place = arena.aligned_alloc(fn->size_of_data(), fn->align_of_data());
+    fn->create(place);
+    DEFER(fn->destroy(place));
+    const IColumn* state_columns[] = {states.get()};
+    auto result = fn->get_return_type()->create_column();
+    fn->insert_result_into(place, *result);
+    fn->add(place, state_columns, 0, arena);
+    fn->insert_result_into(place, *result);
+    fn->add(place, state_columns, 1, arena);
+    fn->insert_result_into(place, *result);
+    fn->reset(place);
+    fn->insert_result_into(place, *result);
+
+    ASSERT_EQ(result->size(), 4);
+    EXPECT_TRUE(result->is_null_at(0));
+    EXPECT_TRUE(result->is_null_at(1));
+    EXPECT_FALSE(result->is_null_at(2));
+    EXPECT_EQ(result->get_data_at(2), states->get_data_at(1));
+    EXPECT_TRUE(result->is_null_at(3));
+}
+
 TEST_F(AggregateStateUnionTest, DecimalSum) {
     auto type = std::make_shared<DataTypeDecimal128>(27, 9);
     auto input = type->create_column();

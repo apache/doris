@@ -222,15 +222,19 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
             const AggregateFunctionAttr attr {.is_window_function = _is_window_function,
                                               .column_names = {},
                                               .be_exec_version = state->be_exec_version()};
-            // Skip null-extended rows before decoding their payload. UNION always serializes
-            // the nested state, including an initial state when every row was skipped.
             if (type_function_name + AGG_UNION_SUFFIX == _fn.name.function_name) {
-                if (!input->equals(*_data_type)) {
+                if (!input->equals(*remove_nullable(_data_type))) {
                     return Status::InternalError("Union function expects {}, but gets {}",
                                                  input->get_name(), _data_type->get_name());
                 }
+                // A non-NULL state such as SUM_STATE(NULL) can itself be empty. In this
+                // case UNION uses the nested validity flag and the adapter just skips
+                // SQL NULLs. Otherwise the ordinary unary adapter tracks valid rows.
+                const bool nullable_payload =
+                        _data_type->is_nullable() && nested->get_return_type()->is_nullable();
                 _function = creator_without_type::create_unary_arguments<AggregateStateUnion>(
-                        argument_types, false, attr, nested, input);
+                        argument_types, _data_type->is_nullable() && !nullable_payload, attr,
+                        nested, nullable_payload ? _data_type : input);
             } else if (type_function_name + AGG_MERGE_SUFFIX == _fn.name.function_name) {
                 // The inner state decides whether its inputs were empty, even when every
                 // outer row is non-NULL. The unary adapter only skips SQL NULL states.
