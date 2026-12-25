@@ -68,7 +68,6 @@ struct AggregateFunctionBitmapUnionOp;
 class IAggregateFunction;
 using AggregateFunctionPtr = std::shared_ptr<IAggregateFunction>;
 
-AggregateFunctionPtr make_agg_state_with_presence(AggregateFunctionPtr function);
 AggregateFunctionPtr make_agg_state_compatible_function(AggregateFunctionPtr function);
 AggregateFunctionPtr make_nullable_wire_compatible_function(AggregateFunctionPtr function,
                                                             int be_exec_version,
@@ -311,9 +310,6 @@ public:
     virtual MutableColumnPtr create_serialize_column() const { return ColumnString::create(); }
 
     virtual DataTypePtr get_serialized_type() const { return std::make_shared<DataTypeString>(); }
-
-    // COMBINE and UNION use the nested validity flag for groups with only NULL inputs.
-    virtual bool has_agg_state_value(ConstAggregateDataPtr place) const { return true; }
 
     // AGG_STATE persists the historical nullable flag + nested byte stream, independently
     // of the native intermediate column used by query execution.

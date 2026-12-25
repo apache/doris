@@ -69,8 +69,8 @@ protected:
     }
 
     static ColumnPtr finalize(const DataTypePtr& type, const ColumnPtr& states) {
-        const auto* state = assert_cast<const DataTypeAggState*>(remove_nullable(type).get());
-        auto nested = state->get_nested_function();
+        auto nested = assert_cast<const DataTypeAggState*>(remove_nullable(type).get())
+                              ->get_nested_function();
         auto result_type = nested->get_return_type();
         if (type->is_nullable()) {
             result_type = make_nullable(result_type);
@@ -299,7 +299,6 @@ TEST_F(FunctionAggStateFinalizeTest, FinalizesEachRowIndependently) {
                  *states);
     ColumnPtr serialized = std::move(states);
     auto result = finalize(type, serialized);
-    ASSERT_FALSE(result->is_nullable());
     const auto& values = assert_cast<const ColumnFloat64&>(*result).get_data();
     ASSERT_EQ(values.size(), 2);
     EXPECT_DOUBLE_EQ(values[0], 2);
@@ -386,65 +385,8 @@ TEST_F(FunctionAggStateFinalizeTest, NativeSerializedColumnsAndEmptyCount) {
     }
 }
 
-TEST_F(FunctionAggStateFinalizeTest, SumPresenceAndLegacyConversion) {
-    auto number = std::make_shared<DataTypeInt64>();
-    auto type = state_type("sum", number);
-    auto legacy = std::make_shared<DataTypeAggState>(DataTypes {number}, true, "sum",
-                                                     AGG_STATE_PRESENCE_VERSION - 1, number);
-    ASSERT_FALSE(type->equals(*legacy));
-    auto states = type->create_column();
-    auto fn = type->get_nested_function();
-    append_state(fn, ColumnHelper::create_column<DataTypeInt64>({}), *states);
-    append_state(fn, ColumnHelper::create_column<DataTypeInt64>({0}), *states);
-    append_state(fn, ColumnHelper::create_column<DataTypeInt64>({-5, 5}), *states);
-    append_state(fn, ColumnHelper::create_column<DataTypeInt64>({7}), *states);
-    ColumnPtr serialized = std::move(states);
-    // The encoding distinguishes missing input from zero independently of SQL nullability.
-    EXPECT_NE(serialized->get_data_at(0), serialized->get_data_at(1));
-    auto result = finalize(type, serialized);
-    ASSERT_FALSE(result->is_nullable());
-
-    auto old = type->convert_presence(*legacy, *serialized, nullptr);
-    auto upgraded = legacy->convert_presence(*type, *old, nullptr);
-    EXPECT_EQ(upgraded->get_data_at(0), upgraded->get_data_at(1));
-    auto old_result = finalize(legacy, std::move(old));
-    auto new_result = finalize(type, std::move(upgraded));
-    for (size_t i = 0; i < serialized->size(); ++i) {
-        EXPECT_EQ(result->get_int(i), i == 3 ? 7 : 0);
-        EXPECT_EQ(old_result->get_int(i), result->get_int(i));
-        EXPECT_EQ(new_result->get_int(i), result->get_int(i));
-    }
-}
-
-TEST_F(FunctionAggStateFinalizeTest, IntersectSkipsMissingButNotEmptyBitmaps) {
-    auto type = state_type("bitmap_intersect", std::make_shared<DataTypeBitMap>(), false);
-    auto fn = type->get_nested_function();
-    for (bool empty_bitmap : {false, true}) {
-        auto states = type->create_column();
-        auto partial = ColumnBitmap::create();
-        if (empty_bitmap) {
-            partial->insert_value(BitmapValue());
-        }
-        append_state(fn, std::move(partial), *states);
-        auto data = ColumnBitmap::create();
-        data->insert_value(BitmapValue(7));
-        append_state(fn, std::move(data), *states);
-        Arena arena;
-        auto* place = arena.aligned_alloc(fn->size_of_data(), fn->align_of_data());
-        fn->create(place);
-        DEFER(fn->destroy(place));
-        // Restore the left operand before adding the next partial. A deserialized
-        // empty bitmap must not be treated as the first call to add().
-        fn->deserialize_from_column_row(place, *states, 0, arena);
-        fn->deserialize_and_merge_from_column_range(place, *states, 1, 1, arena);
-        auto united = type->create_column();
-        fn->serialize_without_key_to_column(place, *united);
-        auto result = finalize(type, std::move(united));
-        const auto& bitmap = assert_cast<const ColumnBitmap&>(*result).get_data()[0];
-        EXPECT_EQ(bitmap.contains(7), !empty_bitmap);
-    }
-}
-
+// GTest assertion macros inflate complexity in this table-driven check.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(FunctionAggStateFinalizeTest, NullableInputsAndEmptyStates) {
     for (const auto& name : {"avg", "sum", "min", "max", "count"}) {
         SCOPED_TRACE(name);

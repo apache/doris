@@ -44,6 +44,8 @@ namespace doris {
 
 template <typename NestFunction, bool result_is_nullable, typename Derived>
 class AggregateFunctionNullBaseInlineV2 : public IAggregateFunctionHelper<Derived> {
+    friend class AggregateFunctionLegacyNullableState<Derived>;
+
 protected:
     std::unique_ptr<NestFunction> nested_function;
     size_t prefix_size;
@@ -213,8 +215,6 @@ public:
     }
 
     bool is_trivial() const override { return false; }
-
-    bool has_agg_state_value(ConstAggregateDataPtr place) const override { return get_flag(place); }
 
     bool has_legacy_nullable_state_format() const override { return true; }
 

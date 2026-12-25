@@ -138,12 +138,7 @@ struct AggregateFunctionBitmapData {
 
     void write(BufferWritable& buf) const { DataTypeBitMap::serialize_as_stream(value, buf); }
 
-    void read(BufferReadable& buf) {
-        DataTypeBitMap::deserialize_as_stream(value, buf);
-        // A decoded bitmap is a value, even when it contains no bits. Otherwise
-        // the next intersection replaces the restored left operand.
-        is_first = false;
-    }
+    void read(BufferReadable& buf) { DataTypeBitMap::deserialize_as_stream(value, buf); }
 
     void reset() {
         is_first = true;

@@ -5,33 +5,9 @@
 -- !empty_1 --
 \N	\N	\N	\N	\N	\N	\N	\N	\N
 
--- !bitmap_1_false --
-8	1	[7]	[7]
-
--- !bitmap_1_true --
-8	2	[]	[]
-
 -- !group_2 --
 1	\N	\N	\N	\N	\N	\N	\N	0
 
 -- !empty_2 --
 \N	\N	\N	\N	\N	\N	\N	\N	\N
-
--- !bitmap_2_false --
-8	1	[7]	[7]
-
--- !bitmap_2_true --
-8	2	[]	[]
-
--- !before --
-1	\N	\N	\N	\N	[]	[]
-2	0	0	0	0	[7]	[7]
-3	0	0	0	0	[]	[]
-4	7	7	\N	\N	[7]	[7]
-
--- !after --
-1	\N	\N	\N	\N	[]	[]
-2	0	0	0	0	[7]	[7]
-3	0	0	0	0	[]	[]
-4	7	7	\N	\N	[7]	[7]
 

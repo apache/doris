@@ -22,6 +22,7 @@
 #include <memory>
 #include <utility>
 
+#include "core/column/column_nullable.h"
 #include "exprs/aggregate/aggregate_function.h"
 
 namespace doris {
@@ -52,8 +53,10 @@ public:
         return nullptr;
     }
     DataTypePtr get_return_type() const override { return _function->get_return_type(); }
-    bool has_agg_state_value(ConstAggregateDataPtr place) const override {
-        return _function->has_agg_state_value(place);
+    bool has_legacy_nullable_state_format() const override { return true; }
+    AggregateFunctionPtr create_legacy_nullable_codec(
+            AggregateFunctionPtr function) const override {
+        return function;
     }
     void set_version(int version_) override {
         Base::set_version(version_);
@@ -113,6 +116,31 @@ public:
              Arena& arena) const override {
         _function->add(place, columns, row, arena);
     }
+    // COMBINE and UNION can return a nullable SQL column. Use the same validity
+    // as the native nullable aggregate, keeping the serialized String unchanged.
+    void serialize_without_key_to_column(ConstAggregateDataPtr place, IColumn& to) const override {
+        if (auto* nullable = check_and_get_column<ColumnNullable>(to)) {
+            Base::serialize_without_key_to_column(place, nullable->get_nested_column());
+            nullable->get_null_map_data().push_back(!Function::get_flag(place));
+        } else {
+            Base::serialize_without_key_to_column(place, to);
+        }
+    }
+    void serialize_to_column(const std::vector<AggregateDataPtr>& places, size_t offset,
+                             MutableColumnPtr& dst, size_t num_rows) const override {
+        if (auto* nullable = check_and_get_column<ColumnNullable>(*dst)) {
+            auto nested = nullable->get_nested_column().assert_mutable();
+            Base::serialize_to_column(places, offset, nested, num_rows);
+            auto& nulls = nullable->get_null_map_data();
+            const size_t start = nulls.size();
+            nulls.resize(start + num_rows);
+            for (size_t i = 0; i < num_rows; ++i) {
+                nulls[start + i] = !Function::get_flag(places[i] + offset);
+            }
+        } else {
+            Base::serialize_to_column(places, offset, dst, num_rows);
+        }
+    }
     void streaming_agg_serialize_to_column(const IColumn** columns, MutableColumnPtr& dst,
                                            size_t rows, Arena& arena) const override {
         _function->streaming_agg_serialize_to_column_legacy(columns, dst, rows, arena);
@@ -161,5 +189,18 @@ public:
 private:
     std::shared_ptr<Function> _function;
 };
+
+// COMBINE and UNION write into a mutable result column. The nullable codec
+// fills the SQL null map itself. Native encodings only accept the nested
+// column and always emit a state for a group with input.
+inline IColumn& get_agg_state_result_column(const IAggregateFunction& function, IColumn& result,
+                                            size_t rows) {
+    if (auto* nullable = check_and_get_column<ColumnNullable>(result);
+        nullable && !function.has_legacy_nullable_state_format()) {
+        nullable->push_false_to_nullmap(rows);
+        return nullable->get_nested_column();
+    }
+    return result;
+}
 
 } // namespace doris

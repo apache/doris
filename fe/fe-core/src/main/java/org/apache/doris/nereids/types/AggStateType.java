@@ -71,7 +71,6 @@ public class AggStateType extends DataType {
     private final List<DataType> subTypes;
     private final List<Boolean> subTypeNullables;
     private final boolean returnNullable;
-    private final boolean hasPresenceFlag;
     // Effective nested result type, or null for an unbound declaration.
     private final DataType resultType;
     // Legacy columns omit the result type in their catalog and wire representations.
@@ -92,14 +91,12 @@ public class AggStateType extends DataType {
     /** Constructor retaining the producer's result signature. */
     public AggStateType(String functionName, List<DataType> subTypes,
             List<Boolean> subTypeNullables, boolean returnNullable, DataType resultType) {
-        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, false,
-                org.apache.doris.catalog.AggStateType.usesPresenceFlag(functionName, subTypeNullables));
+        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, false);
     }
 
     private AggStateType(String functionName, List<DataType> subTypes, List<Boolean> subTypeNullables,
             boolean returnNullable, DataType resultType,
-            boolean resultTypeInferredFromLegacy, boolean hasPresenceFlag) {
-        this.hasPresenceFlag = hasPresenceFlag;
+            boolean resultTypeInferredFromLegacy) {
         this.resultType = resultType;
         this.resultTypeInferredFromLegacy = resultTypeInferredFromLegacy;
         // be only supports lowercase function names
@@ -151,14 +148,13 @@ public class AggStateType extends DataType {
                 .collect(Collectors.toList());
         if (catalogType.getResultType() != null) {
             return new AggStateType(catalogType.getFunctionName(), inputs, catalogType.getSubTypeNullables(),
-                    catalogType.getResultIsNullable(), fromCatalogType(catalogType.getResultType()),
-                    false, catalogType.hasPresenceFlag());
+                    catalogType.getResultIsNullable(), fromCatalogType(catalogType.getResultType()));
         }
         AggStateType legacy = new AggStateType(catalogType.getFunctionName(), inputs,
                 catalogType.getSubTypeNullables(), catalogType.getResultIsNullable());
         DataType inferred = legacy.getResultType(legacy.bindNestedAggregate(inputs));
         return new AggStateType(legacy.functionName, inputs, legacy.subTypeNullables, legacy.returnNullable,
-                inferred, true, catalogType.hasPresenceFlag());
+                inferred, true);
     }
 
     private AggregateFunction bindNestedAggregate(List<DataType> argumentTypes) {
@@ -205,8 +201,7 @@ public class AggStateType extends DataType {
     public Type toCatalogDataType() {
         List<Type> types = subTypes.stream().map(DataType::toCatalogDataType).collect(Collectors.toList());
         return new org.apache.doris.catalog.AggStateType(functionName, returnNullable, types, subTypeNullables,
-                resultTypeInferredFromLegacy || resultType == null ? null : resultType.toCatalogDataType(),
-                hasPresenceFlag);
+                resultTypeInferredFromLegacy || resultType == null ? null : resultType.toCatalogDataType());
     }
 
     @Override
@@ -214,7 +209,7 @@ public class AggStateType extends DataType {
         return new AggStateType(functionName,
                 subTypes.stream().map(DataType::conversion).collect(Collectors.toList()),
                 subTypeNullables, returnNullable,
-                resultType == null ? null : resultType.conversion(), resultTypeInferredFromLegacy, hasPresenceFlag);
+                resultType == null ? null : resultType.conversion(), resultTypeInferredFromLegacy);
     }
 
     @Override
@@ -234,11 +229,6 @@ public class AggStateType extends DataType {
         }
 
         AggStateType rhs = (AggStateType) o;
-        return hasPresenceFlag == rhs.hasPresenceFlag && sameSignature(rhs);
-    }
-
-    /** Copies across the v22 format boundary preserve the nested aggregate signature. */
-    public boolean sameSignature(AggStateType rhs) {
         return returnNullable == rhs.returnNullable
                 && Objects.equals(resultType, rhs.resultType)
                 && functionName.equals(rhs.functionName)
@@ -248,8 +238,7 @@ public class AggStateType extends DataType {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), subTypes, subTypeNullables, functionName, resultType,
-                returnNullable, hasPresenceFlag);
+        return Objects.hash(super.hashCode(), subTypes, subTypeNullables, functionName, resultType, returnNullable);
     }
 
     @Override

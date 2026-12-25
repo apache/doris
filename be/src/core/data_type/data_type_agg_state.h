@@ -71,11 +71,6 @@ public:
         // Keep the published AGG_STATE column/storage contract independent of query options.
         // Only nullable byte encoding is adapted; the nested aggregate always executes V2.
         _agg_function = make_agg_state_compatible_function(std::move(_agg_function));
-        // Old SUM cells contain only the numeric value. In particular, an old zero
-        // must remain a real zero. Nullable SUM already has a persisted validity flag.
-        if (has_presence_flag()) {
-            _agg_function = make_agg_state_with_presence(std::move(_agg_function));
-        }
         _agg_function->set_version(be_exec_version);
         _agg_serialized_type = _agg_function->get_serialized_type();
     }
@@ -90,17 +85,13 @@ public:
         if (!other) {
             return false;
         }
-        return has_presence_flag() == other->has_presence_flag() && same_signature(*other);
-    }
-
-    bool same_signature(const DataTypeAggState& rhs) const {
-        if (_function_name != rhs._function_name ||
-            _result_is_nullable != rhs._result_is_nullable ||
-            _sub_types.size() != rhs._sub_types.size()) {
+        if (_function_name != other->_function_name ||
+            _result_is_nullable != other->_result_is_nullable ||
+            _sub_types.size() != other->_sub_types.size()) {
             return false;
         }
         for (size_t i = 0; i < _sub_types.size(); ++i) {
-            if (!_sub_types[i]->equals(*rhs._sub_types[i])) {
+            if (!_sub_types[i]->equals(*other->_sub_types[i])) {
                 return false;
             }
         }
@@ -110,7 +101,7 @@ public:
         }
         // Legacy SUM(INT) and explicit SUM(INT) both return BIGINT. Compare the effective
         // result, not whether it was persisted; different Decimal128/256 results still differ.
-        return _agg_function->get_return_type()->equals(*rhs._agg_function->get_return_type());
+        return _agg_function->get_return_type()->equals(*other->_agg_function->get_return_type());
     }
 
     std::string do_get_name() const override {
@@ -159,15 +150,6 @@ public:
             _result_type->to_protobuf(col_meta->mutable_agg_state_result_type());
         }
     }
-
-    bool has_presence_flag() const {
-        return _be_exec_version >= AGG_STATE_PRESENCE_VERSION &&
-               (_function_name == "bitmap_intersect" ||
-                (_function_name == "sum" && !_sub_types[0]->is_nullable()));
-    }
-
-    MutableColumnPtr convert_presence(const DataTypeAggState& target, const IColumn& input,
-                                      const UInt8* null_map) const;
 
     AggregateFunctionPtr get_nested_function() const { return _agg_function; }
 

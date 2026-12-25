@@ -20,7 +20,7 @@ suite("test_agg_state_merge_nullable") {
 
     for (def phase : [1, 2]) {
         def hint = "/*+ SET_VAR(agg_phase=${phase}, parallel_pipeline_task_num=2, enable_sql_cache=false) */"
-        // No input rows. STDDEV also exercises states without a presence flag.
+        // No input rows. STDDEV also covers a nullable statistical result.
         "order_qt_empty_${phase}"("""
             select ${hint} sum(number), sum_merge(sum_state(number)), avg_merge(avg_state(number)),
                    min_merge(min_state(number)), max_merge(max_state(number)),

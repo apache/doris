@@ -17,8 +17,6 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.combinator;
 
-import org.apache.doris.catalog.AggStateType;
-import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.rules.analysis.AdjustAggregateNullableForEmptySet;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
@@ -31,7 +29,6 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum0;
 import org.apache.doris.nereids.types.BigIntType;
-import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 
@@ -41,11 +38,9 @@ import org.junit.jupiter.api.Test;
 
 class MergeCombinatorTest {
     @Test
-    void testEmptyGroupAndNullableStateWithoutPresenceFlag() {
+    void testEmptyGroupAndNullableState() {
         Sum sum = new Sum(new SlotReference("v", IntegerType.INSTANCE, false));
-        AggStateType type = new AggStateType("sum", true, ImmutableList.of(Type.INT),
-                ImmutableList.of(false), Type.BIGINT, false);
-        SlotReference state = new SlotReference("s", DataType.fromCatalogType(type), false);
+        SlotReference state = new SlotReference("s", StateCombinator.create(sum).getDataType(), false);
         MergeCombinator grouped = new MergeCombinator(ImmutableList.of(state), sum);
         MergeCombinator global = (MergeCombinator) AdjustAggregateNullableForEmptySet
                 .replaceExpression(grouped, true);

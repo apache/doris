@@ -346,8 +346,8 @@ TEST(AggFnEvaluatorTest, group_concat_order_by_null_placement) {
     }
 }
 
-TEST(AggFnEvaluatorTest, sum_merge_nullable_state_without_presence_flag) {
-    constexpr int version = AGG_STATE_PRESENCE_VERSION - 1;
+TEST(AggFnEvaluatorTest, sum_merge_nullable_state) {
+    const int version = BeExecVersionManager::get_newest_version();
     auto value_type = std::make_shared<DataTypeInt64>();
     auto state_type = std::make_shared<DataTypeAggState>(DataTypes {value_type}, true, "sum",
                                                          version, value_type);

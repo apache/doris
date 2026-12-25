@@ -74,14 +74,10 @@ suite("test_decimal256_avg_state") {
     sql """create table decimal256_avg_state_stored (
         k int,s agg_state<AVG(decimal(18,2))> generic)
         aggregate key(k) distributed by hash(k) buckets 3 properties("replication_num"="1")"""
-    def combined = "select k, avg_combine(v) s from decimal256_avg_state_input group by k"
-    // The all-NULL group (k=3) needs a serialized empty state for the NOT NULL column.
-    test {
-        sql "insert into decimal256_avg_state_stored ${combined}"
-        exception "null value for not null column"
-    }
+    // The NOT NULL storage column needs an explicit empty state for the all-NULL group.
     sql """insert into decimal256_avg_state_stored
-        select k, avg_union(s) from (${combined}) t group by k"""
+        select k,ifnull(avg_combine(v),avg_state(cast(null as decimal(18,2))))
+        from decimal256_avg_state_input group by k"""
     sql "set enable_decimal256=false"
     order_qt_stored "select k,avg_finalize(s) from decimal256_avg_state_stored"
     order_qt_stored_merge "select avg_merge(s) from decimal256_avg_state_stored"

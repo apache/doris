@@ -19,8 +19,8 @@
 
 #include <utility>
 
-#include "core/column/column_nullable.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "exprs/aggregate/aggregate_function_legacy_nullable.h"
 
 namespace doris {
 const static std::string AGG_COMBINE_SUFFIX = "_combine";
@@ -177,30 +177,35 @@ public:
         _function->deserialize_and_merge_from_column_range(place, column, begin, end, arena);
     }
 
-    void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
-        // Only the SQL result can be NULL. Keep the intermediate state encoding unchanged.
-        if (auto* nullable = check_and_get_column<ColumnNullable>(to)) {
-            append_state(place, nullable->get_nested_column());
-            nullable->get_null_map_data().push_back(!_function->has_agg_state_value(place));
-        } else {
-            append_state(place, to);
+    void insert_result_into(ConstAggregateDataPtr __restrict place,
+                            IColumn& result) const override {
+        auto& to = get_agg_state_result_column(*_function, result, 1);
+        if (to.empty()) {
+            _function->serialize_without_key_to_column(place, to);
+            DORIS_CHECK_EQ(to.size(), 1);
+            return;
         }
+
+        auto serialized_column = to.clone_empty();
+        _function->serialize_without_key_to_column(place, *serialized_column);
+        DORIS_CHECK_EQ(serialized_column->size(), 1);
+        to.insert_from(*serialized_column, 0);
     }
 
     void insert_result_into_vec(const std::vector<AggregateDataPtr>& places, const size_t offset,
-                                IColumn& to, const size_t num_rows) const override {
-        // A group may contain rows but no valid input, e.g. SUM_COMBINE(NULL).
-        if (auto* nullable = check_and_get_column<ColumnNullable>(to)) {
-            append_states(places, offset, nullable->get_nested_column(), num_rows);
-            auto& nulls = nullable->get_null_map_data();
-            const size_t start = nulls.size();
-            nulls.resize(start + num_rows);
-            for (size_t i = 0; i < num_rows; ++i) {
-                nulls[start + i] = !_function->has_agg_state_value(places[i] + offset);
-            }
-        } else {
-            append_states(places, offset, to, num_rows);
+                                IColumn& result, const size_t num_rows) const override {
+        auto& to = get_agg_state_result_column(*_function, result, num_rows);
+        if (to.empty()) {
+            auto mutable_to = to.assert_mutable();
+            _function->serialize_to_column(places, offset, mutable_to, num_rows);
+            DORIS_CHECK_EQ(to.size(), num_rows);
+            return;
         }
+
+        auto serialized_column = to.clone_empty();
+        _function->serialize_to_column(places, offset, serialized_column, num_rows);
+        DORIS_CHECK_EQ(serialized_column->size(), num_rows);
+        to.insert_range_from(*serialized_column, 0, num_rows);
     }
 
     void streaming_agg_serialize_to_column(const IColumn** columns, MutableColumnPtr& dst,
@@ -254,34 +259,6 @@ public:
     bool is_blockable() const override { return _function->is_blockable(); }
 
 private:
-    void append_state(ConstAggregateDataPtr __restrict place, IColumn& to) const {
-        if (to.empty()) {
-            _function->serialize_without_key_to_column(place, to);
-            DORIS_CHECK_EQ(to.size(), 1);
-            return;
-        }
-
-        auto serialized_column = _function->create_serialize_column();
-        _function->serialize_without_key_to_column(place, *serialized_column);
-        DORIS_CHECK_EQ(serialized_column->size(), 1);
-        to.insert_from(*serialized_column, 0);
-    }
-
-    void append_states(const std::vector<AggregateDataPtr>& places, const size_t offset,
-                       IColumn& to, const size_t num_rows) const {
-        if (to.empty()) {
-            auto mutable_to = to.assert_mutable();
-            _function->serialize_to_column(places, offset, mutable_to, num_rows);
-            DORIS_CHECK_EQ(to.size(), num_rows);
-            return;
-        }
-
-        auto serialized_column = _function->create_serialize_column();
-        _function->serialize_to_column(places, offset, serialized_column, num_rows);
-        DORIS_CHECK_EQ(serialized_column->size(), num_rows);
-        to.insert_range_from(*serialized_column, 0, num_rows);
-    }
-
     AggregateFunctionPtr _function;
     DataTypePtr _return_type;
 };
