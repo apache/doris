@@ -49,9 +49,8 @@ JdbcScanner::JdbcScanner(RuntimeState* state, doris::JDBCScanLocalState* local_s
     _has_prepared = false;
 }
 
-Status JdbcScanner::init(RuntimeState* state, const VExprContextSPtrs& conjuncts) {
+Status JdbcScanner::init(RuntimeState* state) {
     VLOG_CRITICAL << "JdbcScanner::init";
-    RETURN_IF_ERROR(Scanner::init(state, conjuncts));
 
     if (state == nullptr) {
         return Status::InternalError("input pointer is NULL of VJdbcScanNode::init.");

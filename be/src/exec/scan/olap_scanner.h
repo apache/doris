@@ -83,8 +83,6 @@ public:
 
     OlapScanner(ScanLocalStateBase* parent, Params&& params);
 
-    Status prepare() override;
-
     Status _open_impl(RuntimeState* state) override;
 
     Status close(RuntimeState* state) override;
@@ -94,6 +92,7 @@ public:
     void update_realtime_counters() override;
 
 protected:
+    Status _prepare_impl() override;
     Status _get_block_impl(RuntimeState* state, Block* block, bool* eos) override;
     void _collect_profile_before_close() override;
 

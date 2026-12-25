@@ -111,14 +111,7 @@ Status EqualityDeletePredicate::prepare(RuntimeState* state, const RowDescriptor
 Status EqualityDeletePredicate::open(RuntimeState* state, VExprContext* context,
                                      FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
-    for (auto& child : _children) {
-        RETURN_IF_ERROR(child->open(state, context, scope));
-    }
-    if (scope == FunctionContext::FRAGMENT_LOCAL) {
-        RETURN_IF_ERROR(VExpr::get_const_col(context, nullptr));
-    }
-    _open_finished = true;
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 void EqualityDeletePredicate::close(VExprContext* context,

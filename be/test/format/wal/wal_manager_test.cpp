@@ -329,8 +329,8 @@ void WalManagerTest::generate_scanner(std::shared_ptr<FileScanner>& scanner) {
             &_runtime_state, &(_runtime_state.get_local_state(0)->cast<FileScanLocalState>()), -1,
             split_source, _profile, _kv_cache.get(), &_colname_to_slot_id);
     scanner->_is_load = false;
-    VExprContextSPtrs _conjuncts;
-    WARN_IF_ERROR(scanner->init(&_runtime_state, _conjuncts), "fail to prepare scanner");
+    ASSERT_TRUE(scanner->init(&_runtime_state).ok());
+    ASSERT_TRUE(scanner->prepare().ok());
 }
 
 TEST_F(WalManagerTest, read_block_normal) {

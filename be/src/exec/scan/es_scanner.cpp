@@ -56,9 +56,8 @@ EsScanner::EsScanner(RuntimeState* state, ScanLocalStateBase* local_state, int64
     _has_prepared = false;
 }
 
-Status EsScanner::init(RuntimeState* state, const VExprContextSPtrs& conjuncts) {
+Status EsScanner::init(RuntimeState* state) {
     VLOG_CRITICAL << NEW_SCANNER_TYPE << "::init";
-    RETURN_IF_ERROR(Scanner::init(_state, conjuncts));
 
     if (nullptr == state) {
         return Status::InternalError("input pointer is null.");

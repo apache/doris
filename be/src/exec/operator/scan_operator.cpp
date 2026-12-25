@@ -87,13 +87,24 @@ Status ScanLocalStateBase::update_late_arrival_runtime_filter(RuntimeState* stat
     return Status::OK();
 }
 
-Status ScanLocalStateBase::clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjuncts) {
-    // Lock needed because _conjuncts can be accessed concurrently by multiple scanner threads
-    LockGuard lock(_conjuncts_lock);
-    scanner_conjuncts.resize(_conjuncts.size());
-    for (size_t i = 0; i != _conjuncts.size(); ++i) {
-        RETURN_IF_ERROR(_conjuncts[i]->clone(_state, scanner_conjuncts[i]));
+Status ScanLocalStateBase::clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjuncts,
+                                               int& applied_rf_num) {
+    DCHECK(scanner_conjuncts.empty());
+    if (_helper.runtime_filter_nums() == 0) {
+        // No scanner can append or reorder predicates in this case.
+        return VExpr::clone_if_not_exists(_conjuncts, _state, scanner_conjuncts);
     }
+    VExprContextSPtrs snapshot;
+    int snapshot_rf_num;
+    {
+        LockGuard lock(_conjuncts_lock);
+        snapshot = _conjuncts;
+        snapshot_rf_num = _helper.applied_rf_num();
+    }
+    // Thread-local open can compile a regex. Let other workers append filters meanwhile;
+    // keep the snapshot's count so the next refresh notices any intervening arrival.
+    RETURN_IF_ERROR(VExpr::clone_if_not_exists(snapshot, _state, scanner_conjuncts));
+    applied_rf_num = snapshot_rf_num;
     return Status::OK();
 }
 
@@ -1021,6 +1032,9 @@ Status ScanLocalState<Derived>::_init_profile() {
     _scan_timer = ADD_TIMER(_scanner_profile, "ScannerGetBlockTime");
     _scan_cpu_timer = ADD_TIMER(_scanner_profile, "ScannerCpuTime");
     _filter_timer = ADD_TIMER(_scanner_profile, "ScannerFilterTime");
+    _projection_init_timer = ADD_TIMER(_scanner_profile, "ProjectionInitTime");
+    _projection_init_scanner_count =
+            ADD_COUNTER(_scanner_profile, "ProjectionInitScannerCount", TUnit::UNIT);
 
     // time of scan thread to wait for worker thread of the thread pool
     _scanner_wait_worker_timer = ADD_TIMER(custom_profile(), "ScannerWorkerWaitTime");
