@@ -144,6 +144,13 @@ public class MTMVSchemaChangeTest extends TestWithFeService {
                 + "        DISTRIBUTED BY RANDOM BUCKETS 1\n"
                 + "        PROPERTIES ('replication_num' = '1')\n"
                 + "        as select * from db_drop_src_force.v_src;");
+        // View-mediated MV reading a view in the surviving db_drop_mv -> db_drop_src_force.t1
+        // (dropView does not fire, so only dropTablesAsync invalidates this MV).
+        createView("create view v_in_mv_db as select * from db_drop_src_force.t1");
+        createMvByNereids("create materialized view mv_via_surviving_view BUILD DEFERRED REFRESH COMPLETE ON MANUAL\n"
+                + "        DISTRIBUTED BY RANDOM BUCKETS 1\n"
+                + "        PROPERTIES ('replication_num' = '1')\n"
+                + "        as select * from db_drop_mv.v_in_mv_db;");
         // Chained MV reading db_drop_src_force.mv_in_src.
         createMvByNereids("create materialized view mv_chained BUILD DEFERRED REFRESH COMPLETE ON MANUAL\n"
                 + "        DISTRIBUTED BY RANDOM BUCKETS 1\n"
@@ -158,15 +165,18 @@ public class MTMVSchemaChangeTest extends TestWithFeService {
         Database mvDb = Env.getCurrentEnv().getInternalCatalog().getDbOrAnalysisException("db_drop_mv");
         MTMV mvJoin = (MTMV) mvDb.getTableOrAnalysisException("mv_join");
         MTMV mvViaView = (MTMV) mvDb.getTableOrAnalysisException("mv_via_view");
+        MTMV mvViaSurvivingView = (MTMV) mvDb.getTableOrAnalysisException("mv_via_surviving_view");
         MTMV mvChained = (MTMV) mvDb.getTableOrAnalysisException("mv_chained");
         MTMV mvNormal = (MTMV) mvDb.getTableOrAnalysisException("mv_normal");
 
         MTMVRefreshSnapshot snapJoin = new MTMVRefreshSnapshot();
         MTMVRefreshSnapshot snapViaView = new MTMVRefreshSnapshot();
+        MTMVRefreshSnapshot snapViaSurvivingView = new MTMVRefreshSnapshot();
         MTMVRefreshSnapshot snapChained = new MTMVRefreshSnapshot();
         MTMVRefreshSnapshot snapNormal = new MTMVRefreshSnapshot();
         mvJoin.setRefreshSnapshot(snapJoin);
         mvViaView.setRefreshSnapshot(snapViaView);
+        mvViaSurvivingView.setRefreshSnapshot(snapViaSurvivingView);
         mvChained.setRefreshSnapshot(snapChained);
         mvNormal.setRefreshSnapshot(snapNormal);
 
@@ -181,6 +191,14 @@ public class MTMVSchemaChangeTest extends TestWithFeService {
 
         Assertions.assertEquals(MTMVState.SCHEMA_CHANGE, mvViaView.getStatus().getState());
         Assertions.assertNotEquals(snapViaView, mvViaView.getRefreshSnapshot());
+        Assertions.assertTrue(mvViaView.getStatus().getSchemaChangeDetail()
+                .contains("The base table has been deleted:"));
+
+        Assertions.assertEquals(MTMVState.SCHEMA_CHANGE, mvViaSurvivingView.getStatus().getState());
+        Assertions.assertNotEquals(snapViaSurvivingView, mvViaSurvivingView.getRefreshSnapshot());
+        Assertions.assertEquals(1, mvViaSurvivingView.getSchemaChangeVersion());
+        Assertions.assertTrue(mvViaSurvivingView.getStatus().getSchemaChangeDetail()
+                .contains("The base table has been deleted:"));
 
         Assertions.assertEquals(MTMVState.SCHEMA_CHANGE, mvChained.getStatus().getState());
         Assertions.assertNotEquals(snapChained, mvChained.getRefreshSnapshot());

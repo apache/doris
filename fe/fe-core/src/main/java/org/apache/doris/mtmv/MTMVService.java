@@ -136,7 +136,10 @@ public class MTMVService implements EventListener {
         if (baseTableInfos.isEmpty()) {
             return Collections.emptyList();
         }
-        LOG.info("dropTablesAsync, tables: {}", baseTableInfos);
+        LOG.info("dropTablesAsync, tableCount: {}", baseTableInfos.size());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("dropTablesAsync, tables: {}", baseTableInfos);
+        }
         List<EditLogItem> edits = Collections.emptyList();
         for (MTMVHookService mtmvHookService : hooks.values()) {
             if (mtmvHookService == relationManager) {
