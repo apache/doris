@@ -18,15 +18,19 @@
 package org.apache.doris.datasource.trinoconnector.source;
 
 import org.apache.doris.analysis.BinaryPredicate;
+import org.apache.doris.analysis.BoolLiteral;
 import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.DateLiteral;
+import org.apache.doris.analysis.DecimalLiteral;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.InPredicate;
+import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.IsNullPredicate;
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.thrift.TExprOpcode;
@@ -40,15 +44,23 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.BigintType;
+import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.CharType;
+import io.trino.spi.type.DateType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
+import io.trino.spi.type.SmallintType;
 import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.TimestampWithTimeZoneType;
+import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 
 import java.math.BigDecimal;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -56,7 +68,6 @@ import java.util.TimeZone;
 
 
 public class TrinoConnectorPredicateConverter {
-    private static final String EPOCH_DATE = "1970-01-01";
     private static final String GMT = "GMT";
     private final Map<String, ColumnHandle> trinoConnectorColumnHandleMap;
 
@@ -85,6 +96,45 @@ public class TrinoConnectorPredicateConverter {
         } else {
             throw new AnalysisException("Do not support convert predicate: [" + predicate + "].");
         }
+    }
+
+    // Only independent equalities can be used to recover Hive partition pruning after fallback.
+    // getConjuncts splits AND only. Never extract an arm of OR or remove a cast.
+    Map<String, TupleDomain<ColumnHandle>> partitionCandidates(List<Expr> conjuncts) {
+        Map<String, TupleDomain<ColumnHandle>> candidates = new HashMap<>();
+        for (Expr conjunct : conjuncts) {
+            for (Expr term : conjunct.getConjuncts()) {
+                if (!(term instanceof BinaryPredicate) || term.getOpcode() != TExprOpcode.EQ
+                        || !(term.getChild(0) instanceof SlotRef) || !(term.getChild(1) instanceof LiteralExpr)) {
+                    continue;
+                }
+                String name = ((SlotRef) term.getChild(0)).getColumnName();
+                Type type = trinoConnectorColumnMetadataMap.get(name).getType();
+                if (!isExactPartitionLiteral(type, (LiteralExpr) term.getChild(1))) {
+                    continue;
+                }
+                try {
+                    candidates.merge(name, binaryPredicateConverter((BinaryPredicate) term), TupleDomain::intersect);
+                } catch (AnalysisException e) {
+                    // An inexact decimal must stay local even if another partition key is usable.
+                    continue;
+                }
+            }
+        }
+        return candidates;
+    }
+
+    private static boolean isExactPartitionLiteral(Type type, LiteralExpr literal) {
+        // Do not coerce strings to numbers or recover floating-point, padded CHAR or timestamp bounds.
+        if (type instanceof TinyintType || type instanceof SmallintType
+                || type instanceof IntegerType || type instanceof BigintType) {
+            return literal instanceof IntLiteral;
+        }
+        return (type instanceof VarcharType && literal instanceof StringLiteral)
+                || (type instanceof BooleanType && literal instanceof BoolLiteral)
+                || (type instanceof DecimalType && literal instanceof DecimalLiteral)
+                || (type instanceof DateType && literal instanceof DateLiteral
+                        && (literal.getType().isDate() || literal.getType().isDateV2()));
     }
 
     private TupleDomain<ColumnHandle> compoundPredicateConverter(CompoundPredicate compoundPredicate)
@@ -272,7 +322,8 @@ public class TrinoConnectorPredicateConverter {
                 }
                 return Slices.utf8Slice(literalExpr.getStringValue());
             case "DateType":
-                return ((DateLiteral) literalExpr).daynr() - new DateLiteral(EPOCH_DATE).daynr();
+                // Match TrinoConnectorColumnValue.getDate(). Doris daynr differs in January and February of year 0.
+                return ((DateLiteral) literalExpr).getTimeFormatter().toLocalDate().toEpochDay();
             case "ShortTimestampType": {
                 DateLiteral dateLiteral = (DateLiteral) literalExpr;
                 // unixTimestamp already includes milliseconds; only add the sub-millisecond remainder.
