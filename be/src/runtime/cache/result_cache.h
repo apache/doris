@@ -80,7 +80,7 @@ public:
     bool contains(const UniqueId& sql_key);
     void clear(const PClearCacheRequest* request, PCacheResponse* response);
 
-    size_t get_cache_size() { return _cache_size; }
+    size_t get_cache_size() const;
 
 private:
     void prune();
@@ -94,7 +94,8 @@ private:
     //List of result nodes corresponding to SqlKey,last recently used at the tail
     ResultNodeList _node_list;
     std::shared_ptr<MemTrackerLimiter> _mem_tracker;
-    size_t _cache_size = 0;
+    // The shared SQL bucket array is counted once in get_cache_size().
+    size_t _entry_bytes = 0;
     size_t _max_size;
     size_t _elasticity_size;
     size_t _partition_count = 0;

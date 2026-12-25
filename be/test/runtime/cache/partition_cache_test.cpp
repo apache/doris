@@ -26,10 +26,12 @@
 #include <string>
 
 #include "common/config.h"
+#include "common/metrics/doris_metrics.h"
 #include "gtest/gtest_pred_impl.h"
 #include "runtime/cache/result_cache.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "storage/olap_define.h"
+#include "testutil/test_config.h"
 #include "testutil/test_util.h"
 
 namespace doris {
@@ -130,16 +132,128 @@ protected:
         value->add_rows("42");
     }
 
+    void TearDown() override {
+        // The gauges are process-wide, even though this cache belongs to one test.
+        metrics->query_cache_memory_total_byte->set_value(saved_bytes);
+        metrics->query_cache_sql_total_count->set_value(saved_keys);
+        metrics->query_cache_partition_total_count->set_value(saved_partitions);
+    }
+
     void update() {
         cache.update(&request, &response);
         EXPECT_EQ(PCacheStatus::CACHE_OK, response.status());
     }
 
+    void update_two_partitions(int first_key, int empty_key) {
+        request.set_cache_type(CacheType::PARTITION_CACHE);
+        request.clear_values();
+        for (int key : {first_key, first_key + 1}) {
+            auto* part = request.add_values();
+            part->mutable_param()->set_partition_key(key);
+            part->set_data_size(key == empty_key ? 0 : 2);
+            if (key != empty_key) {
+                part->add_rows("42");
+            }
+        }
+        update();
+    }
+
+    void check_partial_eviction(int empty_key);
+
+    DorisMetrics* const metrics = DorisMetrics::instance();
+    const uint64_t saved_bytes = metrics->query_cache_memory_total_byte->value();
+    const uint64_t saved_keys = metrics->query_cache_sql_total_count->value();
+    const uint64_t saved_partitions = metrics->query_cache_partition_total_count->value();
     ResultCache cache {1, 0};
     PUpdateCacheRequest request;
     PCacheResponse response;
     PCacheValue* value = nullptr;
 };
+
+TEST_F(ResultCacheMemoryTest, ShrinkSharedBucketsAfterSweep) {
+    // Scale down the target and keep enough elasticity for the index alone to outgrow it.
+    cache._max_size = 2048;
+    cache._elasticity_size = 1024 * 1024;
+    for (int key = 1; key <= 512; ++key) {
+        set_sql_key(request.mutable_sql_key(), key, 1);
+        update();
+    }
+    ASSERT_EQ(512, cache._node_map.size());
+    ASSERT_GT(cache._node_map.bucket_count() * sizeof(void*), cache._max_size);
+
+    // The next write crosses the high watermark and triggers a single large sweep.
+    cache._elasticity_size = cache.get_cache_size() - cache._max_size;
+    set_sql_key(request.mutable_sql_key(), 513, 1);
+    update();
+    ASSERT_FALSE(cache._node_map.empty());
+    const size_t buckets = cache._node_map.bucket_count() * sizeof(void*);
+    EXPECT_LE(buckets, cache._max_size);
+    EXPECT_LE(cache.get_cache_size(), cache._max_size);
+    EXPECT_GE(cache.get_cache_size(), buckets + cache._node_map.size() * sizeof(ResultNode));
+    // All entries have identical values. Count the shared buckets just once.
+    const size_t per_key = cache._node_map.begin()->second->get_memory_size() +
+                           sizeof(ResultNodeMap::value_type) + sizeof(void*);
+    EXPECT_EQ(buckets + cache._node_map.size() * per_key, cache.get_cache_size());
+    EXPECT_EQ(cache.get_cache_size(), cache._mem_tracker->consumption());
+    EXPECT_EQ(cache.get_cache_size(), metrics->query_cache_memory_total_byte->value());
+
+    cache._max_size = 0;
+    cache._elasticity_size = 0;
+    PClearCacheRequest prune;
+    prune.set_clear_type(PClearType::PRUNE_CACHE);
+    cache.clear(&prune, &response);
+    EXPECT_TRUE(cache._node_map.empty());
+    EXPECT_EQ(ResultNodeMap().bucket_count(), cache._node_map.bucket_count());
+    EXPECT_EQ(0, cache._mem_tracker->consumption());
+}
+
+TEST_F(ResultCacheMemoryTest, OversizedSqlResultPreservesHotKeys) {
+    update();
+    set_sql_key(request.mutable_sql_key(), 2, 1);
+    update();
+    const size_t before = cache.get_cache_size();
+
+    // The rows fit by 32 bytes. The complete entry cannot fit even in an empty cache.
+    set_sql_key(request.mutable_sql_key(), 3, 1);
+    value->clear_rows();
+    for (int i = 0; i < 32; ++i) {
+        value->add_rows(std::string(32767, 'x'));
+    }
+    value->set_data_size(32 * 32767);
+    update();
+    EXPECT_TRUE(cache.contains(UniqueId(1, 1)));
+    EXPECT_TRUE(cache.contains(UniqueId(2, 1)));
+    EXPECT_FALSE(cache.contains(request.sql_key()));
+    EXPECT_EQ(before, cache.get_cache_size());
+    EXPECT_EQ(2, cache._partition_count);
+
+    // A skipped replacement must leave the previously cached value intact.
+    set_sql_key(request.mutable_sql_key(), 1, 1);
+    update();
+    ASSERT_TRUE(cache.contains(request.sql_key()));
+    EXPECT_EQ(before, cache.get_cache_size());
+    EXPECT_EQ("42",
+              cache._node_map.at(UniqueId(1, 1))->_partition_list.front()->get_value()->rows(0));
+}
+
+TEST_F(ResultCacheMemoryTest, ElasticityDoesNotAdmitAnOversizedSqlResult) {
+    update();
+    const size_t first = cache.get_cache_size();
+    // The entire entry would fit only if the shared index were free.
+    cache._max_size = first - cache._node_map.bucket_count() * sizeof(void*);
+    cache._elasticity_size = 1024 * 1024;
+    PClearCacheRequest clear;
+    clear.set_clear_type(PClearType::CLEAR_ALL);
+    cache.clear(&clear, &response);
+    update();
+    EXPECT_FALSE(cache.contains(request.sql_key()));
+    EXPECT_EQ(0, cache.get_cache_size());
+
+    cache._max_size = first;
+    update();
+    EXPECT_TRUE(cache.contains(request.sql_key()));
+    EXPECT_EQ(first, cache.get_cache_size());
+}
 
 TEST_F(ResultCacheMemoryTest, ManyTinyResultsRespectConfiguredBudget) {
     // 4,096 distinct results hold only 8 KiB of row data, but their nodes, indexes
@@ -172,20 +286,24 @@ TEST_F(ResultCacheMemoryTest, SmallResultsRespectElasticity) {
     update();
     const size_t charge = cache.get_cache_size();
     EXPECT_GE(charge, sizeof(ResultNode) + sizeof(PartitionRowBatch) + value->SpaceUsedLong());
-    cache._max_size = charge;
-    cache._elasticity_size = charge;
-
-    // At the high watermark both keys fit. The next insert must evict down to one.
+    const size_t per_key = charge - cache._node_map.bucket_count() * sizeof(void*);
     set_sql_key(request.mutable_sql_key(), 2, 1);
     update();
-    EXPECT_EQ(2 * charge, cache.get_cache_size());
-    EXPECT_TRUE(cache.contains(UniqueId(1, 1)));
+    const size_t high = cache.get_cache_size();
+    cache._max_size = charge;
+    cache._elasticity_size = high - charge;
+
+    // Replacing the second value exactly at the watermark must not start a sweep.
+    update();
+    EXPECT_EQ(high, cache.get_cache_size());
+    EXPECT_EQ(2, cache._node_map.size());
     set_sql_key(request.mutable_sql_key(), 3, 1);
     update();
-    EXPECT_EQ(charge, cache.get_cache_size());
-    EXPECT_FALSE(cache.contains(UniqueId(1, 1)));
-    EXPECT_FALSE(cache.contains(UniqueId(2, 1)));
-    EXPECT_TRUE(cache.contains(UniqueId(3, 1)));
+    // The victim order depends on wall time. Only the surviving count and charge matter.
+    EXPECT_EQ(1, cache._node_map.size());
+    EXPECT_EQ(1, cache._partition_count);
+    EXPECT_EQ(per_key + cache._node_map.bucket_count() * sizeof(void*), cache.get_cache_size());
+    EXPECT_LE(cache.get_cache_size(), cache._max_size);
 }
 
 TEST_F(ResultCacheMemoryTest, ReplacingPartitionChargesOnlyCurrentValue) {
@@ -213,29 +331,65 @@ TEST_F(ResultCacheMemoryTest, ReplacingPartitionChargesOnlyCurrentValue) {
     EXPECT_EQ(original, cache.get_cache_size());
 }
 
-TEST_F(ResultCacheMemoryTest, EmptyPartitionSurvivesPartialEviction) {
-    request.set_cache_type(CacheType::PARTITION_CACHE);
-    auto* second = request.add_values();
-    second->mutable_param()->set_partition_key(2);
-    second->set_data_size(0);
-    update();
-    const size_t both = cache.get_cache_size();
-    cache._max_size = both - 1;
-    PClearCacheRequest prune;
-    prune.set_clear_type(PClearType::PRUNE_CACHE);
-    cache.clear(&prune, &response);
-    EXPECT_LT(cache.get_cache_size(), both);
-    EXPECT_GT(cache.get_cache_size(), 0);
-    EXPECT_EQ(1, cache._partition_count);
-
+void ResultCacheMemoryTest::check_partial_eviction(int empty_key) {
+    update_two_partitions(1, empty_key);
     PFetchCacheRequest fetch;
     *fetch.mutable_sql_key() = request.sql_key();
-    *fetch.add_params() = second->param();
+    for (const auto& part : request.values()) {
+        *fetch.add_params() = part.param();
+    }
+    const auto* node = cache._node_map.at(UniqueId(1, 1));
+    const auto* removed = node->_partition_list.front()->get_value();
+    // Removing one partition releases its copy, one list node and one hash node.
+    // Both bucket arrays stay allocated.
+    const size_t released = sizeof(PartitionRowBatch) + removed->SpaceUsedLong() +
+                            sizeof(PartitionRowBatchList::value_type) + 2 * sizeof(void*) +
+                            sizeof(PartitionRowBatchMap::value_type) + sizeof(void*);
+    const size_t expected = cache.get_cache_size() - released;
+    cache._max_size = expected;
+    PClearCacheRequest clear;
+    clear.set_clear_type(PClearType::PRUNE_CACHE);
+    cache.clear(&clear, &response);
+    EXPECT_EQ(1, cache._partition_count);
+    EXPECT_EQ(expected, cache.get_cache_size());
+    EXPECT_EQ(expected, cache._mem_tracker->consumption());
+    EXPECT_EQ(expected, metrics->query_cache_memory_total_byte->value());
+
     PFetchCacheResult result;
     cache.fetch(&fetch, &result);
     ASSERT_EQ(PCacheStatus::CACHE_OK, result.status());
     ASSERT_EQ(1, result.values_size());
-    EXPECT_EQ(0, result.values(0).rows_size());
+    const auto& suffix = result.values(0);
+    EXPECT_EQ(2, suffix.param().partition_key());
+    EXPECT_EQ(request.values(1).data_size(), suffix.data_size());
+    ASSERT_EQ(request.values(1).rows_size(), suffix.rows_size());
+    if (empty_key == 1) {
+        EXPECT_EQ("42", suffix.rows(0));
+    }
+}
+
+TEST_F(ResultCacheMemoryTest, EvictEmptyPartitionAndRetainRows) {
+    check_partial_eviction(1);
+}
+
+TEST_F(ResultCacheMemoryTest, EvictRowsAndRetainEmptyPartition) {
+    check_partial_eviction(2);
+}
+
+DORIS_TEST_CONFIG(ResultCacheMemoryTest, EnforcePartitionCapAcrossUpdates) {
+    config::query_cache_max_partition_count = 2;
+}
+
+TEST_F(ResultCacheMemoryTest, EnforcePartitionCapAcrossUpdates) {
+    update_two_partitions(1, 1);
+    ASSERT_EQ(2, cache._partition_count);
+    update_two_partitions(3, 1);
+    EXPECT_EQ(2, cache._partition_count);
+    const auto* node = cache._node_map.at(UniqueId(1, 1));
+    ASSERT_EQ(2, node->get_partition_count());
+    EXPECT_EQ(3, node->_partition_list.front()->get_partition_key());
+    EXPECT_EQ(4, node->_partition_list.back()->get_partition_key());
+    EXPECT_EQ(2, metrics->query_cache_partition_total_count->value());
 }
 
 TEST_F(ResultCacheMemoryTest, RejectedUpdateDoesNotRetainAKey) {

@@ -95,47 +95,56 @@ ResultCache::~ResultCache() {
 }
 
 static size_t cache_entry_size(const ResultNode& node) {
-    // Estimate one chain link and one bucket per key in the shared SQL index.
-    return node.get_memory_size() + sizeof(ResultNodeMap::value_type) + 2 * sizeof(void*);
+    // The map node owns the key/value pair and a chain link.
+    return node.get_memory_size() + sizeof(ResultNodeMap::value_type) + sizeof(void*);
 }
 
-/**
- * Find the node and update partition data
- * New node, the node updated in the first partition will move to the tail of the list
- */
+size_t ResultCache::get_cache_size() const {
+    // A default-constructed map may expose a single inline bucket. On removing
+    // the last key we release any allocated bucket array.
+    return _entry_bytes + (_node_map.empty() ? 0 : _node_map.bucket_count() * sizeof(void*));
+}
+
 void ResultCache::update(const PUpdateCacheRequest* request, PCacheResponse* response) {
-    ResultNode* node;
-    PCacheStatus status;
-    bool update_first = false;
-    UniqueId sql_key = request->sql_key();
+    const UniqueId sql_key = request->sql_key();
     LOG(INFO) << "update cache, sql key:" << sql_key;
 
     CacheWriteLock write_lock(_cache_mtx);
     auto it = _node_map.find(sql_key);
-    if (it != _node_map.end()) {
-        node = it->second;
-        _cache_size -= cache_entry_size(*node);
-        _partition_count -= node->get_partition_count();
-        status = node->update_partition(request, update_first);
-    } else {
-        node = _node_list.new_node(sql_key);
-        status = node->update_partition(request, update_first);
-        // A rejected request has no partition to evict and must not leave an empty key.
-        if (status != PCacheStatus::CACHE_OK) {
+    ResultNode* resident = it == _node_map.end() ? nullptr : it->second;
+    const size_t old_bytes = resident ? cache_entry_size(*resident) : 0;
+    const size_t old_partitions = resident ? resident->get_partition_count() : 0;
+
+    // Partition writes merge in place. Stage a whole SQL result separately so
+    // skipping an oversized replacement also preserves the previous value.
+    const bool whole_sql = request->cache_type() == CacheType::SQL_CACHE;
+    ResultNode* node = resident && !whole_sql ? resident : _node_list.new_node(sql_key);
+    bool update_first = false;
+    const auto status = node->update_partition(request, update_first);
+    response->set_status(status);
+    // Elasticity delays a sweep. An indivisible result must still fit by itself
+    // at the target, including the bucket array for a single key.
+    static const size_t single_key_buckets = ResultNodeMap(1).bucket_count() * sizeof(void*);
+    const size_t new_bytes = cache_entry_size(*node);
+    if (status != PCacheStatus::CACHE_OK ||
+        (whole_sql && new_bytes + single_key_buckets > _max_size)) {
+        if (node != resident) {
             _node_list.delete_node(&node);
-            response->set_status(status);
-            return;
+        }
+        return;
+    }
+
+    if (node != resident) {
+        if (resident) {
+            remove(resident);
         }
         _node_list.push_back(node);
-        _node_map[sql_key] = node;
-    }
-    if (update_first) {
+        _node_map.emplace(sql_key, node);
+    } else if (update_first) {
         _node_list.move_tail(node);
     }
-    _cache_size += cache_entry_size(*node);
-    _partition_count += node->get_partition_count();
-    response->set_status(status);
-
+    _entry_bytes = _entry_bytes - old_bytes + new_bytes;
+    _partition_count = _partition_count - old_partitions + node->get_partition_count();
     prune();
     update_monitor();
 }
@@ -211,7 +220,7 @@ void ResultCache::clear(const PClearCacheRequest* request, PCacheResponse* respo
         _node_list.clear();
         // Release the shared index buckets along with the keys.
         ResultNodeMap().swap(_node_map);
-        _cache_size = 0;
+        _entry_bytes = 0;
         _partition_count = 0;
         break;
     case PClearType::PRUNE_CACHE:
@@ -257,18 +266,23 @@ ResultNode* find_min_time_node(ResultNode* result_node) {
 *   5,7,9,11,13 //_tail
 */
 void ResultCache::prune() {
-    if (_cache_size <= (_max_size + _elasticity_size)) {
+    if (get_cache_size() <= _max_size + _elasticity_size) {
         return;
     }
-    LOG(INFO) << "begin prune cache, cache_size : " << _cache_size << ", max_size : " << _max_size
-              << ", elasticity_size : " << _elasticity_size;
+    LOG(INFO) << "begin prune cache, cache_size : " << get_cache_size()
+              << ", max_size : " << _max_size << ", elasticity_size : " << _elasticity_size;
     ResultNode* result_node = _node_list.get_head();
-    while (_cache_size > _max_size) {
-        if (result_node == nullptr) {
-            break;
+    while (get_cache_size() > _max_size) {
+        // Erasing keys does not shrink the buckets. Once the entries fit, reclaim
+        // a sparse index before evicting more data. Avoid rehashing on every erase.
+        if (_entry_bytes <= _max_size && _node_map.bucket_count() > 2 * _node_map.size()) {
+            _node_map.rehash(_node_map.size());
+            if (get_cache_size() <= _max_size) {
+                break;
+            }
         }
         result_node = find_min_time_node(result_node);
-        _cache_size -= cache_entry_size(*result_node);
+        _entry_bytes -= cache_entry_size(*result_node);
         _partition_count -= result_node->get_partition_count();
         result_node->prune_first();
         // A zero-byte result is still a cached partition. Release the key only
@@ -279,11 +293,14 @@ void ResultCache::prune() {
             remove(result_node);
             result_node = next;
         } else {
-            _cache_size += cache_entry_size(*result_node);
+            _entry_bytes += cache_entry_size(*result_node);
             _partition_count += result_node->get_partition_count();
         }
     }
-    LOG(INFO) << "finish prune, cache_size : " << _cache_size;
+    if (_node_map.empty()) {
+        ResultNodeMap().swap(_node_map);
+    }
+    LOG(INFO) << "finish prune, cache_size : " << get_cache_size();
 }
 
 void ResultCache::remove(ResultNode* result_node) {
@@ -297,8 +314,9 @@ void ResultCache::remove(ResultNode* result_node) {
 
 void ResultCache::update_monitor() {
     // These STL nodes and protobuf copies are allocated outside the Doris allocator.
-    _mem_tracker->set_consumption(_cache_size);
-    DorisMetrics::instance()->query_cache_memory_total_byte->set_value(_cache_size);
+    const size_t bytes = get_cache_size();
+    _mem_tracker->set_consumption(bytes);
+    DorisMetrics::instance()->query_cache_memory_total_byte->set_value(bytes);
     DorisMetrics::instance()->query_cache_sql_total_count->set_value(_node_map.size());
     DorisMetrics::instance()->query_cache_partition_total_count->set_value(_partition_count);
 }
