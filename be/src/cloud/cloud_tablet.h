@@ -274,8 +274,10 @@ public:
 
     std::string get_last_full_compaction_status() { return _last_full_compaction_status; }
 
-    int64_t alter_version() const { return _alter_version; }
-    void set_alter_version(int64_t alter_version) { _alter_version = alter_version; }
+    int64_t alter_version() const { return _alter_version.load(std::memory_order_relaxed); }
+    void set_alter_version(int64_t alter_version) {
+        _alter_version.store(alter_version, std::memory_order_relaxed);
+    }
 
     // Last active cluster info for compaction read-write separation
     std::string last_active_cluster_id() const {
@@ -520,7 +522,8 @@ private:
     int64_t _full_compaction_cnt = 0;
     int64_t _max_version = -1;
     int64_t _base_size = 0;
-    int64_t _alter_version = -1;
+    std::atomic<int64_t> _alter_version {-1};
+    std::atomic<bool> _has_active_alter_job {true};
 
     std::mutex _base_compaction_lock;
     std::mutex _cumulative_compaction_lock;
