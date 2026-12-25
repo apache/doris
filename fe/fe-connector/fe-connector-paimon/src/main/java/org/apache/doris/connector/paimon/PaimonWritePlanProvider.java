@@ -169,7 +169,7 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
         Map<String, String> storageOptions = new LinkedHashMap<>(binding.getHadoopConfig());
         boolean ossHdfs = false;
         for (StorageProperties storage : context.getStorageContext().getStorageProperties()) {
-            // The backend property map loses the distinction between Jindo and ordinary OSS.
+            // The provider still identifies OSS-HDFS when a custom endpoint obscures the namespace.
             ossHdfs |= "OSS_HDFS".equals(storage.providerName());
             storage.toBackendProperties().ifPresent(properties -> storageOptions.putAll(properties.toMap()));
         }

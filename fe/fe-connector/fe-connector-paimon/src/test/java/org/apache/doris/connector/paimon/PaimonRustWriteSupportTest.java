@@ -473,10 +473,14 @@ public class PaimonRustWriteSupportTest {
             Assertions.assertTrue(PaimonRustWriteSupport.isSupported(remote, columns, storage), scheme);
             if (scheme.equals("oss")) {
                 FileStoreTable dls = table("oss://bucket.cn-shanghai.oss-dls.aliyuncs.com/warehouse/events", id);
-                storage.put("fs.oss-hdfs.support", "true");
                 Assertions.assertEquals(Optional.of("oss_hdfs"),
                         PaimonRustWriteSupport.unsupportedReason(dls, columns, storage));
-                storage.remove("fs.oss-hdfs.support");
+                for (String flag : Arrays.asList("fs.oss-hdfs.support", "oss.hdfs.enabled")) {
+                    storage.put(flag, "true");
+                    Assertions.assertEquals(Optional.of("oss_hdfs"),
+                            PaimonRustWriteSupport.unsupportedReason(remote, columns, storage));
+                    storage.remove(flag);
+                }
             } else {
                 storage.put("fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider");
                 storage.put("fs.s3a.bucket.other.endpoint", "https://other.example.org");

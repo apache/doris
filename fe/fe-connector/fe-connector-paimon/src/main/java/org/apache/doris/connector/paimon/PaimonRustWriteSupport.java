@@ -18,6 +18,7 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.Strings;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.BucketMode;
@@ -39,6 +40,8 @@ import java.util.stream.Collectors;
 
 /** Selects the table features supported by the Rust writer and its Java commit protocol. */
 public final class PaimonRustWriteSupport {
+    private static final String OSS_HDFS_ENDPOINT_SUFFIX = ".oss-dls.aliyuncs.com";
+
     private PaimonRustWriteSupport() {
     }
 
@@ -161,13 +164,15 @@ public final class PaimonRustWriteSupport {
         if (!scheme.equals("s3") && !oss && !scheme.equals("s3a")) {
             return Optional.of("unsupported_filesystem");
         }
-        // Jindo and ordinary OSS share the URI scheme but address different namespaces.
-        if (oss && (Boolean.parseBoolean(storageOptions.get("fs.oss-hdfs.support"))
-                || "com.aliyun.jindodata.oss.JindoOssFileSystem".equals(storageOptions.get("fs.oss.impl")))) {
-            return Optional.of("oss_hdfs");
-        }
         Map<String, String> normalized = PaimonTableDescriptor.normalizeStorage(
                 table.location().toString(), storageOptions);
+        // Both OSS providers install JindoOssFileSystem. Only OSS-HDFS uses the DLS namespace.
+        if (oss && (Boolean.parseBoolean(normalized.get("fs.oss-hdfs.support"))
+                || Boolean.parseBoolean(normalized.get("oss.hdfs.enabled"))
+                || Strings.CI.contains(normalized.get("fs.oss.endpoint"), OSS_HDFS_ENDPOINT_SUFFIX)
+                || Strings.CI.contains(table.location().toUri().getAuthority(), OSS_HDFS_ENDPOINT_SUFFIX))) {
+            return Optional.of("oss_hdfs");
+        }
         if (!oss) {
             String bucket = table.location().toUri().getAuthority();
             // The SDK collapses all three prefixes into a single flat S3 configuration.

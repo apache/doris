@@ -95,19 +95,27 @@ public class PaimonWritePlanProviderTest {
     }
 
     @Test
-    public void jindoBackendPropertiesRequireJavaEvenWithoutTheCatalogFlag() {
+    public void jindoImplementationIsSharedByOssAndOssHdfs() {
         FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
-                new Path("oss://bucket.cn-shanghai.oss-dls.aliyuncs.com/warehouse/events"),
+                new Path("oss://bucket/warehouse/events"),
                 new TableSchema(0, Collections.singletonList(DataTypes.FIELD(0, "id", DataTypes.INT())),
                         0, Collections.emptyList(), Collections.emptyList(),
                         Collections.singletonMap("bucket", "-1"), ""));
-        // OssHdfsProperties exports the filesystem implementation even when the catalog flag is absent.
-        Map<String, String> storage = Map.of("fs.oss.endpoint", "cn-shanghai.oss-dls.aliyuncs.com",
-                "fs.oss.accessKeyId", "example", "fs.oss.accessKeySecret", "example",
-                "fs.oss.region", "cn-shanghai", "fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem");
+        PropertySession session = new PropertySession(Collections.emptyMap());
+        List<String> columns = Collections.singletonList("id");
+        Map<String, String> storage = new HashMap<>();
+        storage.put("fs.oss.accessKeyId", "example");
+        storage.put("fs.oss.accessKeySecret", "example");
+        storage.put("fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem");
+        storage.put("fs.oss.endpoint", "oss-cn-shanghai.aliyuncs.com");
+        for (TPaimonWriteMode mode : Arrays.asList(TPaimonWriteMode.APPEND, TPaimonWriteMode.OVERWRITE)) {
+            Assertions.assertEquals(Optional.empty(),
+                    PaimonWritePlanProvider.rustWriterFallbackReason(session, table, columns, storage, mode));
+        }
+        // A DLS endpoint identifies OSS-HDFS even without an explicit catalog flag.
+        storage.put("fs.oss.endpoint", "cn-shanghai.oss-dls.aliyuncs.com");
         Assertions.assertEquals(Optional.of("oss_hdfs"), PaimonWritePlanProvider.rustWriterFallbackReason(
-                new PropertySession(Collections.emptyMap()), table, Collections.singletonList("id"), storage,
-                TPaimonWriteMode.APPEND));
+                session, table, columns, storage, TPaimonWriteMode.APPEND));
     }
 
     @Test
