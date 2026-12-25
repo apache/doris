@@ -173,13 +173,14 @@ elseif (CMAKE_BUILD_TYPE STREQUAL "MSAN")
         message(FATAL_ERROR "MSAN is only supported with clang on Linux")
     endif()
     set(DORIS_SANITIZER_BUILD ON)
-    # MSan is too slow to be useful at -O0.
-    set(DORIS_MODE_OPT_FLAGS "-O1")
+    # MSan is too slow to be useful at -O0. Emit DWARF4 line tables so binaries
+    # shrink ~5x and both llvm-symbolizer and GNU addr2line symbolize file:line.
+    set(DORIS_MODE_OPT_FLAGS "-O1 -gdwarf-4 -gline-tables-only")
     set(DORIS_MODE_SANITIZE_FLAGS
         "-fsanitize=memory -fsanitize-memory-track-origins=2 -fsanitize-memory-use-after-dtor -fsanitize-recover=memory -fsanitize-ignorelist=${DORIS_REPO_DIR}/conf/msan_ignorelist.txt")
     set(TP_MODE_SANITIZE_FLAGS "${DORIS_MODE_SANITIZE_FLAGS} -DMEMORY_SANITIZER -DNDEBUG_SANITIZER")
     set(DORIS_MODE_DEFINES "-DMEMORY_SANITIZER -DNDEBUG_SANITIZER")
-    set(TP_MODE_OPT_FLAGS "-O1 ${_tp_dbg}")
+    set(TP_MODE_OPT_FLAGS "-O1 -gdwarf-4 -gline-tables-only -DNDEBUG")
     set(DORIS_IN_TREE_LIBCXX ON)
     set(DORIS_IN_TREE_OPENMP ON)
     set(DORIS_SANITIZER_DYNAMIC_GLIBC ON)

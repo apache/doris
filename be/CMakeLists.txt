@@ -496,6 +496,14 @@ endif()
 # to be overridable with, since UT builds default to line-tables.
 # It must be appended after the -g/-gdwarf-5 above: clang lets the last debug-info
 # flag win, and this keeps the default command line unchanged.
+if ("${CMAKE_BUILD_TYPE}" STREQUAL "MSAN" AND COMPILER_CLANG)
+    # Must appear after -gdwarf-5 above so GNU addr2line in minimal runtime
+    # containers can symbolize MSan stacks without DWARF5 FORM 0x25 errors.
+    add_compile_options(-gdwarf-4)
+    if ("${DORIS_DEV_DEBUG_INFO}" STREQUAL "")
+        set(DORIS_DEV_DEBUG_INFO "line-tables")
+    endif()
+endif()
 if ("${DORIS_DEV_DEBUG_INFO}" STREQUAL "line-tables")
     if (NOT COMPILER_CLANG)
         message(FATAL_ERROR "DORIS_DEV_DEBUG_INFO=line-tables requires clang")

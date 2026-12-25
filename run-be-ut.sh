@@ -784,7 +784,22 @@ export DORIS_HOME="${DORIS_TEST_BINARY_DIR}/"
 ## detect_container_overflow=0, https://github.com/google/sanitizers/issues/193
 export ASAN_OPTIONS=symbolize=1:abort_on_error=1:disable_coredump=0:unmap_shadow_on_exit=1:detect_container_overflow=0:check_malloc_usable_size=0
 export UBSAN_OPTIONS=print_stacktrace=1
-export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=0:exitcode=0:poison_in_dtor=1}"
+MSAN_SYM_OPT=""
+if ! command -v llvm-symbolizer >/dev/null 2>&1; then
+    for _msan_sym in \
+        /var/local/ldb-toolchain/bin/llvm-symbolizer \
+        /var/local/ldb-toolchain/tmp/gentoo/llvm/bin/llvm-symbolizer \
+        /usr/bin/llvm-symbolizer \
+        /usr/local/bin/llvm-symbolizer \
+        /usr/bin/addr2line; do
+        if [[ -x "${_msan_sym}" ]]; then
+            MSAN_SYM_OPT=":external_symbolizer_path=${_msan_sym}"
+            break
+        fi
+    done
+    unset _msan_sym
+fi
+export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=0:exitcode=0:poison_in_dtor=1${MSAN_SYM_OPT}}"
 export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=0:exitcode=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000${TSAN_SUPPR_OPT}}"
 export JAVA_OPTS="-Xmx1024m -DlogPath=${DORIS_HOME}/log/jni.log -Xloggc:${DORIS_HOME}/log/be.gc.log.${CUR_DATE} -Dsun.java.command=DorisBE -XX:-CriticalJNINatives -DJDBC_MIN_POOL=1 -DJDBC_MAX_POOL=100 -DJDBC_MAX_IDLE_TIME=300000"
 

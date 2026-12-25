@@ -65,12 +65,6 @@ extern "C" const char* __lsan_default_suppressions() {
 #endif
 
 #if defined(MEMORY_SANITIZER) || (defined(__has_feature) && __has_feature(memory_sanitizer))
-// Non-halting discovery options when doris_be_test shards run directly in CI containers
-// without MSAN_OPTIONS.
-extern "C" __attribute__((no_sanitize("memory"))) const char* __msan_default_options() {
-    return "halt_on_error=0:exitcode=0:poison_in_dtor=1";
-}
-
 #ifdef DORIS_CLANG_COVERAGE
 extern "C" int __llvm_profile_write_file(void);
 #endif

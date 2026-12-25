@@ -420,7 +420,22 @@ TSAN_SUPPR_OPT=""
 if [[ -f "${DORIS_HOME}/conf/tsan_suppr.conf" ]]; then
     TSAN_SUPPR_OPT=":suppressions=${DORIS_HOME}/conf/tsan_suppr.conf"
 fi
-export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=0:exitcode=0:poison_in_dtor=1}"
+MSAN_SYM_OPT=""
+if ! command -v llvm-symbolizer >/dev/null 2>&1; then
+    for _msan_sym in \
+        /var/local/ldb-toolchain/bin/llvm-symbolizer \
+        /var/local/ldb-toolchain/tmp/gentoo/llvm/bin/llvm-symbolizer \
+        /usr/bin/llvm-symbolizer \
+        /usr/local/bin/llvm-symbolizer \
+        /usr/bin/addr2line; do
+        if [[ -x "${_msan_sym}" ]]; then
+            MSAN_SYM_OPT=":external_symbolizer_path=${_msan_sym}"
+            break
+        fi
+    done
+    unset _msan_sym
+fi
+export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=0:exitcode=0:poison_in_dtor=1${MSAN_SYM_OPT}}"
 export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=0:exitcode=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000${TSAN_SUPPR_OPT}}"
 
 ## set TCMALLOC_HEAP_LIMIT_MB to limit memory used by tcmalloc

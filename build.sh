@@ -678,6 +678,9 @@ BUILD_TYPE_LOWWER=$(echo "${BUILD_TYPE}" | tr '[:upper:]' '[:lower:]')
 case "${BUILD_TYPE_LOWWER}" in
 tsan | msan)
     DENABLE_CLANG_COVERAGE='OFF'
+    if [[ "${BUILD_TYPE_LOWWER}" == 'msan' && -z "${DORIS_DEV_DEBUG_INFO}" && "${DORIS_TOOLCHAIN:-clang}" == 'clang' ]]; then
+        DORIS_DEV_DEBUG_INFO='line-tables'
+    fi
     ;;
 esac
 case "${BUILD_TYPE_LOWWER}" in

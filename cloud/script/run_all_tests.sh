@@ -134,7 +134,22 @@ function report_coverage() {
 }
 
 export LSAN_OPTIONS=suppressions=./lsan_suppr.conf
-export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=0:exitcode=0:poison_in_dtor=1}"
+MSAN_SYM_OPT=""
+if ! command -v llvm-symbolizer >/dev/null 2>&1; then
+    for _msan_sym in \
+        /var/local/ldb-toolchain/bin/llvm-symbolizer \
+        /var/local/ldb-toolchain/tmp/gentoo/llvm/bin/llvm-symbolizer \
+        /usr/bin/llvm-symbolizer \
+        /usr/local/bin/llvm-symbolizer \
+        /usr/bin/addr2line; do
+        if [[ -x "${_msan_sym}" ]]; then
+            MSAN_SYM_OPT=":external_symbolizer_path=${_msan_sym}"
+            break
+        fi
+    done
+    unset _msan_sym
+fi
+export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=0:exitcode=0:poison_in_dtor=1${MSAN_SYM_OPT}}"
 TSAN_SUPPR_OPT=""
 if [[ -f "./tsan_suppr.conf" ]]; then
     TSAN_SUPPR_OPT=":suppressions=$(pwd)/tsan_suppr.conf"
