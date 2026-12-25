@@ -81,6 +81,10 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_input (id INT, v INT)
         USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'changelog-producer'='input',
             'sequence.field'='v', 'write-only'='true', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_input_codec;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_input_codec (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+            'changelog-producer'='input', 'file.compression'='uncompressed', 'parquet.compression#v'='zstd');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_pk_bitmap;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_pk_bitmap (id INT, v INT)
         USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file-index.bitmap.columns'='id',
@@ -228,6 +232,13 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
                 @incr('startSnapshotId'=${before}, 'endSnapshotId'=${after},
                       'incrementalBetweenScanMode'='changelog') ORDER BY v"""))
         compareWithSpark("t_input")
+
+        // Column compression overrides the default for both data and INPUT files.
+        sql "INSERT INTO t_input_codec SELECT 1, 7"
+        checkWriter("Java JNI", "table_option:parquet.compression#v")
+        assertEquals([[1,7]], sql("SELECT id,v FROM t_input_codec"))
+        assertEquals(1L, sql("SELECT SUM(changelog_record_count) FROM t_input_codec\$snapshots")[0][0] as long)
+        compareWithSpark("t_input_codec")
 
         sql "INSERT INTO t_pk_bitmap SELECT 1, 7"
         checkWriter("Java JNI", "table_option:file-index.bitmap.columns")

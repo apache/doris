@@ -89,13 +89,15 @@ public class PaimonRustWriteSupportTest {
 
     @Test
     public void testFileOptionsAndChangelogInheritance() {
-        FileStoreTable table = writeTable(List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
-                List.of(), List.of("id"), Map.of("bucket", "1", "write-only", "true",
+        List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "v", DataTypes.INT()));
+        FileStoreTable table = writeTable(fields, List.of(), List.of("id"),
+                Map.of("bucket", "1", "write-only", "true",
                         "changelog-producer", "input", "file.format", "parquet", "file.compression", "none"));
         Map<String, String> options = table.options();
         for (Map.Entry<String, String> override : Map.of("file.format.per.level", "0:orc",
                 "file.compression.per.level", "0:zstd", "file.suffix.include.compression", "true",
-                "parquet.compression", "zstd").entrySet()) {
+                "parquet.compression", "zstd", "parquet.compression#v", "zstd").entrySet()) {
             options.put(override.getKey(), override.getValue());
             Assertions.assertEquals(Optional.of("table_option:" + override.getKey()), reason(table));
             options.remove(override.getKey());
@@ -161,6 +163,9 @@ public class PaimonRustWriteSupportTest {
         Map<String, String> storage = new HashMap<>(Map.of("AWS_ACCESS_KEY", "example",
                 "AWS_SECRET_KEY", "example", "AWS_REGION", "example", "fs.s3a.connection.ssl.enabled", "false"));
         storage.put("AWS_ENDPOINT", "store.example.org:9000");
+        Assertions.assertEquals(Optional.of("s3_endpoint"),
+                PaimonRustWriteSupport.unsupportedReason(table, List.of("id"), storage));
+        storage.put("fs.s3a.connection.ssl.enabled", " false ");
         Assertions.assertEquals(Optional.of("s3_endpoint"),
                 PaimonRustWriteSupport.unsupportedReason(table, List.of("id"), storage));
         storage.put("AWS_ENDPOINT", "http://store.example.org:9000");

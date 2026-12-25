@@ -114,9 +114,11 @@ public final class PaimonRustWriteSupport {
                             || !supportsMapCompression(options.get("changelog-file.compression")))) {
                 return Optional.of("shared_map_format");
             }
-            // Rust uses table codecs and a fixed file-name layout, ignoring Java's overrides.
+            // Java uses '#' for column-specific Parquet codecs. Rust applies a table codec
+            // and a fixed file-name layout, ignoring these overrides.
             if (key.equals("file.format.per.level") || key.equals("file.compression.per.level")
                     || key.equals("parquet.compression") || key.startsWith("parquet.compression.")
+                    || key.startsWith("parquet.compression#")
                     || (key.equals("file.suffix.include.compression") && Boolean.parseBoolean(option.getValue()))) {
                 return Optional.of("table_option:" + key);
             }
@@ -259,7 +261,8 @@ public final class PaimonRustWriteSupport {
                 }
                 endpoint = value;
             }
-            ssl &= !"false".equalsIgnoreCase(options.get(prefix + "connection.ssl.enabled"));
+            // Hadoop Configuration.getBoolean trims values from XML and explicit properties.
+            ssl &= !"false".equalsIgnoreCase(StringUtils.trim(options.get(prefix + "connection.ssl.enabled")));
         }
         // OpenDAL assumes HTTPS for bare hosts even when S3A has disabled SSL.
         return ssl || (endpoint != null && (endpoint.startsWith("http://") || endpoint.startsWith("https://")));

@@ -3726,7 +3726,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         return context.getStorageContext();
     }
 
-    private Map<String, String> rustStorageProperties() {
+    Map<String, String> rustStorageProperties() {
         Map<String, String> properties = backendStorageProperties();
         // Backend serialization loses the provider identity. Preserve it for normal and ANN routing.
         if (context != null && storage().getStorageProperties().stream()

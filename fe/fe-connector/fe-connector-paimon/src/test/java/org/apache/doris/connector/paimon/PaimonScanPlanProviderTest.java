@@ -5207,6 +5207,10 @@ public class PaimonScanPlanProviderTest {
      * model in fe-filesystem yet, so a real HDFS catalog yields no entry here — see DV-004 / R-007.)
      */
     private static StorageProperties fakeBackendStorage(Map<String, String> beMap) {
+        return fakeBackendStorage("fake", beMap);
+    }
+
+    private static StorageProperties fakeBackendStorage(String provider, Map<String, String> beMap) {
         BackendStorageProperties backend = new BackendStorageProperties() {
             @Override
             public BackendStorageKind backendKind() {
@@ -5221,7 +5225,7 @@ public class PaimonScanPlanProviderTest {
         return new StorageProperties() {
             @Override
             public String providerName() {
-                return "fake";
+                return provider;
             }
 
             @Override
@@ -5351,6 +5355,30 @@ public class PaimonScanPlanProviderTest {
                 "no context -> the raw alias must not be shipped to BE");
         Assertions.assertFalse(scanProps.containsKey("location.AWS_ACCESS_KEY"),
                 "no context -> no normalized overlay");
+    }
+
+    @Test
+    public void customOssEndpointRetainsProviderForScanAndVectorRouting(@TempDir Path warehouse) throws Exception {
+        DataSplit split = buildRealDataSplit(warehouse);
+        TableSchema schema = new TableSchema(0, List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "val", DataTypes.BIGINT())), 1, List.of(), List.of("id"),
+                Map.of("bucket", "1"), "");
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path("oss://bucket/table"), schema, CatalogEnvironment.empty());
+        ConnectorSession session = sessionWithProps(Map.of("enable_paimon_rust_reader", "true",
+                "enable_file_scanner_v2", "true"));
+        // Both providers serialize the same Jindo class and custom host without a DLS suffix.
+        Map<String, String> backend = Map.of("fs.oss.endpoint", "custom.example.org",
+                "fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem");
+        for (String name : List.of("OSS", "OSS_HDFS")) {
+            ConnectorContext context = scanContextWithStorage(List.of(fakeBackendStorage(name, backend)));
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Map.of()), new RecordingPaimonCatalogOps(), context);
+            PaimonRustReaderSelector selector = new PaimonRustReaderSelector(session, true, table,
+                    provider.rustStorageProperties(), false, false, false);
+            Assertions.assertEquals("OSS".equals(name), selector.canRead(split), name);
+            Assertions.assertEquals("OSS".equals(name), selector.canPlanVectorSearch(), name);
+        }
     }
 
     @Test
