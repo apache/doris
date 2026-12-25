@@ -154,7 +154,9 @@ TEST(DataTypeSerDeNullSlotInitTest, strict_and_non_strict_batch_overwrite_sentin
     auto tz = cctz::utc_time_zone();
     DataTypeSerDe::FormatOptions options;
     options.timezone = &tz;
-    ColumnPtr str_col = ColumnHelper::create_column<DataTypeString>({"not_a_value", "42"});
+    // Use an INT64_MAX + 1 overflow literal so StringParser::string_to_int writes INT64_MAX
+    // on failure rather than 0, ensuring the batch fallback must overwrite it with default_value.
+    ColumnPtr str_col = ColumnHelper::create_column<DataTypeString>({"9223372036854775808", "42"});
     ColumnPtr null_col = ColumnHelper::create_column<DataTypeUInt8>({1, 0});
     ColumnPtr nullable_str_col = ColumnNullable::create(str_col, null_col);
 
@@ -551,6 +553,58 @@ TEST(ScalarNullSlotInitTest, in_without_set_initializes_null_slot) {
     EXPECT_EQ(out_data[0], 0);
     EXPECT_FALSE(result.is_null_at(1));
     EXPECT_EQ(out_data[1], 1);
+}
+
+TEST(ScalarNullSlotInitTest, hamming_distance_const_null_initializes_null_slots) {
+    auto str_type = std::make_shared<DataTypeString>();
+    auto nullable_str = make_nullable(str_type);
+    auto ret_type = make_nullable(std::make_shared<DataTypeInt64>());
+
+    auto vec_col = ColumnHelper::create_column<DataTypeString>({"abc", "def", "ghi"});
+    ColumnPtr const_null = ColumnConst::create(
+            ColumnNullable::create(ColumnHelper::create_column<DataTypeString>({""}),
+                                   ColumnHelper::create_column<DataTypeUInt8>({1})),
+            3);
+
+    // Left constant NULL
+    {
+        ColumnsWithTypeAndName args {{const_null, nullable_str, "lhs"}, {vec_col, str_type, "rhs"}};
+        auto func =
+                SimpleFunctionFactory::instance().get_function("hamming_distance", args, ret_type);
+        ASSERT_NE(func, nullptr);
+        Block block {{const_null, nullable_str, "lhs"},
+                     {vec_col, str_type, "rhs"},
+                     {nullptr, ret_type, "res"}};
+        ASSERT_TRUE(func->execute(nullptr, block, {0, 1}, 2, 3).ok());
+        const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+        const auto& out_data =
+                assert_cast<const ColumnInt64&>(result.get_nested_column()).get_data();
+        ASSERT_EQ(result.size(), 3);
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_TRUE(result.is_null_at(i));
+            EXPECT_EQ(out_data[i], 0);
+        }
+    }
+
+    // Right constant NULL
+    {
+        ColumnsWithTypeAndName args {{vec_col, str_type, "lhs"}, {const_null, nullable_str, "rhs"}};
+        auto func =
+                SimpleFunctionFactory::instance().get_function("hamming_distance", args, ret_type);
+        ASSERT_NE(func, nullptr);
+        Block block {{vec_col, str_type, "lhs"},
+                     {const_null, nullable_str, "rhs"},
+                     {nullptr, ret_type, "res"}};
+        ASSERT_TRUE(func->execute(nullptr, block, {0, 1}, 2, 3).ok());
+        const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+        const auto& out_data =
+                assert_cast<const ColumnInt64&>(result.get_nested_column()).get_data();
+        ASSERT_EQ(result.size(), 3);
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_TRUE(result.is_null_at(i));
+            EXPECT_EQ(out_data[i], 0);
+        }
+    }
 }
 
 namespace {

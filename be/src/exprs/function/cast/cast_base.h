@@ -130,10 +130,6 @@ using ElementWrappers = std::vector<WrapperType>;
 WrapperType create_unsupport_wrapper(const String error_msg);
 
 WrapperType create_unsupport_wrapper(const String from_type_name, const String to_type_name);
-//// Generic conversion of any type to String.
-
-Status cast_from_generic_to_jsonb(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                                  ColumnWithTypeAndName& target_column, size_t input_rows_count);
 
 // string to bitmap or hll object
 Status cast_from_string_to_generic(RuntimeState* state, const ColumnWithTypeAndName& source_column,

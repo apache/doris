@@ -267,6 +267,7 @@ TEST_F(CastTimeStampTzTest, from_datetime_non_strict_mode_to_timestamptz) {
         const auto& null_map = column_nullable.get_null_map_data();
 
         EXPECT_TRUE(null_map[0]);
+        EXPECT_EQ(col_res.get_element(0), ColumnTimeStampTz::default_value());
         EXPECT_EQ(TimestampTzValue {col_res.get_element(1)}.to_string(time_zone),
                   "2024-06-20 12:12:12.000000+08:00");
         EXPECT_EQ(TimestampTzValue {col_res.get_element(2)}.to_string(time_zone),
@@ -358,9 +359,13 @@ TEST_F(CastTimeStampTzTest, timestamptz_to_timestamp_ns_range_overflow) {
                 assert_cast<const ColumnNullable&>(*block.get_by_position(result).column);
         const auto& values = assert_cast<const ColumnTimeStampNs&>(nullable.get_nested_column());
         EXPECT_TRUE(nullable.is_null_at(0));
+        EXPECT_EQ(values.get_element(0).epoch_nanos(),
+                  ColumnTimeStampNs::default_value().epoch_nanos());
         EXPECT_FALSE(nullable.is_null_at(1));
         EXPECT_FALSE(nullable.is_null_at(2));
         EXPECT_TRUE(nullable.is_null_at(3));
+        EXPECT_EQ(values.get_element(3).epoch_nanos(),
+                  ColumnTimeStampNs::default_value().epoch_nanos());
         EXPECT_EQ(values.get_element(1).to_string(), "1677-09-21 00:12:43.145225000");
         EXPECT_EQ(values.get_element(2).to_string(), "2262-04-11 23:47:16.854775000");
     }

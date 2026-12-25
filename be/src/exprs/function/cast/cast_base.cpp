@@ -26,7 +26,7 @@
 #include "core/column/column_map.h"
 #include "core/column/column_struct.h"
 #include "runtime/runtime_state.h"
-#include "util/jsonb_writer.h"
+
 namespace doris::CastWrapper {
 
 ColumnPtr merge_parent_null_map_to_child(const ColumnPtr& parent_null_map,
@@ -109,65 +109,6 @@ static Status deduplicate_map_keys(IColumn& column) {
         RETURN_IF_ERROR(map->deduplicate_keys());
         return deduplicate_map_keys(map->get_values());
     }
-    return Status::OK();
-}
-
-Status cast_from_generic_to_jsonb(RuntimeState* state,
-                                  const ColumnWithTypeAndName& col_with_type_and_name,
-                                  ColumnWithTypeAndName& target_column, size_t input_rows_count) {
-    const NullMap::value_type* null_map_data = nullptr;
-    const IColumn& col_from = peel_nullable(*col_with_type_and_name.column, 0, &null_map_data);
-    auto data_type_to = target_column.type;
-    const auto source_type = remove_nullable(col_with_type_and_name.type);
-    const IDataType& type = *source_type;
-
-    auto column_string = ColumnString::create();
-    JsonbWriter writer;
-
-    ColumnUInt8::MutablePtr col_null_map_to = ColumnUInt8::create(col_from.size(), 0);
-    ColumnUInt8::Container* vec_null_map_to = &col_null_map_to->get_data();
-    DataTypeSerDe::FormatOptions format_options;
-    format_options.converted_from_string = true;
-    DataTypeSerDeSPtr from_serde = type.get_serde();
-    DataTypeSerDeSPtr to_serde = data_type_to->get_serde();
-    auto col_to = data_type_to->create_column();
-
-    auto tmp_col = ColumnString::create();
-    DataTypeSerDe::FormatOptions options;
-    auto time_zone = cctz::utc_time_zone();
-    options.timezone = state != nullptr ? &state->timezone_obj() : &time_zone;
-
-    options.escape_char = '\\';
-    for (size_t i = 0; i < input_rows_count; i++) {
-        if (null_map_data != nullptr && null_map_data[i] != 0) {
-            (*vec_null_map_to)[i] = 1;
-            col_to->insert_default();
-            continue;
-        }
-        // convert to string
-        tmp_col->clear();
-        VectorBufferWriter write_buffer(*tmp_col.get());
-        Status st = from_serde->serialize_column_to_json(col_from, i, i + 1, write_buffer, options);
-        // if serialized failed, will return null
-        (*vec_null_map_to)[i] = !st.ok();
-        if (!st.ok()) {
-            col_to->insert_default();
-            continue;
-        }
-        write_buffer.commit();
-        writer.reset();
-        auto str_ref = tmp_col->get_data_at(0);
-        Slice data((char*)(str_ref.data), str_ref.size);
-        // first try to parse string
-        st = to_serde->deserialize_one_cell_from_json(*col_to, data, format_options);
-        // if parsing failed, will return null
-        (*vec_null_map_to)[i] = !st.ok();
-        if (!st.ok()) {
-            col_to->insert_default();
-        }
-    }
-
-    target_column.column = ColumnNullable::create(std::move(col_to), std::move(col_null_map_to));
     return Status::OK();
 }
 
