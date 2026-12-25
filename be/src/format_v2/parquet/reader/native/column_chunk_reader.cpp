@@ -2226,7 +2226,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
         }
     };
     if (select_vector.has_filter() && !has_nulls) {
-        selection = select_vector.consume_filtered_non_null_selection();
+        select_vector.consume_filtered_non_null_selection(selection);
     } else {
         if (select_vector.has_filter()) {
             build_selection.template operator()<true>();

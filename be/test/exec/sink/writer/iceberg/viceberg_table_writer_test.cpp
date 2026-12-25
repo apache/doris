@@ -17,28 +17,45 @@
 
 #include "exec/sink/writer/iceberg/viceberg_table_writer.h"
 
+#include <arrow/memory_pool.h>
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 #include <thrift/protocol/TBinaryProtocol.h>
 #include <thrift/transport/TBufferTransports.h>
 
+#include <filesystem>
+#include <string_view>
+
 #include "common/exception.h"
 #include "core/block/block.h"
+#include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "exec/sink/writer/iceberg/partition_transformers.h"
+#include "exec/sink/writer/iceberg/viceberg_partition_writer.h"
 #include "exec/sink/writer/iceberg/vpartition_writer_base.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
 #include "format/table/iceberg/partition_spec_parser.h"
 #include "format/table/iceberg/schema.h"
 #include "format/table/iceberg/types.h"
+#include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/memory/thread_mem_tracker_mgr.h"
 #include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
+#include "testutil/scoped_temp_dir.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -352,6 +369,195 @@ TEST(VIcebergTableWriterTest, RejectMissingPartitionSource) {
         EXPECT_NE(exception.to_string().find("source field 1 outside writer schema"),
                   std::string::npos);
     }
+}
+
+TEST(VIcebergTableWriterTest, SelectPartitionRowsPreservesNullableStringsAndArrays) {
+    TDataSink sink;
+    sink.__set_iceberg_table_sink(TIcebergTableSink());
+    VExprContextSPtrs exprs;
+    VIcebergTableWriter writer(sink, exprs);
+
+    auto strings = ColumnString::create();
+    auto nulls = ColumnUInt8::create();
+    for (std::string_view value : {"first", "unused", "", "last"}) {
+        strings->insert_data(value.data(), value.size());
+        nulls->insert_value(value == "unused");
+    }
+    auto values = ColumnInt32::create();
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    for (int i : {10, 20, 30, 40, 50}) {
+        values->insert_value(i);
+    }
+    for (int end : {2, 2, 3, 5}) {
+        offsets->insert_value(end);
+    }
+    auto element_nulls = ColumnUInt8::create(values->size(), 0);
+    element_nulls->get_data()[3] = 1;
+    auto elements = ColumnNullable::create(std::move(values), std::move(element_nulls));
+    Block input({{ColumnNullable::create(std::move(strings), std::move(nulls)),
+                  make_nullable(std::make_shared<DataTypeString>()), "s"},
+                 {ColumnArray::create(std::move(elements), std::move(offsets)),
+                  std::make_shared<DataTypeArray>(std::make_shared<DataTypeInt32>()), "a"}});
+
+    // Reuse the input for disjoint partitions, including a singleton with an empty array.
+    for (const auto& rows :
+         {IColumn::Permutation {0, 2}, IColumn::Permutation {1}, IColumn::Permutation {3}}) {
+        Block selected;
+        ASSERT_TRUE(writer._select_block(input, rows, &selected).ok());
+        ASSERT_EQ(rows.size(), selected.rows());
+        ASSERT_EQ(input.columns(), selected.columns());
+        for (size_t col = 0; col < input.columns(); ++col) {
+            const auto& src = *input.get_by_position(col).column;
+            const auto& dst = *selected.get_by_position(col).column;
+            ASSERT_EQ(4, src.size());
+            ASSERT_EQ(rows.size(), dst.size());
+            for (size_t i = 0; i < rows.size(); ++i) {
+                EXPECT_EQ(0, dst.compare_at(i, rows[i], src, 1));
+            }
+        }
+    }
+}
+
+TEST(VIcebergTableWriterTest, ReuseIntegerRoutesOnlyWithinOneBlock) {
+    class CountingWriter : public RecordingPartitionWriter {
+    public:
+        size_t written_len() const override {
+            ++checks;
+            return 0;
+        }
+        Status write(Block& block) override {
+            const auto& column = *block.get_by_position(0).column;
+            for (size_t i = 0; i < block.rows(); ++i) {
+                ids.push_back(column.get_int(i));
+            }
+            return Status::OK();
+        }
+        mutable size_t checks = 0;
+        std::vector<Int64> ids;
+    };
+
+    std::vector<iceberg::NestedField> columns;
+    columns.emplace_back(false, 1, "id", std::make_unique<iceberg::IntegerType>(), std::nullopt);
+    columns.emplace_back(true, 2, "d", std::make_unique<iceberg::DateType>(), std::nullopt);
+    auto schema = std::make_shared<iceberg::Schema>(std::move(columns));
+    auto int_type = std::make_shared<DataTypeInt32>();
+    auto date_type = make_nullable(std::make_shared<DataTypeDateV2>());
+    VExprContextSPtrs exprs {
+            VExprContext::create_shared(VSlotRef::create_shared(0, 0, -1, int_type, "id")),
+            VExprContext::create_shared(VSlotRef::create_shared(1, 1, -1, date_type, "d"))};
+    // Both transforms produce -1 and 0 on opposite sides of the epoch.
+    for (const auto* transform : {"month", "year"}) {
+        SCOPED_TRACE(transform);
+        TDataSink sink;
+        sink.__set_iceberg_table_sink(TIcebergTableSink());
+        VIcebergTableWriter writer(sink, exprs);
+        writer._schema = schema;
+        writer._partition_spec = iceberg::PartitionSpecParser::from_json(
+                schema,
+                fmt::format(
+                        R"({{"spec-id":0,"fields":[{{"name":"p","transform":"{}","source-id":2,"field-id":1000}}]}})",
+                        transform));
+        writer._iceberg_partition_columns = writer._to_iceberg_partition_columns();
+        auto add_writer = [&](std::any value) {
+            auto part = std::make_shared<CountingWriter>();
+            writer._partitions_to_writers[writer._partition_to_writer_key(
+                    IcebergPartitionData({value}))] = part;
+            return part;
+        };
+        auto december = add_writer(Int32(-1));
+        auto january = add_writer(Int32(0));
+        auto missing = add_writer(std::any());
+
+        auto ids = ColumnInt32::create();
+        auto dates = ColumnDateV2::create();
+        auto nulls = ColumnUInt8::create();
+        for (int i = 0; i < 6; ++i) {
+            ids->insert_value(i);
+            DateV2Value<DateV2ValueType> date;
+            const bool dec = i % 3 == 0;
+            date.unchecked_set_time(dec ? 1969 : 1970, dec ? 12 : 1, i < 3 ? 1 : 31, 0, 0, 0);
+            dates->insert_value(date.to_date_int_val());
+            nulls->insert_value(i % 3 == 1);
+        }
+        Block block({{std::move(ids), int_type, "id"},
+                     {ColumnNullable::create(std::move(dates), std::move(nulls)), date_type, "d"}});
+        ASSERT_TRUE(writer._write_prepared_block(block).ok());
+        ASSERT_TRUE(writer._write_prepared_block(block).ok());
+        EXPECT_EQ((std::vector<Int64> {0, 3, 0, 3}), december->ids);
+        EXPECT_EQ((std::vector<Int64> {1, 4, 1, 4}), missing->ids);
+        EXPECT_EQ((std::vector<Int64> {2, 5, 2, 5}), january->ids);
+        EXPECT_EQ(2, december->checks);
+        EXPECT_EQ(2, january->checks);
+        EXPECT_EQ(2, missing->checks);
+    }
+}
+
+TEST(VIcebergTableWriterTest, RowListAllocationFailureReturnsStatusAndCleansFile) {
+    auto* env = ExecEnv::GetInstance();
+    auto* previous = env->_arrow_memory_pool;
+    env->_arrow_memory_pool = arrow::default_memory_pool();
+    Defer restore_pool {[&] { env->_arrow_memory_pool = previous; }};
+    test::ScopedTempDirectory dir {"iceberg_row_list"};
+    const auto partition = dir.path() / "p=1";
+    std::filesystem::create_directory(partition);
+    RuntimeState state;
+    state.set_timezone("UTC");
+    RuntimeProfile profile {"row_list"};
+    auto type = std::make_shared<DataTypeInt32>();
+    VExprContextSPtrs exprs {
+            VExprContext::create_shared(VSlotRef::create_shared(0, 0, -1, type, "d"))};
+    TIcebergTableSink sink;
+    sink.__set_file_type(TFileType::FILE_LOCAL);
+    sink.__set_file_format(TFileFormatType::FORMAT_PARQUET);
+    sink.__set_compression_type(TFileCompressType::SNAPPYBLOCK);
+    sink.__set_output_path(dir.path().string());
+    sink.__set_original_output_path(dir.path().string());
+    sink.__set_schema_json(
+            R"({"type":"struct","schema-id":0,"fields":[{"id":1,"name":"d","required":true,"type":"int"}]})");
+    sink.__set_partition_spec_id(0);
+    sink.__set_partition_specs_json(
+            {{0,
+              R"({"spec-id":0,"fields":[{"name":"p","transform":"identity","source-id":1,"field-id":1000}]})"}});
+    TDataSink data_sink;
+    data_sink.__set_iceberg_table_sink(sink);
+    VIcebergTableWriter writer(data_sink, exprs);
+    const auto open_status = writer.open(&state, &profile);
+    ASSERT_TRUE(open_status.ok()) << open_status;
+
+    // Identity reuses the input column. Limit only the write, after constructing the input.
+    Block block({{ColumnInt32::create(3, 1), type, "d"}});
+    Status status;
+    {
+        const auto limit = IColumn::Permutation::allocated_bytes_for_elements(1) - 1;
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER,
+                                                        "iceberg-row-list-limit", limit);
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        const bool wait_gc = memory.wait_gc();
+        ++enable_thread_catch_bad_alloc;
+        Defer restore {[&] {
+            --enable_thread_catch_bad_alloc;
+            if (wait_gc) {
+                memory.enable_wait_gc();
+            } else {
+                memory.disable_wait_gc();
+            }
+        }};
+        ASSERT_NO_THROW(status = writer.write_prepared_block(block));
+    }
+    ASSERT_EQ(ErrorCode::MEM_ALLOC_FAILED, status.code()) << status;
+    // The failure must follow open() but precede the first data write.
+    ASSERT_EQ(1, writer._partitions_to_writers.size());
+    const auto* part = dynamic_cast<const VIcebergPartitionWriter*>(
+            writer._partitions_to_writers.begin()->second.get());
+    ASSERT_NE(nullptr, part);
+    EXPECT_EQ(4, part->written_len());
+    EXPECT_EQ(0, part->_row_count);
+    EXPECT_FALSE(std::filesystem::is_empty(partition));
+    EXPECT_TRUE(writer.close(status).ok());
+    EXPECT_TRUE(writer._partitions_to_writers.empty());
+    EXPECT_TRUE(state.iceberg_commit_datas().empty());
+    EXPECT_TRUE(std::filesystem::is_empty(partition));
 }
 
 TEST(VIcebergTableWriterTest, UuidStaticPartitionAcceptsCanonicalText) {

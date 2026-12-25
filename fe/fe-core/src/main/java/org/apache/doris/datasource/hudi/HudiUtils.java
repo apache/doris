@@ -49,6 +49,7 @@ import org.apache.avro.Schema;
 import org.apache.avro.Schema.Field;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
@@ -61,6 +62,7 @@ import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
@@ -143,6 +145,17 @@ public class HudiUtils {
 
     private static String handleUnsupportedType(Schema schema) {
         throw new IllegalArgumentException(String.format("Unsupported logical type: %s", schema.getLogicalType()));
+    }
+
+    public static Column createHudiColumn(Field field, Types.Field internalField) {
+        String name = field.name().toLowerCase(Locale.ROOT);
+        // Readers need the declared nullability to reject NULLs in required fields from older files.
+        // Hudi metadata can be absent when the writer disables metadata population.
+        boolean nullable = internalField.isOptional() || HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION.contains(name);
+        Column column = new Column(name, fromAvroHudiTypeToDorisType(field.schema()),
+                true, null, nullable, null, "", true, null, -1, null);
+        updateHudiColumnUniqueId(column, internalField);
+        return column;
     }
 
     public static void updateHudiColumnUniqueId(Column column, Types.Field hudiInternalfield) {

@@ -4674,6 +4674,41 @@ public class IcebergExternalMetaCacheTest {
     }
 
     @Test
+    public void testVendedTablesBypassSharedCacheWithoutDelegation() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        IcebergRestExternalCatalog catalog = Mockito.mock(IcebergRestExternalCatalog.class);
+        IcebergMetadataOps ops = Mockito.mock(IcebergMetadataOps.class);
+        Mockito.when(catalog.isVendedCredentialsEnabled()).thenReturn(true);
+        Mockito.when(catalog.getMetadataOps()).thenReturn(ops);
+        Mockito.when(catalog.getExecutionAuthenticator()).thenReturn(new ExecutionAuthenticator() { });
+        Mockito.when(catalog.getIcebergCatalogType()).thenReturn(IcebergExternalCatalog.ICEBERG_REST);
+        stubTableLoadContext(catalog);
+        Table first = tableWithMetadataLocation("/metadata/first.json");
+        Table next = tableWithMetadataLocation("/metadata/next.json");
+        Mockito.when(ops.loadTable("remote_db", "remote_tbl")).thenReturn(first, next);
+        IcebergExternalMetaCache cache = new IcebergExternalMetaCache(executor) {
+            @Override
+            protected CatalogIf<?> getCatalog(long catalogId) {
+                return catalog;
+            }
+        };
+        try {
+            cache.initCatalog(1L, Collections.emptyMap());
+            NameMapping mapping = new NameMapping(1L, "db", "tbl", "remote_db", "remote_tbl");
+            try (IcebergTableCacheValue.Lease initial = cache.borrowForTest(mapping);
+                    IcebergTableCacheValue.Lease renewed = cache.borrowForTest(mapping)) {
+                Assert.assertNotSame(initial.getValue(), renewed.getValue());
+                Mockito.verify(ops, Mockito.times(2)).loadTable("remote_db", "remote_tbl");
+            }
+            Assert.assertNull(cache.entry(1L, IcebergExternalMetaCache.ENTRY_TABLE,
+                    NameMapping.class, IcebergTableCacheValue.class).peekIfPresent(mapping));
+        } finally {
+            cache.close();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     public void testDelegatedTablesBypassSharedCacheAndRetainCatalogLease() throws Exception {
         ExecutorService executor = Executors.newSingleThreadExecutor();
         IcebergRestExternalCatalog catalog = Mockito.mock(IcebergRestExternalCatalog.class);

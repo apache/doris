@@ -378,6 +378,10 @@ CONF_mInt64(max_num_aborted_txn, "100");
 
 CONF_Bool(enable_check_instance_id, "true");
 
+// Reject RPCs naming an instance by instance_id without cloud_unique_id. Management HTTP
+// requests authenticate with a token. Legacy RPC callers need a compatibility setting during upgrade.
+CONF_Bool(enable_strict_instance_auth, "true");
+
 // Check if ip eq 127.0.0.1, ms/recycler exit
 CONF_Bool(enable_loopback_address_for_ms, "false");
 
@@ -387,7 +391,7 @@ CONF_Bool(enable_loopback_address_for_ms, "false");
 // delete_bitmap_lock_v2_white_list = instance1;instance2
 // 2. If all instance use v2, config should be
 // delete_bitmap_lock_v2_white_list = *
-CONF_mString(delete_bitmap_lock_v2_white_list, "");
+CONF_mString(delete_bitmap_lock_v2_white_list, "*");
 // FOR DEBUGGING
 CONF_mBool(use_delete_bitmap_lock_random_version, "false");
 

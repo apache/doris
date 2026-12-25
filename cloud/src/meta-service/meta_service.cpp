@@ -130,10 +130,31 @@ std::string get_instance_id(const std::shared_ptr<ResourceManager>& rc_mgr,
                         << id;
                 return "";
             }
+            if (code != TxnErrorCode::TXN_OK) {
+                // Reject rather than accept a cloud_unique_id whose node membership is unchecked.
+                LOG(WARNING) << "use degraded format cloud_unique_id, but failed to get instance, "
+                                "instance_id="
+                             << id << " err=" << msg;
+                return "";
+            }
             if (instance.has_status() && instance.status() == InstanceInfoPB::DELETED) {
                 msg = "instance status has been set delete, plz check it, recycle_state=" +
                       InstanceRecycleState_Name(instance.recycle_state());
                 LOG(WARNING) << msg << ", instance_id=" << id;
+                return "";
+            }
+            // Anyone knowing the instance_id can build a degraded format cloud_unique_id, so it
+            // is only trusted when it is a registered node of that instance.
+            bool registered = false;
+            for (const auto& cluster : instance.clusters()) {
+                for (const auto& node : cluster.nodes()) {
+                    registered |= node.cloud_unique_id() == cloud_unique_id;
+                }
+            }
+            if (!registered) {
+                LOG(WARNING) << "use degraded format cloud_unique_id, but node is not registered, "
+                                "instance_id="
+                             << id;
                 return "";
             }
         }
@@ -167,6 +188,78 @@ std::string get_instance_id(const std::shared_ptr<ResourceManager>& rc_mgr,
     }
 
     return instance_id;
+}
+
+bool MetaServiceProxy::check_strict_instance_auth(const ::google::protobuf::Message& req,
+                                                  MetaServiceResponseStatus* status) {
+    if (!config::enable_strict_instance_auth) {
+        return true;
+    }
+    const auto* descriptor = req.GetDescriptor();
+    const auto* reflection = req.GetReflection();
+    // get_cluster_status names instances by `instance_ids`, rpc callers use `cloud_unique_ids`.
+    const auto* instance_ids_field = descriptor->FindFieldByName("instance_ids");
+    if (instance_ids_field != nullptr) {
+        if (reflection->FieldSize(req, instance_ids_field) == 0) {
+            return true;
+        }
+        status->set_code(MetaServiceCode::INVALID_ARGUMENT);
+        status->set_msg("instance_ids is not allowed, use cloud_unique_ids instead");
+        LOG(WARNING) << status->msg() << ", request=" << descriptor->name();
+        return false;
+    }
+
+    // call_impl only checks requests with an instance_id or instance_ids field, the latter is
+    // handled above.
+    const auto* instance_id_field = descriptor->FindFieldByName("instance_id");
+    CHECK(instance_id_field != nullptr) << descriptor->name();
+    std::string instance_id = reflection->GetString(req, instance_id_field);
+    const auto* cloud_unique_id_field = descriptor->FindFieldByName("cloud_unique_id");
+    // Only the presence of cloud_unique_id is required here.
+    // MS asks other MS to refresh an instance by instance_id, which changes nothing.
+    const auto* alter_instance = dynamic_cast<const AlterInstanceRequest*>(&req);
+    if (instance_id.empty() ||
+        (cloud_unique_id_field != nullptr &&
+         !reflection->GetString(req, cloud_unique_id_field).empty()) ||
+        (alter_instance != nullptr && alter_instance->op() == AlterInstanceRequest::REFRESH)) {
+        return true;
+    }
+    // FIXME: Remove this compatibility once all FEs send cloud_unique_id for ALTER_VCLUSTER_INFO.
+    const auto* alter_cluster = dynamic_cast<const AlterClusterRequest*>(&req);
+    if (alter_cluster != nullptr &&
+        alter_cluster->op() == AlterClusterRequest::ALTER_VCLUSTER_INFO) {
+        return true;
+    }
+    status->set_code(MetaServiceCode::INVALID_ARGUMENT);
+    status->set_msg("cloud_unique_id is required with instance_id");
+    LOG(WARNING) << status->msg() << ", request=" << descriptor->name()
+                 << " instance_id=" << instance_id;
+    return false;
+}
+
+bool MetaServiceProxy::check_request_instance_id(const ::google::protobuf::Message& req,
+                                                 MetaServiceResponseStatus* status) {
+    const auto* descriptor = req.GetDescriptor();
+    const auto* reflection = req.GetReflection();
+    // call_impl only checks requests with an instance_id field.
+    const auto* instance_id_field = descriptor->FindFieldByName("instance_id");
+    CHECK(instance_id_field != nullptr) << descriptor->name();
+    std::string instance_id = reflection->GetString(req, instance_id_field);
+    const auto* cloud_unique_id_field = descriptor->FindFieldByName("cloud_unique_id");
+    std::string cloud_unique_id = cloud_unique_id_field == nullptr
+                                          ? ""
+                                          : reflection->GetString(req, cloud_unique_id_field);
+    // Nothing to cross check without both fields. Requests naming an instance by instance_id only
+    // are still accepted for compatibility, e.g. FE alter_cluster and create_instance.
+    if (instance_id.empty() || cloud_unique_id.empty() ||
+        get_instance_id(resource_mgr(), cloud_unique_id) == instance_id) {
+        return true;
+    }
+    status->set_code(MetaServiceCode::INVALID_ARGUMENT);
+    status->set_msg("instance_id does not belong to cloud_unique_id");
+    LOG(WARNING) << status->msg() << ", request=" << descriptor->name()
+                 << " instance_id=" << instance_id;
+    return false;
 }
 
 // Return `true` if tablet has been dropped; otherwise or it may not determine when meeting errors, return false

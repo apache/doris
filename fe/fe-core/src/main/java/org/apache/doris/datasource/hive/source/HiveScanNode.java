@@ -91,6 +91,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
@@ -270,6 +271,7 @@ public class HiveScanNode extends FileQueryScanNode {
             });
         }
         int partitionCount = partitionInit ? prunedPartitions.size() : (int) selectedPartitionNum;
+        splitAssignment.setTotalPartitions(partitionCount);
         if (partitionCount == 0) {
             splitAssignment.finishSchedule();
             return;
@@ -281,8 +283,11 @@ public class HiveScanNode extends FileQueryScanNode {
         String broker = catalog.bindBrokerName();
         // Without the file cache, the eager path listed partitions concurrently. Keep that overlap.
         boolean parallelListing = !fileCountBatch || Config.max_external_file_cache_num <= 0;
-        int producers = parallelListing
-                ? Math.min(partitionCount, Config.max_external_cache_loader_thread_pool_size) : 1;
+        int configuredProducers = sessionVariable.getSplitProducerParallelism();
+        int producerLimit = configuredProducers > 0
+                ? Math.min(configuredProducers, Config.max_external_cache_loader_thread_pool_size)
+                : Config.max_external_cache_loader_thread_pool_size;
+        int producers = parallelListing ? Math.min(partitionCount, producerLimit) : 1;
         // Listing concurrency is independent of the directory claim size. Small selections must leave
         // work for the other producers; larger scans still amortize claims up to the configured batch.
         int partitionsPerProducer = Math.min(sessionVariable.splitPartitionBatchSize,
@@ -310,7 +315,7 @@ public class HiveScanNode extends FileQueryScanNode {
                     batch -> cache.getCachedPartitions(mapping, batch), batch -> {
                         long start = System.currentTimeMillis();
                         try {
-                            return cache.getExistingPartitionsWithCache(mapping, batch);
+                            return cache.getExistingPartitionsWithCache(mapping, batch, this::checkSplitEnumeration);
                         } finally {
                             if (profile != null) {
                                 profile.addExternalTableGetPartitionsTime(System.currentTimeMillis() - start);
@@ -337,7 +342,6 @@ public class HiveScanNode extends FileQueryScanNode {
                     countPlan, cache, broker, parallelism, numBackends, nextPartition);
             new SplitProducer(splitAssignment, executor, source, failure -> {
                 if (failure != null) {
-                    splitAssignment.setException(createSplitPlanningException(failure));
                     closePartitionBatchLoader();
                 }
                 if (remaining.decrementAndGet() == 0) {
@@ -352,7 +356,7 @@ public class HiveScanNode extends FileQueryScanNode {
                         splitAssignment.finishSchedule();
                     }
                 }
-            }).start();
+            }, this::createSplitPlanningException).start();
         }
     }
 
@@ -460,7 +464,6 @@ public class HiveScanNode extends FileQueryScanNode {
             new SplitProducer(splitAssignment, executor, source, failure -> {
                 try {
                     if (failure != null) {
-                        splitAssignment.setException(createSplitPlanningException(failure));
                         closePartitionBatchLoader();
                     }
                 } finally {
@@ -476,7 +479,7 @@ public class HiveScanNode extends FileQueryScanNode {
                         splitAssignment.finishSchedule();
                     }
                 }
-            }).start();
+            }, this::createSplitPlanningException).start();
         }
     }
 
@@ -539,11 +542,17 @@ public class HiveScanNode extends FileQueryScanNode {
                             currentCache = files.metadata();
                         }
                         HiveExternalMetaCache.HiveFileStatus file = files.next();
+                        if (countPlan == null) {
+                            splitAssignment.recordFileEnumeration(0, 1);
+                        }
                         ranges = fileSplitter.splitFileIterator(file.getPath(), targetSize,
                                 file.getBlockLocations(), file.getLength(), file.getModificationTime(),
                                 currentCache.isSplittable() && needSplit, currentCache.getPartitionValues(),
                                 new HiveSplitCreator(currentCache.getAcidInfo()));
                         return true;
+                    }
+                    if (files != null && countPlan == null) {
+                        splitAssignment.recordFileEnumeration(1, 0);
                     }
                     closeFiles();
                     if (fileCaches.hasNext()) {
@@ -730,6 +739,12 @@ public class HiveScanNode extends FileQueryScanNode {
         }
     }
 
+    private void checkSplitEnumeration() {
+        if (!splitAssignment.needMoreSplit()) {
+            throw new CancellationException("Hive split enumeration stopped");
+        }
+    }
+
     private List<FileCacheValue> getFileCachesByPartitions(HiveExternalMetaCache cache,
             List<HivePartition> partitions, String bindBrokerName, boolean isBatchMode)
             throws IOException, UserException {
@@ -751,8 +766,11 @@ public class HiveScanNode extends FileQueryScanNode {
                 // Keeping every completed partition in the statement cache would materialize the
                 // full scan again and defeat that bound. When the global file cache is disabled,
                 // statement retention must not become an uncapped replacement for that memory fence.
-                fileCaches = cache.getFilesByPartitions(partitions, withCache, partitions.size() > 1,
-                        directoryLister, hmsTable);
+                fileCaches = isBatchMode && splitAssignment != null
+                        ? cache.getFilesByPartitions(partitions, withCache, false,
+                                directoryLister, hmsTable, this::checkSplitEnumeration)
+                        : cache.getFilesByPartitions(partitions, withCache, partitions.size() > 1,
+                                directoryLister, hmsTable);
             } else {
                 List<FileCacheValue> currentFileCaches = cache.getFilesByPartitions(partitions, true,
                         partitions.size() > 1, directoryLister, hmsTable);
@@ -771,6 +789,11 @@ public class HiveScanNode extends FileQueryScanNode {
                     throw new IOException("Failed to list Hive files", e);
                 }
             }
+        }
+        if (isBatchMode && splitAssignment != null) {
+            long files = fileCaches.stream().mapToLong(value -> value.getFiles() == null
+                    ? 0 : value.getFiles().size()).sum();
+            splitAssignment.recordFileEnumeration(partitions.size(), files);
         }
         if (!isBatchMode && getSummaryProfile() != null) {
             getSummaryProfile().addExternalTableGetPartitionFilesTime(System.currentTimeMillis() - startTime);

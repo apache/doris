@@ -20,6 +20,7 @@ package org.apache.doris.datasource.jdbc.source;
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.BinaryPredicate.Operator;
 import org.apache.doris.analysis.BoolLiteral;
+import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.DateLiteral;
 import org.apache.doris.analysis.Expr;
@@ -32,9 +33,12 @@ import org.apache.doris.analysis.LikePredicate;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.VarBinaryLiteral;
+import org.apache.doris.catalog.ArrayType;
+import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.thrift.TFunctionBinaryType;
 import org.apache.doris.thrift.TOdbcTableType;
 
 import mockit.Expectations;
@@ -47,6 +51,45 @@ import java.util.Arrays;
 import java.util.List;
 
 public class JdbcScanNodeTest {
+
+    @Test
+    public void testBackslashTextStaysLocal() throws Exception {
+        Method method = JdbcScanNode.class.getDeclaredMethod("shouldPushDownConjunct",
+                TOdbcTableType.class, Expr.class);
+        method.setAccessible(true);
+        SlotRef slot = new SlotRef(null, "path_text");
+        slot.setType(Type.STRING);
+        StringLiteral path = new StringLiteral("dir\\notes");
+        Expr eq = new BinaryPredicate(Operator.EQ, slot, path);
+        Expr plain = new BinaryPredicate(Operator.EQ, slot, new StringLiteral("notes"));
+        for (TOdbcTableType dialect : Arrays.asList(TOdbcTableType.MYSQL, TOdbcTableType.CLICKHOUSE,
+                TOdbcTableType.POSTGRESQL)) {
+            Assert.assertEquals(true, method.invoke(null, dialect, plain));
+            Assert.assertEquals(false, method.invoke(null, dialect, eq));
+            Assert.assertEquals(false, method.invoke(null, dialect,
+                    new InPredicate(slot, Arrays.asList(new StringLiteral("notes"), path), false)));
+            Assert.assertEquals(false, method.invoke(null, dialect,
+                    new CompoundPredicate(CompoundPredicate.Operator.OR, plain, eq)));
+        }
+    }
+
+    @Test
+    public void testUdfNamedAbsStaysLocal() throws Exception {
+        Method method = JdbcScanNode.class.getDeclaredMethod("shouldPushDownConjunct",
+                TOdbcTableType.class, Expr.class);
+        method.setAccessible(true);
+        SlotRef slot = new SlotRef(null, "k");
+        slot.setType(Type.INT);
+        FunctionCallExpr call = new FunctionCallExpr("abs", Arrays.asList(slot));
+        Function function = new Function(call.getFnName(), Arrays.asList(Type.INT), Type.INT, false);
+        call.setFn(function);
+        Expr filter = new BinaryPredicate(Operator.EQ, call, new IntLiteral(1));
+        Assert.assertEquals(true, method.invoke(null, TOdbcTableType.MYSQL, filter));
+        function.setBinaryType(TFunctionBinaryType.JAVA_UDF);
+        Assert.assertEquals(false, method.invoke(null, TOdbcTableType.MYSQL, filter));
+        Expr nested = new FunctionCallExpr("abs", Arrays.asList(call));
+        Assert.assertEquals(false, method.invoke(null, TOdbcTableType.CLICKHOUSE, nested));
+    }
 
     @Test
     public void testZonedTimestampCalendarFunctionsStayLocal() throws Exception {
@@ -144,7 +187,28 @@ public class JdbcScanNodeTest {
         SlotRef slot = new SlotRef(null, "u");
         slot.setType(Type.UUID);
         Expr literal = new org.apache.doris.analysis.UuidLiteral("80000000-0000-0000-0000-000000000000");
-        for (TOdbcTableType dialect : Arrays.asList(TOdbcTableType.SQLSERVER, TOdbcTableType.CLICKHOUSE)) {
+        SlotRef values = new SlotRef(null, "values");
+        values.setType(ArrayType.create(ArrayType.create(Type.UUID, true), true));
+        Type text = ArrayType.create(ArrayType.create(Type.STRING, true), true);
+        Expr cast = new CastExpr(text, values, null);
+        Assert.assertEquals(false, method.invoke(null, TOdbcTableType.MYSQL,
+                new BinaryPredicate(Operator.NE, cast, cast)));
+        SlotRef other = new SlotRef(null, "v");
+        other.setType(Type.UUID);
+        Expr range = new BinaryPredicate(Operator.GT, slot, other);
+        range.setType(Type.BOOLEAN);
+        Expr comparison = new BinaryPredicate(Operator.GT, new IntLiteral(2), new IntLiteral(1));
+        comparison.setType(Type.BOOLEAN);
+        Expr rejected = new org.apache.doris.analysis.UuidLiteral("00000000-0000-8000-0100-000000000000");
+        Assert.assertEquals(false, method.invoke(null, TOdbcTableType.MYSQL,
+                new BinaryPredicate(Operator.NE, slot, rejected)));
+        for (TOdbcTableType dialect : Arrays.asList(TOdbcTableType.SQLSERVER, TOdbcTableType.CLICKHOUSE,
+                TOdbcTableType.MYSQL)) {
+            for (Operator operator : Arrays.asList(Operator.EQ, Operator.NE)) {
+                Assert.assertEquals(false, method.invoke(null, dialect,
+                        new BinaryPredicate(operator, range, comparison)));
+                Assert.assertEquals(true, method.invoke(null, dialect, new BinaryPredicate(operator, slot, other)));
+            }
             for (Operator operator : Arrays.asList(Operator.LT, Operator.LE, Operator.GT, Operator.GE)) {
                 Assert.assertEquals(false, method.invoke(null, dialect,
                         new BinaryPredicate(operator, slot, literal)));

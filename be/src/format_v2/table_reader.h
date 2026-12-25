@@ -255,8 +255,8 @@ public:
                                      bool all_runtime_filters_applied = false);
 
     virtual bool current_split_pruned() const { return _current_split_pruned; }
-    virtual bool current_split_uses_metadata_count() const {
-        return _current_split_uses_metadata_count;
+    virtual bool current_split_uses_aggregate_pushdown() const {
+        return _current_split_uses_aggregate_pushdown || _metadata_aggregate_result.has_value();
     }
 
     // Refine a prepared source split into format-specific physical children. The default
@@ -281,7 +281,7 @@ public:
         _delete_rows = nullptr;
         _remaining_table_level_count = -1;
         _remaining_file_level_count = -1;
-        _current_split_uses_metadata_count = false;
+        _current_split_uses_aggregate_pushdown = false;
         _current_split_pruned = false;
         return Status::OK();
     }
@@ -362,7 +362,7 @@ public:
 #ifndef NDEBUG
             RETURN_IF_ERROR(_check_file_block_columns("after file reader get_block", current_rows));
 #endif
-            RETURN_IF_ERROR(finalize_chunk(block, current_rows));
+            RETURN_IF_ERROR(materialize_output(block, current_rows));
             if (current_eof) {
                 _current_reader_reached_eof = !stopped_during_read;
                 RETURN_IF_ERROR(close_current_reader());
@@ -383,7 +383,7 @@ public:
         _current_file_description.reset();
         _remaining_table_level_count = -1;
         _remaining_file_level_count = -1;
-        _current_split_uses_metadata_count = false;
+        _current_split_uses_aggregate_pushdown = false;
         return Status::OK();
     }
 
@@ -395,10 +395,9 @@ public:
                                              ProjectedColumnBuildContext* context,
                                              ColumnDefinition* column) const;
 
-    virtual Status validate_projected_columns(const ProjectedColumnBuildContext& context) const {
-        (void)context;
-        return Status::OK();
-    }
+#ifndef NDEBUG
+    virtual void validate_projected_columns(const ProjectedColumnBuildContext&) const {}
+#endif
 
 protected:
     // TableReader keeps the active file description both in the scan task and separately for
@@ -800,6 +799,7 @@ protected:
     // Close the current concrete reader. This hook is called by both create_next_reader() and
     // close(), so it should remain idempotent.
     virtual Status close_current_reader() {
+        _metadata_aggregate_result.reset();
         _finalize_reader_condition_cache();
         {
             SCOPED_TIMER(_profile.file_reader_total_timer);
@@ -831,7 +831,7 @@ protected:
 
     // Materialize the projected schema. Subclasses may then transform its columns and rows
     // into their output schema; the active reader remains alive until this hook returns.
-    virtual Status finalize_chunk(Block* block, const size_t rows) {
+    virtual Status materialize_output(Block* block, const size_t rows) {
         SCOPED_TIMER(_profile.finalize_timer);
         DORIS_CHECK(block->columns() == _projected_columns.size());
         DORIS_CHECK(block->columns() == _data_reader.column_mapper->mappings().size());
@@ -844,7 +844,7 @@ protected:
             block->replace_by_position(idx, IColumn::mutate(std::move(column)));
             idx++;
         }
-        RETURN_IF_ERROR(materialize_virtual_columns(block));
+        RETURN_IF_ERROR(fill_virtual_columns(block));
         // Enforce CHAR/VARCHAR length declared by the table schema after all file-to-table
         // materialization has finished.
         RETURN_IF_ERROR(_truncate_char_or_varchar_columns(block));
@@ -858,7 +858,7 @@ protected:
     // Materialize virtual columns in the table block, such as Iceberg _row_id and
     // _last_updated_sequence_number. This runs after normal column materialization so finalize
     // expressions can reference those virtual columns.
-    virtual Status materialize_virtual_columns(Block* table_block) { return Status::OK(); }
+    virtual Status fill_virtual_columns(Block* table_block) { return Status::OK(); }
 
 #ifndef NDEBUG
     Status _check_file_block_columns(std::string_view stage, size_t rows) {
@@ -1115,7 +1115,6 @@ protected:
             // count in one block bypasses the runtime batch contract and can allocate by file size.
             // Keep the remaining cardinality as split state and expose at most one batch per call.
             _remaining_file_level_count = file_result.count;
-            _current_split_uses_metadata_count = true;
             if (_remaining_file_level_count > 0) {
                 RETURN_IF_ERROR(_materialize_next_count_batch(&_remaining_file_level_count, block));
             }
@@ -1123,6 +1122,8 @@ protected:
             RETURN_IF_ERROR(
                     _materialize_aggregate_pushdown_rows(_push_down_agg_type, file_result, block));
         }
+        // Only successful COUNT or MIN/MAX output must bypass row-width sampling.
+        _current_split_uses_aggregate_pushdown = true;
         *pushed_down = true;
         RETURN_IF_ERROR(close_current_reader());
         return Status::OK();
@@ -2070,9 +2071,9 @@ protected:
     int64_t _remaining_table_level_count = -1;
     int64_t _remaining_file_level_count = -1;
     // True only after the active split selects a table-level row-count shortcut or successfully
-    // materializes COUNT rows from file metadata. FileScannerV2 uses this result, rather than the
+    // materializes COUNT or MIN/MAX rows. FileScannerV2 uses this result, rather than the
     // raw aggregate opcode, to keep adaptive batching enabled for normal row-scan fallbacks.
-    bool _current_split_uses_metadata_count = false;
+    bool _current_split_uses_aggregate_pushdown = false;
     // Snapshot supplied by FileScannerV2 for the active split. It gates every shortcut that emits
     // irreversible aggregate rows, not only the table-level row-count shortcut in prepare_split().
     bool _all_runtime_filters_applied_for_split = true;

@@ -89,13 +89,13 @@ void VExplodeMapTableFunction::process_close() {
 }
 
 void VExplodeMapTableFunction::get_same_many_values(MutableColumnPtr& column, int length) {
-    // now we only support map column explode to struct column
-    size_t pos = _collection_offset + _cur_offset;
     // if current is empty map row, also append a default value
     if (current_empty()) {
         column->insert_many_defaults(length);
         return;
     }
+    // now we only support map column explode to struct column
+    size_t pos = _collection_offset + _cur_offset;
     ColumnStruct* ret = nullptr;
     // this _is_nullable is whole output column's nullable
     if (_is_nullable) {
@@ -122,11 +122,11 @@ void VExplodeMapTableFunction::get_same_many_values(MutableColumnPtr& column, in
 
 int VExplodeMapTableFunction::get_value(MutableColumnPtr& column, int max_step) {
     max_step = std::min(max_step, (int)(_cur_size - _cur_offset));
-    size_t pos = _collection_offset + _cur_offset;
     if (current_empty()) {
         column->insert_default();
         max_step = 1;
     } else {
+        size_t pos = _collection_offset + _cur_offset;
         ColumnStruct* struct_column = nullptr;
         if (_is_nullable) {
             auto* nullable_column = assert_cast<ColumnNullable*>(column.get());

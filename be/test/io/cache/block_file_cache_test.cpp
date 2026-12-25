@@ -668,13 +668,13 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_admission)
     TUniqueId query_id;
     query_id.hi = 5;
     query_id.lo = 6;
-    RemoteScanCacheWriteLimiter state(query_id, 1_mb);
+    auto state = std::make_shared<RemoteScanCacheWriteLimiter>(query_id, 1_mb);
 
     ReadStatistics read_stats;
     io::CacheContext context;
     context.stats = &read_stats;
     context.cache_type = io::FileCacheType::NORMAL;
-    context.remote_scan_cache_write_limiter = &state;
+    context.remote_scan_cache_write_limiter = state;
     context.admit_cache_write_by_remote_scan_limiter = true;
 
     auto key = io::BlockFileCache::hash("remote_only_on_miss_threshold_key");
@@ -683,13 +683,13 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_admission)
     EXPECT_EQ(first.file_blocks.front()->state(), FileBlock::State::EMPTY);
     complete_into_memory(first);
     EXPECT_EQ(mgr.get_file_blocks_num(io::FileCacheType::NORMAL), 1);
-    EXPECT_FALSE(state.remote_only_on_miss());
+    EXPECT_FALSE(state->remote_only_on_miss());
 
     auto second = mgr.get_or_set(key, 1_mb, 1_mb, context);
     ASSERT_EQ(second.file_blocks.size(), 1);
     EXPECT_EQ(second.file_blocks.front()->state(), FileBlock::State::SKIP_CACHE);
     EXPECT_EQ(mgr.get_file_blocks_num(io::FileCacheType::NORMAL), 1);
-    EXPECT_TRUE(state.remote_only_on_miss());
+    EXPECT_TRUE(state->remote_only_on_miss());
 
     auto hit_after_threshold = mgr.get_or_set(key, 0, 1_mb, context);
     ASSERT_EQ(hit_after_threshold.file_blocks.size(), 1);
@@ -710,12 +710,12 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_is_query_w
     TUniqueId query_id;
     query_id.hi = 15;
     query_id.lo = 16;
-    RemoteScanCacheWriteLimiter state(query_id, 1_mb);
+    auto state = std::make_shared<RemoteScanCacheWriteLimiter>(query_id, 1_mb);
 
     io::IOContext data_io_ctx;
     data_io_ctx.reader_type = ReaderType::READER_QUERY;
     data_io_ctx.query_id = &query_id;
-    data_io_ctx.remote_scan_cache_write_limiter = &state;
+    data_io_ctx.remote_scan_cache_write_limiter = state;
     io::CacheContext data_context(&data_io_ctx);
     ReadStatistics data_read_stats;
     data_context.stats = &data_read_stats;
@@ -728,15 +728,15 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_is_query_w
     EXPECT_EQ(data_holder.file_blocks.front()->state(), FileBlock::State::EMPTY);
     complete_into_memory(data_holder);
     EXPECT_EQ(mgr.get_file_blocks_num(io::FileCacheType::NORMAL), 1);
-    EXPECT_FALSE(state.remote_only_on_miss());
-    EXPECT_EQ(state.admitted_data_bytes(), 1_mb);
+    EXPECT_FALSE(state->remote_only_on_miss());
+    EXPECT_EQ(state->admitted_data_bytes(), 1_mb);
 
     io::IOContext index_io_ctx;
     index_io_ctx.reader_type = ReaderType::READER_QUERY;
     index_io_ctx.query_id = &query_id;
     index_io_ctx.is_index_data = true;
     index_io_ctx.is_inverted_index = true;
-    index_io_ctx.remote_scan_cache_write_limiter = &state;
+    index_io_ctx.remote_scan_cache_write_limiter = state;
     io::CacheContext index_context(&index_io_ctx);
     ReadStatistics index_read_stats;
     index_context.stats = &index_read_stats;
@@ -748,8 +748,8 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_is_query_w
     ASSERT_EQ(index_holder.file_blocks.size(), 1);
     EXPECT_EQ(index_holder.file_blocks.front()->state(), FileBlock::State::SKIP_CACHE);
     EXPECT_EQ(mgr.get_file_blocks_num(io::FileCacheType::INDEX), 0);
-    EXPECT_TRUE(state.remote_only_on_miss());
-    EXPECT_EQ(state.admitted_data_bytes(), 1_mb);
+    EXPECT_TRUE(state->remote_only_on_miss());
+    EXPECT_EQ(state->admitted_data_bytes(), 1_mb);
 }
 
 TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_meta_config) {
@@ -781,8 +781,8 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_me
     segment_footer_io_ctx.is_inverted_index = false;
 
     config::enable_file_cache_query_limit_segment_meta = false;
-    RemoteScanCacheWriteLimiter default_state(query_id, 1_mb);
-    segment_footer_io_ctx.remote_scan_cache_write_limiter = &default_state;
+    auto default_state = std::make_shared<RemoteScanCacheWriteLimiter>(query_id, 1_mb);
+    segment_footer_io_ctx.remote_scan_cache_write_limiter = default_state;
     io::CacheContext default_context(&segment_footer_io_ctx);
     ReadStatistics default_read_stats;
     default_context.stats = &default_read_stats;
@@ -794,13 +794,13 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_me
     ASSERT_EQ(default_holder.file_blocks.size(), 1);
     EXPECT_EQ(default_holder.file_blocks.front()->state(), FileBlock::State::EMPTY);
     complete_into_memory(default_holder);
-    EXPECT_FALSE(default_state.remote_only_on_miss());
-    EXPECT_EQ(default_state.admitted_data_bytes(), 0);
+    EXPECT_FALSE(default_state->remote_only_on_miss());
+    EXPECT_EQ(default_state->admitted_data_bytes(), 0);
     EXPECT_EQ(mgr.get_file_blocks_num(io::FileCacheType::INDEX), 1);
 
     config::enable_file_cache_query_limit_segment_meta = true;
-    RemoteScanCacheWriteLimiter enabled_state(query_id, 1_mb);
-    segment_footer_io_ctx.remote_scan_cache_write_limiter = &enabled_state;
+    auto enabled_state = std::make_shared<RemoteScanCacheWriteLimiter>(query_id, 1_mb);
+    segment_footer_io_ctx.remote_scan_cache_write_limiter = enabled_state;
     io::CacheContext enabled_context(&segment_footer_io_ctx);
     ReadStatistics enabled_read_stats;
     enabled_context.stats = &enabled_read_stats;
@@ -812,15 +812,15 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_me
     ASSERT_EQ(first.file_blocks.size(), 1);
     EXPECT_EQ(first.file_blocks.front()->state(), FileBlock::State::EMPTY);
     complete_into_memory(first);
-    EXPECT_FALSE(enabled_state.remote_only_on_miss());
-    EXPECT_EQ(enabled_state.admitted_data_bytes(), 1_mb);
+    EXPECT_FALSE(enabled_state->remote_only_on_miss());
+    EXPECT_EQ(enabled_state->admitted_data_bytes(), 1_mb);
     EXPECT_EQ(mgr.get_file_blocks_num(io::FileCacheType::INDEX), 2);
 
     auto second = mgr.get_or_set(enabled_key, 1_mb, 1, enabled_context);
     ASSERT_EQ(second.file_blocks.size(), 1);
     EXPECT_EQ(second.file_blocks.front()->state(), FileBlock::State::SKIP_CACHE);
-    EXPECT_TRUE(enabled_state.remote_only_on_miss());
-    EXPECT_EQ(enabled_state.admitted_data_bytes(), 1_mb);
+    EXPECT_TRUE(enabled_state->remote_only_on_miss());
+    EXPECT_EQ(enabled_state->admitted_data_bytes(), 1_mb);
     EXPECT_EQ(mgr.get_file_blocks_num(io::FileCacheType::INDEX), 2);
 }
 
@@ -924,7 +924,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_policy_remote_only_with_sca
     TUniqueId query_id;
     query_id.hi = 9;
     query_id.lo = 10;
-    RemoteScanCacheWriteLimiter state(query_id, 1_mb);
+    auto state = std::make_shared<RemoteScanCacheWriteLimiter>(query_id, 1_mb);
 
     std::string buffer(4_kb, '\0');
     size_t bytes_read = 0;
@@ -933,7 +933,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_policy_remote_only_with_sca
     io_ctx.reader_type = ReaderType::READER_QUERY;
     io_ctx.file_cache_stats = &stats;
     io_ctx.file_cache_miss_policy = FileCacheMissPolicy::REMOTE_ONLY_ON_MISS;
-    io_ctx.remote_scan_cache_write_limiter = &state;
+    io_ctx.remote_scan_cache_write_limiter = state;
 
     ASSERT_TRUE(
             reader->read_at(123, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx).ok());
@@ -941,8 +941,8 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_policy_remote_only_with_sca
     EXPECT_EQ(stats.num_remote_io_total, 1);
     EXPECT_EQ(stats.num_skip_cache_io_total, 1);
     EXPECT_EQ(stats.bytes_write_into_cache, 0);
-    EXPECT_FALSE(state.remote_only_on_miss());
-    EXPECT_EQ(state.admitted_data_bytes(), 0);
+    EXPECT_FALSE(state->remote_only_on_miss());
+    EXPECT_EQ(state->admitted_data_bytes(), 0);
     EXPECT_TRUE(cache->get_blocks_by_key(key).empty());
 }
 
@@ -986,7 +986,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_scan_cache_write_lim
     TUniqueId query_id;
     query_id.hi = 7;
     query_id.lo = 8;
-    RemoteScanCacheWriteLimiter state(query_id, 1_mb);
+    auto state = std::make_shared<RemoteScanCacheWriteLimiter>(query_id, 1_mb);
 
     std::string buffer(4_kb, '\0');
     size_t bytes_read = 0;
@@ -994,13 +994,13 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_scan_cache_write_lim
     io::FileCacheStatistics stats;
     io_ctx.reader_type = ReaderType::READER_QUERY;
     io_ctx.file_cache_stats = &stats;
-    io_ctx.remote_scan_cache_write_limiter = &state;
+    io_ctx.remote_scan_cache_write_limiter = state;
 
     ASSERT_TRUE(
             reader->read_at(123, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx).ok());
     EXPECT_EQ(bytes_read, buffer.size());
     EXPECT_GT(stats.bytes_write_into_cache, 0);
-    EXPECT_FALSE(state.remote_only_on_miss());
+    EXPECT_FALSE(state->remote_only_on_miss());
     EXPECT_EQ(cache->get_blocks_by_key(key).size(), 1);
 
     io::FileCacheStatistics threshold_stats;
@@ -1009,7 +1009,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_scan_cache_write_lim
             reader->read_at(1_mb + 123, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx)
                     .ok());
     EXPECT_EQ(bytes_read, buffer.size());
-    EXPECT_TRUE(state.remote_only_on_miss());
+    EXPECT_TRUE(state->remote_only_on_miss());
     EXPECT_EQ(threshold_stats.bytes_write_into_cache, 0);
     EXPECT_EQ(threshold_stats.num_skip_cache_io_total, 1);
     EXPECT_EQ(threshold_stats.remote_only_on_miss_triggered, 1);

@@ -65,6 +65,8 @@ suite("test_iceberg_write_transform_partitions", "p0,external,iceberg,external_d
                     sql """CREATE TABLE `${validationTable}` (id INT, ts DATETIME, dt DATE) ${entry[0]}"""
                     exception entry[1]
                 }
+                // A failed CREATE skips normal cache invalidation. Check a fresh remote table list.
+                sql "REFRESH DATABASE ${catalog_name}.${db_name}"
                 assertEquals([], sql("""SHOW TABLES LIKE '${validationTable}'"""))
             }
 

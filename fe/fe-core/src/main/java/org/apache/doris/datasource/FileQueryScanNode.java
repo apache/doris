@@ -508,7 +508,12 @@ public abstract class FileQueryScanNode extends FileScanNode {
             // Only provide the unique ID of split source to backend.
             getScanTaskLease();
             splitAssignment = createSplitAssignment(locationProperties, pathPartitionKeys, admissionResult);
-            splitAssignment.init();
+            SplitAssignment assignment = splitAssignment;
+            if (executor != null) {
+                executor.registerSplitAssignment(assignment, this::stop);
+            }
+            splitAssignment.init(Math.min(sessionVariable.getFirstSplitWaitTimeoutMs(),
+                    Math.max(1L, ConnectContext.get().getExecTimeoutS() * 1000L)));
             if (executor != null) {
                 executor.getSummaryProfile().setGetSplitsFinishTime();
             }
@@ -531,7 +536,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
                 SplitSource splitSource = new SplitSource(backend, splitAssignment, maxWaitTime,
                         sessionVariable.splitInitialBatchSize);
                 splitSources.add(splitSource);
-                Env.getCurrentEnv().getSplitSourceManager().registerSplitSource(splitSource);
+                assignment.publishSource(splitSource, Env.getCurrentEnv().getSplitSourceManager());
                 TScanRangeLocations curLocations = newLocations();
                 TSplitSource tSource = new TSplitSource();
                 tSource.setSplitSourceId(splitSource.getUniqueId());
@@ -948,24 +953,22 @@ public abstract class FileQueryScanNode extends FileScanNode {
     }
 
     @Override
+    public void stopSplitGeneration() {
+        if (splitAssignment != null) {
+            splitAssignment.stop();
+        }
+    }
+
+    @Override
     public void stop() {
-        if (splitAssignment == null) {
+        try {
+            stopSplitGeneration();
+        } finally {
             if (scanTaskLease != null) {
                 scanTaskLease.close();
             }
-            return;
-        }
-        if (splitAssignment != null) {
-            try {
-                splitAssignment.stop();
-            } finally {
-                if (scanTaskLease != null) {
-                    scanTaskLease.close();
-                }
-                SplitSourceManager manager = Env.getCurrentEnv().getSplitSourceManager();
-                for (Long sourceId : splitAssignment.getSources()) {
-                    manager.removeSplitSource(sourceId);
-                }
+            if (splitAssignment != null) {
+                splitAssignment.unregisterSources(Env.getCurrentEnv().getSplitSourceManager());
             }
         }
     }

@@ -30,9 +30,11 @@ import org.apache.doris.analysis.IsNullPredicate;
 import org.apache.doris.analysis.LikePredicate;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
+import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.datasource.es.QueryBuilders;
 import org.apache.doris.datasource.es.QueryBuilders.BuilderOptions;
+import org.apache.doris.thrift.TFunctionBinaryType;
 
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -59,6 +61,27 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class QueryBuildersTest {
 
     private final ObjectMapper mapper = new ObjectMapper();
+
+    @Test
+    public void testUdfNamedLikeRemoteFunction() {
+        for (String name : Lists.newArrayList("esquery", "like", "regexp")) {
+            FunctionCallExpr call = new FunctionCallExpr(name, Lists.newArrayList(
+                    new SlotRef(null, "k"), new StringLiteral("pattern")));
+            Function fn = new Function(call.getFnName(), Lists.newArrayList(Type.STRING, Type.STRING),
+                    Type.BOOLEAN, false);
+            fn.setBinaryType(TFunctionBinaryType.JAVA_UDF);
+            call.setFn(fn);
+            QueryBuilders.requireLocalEvaluation(call);
+            Expr or = new CompoundPredicate(CompoundPredicate.Operator.OR, call,
+                    new BinaryPredicate(Operator.EQ, new SlotRef(null, "k"), new StringLiteral("v")));
+            for (Expr filter : Lists.newArrayList(call, or)) {
+                List<Expr> residuals = new ArrayList<>();
+                Assertions.assertNull(QueryBuilders.toEsDsl(filter, residuals, new HashMap<>(),
+                        BuilderOptions.builder().likePushDown(true).build(), Collections.singletonMap("k", "keyword")));
+                Assertions.assertEquals(Collections.singletonList(filter), residuals);
+            }
+        }
+    }
 
     @Test
     public void retainedNegationsPreserveMissingAndArraySemantics() throws Exception {

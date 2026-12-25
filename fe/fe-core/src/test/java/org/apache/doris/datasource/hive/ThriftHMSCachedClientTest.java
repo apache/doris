@@ -46,10 +46,14 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class ThriftHMSCachedClientTest {
@@ -105,6 +109,38 @@ public class ThriftHMSCachedClientTest {
         Object secondBorrowed = borrowClient(cachedClient);
         Assert.assertSame(firstBorrowed, secondBorrowed);
         closeBorrowed(secondBorrowed);
+    }
+
+    @Test
+    public void testCancelledPartitionLookupLeavesExhaustedPoolWithoutInvalidatingBorrower() throws Exception {
+        ThriftHMSCachedClient cachedClient = newClient(1);
+        Object held = borrowClient(cachedClient);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        CountDownLatch waiting = new CountDownLatch(1);
+        AtomicInteger checks = new AtomicInteger();
+        try {
+            Future<?> lookup = executor.submit(() -> cachedClient.getExistingPartitions(
+                    "db", "table", Collections.singletonList("p=1"), () -> {
+                        if (checks.incrementAndGet() == 3) {
+                            // A complete borrow slice expired while the only pool slot was occupied.
+                            waiting.countDown();
+                        }
+                        if (cancelled.get()) {
+                            throw new CancellationException("query cancelled");
+                        }
+                    }));
+            Assert.assertTrue(waiting.await(5, TimeUnit.SECONDS));
+            cancelled.set(true);
+            ExecutionException failure = Assert.assertThrows(ExecutionException.class,
+                    () -> lookup.get(5, TimeUnit.SECONDS));
+            Assert.assertTrue(failure.getCause() instanceof CancellationException);
+            Assert.assertEquals(1, getPool(cachedClient).getNumActive());
+            Assert.assertEquals(0, provider.closedClients.get());
+        } finally {
+            executor.shutdownNow();
+            closeBorrowed(held);
+        }
     }
 
     @Test

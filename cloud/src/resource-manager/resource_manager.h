@@ -17,11 +17,13 @@
 
 #pragma once
 
+#include <bthread/mutex.h>
 #include <gen_cpp/cloud.pb.h>
 
 #include <map>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 
 #include "meta-store/txn_kv.h"
 #include "meta-store/txn_kv_error.h"
@@ -132,10 +134,12 @@ public:
      * @param err Output parameter to store any error message if validation fails.
      * @param check_master_num Flag indicating whether to check the number of master nodes.
      * @param check_cluster_name Flag indicating whether to check the cluster name is empty, just add_cluster need.
+     * @param creating_instance_id Instance created with this cluster, if any.
      * @return True if the parameters are valid, false otherwise.
      */
     bool check_cluster_params_valid(const ClusterPB& cluster, std::string* err,
-                                    bool check_master_num, bool check_cluster_name);
+                                    bool check_master_num, bool check_cluster_name,
+                                    std::string_view creating_instance_id = {});
 
     /**
      * Validates the cluster name against a regex pattern.
@@ -156,7 +160,8 @@ public:
      * @param check_master_num Flag indicating whether to check master and follower counts.
      * @return true if the nodes are valid, false otherwise.
      */
-    bool validate_nodes(const ClusterPB& cluster, std::string* err, bool check_master_num);
+    bool validate_nodes(const ClusterPB& cluster, std::string* err, bool check_master_num,
+                        std::string_view creating_instance_id);
 
     /**
      * Validates the counts of master and follower nodes for SQL clusters.
@@ -233,6 +238,9 @@ private:
 
     MultiVersionStatus get_instance_multi_version_status(std::string_view instance_id) const;
 
+    // Serializes refresh_instance(instance_id) KV reads and cache publication;
+    // never acquired by hot-path readers on mtx_. Lock order: refresh_mtx_ -> mtx_.
+    bthread::Mutex refresh_mtx_;
     mutable std::shared_mutex mtx_;
     // cloud_unique_id -> NodeInfo
     std::multimap<std::string, NodeInfo> node_info_;

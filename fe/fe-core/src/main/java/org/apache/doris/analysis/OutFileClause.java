@@ -18,24 +18,36 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.ArrayType;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.HdfsResource;
 import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.Resource;
+import org.apache.doris.catalog.S3Resource;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.ParseUtil;
 import org.apache.doris.common.util.PrintableMap;
+import org.apache.doris.common.util.S3Util;
+import org.apache.doris.datasource.property.common.AwsCredentialsProviderMode;
 import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
+import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
 import org.apache.doris.datasource.property.storage.HdfsProperties;
 import org.apache.doris.datasource.property.storage.HdfsPropertiesUtils;
+import org.apache.doris.datasource.property.storage.ObjectStorageProperties;
+import org.apache.doris.datasource.property.storage.S3Properties;
+import org.apache.doris.datasource.property.storage.StorageProperties;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TParquetDataType;
 import org.apache.doris.thrift.TParquetRepetitionType;
@@ -44,9 +56,12 @@ import org.apache.doris.thrift.TResultFileSinkOptions;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.base.Utf8;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.google.common.primitives.Ints;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -56,10 +71,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 // For syntax select * from tbl INTO OUTFILE xxxx
 public class OutFileClause {
     private static final Logger LOG = LogManager.getLogger(OutFileClause.class);
+
+    private static final int S3_KEY_MAX_BYTES = 1024;
+    // VFileResultWriter appends two hex longs separated by '-', '_', an int index and '.'.
+    // Padding is a minimum width, so reserve all ten digits even when the first file uses only one.
+    private static final int S3_GENERATED_NAME_BYTES = 16 + 1 + 16 + 1 + 10 + 1;
+    private static final Pattern S3_PATH_STYLE = Pattern.compile("true|false", Pattern.CASE_INSENSITIVE);
+    private static final Pattern S3_RESOURCE_FILE_SUFFIX =
+            Pattern.compile("[\\p{L}\\p{N}_-]+(?:\\.[\\p{L}\\p{N}_-]+)*+");
 
     public static final List<String> RESULT_COL_NAMES = Lists.newArrayList();
     public static final List<Type> RESULT_COL_TYPES = Lists.newArrayList();
@@ -114,6 +138,7 @@ public class OutFileClause {
     public static final String LOCAL_FILE_PREFIX = "file:///";
     private static final String HDFS_FILE_PREFIX = "hdfs://";
     private static final String BROKER_PROP_PREFIX = "broker.";
+    private static final String PROP_S3_RESOURCE = "s3.resource";
     public static final String PROP_BROKER_NAME = "broker.name";
     public static final String PROP_COLUMN_SEPARATOR = "column_separator";
     public static final String PROP_LINE_DELIMITER = "line_delimiter";
@@ -204,7 +229,7 @@ public class OutFileClause {
         return parquetSchemas;
     }
 
-    public void analyze(List<Expr> resultExprs, List<String> colLabels, boolean needFormat) throws UserException {
+    public void analyze(List<Expr> resultExprs, List<String> colLabels) throws UserException {
         if (isAnalyzed) {
             // If the query stmt is rewritten, the whole stmt will be analyzed again.
             // But some of fields in this OutfileClause has been changed,
@@ -212,7 +237,7 @@ public class OutFileClause {
             // So OutfileClause does not support to be analyzed again.
             return;
         }
-        if (needFormat && resultExprs.stream().anyMatch(expr -> expr.getType().typeContainsFile())) {
+        if (resultExprs.stream().anyMatch(expr -> expr.getType().typeContainsFile())) {
             throw new AnalysisException("OUTFILE does not support FILE");
         }
         analyzeFilePath();
@@ -226,16 +251,10 @@ public class OutFileClause {
         }
         isAnalyzed = true;
 
-        // This analyze() method will be called twice:
-        // one is normal query plan analyze,
-        // the other is when writing success file after outfile is done on FE side.
-        // In the second time, we do not need to analyze format related things again.
-        if (needFormat) {
-            if (isParquetFormat()) {
-                analyzeForParquetFormat(resultExprs, colLabels);
-            } else if (isOrcFormat()) {
-                analyzeForOrcFormat(resultExprs, colLabels);
-            }
+        if (isParquetFormat()) {
+            analyzeForParquetFormat(resultExprs, colLabels);
+        } else if (isOrcFormat()) {
+            analyzeForOrcFormat(resultExprs, colLabels);
         }
     }
 
@@ -510,6 +529,10 @@ public class OutFileClause {
                 filePath = filePath.replace(HDFS_FILE_PREFIX, HDFS_FILE_PREFIX + dfsNameServices);
             }
         }
+        if (properties != null && properties.keySet().stream().anyMatch(PROP_S3_RESOURCE::equalsIgnoreCase)) {
+            // The object store consumes a literal key. Check its segments in analyzeS3Resource.
+            return;
+        }
         // delete repeated '/'
         try {
             filePath = new URI(filePath).normalize().toString();
@@ -529,7 +552,10 @@ public class OutFileClause {
         Map<String, String> copiedProps = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
         copiedProps.putAll(properties);
 
-        analyzeBrokerDesc(copiedProps);
+        boolean useResource = copiedProps.containsKey(PROP_S3_RESOURCE);
+        if (!useResource) {
+            analyzeBrokerDesc(copiedProps);
+        }
 
         fileFormatProperties.analyzeFileFormatProperties(copiedProps, true);
         // check if compression type for csv is supported
@@ -595,6 +621,236 @@ public class OutFileClause {
 
         if (fileFormatProperties.getFileFormatType() == TFileFormatType.FORMAT_ORC) {
             getOrcProperties(copiedProps);
+        }
+
+        if (useResource) {
+            // Format and OUTFILE options have been consumed. Never merge arbitrary SQL properties
+            // into a resource, even through legacy aliases for endpoints and credentials.
+            String name = copiedProps.remove(PROP_S3_RESOURCE);
+            if (isParquetFormat()) {
+                copiedProps.remove(ParquetFileFormatProperties.ENABLE_INT96_TIMESTAMPS);
+            }
+            if (!copiedProps.isEmpty()) {
+                throw new AnalysisException(copiedProps.keySet() + " cannot be combined with s3.resource");
+            }
+            analyzeS3Resource(name);
+        }
+    }
+
+    private void analyzeS3Resource(String name) throws UserException {
+        if (StringUtils.isBlank(name)) {
+            throw new AnalysisException("s3.resource requires a non-empty resource name");
+        }
+        Env env = Env.getCurrentEnv();
+        ConnectContext ctx = ConnectContext.get();
+        if (ctx == null || !env.getAccessManager().checkResourcePriv(ctx, name, PrivPredicate.USAGE)) {
+            throw new AnalysisException(ErrorCode.ERR_RESOURCE_ACCESS_DENIED_ERROR.formatErrorMsg(
+                    PrivPredicate.USAGE.getPrivs().toString(), name));
+        }
+        Resource resource = env.getResourceMgr().getResource(name);
+        if (resource == null) {
+            throw new AnalysisException("Resource '" + name + "' does not exist");
+        }
+        if (!(resource instanceof S3Resource)) {
+            throw new AnalysisException("Resource '" + name + "' must be an S3 resource");
+        }
+
+        Map<String, String> storage;
+        resource.readLock();
+        try {
+            storage = resource.getCopiedProperties();
+        } finally {
+            resource.readUnlock();
+        }
+        normalizeS3Resource(storage);
+        brokerDesc = new BrokerDesc(null, storage);
+        if (brokerDesc.getStorageType() != StorageBackend.StorageType.S3) {
+            throw new AnalysisException("Invalid S3 storage configuration for resource '" + name + "'");
+        }
+        StorageProperties binding = brokerDesc.getStorageProperties();
+        validateS3ResourceBinding(storage, binding);
+        // Cleanup must interpret the same literal bucket and key as the OUTFILE writer.
+        if (deleteExistingFiles && binding instanceof ObjectStorageProperties
+                && Boolean.parseBoolean(((ObjectStorageProperties) binding).getForceParsingByStandardUrl())) {
+            throw new AnalysisException("s3.resource cannot combine delete_existing_files"
+                    + " with force_parsing_by_standard_uri");
+        }
+        if (!filePath.startsWith("s3://")) {
+            throw new AnalysisException("s3.resource requires an s3:// destination");
+        }
+        // The BE appends the suffix after FE cleanup. Reject path and URI delimiters before any files are deleted.
+        if (!Strings.isNullOrEmpty(fileSuffix) && !S3_RESOURCE_FILE_SUFFIX.matcher(fileSuffix).matches()) {
+            throw new AnalysisException("Invalid file_suffix for s3.resource. Use non-empty parts separated by dots, "
+                    + "each containing only letters, numbers, underscores or hyphens (for example, csv.gz)");
+        }
+        String originalPath = filePath;
+        filePath = brokerDesc.getFileLocationForExport(filePath);
+        String bucket = storage.get(S3Properties.BUCKET);
+        String prefix = "s3://" + bucket + "/";
+        String root = StringUtils.stripStart(storage.get(S3Properties.ROOT_PATH), "/");
+        if (StringUtils.isNotEmpty(root)) {
+            root = StringUtils.appendIfMissing(root, "/");
+        }
+        String outside = "OUTFILE destination is outside the S3 resource '" + name + "'";
+        if (StringUtils.isBlank(bucket) || !filePath.startsWith(prefix)
+                || StringUtils.containsAny(filePath, '?', '#') || filePath.indexOf("://", prefix.length()) >= 0) {
+            throw new AnalysisException(outside);
+        }
+        String key = filePath.substring(prefix.length());
+        // OSS may shorten bucket.endpoint to bucket. Decoding %2F in the key would delete another prefix.
+        int separator = originalPath.indexOf('/', "s3://".length());
+        if (separator < 0 || !key.equals(originalPath.substring(separator + 1))) {
+            throw new AnalysisException("s3.resource normalization changed the object key");
+        }
+        // The BE AWS SDK drops empty path segments while FE cleanup uses a literal prefix.
+        if (key.startsWith("/") || key.contains("//") || StringUtils.contains(root, "//")) {
+            throw new AnalysisException("s3.resource does not support repeated slashes in S3 keys");
+        }
+        // Keep spaces and literal percent escapes distinct. Reject traversal without rewriting the key.
+        if ((!key.isEmpty() && Character.isWhitespace(key.charAt(0)))
+                || StringUtils.containsAny("/" + key + "/", "/./", "/../")
+                || (StringUtils.isNotEmpty(root) && !key.startsWith(root))) {
+            throw new AnalysisException(outside);
+        }
+        validateS3Output(key);
+    }
+
+    private void validateS3Output(String key) throws AnalysisException {
+        // The shared format parser also accepts input-only formats. Check the BE writer before cleanup.
+        String extension;
+        switch (getFileFormatType()) {
+            case FORMAT_CSV_PLAIN:
+                extension = csvWriterExtension();
+                break;
+            case FORMAT_PARQUET:
+                extension = "parquet";
+                break;
+            case FORMAT_ORC:
+                extension = "orc";
+                break;
+            default:
+                throw new AnalysisException("Unsupported s3.resource OUTFILE format: " + getFileFormatType());
+        }
+        if (!Strings.isNullOrEmpty(fileSuffix)) {
+            extension = fileSuffix;
+        }
+        int remaining = S3_KEY_MAX_BYTES - Utf8.encodedLength(key);
+        if (remaining < S3_GENERATED_NAME_BYTES + Utf8.encodedLength(extension)) {
+            throw new AnalysisException("Generated OUTFILE object key can exceed 1024 UTF-8 bytes");
+        }
+        // The success marker uses the same prefix but has no generated instance ID or extension.
+        if (!Strings.isNullOrEmpty(successFileName) && remaining < Utf8.encodedLength(successFileName)) {
+            throw new AnalysisException("OUTFILE success marker key exceeds 1024 UTF-8 bytes");
+        }
+    }
+
+    private String csvWriterExtension() {
+        switch (fileFormatProperties.getCompressionType()) {
+            case GZ:
+                return "csv.gz";
+            case BZ2:
+                return "csv.bz2";
+            case SNAPPYBLOCK:
+                return "csv.snappy";
+            case LZ4BLOCK:
+                return "csv.lz4";
+            case ZSTD:
+                return "csv.zstd";
+            default:
+                return "csv";
+        }
+    }
+
+    private static void normalizeS3Resource(Map<String, String> storage) throws AnalysisException {
+        S3Properties.convertToStdProperties(storage);
+        // Pin the scheme used by FE cleanup so a different BE default cannot redirect writes or the marker.
+        String configured = storage.get(S3Properties.ENDPOINT);
+        if (StringUtils.isBlank(configured)) {
+            throw new AnalysisException("s3.resource requires a non-empty endpoint");
+        }
+        String endpoint = S3Util.buildEndpointUrl(configured);
+        if (configured.contains("://") && !configured.equals(endpoint)) {
+            throw new AnalysisException("s3.resource endpoint must use HTTP or HTTPS");
+        }
+        storage.put(S3Properties.ENDPOINT, endpoint);
+        storage.put(S3Properties.Env.ENDPOINT, endpoint);
+        // ALTER can leave old AWS_* aliases behind. MinIO gives the two aliases different precedence.
+        if (storage.containsKey(S3Properties.ACCESS_KEY) && storage.containsKey(S3Properties.SECRET_KEY)) {
+            storage.remove(S3Properties.Env.ACCESS_KEY);
+            storage.remove(S3Properties.Env.SECRET_KEY);
+        }
+        // Resolve the aliases accepted by S3Properties before a compatible connector can discard them.
+        String role = StringUtils.firstNonBlank(storage.get(S3Properties.ROLE_ARN), storage.get("glue.role_arn"));
+        if (role != null) {
+            storage.put(S3Properties.ROLE_ARN, role);
+        }
+        String provider = StringUtils.trim(StringUtils.firstNonBlank(
+                storage.get(S3Properties.CREDENTIALS_PROVIDER_TYPE), storage.get("glue.credentials_provider_type"),
+                storage.get("iceberg.rest.credentials_provider_type")));
+        if ("ENVIRONMENT".equalsIgnoreCase(provider)) {
+            provider = "ENV";
+        } else if ("WEB_IDENTITY_TOKEN_FILE".equalsIgnoreCase(StringUtils.replace(provider, "-", "_"))) {
+            provider = "WEB_IDENTITY";
+        }
+        // The v1 BE treats DEFAULT without keys as anonymous, even with an explicit role.
+        if ("v1".equalsIgnoreCase(Config.aws_credentials_provider_version) && role != null
+                && (provider == null || "DEFAULT".equalsIgnoreCase(provider))
+                && StringUtils.isBlank(storage.get(S3Properties.ACCESS_KEY))
+                && StringUtils.isBlank(storage.get(S3Properties.SECRET_KEY))) {
+            provider = AwsCredentialsProviderMode.INSTANCE_PROFILE.getMode();
+        }
+        if (provider != null) {
+            storage.put(S3Properties.CREDENTIALS_PROVIDER_TYPE, provider);
+        }
+    }
+
+    private void validateS3ResourceBinding(Map<String, String> storage, StorageProperties binding)
+            throws AnalysisException {
+        if (!(binding instanceof S3Properties)
+                && (StringUtils.isNotBlank(storage.get(S3Properties.CREDENTIALS_PROVIDER_TYPE))
+                        || StringUtils.isNotBlank(storage.get(S3Properties.ROLE_ARN)))) {
+            throw new AnalysisException("s3.resource cannot preserve the configured AWS credentials for this endpoint");
+        }
+        Map<String, String> writer = binding.getBackendConfigProperties();
+        // The Glue endpoint conversion can also match a private hostname containing "glue".
+        if (!StringUtils.equals(storage.get(S3Properties.ENDPOINT), writer.get(S3Properties.Env.ENDPOINT))) {
+            throw new AnalysisException("s3.resource binding changed the configured endpoint");
+        }
+        // Match the BE's ASCII boolean syntax. Boolean.parseBoolean silently treats invalid values as false.
+        String pathStyle = writer.get(S3Properties.USE_PATH_STYLE);
+        if (pathStyle != null && !S3_PATH_STYLE.matcher(pathStyle).matches()) {
+            throw new AnalysisException("Invalid use_path_style for s3.resource, expected true or false");
+        }
+        // The FE ping uses fixed timeouts. Validate the actual writer values before deleting any objects.
+        for (String key : Lists.newArrayList(S3Properties.Env.MAX_CONNECTIONS, S3Properties.Env.REQUEST_TIMEOUT_MS,
+                S3Properties.Env.CONNECTION_TIMEOUT_MS)) {
+            String value = writer.get(key);
+            if (value != null) {
+                Integer number = Ints.tryParse(value);
+                if (number == null || number < -1) {
+                    throw new AnalysisException("Invalid " + key + " for s3.resource, expected an integer >= -1");
+                }
+            }
+        }
+        if (binding instanceof S3Properties && "v1".equalsIgnoreCase(Config.aws_credentials_provider_version)
+                && StringUtils.isBlank(writer.get(S3Properties.Env.ACCESS_KEY))) {
+            S3Properties s3 = (S3Properties) binding;
+            AwsCredentialsProviderMode mode = s3.getAwsCredentialsProviderMode();
+            boolean profile = mode == AwsCredentialsProviderMode.INSTANCE_PROFILE;
+            // Without keys, v1 FE uses the instance profile only to assume a role. Otherwise it is anonymous.
+            if (StringUtils.isNotBlank(s3.getS3IAMRole()) && !profile) {
+                throw new AnalysisException("s3.resource requires INSTANCE_PROFILE for a role without keys in v1");
+            }
+            // The v1 BE replaces every non-profile mode with anonymous access when there are no keys.
+            if (!profile && mode != AwsCredentialsProviderMode.DEFAULT
+                    && mode != AwsCredentialsProviderMode.ANONYMOUS) {
+                throw new AnalysisException("s3.resource without keys would use anonymous access instead of "
+                        + mode.getMode() + " in v1");
+            }
+            if (deleteExistingFiles && profile && StringUtils.isBlank(s3.getS3IAMRole())) {
+                throw new AnalysisException("s3.resource cannot use INSTANCE_PROFILE without a role"
+                        + " for delete_existing_files in v1");
+            }
         }
     }
 

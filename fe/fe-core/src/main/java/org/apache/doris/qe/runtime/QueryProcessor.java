@@ -35,7 +35,6 @@ import org.apache.doris.qe.ResultReceiverConsumer;
 import org.apache.doris.qe.RowBatch;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.thrift.TNetworkAddress;
-import org.apache.doris.thrift.TReportExecStatusParams;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
@@ -113,11 +112,6 @@ public class QueryProcessor extends AbstractJobProcessor {
         return new QueryProcessor(coordinatorContext, consumer);
     }
 
-    @Override
-    protected void doProcessReportExecStatus(TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {
-
-    }
-
     public boolean isEos() {
         return receiverConsumer.isEos();
     }
@@ -135,6 +129,9 @@ public class QueryProcessor extends AbstractJobProcessor {
                 resultBatch.setEos(true);
             } else if (resultBatch.isEos()) {
                 tryFinishSchedule();
+            }
+            if (resultBatch.isEos()) {
+                coordinatorContext.stopSplitGeneration();
             }
             return resultBatch;
         } catch (QueryTimeoutException e) {

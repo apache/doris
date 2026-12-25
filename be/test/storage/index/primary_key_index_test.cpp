@@ -75,7 +75,7 @@ protected:
             record.reader_type = io_ctx->reader_type;
             record.query_id = io_ctx->query_id;
             record.file_cache_stats = io_ctx->file_cache_stats;
-            record.remote_scan_cache_write_limiter = io_ctx->remote_scan_cache_write_limiter;
+            record.remote_scan_cache_write_limiter = io_ctx->remote_scan_cache_write_limiter.get();
             record.is_index_data = io_ctx->is_index_data;
         }
         _records.push_back(record);
@@ -398,13 +398,13 @@ TEST_F(PrimaryKeyIndexTest, query_io_context_propagates_to_pk_and_bloom_filter_d
     TUniqueId query_id;
     query_id.hi = 100;
     query_id.lo = 200;
-    io::RemoteScanCacheWriteLimiter limiter(query_id, 1024);
+    auto limiter = std::make_shared<io::RemoteScanCacheWriteLimiter>(query_id, 1024);
     OlapReaderStatistics stats;
     io::IOContext io_ctx;
     io_ctx.reader_type = ReaderType::READER_QUERY;
     io_ctx.query_id = &query_id;
     io_ctx.file_cache_stats = &stats.file_cache_stats;
-    io_ctx.remote_scan_cache_write_limiter = &limiter;
+    io_ctx.remote_scan_cache_write_limiter = limiter;
 
     auto expect_query_io_context = [&] {
         ASSERT_FALSE(recording_reader->records().empty());
@@ -412,7 +412,7 @@ TEST_F(PrimaryKeyIndexTest, query_io_context_propagates_to_pk_and_bloom_filter_d
             EXPECT_EQ(record.reader_type, ReaderType::READER_QUERY);
             EXPECT_EQ(record.query_id, &query_id);
             EXPECT_EQ(record.file_cache_stats, &stats.file_cache_stats);
-            EXPECT_EQ(record.remote_scan_cache_write_limiter, &limiter);
+            EXPECT_EQ(record.remote_scan_cache_write_limiter, limiter.get());
             EXPECT_TRUE(record.is_index_data);
         }
     };

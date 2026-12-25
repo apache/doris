@@ -136,7 +136,12 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
      * @return Status.OK if successful, or an appropriate error status
      */
     public Status listFiles(String remotePath, boolean recursive, List<RemoteFile> result) {
+        return listFiles(remotePath, recursive, result, () -> { });
+    }
+
+    public Status listFiles(String remotePath, boolean recursive, List<RemoteFile> result, Runnable checkCancelled) {
         try {
+            checkCancelled.run();
             S3URI s3Uri = S3URI.create(remotePath, isUsePathStyle, forceParsingByStandardUri);
             String bucket = s3Uri.getBucket();
             // prefix should end with '/' for directories
@@ -160,7 +165,9 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
                     requestBuilder.continuationToken(continuationToken);
                 }
 
+                checkCancelled.run();
                 ListObjectsV2Response response = s3.listObjectsV2(requestBuilder.build());
+                checkCancelled.run();
                 // Files
                 for (S3Object s3Object : response.contents()) {
                     if (s3Object.key().equals(prefix)) {
@@ -196,6 +203,8 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
 
             } while (continuationToken != null);
 
+        } catch (CancellationException e) {
+            throw e;
         } catch (NoSuchKeyException e) {
             return Status.OK;
         } catch (Exception e) {
@@ -524,8 +533,11 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
 
                     DeleteObjectsResponse resp = getClient().deleteObjects(req);
                     if (!resp.errors().isEmpty()) {
-                        LOG.warn("{} errors returned while deleting {} objects for dir {}",
-                                resp.errors().size(), objectList.size(), absolutePath);
+                        // S3 can return HTTP 200 with per-object errors. Callers must not treat the prefix as empty.
+                        String message = "Failed to delete " + resp.errors().size() + " of " + objectList.size()
+                                + " objects in the S3 batch";
+                        LOG.warn(message);
+                        return new Status(Status.ErrCode.COMMON_ERROR, message);
                     }
                     if (LOG.isDebugEnabled()) {
                         LOG.debug("{} of {} objects deleted for dir {}",

@@ -166,7 +166,10 @@ suite("test_delete_bitmap_metrics", "p0") {
     """
     sql testTableDDL
     get_be_param("check_tablet_delete_bitmap_interval_seconds")
+    def originalEnableSqlCache = sql("select @@enable_sql_cache")[0][0]
     try {
+        // Each replica warm-up must scan the data instead of reusing a cached SQL result.
+        sql "set enable_sql_cache=false"
         set_be_param("check_tablet_delete_bitmap_interval_seconds", "10")
         sql "sync"
 
@@ -270,6 +273,7 @@ suite("test_delete_bitmap_metrics", "p0") {
             assertTrue(base_rowset_delete_bitmap_count > 0)
         }
     } finally {
+        sql "set enable_sql_cache=${originalEnableSqlCache}"
         reset_be_param("check_tablet_delete_bitmap_interval_seconds")
     }
 

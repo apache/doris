@@ -182,6 +182,7 @@ import org.apache.doris.nereids.trees.plans.commands.AdminSetReplicaStatusComman
 import org.apache.doris.nereids.trees.plans.commands.AdminSetReplicaVersionCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBindings;
 import org.apache.doris.nereids.trees.plans.commands.AlterViewCommand;
 import org.apache.doris.nereids.trees.plans.commands.AnalyzeCommand;
 import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
@@ -261,6 +262,7 @@ import org.apache.doris.resource.workloadgroup.WorkloadGroupMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadSchedPolicyMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadSchedPolicyPublisher;
+import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.scheduler.manager.TransientTaskManager;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
@@ -859,6 +861,9 @@ public class Env {
         this.eventProcessor = new EventProcessor(mtmvService);
         this.insertOverwriteManager = new InsertOverwriteManager();
         this.dnsCache = new DNSCache();
+        // A host that moved to a new IP must not keep RPC channels to the old one.
+        this.dnsCache.addAddressChangeListener(
+                (hostname, oldIp, newIp) -> BackendServiceProxy.removeChannels(hostname, oldIp));
         this.sqlCacheManager = new NereidsSqlCacheManager();
         this.sortedPartitionsCacheManager = new NereidsSortedPartitionsCacheManager();
         this.splitSourceManager = new SplitSourceManager();
@@ -961,6 +966,13 @@ public class Env {
 
     public Auth getAuth() {
         return auth;
+    }
+
+    public void logBootstrapAuthenticationState() {
+        auth.logBootstrapAuthenticationState();
+        if (!isFirstTimeStartUp && !Strings.isNullOrEmpty(Config.initial_root_password)) {
+            LOG.info("initial_root_password is used only during cluster initialization and can be removed");
+        }
     }
 
     public AccessControllerManager getAccessManager() {
@@ -1304,6 +1316,11 @@ public class Env {
             // but if not, FE process will exit somehow.
             Storage storage = new Storage(this.imageDir);
             if (!roleFile.exists()) {
+                try {
+                    Auth.parseInitialRootPassword(Config.initial_root_password);
+                } catch (AnalysisException e) {
+                    throw new IOException("initial_root_password must be a two-stage SHA-1 hash", e);
+                }
                 // The very first time to start the first node of the cluster.
                 // It should became a Master node (Master node's role is also FOLLOWER, which means electable)
 
@@ -1724,11 +1741,16 @@ public class Env {
                 // if isFirstTimeStartUp is true, frontends must contains this Node.
                 Frontend self = frontends.get(nodeName);
                 Preconditions.checkNotNull(self);
+                self.setSecureInitialization();
                 // OP_ADD_FIRST_FRONTEND is emitted, so it can write to BDBJE even if canWrite is false
                 editLog.logAddFirstFrontend(self);
+                auth.setSecureInitialization();
+            }
 
+            // The first master-info record follows bootstrap setup and precedes serving clients.
+            // Finish setup after replay if the first frontend record was the last durable step.
+            if (auth.isSecureInitialization() && Strings.isNullOrEmpty(masterInfo.getHost())) {
                 initLowerCaseTableNames();
-                // Set initial root password if master FE first time launch.
                 auth.setInitialRootPassword(Config.initial_root_password);
             } else {
                 VariableMgr.forceUpdateVariables();
@@ -5088,6 +5110,9 @@ public class Env {
     }
 
     public void replayAddFrontend(Frontend fe) {
+        if (fe.isSecureInitialization()) {
+            getAuth().setSecureInitialization();
+        }
         tryLock(true);
         try {
             Frontend existFe = checkFeExist(fe.getHost(), fe.getEditLogPort());
@@ -5633,7 +5658,12 @@ public class Env {
     }
 
     public void alterTable(AlterTableCommand command) throws UserException {
-        this.alter.processAlterTable(command);
+        alterTable(command, null);
+    }
+
+    /** Executes an ALTER TABLE command with its authorized replacement operands, if present. */
+    public void alterTable(AlterTableCommand command, ReplaceTableBindings bindings) throws UserException {
+        this.alter.processAlterTable(command, bindings);
     }
 
     /**

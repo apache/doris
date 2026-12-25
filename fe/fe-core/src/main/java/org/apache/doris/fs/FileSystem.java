@@ -132,6 +132,11 @@ public interface FileSystem {
         };
     }
 
+    default Status listFiles(String remotePath, boolean recursive, List<RemoteFile> result, Runnable checkCancelled) {
+        checkCancelled.run();
+        return listFiles(remotePath, recursive, result);
+    }
+
     /**
      * List files in remotePath by wildcard <br/>
      * The {@link RemoteFile}'name will only contain file name (Not full path)

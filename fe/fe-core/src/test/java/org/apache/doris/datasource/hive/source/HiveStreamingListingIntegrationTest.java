@@ -62,6 +62,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -162,6 +163,26 @@ class HiveStreamingListingIntegrationTest {
             Assertions.assertEquals(30000, f.cache.getCachedFileSize(f.partitions));
             f.cache.invalidateTable(0, "db", "files");
             Assertions.assertEquals(-1, f.cache.getCachedFileSize(f.partitions));
+        }
+    }
+
+    @Test
+    void cancelledCountListingDoesNotPublishPartialFiles() throws Exception {
+        try (Fixture f = new Fixture(4, 1, 0, 32)) {
+            FileSystemDirectoryLister lister = new FileSystemDirectoryLister();
+            Assertions.assertThrows(CancellationException.class, () -> f.cache.getFilesByPartitions(
+                    f.partitions, true, false, lister, f.node.getTargetTable(), () -> {
+                        if (f.consumed.get() == 1) {
+                            throw new CancellationException("query stopped");
+                        }
+                    }));
+            Assertions.assertEquals(1, f.consumed.get());
+            Assertions.assertEquals(-1, f.cache.getCachedFileCount(f.partitions));
+            Assertions.assertEquals(-1, f.cache.getCachedFileSize(f.partitions));
+            Assertions.assertEquals(4, f.cache.getFilesByPartitions(
+                    f.partitions, true, false, lister, f.node.getTargetTable()).get(0).getFiles().size());
+            Assertions.assertEquals(2, f.opens.get());
+            Assertions.assertEquals(4, f.cache.getCachedFileCount(f.partitions));
         }
     }
 

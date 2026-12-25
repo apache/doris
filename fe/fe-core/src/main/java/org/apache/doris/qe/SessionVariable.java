@@ -30,6 +30,7 @@ import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.SplitAssignment;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -537,6 +538,7 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_FILE_CACHE = "enable_file_cache";
     public static final String ENABLE_FILE_CACHE_IO_ADAPTOR = "enable_file_cache_io_adaptor";
+    public static final String ENABLE_QUERY_READ_AHEAD = "enable_query_read_ahead";
 
     public static final String DISABLE_FILE_CACHE = "disable_file_cache";
 
@@ -606,6 +608,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String ICEBERG_WRITE_TARGET_FILE_SIZE_BYTES = "iceberg_write_target_file_size_bytes";
     public static final String ENABLE_ICEBERG_MERGE_PARTITIONING = "enable_iceberg_merge_partitioning";
 
+    public static final String FIRST_SPLIT_WAIT_TIMEOUT_MS = "first_split_wait_timeout_ms";
+    public static final String SPLIT_PRODUCER_PARALLELISM = "split_producer_parallelism";
     public static final String SPLIT_BATCH_SIZE = "split_batch_size";
     public static final String SPLIT_QUEUE_CAPACITY = "split_queue_capacity";
     public static final String SPLIT_PARTITION_BATCH_SIZE = "split_partition_batch_size";
@@ -1043,10 +1047,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String HNSW_BOUNDED_QUEUE = "hnsw_bounded_queue";
     public static final String IVF_NPROBE = "ivf_nprobe";
     public static final String IVF_NPROBE_RATIO = "ivf_nprobe_ratio";
-    public static final String ANN_INDEX_CANDIDATE_ROWS_THRESHOLD =
-            "ann_index_candidate_rows_threshold";
-    public static final String ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD =
-            "ann_index_candidate_rows_percent_threshold";
+    public static final String ANN_INDEX_MAX_DISTANCE_COMPUTATIONS =
+            "ann_index_max_distance_computations";
 
     public static final String DEBUG_VARIANT_MAX_SUBCOLUMNS_COUNT = "debug_variant_max_subcolumns_count";
 
@@ -2490,6 +2492,10 @@ public class SessionVariable implements Serializable, Writable {
             "Allow external queries to adaptively read remote data when local file-cache reads are slower."})
     public boolean enableFileCacheIoAdaptor = true;
 
+    @VariableMgr.VarAttr(name = ENABLE_QUERY_READ_AHEAD, needForward = true,
+            description = "Enable data-page read-ahead for cloud scans; requires asynchronous file-cache writes.")
+    public boolean enableQueryReadAhead = false;
+
     // Specify base path for file cache, or chose a random path.
     @VariableMgr.VarAttr(name = FILE_CACHE_BASE_PATH, needForward = true, setter = "setFileCacheBasePath",
             description = {
@@ -2764,6 +2770,30 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = SPLIT_PARTITION_BATCH_SIZE, checker = "checkSplitPartitionBatchSize",
             needForward = true)
     public int splitPartitionBatchSize = 16;
+
+    @VariableMgr.VarAttr(name = FIRST_SPLIT_WAIT_TIMEOUT_MS,
+            checker = "checkFirstSplitWaitTimeoutMs", needForward = true)
+    public long firstSplitWaitTimeoutMs = SplitAssignment.DEFAULT_FIRST_SPLIT_WAIT_MS;
+
+    @VariableMgr.VarAttr(name = SPLIT_PRODUCER_PARALLELISM,
+            checker = "checkSplitProducerParallelism", needForward = true)
+    public int splitProducerParallelism = 0;
+
+    public long getFirstSplitWaitTimeoutMs() {
+        return firstSplitWaitTimeoutMs;
+    }
+
+    public int getSplitProducerParallelism() {
+        return splitProducerParallelism;
+    }
+
+    public void checkFirstSplitWaitTimeoutMs(String value) throws Exception {
+        checkFieldLongValue(FIRST_SPLIT_WAIT_TIMEOUT_MS, 1, value);
+    }
+
+    public void checkSplitProducerParallelism(String value) throws Exception {
+        checkFieldValue(SPLIT_PRODUCER_PARALLELISM, 0, value);
+    }
 
     public void checkFetchSplitsMaxWaitTime(String value) throws Exception {
         checkFieldLongValue(FETCH_SPLITS_MAX_WAIT_TIME, 1, value);
@@ -3353,17 +3383,21 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = FILE_CACHE_QUERY_LIMIT_PERCENT, needForward = true,
             checker = "checkFileCacheQueryLimitPercent",
             description = {"限制用户的单个查询能使用的 FILE_CACHE 比例 "
-                    + "（用户设置，取值范围 1 到 Config.file_cache_query_limit_max_percent）。",
+                    + "（-1 表示沿用 Config.file_cache_query_limit_max_percent，其他取值范围为 1 到 "
+                    + "Config.file_cache_query_limit_max_percent）。",
                     "Limit the FILE_CACHE percent that a single query of a user can use "
-                    + "(set by user via session variables, range: 1 to Config.file_cache_query_limit_max_percent)."})
+                    + "(-1 follows Config.file_cache_query_limit_max_percent; otherwise range: 1 to "
+                    + "Config.file_cache_query_limit_max_percent)."})
     public int fileCacheQueryLimitPercent = -1;
 
     public void checkFileCacheQueryLimitPercent(String fileCacheQueryLimitPercentStr) {
         int fileCacheQueryLimitPct = Integer.valueOf(fileCacheQueryLimitPercentStr);
-        if (fileCacheQueryLimitPct < 1 || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent) {
+        if (fileCacheQueryLimitPct != -1
+                && (fileCacheQueryLimitPct < 1
+                        || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent)) {
             throw new InvalidParameterException(
-                String.format("file_cache_query_limit_percent should be between 1 and %d",
-                Config.file_cache_query_limit_max_percent));
+                    String.format("file_cache_query_limit_percent should be -1 or between 1 and %d",
+                            Config.file_cache_query_limit_max_percent));
         }
     }
 
@@ -3541,7 +3575,7 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = FETCH_REMOTE_SCHEMA_TIMEOUT_SECONDS, fuzzy = true)
     public long fetchRemoteSchemaTimeoutSeconds = 120;
     // max tablet count for fetch remote schema
-    @VariableMgr.VarAttr(name = MAX_FETCH_REMOTE_TABLET_COUNT, fuzzy = true)
+    @VariableMgr.VarAttr(name = MAX_FETCH_REMOTE_TABLET_COUNT, fuzzy = true, needForward = true)
     public int maxFetchRemoteTabletCount = 512;
 
     @VariableMgr.VarAttr(
@@ -3908,35 +3942,17 @@ public class SessionVariable implements Serializable, Writable {
                     + "Zero probes one list."})
     public double ivfNprobeRatio = 0.05;
 
-    @VariableMgr.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_THRESHOLD, needForward = true,
-            checker = "checkAnnIndexCandidateRowsThreshold",
-            description = {"Skip ANN index when candidate rows before ANN search are less "
-                    + "than this threshold. 0 disables the absolute row threshold",
-                    "Skip ANN index when candidate rows before ANN search are less "
-                            + "than this threshold. 0 disables the absolute row threshold"})
-    public long annIndexCandidateRowsThreshold = 0;
+    @VariableMgr.VarAttr(name = ANN_INDEX_MAX_DISTANCE_COMPUTATIONS, needForward = true,
+            checker = "checkAnnIndexMaxDistanceComputations",
+            description = {"当一个 Segment 内的候选行数与向量维度的乘积不超过该值时，使用精确计算。设为 0 禁用此回退。",
+                    "Use exact vector evaluation when candidate rows times vector dimension "
+                            + "in a segment is at most this value. 0 disables this fallback."})
+    public long annIndexMaxDistanceComputations = 2_048_000L;
 
-    @VariableMgr.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD, needForward = true,
-            checker = "checkAnnIndexCandidateRowsPercentThreshold",
-            description = {"Skip ANN index when candidate row ratio before ANN search is less "
-                    + "than this threshold",
-                    "Skip ANN index when candidate row ratio before ANN search is less "
-                            + "than this threshold"})
-    public double annIndexCandidateRowsPercentThreshold = 0.3;
-
-    public void checkAnnIndexCandidateRowsThreshold(String value) {
-        long threshold = Long.parseLong(value);
-        if (threshold < 0) {
+    public void checkAnnIndexMaxDistanceComputations(String value) {
+        if (Long.parseLong(value) < 0) {
             throw new InvalidParameterException(
-                    ANN_INDEX_CANDIDATE_ROWS_THRESHOLD + " should be greater than or equal to 0");
-        }
-    }
-
-    public void checkAnnIndexCandidateRowsPercentThreshold(String value) {
-        double threshold = Double.parseDouble(value);
-        if (Double.isNaN(threshold) || Double.isInfinite(threshold) || threshold < 0 || threshold > 1) {
-            throw new InvalidParameterException(
-                    ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD + " should be between 0 and 1");
+                    ANN_INDEX_MAX_DISTANCE_COMPUTATIONS + " should be greater than or equal to 0");
         }
     }
 
@@ -6031,6 +6047,7 @@ public class SessionVariable implements Serializable, Writable {
 
         tResult.setEnableFileCache(enableFileCache);
         tResult.setEnableFileCacheIoAdaptor(enableFileCacheIoAdaptor);
+        tResult.setEnableQueryReadAhead(enableQueryReadAhead);
 
         tResult.setEnablePageCache(enablePageCache);
 
@@ -6158,8 +6175,7 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setHnswBoundedQueue(hnswBoundedQueue);
         tResult.setIvfNprobe(ivfNprobe);
         tResult.setIvfNprobeRatio(ivfNprobeRatio);
-        tResult.setAnnIndexCandidateRowsThreshold(annIndexCandidateRowsThreshold);
-        tResult.setAnnIndexCandidateRowsPercentThreshold(annIndexCandidateRowsPercentThreshold);
+        tResult.setAnnIndexMaxDistanceComputations(annIndexMaxDistanceComputations);
         tResult.setMergeReadSliceSize(mergeReadSliceSizeBytes);
         tResult.setEnableExtendedRegex(enableExtendedRegex);
         tResult.setEnableHyperscanFallback(enableHyperscanFallback);

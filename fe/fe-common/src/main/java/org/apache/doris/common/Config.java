@@ -1859,6 +1859,12 @@ public class Config extends ConfigBase {
             "The time without grpc read activity before sending a keepalive ping" })
     public static int grpc_keep_alive_second = 10;
 
+    @ConfField(mutable = true, callback = PositiveIntConfHandler.class, description = "FE to BE gRPC TCP connect "
+            + "timeout in milliseconds (positive). An address nobody answers, such as the old IP of a recreated BE "
+            + "Pod, otherwise holds every RPC on the channel for Netty's default of 30 seconds. Applies to channels "
+            + "created afterwards.")
+    public static volatile int grpc_connect_timeout_ms = 5000;
+
     /**
      * Used to set minimal number of replication per tablet.
      */
@@ -2840,7 +2846,11 @@ public class Config extends ConfigBase {
      * This is to solve the case that user forgot the password.
      */
     @ConfField(mutable = false)
-    public static boolean skip_localhost_auth_check  = true;
+    public static boolean skip_localhost_auth_check = false;
+
+    @ConfField(mutable = false, description = "Allow empty root and admin passwords on securely initialized "
+            + "clusters. This restores empty-password access from any host and is intended only for tests.")
+    public static boolean allow_empty_password_for_root_admin = false;
 
     @ConfField(mutable = true)
     public static boolean enable_round_robin_create_tablet = true;
@@ -3463,6 +3473,13 @@ public class Config extends ConfigBase {
             "Whether to enable proxy protocol"
     })
     public static boolean enable_proxy_protocol = false;
+
+    @ConfField(description = "Trusted TCP peer IP addresses or CIDR networks for the MySQL PROXY protocol, "
+            + "separated by semicolons. An empty list disables the peer address check. This setting is read at startup "
+            + "when enable_proxy_protocol is true. Connections with a PROXY header or from listed peers are ineligible "
+            + "for local password recovery. IPv4-mapped IPv6 addresses are treated as IPv4, and their CIDR "
+            + "prefixes must be between 96 and 128. IPv6 zone identifiers are not supported.")
+    public static String proxy_protocol_networks = "";
 
     @ConfField(description = {
             "Profile 异步收集过期时间，在 query 完成后，如果在该参数指定的时长内 profile 没有收集完成，则未完成的 profile 会被放弃。",

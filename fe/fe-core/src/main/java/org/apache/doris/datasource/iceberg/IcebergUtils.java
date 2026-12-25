@@ -54,6 +54,7 @@ import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.datasource.iceberg.source.IcebergTableQueryInfo;
@@ -709,18 +710,13 @@ public class IcebergUtils {
     }
 
     private static SlotRef convertDorisExprToSlotRef(Expr expr, Schema schema) {
-        SlotRef slotRef = null;
-        if (expr instanceof SlotRef) {
-            slotRef = (SlotRef) expr;
-        } else if (expr instanceof CastExpr) {
-            if (expr.getChild(0) instanceof SlotRef) {
-                slotRef = (SlotRef) expr.getChild(0);
-                Types.NestedField field = getPushdownField(schema, slotRef.getColumnName());
-                // Rounding a nanos column changes which rows match; stripping that cast can prune matches.
-                if (field != null && field.type().typeId() == TypeID.TIMESTAMP_NANO
-                        && !expr.getType().equals(Type.TIMESTAMP_NS)) {
-                    return null;
-                }
+        SlotRef slotRef = ExternalUtil.getSlotForPredicatePushdown(expr);
+        if (slotRef != null && expr instanceof CastExpr) {
+            Types.NestedField field = getPushdownField(schema, slotRef.getColumnName());
+            // Rounding a nanos column changes which rows match; stripping that cast can prune matches.
+            if (field != null && field.type().typeId() == TypeID.TIMESTAMP_NANO
+                    && !expr.getType().equals(Type.TIMESTAMP_NS)) {
+                return null;
             }
         }
         return slotRef;
@@ -2087,6 +2083,11 @@ public class IcebergUtils {
                             + " as a location provider. "
                             + "Writing to Iceberg tables with custom location provider is not supported.");
         }
+        return storageLocation(table);
+    }
+
+    static String storageLocation(Table table) {
+        Map<String, String> properties = table.properties();
         String dataLocation = properties.get(TableProperties.WRITE_DATA_LOCATION);
         if (dataLocation == null) {
             dataLocation = Boolean.parseBoolean(properties.get(TableProperties.OBJECT_STORE_ENABLED))

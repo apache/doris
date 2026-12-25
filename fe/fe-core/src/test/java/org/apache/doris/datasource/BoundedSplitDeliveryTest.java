@@ -64,6 +64,12 @@ class BoundedSplitDeliveryTest {
         Assertions.assertThrows(Exception.class, () -> variables.checkFetchSplitsMaxWaitTime("0"));
         Assertions.assertThrows(Exception.class, () -> variables.checkFetchSplitsMaxWaitTime("-1"));
         variables.checkFetchSplitsMaxWaitTime("1");
+        Assertions.assertEquals(30000L, variables.getFirstSplitWaitTimeoutMs());
+        Assertions.assertEquals(0, variables.getSplitProducerParallelism());
+        Assertions.assertThrows(Exception.class, () -> variables.checkFirstSplitWaitTimeoutMs("0"));
+        Assertions.assertThrows(Exception.class, () -> variables.checkSplitProducerParallelism("-1"));
+        variables.checkFirstSplitWaitTimeoutMs("1");
+        variables.checkSplitProducerParallelism("0");
     }
 
     @Test

@@ -125,8 +125,6 @@ Status PaimonReader::init_row_filters() {
     SCOPED_TIMER(_paimon_profile.delete_files_read_time);
     using DeleteRows = std::vector<int64_t>;
     _delete_rows = _kv_cache->get<DeleteRows>(key, [&]() -> DeleteRows* {
-        auto* delete_rows = new DeleteRows;
-
         TFileRangeDesc delete_range;
         // must use __set() method to make sure __isset is true
         delete_range.__set_fs_name(_range.fs_name);
@@ -172,12 +170,14 @@ Status PaimonReader::init_row_filters() {
                     e.what());
             return nullptr;
         }
+        // The cache takes ownership only on success. Failed reads must leave no allocation behind.
+        auto delete_rows = std::make_unique<DeleteRows>();
         delete_rows->reserve(roaring_bitmap.cardinality());
         for (auto it = roaring_bitmap.begin(); it != roaring_bitmap.end(); it++) {
             delete_rows->push_back(*it);
         }
         COUNTER_UPDATE(_paimon_profile.num_delete_rows, delete_rows->size());
-        return delete_rows;
+        return delete_rows.release();
     });
     RETURN_IF_ERROR(create_status);
     if (!_delete_rows->empty()) [[likely]] {

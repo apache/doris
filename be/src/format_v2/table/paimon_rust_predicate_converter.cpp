@@ -343,19 +343,11 @@ paimon_predicate* PaimonRustPredicateConverter::_convert_binary(const VExprSPtr&
     }
     const char* column = field_meta->column.c_str();
 
-    // Convert the RHS first so EQ_FOR_NULL (<=>) only converts when the RHS is
-    // a convertible literal, mirroring the FE converter, which rejects a
-    // non-literal RHS. A column-to-column `a <=> b` must therefore stay in the
-    // Doris residual: it has no single-column rust predicate, and pushing
-    // `a IS NULL` would wrongly discard rows like (1, 1) — rows dropped by the
-    // pushed filter cannot be recovered by the residual conjunct.
+    // NULL and column operands stay in the residual. For a non-NULL literal,
+    // <=> selects the same rows as equality; IS NULL would discard every match.
     auto holder = _convert_literal(expr->get_child(1), field_meta->type);
     if (!holder) {
         return nullptr;
-    }
-
-    if (expr->op() == TExprOpcode::EQ_FOR_NULL) {
-        return _take(paimon_predicate_is_null(_table, column));
     }
 
     // `holder` is a local, so its storage stays put for the duration of the call.
@@ -363,6 +355,7 @@ paimon_predicate* PaimonRustPredicateConverter::_convert_binary(const VExprSPtr&
     const paimon_datum& datum = holder->datum;
 
     switch (expr->op()) {
+    case TExprOpcode::EQ_FOR_NULL:
     case TExprOpcode::EQ:
         return _take(paimon_predicate_equal(_table, column, datum));
     case TExprOpcode::NE:

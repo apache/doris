@@ -126,13 +126,16 @@ public class PrepareCommand extends Command {
         // Forwarded EXECUTE reparses SQL into a new context before reconstructing PREPARE.
         // The planner must use that context before the forwarded parameter packet is decoded.
         executor.setStatementContext(statementContext);
+        boolean sendPrepareResponse = ctx.getCommand() == MysqlCommand.COM_STMT_PREPARE && !ctx.isProxy();
         List<Slot> slots;
         if (logicalPlan instanceof Command) {
             if (logicalPlan instanceof InsertIntoTableCommand
                     && ((InsertIntoTableCommand) logicalPlan).getLabelName().isPresent()) {
                 throw new org.apache.doris.common.UserException("Only support prepare Group Commit without label");
             }
-            ResultSetMetaData md = ((Command) logicalPlan).getResultSetMetaData();
+            ResultSetMetaData md = sendPrepareResponse && logicalPlan instanceof DescribeCommand
+                    ? ((DescribeCommand) logicalPlan).getPrepareMetaData(ctx)
+                    : ((Command) logicalPlan).getResultSetMetaData();
             slots = Lists.newArrayList();
             for (Column c : md.getColumns()) {
                 slots.add(new SlotReference(c.getName(), DataType.fromCatalogType(c.getType())));
@@ -148,7 +151,7 @@ public class PrepareCommand extends Command {
         ctx.addPreparedStatementContext(name,
                 new PreparedStatementContext(this, ctx, ctx.getStatementContext(), name,
                         auditSqlMode));
-        if (ctx.getCommand() == MysqlCommand.COM_STMT_PREPARE && !ctx.isProxy()) {
+        if (sendPrepareResponse) {
             executor.sendStmtPrepareOK(Integer.parseInt(name), labels, slots);
         }
     }

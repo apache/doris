@@ -197,6 +197,10 @@ public class FEOpExecutor {
         params.setUserIp(ctx.getRemoteIP());
         params.setStmtId(ctx.getStmtId());
         params.setCurrentUserIdent(ctx.getCurrentUserIdentity().toThrift());
+        // Only the forwarding envelope carries mapped roles. They are not persisted identity attributes.
+        if (!ctx.getAuthenticatedRoles().isEmpty()) {
+            params.getCurrentUserIdent().setAuthenticatedRoles(ctx.getAuthenticatedRoles());
+        }
         params.setSessionId(ctx.getSessionId());
         params.setMoreResultExists(moreStmtExists);
 

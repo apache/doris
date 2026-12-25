@@ -107,6 +107,9 @@ inline void wait_until_cache_ready(io::BlockFileCache& cache) {
 class BlockFileCacheTest : public testing::Test {
 public:
     static void SetUpTestSuite() {
+        _old_enable_async_file_cache_write = config::enable_async_file_cache_write;
+        // Reader tests assert cache state and write statistics on read return.
+        config::enable_async_file_cache_write = false;
         config::file_cache_enter_disk_resource_limit_mode_percent = 99;
         config::file_cache_background_ttl_gc_interval_ms = 2000;
         config::file_cache_background_ttl_info_update_interval_ms = 2000;
@@ -135,11 +138,13 @@ public:
         ExecEnv::GetInstance()->_file_cache_open_fd_cache = std::make_unique<io::FDCache>();
     }
     static void TearDownTestSuite() {
+        config::enable_async_file_cache_write = _old_enable_async_file_cache_write;
         config::file_cache_enter_disk_resource_limit_mode_percent = 99;
         ExecEnv::GetInstance()->_file_cache_open_fd_cache.reset(nullptr);
     }
 
 private:
+    inline static bool _old_enable_async_file_cache_write = false;
     inline static std::unique_ptr<FileCacheFactory> factory = std::make_unique<FileCacheFactory>();
 };
 

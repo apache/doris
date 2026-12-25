@@ -251,6 +251,11 @@ public class IcebergRestExternalCatalog extends IcebergExternalCatalog implement
         return props != null && props.isIcebergRestUserSessionEnabled();
     }
 
+    boolean isVendedCredentialsEnabled() {
+        IcebergRestProperties props = restProperties();
+        return props != null && props.isIcebergRestVendedCredentialsEnabled();
+    }
+
     private IcebergRestProperties restProperties() {
         MetastoreProperties metaProps = catalogProperty.getMetastoreProperties();
         return metaProps instanceof IcebergRestProperties ? (IcebergRestProperties) metaProps : null;

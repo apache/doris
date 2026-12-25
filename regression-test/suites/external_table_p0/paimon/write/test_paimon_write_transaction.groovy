@@ -47,6 +47,23 @@ suite("test_paimon_write_transaction", "p0,external,paimon") {
             id INT, name STRING
         ) USING paimon;
 
+        DROP TABLE IF EXISTS paimon.${dbName}.t_overwrite_dynamic_bucket;
+        CREATE TABLE paimon.${dbName}.t_overwrite_dynamic_bucket (
+            id INT, name STRING
+        ) USING paimon
+        TBLPROPERTIES (
+            'primary-key' = 'id'
+        );
+
+        DROP TABLE IF EXISTS paimon.${dbName}.t_overwrite_dynamic_bucket_part;
+        CREATE TABLE paimon.${dbName}.t_overwrite_dynamic_bucket_part (
+            id INT, name STRING, region STRING
+        ) USING paimon
+        PARTITIONED BY (region)
+        TBLPROPERTIES (
+            'primary-key' = 'id,region'
+        );
+
         DROP TABLE IF EXISTS paimon.${dbName}.t_overwrite_part;
         CREATE TABLE paimon.${dbName}.t_overwrite_part (
             id INT, name STRING, region STRING
@@ -201,6 +218,23 @@ suite("test_paimon_write_transaction", "p0,external,paimon") {
         sql """INSERT OVERWRITE TABLE t_overwrite SELECT 1, 'unused' LIMIT 0"""
         qt_txn_empty_overwrite_limit_zero """SELECT COUNT(*) FROM t_overwrite"""
         assertTableEquals("t_overwrite", "ORDER BY id")
+
+        // A dynamic-bucket primary-key sink can sit directly above a folded empty source.
+        // Both overwrites must still commit, even when no writer produces a data file.
+        sql """INSERT INTO t_overwrite_dynamic_bucket VALUES (1, 'old1'), (2, 'old2')"""
+        sql """INSERT OVERWRITE TABLE t_overwrite_dynamic_bucket SELECT 1, 'unused' LIMIT 0"""
+        assertEquals(0L, (sql "SELECT COUNT(*) FROM t_overwrite_dynamic_bucket")[0][0] as long)
+        assertEquals(2L, (sql "SELECT COUNT(*) FROM t_overwrite_dynamic_bucket\$snapshots")[0][0] as long)
+        assertTableEquals("t_overwrite_dynamic_bucket", "ORDER BY id")
+
+        sql """INSERT INTO t_overwrite_dynamic_bucket_part VALUES
+            (1, 'east_old', 'east'), (2, 'west_old', 'west')"""
+        sql """INSERT OVERWRITE TABLE t_overwrite_dynamic_bucket_part
+            PARTITION (region = 'east') SELECT 1, 'unused' WHERE false"""
+        assertEquals([[2, 'west_old', 'west']].toString(),
+                (sql "SELECT id, name, region FROM t_overwrite_dynamic_bucket_part").toString())
+        assertEquals(2L, (sql "SELECT COUNT(*) FROM t_overwrite_dynamic_bucket_part\$snapshots")[0][0] as long)
+        assertTableEquals("t_overwrite_dynamic_bucket_part", "ORDER BY id")
 
         // FT-015: Static partition overwrite replaces only the requested partition.
         sql """INSERT INTO t_overwrite_part VALUES

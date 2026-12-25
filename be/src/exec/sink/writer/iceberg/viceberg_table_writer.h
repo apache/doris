@@ -163,7 +163,7 @@ private:
 
     std::string _compute_file_name();
 
-    Status _filter_block(doris::Block& block, const IColumn::Filter* filter,
+    Status _select_block(doris::Block& block, const IColumn::Permutation& rows,
                          doris::Block* output_block);
 
     Status _write_prepared_block(Block& output_block);

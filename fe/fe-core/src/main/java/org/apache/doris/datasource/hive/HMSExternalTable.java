@@ -951,13 +951,8 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
         List<String> colTypes = Lists.newArrayList();
         for (int i = 0; i < hudiSchema.getFields().size(); i++) {
             Types.Field hudiInternalfield = hudiInternalSchema.getRecord().fields().get(i);
-            org.apache.avro.Schema.Field hudiAvroField =  hudiSchema.getFields().get(i);
-            String columnName = hudiAvroField.name().toLowerCase(Locale.ROOT);
-            Column column = new Column(columnName, HudiUtils.fromAvroHudiTypeToDorisType(hudiAvroField.schema()),
-                    true, null, true, null, "", true, null,
-                    -1, null);
-            HudiUtils.updateHudiColumnUniqueId(column, hudiInternalfield);
-            tmpSchema.add(column);
+            org.apache.avro.Schema.Field hudiAvroField = hudiSchema.getFields().get(i);
+            tmpSchema.add(HudiUtils.createHudiColumn(hudiAvroField, hudiInternalfield));
 
             colTypes.add(HudiUtils.convertAvroToHiveType(hudiAvroField.schema()));
         }

@@ -397,6 +397,7 @@ TEST_F(SegmentIteratorConjunctShortCircuitTest,
         SCOPED_TRACE(limit);
         auto order_expr = std::make_shared<BitmapEvalExpr>(std::vector<uint32_t> {});
         auto runtime = std::make_shared<AnnTopNRuntime>(true, limit, make_bitmap_ctx(order_expr));
+        runtime->_user_params.ann_index_max_distance_computations = 0;
         runtime->_src_column_idx = 0;
         runtime->_dest_column_idx = 0;
         runtime->_metric_type = AnnIndexMetric::L2;

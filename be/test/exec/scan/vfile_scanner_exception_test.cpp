@@ -510,7 +510,9 @@ TEST(HiveReaderPositionMappingTest, PositionMappingUsesColumnIdxsForFileSlots) {
     ASSERT_TRUE(name_column.has_identifier_field_id());
     EXPECT_EQ(name_column.get_identifier_position(), 0);
     EXPECT_EQ(context.next_file_column_idx, 2);
-    ASSERT_TRUE(reader.validate_projected_columns(context).ok());
+#ifndef NDEBUG
+    reader.validate_projected_columns(context);
+#endif
 }
 
 TEST(HiveReaderPositionMappingTest, PositionMappingDoesNotConsumePartitionSlots) {
@@ -552,7 +554,9 @@ TEST(HiveReaderPositionMappingTest, PositionMappingDoesNotConsumePartitionSlots)
     ASSERT_TRUE(value_column.has_identifier_field_id());
     EXPECT_EQ(value_column.get_identifier_position(), 3);
     EXPECT_EQ(context.next_file_column_idx, 1);
-    ASSERT_TRUE(reader.validate_projected_columns(context).ok());
+#ifndef NDEBUG
+    reader.validate_projected_columns(context);
+#endif
 }
 
 TEST(HiveReaderPositionMappingTest, PositionMappingFailsWhenColumnIdxsMissing) {

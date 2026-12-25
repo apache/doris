@@ -20,6 +20,7 @@ package org.apache.doris.datasource.trinoconnector;
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.BinaryPredicate.Operator;
 import org.apache.doris.analysis.BoolLiteral;
+import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.DateLiteral;
 import org.apache.doris.analysis.DecimalLiteral;
@@ -27,11 +28,13 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FloatLiteral;
 import org.apache.doris.analysis.InPredicate;
 import org.apache.doris.analysis.IntLiteral;
+import org.apache.doris.analysis.IsNullPredicate;
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.TableName;
+import org.apache.doris.analysis.TryCastExpr;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.datasource.trinoconnector.source.TrinoConnectorPredicateConverter;
@@ -682,6 +685,60 @@ public class TrinoConnectorPredicateTest {
             trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(orPredicate);
         } catch (AnalysisException e) {
             Assert.assertTrue(e.getMessage().contains("slotRef is null in binaryPredicateConverter"));
+        }
+    }
+
+    @Test
+    public void testCastPredicatesStayLocal() throws AnalysisException {
+        SlotRef varcharSlot = new SlotRef(new TableName("test_table"), "c_varchar");
+        Expr castSlot = new CastExpr(Type.DATETIMEV2, varcharSlot, null);
+        BinaryPredicate castComparison = new BinaryPredicate(Operator.GE, castSlot,
+                new DateLiteral("2022-11-24 00:00:00", Type.DATETIMEV2));
+        assertCastPredicateRejected(castComparison);
+        assertCastPredicateRejected(new IsNullPredicate(castSlot, false));
+
+        Expr castLiteral = new CastExpr(Type.DATETIMEV2, new StringLiteral("2022-11-24"), null);
+        assertCastPredicateRejected(new BinaryPredicate(Operator.EQ, varcharSlot, castLiteral));
+
+        BinaryPredicate safeComparison = new BinaryPredicate(Operator.EQ,
+                new SlotRef(new TableName("test_table"), "c_int"), new IntLiteral(1, Type.INT));
+        TupleDomain<ColumnHandle> safeDomain = trinoConnectorPredicateConverter
+                .convertExprToTrinoTupleDomain(safeComparison);
+        CompoundPredicate andPredicate = new CompoundPredicate(CompoundPredicate.Operator.AND,
+                safeComparison, castComparison);
+        Assert.assertEquals(safeDomain, trinoConnectorPredicateConverter
+                .convertExprToTrinoTupleDomain(andPredicate));
+        assertCastPredicateRejected(new CompoundPredicate(CompoundPredicate.Operator.OR,
+                safeComparison, castComparison));
+    }
+
+    @Test
+    public void testTryCastNullChecksStayLocal() throws AnalysisException {
+        SlotRef slot = new SlotRef(new TableName("test_table"), "c_varchar");
+        Expr tryCast = new TryCastExpr(Type.INT, slot, null);
+        assertCastPredicateRejected(new IsNullPredicate(tryCast, false));
+        assertCastPredicateRejected(new BinaryPredicate(Operator.EQ_FOR_NULL, tryCast, NullLiteral.create(Type.INT)));
+    }
+
+    @Test
+    public void testNonStringLiteralDoesNotBecomeTrinoStringDomain() throws AnalysisException {
+        BinaryPredicate predicate = new BinaryPredicate(Operator.EQ,
+                new SlotRef(new TableName("test_table"), "c_varchar"),
+                new DateLiteral("2022-11-24 00:00:00", Type.DATETIMEV2));
+        try {
+            trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(predicate);
+            Assert.fail("A datetime literal must not be used as a Trino VARCHAR domain");
+        } catch (AnalysisException e) {
+            Assert.assertTrue(e.getMessage().contains("non-string literal"));
+        }
+    }
+
+    private void assertCastPredicateRejected(Expr predicate) {
+        try {
+            trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(predicate);
+            Assert.fail("CAST predicate must remain in Doris");
+        } catch (AnalysisException e) {
+            Assert.assertTrue(e.getMessage().contains("CAST"));
         }
     }
 

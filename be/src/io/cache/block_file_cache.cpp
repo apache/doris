@@ -520,53 +520,60 @@ BlockFileCache::QueryFileCacheContextHolderPtr BlockFileCache::get_query_context
         return {};
     }
 
-    /// if enable_filesystem_query_cache_limit is true,
-    /// we create context query for current query.
-    auto context = get_or_set_query_context(query_id, cache_lock, file_cache_query_limit_percent);
-    return std::make_unique<QueryFileCacheContextHolder>(query_id, this, context);
+    auto holder = std::make_unique<QueryFileCacheContextHolder>(query_id, this, nullptr);
+    if (query_id.lo == 0 && query_id.hi == 0) {
+        return holder;
+    }
+
+    auto iter = _query_map.find(query_id);
+    if (iter == _query_map.end()) {
+        const size_t file_cache_query_limit_size = _capacity * file_cache_query_limit_percent / 100;
+        if (file_cache_query_limit_size < 268435456) {
+            LOG(WARNING)
+                    << "The user-set file cache query limit (" << file_cache_query_limit_size
+                    << " bytes) is less than the 256MB recommended minimum. "
+                    << "Consider increasing the session variable 'file_cache_query_limit_percent'"
+                    << " from its current value " << file_cache_query_limit_percent << "%.";
+        }
+        iter = _query_map
+                       .emplace(query_id,
+                                QueryContextRegistration {
+                                        .context = std::make_shared<QueryFileCacheContext>(
+                                                file_cache_query_limit_size)})
+                       .first;
+    }
+    ++iter->second.holders;
+    holder->context = iter->second.context;
+    return holder;
+}
+
+BlockFileCache::QueryFileCacheContextPtr BlockFileCache::capture_query_context(
+        const TUniqueId& query_id) {
+    if (!config::enable_file_cache_query_limit || (query_id.lo == 0 && query_id.hi == 0)) {
+        return nullptr;
+    }
+    SCOPED_CACHE_LOCK(_mutex, this);
+    return get_query_context(query_id, cache_lock);
 }
 
 BlockFileCache::QueryFileCacheContextPtr BlockFileCache::get_query_context(
         const TUniqueId& query_id, std::lock_guard<std::mutex>& cache_lock) {
-    auto query_iter = _query_map.find(query_id);
-    return (query_iter == _query_map.end()) ? nullptr : query_iter->second;
+    auto iter = _query_map.find(query_id);
+    return iter == _query_map.end() ? nullptr : iter->second.context;
 }
 
 void BlockFileCache::remove_query_context(const TUniqueId& query_id) {
     SCOPED_CACHE_LOCK(_mutex, this);
-    const auto& query_iter = _query_map.find(query_id);
-
-    if (query_iter != _query_map.end() && query_iter->second.use_count() <= 1) {
-        _query_map.erase(query_iter);
+    auto iter = _query_map.find(query_id);
+    DORIS_CHECK(iter != _query_map.end());
+    DORIS_CHECK(iter->second.holders > 0);
+    if (--iter->second.holders == 0) {
+        _query_map.erase(iter);
     }
 }
 
-BlockFileCache::QueryFileCacheContextPtr BlockFileCache::get_or_set_query_context(
-        const TUniqueId& query_id, std::lock_guard<std::mutex>& cache_lock,
-        int file_cache_query_limit_percent) {
-    if (query_id.lo == 0 && query_id.hi == 0) {
-        return nullptr;
-    }
-
-    auto context = get_query_context(query_id, cache_lock);
-    if (context) {
-        return context;
-    }
-
-    size_t file_cache_query_limit_size = _capacity * file_cache_query_limit_percent / 100;
-    if (file_cache_query_limit_size < 268435456) {
-        LOG(WARNING) << "The user-set file cache query limit (" << file_cache_query_limit_size
-                     << " bytes) is less than the 256MB recommended minimum. "
-                     << "Consider increasing the session variable 'file_cache_query_limit_percent'"
-                     << " from its current value " << file_cache_query_limit_percent << "%.";
-    }
-    auto query_context = std::make_shared<QueryFileCacheContext>(file_cache_query_limit_size);
-    auto query_iter = _query_map.emplace(query_id, query_context).first;
-    return query_iter->second;
-}
-
-void BlockFileCache::QueryFileCacheContext::remove(const UInt128Wrapper& hash, size_t offset,
-                                                   std::lock_guard<std::mutex>& cache_lock) {
+void QueryFileCacheContext::remove(const UInt128Wrapper& hash, size_t offset,
+                                   std::lock_guard<std::mutex>& cache_lock) {
     auto pair = std::make_pair(hash, offset);
     auto record = records.find(pair);
     DCHECK(record != records.end());
@@ -575,9 +582,8 @@ void BlockFileCache::QueryFileCacheContext::remove(const UInt128Wrapper& hash, s
     lru_queue.remove(iter, cache_lock);
 }
 
-void BlockFileCache::QueryFileCacheContext::reserve(const UInt128Wrapper& hash, size_t offset,
-                                                    size_t size,
-                                                    std::lock_guard<std::mutex>& cache_lock) {
+void QueryFileCacheContext::reserve(const UInt128Wrapper& hash, size_t offset, size_t size,
+                                    std::lock_guard<std::mutex>& cache_lock) {
     auto pair = std::make_pair(hash, offset);
     if (records.find(pair) == records.end()) {
         auto queue_iter = lru_queue.add(hash, offset, size, cache_lock);
@@ -918,6 +924,80 @@ Status BlockFileCache::get_downloaded_blocks_if_fully_covered(const UInt128Wrapp
     return Status::OK();
 }
 
+std::vector<FileBlock::Range> BlockFileCache::downloaded_ranges(const UInt128Wrapper& hash,
+                                                                size_t offset, size_t size) {
+    DORIS_CHECK(size > 0);
+    const size_t end = offset + size;
+    DORIS_CHECK(end > offset);
+    std::vector<FileBlock::Range> ranges;
+    std::lock_guard lock(_mutex);
+    const auto file = _files.find(hash);
+    if (file == _files.end()) {
+        return ranges;
+    }
+    const auto& blocks = file->second;
+    auto iterator = blocks.lower_bound(offset);
+    if (iterator != blocks.begin()) {
+        --iterator;
+    }
+    for (; iterator != blocks.end(); ++iterator) {
+        const auto& block = iterator->second.file_block;
+        const auto& range = block->range();
+        if (range.left >= end) {
+            break;
+        }
+        if (range.right >= offset && block->state() == FileBlock::State::DOWNLOADED) {
+            ranges.emplace_back(std::max(offset, range.left), std::min(end - 1, range.right));
+        }
+    }
+    return ranges;
+}
+
+bool BlockFileCache::is_range_downloaded_or_downloading(const UInt128Wrapper& hash, size_t offset,
+                                                        size_t size, const CacheContext& context) {
+    DORIS_CHECK(size > 0);
+    const size_t end = offset + size;
+    DORIS_CHECK(end > offset);
+    SCOPED_CACHE_LOCK(_mutex, this);
+    auto file = _files.find(hash);
+    if (file == _files.end() && !_async_open_done) {
+        _storage->load_file_blocks_directly_unlocked(this, hash, context.tablet_id, cache_lock);
+        file = _files.find(hash);
+    }
+    if (file == _files.end()) {
+        return false;
+    }
+
+    const auto& blocks = file->second;
+    DORIS_CHECK(!blocks.empty());
+    auto iterator = blocks.lower_bound(offset);
+    if (iterator != blocks.begin()) {
+        --iterator;
+    }
+    // Old upload boundaries can leave [0, 512 KiB) and [512 KiB, 1.5 MiB). Walk their
+    // actual intervals rather than assuming one cached cell per aligned writeback block.
+    size_t covered = offset;
+    for (; iterator != blocks.end(); ++iterator) {
+        const auto& block = iterator->second.file_block;
+        const auto& range = block->range();
+        if (range.right < covered) {
+            continue;
+        }
+        if (range.left > covered) {
+            return false;
+        }
+        const auto state = block->state();
+        if (state != FileBlock::State::DOWNLOADED && state != FileBlock::State::DOWNLOADING) {
+            return false;
+        }
+        if (range.right >= end - 1) {
+            return true;
+        }
+        covered = range.right + 1;
+    }
+    return false;
+}
+
 FileBlocksProbeResult BlockFileCache::probe(const UInt128Wrapper& hash, size_t offset, size_t size,
                                             const CacheContext& context) {
     DORIS_CHECK(size > 0);
@@ -1167,7 +1247,7 @@ FileBlocks BlockFileCache::split_range_into_cells(const UInt128Wrapper& hash,
         auto block_state = state;
         if (block_state != FileBlock::State::SKIP_CACHE &&
             context.admit_cache_write_by_remote_scan_limiter) {
-            auto* limiter = context.remote_scan_cache_write_limiter;
+            const auto& limiter = context.remote_scan_cache_write_limiter;
             DCHECK(limiter != nullptr);
             if (!limiter->try_admit_cache_write(static_cast<int64_t>(current_size))) {
                 block_state = FileBlock::State::SKIP_CACHE;
@@ -1575,10 +1655,13 @@ bool BlockFileCache::try_reserve(const UInt128Wrapper& hash, const CacheContext&
         size = 5 * size;
     }
 
-    auto query_context = config::enable_file_cache_query_limit &&
-                                         (context.query_id.hi != 0 || context.query_id.lo != 0)
-                                 ? get_query_context(context.query_id, cache_lock)
-                                 : nullptr;
+    QueryFileCacheContextPtr query_context;
+    if (config::enable_file_cache_query_limit &&
+        (context.query_id.hi != 0 || context.query_id.lo != 0)) {
+        query_context = context.query_file_cache_context
+                                ? context.query_file_cache_context
+                                : get_query_context(context.query_id, cache_lock);
+    }
     if (!query_context) {
         return try_reserve_for_lru(hash, nullptr, context, offset, size, cache_lock);
     } else if (query_context->get_cache_size(cache_lock) + size <=

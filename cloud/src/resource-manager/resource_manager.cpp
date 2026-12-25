@@ -138,7 +138,8 @@ std::string ResourceManager::get_node(const std::string& cloud_unique_id,
 }
 
 bool ResourceManager::check_cluster_params_valid(const ClusterPB& cluster, std::string* err,
-                                                 bool check_master_num, bool check_cluster_name) {
+                                                 bool check_master_num, bool check_cluster_name,
+                                                 std::string_view creating_instance_id) {
     // Check if the cluster has a type
     if (!cluster.has_type()) {
         *err = "cluster must have type arg";
@@ -151,7 +152,7 @@ bool ResourceManager::check_cluster_params_valid(const ClusterPB& cluster, std::
     }
 
     // Validate nodes
-    if (!validate_nodes(cluster, err, check_master_num)) {
+    if (!validate_nodes(cluster, err, check_master_num, creating_instance_id)) {
         return false;
     }
 
@@ -187,7 +188,7 @@ static std::string node_log_endpoint(const NodeInfoPB& node) {
 }
 
 bool ResourceManager::validate_nodes(const ClusterPB& cluster, std::string* err,
-                                     bool check_master_num) {
+                                     bool check_master_num, std::string_view creating_instance_id) {
     std::stringstream ss;
     bool no_err = true;
     int master_num = 0;
@@ -197,7 +198,12 @@ bool ResourceManager::validate_nodes(const ClusterPB& cluster, std::string* err,
         // check here cloud_unique_id
         std::string cloud_unique_id = n.cloud_unique_id();
         auto [is_degrade_format, instance_id] = get_instance_id_by_cloud_unique_id(cloud_unique_id);
-        if (config::enable_check_instance_id && is_degrade_format) {
+        if (is_degrade_format && !creating_instance_id.empty() &&
+            instance_id != creating_instance_id) {
+            *err = "derived initial FE identity does not match the instance";
+            return false;
+        }
+        if (config::enable_check_instance_id && is_degrade_format && creating_instance_id.empty()) {
             InstanceInfoPB instance;
             auto [code, msg] = get_instance(nullptr, instance_id, &instance);
             { TEST_SYNC_POINT_CALLBACK("is_instance_id_registered", &code); }
@@ -630,7 +636,10 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
         return std::make_pair(cast_as<ErrCategory::COMMIT>(err), msg);
     }
 
-    refresh_instance(instance_id, instance);
+    if (auto [code, refresh_msg] = refresh_instance(instance_id); code != MetaServiceCode::OK) {
+        LOG(WARNING) << "failed to refresh_instance after add_cluster, instance_id=" << instance_id
+                     << " code=" << code << " msg=" << refresh_msg;
+    }
 
     return std::make_pair(MetaServiceCode::OK, "");
 }
@@ -781,7 +790,10 @@ std::pair<MetaServiceCode, std::string> ResourceManager::drop_cluster(
         return std::make_pair(cast_as<ErrCategory::COMMIT>(err), msg);
     }
 
-    refresh_instance(instance_id, new_instance);
+    if (auto [code, refresh_msg] = refresh_instance(instance_id); code != MetaServiceCode::OK) {
+        LOG(WARNING) << "failed to refresh_instance after drop_cluster, instance_id=" << instance_id
+                     << " code=" << code << " msg=" << refresh_msg;
+    }
 
     return std::make_pair(MetaServiceCode::OK, "");
 }
@@ -928,7 +940,10 @@ std::string ResourceManager::update_cluster(
 
     LOG(INFO) << "update cluster instance_id=" << instance_id;
 
-    refresh_instance(instance_id, instance);
+    if (auto [code, refresh_msg] = refresh_instance(instance_id); code != MetaServiceCode::OK) {
+        LOG(WARNING) << "failed to refresh_instance after update_cluster, instance_id="
+                     << instance_id << " code=" << code << " msg=" << refresh_msg;
+    }
     TEST_INJECTION_POINT("ResourceManager::node_update:after_refresh");
 
     return msg;
@@ -1402,7 +1417,11 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
         return msg;
     }
 
-    refresh_instance(instance_id, instance);
+    TEST_SYNC_POINT("ResourceManager::modify_nodes:after_commit_before_publish");
+    if (auto [code, refresh_msg] = refresh_instance(instance_id); code != MetaServiceCode::OK) {
+        LOG(WARNING) << "failed to refresh_instance after modify_nodes, instance_id=" << instance_id
+                     << " code=" << code << " msg=" << refresh_msg;
+    }
     TEST_INJECTION_POINT("ResourceManager::node_update:after_refresh");
 
     return "";
@@ -1419,6 +1438,10 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
                   << " code=" << std::get<0>(ret0) << " msg=" << std::get<1>(ret0);
     };
 
+    TEST_SYNC_POINT("ResourceManager::refresh_instance:before_lock");
+    std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
+
+    TEST_SYNC_POINT("ResourceManager::refresh_instance:before_read");
     std::unique_ptr<Transaction> txn0;
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
     if (err != TxnErrorCode::TXN_OK) {
@@ -1436,6 +1459,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
         return ret0;
     }
 
+    TEST_SYNC_POINT("ResourceManager::refresh_instance:after_read_before_publish");
     refresh_instance(instance_id, instance);
     LOG(INFO) << "finish refreshing instance, instance_id=" << instance_id << " seq=" << seq;
 

@@ -32,6 +32,7 @@ import org.apache.doris.common.InternalErrorCode;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
+import org.apache.doris.common.util.PrintableMap;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.job.base.AbstractJob;
@@ -67,6 +68,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterJobCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertUtils;
@@ -296,17 +298,17 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
     private void checkRequiredSourceProperties() {
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.JDBC_URL) != null,
-                "jdbc_url is required property");
+                "The 'jdbc_url' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.DRIVER_URL) != null,
-                "driver_url is required property");
+                "The 'driver_url' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.DRIVER_CLASS) != null,
-                "driver_class is required property");
+                "The 'driver_class' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.USER) != null,
-                "user is required property");
+                "The 'user' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.PASSWORD) != null,
-                "password is required property");
+                "The 'password' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.DATABASE) != null,
-                "database is required property");
+                "The 'database' property is required.");
         if (!sourceProperties.containsKey(DataSourceConfigKeys.OFFSET)) {
             sourceProperties.put(DataSourceConfigKeys.OFFSET, DataSourceConfigKeys.OFFSET_LATEST);
         }
@@ -460,7 +462,8 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                 this.offsetProviderPersist = offsetProvider.getPersistInfo();
             }
         } catch (Exception ex) {
-            log.warn("init streaming insert job failed, sql: {}", getExecuteSql(), ex);
+            log.warn("init streaming insert job {} failed, sql: {}", getJobName(),
+                    NeedAuditEncryption.maskSqlForAudit(getExecuteSql()), ex);
             throw new RuntimeException(ex.getMessage());
         }
     }
@@ -593,7 +596,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                 String offsetProperty = alterJobCommand.getProperties().get(StreamingJobProperties.OFFSET_PROPERTY);
                 if (StringUtils.isNotEmpty(offsetProperty)) {
                     Offset offset = validateOffset(offsetProperty);
-                    if (Config.isCloudMode()) {
+                    if (Config.isCloudMode() && isTvfJob()) {
                         resetCloudProgress(offset);
                     }
                     offsetProvider.updateOffset(offset);
@@ -611,13 +614,13 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             if (mergedSourceProperties != null) {
                 this.sourceProperties = mergedSourceProperties;
                 this.convertedSourceProperties = newConvertedSourceProperties;
-                logParts.add("source properties: " + alterJobCommand.getSourceProperties());
+                logParts.add("source properties: " + maskedForLog(alterJobCommand.getSourceProperties()));
             }
 
             // update target properties
             if (!alterJobCommand.getTargetProperties().isEmpty()) {
                 this.targetProperties = mergedTargetProperties;
-                logParts.add("target properties: " + alterJobCommand.getTargetProperties());
+                logParts.add("target properties: " + maskedForLog(alterJobCommand.getTargetProperties()));
             }
             log.info("Alter streaming job {}, {}", getJobId(), String.join(", ", logParts));
             logUpdateOperation();
@@ -1516,6 +1519,11 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         return true;
     }
 
+    /** Properties for the FE log: the values of sensitive keys, such as the source password, are masked. */
+    private static String maskedForLog(Map<String, String> properties) {
+        return new PrintableMap<>(properties, "=", true, false, true, false).toString();
+    }
+
     private String generateEncryptedSql() {
         makeConnectContext();
         TreeMap<Pair<Integer, Integer>, String> indexInSqlToString = new TreeMap<>(new Pair.PairComparator<>());
@@ -1643,6 +1651,10 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     public void replayOnCloudMode() throws JobException {
+        // FROM-TO jobs recover progress from FE checkpoints.
+        if (!isTvfJob()) {
+            return;
+        }
         Cloud.GetStreamingTaskCommitAttachRequest.Builder builder =
                 Cloud.GetStreamingTaskCommitAttachRequest.newBuilder()
                         .setRequestIp(FrontendOptions.getLocalHostAddressCached());
@@ -1808,8 +1820,9 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                     return;
                 }
                 if (this.runningStreamTask.getTaskId() != offsetRequest.getTaskId()) {
-                    throw new JobException("Task id mismatch when commit offset. expected: "
-                            + this.runningStreamTask.getTaskId() + ", actual: " + offsetRequest.getTaskId());
+                    throw new JobException(
+                            "Task ID mismatch when committing the offset. Expected %s, but received %s.",
+                            this.runningStreamTask.getTaskId(), offsetRequest.getTaskId());
                 }
                 checkDataQuality(offsetRequest);
                 updateNoTxnJobStatisticAndOffset(offsetRequest);

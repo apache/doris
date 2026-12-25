@@ -196,7 +196,7 @@ private:
     PlanNodeId _dest_node_id;
     bool _closed {false};
     bool _need_close {false};
-    int _be_number;
+    int _be_number {0};
 
     TNetworkAddress _brpc_dest_addr;
 

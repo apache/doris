@@ -76,10 +76,9 @@ public class HiveScanNodeTest {
         Field partitions = HiveScanNode.class.getDeclaredField("prunedPartitions");
         partitions.setAccessible(true);
         partitions.set(node, Collections.singletonList(Mockito.mock(HivePartition.class)));
-        org.apache.doris.datasource.SplitAssignment assignment =
-                Mockito.mock(org.apache.doris.datasource.SplitAssignment.class);
-        Mockito.when(assignment.needMoreSplit()).thenReturn(true);
-        Mockito.when(assignment.getSplitBatchSize()).thenReturn(8);
+        org.apache.doris.datasource.SplitAssignment assignment = Mockito.spy(
+                new org.apache.doris.datasource.SplitAssignment(null, null, null,
+                        Collections.emptyMap(), Collections.emptyList(), false));
         Field splitAssignment = org.apache.doris.planner.ScanNode.class.getDeclaredField("splitAssignment");
         splitAssignment.setAccessible(true);
         splitAssignment.set(node, assignment);
@@ -97,9 +96,12 @@ public class HiveScanNodeTest {
                 Mockito.isNull(), Mockito.same(table))).thenThrow(wrapper);
         Mockito.when(cache.openFiles(Mockito.any(), Mockito.anyBoolean(), Mockito.isNull(),
                 Mockito.same(table), Mockito.any())).thenThrow(wrapper);
+        Mockito.when(cache.getFilesByPartitions(Mockito.anyList(), Mockito.anyBoolean(), Mockito.anyBoolean(),
+                Mockito.isNull(), Mockito.same(table), Mockito.any())).thenThrow(wrapper);
         java.util.concurrent.CompletableFuture<org.apache.doris.common.UserException> failure =
                 new java.util.concurrent.CompletableFuture<>();
         Mockito.doAnswer(call -> {
+            call.callRealMethod();
             failure.complete(call.getArgument(0));
             return null;
         }).when(assignment).setException(Mockito.any());

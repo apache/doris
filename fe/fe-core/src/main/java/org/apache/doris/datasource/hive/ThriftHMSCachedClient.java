@@ -77,7 +77,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -447,27 +451,50 @@ public class ThriftHMSCachedClient implements HMSCachedClient {
                 .getPartitions();
     }
 
+    @Override
+    public List<Partition> getExistingPartitions(String dbName, String tblName, List<String> partitionNames,
+            Runnable checkCancelled) {
+        return new HmsPartitionBatchExecutor(partitionBatchSize,
+                (db, table, names) -> fetchPartitionsByNames(db, table, names, checkCancelled))
+                .executeExistingWithStats(new HmsPartitionRequest(dbName, tblName, partitionNames))
+                .getPartitions();
+    }
+
     private HmsPartitionBatchExecutor newPartitionBatchExecutor() {
         return new HmsPartitionBatchExecutor(partitionBatchSize, this::fetchPartitionsByNames);
     }
 
     private List<Partition> fetchPartitionsByNames(String dbName, String tblName, List<String> partitionNames) {
+        return fetchPartitionsByNames(dbName, tblName, partitionNames, null);
+    }
+
+    private List<Partition> fetchPartitionsByNames(String dbName, String tblName, List<String> partitionNames,
+            Runnable checkCancelled) {
         if (isClosed) {
             throw new HMSClientException("HMS client is closed");
         }
-        try (ThriftHMSClient client = getClient()) {
+        try (ThriftHMSClient client = checkCancelled == null ? getClient() : getClient(checkCancelled)) {
+            if (checkCancelled != null) {
+                checkCancelled.run();
+            }
             try {
-                return ugiDoAs(() -> client.client.getPartitionsByNames(dbName, tblName, partitionNames));
+                return executionAuthenticator.execute(() -> {
+                    if (checkCancelled != null) {
+                        checkCancelled.run();
+                    }
+                    return client.client.getPartitionsByNames(dbName, tblName, partitionNames);
+                });
+            } catch (CancellationException e) {
+                throw e;
             } catch (Exception e) {
                 client.setThrowable(e);
                 // Everything reaching this catch crossed into the remote call (pool/auth setup failures
                 // throw from getClient() before this block), so classify it for the batch executor's
-                // adaptive-fallback ladder. ugiDoAs wraps the real failure in a RuntimeException; unwrap
-                // so thrift message-size causes stay visible to the degradable classification.
+                // adaptive-fallback ladder. Preserve thrift message-size causes for classification.
                 Throwable cause = e instanceof RuntimeException && e.getCause() != null ? e.getCause() : e;
                 throw new HmsPartitionBatchExecutor.RemoteCallException(cause.getMessage(), cause);
             }
-        } catch (HMSClientException e) {
+        } catch (HMSClientException | CancellationException e) {
             throw e;
         } catch (Exception e) {
             throw new HMSClientException("failed to get partitions for table %s in db %s", e, tblName, dbName);
@@ -884,6 +911,31 @@ public class ThriftHMSCachedClient implements HMSCachedClient {
             throw e;
         } catch (Exception e) {
             throw new HMSClientException("failed to borrow hms client from pool", e);
+        }
+    }
+
+    private ThriftHMSClient getClient(Runnable checkCancelled) throws Exception {
+        checkCancelled.run();
+        if (clientPool == null) {
+            return getClient();
+        }
+        long start = System.nanoTime();
+        long budget = TimeUnit.MILLISECONDS.toNanos(CLIENT_POOL_BORROW_TIMEOUT_MS);
+        while (true) {
+            checkCancelled.run();
+            long remaining = budget - (System.nanoTime() - start);
+            if (remaining <= 0) {
+                throw new TimeoutException("Timed out borrowing HMS client");
+            }
+            try {
+                return clientPool.borrowObject(Math.max(1L, Math.min(100L, TimeUnit.NANOSECONDS.toMillis(remaining))));
+            } catch (NoSuchElementException e) {
+                // Pool exhaustion permits another bounded wait. Client construction failures do not.
+                if (e.getCause() != null || e.getMessage() == null
+                        || !e.getMessage().startsWith("Timeout waiting for idle object")) {
+                    throw e;
+                }
+            }
         }
     }
 

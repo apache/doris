@@ -82,6 +82,12 @@ public interface HMSCachedClient {
         return getPartitions(dbName, tblName, partitionNames);
     }
 
+    default List<Partition> getExistingPartitions(String dbName, String tblName, List<String> partitionNames,
+            Runnable checkCancelled) {
+        checkCancelled.run();
+        return getExistingPartitions(dbName, tblName, partitionNames);
+    }
+
     Table getTable(String dbName, String tblName);
 
     List<FieldSchema> getSchema(String dbName, String tblName);

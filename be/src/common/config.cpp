@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 // IWYU pragma: no_include <bthread/errno.h>
 #include <lz4/lz4hc.h>
 
@@ -298,6 +299,11 @@ DEFINE_mBool(enable_download_md5sum_check, "false");
 DEFINE_mInt32(download_binlog_meta_timeout_ms, "30000");
 // the interval time(seconds) for agent report index policy to FE
 DEFINE_mInt32(report_index_policy_interval_seconds, "10");
+
+// DNS cache: seconds between two background lookups of every cached hostname.
+DEFINE_mInt32(dns_cache_refresh_interval_seconds, "60");
+DEFINE_Validator(dns_cache_refresh_interval_seconds,
+                 [](const int config) -> bool { return config > 0; });
 
 DEFINE_String(sys_log_dir, "");
 DEFINE_String(user_function_dir, "${DORIS_HOME}/lib/udf");
@@ -1367,7 +1373,7 @@ DEFINE_Validator(file_cache_io_adaptor_skip_read_factor,
                  [](double v) { return std::isfinite(v) && v > 0; });
 
 // async file cache write
-DEFINE_mBool(enable_async_file_cache_write, "false");
+DEFINE_mBool(enable_async_file_cache_write, "true");
 DEFINE_mInt32(async_file_cache_write_workers_per_disk, "16");
 // A positive value is the BE-wide queued+active task ownership limit. The successfully initialized
 // cache instances receive equal shares. -1 selects max(1 GiB, 1% of the BE memory limit) before
@@ -1558,6 +1564,13 @@ DEFINE_mInt32(tablet_path_check_batch_size, "1000");
 
 // it must be larger than or equal to 5MB
 DEFINE_mInt64(s3_write_buffer_size, "5242880");
+// Startup checks this alignment too. Reject runtime updates such as 5.5 MiB with 1 MiB
+// cache blocks, which would let upload writers create non-grid cache blocks.
+DEFINE_Validator(s3_write_buffer_size, [](int64_t value) {
+    return !enable_file_cache ||
+           (file_cache_each_block_size > 0 && value >= file_cache_each_block_size &&
+            value % file_cache_each_block_size == 0);
+});
 // Log interval when doing s3 upload task
 DEFINE_mInt32(s3_file_writer_log_interval_second, "60");
 DEFINE_mInt64(file_cache_max_file_reader_cache_size, "1000000");
@@ -1696,6 +1709,11 @@ DEFINE_mInt32(group_commit_queue_mem_limit, "67108864");
 // group_commit_wal_max_disk_limit=1024 or group_commit_wal_max_disk_limit=10% can be automatically identified.
 DEFINE_String(group_commit_wal_max_disk_limit, "10%");
 DEFINE_Bool(group_commit_wait_replay_wal_finish, "false");
+// Startup flag: require async group commit ACKs to wait for a shared WAL sync on this BE.
+DEFINE_Bool(group_commit_wal_sync_before_ack, "false");
+DEFINE_Int32(group_commit_wal_sync_max_threads, "8");
+DEFINE_Validator(group_commit_wal_sync_max_threads, [](int32_t value) { return value > 0; });
+
 // Max WAL count for one table before rejecting async group commit loads.
 // 0 means no limit.
 DEFINE_mInt32(group_commit_max_wal_num_per_table, "10");
@@ -1911,6 +1929,55 @@ DEFINE_mInt32(segment_file_cache_consume_rowids_batch_size, "8000");
 DEFINE_mBool(enable_query_segment_file_cache_prefetch, "false");
 // Number of blocks to prefetch ahead in segment iterator for query
 DEFINE_mInt32(query_segment_file_cache_prefetch_block_size, "2");
+// Enable exact range read-ahead for query data pages
+DEFINE_mBool(enable_read_io_trace, "false");
+// Separate diagnostic files; empty uses the BE log directory's read_io_trace subdirectory.
+DEFINE_String(read_io_trace_dir, "");
+DEFINE_Int64(read_io_trace_flush_bytes, "1048576"); // 1 MiB
+DEFINE_Validator(read_io_trace_flush_bytes, [](int64_t value) { return value > 0; });
+DEFINE_Int32(read_io_trace_flush_interval_ms, "1000");
+DEFINE_Validator(read_io_trace_flush_interval_ms, [](int32_t value) { return value > 0; });
+// Query-level resident read-ahead buffer limit
+DEFINE_Int64(read_ahead_max_bytes_per_query, "1073741824"); // 1 GiB
+DEFINE_Validator(read_ahead_max_bytes_per_query, [](int64_t value) { return value > 0; });
+// BE-level resident read-ahead buffer limit
+DEFINE_Int64(read_ahead_max_bytes_per_be, "4294967296"); // 4 GiB
+DEFINE_Validator(read_ahead_max_bytes_per_be, [](int64_t value) { return value > 0; });
+// Compressed page bytes per eager read-ahead window; entering its trigger page appends the next.
+DEFINE_mInt64(read_ahead_eager_window_bytes, "4194304"); // 4 MiB
+DEFINE_Validator(read_ahead_eager_window_bytes, [](int64_t value) { return value > 0; });
+// Compressed page bytes per lazy read-ahead window.
+DEFINE_mInt64(read_ahead_lazy_window_bytes, "1048576"); // 1 MiB
+DEFINE_Validator(read_ahead_lazy_window_bytes, [](int64_t value) { return value > 0; });
+// Foreground file-range coalescing and cache-block completion policy
+DEFINE_mInt64(read_ahead_max_gap_bytes, "65536"); // 64 KiB
+DEFINE_Validator(read_ahead_max_gap_bytes, [](int64_t value) { return value >= 0; });
+DEFINE_mInt64(read_ahead_max_range_bytes, "2097152"); // 2 MiB
+DEFINE_Validator(read_ahead_max_range_bytes, [](int64_t value) { return value > 0; });
+DEFINE_mDouble(read_ahead_max_read_amplification_ratio, "1.0");
+DEFINE_Validator(read_ahead_max_read_amplification_ratio,
+                 [](double value) { return std::isfinite(value) && value >= 1.0; });
+DEFINE_mDouble(read_ahead_block_fill_min_coverage, "1.0");
+DEFINE_Validator(read_ahead_block_fill_min_coverage,
+                 [](double value) { return std::isfinite(value) && value > 0.0 && value <= 1.0; });
+// Background completion policy and BE-wide resource limits for partial File Cache blocks
+DEFINE_Int64(hole_fill_max_gap_bytes, "32768"); // 32 KiB
+DEFINE_Validator(hole_fill_max_gap_bytes, [](int64_t value) { return value >= 0; });
+DEFINE_Int64(hole_fill_max_range_bytes, "1048576"); // 1 MiB
+DEFINE_Validator(hole_fill_max_range_bytes, [](int64_t value) { return value > 0; });
+DEFINE_Double(hole_fill_max_read_amplification_ratio, "1.0");
+DEFINE_Validator(hole_fill_max_read_amplification_ratio,
+                 [](double value) { return std::isfinite(value) && value >= 1.0; });
+DEFINE_Int64(hole_fill_max_pending_bytes_per_be, "4294967296"); // 4 GiB
+DEFINE_Validator(hole_fill_max_pending_bytes_per_be, [](int64_t value) { return value > 0; });
+DEFINE_mInt32(hole_fill_workers_per_be, "32");
+DEFINE_Validator(hole_fill_workers_per_be, [](int32_t value) { return value > 0 && value <= 128; });
+// With 32 block workers, allow two pooled hole reads per active block on average.
+DEFINE_mInt32(hole_fill_remote_read_threads_per_be, "64");
+DEFINE_Validator(hole_fill_remote_read_threads_per_be, [](int32_t value) { return value > 0; });
+// Minimum aggregation time from first partial-block admission; zero disables the delay.
+DEFINE_mInt32(hole_fill_merge_delay_ms, "2000"); // 2000 ms
+DEFINE_Validator(hole_fill_merge_delay_ms, [](int32_t value) { return value >= 0; });
 // Enable segment file cache block prefetch for compaction
 DEFINE_mBool(enable_compaction_segment_file_cache_prefetch, "false");
 // Number of blocks to prefetch ahead in segment iterator for compaction

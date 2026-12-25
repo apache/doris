@@ -606,13 +606,17 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
         };
     }
 
-    private FileCacheValue materializeFiles(FileCacheKey key, DirectoryLister lister, TableIf table) {
+    private FileCacheValue materializeFiles(FileCacheKey key, DirectoryLister lister, TableIf table,
+            BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean()) {
+            throw new CancellationException("Hive file listing cancelled");
+        }
         FileCacheValue hit = fileEntry.get(key.catalogId).getIfPresent(key);
         if (hit != null) {
             return hit;
         }
         HiveFileIterator opened = fileListingCache(key.catalogId).open(key,
-                () -> openDirectory(key, lister, table, () -> false), () -> false);
+                () -> openDirectory(key, lister, table, cancelled), cancelled);
         try (HiveFileIterator iterator = opened) {
             FileCacheValue result = new FileCacheValue();
             while (iterator.hasNext()) {
@@ -706,6 +710,11 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
     }
 
     private Map<PartitionCacheKey, HivePartition> loadPartitions(Iterable<? extends PartitionCacheKey> keys) {
+        return loadPartitions(keys, null);
+    }
+
+    private Map<PartitionCacheKey, HivePartition> loadPartitions(
+            Iterable<? extends PartitionCacheKey> keys, Runnable checkCancelled) {
         Map<PartitionCacheKey, HivePartition> result = new HashMap<>();
         if (keys == null) {
             return result;
@@ -741,8 +750,12 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
         // Lenient existence semantics: a partition dropped remotely since the name list was captured is
         // simply absent from the result (the historical getPartitionsByNames behavior); the client batches
         // and validates the physical RPCs internally.
-        List<Partition> partitions = catalog.getClient().getExistingPartitions(
-                nameMapping.getRemoteDbName(), nameMapping.getRemoteTblName(), partitionNames);
+        HMSCachedClient client = catalog.getClient();
+        List<Partition> partitions = checkCancelled == null
+                ? client.getExistingPartitions(nameMapping.getRemoteDbName(), nameMapping.getRemoteTblName(),
+                        partitionNames)
+                : client.getExistingPartitions(nameMapping.getRemoteDbName(), nameMapping.getRemoteTblName(),
+                        partitionNames, checkCancelled);
         for (Partition partition : partitions) {
             StorageDescriptor sd = partition.getSd();
             result.put(new PartitionCacheKey(nameMapping, partition.getValues()),
@@ -758,7 +771,7 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
             String inputFormat,
             List<String> partitionValues,
             DirectoryLister directoryLister,
-            TableIf table) throws UserException {
+            TableIf table, Runnable checkCancelled) throws UserException {
         FileCacheValue result = new FileCacheValue();
 
         FileSystemCache.FileSystemCacheKey fileSystemCacheKey = new FileSystemCache.FileSystemCacheKey(
@@ -770,9 +783,17 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
         boolean isRecursiveDirectories = Boolean.valueOf(
                 catalog.getProperties().getOrDefault("hive.recursive_directories", "true"));
         try {
-            RemoteIterator<RemoteFile> iterator = directoryLister.listFiles(fs, isRecursiveDirectories,
-                    table, path.getNormalizedLocation());
-            while (iterator.hasNext()) {
+            RemoteIterator<RemoteFile> iterator = checkCancelled == null
+                    ? directoryLister.listFiles(fs, isRecursiveDirectories, table, path.getNormalizedLocation())
+                    : directoryLister.listFiles(fs, isRecursiveDirectories, table, path.getNormalizedLocation(),
+                            checkCancelled);
+            while (true) {
+                if (checkCancelled != null) {
+                    checkCancelled.run();
+                }
+                if (!iterator.hasNext()) {
+                    break;
+                }
                 RemoteFile remoteFile = iterator.next();
                 String srcPath = remoteFile.getPath().toString();
                 LocationPath locationPath = LocationPath.of(srcPath, path.getStorageProperties());
@@ -795,6 +816,11 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
     }
 
     private FileCacheValue loadFiles(FileCacheKey key, DirectoryLister directoryLister, TableIf table) {
+        return loadFiles(key, directoryLister, table, null);
+    }
+
+    private FileCacheValue loadFiles(FileCacheKey key, DirectoryLister directoryLister, TableIf table,
+            Runnable checkCancelled) {
         ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
         HMSExternalCatalog catalog = hmsCatalog(key.catalogId);
         try {
@@ -803,7 +829,7 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
                     key.getLocation(), catalog.getCatalogProperty().getStoragePropertiesMap());
             try {
                 FileCacheValue result = getFileCache(catalog, finalLocation, key.inputFormat,
-                        key.getPartitionValues(), directoryLister, table);
+                        key.getPartitionValues(), directoryLister, table, checkCancelled);
                 // Replace default hive partition with null to distinguish it from a literal "\N".
                 for (int i = 0; i < result.getValuesSize(); i++) {
                     if (HIVE_DEFAULT_PARTITION.equals(result.getPartitionValues().get(i))) {
@@ -871,6 +897,12 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
             boolean concurrent,
             DirectoryLister directoryLister,
             TableIf table) {
+        return getFilesByPartitions(partitions, withCache, concurrent, directoryLister, table, null);
+    }
+
+    public List<FileCacheValue> getFilesByPartitions(List<HivePartition> partitions,
+            boolean withCache, boolean concurrent, DirectoryLister directoryLister, TableIf table,
+            Runnable checkCancelled) {
         long start = System.currentTimeMillis();
         if (partitions.isEmpty()) {
             return Lists.newArrayList();
@@ -888,8 +920,19 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
         List<FileCacheValue> fileLists;
         try {
             if (withCache) {
-                fileLists = keys.stream().map(key -> materializeFiles(key, directoryLister, table))
+                // The streaming cache isolates each miss and publishes only complete, bounded listings.
+                BooleanSupplier cancelled = checkCancelled == null ? () -> false : () -> {
+                    checkCancelled.run();
+                    return false;
+                };
+                fileLists = keys.stream().map(key -> materializeFiles(key, directoryLister, table, cancelled))
                         .collect(Collectors.toList());
+            } else if (checkCancelled != null) {
+                fileLists = new ArrayList<>(keys.size());
+                for (FileCacheKey key : keys) {
+                    checkCancelled.run();
+                    fileLists.add(loadFiles(key, directoryLister, table, checkCancelled));
+                }
             } else if (concurrent) {
                 List<Future<FileCacheValue>> futures = keys.stream().map(
                                 key -> fileListingExecutor.submit(() -> loadFiles(key, directoryLister, table)))
@@ -952,17 +995,22 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
     /** Load one bounded scan batch, allowing partitions dropped after pruning to be absent. */
     public List<HivePartition> getExistingPartitionsWithCache(NameMapping nameMapping,
             List<List<String>> partitionValuesList) {
-        return getAllPartitions(nameMapping, partitionValuesList, true, true);
+        return getAllPartitions(nameMapping, partitionValuesList, true, true, null);
+    }
+
+    public List<HivePartition> getExistingPartitionsWithCache(NameMapping nameMapping,
+            List<List<String>> partitionValuesList, Runnable checkCancelled) {
+        return getAllPartitions(nameMapping, partitionValuesList, true, true, checkCancelled);
     }
 
     private List<HivePartition> getAllPartitions(ExternalTable dorisTable,
             List<List<String>> partitionValuesList,
             boolean withCache) {
-        return getAllPartitions(dorisTable.getOrBuildNameMapping(), partitionValuesList, withCache, false);
+        return getAllPartitions(dorisTable.getOrBuildNameMapping(), partitionValuesList, withCache, false, null);
     }
 
     private List<HivePartition> getAllPartitions(NameMapping nameMapping,
-            List<List<String>> partitionValuesList, boolean withCache, boolean ignoreMissing) {
+            List<List<String>> partitionValuesList, boolean withCache, boolean ignoreMissing, Runnable checkCancelled) {
         long start = System.currentTimeMillis();
         long catalogId = nameMapping.getCtlId();
         List<PartitionCacheKey> keys = partitionValuesList.stream()
@@ -985,7 +1033,10 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
                 }
             }
             if (!misses.isEmpty()) {
-                Map<PartitionCacheKey, HivePartition> loaded = loadPartitions(misses);
+                Map<PartitionCacheKey, HivePartition> loaded = loadPartitions(misses, checkCancelled);
+                if (checkCancelled != null) {
+                    checkCancelled.run();
+                }
                 loaded.forEach(partitionEntry::put);
                 resolved.putAll(loaded);
             }

@@ -53,6 +53,7 @@ import org.junit.Assert;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -193,9 +194,12 @@ public class HiveSplitEstimateTest {
             return null;
         }).when(assignment).setException(Mockito.any());
         HiveExternalMetaCache cache = Mockito.mock(HiveExternalMetaCache.class);
+        Answer<List<FileCacheValue>> loadFiles = call -> call.<List<HivePartition>>getArgument(0)
+                .stream().map(files::get).collect(Collectors.toList());
         Mockito.when(cache.getFilesByPartitions(Mockito.anyList(), Mockito.anyBoolean(), Mockito.anyBoolean(),
-                Mockito.isNull(), Mockito.same(table))).thenAnswer(call -> call.<List<HivePartition>>getArgument(0)
-                        .stream().map(files::get).collect(Collectors.toList()));
+                Mockito.isNull(), Mockito.same(table))).thenAnswer(loadFiles);
+        Mockito.when(cache.getFilesByPartitions(Mockito.anyList(), Mockito.anyBoolean(), Mockito.anyBoolean(),
+                Mockito.isNull(), Mockito.same(table), Mockito.any(Runnable.class))).thenAnswer(loadFiles);
         Mockito.when(cache.openFiles(Mockito.any(), Mockito.anyBoolean(), Mockito.isNull(),
                 Mockito.same(table), Mockito.any())).thenAnswer(call ->
                         org.apache.doris.datasource.hive.HiveFileIterator.of(files.get(call.getArgument(0))));

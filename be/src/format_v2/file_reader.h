@@ -418,6 +418,12 @@ public:
     // called.
     virtual Status get_schema(std::vector<ColumnDefinition>* file_schema) const = 0;
 
+    // Resolve table-selected UUID leaves to supported physical binary carriers before open().
+    // Text carriers must retain their file type so the normal UUID text cast still runs.
+    virtual Status apply_uuid_types(ColumnDefinition*) {
+        return Status::NotSupported("File reader does not support table-selected UUID types");
+    }
+
     // Create the mapper that matches this reader's scan-request capabilities. TableReader still
     // owns table-format semantics such as BY_NAME/BY_FIELD_ID/BY_INDEX, partition values and
     // default expressions; the FileReader only chooses whether file-local requests support columnar

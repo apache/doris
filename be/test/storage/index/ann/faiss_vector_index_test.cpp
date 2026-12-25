@@ -249,6 +249,37 @@ TEST_F(VectorSearchTest, FailedIvfIdReadDoesNotPublishPartialDomain) {
     EXPECT_EQ(reader_ptr->reads, 4);
 }
 
+TEST_F(VectorSearchTest, HnswUnboundedQueueRespectsFiltersAndRangeHits) {
+    FaissBuildParameter build;
+    build.dim = 2;
+    build.max_degree = 8;
+    FaissVectorIndex index;
+    index.build(build);
+    const float vectors[] = {0, 0, 1, 0, 2, 0, 3, 0};
+    ASSERT_TRUE(index.add(4, vectors).ok());
+
+    // Exclude the nearest vector. Both searches must still return rows 1 and 2.
+    const float query[] = {0, 0};
+    auto allowed = roaring::Roaring::bitmapOf(3, 1, 2, 3);
+    HNSWSearchParameters params;
+    params.bounded_queue = false;
+    params.rows_of_segment = 4;
+    params.roaring = &allowed;
+    IndexSearchResult topn;
+    ASSERT_TRUE(index.ann_topn_search(query, 2, params, topn).ok());
+    EXPECT_EQ(*topn.roaring, roaring::Roaring::bitmapOf(2, 1, 2));
+
+    IndexSearchResult filtered_range;
+    ASSERT_TRUE(index.range_search(query, 2.5f, params, filtered_range).ok());
+    EXPECT_EQ(*filtered_range.roaring, roaring::Roaring::bitmapOf(2, 1, 2));
+
+    // Even without a selector, range search must not truncate the hits to one row.
+    allowed.add(0);
+    IndexSearchResult full_range;
+    ASSERT_TRUE(index.range_search(query, 2.5f, params, full_range).ok());
+    EXPECT_EQ(*full_range.roaring, roaring::Roaring::bitmapOf(3, 0, 1, 2));
+}
+
 TEST_F(VectorSearchTest, LegacyDenseHnswNeedsNoLabelCollection) {
     FaissBuildParameter build;
     build.dim = 2;
@@ -912,10 +943,14 @@ TEST_F(VectorSearchTest, CompareResultWithNativeFaiss2) {
         IndexSearchResult doris_results;
         std::ignore = doris_index->ann_topn_search(query_vec, top_k, search_params, doris_results);
 
-        // Search in native Faiss index
+        // Search in native Faiss index using the same efSearch that Doris applies:
+        // ann_topn_search clamps to max(ef_search, k), so native must match.
         std::vector<float> native_distances(top_k, -1);
         std::vector<faiss::idx_t> native_indices(top_k, -1);
-        native_index->search(1, query_vec, top_k, native_distances.data(), native_indices.data());
+        faiss::SearchParametersHNSW native_params;
+        native_params.efSearch = std::max(search_params.ef_search, top_k);
+        native_index->search(1, query_vec, top_k, native_distances.data(), native_indices.data(),
+                             &native_params);
         size_t cnt = std::count_if(native_indices.begin(), native_indices.end(),
                                    [](faiss::idx_t idx) { return idx != -1; });
         for (size_t i = 0; i < cnt; ++i) {
@@ -2133,6 +2168,101 @@ TEST_F(VectorSearchTest, IVFOnDiskConcurrentSearchStampedeProtection) {
 
     EXPECT_GT(total_hits, 0) << "Expected cache hits from stampede double-check path";
     EXPECT_GT(total_misses, 0) << "Expected cache misses from first-thread disk reads";
+}
+
+// Exercise both bounds of effective_ivf_nprobe on a reloaded index.
+TEST_F(VectorSearchTest, NprobeClampedToNlist) {
+    const int dim = 32;
+    const int nlist = 4;
+    const int num_vectors = 200;
+
+    auto index = std::make_unique<FaissVectorIndex>();
+    FaissBuildParameter params;
+    params.dim = dim;
+    params.ivf_nlist = nlist;
+    params.index_type = FaissBuildParameter::IndexType::IVF;
+    params.quantizer = FaissBuildParameter::Quantizer::FLAT;
+    index->build(params);
+
+    std::vector<float> vecs;
+    vecs.reserve(num_vectors * dim);
+    for (int i = 0; i < num_vectors; i++) {
+        auto v = vector_search_utils::generate_random_vector(dim);
+        vecs.insert(vecs.end(), v.begin(), v.end());
+    }
+    ASSERT_TRUE(index->train(num_vectors, vecs.data()).ok());
+    ASSERT_TRUE(index->add(num_vectors, vecs.data()).ok());
+
+    ASSERT_TRUE(vector_search_utils::save_to_directory(index.get(), _ram_dir).ok());
+    auto loaded = std::make_unique<FaissVectorIndex>();
+    loaded->set_type(AnnIndexType::IVF);
+    ASSERT_TRUE(vector_search_utils::load_from_directory(loaded.get(), _ram_dir).ok());
+
+    auto roaring = std::make_unique<roaring::Roaring>();
+    for (int i = 0; i < num_vectors; ++i) roaring->add(i);
+
+    auto query = vector_search_utils::generate_random_vector(dim);
+    IndexSearchResult result;
+
+    // Use the real nlist from the loaded index.
+    IVFSearchParameters search_params;
+    search_params.roaring = roaring.get();
+    search_params.rows_of_segment = num_vectors;
+    search_params.nprobe = 9999;
+    ASSERT_TRUE(loaded->ann_topn_search(query.data(), 5, search_params, result).ok());
+    EXPECT_EQ(result.roaring->cardinality(), 5);
+
+    // Bypass the FE checker to verify the BE guard against FAISS's nprobe > 0 assertion.
+    IndexSearchResult result2;
+    search_params.nprobe = 0;
+    EXPECT_TRUE(loaded->ann_topn_search(query.data(), 5, search_params, result2).ok())
+            << "nprobe = 0 should succeed after clamping to 1";
+}
+
+TEST_F(VectorSearchTest, EfSearchLinkedToK) {
+    const int dim = 16;
+    const int num_vectors = 200;
+    const int k = 50;
+
+    auto index = std::make_unique<FaissVectorIndex>();
+    FaissBuildParameter params;
+    params.dim = dim;
+    params.max_degree = 8;
+    params.ef_construction = 64;
+    params.index_type = FaissBuildParameter::IndexType::HNSW;
+    index->build(params);
+
+    std::vector<float> vecs;
+    vecs.reserve(num_vectors * dim);
+    for (int i = 0; i < num_vectors; i++) {
+        auto v = vector_search_utils::generate_random_vector(dim);
+        vecs.insert(vecs.end(), v.begin(), v.end());
+    }
+    // HNSW does not need explicit train
+    ASSERT_TRUE(index->add(num_vectors, vecs.data()).ok());
+
+    ASSERT_TRUE(vector_search_utils::save_to_directory(index.get(), _ram_dir).ok());
+    auto loaded = std::make_unique<FaissVectorIndex>();
+    loaded->set_type(AnnIndexType::HNSW);
+    ASSERT_TRUE(vector_search_utils::load_from_directory(loaded.get(), _ram_dir).ok());
+
+    auto roaring = std::make_unique<roaring::Roaring>();
+    for (int i = 0; i < num_vectors; ++i) roaring->add(i);
+
+    auto query = vector_search_utils::generate_random_vector(dim);
+    IndexSearchResult result;
+
+    HNSWSearchParameters search_params;
+    search_params.roaring = roaring.get();
+    search_params.rows_of_segment = num_vectors;
+    // Without the clamp, two expansions visit at most 1 + 2 * (2 * 8) < k nodes.
+    search_params.check_relative_distance = false;
+    search_params.ef_search = 1;
+
+    ASSERT_TRUE(loaded->ann_topn_search(query.data(), k, search_params, result).ok());
+    // With the fix, efSearch = max(1, k) = k, so all k results must be valid (no -1 labels)
+    EXPECT_EQ(static_cast<int>(result.roaring->cardinality()), k)
+            << "efSearch boosted to max(ef_search, k): should return exactly k results";
 }
 
 } // namespace doris

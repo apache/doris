@@ -33,8 +33,15 @@ public class FileSystemDirectoryLister implements DirectoryLister {
 
     public RemoteIterator<RemoteFile> listFiles(FileSystem fs, boolean recursive, TableIf table, String location)
             throws FileSystemIOException {
+        return listFiles(fs, recursive, table, location, null);
+    }
+
+    @Override
+    public RemoteIterator<RemoteFile> listFiles(FileSystem fs, boolean recursive, TableIf table, String location,
+            Runnable checkCancelled) throws FileSystemIOException {
         List<RemoteFile> result = new ArrayList<>();
-        Status status = fs.listFiles(location, recursive, result);
+        Status status = checkCancelled == null ? fs.listFiles(location, recursive, result)
+                : fs.listFiles(location, recursive, result, checkCancelled);
         if (!status.ok()) {
             throw new FileSystemIOException(status.getErrCode(), status.getErrMsg());
         }

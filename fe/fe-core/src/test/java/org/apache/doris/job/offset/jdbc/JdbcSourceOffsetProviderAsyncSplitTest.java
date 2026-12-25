@@ -215,6 +215,36 @@ public class JdbcSourceOffsetProviderAsyncSplitTest {
     }
 
     @Test
+    public void testFailedUpsertRetriesFromLastPersistedBoundary() throws JobException {
+        provider.initOnCreate(Collections.singletonList("db.tbl_a"));
+        SnapshotSplit first = split("db.tbl_a", 0, null, 100L);
+        SnapshotSplit second = split("db.tbl_a", 1, 100L, 200L);
+        provider.mockBatches.add(Collections.singletonList(first));
+        provider.advanceSplits();
+
+        List<SnapshotSplit> expectedSplits = Arrays.asList(first, second);
+        MockedStatic.Verification upsert =
+                () -> StreamingJobUtils.upsertChunkList(provider.getJobId(), "tbl_a", expectedSplits);
+        utilsMock.when(upsert).thenThrow(new JobException("metadata write rejected"))
+                .thenAnswer(invocation -> null);
+        provider.mockBatches.add(Collections.singletonList(second));
+        Assert.assertThrows(JobException.class, provider::advanceSplits);
+        Assert.assertEquals(Collections.singletonList(first), provider.remainingSplits);
+        Assert.assertArrayEquals(new Object[]{100L}, provider.cdcSplitProgress.getNextSplitStart());
+        Assert.assertEquals(Integer.valueOf(1), provider.cdcSplitProgress.getNextSplitId());
+
+        provider.mockBatches.add(Collections.singletonList(second));
+        provider.advanceSplits();
+        RpcCall retry = provider.rpcCalls.get(2);
+        Assert.assertEquals("tbl_a", retry.table);
+        Assert.assertArrayEquals(new Object[]{100L}, retry.startVal);
+        Assert.assertEquals(Integer.valueOf(1), retry.splitId);
+        utilsMock.verify(upsert, Mockito.times(2));
+        Assert.assertEquals(expectedSplits, provider.remainingSplits);
+        Assert.assertArrayEquals(new Object[]{200L}, provider.cdcSplitProgress.getNextSplitStart());
+    }
+
+    @Test
     public void testAdvanceTableDoneSwitchesToNextTable() throws JobException {
         provider.initOnCreate(Arrays.asList("db.tbl_a", "db.tbl_b"));
         // tbl_a's last chunk: splitEnd=null

@@ -303,6 +303,33 @@ public class ConfigTest {
         }
     }
 
+    @Test
+    public void testGrpcConnectTimeoutBoundsBeforePublication() throws Exception {
+        // Netty reads a zero connect timeout as no timeout at all, and a negative one is invalid.
+        String name = "grpc_connect_timeout_ms";
+        Field field = Config.class.getField(name);
+        int original = field.getInt(null);
+        Config config = new Config();
+        try {
+            for (String invalid : new String[] {"0", "-1"}) {
+                Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> config.init(configFile(name + "=" + invalid + "\n").toString()), invalid);
+                Assertions.assertEquals(original, field.getInt(null), invalid);
+                Assertions.assertThrows(ConfigException.class,
+                        () -> ConfigBase.setMutableConfig(name, invalid), invalid);
+                Assertions.assertEquals(original, field.getInt(null), invalid);
+            }
+            // The smallest valid value must work at startup and during a runtime update.
+            config.init(configFile(name + "=1\n").toString());
+            Assertions.assertEquals(1, field.getInt(null));
+            field.setInt(null, original);
+            ConfigBase.setMutableConfig(name, "1");
+            Assertions.assertEquals(1, field.getInt(null));
+        } finally {
+            field.setInt(null, original);
+        }
+    }
+
     private static Path configFile(String contents) throws Exception {
         Path file = Files.createTempFile("fe_ut_options_", ".conf");
         file.toFile().deleteOnExit();

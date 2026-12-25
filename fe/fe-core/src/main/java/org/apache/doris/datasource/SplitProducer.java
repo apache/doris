@@ -23,6 +23,9 @@ import org.apache.doris.spi.Split;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TScanRangeLocations;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -34,13 +37,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * Serially advances one producer batch per task, yielding the shared executor when a BE queue is
  * full. Each producer retains at most one assigned batch and resumes when a consumer frees space.
  */
 public class SplitProducer implements Runnable, Closeable {
+    private static final Logger LOG = LogManager.getLogger(SplitProducer.class);
     private static final int INITIAL_BATCH_CAPACITY = 128;
 
     /** Allocate for actual work without eagerly reserving an arbitrarily large configured maximum. */
@@ -62,92 +69,155 @@ public class SplitProducer implements Runnable, Closeable {
 
     private final SplitAssignment assignment;
     private final Executor executor;
-    private final BatchSource source;
-    private final Consumer<Exception> completion;
+    private final Executor cleanupExecutor;
+    private BatchSource source;
+    private Consumer<Exception> completion;
+    private Function<Throwable, UserException> failureMapper;
     private final Runnable resume = this::schedule;
     private final Runnable taskSpaceAvailable = this::submit;
-    private Thread runner;
+
+    private enum State {
+        IDLE, QUEUED, RUNNING, CLOSING, CLOSED
+    }
+
     private final Object scheduleLock = new Object();
-    private boolean scheduled;
+    private State state = State.IDLE;
     private boolean wakeupRequested;
-    private boolean completed;
+    private boolean registered;
     private volatile boolean cancelled;
     private Iterator<Map.Entry<Backend, Collection<Split>>> pending = Collections.emptyIterator();
     private Backend pendingBackend;
     private Deque<TScanRangeLocations> pendingRanges;
     private CompletableFuture<Void> waitingForSource;
+    private AtomicReference<SplitProducer> sourceWakeup;
+    private boolean exhausted;
 
     public SplitProducer(SplitAssignment assignment, Executor executor, BatchSource source,
             Consumer<Exception> completion) {
+        this(assignment, executor, source, completion, SplitTaskCleanup.executor());
+    }
+
+    public SplitProducer(SplitAssignment assignment, Executor executor, BatchSource source,
+            Consumer<Exception> completion, Function<Throwable, UserException> failureMapper) {
+        this(assignment, executor, source, completion, SplitTaskCleanup.executor(), failureMapper);
+    }
+
+    SplitProducer(SplitAssignment assignment, Executor executor, BatchSource source,
+            Consumer<Exception> completion, Executor cleanupExecutor) {
+        this(assignment, executor, source, completion, cleanupExecutor,
+                failure -> new UserException(failure.getMessage(), failure));
+    }
+
+    private SplitProducer(SplitAssignment assignment, Executor executor, BatchSource source,
+            Consumer<Exception> completion, Executor cleanupExecutor,
+            Function<Throwable, UserException> failureMapper) {
         this.assignment = assignment;
         this.executor = executor;
         this.source = source;
         this.completion = completion;
+        this.cleanupExecutor = cleanupExecutor;
+        this.failureMapper = failureMapper;
     }
 
     public void start() {
-        assignment.addCloseable(this);
-        schedule();
+        synchronized (scheduleLock) {
+            registered = assignment.addProducer(this);
+        }
+        if (registered) {
+            schedule();
+        } else {
+            close();
+        }
     }
 
     private void schedule() {
         synchronized (scheduleLock) {
-            if (completed) {
+            if (state == State.CLOSING || state == State.CLOSED) {
                 return;
             }
             wakeupRequested = true;
-            if (scheduled) {
+            if (state != State.IDLE) {
                 return;
             }
-            scheduled = true;
+            state = State.QUEUED;
         }
         submit();
     }
 
     private void submit() {
+        synchronized (scheduleLock) {
+            if (state != State.QUEUED) {
+                return;
+            }
+        }
         try {
             if (executor instanceof FairTaskExecutor.Group) {
                 ((FairTaskExecutor.Group) executor).tryExecuteContinuation(this,
-                        failure -> complete(new RuntimeException(failure)), taskSpaceAvailable);
+                        this::admissionFailed, taskSpaceAvailable);
             } else {
                 executor.execute(this);
             }
+            if (cancelled) {
+                removeAdmission();
+            }
         } catch (RuntimeException e) {
-            complete(cancelled || !assignment.needMoreSplit() ? null : e);
+            admissionFailed(e);
+        }
+    }
+
+    private void admissionFailed(Throwable failure) {
+        synchronized (scheduleLock) {
+            if (state != State.QUEUED) {
+                return;
+            }
+            state = State.CLOSING;
+        }
+        Exception error = reportFailure(failure);
+        cleanupExecutor.execute(() -> finish(error));
+    }
+
+    private void removeAdmission() {
+        if (executor instanceof FairTaskExecutor.Group) {
+            FairTaskExecutor.Group group = (FairTaskExecutor.Group) executor;
+            group.removeSpaceListener(taskSpaceAvailable);
+            group.remove(this);
+        } else if (executor instanceof ThreadPoolExecutor) {
+            ((ThreadPoolExecutor) executor).remove(this);
         }
     }
 
     @Override
     public void run() {
         synchronized (scheduleLock) {
-            if (completed) {
+            if (state != State.QUEUED) {
                 return;
             }
-            runner = Thread.currentThread();
+            state = State.RUNNING;
             wakeupRequested = false;
         }
         boolean more = false;
+        Throwable failure = null;
         try {
             more = produceBatch();
-        } catch (Exception e) {
-            complete(cancelled ? null : e);
-        } finally {
-            synchronized (scheduleLock) {
-                runner = null;
-            }
+        } catch (Throwable e) {
+            failure = e;
         }
+        boolean closing;
+        boolean resubmit;
         synchronized (scheduleLock) {
-            if (completed || (!more && !wakeupRequested)) {
-                scheduled = false;
-                return;
-            }
+            closing = cancelled || !assignment.needMoreSplit() || exhausted || failure != null;
+            resubmit = !closing && (more || wakeupRequested);
+            state = closing ? State.CLOSING : resubmit ? State.QUEUED : State.IDLE;
         }
-        submit();
+        if (closing) {
+            finish(reportFailure(failure));
+        } else if (resubmit) {
+            submit();
+        }
     }
 
     private boolean produceBatch() throws Exception {
         if (cancelled || !assignment.needMoreSplit()) {
-            complete(null);
             return false;
         }
         if (pendingRanges == null && !pending.hasNext()) {
@@ -160,7 +230,10 @@ public class SplitProducer implements Runnable, Closeable {
                 if (source.isBlocked() != null) {
                     return !awaitSource();
                 }
-                complete(null);
+                exhausted = true;
+                return false;
+            }
+            if (cancelled || !assignment.needMoreSplit()) {
                 return false;
             }
             pending = assignment.assignBatch(batch).asMap().entrySet().iterator();
@@ -175,14 +248,10 @@ public class SplitProducer implements Runnable, Closeable {
                 pendingRanges = assignment.createScanRanges(pendingBackend, entry.getValue());
             }
             if (!assignment.offerBatch(pendingBackend, pendingRanges, resume)) {
-                if (cancelled || !assignment.needMoreSplit()) {
-                    complete(null);
-                }
                 return false;
             }
             pendingRanges = null;
         }
-        complete(null);
         return false;
     }
 
@@ -196,65 +265,82 @@ public class SplitProducer implements Runnable, Closeable {
             return false;
         }
         if (waitingForSource != dependency) {
+            if (sourceWakeup != null) {
+                sourceWakeup.set(null);
+            }
             waitingForSource = dependency;
-            dependency.whenComplete((unused, error) -> schedule());
+            AtomicReference<SplitProducer> wakeup = new AtomicReference<>(this);
+            sourceWakeup = wakeup;
+            dependency.whenComplete((unused, error) -> {
+                SplitProducer producer = wakeup.getAndSet(null);
+                if (producer != null) {
+                    producer.schedule();
+                }
+            });
         }
         return true;
     }
 
-    private void complete(Exception failure) {
-        synchronized (scheduleLock) {
-            if (completed) {
-                return;
-            }
-            completed = true;
+    private Exception reportFailure(Throwable failure) {
+        if (failure == null || cancelled || assignment.isStop()) {
+            return null;
         }
-        finishCompletion(failure);
+        // Wake the query and stop peers before potentially blocking source closure.
+        UserException error = failureMapper.apply(failure);
+        assignment.setException(error);
+        return error;
     }
 
-    private void finishCompletion(Exception failure) {
+    private void finish(Exception failure) {
+        removeAdmission();
         assignment.removeQueueSpaceListener(pendingBackend, resume);
-        if (executor instanceof FairTaskExecutor.Group) {
-            ((FairTaskExecutor.Group) executor).removeSpaceListener(taskSpaceAvailable);
-        }
-        assignment.removeCloseable(this);
         pending = Collections.emptyIterator();
         pendingRanges = null;
+        pendingBackend = null;
         waitingForSource = null;
+        if (sourceWakeup != null) {
+            sourceWakeup.set(null);
+            sourceWakeup = null;
+        }
         try {
             source.close();
-        } catch (Exception e) {
-            if (failure == null) {
-                failure = e;
-            } else {
+        } catch (Throwable e) {
+            if (failure != null) {
                 failure.addSuppressed(e);
+            } else if (!cancelled && !assignment.isStop()) {
+                failure = reportFailure(e);
+            } else {
+                LOG.warn("Failed to close stopped split producer source", e);
             }
+        } finally {
+            source = null;
         }
         try {
             completion.accept(failure);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             assignment.setException(new UserException(e.getMessage(), e));
+        } finally {
+            completion = null;
+            failureMapper = null;
+            synchronized (scheduleLock) {
+                state = State.CLOSED;
+            }
+            if (registered) {
+                assignment.producerFinished(this);
+            }
         }
     }
 
     @Override
     public void close() {
-        Thread active;
         synchronized (scheduleLock) {
             cancelled = true;
-            if (completed) {
+            if (state == State.RUNNING || state == State.CLOSING || state == State.CLOSED) {
                 return;
             }
-            active = runner;
-            if (active == null) {
-                // A queued run must observe completion before source cleanup begins.
-                completed = true;
-            }
+            state = State.CLOSING;
         }
-        if (active == null) {
-            finishCompletion(null);
-        } else {
-            active.interrupt();
-        }
+        removeAdmission();
+        cleanupExecutor.execute(() -> finish(null));
     }
 }

@@ -30,6 +30,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -39,6 +40,7 @@
 #include "io/cache/async_cache_write_manager_metrics.h"
 #include "io/cache/block_file_cache_test_common.h"
 #include "io/cache/inflight_write_buffer_index.h"
+#include "io/cache/remote_scan_cache_write_limiter.h"
 #include "util/defer_op.h"
 #include "util/mem_info.h"
 #include "util/time.h"
@@ -172,6 +174,263 @@ private:
     bool _arrived {false};
     bool _released {false};
 };
+
+TEST_F(AsyncCacheWriteManagerTest, SubmitBlockCopiesDeduplicatesAndRollsBackBackpressure) {
+    auto cache = create_cache("async_write_manager_submit_block");
+    auto* manager = cache->async_write_manager();
+    auto* index = cache->inflight_write_buffer_index();
+    ASSERT_NE(manager, nullptr);
+    ASSERT_NE(index, nullptr);
+    auto options = manager->options();
+    options.worker_count = 1;
+    options.max_pending_bytes = 4096;
+    ASSERT_TRUE(manager->update_options(options).ok());
+
+    OneShotSyncPointGate worker_gate;
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sync_point->set_call_back(
+            "AsyncCacheWriteManager::_persist_task:before_get_or_set",
+            [&](auto&&) { worker_gate.arrive_and_wait(); }, &guard);
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&]() {
+        worker_gate.release();
+        sync_point->disable_processing();
+        sync_point->clear_all_call_backs();
+    }};
+
+    const auto hash = BlockFileCache::hash("submit_block");
+    std::string payload(4096, 'p');
+    const std::string expected = payload;
+    const auto make_request = [&](const UInt128Wrapper& request_hash) {
+        return AsyncCacheWriteBlockRequest {
+                .cache_hash = request_hash,
+                .file_offset = 0,
+                .data = Slice(payload),
+                .buffer_size = 4096,
+                .admission_ctx = {},
+                .write_epoch = manager->current_write_epoch(request_hash),
+                .inflight_index = index,
+        };
+    };
+
+    EXPECT_EQ(manager->try_submit_block(make_request(hash)),
+              AsyncCacheWriteBlockSubmitResult::SUBMITTED);
+    ASSERT_TRUE(worker_gate.wait_until_arrived());
+    payload.assign(payload.size(), 'x');
+    auto inflight = index->lookup(hash, 0);
+    ASSERT_NE(inflight, nullptr);
+    EXPECT_EQ(std::string_view(inflight->buffer->data(), inflight->buffer_size), expected);
+
+    EXPECT_EQ(manager->try_submit_block(make_request(hash)),
+              AsyncCacheWriteBlockSubmitResult::ALREADY_INFLIGHT);
+    const auto rejected_hash = BlockFileCache::hash("submit_block_rejected");
+    EXPECT_EQ(manager->try_submit_block(make_request(rejected_hash)),
+              AsyncCacheWriteBlockSubmitResult::REJECTED);
+    EXPECT_EQ(index->lookup(rejected_hash, 0), nullptr);
+
+    worker_gate.release();
+    for (int attempt = 0; attempt < 100 && index->lookup(hash, 0) != nullptr; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(index->lookup(hash, 0), nullptr);
+    ReadStatistics read_stats;
+    CacheContext context;
+    context.stats = &read_stats;
+    FileBlocks blocks;
+    bool fully_covered = false;
+    ASSERT_TRUE(cache->get_downloaded_blocks_if_fully_covered(hash, 0, expected.size(), context,
+                                                              &blocks, &fully_covered)
+                        .ok());
+    ASSERT_TRUE(fully_covered);
+    ASSERT_EQ(blocks.size(), 1);
+    std::string actual(expected.size(), '\0');
+    ASSERT_TRUE(blocks.front()->read(Slice(actual), 0).ok());
+    EXPECT_EQ(actual, expected);
+}
+
+TEST_F(AsyncCacheWriteManagerTest, SubmitBlockRejectsStaleEpochAndAllocationFailure) {
+    auto cache = create_cache("async_write_manager_submit_block_failures");
+    auto* manager = cache->async_write_manager();
+    ASSERT_NE(manager, nullptr);
+    const auto hash = BlockFileCache::hash("submit_block_failures");
+    const std::string payload(4096, 'f');
+    auto stale_epoch = manager->current_write_epoch(hash);
+    manager->invalidate_pending_writes(hash);
+
+    AsyncCacheWriteBlockRequest stale_request {
+            .cache_hash = hash,
+            .file_offset = 0,
+            .data = Slice(payload),
+            .buffer_size = 4096,
+            .admission_ctx = {},
+            .write_epoch = std::move(stale_epoch),
+            .inflight_index = nullptr,
+    };
+    EXPECT_EQ(manager->try_submit_block(std::move(stale_request)),
+              AsyncCacheWriteBlockSubmitResult::STALE_EPOCH);
+
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sync_point->set_call_back(
+            "AsyncCacheWriteManager::allocate_tracked_buffer:inject_failure",
+            [](auto&& args) {
+                auto* status = try_any_cast<Status*>(args[0]);
+                *status = Status::MemoryAllocFailed("injected block allocation failure");
+            },
+            &guard);
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&]() {
+        sync_point->disable_processing();
+        sync_point->clear_all_call_backs();
+    }};
+    AsyncCacheWriteBlockRequest allocation_request {
+            .cache_hash = hash,
+            .file_offset = 0,
+            .data = Slice(payload),
+            .buffer_size = 4096,
+            .admission_ctx = {},
+            .write_epoch = manager->current_write_epoch(hash),
+            .inflight_index = nullptr,
+    };
+    EXPECT_EQ(manager->try_submit_block(std::move(allocation_request)),
+              AsyncCacheWriteBlockSubmitResult::BUFFER_ALLOCATION_FAILED);
+}
+
+TEST_F(AsyncCacheWriteManagerTest, SubmitOwnedBlockPreservesBufferIdentity) {
+    auto cache = create_cache("async_write_manager_submit_owned_block");
+    auto* manager = cache->async_write_manager();
+    auto* index = cache->inflight_write_buffer_index();
+    ASSERT_NE(manager, nullptr);
+    ASSERT_NE(index, nullptr);
+
+    OneShotSyncPointGate worker_gate;
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sync_point->set_call_back(
+            "AsyncCacheWriteManager::_persist_task:before_get_or_set",
+            [&](auto&&) { worker_gate.arrive_and_wait(); }, &guard);
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&]() {
+        worker_gate.release();
+        sync_point->disable_processing();
+        sync_point->clear_all_call_backs();
+    }};
+
+    const auto hash = BlockFileCache::hash("submit_owned_block");
+    AsyncCacheWriteBufferPtr buffer;
+    ASSERT_TRUE(manager->allocate_tracked_buffer(4096, &buffer).ok());
+    memset(buffer->data(), 'o', buffer->size());
+    const auto* buffer_identity = buffer.get();
+
+    EXPECT_EQ(manager->try_submit_owned_block(AsyncCacheWriteOwnedBlockRequest {
+                      .cache_hash = hash,
+                      .file_offset = 0,
+                      .write_size = 4096,
+                      .buffer = std::move(buffer),
+                      .admission_ctx = {},
+                      .write_epoch = manager->current_write_epoch(hash),
+                      .inflight_index = index,
+              }),
+              AsyncCacheWriteBlockSubmitResult::SUBMITTED);
+    EXPECT_EQ(buffer, nullptr);
+    ASSERT_TRUE(worker_gate.wait_until_arrived());
+
+    auto inflight = index->lookup(hash, 0);
+    ASSERT_NE(inflight, nullptr);
+    EXPECT_EQ(inflight->buffer.get(), buffer_identity);
+    EXPECT_EQ(std::string_view(inflight->buffer->data(), inflight->buffer_size),
+              std::string(4096, 'o'));
+
+    worker_gate.release();
+    for (int attempt = 0; attempt < 100 && index->lookup(hash, 0) != nullptr; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(index->lookup(hash, 0), nullptr);
+}
+
+TEST_F(AsyncCacheWriteManagerTest, ReportsOnlyUnusedPendingCapacity) {
+    auto cache = create_cache("async_write_manager_spare_capacity");
+    auto* manager = cache->async_write_manager();
+    ASSERT_NE(manager, nullptr);
+    auto options = manager->options();
+    options.worker_count = 1;
+    options.max_pending_bytes = 8192;
+    ASSERT_TRUE(manager->update_options(options).ok());
+
+    OneShotSyncPointGate worker_gate;
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sync_point->set_call_back(
+            "AsyncCacheWriteManager::_persist_task:before_get_or_set",
+            [&](auto&&) { worker_gate.arrive_and_wait(); }, &guard);
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&]() {
+        worker_gate.release();
+        sync_point->disable_processing();
+        sync_point->clear_all_call_backs();
+    }};
+
+    const auto submit = [&](std::string_view key) {
+        const auto hash = BlockFileCache::hash(std::string(key));
+        const std::string payload(4096, 'c');
+        return manager->try_submit_block(AsyncCacheWriteBlockRequest {
+                .cache_hash = hash,
+                .file_offset = 0,
+                .data = Slice(payload),
+                .buffer_size = 4096,
+                .admission_ctx = {},
+                .write_epoch = manager->current_write_epoch(hash),
+                .inflight_index = nullptr,
+        });
+    };
+
+    EXPECT_TRUE(manager->can_accept_without_eviction(4096));
+    EXPECT_EQ(manager->available_slots_without_eviction(4096), 2);
+    EXPECT_EQ(submit("spare_capacity_active"), AsyncCacheWriteBlockSubmitResult::SUBMITTED);
+    ASSERT_TRUE(worker_gate.wait_until_arrived());
+    EXPECT_TRUE(manager->can_accept_without_eviction(4096));
+    EXPECT_EQ(manager->available_slots_without_eviction(4096), 1);
+    EXPECT_EQ(submit("spare_capacity_queued"), AsyncCacheWriteBlockSubmitResult::SUBMITTED);
+    EXPECT_FALSE(manager->can_accept_without_eviction(4096));
+    EXPECT_EQ(manager->available_slots_without_eviction(4096), 0);
+
+    const auto background_hash = BlockFileCache::hash("spare_capacity_background");
+    AsyncCacheWriteBufferPtr background_buffer;
+    ASSERT_TRUE(manager->allocate_tracked_buffer(4096, &background_buffer).ok());
+    memset(background_buffer->data(), 'b', background_buffer->size());
+    EXPECT_EQ(manager->try_submit_owned_block(AsyncCacheWriteOwnedBlockRequest {
+                      .cache_hash = background_hash,
+                      .file_offset = 0,
+                      .write_size = 4096,
+                      .buffer = std::move(background_buffer),
+                      .admission_ctx = {},
+                      .write_epoch = manager->current_write_epoch(background_hash),
+                      .admission_mode = AsyncCacheWriteAdmissionMode::REQUIRE_SPARE_CAPACITY,
+                      .inflight_index = nullptr,
+              }),
+              AsyncCacheWriteBlockSubmitResult::REJECTED);
+    EXPECT_EQ(manager->pending_count(), 2);
+
+    worker_gate.release();
+    for (int attempt = 0; attempt < 100 && manager->pending_count() != 0; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(manager->pending_count(), 0);
+    EXPECT_TRUE(manager->can_accept_without_eviction(4096));
+    EXPECT_EQ(manager->available_slots_without_eviction(4096), 2);
+    EXPECT_FALSE(is_cache_range_downloaded(cache.get(), background_hash));
+}
+
+TEST_F(AsyncCacheWriteManagerTest, ReportsSubmissionLifecycle) {
+    auto cache = create_cache("async_write_manager_accepting");
+    auto* manager = cache->async_write_manager();
+    ASSERT_NE(manager, nullptr);
+
+    EXPECT_TRUE(manager->accepting());
+    manager->shutdown();
+    EXPECT_FALSE(manager->accepting());
+}
 
 TEST(AsyncCacheWriteConfigTest, ResolveMaxPendingBytes) {
     constexpr int64_t kMiB = 1024 * 1024;
@@ -320,6 +579,67 @@ TEST_F(AsyncCacheWriteManagerTest, PerKeyRemoveDoesNotInvalidateUnrelatedWriteEp
     EXPECT_FALSE(manager->is_current_write_epoch(replacement_epoch));
     EXPECT_EQ(manager->_metrics->snapshot().cache_epoch_invalidate - baseline_cache_invalidations,
               1);
+}
+
+TEST_F(AsyncCacheWriteManagerTest, QueuedWritesShareQueryByteLimitAcrossCaches) {
+    auto first_cache = create_cache("async_write_byte_limit_first");
+    auto second_cache = create_cache("async_write_byte_limit_second");
+    auto* first_manager = first_cache->async_write_manager();
+    auto* second_manager = second_cache->async_write_manager();
+    TUniqueId query_id;
+    query_id.lo = 1;
+    auto first = make_async_write_task(first_manager, "query_byte_limit_first", 'a');
+    auto second = make_async_write_task(second_manager, "query_byte_limit_second", 'b');
+    const auto first_hash = first.cache_hash;
+    const auto second_hash = second.cache_hash;
+    std::weak_ptr<RemoteScanCacheWriteLimiter> limiter;
+    {
+        IOContext io_context;
+        io_context.query_id = &query_id;
+        io_context.reader_type = ReaderType::READER_QUERY;
+        io_context.remote_scan_cache_write_limiter =
+                std::make_shared<RemoteScanCacheWriteLimiter>(query_id, 4096);
+        limiter = io_context.remote_scan_cache_write_limiter;
+        CacheContext context(&io_context);
+        first.admission_ctx = CacheAdmissionContext::from_cache_context(context, 0, *first_cache);
+        second.admission_ctx = CacheAdmissionContext::from_cache_context(context, 0, *second_cache);
+    }
+    ASSERT_FALSE(limiter.expired());
+    ASSERT_TRUE(first_manager->try_submit(std::move(first)));
+    first_manager->shutdown();
+    EXPECT_TRUE(is_cache_range_downloaded(first_cache.get(), first_hash));
+    ASSERT_TRUE(second_manager->try_submit(std::move(second)));
+    second_manager->shutdown();
+    EXPECT_FALSE(is_cache_range_downloaded(second_cache.get(), second_hash));
+    EXPECT_TRUE(limiter.expired());
+}
+
+TEST_F(AsyncCacheWriteManagerTest, WriteUsesPercentageContextAfterQueryUnregisters) {
+    const bool old_enable_file_cache_query_limit = config::enable_file_cache_query_limit;
+    Defer restore_config {
+            [&] { config::enable_file_cache_query_limit = old_enable_file_cache_query_limit; }};
+    config::enable_file_cache_query_limit = true;
+    auto cache = create_cache("async_write_query_percent");
+    auto* manager = cache->async_write_manager();
+    TUniqueId query_id;
+    query_id.lo = 2;
+    auto holder = cache->get_query_context_holder(query_id, 1);
+    ASSERT_NE(holder, nullptr);
+    const auto query_context = holder->context;
+    auto task = make_async_write_task(manager, "query_percent_limit", 'a');
+    const auto hash = task.cache_hash;
+    CacheContext context;
+    context.query_id = query_id;
+    task.admission_ctx = CacheAdmissionContext::from_cache_context(context, 0, *cache);
+    holder.reset();
+    ASSERT_EQ(cache->capture_query_context(query_id), nullptr);
+
+    ASSERT_TRUE(manager->try_submit(std::move(task)));
+    manager->shutdown();
+    EXPECT_TRUE(is_cache_range_downloaded(cache.get(), hash));
+    std::lock_guard lock(cache->_mutex);
+    EXPECT_EQ(query_context->get_cache_size(lock), 4096);
+    EXPECT_EQ(query_context.use_count(), 1);
 }
 
 TEST_F(AsyncCacheWriteManagerTest, TaskWritesDownloadedBlockAndCleansInflightEntry) {

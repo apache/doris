@@ -270,6 +270,10 @@ public class JdbcMySQLClient extends JdbcClient {
         // fieldSchema.getDataTypeName().orElse("unknown").split(" ")[1] == "UNSIGNED"
         String[] typeFields = fieldSchema.getDataTypeName().orElse("unknown").split(" ");
         String mysqlType = typeFields[0];
+        // MariaDB reports its native UUID as either OTHER or CHAR depending on the driver.
+        if ("UUID".equalsIgnoreCase(mysqlType)) {
+            return Type.UUID;
+        }
         // For unsigned int, should extend the type.
         if (typeFields.length > 1 && "UNSIGNED".equals(typeFields[1])) {
             switch (mysqlType) {
@@ -446,6 +450,8 @@ public class JdbcMySQLClient extends JdbcClient {
         String baseType = (openParen == -1) ? upperType : upperType.substring(0, openParen);
 
         switch (baseType) {
+            case "UUID":
+                return Type.UUID;
             case "BOOL":
             case "BOOLEAN":
                 return Type.BOOLEAN;

@@ -237,6 +237,7 @@ protected:
 
         FileReaderOptions opts;
         opts.cache_type = FileCachePolicy::FILE_BLOCK_CACHE;
+        opts.cache_write_mode = CacheWriteMode::SYNC_WRITE;
         opts.is_doris_table = true;
         opts.tablet_id = 10086;
 

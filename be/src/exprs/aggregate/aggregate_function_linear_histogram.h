@@ -45,9 +45,9 @@ struct AggregateFunctionLinearHistogramData {
 private:
     // influxdb use double
     double interval = 0;
-    double offset;
-    double lower; // not used yet
-    double upper; // not used yet
+    double offset = 0;
+    double lower = 0; // not used yet
+    double upper = 0; // not used yet
     std::unordered_map<int32_t, size_t,
                        decltype([](int32_t key) { return static_cast<size_t>(key); })>
             buckets;
@@ -57,6 +57,8 @@ public:
     void reset() {
         offset = 0;
         interval = 0;
+        lower = 0;
+        upper = 0;
         buckets.clear();
     }
 
@@ -116,11 +118,11 @@ public:
         buf.read_binary(interval);
         buf.read_binary(lower);
         buf.read_binary(upper);
-        size_t size;
+        size_t size = 0;
         buf.read_binary(size);
         for (size_t i = 0; i < size; i++) {
-            int32_t key;
-            size_t count;
+            int32_t key = 0;
+            size_t count = 0;
             buf.read_binary(key);
             buf.read_binary(count);
             buckets[key] = count;
@@ -254,7 +256,7 @@ public:
     }
 
 private:
-    UInt32 scale;
+    UInt32 scale = 0;
 };
 
 } // namespace doris
