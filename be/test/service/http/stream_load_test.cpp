@@ -397,6 +397,30 @@ TEST_F(StreamLoadTest, HttpStreamMalformedContentLengthIsRejected) {
     }
 }
 
+TEST_F(StreamLoadTest, ChunkedLoadKeepsLabelUnlessGroupCommitIsUsed) {
+    auto label_after_group_commit_check = [](const std::string& group_commit,
+                                             bool two_phase_commit) {
+        auto* evhttp_req = evhttp_request_new(nullptr, nullptr);
+        HttpRequest req(evhttp_req);
+        req.set_header(HttpHeaders::TRANSFER_ENCODING, "chunked");
+        req.set_header(HTTP_GROUP_COMMIT, group_commit);
+
+        StreamLoadAction action(nullptr);
+        auto ctx = std::make_shared<StreamLoadContext>(nullptr);
+        ctx->label = "chunked_label";
+        ctx->two_phase_commit = two_phase_commit;
+        auto status = action._handle_group_commit(&req, ctx);
+        EXPECT_TRUE(status.ok()) << status;
+        evhttp_request_free(evhttp_req);
+        return ctx->label;
+    };
+
+    EXPECT_EQ(label_after_group_commit_check("", true), "chunked_label");
+    EXPECT_EQ(label_after_group_commit_check("", false), "chunked_label");
+    EXPECT_EQ(label_after_group_commit_check("sync_mode", true), "chunked_label");
+    EXPECT_EQ(label_after_group_commit_check("sync_mode", false), "");
+}
+
 TEST_F(StreamLoadTest, HttpStreamMalformedWalIdIsRejected) {
     auto* evhttp_req = evhttp_request_new(nullptr, nullptr);
     HttpRequest req(evhttp_req);
