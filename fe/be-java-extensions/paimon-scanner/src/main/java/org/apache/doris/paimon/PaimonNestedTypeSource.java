@@ -23,6 +23,7 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VectorType;
 
 import java.util.List;
 
@@ -39,7 +40,7 @@ final class PaimonNestedTypeSource implements NestedProjection.TypeSource<DataTy
         if (type instanceof RowType) {
             return NestedProjection.Kind.STRUCT;
         }
-        if (type instanceof ArrayType) {
+        if (type instanceof ArrayType || type instanceof VectorType) {
             return NestedProjection.Kind.ARRAY;
         }
         if (type instanceof MapType) {
@@ -60,7 +61,8 @@ final class PaimonNestedTypeSource implements NestedProjection.TypeSource<DataTy
 
     @Override
     public DataType arrayElementType(DataType type) {
-        return ((ArrayType) type).getElementType();
+        return type instanceof VectorType ? ((VectorType) type).getElementType()
+                : ((ArrayType) type).getElementType();
     }
 
     @Override

@@ -31,12 +31,8 @@ def getProfileList = { masterHTTPAddr ->
 
 def getProfile = { masterHTTPAddr, id ->
     def dst = 'http://' + masterHTTPAddr
-    def conn = Http.openConnection(dst + "/api/profile/text/?query_id=$id")
-    conn.setRequestMethod("GET")
-    def encoding = Base64.getEncoder().encodeToString((context.config.feHttpUser + ":" + 
-            (context.config.feHttpPassword == null ? "" : context.config.feHttpPassword)).getBytes("UTF-8"))
-    conn.setRequestProperty("Authorization", "Basic ${encoding}")
-    return conn.getInputStream().getText()
+    return Http.opsGet(dst + "/api/profile/text/?query_id=$id", false, false,
+                context.config.feHttpUser, context.config.feHttpPassword)
 }
 
 suite('test_load_channel_profile') {

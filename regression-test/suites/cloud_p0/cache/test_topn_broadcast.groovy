@@ -130,7 +130,7 @@ suite("test_topn_broadcast", "docker") {
         // If any tablet appears in more than one backend's tablets_json, fail the test.
         def tabletPresence = [:].withDefault { [] as List<String> }
         bes.each { be ->
-            def response = Http.GET("http://${be.host}:${be.httpPort}/tablets_json?limit=all", true)
+            def response = Http.opsGet("http://${be.host}:${be.httpPort}/tablets_json?limit=all", true)
             assertEquals(0, response.code as Integer)
             def data = response.data
             def beTablets = data.tablets.collect { it.tablet_id as String }

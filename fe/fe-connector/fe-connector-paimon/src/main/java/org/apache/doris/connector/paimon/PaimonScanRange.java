@@ -426,6 +426,12 @@ public class PaimonScanRange implements ConnectorScanRange {
             return this;
         }
 
+        public Builder rustAuditSplit(String paimonSplit) {
+            this.paimonSplit = paimonSplit;
+            this.readerType = TPaimonReaderType.PAIMON_RUST_AUDIT;
+            return this;
+        }
+
         /** A preplanned PK-vector bucket uses Rust exclusively; it has no JNI fallback. */
         public Builder vectorSplit(byte[] payload, String identity) {
             // An old BE sees the empty DataSplit and fails rather than reading unfiltered rows.

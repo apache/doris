@@ -147,6 +147,10 @@ public:
     Status abort_split() override;
     Status close() override;
 
+    static Status build_read_type_json(const std::string& schema,
+                                       const std::vector<ColumnDefinition>& columns,
+                                       std::string* result);
+
 #ifdef BE_TEST
     Status TEST_validate_rust_split(const TFileRangeDesc& range) const {
         return _validate_rust_split(range);

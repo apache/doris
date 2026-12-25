@@ -17,7 +17,6 @@
 
 package org.apache.doris.connector.paimon;
 
-import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 
 import com.google.common.collect.ImmutableSet;
 import org.apache.paimon.CoreOptions;
@@ -48,18 +47,30 @@ import java.util.concurrent.ConcurrentHashMap;
 final class PaimonRustReaderCapabilities {
     private static final Set<String> SUPPORTED_AGGREGATE_NAMES = ImmutableSet.of(
             "sum", "product", "min", "max", "last_value", "first_value", "last_non_null_value",
-            "first_non_null_value", "first_not_null_value", "bool_and", "bool_or", "listagg");
+            "first_non_null_value", "first_not_null_value", "bool_and", "bool_or", "listagg", "collect",
+            "merge_map", "merge_map_with_keytime", "nested_update", "nested_partial_update",
+            "rbm32", "rbm64", "hll_sketch", "theta_sketch", "primary-key");
+    // Sort-merge holds input batches while an output batch is incomplete. Bound the entire
+    // merge, including a repeated key spanning batches, independently of read.batch-size.
+    private static final int MAX_MERGE_FILES = 4;
+    private static final int MAX_MERGE_ROWS = 1024;
+    private static final long MAX_MERGE_BYTES = 1024 * 1024;
+    private final boolean requiresReduction;
+    private final boolean deletionVectors;
     private final FileStoreTable table;
     private final TableSchema schema;
     private final boolean tableCompatible;
     private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
 
-    PaimonRustReaderCapabilities(FileStoreTable table, List<ConnectorColumnHandle> columns) {
+    PaimonRustReaderCapabilities(FileStoreTable table) {
         this.table = table;
         this.schema = table.schema();
+        CoreOptions.MergeEngine engine = table.coreOptions().mergeEngine();
+        deletionVectors = table.coreOptions().deletionVectorsEnabled();
+        requiresReduction = engine == CoreOptions.MergeEngine.PARTIAL_UPDATE
+                || engine == CoreOptions.MergeEngine.AGGREGATE;
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
-                && hasFullNestedProjection(columns) && hasCompatibleMergeEngine(schema)
                 && hasCompatibleAggregates(schema);
     }
 
@@ -67,32 +78,33 @@ final class PaimonRustReaderCapabilities {
         if (!tableCompatible) {
             return false;
         }
-        // The pinned merge reader retains losing input batches until an output batch fills.
-        // Neither zero deletes nor a small read.batch-size bounds this across multiple files.
-        if (!schema.primaryKeys().isEmpty() && split.dataFiles().size() > 1) {
+        boolean primaryKey = !schema.primaryKeys().isEmpty();
+        // Mirror TableRead::read_pk. Streaming files and materialized DV splits bypass
+        // sort-merge entirely. Even a single non-raw file can retain batches during reduction.
+        boolean merge = primaryKey && !split.isStreaming() && (deletionVectors
+                ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
+                : requiresReduction || !split.rawConvertible());
+        if (merge && split.dataFiles().size() > MAX_MERGE_FILES) {
             return false;
         }
+        long remainingRows = MAX_MERGE_ROWS;
+        long remainingBytes = MAX_MERGE_BYTES;
         for (DataFileMeta file : split.dataFiles()) {
-            // Sort-merge retains consumed batches until it emits enough rows. Retracts can
-            // produce an unbounded zero-output prefix; aggregation also rejects retracts.
-            // Unknown counts must stay on JNI, including old files without this statistic.
-            if (!schema.primaryKeys().isEmpty() && file.deleteRowCount().orElse(-1L) != 0L) {
+            if (merge) {
+                if (file.rowCount() <= 0 || file.rowCount() > remainingRows
+                        || file.fileSize() <= 0 || file.fileSize() > remainingBytes) {
+                    return false;
+                }
+                remainingRows -= file.rowCount();
+                remainingBytes -= file.fileSize();
+            }
+            // A raw snapshot cannot discard tombstones. A streaming read must return
+            // the events themselves, and a bounded KV merge reconciles them by key.
+            if (primaryKey && !merge && !split.isStreaming() && file.deleteRowCount().orElse(-1L) != 0L) {
                 return false;
             }
             if (file.schemaId() != schema.id() && !compatibleFileSchemas.computeIfAbsent(
                     file.schemaId(), this::hasCompatibleFileSchema)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static boolean hasFullNestedProjection(List<ConnectorColumnHandle> columns) {
-        for (ConnectorColumnHandle column : columns) {
-            // The ABI projects only root names, while Arrow struct SerDes bind by ordinal.
-            // A pruned slot must use JNI's recursive read type, even inside arrays or maps.
-            if (column instanceof PaimonColumnHandle
-                    && ((PaimonColumnHandle) column).hasNestedProjection()) {
                 return false;
             }
         }
@@ -112,9 +124,8 @@ final class PaimonRustReaderCapabilities {
     }
 
     private static boolean hasCompatibleSchemaVersion(TableSchema schema) {
-        // Java defaults a missing JSON version to 1; Rust requires that field when opening
-        // both current and historical schemas. Metadata cannot distinguish an explicit 1.
-        return schema.version() > TableSchema.PAIMON_07_VERSION;
+        // Starting with 0.6, a missing version also restores the historical bucket and ORC defaults.
+        return schema.version() >= TableSchema.PAIMON_07_VERSION;
     }
 
     static boolean hasRustCompatibleTimestamps(List<DataField> fields) {
@@ -144,14 +155,6 @@ final class PaimonRustReaderCapabilities {
             return hasRustCompatibleTimestamps(((MultisetType) type).getElementType());
         }
         return true;
-    }
-
-    private static boolean hasCompatibleMergeEngine(TableSchema schema) {
-        CoreOptions.MergeEngine engine = new CoreOptions(schema.options()).mergeEngine();
-        // Older partial-update/aggregate writers retained repeated INSERT keys within one
-        // file. Zero deletes cannot bound Rust's retained losing batches for those producers.
-        return schema.primaryKeys().isEmpty()
-                || (engine != CoreOptions.MergeEngine.PARTIAL_UPDATE && engine != CoreOptions.MergeEngine.AGGREGATE);
     }
 
     private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields) {
@@ -190,7 +193,8 @@ final class PaimonRustReaderCapabilities {
         int oldWidth = integerWidth(oldRoot);
         int newWidth = integerWidth(newRoot);
         if (oldWidth > 0) {
-            return !((newWidth >= oldWidth) || newRoot == DataTypeRoot.FLOAT
+            // 0.6 narrows signed integers using Java low-bit truncation at nested leaves too.
+            return !(newWidth > 0 || newRoot == DataTypeRoot.FLOAT
                     || newRoot == DataTypeRoot.DOUBLE || newRoot == DataTypeRoot.DECIMAL);
         }
         if (oldRoot == DataTypeRoot.FLOAT && newRoot == DataTypeRoot.DOUBLE) {
@@ -213,7 +217,7 @@ final class PaimonRustReaderCapabilities {
         }
         // Only established cast equivalence may use Rust. Java's temporal casts use the
         // default zone; its string casts format/pad values.
-        // Arrow differs there, in numeric narrowing/decimal rounding, and in supported
+        // Arrow differs there, in decimal rounding, and in supported
         // constructed casts. This allowlist applies at every nested leaf and map key.
         return true;
     }
@@ -249,7 +253,11 @@ final class PaimonRustReaderCapabilities {
                 return false;
             }
         }
+        // Aggregation assigns last_value to sequence fields before applying defaults.
         Set<String> sequenceFields = new HashSet<>();
+        if (engine == CoreOptions.MergeEngine.AGGREGATE) {
+            sequenceFields.addAll(new CoreOptions(options).sequenceField());
+        }
         if (engine == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
             for (String key : options.keySet()) {
                 if (key.startsWith("fields.") && key.endsWith(".sequence-group")) {
@@ -258,8 +266,7 @@ final class PaimonRustReaderCapabilities {
                 }
             }
         }
-        // Validate values and types, not just option keys. Java's SPI includes functions
-        // such as collect which the pinned Rust aggregator factory does not implement.
+        // An accepted function name can still be invalid for the effective field type.
         for (DataField field : schema.fields()) {
             if (schema.primaryKeys().contains(field.name()) || sequenceFields.contains(field.name())) {
                 continue;
@@ -281,24 +288,45 @@ final class PaimonRustReaderCapabilities {
         DataTypeRoot root = type.getTypeRoot();
         switch (function) {
             case "sum":
-                // Java wraps integer aggregates by default and retains compact-decimal intermediate
-                // sums beyond declared precision. Rust errors or resets the accumulator.
-                return root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
+                // Integer overflow follows Java in 0.6. Compact decimals still differ when an
+                // intermediate sum exceeds declared precision and a later value brings it back.
+                return integerWidth(root) != 0 || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
                         || (type instanceof DecimalType && ((DecimalType) type).getPrecision() > 18);
             case "product":
-                return root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE;
+                return integerWidth(root) != 0 || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE;
+            case "collect":
+                return type instanceof ArrayType;
+            case "merge_map":
+                return type instanceof MapType;
+            case "merge_map_with_keytime":
+                if (!(type instanceof MapType)) {
+                    return false;
+                }
+                DataType value = ((MapType) type).getValueType();
+                return value instanceof RowType && ((RowType) value).getFieldCount() >= 2;
+            case "nested_update":
+            case "nested_partial_update":
+                return type instanceof ArrayType && ((ArrayType) type).getElementType() instanceof RowType;
+            case "rbm32":
+            case "rbm64":
+            case "hll_sketch":
+            case "theta_sketch":
+                return root == DataTypeRoot.VARBINARY;
             case "min":
             case "max":
                 return integerWidth(root) != 0 || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
                         || root == DataTypeRoot.DECIMAL || root == DataTypeRoot.DATE
                         || root == DataTypeRoot.TIME_WITHOUT_TIME_ZONE
                         || root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
-                        || root == DataTypeRoot.CHAR || root == DataTypeRoot.VARCHAR;
+                        || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE
+                        || root == DataTypeRoot.BOOLEAN || root == DataTypeRoot.BINARY
+                        || root == DataTypeRoot.VARBINARY || root == DataTypeRoot.CHAR || root == DataTypeRoot.VARCHAR;
             case "bool_and":
             case "bool_or":
                 return root == DataTypeRoot.BOOLEAN;
             case "listagg":
                 return type instanceof VarCharType && ((VarCharType) type).getLength() == Integer.MAX_VALUE;
+            case "primary-key":
             case "last_value":
             case "first_value":
             case "last_non_null_value":

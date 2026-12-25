@@ -17,7 +17,7 @@
 
 suite("test_local_schema_change_storge_format", "p0") {
     def calc_file_crc_on_tablet = { ip, port, tablet ->
-        return curl("GET", String.format("http://%s:%s/api/calc_crc?tablet_id=%s", ip, port, tablet))
+        return opsGet(String.format("http://%s:%s/api/calc_crc?tablet_id=%s", ip, port, tablet))
     }
     def set_be_config = { key, value ->
         String backend_id;

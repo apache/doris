@@ -717,6 +717,8 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
         field->identifier = Field::create_field<TYPE_STRING>(column_schema.name);
     }
     field->local_id = column_schema.local_id;
+    field->has_unsupported_leaf = column_schema.kind == ParquetColumnSchemaKind::PRIMITIVE &&
+                                  !column_schema.type_descriptor.unsupported_reason.empty();
     if (column_schema.can_decode_uuid()) {
         field->alternate_representation = format::FileValueRepresentation::UUID;
     }
@@ -733,6 +735,7 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
     for (const auto& child : column_schema.children) {
         format::ColumnDefinition child_field;
         _fill_column_definition(*child, &child_field);
+        field->has_unsupported_leaf |= child_field.has_unsupported_leaf;
         field->children.push_back(std::move(child_field));
     }
 }

@@ -31,43 +31,31 @@
 // every existing benchmark and suite for this index does, which is exactly why this path had
 // no coverage.
 suite("test_gram_compaction", "p0") {
-    def waitAnalyzerInstalled = { String name ->
-        def deadline = System.currentTimeMillis() + 180_000
-        Exception lastNotFound = null
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                sql """SELECT TOKENIZE('probe', '"analyzer"="${name}"')"""
-                return
-            } catch (Exception e) {
-                if (!e.message.contains("Policy not found")) {
-                    throw e
-                }
-                lastNotFound = e
-                sleep(1000)
-            }
-        }
-        throw new IllegalStateException("analyzer ${name} was not installed on BE", lastNotFound)
-    }
-
     def tableName = "test_gram_compaction"
 
-    // The table goes first: a policy still referenced by a table left behind by an earlier run
-    // cannot be dropped.
-    sql "DROP TABLE IF EXISTS ${tableName}"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_compact_ana"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_compact_tok"
-    sql """CREATE INVERTED INDEX TOKENIZER gram_compact_tok PROPERTIES (
+    // A previous run may still have an identical definition installed on a BE.
+    def runId = UUID.randomUUID().toString().replace("-", "")
+    def tokenizer = "gram_compact_tok_${runId}"
+    def analyzer = "gram_compact_ana_${runId}"
+    def cleanup = {
+        sql "DROP TABLE IF EXISTS ${tableName}"
+        sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${analyzer}"
+        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${tokenizer}"
+    }
+    onFail { cleanup() }
+
+    sql """CREATE INVERTED INDEX TOKENIZER ${tokenizer} PROPERTIES (
         "type"="ngram", "mode"="sparse", "min_gram"="3", "max_gram"="8", "density"="0.5")"""
-    sql """CREATE INVERTED INDEX ANALYZER gram_compact_ana
-        PROPERTIES ("tokenizer"="gram_compact_tok")"""
-    waitAnalyzerInstalled("gram_compact_ana")
+    sql """CREATE INVERTED INDEX ANALYZER ${analyzer}
+        PROPERTIES ("tokenizer"="${tokenizer}")"""
+    waitAnalyzerReady(analyzer)
 
     sql "DROP TABLE IF EXISTS ${tableName}"
     sql """CREATE TABLE ${tableName} (
         `id` bigint NULL,
         `msg` text NULL,
         INDEX idx_msg (`msg`) USING INVERTED
-            PROPERTIES('analyzer'='gram_compact_ana', 'support_phrase'='false')
+            PROPERTIES('analyzer'='${analyzer}', 'support_phrase'='false')
     ) ENGINE=OLAP DUPLICATE KEY(`id`)
     DISTRIBUTED BY HASH(`id`) BUCKETS 1
     PROPERTIES('replication_num'='1', 'inverted_index_storage_format'='SNII')"""
@@ -162,7 +150,5 @@ suite("test_gram_compaction", "p0") {
                 "index and scan disagree on ${name} after compaction")
     }
 
-    sql "DROP TABLE IF EXISTS ${tableName}"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_compact_ana"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_compact_tok"
+    cleanup()
 }

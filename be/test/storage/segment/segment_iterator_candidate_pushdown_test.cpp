@@ -37,11 +37,11 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "core/data_type/data_type_number.h"
+#include "exprs/score_runtime.h"
 #include "exprs/vcompound_pred.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/virtual_slot_ref.h"
-#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/index_iterator.h"
 #include "storage/index/index_query_context.h"
@@ -52,6 +52,7 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/condition_cache.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/scoped_condition_cache.h"
 #include "testutil/test_config.h"
 
 #if defined(__clang__)
@@ -168,6 +169,7 @@ private:
 // An indexed predicate stub that shrinks the row bitmap to a fixed set,
 // standing in for a selective indexed equality applied before the expression
 // conjuncts (modeled on MockNestedPredicate of accept_null_predicate_test).
+// A null result simulates an index bypass that keeps the predicate for recheck.
 class ShrinkingPredicate : public ColumnPredicate {
 public:
     ShrinkingPredicate(uint32_t column_id, std::shared_ptr<roaring::Roaring> result_bitmap)
@@ -178,6 +180,9 @@ public:
 
     Status evaluate(const IndexFieldNameAndTypePair& name_with_type, IndexIterator* iterator,
                     uint32_t num_rows, roaring::Roaring* bitmap) const override {
+        if (!_result_bitmap) {
+            return Status::Error<ErrorCode::INVERTED_INDEX_BYPASS>("bypass");
+        }
         *bitmap = *_result_bitmap;
         return Status::OK();
     }
@@ -225,23 +230,6 @@ public:
 private:
     RowRanges _row_ranges;
     int* _zone_map_reads;
-};
-
-class ScopedConditionCache {
-public:
-    ScopedConditionCache()
-            : _previous(ExecEnv::GetInstance()->get_condition_cache()),
-              _cache(ConditionCache::create_global_cache(1024 * 1024, 4)) {
-        ExecEnv::GetInstance()->_condition_cache = _cache.get();
-    }
-
-    ~ScopedConditionCache() { ExecEnv::GetInstance()->_condition_cache = _previous; }
-
-    ConditionCache* get() const { return _cache.get(); }
-
-private:
-    ConditionCache* _previous;
-    std::unique_ptr<ConditionCache> _cache;
 };
 
 TabletSchemaSPtr make_tablet_schema() {
@@ -368,6 +356,20 @@ protected:
         _iter->_opts.col_id_to_predicates.emplace(0, std::move(block_predicate));
     }
 
+    // Like BetaRowsetReader, give the index and the page filter the same predicates.
+    void prepare_indexed_page_filter(rowid_t end, int* zone_map_reads) {
+        _iter->_common_expr_ctxs_push_down.clear();
+        _iter->_row_bitmap.addRange(0, 100);
+        _iter->_column_iterators[0] = std::make_unique<RangePruningColumnIterator>(
+                RowRanges::create_single(0, end), zone_map_reads);
+        auto predicates = AndBlockColumnPredicate::create_shared();
+        for (const auto& pred : _iter->_col_predicates) {
+            predicates->add_column_predicate(SingleColumnBlockPredicate::create_unique(pred));
+        }
+        _iter->_opts.col_id_to_predicates.emplace(0, std::move(predicates));
+        _iter->_initialize_predicate_results();
+    }
+
     std::shared_ptr<Segment> _segment;
     std::shared_ptr<TabletSchema> _tablet_schema;
     ReadSchemaSPtr _read_schema;
@@ -467,8 +469,22 @@ TEST_F(SegmentIteratorCandidatePushdownTest, versioned_deletes_do_not_publish_co
     EXPECT_FALSE(older_reader->_find_condition_cache);
     EXPECT_EQ(older_reader->_row_bitmap.cardinality(), 100);
     EXPECT_EQ(_iter->_opts.condition_cache_digest, 0);
-    EXPECT_EQ(_stats.condition_cache_lookup_count, 0);
+    EXPECT_FALSE(_iter->_find_condition_cache);
+    EXPECT_EQ(_stats.condition_cache_lookup_count, 1);
     EXPECT_EQ(older_stats.condition_cache_lookup_count, 1);
+}
+
+TEST_F(SegmentIteratorCandidatePushdownTest, ranked_search_with_deletes_bypasses_condition_cache) {
+    ScopedConditionCache cache;
+    _iter->_opts.condition_cache_digest = 12345;
+    _iter->_score_runtime =
+            ScoreRuntime::create_shared(_iter->_common_expr_ctxs_push_down.front(), false, 5);
+    auto deleted = std::make_shared<roaring::Roaring>();
+    deleted->add(0);
+    _iter->_opts.delete_bitmap.emplace(_iter->segment_id(), std::move(deleted));
+    _iter->_init_row_bitmap_by_condition_cache();
+    EXPECT_EQ(_iter->_opts.condition_cache_digest, 0);
+    EXPECT_EQ(_stats.condition_cache_lookup_count, 0);
 }
 
 TEST_F(SegmentIteratorCandidatePushdownTest,
@@ -526,6 +542,51 @@ TEST_F(SegmentIteratorCandidatePushdownTest, condition_ranges_engage_candidate_b
     EXPECT_TRUE(_expr->captured_candidate_copy()->contains(0));
     EXPECT_FALSE(_expr->captured_candidate_copy()->contains(5));
     EXPECT_EQ(_iter->_index_query_context->candidate_rows, nullptr);
+}
+
+TEST_F(SegmentIteratorCandidatePushdownTest, exact_index_skips_page_zone_map_but_keeps_deletes) {
+    int zone_map_reads = 0;
+    add_shrinking_predicate({2, 7});
+    prepare_indexed_page_filter(10, &zone_map_reads);
+    auto deleted = std::make_shared<roaring::Roaring>();
+    deleted->add(7);
+    _iter->_opts.delete_bitmap.emplace(_iter->segment_id(), std::move(deleted));
+
+    ASSERT_TRUE(_iter->_get_row_ranges_by_column_conditions().ok());
+
+    EXPECT_EQ(zone_map_reads, 0);
+    EXPECT_EQ(_iter->_row_bitmap.cardinality(), 1);
+    EXPECT_TRUE(_iter->_row_bitmap.contains(2));
+}
+
+TEST_F(SegmentIteratorCandidatePushdownTest, same_column_index_bypass_keeps_page_zone_map) {
+    int zone_map_reads = 0;
+    add_shrinking_predicate({2, 7});
+    _iter->_col_predicates.push_back(std::make_shared<ShrinkingPredicate>(0, nullptr));
+    prepare_indexed_page_filter(5, &zone_map_reads);
+
+    ASSERT_TRUE(_iter->_get_row_ranges_by_column_conditions().ok());
+
+    EXPECT_EQ(_stats.inverted_index_downgrade_count, 1);
+    EXPECT_EQ(zone_map_reads, 1);
+    EXPECT_EQ(_iter->_row_bitmap.cardinality(), 1);
+    EXPECT_TRUE(_iter->_row_bitmap.contains(2));
+}
+
+TEST_F(SegmentIteratorCandidatePushdownTest, delete_predicate_keeps_page_zone_map) {
+    int zone_map_reads = 0;
+    add_shrinking_predicate({2, 7});
+    prepare_indexed_page_filter(5, &zone_map_reads);
+    auto deleted = std::make_shared<roaring::Roaring>();
+    deleted->add(7);
+    _iter->_opts.del_predicates_for_zone_map[0].push_back(
+            std::make_shared<ShrinkingPredicate>(0, std::move(deleted)));
+
+    ASSERT_TRUE(_iter->_get_row_ranges_by_column_conditions().ok());
+
+    EXPECT_EQ(zone_map_reads, 1);
+    EXPECT_EQ(_iter->_row_bitmap.cardinality(), 1);
+    EXPECT_TRUE(_iter->_row_bitmap.contains(2));
 }
 
 TEST_F(SegmentIteratorCandidatePushdownTest, disabled_ratio_keeps_empty_index_short_circuit) {

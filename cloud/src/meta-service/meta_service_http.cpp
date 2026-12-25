@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "common/http_helper.h"
+#include "common/http_token_manager.h"
 #include "common/logging.h"
 #include "meta-service/meta_service_helper.h"
 #include "meta-store/txn_kv.h"
@@ -166,7 +167,7 @@ void MetaServiceImpl::http(::google::protobuf::RpcController* controller,
 
     // Auth
     auto token = http_query(cntl->http_request().uri(), "token");
-    if (token != config::http_token) {
+    if (!HttpTokenManager::instance().verify(token)) {
         std::string body = token.empty() ? "incorrect token, token=(not given)" : "incorrect token";
         cntl->http_response().set_status_code(403);
         cntl->response_attachment().append(body);
