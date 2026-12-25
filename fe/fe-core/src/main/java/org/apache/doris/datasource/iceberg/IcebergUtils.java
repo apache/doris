@@ -418,6 +418,11 @@ public class IcebergUtils {
                     SlotRef slotRef = convertDorisExprToSlotRef(eq.getChild(0), schema);
                     LiteralExpr literalExpr = null;
                     if (slotRef == null && eq.getChild(0).isLiteral()) {
+                        // Swapping operands without reversing the inequality discards matching files.
+                        if (opCode != TExprOpcode.EQ && opCode != TExprOpcode.NE
+                                && opCode != TExprOpcode.EQ_FOR_NULL) {
+                            return null;
+                        }
                         literalExpr = (LiteralExpr) eq.getChild(0);
                         slotRef = convertDorisExprToSlotRef(eq.getChild(1), schema);
                     } else if (eq.getChild(1).isLiteral()) {
@@ -432,13 +437,15 @@ public class IcebergUtils {
                         return null;
                     }
                     colName = nestedField.name();
-                    Object value = extractDorisLiteral(nestedField.type(), literalExpr);
+                    Object value = pruningLiteral(nestedField, literalExpr);
                     if (value == null) {
                         if (opCode == TExprOpcode.EQ_FOR_NULL && literalExpr instanceof NullLiteral) {
                             expression = Expressions.isNull(colName);
                         } else {
                             return null;
                         }
+                    } else if (isFloatingField(nestedField)) {
+                        expression = floatingComparison(colName, opCode, (Number) value);
                     } else {
                         switch (opCode) {
                             case EQ:
@@ -487,11 +494,17 @@ public class IcebergUtils {
                     return null;
                 }
                 LiteralExpr literalExpr = (LiteralExpr) inExpr.getChild(i);
-                Object value = extractDorisLiteral(nestedField.type(), literalExpr);
+                Object value = pruningLiteral(nestedField, literalExpr);
                 if (value == null) {
                     return null;
                 }
-                valueList.add(value);
+                if (isFloatingField(nestedField) && ((Number) value).doubleValue() == 0.0d) {
+                    // IN uses Iceberg's total order, while both signs match a Doris zero.
+                    valueList.add(-0.0d);
+                    valueList.add(0.0d);
+                } else {
+                    valueList.add(value);
+                }
             }
             if (inExpr.isNotIn()) {
                 // not in
@@ -500,9 +513,59 @@ public class IcebergUtils {
                 // in
                 expression = Expressions.in(colName, valueList);
             }
+            if (isFloatingField(nestedField)) {
+                expression = withNanSemantics(colName, expression, inExpr.isNotIn());
+            }
         }
 
         return checkConversion(expression, schema, requireExact);
+    }
+
+    private static boolean isFloatingField(Types.NestedField field) {
+        return field.type().typeId() == TypeID.FLOAT || field.type().typeId() == TypeID.DOUBLE;
+    }
+
+    private static Object pruningLiteral(Types.NestedField field, LiteralExpr literal) {
+        // Multiple exact decimals can round to one floating literal. A decimal bound is unsafe.
+        if (field.type().typeId() == TypeID.DECIMAL && literal instanceof FloatLiteral) {
+            return null;
+        }
+        Object value = extractDorisLiteral(field.type(), literal);
+        // Iceberg rejects a NaN literal. Keep the complete predicate for row evaluation.
+        if (isFloatingField(field) && (!(value instanceof Number)
+                || Double.isNaN(((Number) value).doubleValue()))) {
+            return null;
+        }
+        return value;
+    }
+
+    private static Expression withNanSemantics(String name, Expression predicate, boolean matchesNan) {
+        // Bounds omit NaNs. Keep the complementary guard too, since Iceberg can rewrite NOT.
+        return matchesNan ? Expressions.or(predicate, Expressions.isNaN(name))
+                : Expressions.and(predicate, Expressions.notNaN(name));
+    }
+
+    private static Expression floatingComparison(String name, TExprOpcode op, Number value) {
+        // Iceberg orders -0.0 before +0.0. Pick the inclusive or exclusive endpoint accordingly.
+        boolean zero = value.doubleValue() == 0.0d;
+        switch (op) {
+            case EQ:
+            case EQ_FOR_NULL:
+            case NE:
+                Expression equality = zero ? Expressions.in(name, -0.0d, 0.0d) : Expressions.equal(name, value);
+                return withNanSemantics(name, op == TExprOpcode.NE ? Expressions.not(equality) : equality,
+                        op == TExprOpcode.NE);
+            case GT:
+                return withNanSemantics(name, Expressions.greaterThan(name, zero ? 0.0d : value), true);
+            case GE:
+                return withNanSemantics(name, Expressions.greaterThanOrEqual(name, zero ? -0.0d : value), true);
+            case LT:
+                return withNanSemantics(name, Expressions.lessThan(name, zero ? -0.0d : value), false);
+            case LE:
+                return withNanSemantics(name, Expressions.lessThanOrEqual(name, zero ? 0.0d : value), false);
+            default:
+                return null;
+        }
     }
 
     private static Types.NestedField getPushdownField(Schema schema, String colName) {
@@ -712,8 +775,12 @@ public class IcebergUtils {
     private static SlotRef convertDorisExprToSlotRef(Expr expr, Schema schema) {
         SlotRef slotRef = ExternalUtil.getSlotForPredicatePushdown(expr);
         if (slotRef != null && expr instanceof CastExpr) {
+            // File bounds describe source values. A type-changing cast can round, truncate or reorder them.
+            if (!expr.getType().equals(slotRef.getType())) {
+                return null;
+            }
             Types.NestedField field = getPushdownField(schema, slotRef.getColumnName());
-            // Rounding a nanos column changes which rows match; stripping that cast can prune matches.
+            // An older slot descriptor can already carry a reduced timestamp precision.
             if (field != null && field.type().typeId() == TypeID.TIMESTAMP_NANO
                     && !expr.getType().equals(Type.TIMESTAMP_NS)) {
                 return null;

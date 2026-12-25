@@ -760,11 +760,24 @@ public class IcebergScanNode extends FileQueryScanNode {
         // partition spec, so preserving the complete query schema is required for partition
         // evolution.
         ExternalUtil.initSchemaInfoForAllColumn(params, -1L, scanColumns,
-                nameMapping.orElse(Collections.emptyMap()), nameMapping.isPresent(),
+                nameMapping.orElseGet(() -> originalFieldNames(schemaFields)), nameMapping.isPresent(),
                 IcebergUtils.getSerializedInitialDefaults(
                         schemaFields, getEnableMappingTimestampTz()),
                 IcebergUtils.getBinaryLikeFieldIds(schemaFields),
                 IcebergUtils.getRequiredFieldIds(schemaFields));
+    }
+
+    private static Map<Integer, List<String>> originalFieldNames(List<NestedField> fields) {
+        // StructField lowercases nested names. Keep their original spelling for ID-less ORC
+        // without enabling an explicit mapping on positional Parquet files.
+        Map<Integer, List<String>> names = new HashMap<>();
+        for (NestedField root : fields) {
+            if (root.type().isNestedType()) {
+                TypeUtil.indexById(Types.StructType.of(root.type().asNestedType().fields()))
+                        .forEach((id, field) -> names.put(id, Collections.singletonList(field.name())));
+            }
+        }
+        return names;
     }
 
     @VisibleForTesting
@@ -869,7 +882,7 @@ public class IcebergScanNode extends FileQueryScanNode {
                     field, getEnableMappingVarbinary(), getEnableMappingTimestampTz()));
         }
         TSchema schema = ExternalUtil.createSchemaInfoForAllColumn(
-                -1L, selectedColumns, plannedNameMapping.orElse(Collections.emptyMap()),
+                -1L, selectedColumns, plannedNameMapping.orElseGet(() -> originalFieldNames(selectedFields)),
                 plannedNameMapping.isPresent(),
                 IcebergUtils.getSerializedInitialDefaults(
                         selectedFields, getEnableMappingTimestampTz()),

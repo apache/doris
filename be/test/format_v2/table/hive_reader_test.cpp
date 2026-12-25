@@ -283,6 +283,46 @@ TEST_F(HiveV2ReaderTest, CsvDoesNotConsumeColumnIdxsAsPositionalSchemaMapping) {
     EXPECT_EQ(context.next_file_column_idx, 0);
 }
 
+TEST_F(HiveV2ReaderTest, Hive1PlaceholderCannotStealAnotherPosition) {
+    auto type = std::make_shared<DataTypeInt32>();
+    for (bool by_name : {false, true}) {
+        query_options.hive_orc_use_column_names = by_name;
+        state.set_query_options(query_options);
+        for (bool both : {false, true}) {
+            TFileScanRangeParams params;
+            params.__set_format_type(TFileFormatType::FORMAT_ORC);
+            std::vector<ColumnDefinition> projected;
+            if (both) {
+                params.__set_column_idxs({0, 1});
+                projected.push_back(table_column("x", type));
+            } else {
+                params.__set_column_idxs({1});
+            }
+            projected.push_back(table_column("_col0", type));
+            HiveReader reader;
+            TFileScanSlotInfo slot;
+            slot.__set_is_file_slot(true);
+            ProjectedColumnBuildContext context {.scan_params = &params, .runtime_state = &state};
+            for (auto& column : projected) {
+                ASSERT_TRUE(reader.annotate_projected_column(slot, &context, &column).ok());
+            }
+            ASSERT_TRUE(
+                    init_hive_reader(FileFormat::ORC, &params, &state, &profile, &reader, projected)
+                            .ok());
+            std::vector<ColumnDefinition> files {file_column("_col0", type, 0),
+                                                 file_column("_col1", type, 1)};
+            ASSERT_TRUE(reader.TEST_annotate_file_schema(&files).ok());
+            TableColumnMapper mapper({.mode = reader.mapping_mode()});
+            ASSERT_TRUE(mapper.create_mapping(projected, {}, files).ok());
+            ASSERT_EQ(mapper.mappings().size(), projected.size());
+            EXPECT_EQ(mapper.mappings().back().file_local_id, 1);
+            if (both) {
+                EXPECT_EQ(mapper.mappings().front().file_local_id, 0);
+            }
+        }
+    }
+}
+
 TEST_F(HiveV2ReaderTest, OrcHive1ColumnNamesUsePositionAliasesWhenNameMappingEnabled) {
     query_options.hive_orc_use_column_names = true;
     state.set_query_options(query_options);

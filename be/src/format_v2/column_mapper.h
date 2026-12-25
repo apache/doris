@@ -171,10 +171,11 @@ struct TableColumnMapperOptions {
 };
 
 Status clone_table_expr_tree(const VExprSPtr& expr, VExprSPtr* cloned_expr);
+Status parse_partition_value(const DataTypePtr& type, const std::string& value, bool is_null,
+                             Field* field);
 const Field* find_partition_value(const ColumnDefinition& table_column,
                                   const std::map<std::string, Field>& partition_values);
-// Apply the same case-insensitive logical name, string identifier, and bidirectional alias rules
-// used by TableColumnMapper's BY_NAME mode.
+// Use the same physical name and alias rules as TableColumnMapper's BY_NAME mode.
 const ColumnDefinition* find_column_by_name(const ColumnDefinition& table_column,
                                             const std::vector<ColumnDefinition>& file_schema);
 // Apply BY_FIELD_ID matching and, when requested, retain a unique ID-less complex wrapper that

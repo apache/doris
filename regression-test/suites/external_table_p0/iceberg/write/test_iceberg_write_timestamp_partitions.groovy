@@ -90,6 +90,45 @@ suite("test_iceberg_write_timestamp_partitions", "p0,external,iceberg,external_d
                 sql "DROP TABLE ${table}"
             }
         }
+
+        // An hour transform and an identity partition must agree on instant comparisons.
+        // The local clock repeats 01:30 while two rows differ by only one microsecond.
+        String clock = "demo.${dbName}.clock_evolution"
+        spark_iceberg_multi """
+            drop table if exists ${clock};
+            create table ${clock} (rid int, event_time timestamp_ltz) using iceberg
+                partitioned by (hours(event_time))
+                tblproperties ('format-version'='2', 'write.format.default'='parquet');
+            insert into ${clock} values
+                (1, timestamp '2021-11-07 01:30:00.123456-04:00'),
+                (2, timestamp '2021-11-07 01:30:00.123455-05:00'),
+                (3, timestamp '1969-12-31 23:59:59.999999+00:00'), (4, null);
+            alter table ${clock} replace partition field hours(event_time) with event_time;
+            alter table ${clock} set tblproperties ('write.format.default'='orc');
+            insert into ${clock} values
+                (5, timestamp '2021-11-07 01:30:00.123456-05:00'),
+                (6, timestamp '2021-11-07 01:30:00.123457-05:00'), (7, null);
+        """
+        sql "refresh catalog ${catalogName}"
+        def instants = spark_iceberg("select rid, unix_micros(event_time) from ${clock} order by rid")
+        String boundary = "cast('2021-11-07 06:30:00.123456+00:00' as timestamptz(6))"
+        long micros = 1636266600123456L
+        ["UTC", "America/New_York", "Asia/Shanghai"].each { zone ->
+            sql "set time_zone = '${zone}'"
+            def expect = { String predicate, Closure keep ->
+                def ids = instants.findAll { keep(it[1]) }.collect { [it[0]] }
+                assertSparkDorisResultEquals(ids,
+                        sql("select rid from clock_evolution where ${predicate} order by rid"))
+            }
+            expect("event_time = ${boundary}") { it == micros }
+            expect("event_time < ${boundary}") { it != null && it < micros }
+            expect("not (event_time <= ${boundary})") { it != null && it > micros }
+            expect("event_time is null") { it == null }
+            assertSparkDorisResultEquals(instants.findAll { it[1] != null }.sort { it[1] }.take(3)
+                    .collect { [it[0]] }, sql("""
+                select rid from clock_evolution where event_time is not null order by event_time limit 3
+            """))
+        }
     } finally {
         sql "SET time_zone = '${previousZone}'"
         sql "SWITCH internal"

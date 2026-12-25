@@ -18,9 +18,11 @@
 package org.apache.doris.datasource.iceberg;
 
 import org.apache.doris.analysis.BinaryPredicate;
+import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.DecimalLiteral;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FloatLiteral;
+import org.apache.doris.analysis.InPredicate;
 import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.SlotRef;
 
@@ -38,7 +40,6 @@ import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -104,14 +105,13 @@ public class IcebergPredicateConverterCoverageTest {
     }
 
     @Test
-    @Disabled("Known issue: stripping a DECIMAL-to-DOUBLE cast can prune matching rows and files.")
     public void decimalToDoubleComparisonMustNotPruneMatchingRows() throws Exception {
         Types.DecimalType type = Types.DecimalType.of(38, 0);
         Schema schema = schema(type);
         BigDecimal row = new BigDecimal("9007199254740993");
         double literal = 9007199254740992d;
         Assertions.assertTrue(row.doubleValue() == literal);
-        // The engine removes the column's DOUBLE cast; pruning must preserve its many-to-one equality.
+        // Even a comparison arriving without the cast must retain both decimal values.
         Expr comparison = new BinaryPredicate(BinaryPredicate.Operator.EQ,
                 new SlotRef(null, "value"), new FloatLiteral(literal));
         Expression converted = IcebergUtils.convertToIcebergExpr(comparison, schema);
@@ -129,6 +129,85 @@ public class IcebergPredicateConverterCoverageTest {
                             .eval(new SingleValueRow(row)), "a matching row must survive pruning"),
                     () -> Assertions.assertTrue(new InclusiveMetricsEvaluator(schema, predicate).eval(file),
                             "a file containing a matching row must survive pruning"));
+        }
+    }
+
+    @Test
+    public void pruningPreservesCastAndOperandSemantics() throws Exception {
+        Schema schema = schema(Types.IntegerType.get());
+        SlotRef slot = new SlotRef(null, "value");
+        slot.setType(org.apache.doris.catalog.Type.INT);
+        CastExpr narrowed = new CastExpr(org.apache.doris.catalog.Type.TINYINT, slot, null);
+        IntLiteral literal = new IntLiteral(7);
+        Assertions.assertNull(IcebergUtils.convertToIcebergExpr(
+                new BinaryPredicate(BinaryPredicate.Operator.EQ, narrowed, literal), schema));
+        Assertions.assertNull(IcebergUtils.convertToIcebergExpr(
+                new InPredicate(narrowed, Collections.singletonList(literal), false), schema));
+        for (BinaryPredicate.Operator operator : OPERATORS) {
+            Expression converted = IcebergUtils.convertToIcebergExpr(
+                    new BinaryPredicate(operator, literal, slot), schema);
+            if (converted != null) {
+                Evaluator evaluator = new Evaluator(schema.asStruct(), converted);
+                for (int value : Arrays.asList(6, 7, 8)) {
+                    Assertions.assertEquals(matches(operator, Integer.compare(7, value)),
+                            evaluator.eval(new SingleValueRow(value)));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void floatingPredicatesRetainBothZerosAndNanRows() throws Exception {
+        Schema schema = schema(Types.DoubleType.get());
+        SlotRef slot = new SlotRef(null, "value");
+        FloatLiteral zero = new FloatLiteral(0.0, org.apache.doris.catalog.Type.DOUBLE);
+        for (BinaryPredicate.Operator operator : OPERATORS) {
+            Evaluator evaluator = evaluator(schema, operator, zero);
+            for (double row : new double[] {-1.0, -0.0, 0.0, 1.0, Double.NaN}) {
+                Assertions.assertEquals(matches(operator, row == 0.0 ? 0 : Double.compare(row, 0.0)),
+                        evaluator.eval(new SingleValueRow(row)), operator + " " + row);
+            }
+        }
+        for (boolean negated : new boolean[] {false, true}) {
+            InPredicate predicate = new InPredicate(slot, Collections.singletonList(zero), negated);
+            Expression converted = IcebergUtils.convertToIcebergExpr(predicate, schema);
+            Assertions.assertNotNull(converted);
+            Evaluator evaluator = new Evaluator(schema.asStruct(), converted);
+            Assertions.assertEquals(!negated, evaluator.eval(new SingleValueRow(-0.0)));
+            Assertions.assertEquals(negated, evaluator.eval(new SingleValueRow(Double.NaN)));
+        }
+    }
+
+    @Test
+    public void floatingFileBoundsCannotExcludeNanOrNegativeZero() throws Exception {
+        for (Type type : Arrays.asList(Types.FloatType.get(), Types.DoubleType.get())) {
+            Schema schema = schema(type);
+            SlotRef slot = new SlotRef(null, "value");
+            boolean single = type.typeId() == Type.TypeID.FLOAT;
+            org.apache.doris.catalog.Type literalType = single
+                    ? org.apache.doris.catalog.Type.FLOAT : org.apache.doris.catalog.Type.DOUBLE;
+            FloatLiteral zero = new FloatLiteral(0.0, literalType);
+            FloatLiteral nan = new FloatLiteral(Double.NaN, literalType);
+            Assertions.assertNull(IcebergUtils.convertToIcebergExpr(
+                    new BinaryPredicate(BinaryPredicate.Operator.EQ, slot, nan), schema));
+            Assertions.assertNull(IcebergUtils.convertToIcebergExpr(
+                    new InPredicate(slot, Arrays.asList(zero, nan), false), schema));
+
+            // The file holds -0 and NaN. Only the former contributes to either bound.
+            Object negativeZero = single ? (Object) (-0.0f) : -0.0d;
+            Map<Integer, ByteBuffer> bounds = Collections.singletonMap(1, Conversions.toByteBuffer(type, negativeZero));
+            Metrics metrics = new Metrics(2L, null, Collections.singletonMap(1, 2L),
+                    Collections.singletonMap(1, 0L), Collections.singletonMap(1, 1L), bounds, bounds);
+            DataFile file = DataFiles.builder(PartitionSpec.unpartitioned())
+                    .withPath("data/floats.parquet").withFormat(FileFormat.PARQUET)
+                    .withFileSizeInBytes(1024L).withMetrics(metrics).build();
+            for (BinaryPredicate.Operator operator : Arrays.asList(BinaryPredicate.Operator.EQ,
+                    BinaryPredicate.Operator.GE, BinaryPredicate.Operator.GT, BinaryPredicate.Operator.NE)) {
+                Expression filter = IcebergUtils.convertToIcebergExpr(
+                        new BinaryPredicate(operator, slot, zero), schema);
+                Assertions.assertNotNull(filter);
+                Assertions.assertTrue(new InclusiveMetricsEvaluator(schema, filter).eval(file), filter.toString());
+            }
         }
     }
 

@@ -39,6 +39,7 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/primitive_type.h"
+#include "core/data_type_serde/data_type_serde.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/short_circuit_evaluation_expr.h"
 #include "exprs/vcase_expr.h"
@@ -97,10 +98,11 @@ std::string mapping_mode_to_string(TableColumnMappingMode mode) {
 }
 
 bool column_has_name(const ColumnDefinition& column, const std::string& name) {
-    if (to_lower(column.name) == to_lower(name)) {
+    if (!column.has_name_mapping && to_lower(column.name) == to_lower(name)) {
         return true;
     }
-    if (column.has_identifier_name() && to_lower(column.get_identifier_name()) == to_lower(name)) {
+    if (!column.has_name_mapping && column.has_identifier_name() &&
+        to_lower(column.get_identifier_name()) == to_lower(name)) {
         return true;
     }
     return std::ranges::any_of(column.name_mapping, [&](const std::string& alias) {
@@ -109,16 +111,16 @@ bool column_has_name(const ColumnDefinition& column, const std::string& name) {
 }
 
 bool column_names_match(const ColumnDefinition& lhs, const ColumnDefinition& rhs) {
-    if (!lhs.has_name_mapping) {
-        if (column_has_name(rhs, lhs.name)) {
-            return true;
-        }
-        if (lhs.has_identifier_name() && column_has_name(rhs, lhs.get_identifier_name())) {
-            return true;
-        }
+    if (lhs.has_name_mapping) {
+        // Iceberg maps exact physical names. An empty mapping deliberately matches no field.
+        const auto& physical_name =
+                rhs.has_identifier_name() ? rhs.get_identifier_name() : rhs.name;
+        return std::ranges::find(lhs.name_mapping, physical_name) != lhs.name_mapping.end();
     }
-    // Explicit Iceberg name mapping is authoritative: an empty alias list represents a field that
-    // did not exist in the imported file, so only transported aliases may match.
+    if (column_has_name(rhs, lhs.name) ||
+        (lhs.has_identifier_name() && column_has_name(rhs, lhs.get_identifier_name()))) {
+        return true;
+    }
     return std::ranges::any_of(lhs.name_mapping, [&](const std::string& alias) {
         return column_has_name(rhs, alias);
     });
@@ -342,6 +344,25 @@ const ColumnDefinition* find_column_by_field_id(const ColumnDefinition& table_co
     return wrapper;
 }
 
+Status parse_partition_value(const DataTypePtr& type, const std::string& value, bool is_null,
+                             Field* field) {
+    DORIS_CHECK(field != nullptr);
+    if (is_null) {
+        *field = Field::create_field<TYPE_NULL>(Null());
+        return Status::OK();
+    }
+    const auto data_type = remove_nullable(type);
+    auto column = data_type->create_column();
+    auto serde = data_type->get_serde();
+    DataTypeSerDe::FormatOptions options;
+    options.converted_from_string = true;
+    StringRef ref(value.data(), value.size());
+    RETURN_IF_ERROR(serde->from_string(ref, *column, options));
+    DORIS_CHECK(column->size() == 1);
+    *field = (*column)[0];
+    return Status::OK();
+}
+
 const Field* find_partition_value(const ColumnDefinition& table_column,
                                   const std::map<std::string, Field>& partition_values) {
     const auto find_by_name = [&](const std::string& name) -> const Field* {
@@ -356,6 +377,9 @@ const Field* find_partition_value(const ColumnDefinition& table_column,
             value != nullptr) {
             return value;
         }
+    }
+    if (!table_column.accepts_partition_aliases()) {
+        return nullptr;
     }
     for (const auto& alias : table_column.name_mapping) {
         if (const auto* value = find_by_name(alias); value != nullptr) {
