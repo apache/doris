@@ -300,18 +300,9 @@ final class PaimonRustReaderCapabilities {
             case "merge_map":
                 return type instanceof MapType;
             case "merge_map_with_keytime":
-                if (!(type instanceof MapType)) {
-                    return false;
-                }
-                DataType value = ((MapType) type).getValueType();
-                if (!(value instanceof RowType) || ((RowType) value).getFieldCount() < 2) {
-                    return false;
-                }
-                RowType row = (RowType) value;
-                String ts = options.get(prefix + ".ts-field");
-                int index = ts == null ? row.getFieldCount() - 1 : row.getFieldNames().indexOf(ts);
-                return index >= 0 && (row.getTypeAt(index).getTypeRoot() == DataTypeRoot.VARCHAR
-                        || row.getTypeAt(index).getTypeRoot() == DataTypeRoot.CHAR);
+                // Java compares timestamps as UTF-16 strings. Rust compares UTF-8 bytes, which
+                // can reverse the winner for supplementary characters even with a named ts-field.
+                return false;
             case "nested_update":
                 // Keyed reductions enumerate different hash maps in Java and Rust. Array order
                 // is observable through subscripts, including when one nested key is null.
@@ -320,13 +311,13 @@ final class PaimonRustReaderCapabilities {
             case "nested_partial_update":
                 // The Java factory requires a nested key for this variant.
                 return false;
-            case "rbm64":
-                // Rust 0.6 serializes the same union differently. SQL exposes the bytes to hashing.
-                return false;
             case "rbm32":
+            case "rbm64":
             case "hll_sketch":
             case "theta_sketch":
-                return root == DataTypeRoot.VARBINARY;
+                // SQL exposes union bytes. Rust 0.6 differs on bitmap encoding and mixed HLL
+                // precision, and rejects compressed Theta sketches accepted by Java.
+                return false;
             case "min":
             case "max":
                 return integerWidth(root) != 0 || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE

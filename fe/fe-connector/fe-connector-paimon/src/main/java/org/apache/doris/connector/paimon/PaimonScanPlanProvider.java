@@ -1750,7 +1750,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         return new PaimonPredicateConverter(type,
                 timestamp && requiresTimestampPrecisionRepair(session, table, handle),
                 bounded && hasSchemaHistory(session, table, handle, "string",
-                        (oldType, newType) -> anyTypeChange(oldType, newType, PaimonScanPlanProvider::narrowsString)));
+                        (oldType, newType) -> anyTypeChange(oldType, newType,
+                                PaimonScanPlanProvider::needsStringCast)));
     }
 
     private boolean hasTimestampPolicy(Table table, PaimonTableHandle handle) {
@@ -1846,16 +1847,22 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     static boolean needsSdkCast(DataType historicalType, DataType currentType) {
         // Native string reads retain historical bytes and generic timestamp casts can round
         // across families. Reconcile only affected files and projected or predicate fields.
-        return anyTypeChange(historicalType, currentType, (from, to) -> narrowsString(from, to)
+        return anyTypeChange(historicalType, currentType, (from, to) -> needsStringCast(from, to)
                 || (from.getTypeRoot() != to.getTypeRoot() && narrowsTimestamp(from, to, 0)));
     }
 
-    private static boolean narrowsString(DataType from, DataType to) {
-        return PaimonPredicateConverter.isBoundedString(to)
-                && (from instanceof org.apache.paimon.types.VarCharType
-                        || from instanceof org.apache.paimon.types.CharType)
-                && org.apache.paimon.types.DataTypeChecks.getLength(from)
-                        > org.apache.paimon.types.DataTypeChecks.getLength(to);
+    private static boolean needsStringCast(DataType from, DataType to) {
+        if (!PaimonPredicateConverter.isBoundedString(to)
+                || (from.getTypeRoot() != DataTypeRoot.VARCHAR && from.getTypeRoot() != DataTypeRoot.CHAR)) {
+            return false;
+        }
+        // CHAR also pads short values, including an equal-width VARCHAR converted to CHAR.
+        // Raw reads and file statistics still see the unpadded historical bytes.
+        if (to.getTypeRoot() == DataTypeRoot.CHAR) {
+            return !from.equalsIgnoreNullable(to);
+        }
+        return org.apache.paimon.types.DataTypeChecks.getLength(from)
+                > org.apache.paimon.types.DataTypeChecks.getLength(to);
     }
 
     private static boolean narrowsTimestamp(DataType historicalType, DataType currentType,

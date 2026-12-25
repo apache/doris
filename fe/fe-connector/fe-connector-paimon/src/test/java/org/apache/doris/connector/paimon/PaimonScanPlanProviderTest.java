@@ -110,6 +110,8 @@ import org.apache.thrift.protocol.TBinaryProtocol;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -617,16 +619,22 @@ public class PaimonScanPlanProviderTest {
                 DataTypes.MAP(DataTypes.INT(), after)));
         Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.MAP(DataTypes.CHAR(6), before),
                 DataTypes.MAP(DataTypes.VARCHAR(3), before)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.CHAR(3), DataTypes.CHAR(10)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.VARCHAR(3), DataTypes.CHAR(3)));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.CHAR(3).notNull(), DataTypes.CHAR(3)));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.CHAR(3), DataTypes.VARCHAR(10)));
         Assertions.assertFalse(PaimonScanPlanProvider.hasTimestampPrecisionNarrowing(before, after));
     }
 
-    @Test
-    public void historicalStringProjectionAndFilterUseSdkCast(@TempDir Path warehouse) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void historicalStringProjectionAndFilterUseSdkCast(boolean pad, @TempDir Path warehouse) throws Exception {
+        DataType target = pad ? DataTypes.CHAR(10) : DataTypes.VARCHAR(3);
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
             catalog.createDatabase("db", false);
             for (String format : Arrays.asList("parquet", "orc")) {
-                Identifier id = Identifier.create("db", "narrow_" + format);
+                Identifier id = Identifier.create("db", "cast_" + format);
                 catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
                         .column("v", DataTypes.VARCHAR(10)).column("pt", DataTypes.INT()).partitionKeys("pt")
                         .option("file.format", format).option("write-only", "true").build(), false);
@@ -636,7 +644,7 @@ public class PaimonScanPlanProviderTest {
                     commit.commit(write.prepareCommit());
                 }
                 catalog.alterTable(id, Collections.singletonList(
-                        SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true)), false);
+                        SchemaChange.updateColumnType("v", target, true)), false);
                 Table table = catalog.getTable(id);
                 PaimonTableHandle handle = new PaimonTableHandle(
                         "db", id.getObjectName(), Collections.emptyList(), Collections.emptyList());
@@ -649,7 +657,8 @@ public class PaimonScanPlanProviderTest {
                 List<ConnectorColumnHandle> ids = Collections.singletonList(new PaimonColumnHandle("id", 0));
                 List<ConnectorColumnHandle> values = Collections.singletonList(new PaimonColumnHandle("v", 1));
                 ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
-                        new ConnectorColumnRef("v", ConnectorType.of("STRING")), ConnectorLiteral.ofString("abc"));
+                        new ConnectorColumnRef("v", ConnectorType.of("STRING")),
+                        ConnectorLiteral.ofString(pad ? "abcdef    " : "abc"));
                 List<ConnectorScanRange> raw = provider.planScan(session,
                         ConnectorScanRequest.builder(handle, ids).build());
                 Assertions.assertEquals(1, raw.size());
@@ -670,7 +679,7 @@ public class PaimonScanPlanProviderTest {
                 // A second partition written after ALTER must not inherit the first split's fallback.
                 BatchWriteBuilder current = table.newBatchWriteBuilder();
                 try (BatchTableWrite write = current.newWrite(); BatchTableCommit commit = current.newCommit()) {
-                    write.write(GenericRow.of(2, org.apache.paimon.data.BinaryString.fromString("abc"), 2));
+                    write.write(GenericRow.of(2, BinaryString.fromString(pad ? "abc       " : "abc"), 2));
                     commit.commit(write.prepareCommit());
                 }
                 for (boolean rust : new boolean[] {false, true}) {

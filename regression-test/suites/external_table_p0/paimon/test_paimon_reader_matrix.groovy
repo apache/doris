@@ -91,21 +91,22 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
         """
         // Paimon 2.1 bitmap and sketch encodings for {1,2}, {2,3} and their union.
         // Preserve exact bytes because SQL equality and hash functions operate on VARBINARY.
+        // Exercise a four-value run, mixed HLL precision and a compressed v4 Theta input.
         def unions = [
                 rbm32: [
                     "3a30000001000000000001001000000001000200",
-                    "3a30000001000000000001001000000002000300",
-                    "3a300000010000000000020010000000010002000300"],
+                    "3a30000001000000000001001000000003000400",
+                    "3b3000000100000300010001000300"],
                 rbm64: [
                     "01010000000000000004000000000000000000000000000000000001000000fe010000000102020000000100020001000000000000000000000000000000",
                     "01010000000000000004000000000000000000000000000000000001000000fe010000000102020000000200030001000000000000000000000000000000",
                     "01010000000000000004000000000000000000000000000000000001000000fe0100000001020300000001000200030001000000000000000000000000000000"],
                 hll_sketch: [
-                    "0201070c030802002bf2fb06862ff90d",
-                    "0201070c03080200862ff90d75816607",
-                    "0201070c03080300862ff90d758166072bf2fb06"],
+                    "0201070c030801002bf2fb06",
+                    "0201070a03080100862ff90d",
+                    "0201070a03080200862ff90d2bf2fb06"],
                 theta_sketch: [
-                    "02030300001acc93020000000000803f15f97dcbbd86a105c397fc1281709d1e",
+                    "0104033d011acc93022d0c35ee5befc8ae3efa70d1dfa7ab80",
                     "02030300001acc93020000000000803fc397fc1281709d1eba40b3c1da06695d",
                     "02030300001acc93030000000000803f15f97dcbbd86a105c397fc1281709d1eba40b3c1da06695d"]
         ]
@@ -133,7 +134,8 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
         aggregate("collect", "ARRAY<INT>", ", 'fields.v.distinct'='true'", "array(1,2)", "array(2,3)")
         aggregate("merge_map", "MAP<INT,INT>", "", "map(1,11,2,22)", "map(1,33,3,44)")
         aggregate("merge_map_with_keytime", "MAP<INT,STRUCT<ts:STRING,x:INT>>", ", 'fields.v.ts-field'='ts'",
-                "map(1,struct('2025',1))", "map(1,struct('2024',2))")
+                "map(1,struct('2025',1),2,struct(decode(unhex('ee8080'),'UTF-8'),3))",
+                "map(1,struct('2024',2),2,struct(decode(unhex('f0908080'),'UTF-8'),4))")
         ["nested_update", "nested_partial_update"].each { fn ->
             aggregate(fn, "ARRAY<STRUCT<k:INT,x:INT,y:INT>>", ", 'fields.v.nested-key'='k'",
                     "array(struct(1,10,20))", "array(struct(1,cast(null as int),30))")
@@ -174,13 +176,14 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             }
             unions.each { fn, bytes ->
                 check("select lower(hex(cast(v as string))) from binary_${fn}", [[bytes[2]]],
-                        ["jni"], fn == "rbm64" ? ["jni"] : ["rust"])
+                        ["jni"], ["jni"])
             }
             check("select v from agg_listagg", [["aaa::bbb"]], ["jni"], ["rust"])
             check("select size(v),array_sum(v) from agg_collect", [[3,6]], ["jni"], ["rust"])
             check("select v[1],v[2],v[3] from agg_merge_map", [[33,22,44]], ["jni"], ["rust"])
-            check("select struct_element(v[1],'ts'),struct_element(v[1],'x') from agg_merge_map_with_keytime",
-                    [["2025",1]], ["jni"], ["rust"])
+            // Key 2 distinguishes Java's UTF-16 timestamp ordering from Rust's UTF-8 ordering.
+            check("""select struct_element(v[1],'ts'),struct_element(v[1],'x'),struct_element(v[2],'x')
+                    from agg_merge_map_with_keytime""", [["2025",1,3]], ["jni"], ["jni"])
             ["nested_update", "nested_partial_update"].each { fn ->
                 check("""select size(v),struct_element(v[1],'k'),struct_element(v[1],'x'),
                         struct_element(v[1],'y') from agg_${fn}""",

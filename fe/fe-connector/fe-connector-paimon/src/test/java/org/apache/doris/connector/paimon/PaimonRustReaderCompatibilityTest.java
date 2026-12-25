@@ -190,6 +190,8 @@ public class PaimonRustReaderCompatibilityTest {
                 false, row -> row.getString(1).toString(), "abc");
         assertPersistedEvolution(DataTypes.CHAR(3), DataTypes.CHAR(10), BinaryString.fromString("x"),
                 false, row -> row.getString(1).toString(), "x         ");
+        assertPersistedEvolution(DataTypes.VARCHAR(3), DataTypes.CHAR(3), BinaryString.fromString("x"),
+                false, row -> row.getString(1).toString(), "x  ");
         assertPersistedEvolution(DataTypes.VARCHAR(3), DataTypes.VARCHAR(10), BinaryString.fromString("abc"),
                 true, row -> row.getString(1).toString(), "abc");
     }
@@ -721,12 +723,17 @@ public class PaimonRustReaderCompatibilityTest {
         Map<String, String> options = new HashMap<>(aggregate("merge_map_with_keytime"));
         options.put("fields.v.ts-field", "ts");
         FileStoreTable table = table(DataTypes.MAP(DataTypes.INT(), value), options);
-        commit(table, GenericRow.of(1, new GenericMap(Map.of(1, GenericRow.of(BinaryString.fromString("2025"), 1)))));
-        commit(table, GenericRow.of(1, new GenericMap(Map.of(1, GenericRow.of(BinaryString.fromString("2024"), 2)))));
-        assertRead(table, true, row -> {
+        // U+E000 sorts after U+10000 in Java's UTF-16 order, before it in UTF-8 order.
+        String first = Character.toString(0xE000);
+        String second = Character.toString(0x10000);
+        commit(table, GenericRow.of(1, new GenericMap(Map.of(1,
+                GenericRow.of(BinaryString.fromString(first), 1)))));
+        commit(table, GenericRow.of(1, new GenericMap(Map.of(1,
+                GenericRow.of(BinaryString.fromString(second), 2)))));
+        assertRead(table, false, row -> {
             InternalRow winner = row.getMap(1).valueArray().getRow(0, 2);
             return winner.getString(0) + ":" + winner.getInt(1);
-        }, Collections.singletonList("2025:1"));
+        }, Collections.singletonList(first + ":1"));
     }
 
     @Test
@@ -742,25 +749,26 @@ public class PaimonRustReaderCompatibilityTest {
 
     @Test
     public void persistedBinaryAggregateUnions() throws Exception {
+        // Four consecutive values make Java switch from an array to a run container.
         assertBinaryUnion("rbm32", RoaringBitmap32.bitmapOf(1, 2).serialize(),
-                RoaringBitmap32.bitmapOf(2, 3).serialize(), RoaringBitmap32.bitmapOf(1, 2, 3).serialize(), true);
+                RoaringBitmap32.bitmapOf(3, 4).serialize(), RoaringBitmap32.bitmapOf(1, 2, 3, 4).serialize());
         assertBinaryUnion("rbm64", RoaringBitmap64.bitmapOf(1L, 2L).serialize(),
-                RoaringBitmap64.bitmapOf(2L, 3L).serialize(), RoaringBitmap64.bitmapOf(1L, 2L, 3L).serialize(), false);
-        // Direct construction and union can enumerate the same coupons in different orders.
-        byte[] left = HllSketchUtil.sketchOf(1, 2);
-        byte[] right = HllSketchUtil.sketchOf(2, 3);
-        assertBinaryUnion("hll_sketch", left, right, HllSketchUtil.union(left, right), true);
-        left = ThetaSketch.sketchOf(1, 2);
+                RoaringBitmap64.bitmapOf(2L, 3L).serialize(), RoaringBitmap64.bitmapOf(1L, 2L, 3L).serialize());
+        // Use mixed HLL precisions (12 then 10) and a v4 compressed Theta sketch of {1, 2}.
+        byte[] left = HllSketchUtil.sketchOf(1);
+        byte[] right = java.util.HexFormat.of().parseHex("0201070a03080100862ff90d");
+        assertBinaryUnion("hll_sketch", left, right, HllSketchUtil.union(left, right));
+        left = java.util.HexFormat.of().parseHex("0104033d011acc93022d0c35ee5befc8ae3efa70d1dfa7ab80");
         right = ThetaSketch.sketchOf(2, 3);
-        assertBinaryUnion("theta_sketch", left, right, ThetaSketch.union(left, right), true);
+        assertBinaryUnion("theta_sketch", left, right, ThetaSketch.union(left, right));
     }
 
-    private void assertBinaryUnion(String function, byte[] left, byte[] right, byte[] expected, boolean rust)
+    private void assertBinaryUnion(String function, byte[] left, byte[] right, byte[] expected)
             throws Exception {
         FileStoreTable table = table(DataTypes.BYTES(), aggregate(function));
         commit(table, GenericRow.of(1, left));
         commit(table, GenericRow.of(1, right));
-        assertRead(table, rust, row -> {
+        assertRead(table, false, row -> {
             Assertions.assertArrayEquals(expected, row.getBinary(1), function);
             return row.getInt(0);
         }, Collections.singletonList(1));
