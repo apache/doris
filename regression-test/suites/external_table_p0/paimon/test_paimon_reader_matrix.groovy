@@ -1,0 +1,200 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_paimon_reader_matrix", "p0,external,paimon") {
+    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enablePaimonTest"))) {
+        return
+    }
+    def endpoint = context.config.otherConfigs.get("externalEnvIp")
+    def port = context.config.otherConfigs.get("iceberg_minio_port")
+    def catalog = "test_paimon_reader_matrix"
+    def database = "test_paimon_reader_matrix_db"
+    def originalZone = sql("select @@time_zone")[0][0]
+    sql "DROP CATALOG IF EXISTS ${catalog}"
+    sql """CREATE CATALOG ${catalog} PROPERTIES (
+        'type'='paimon', 'paimon.catalog.type'='filesystem', 'fs.s3.support'='true',
+        'warehouse'='s3://warehouse/wh', 's3.endpoint'='http://${endpoint}:${port}',
+        's3.access_key'='admin', 's3.secret_key'='password',
+        's3.region'='us-east-1', 'use_path_style'='true')"""
+    sql "SWITCH ${catalog}"
+    sql "DROP DATABASE IF EXISTS ${database} FORCE"
+    sql "CREATE DATABASE ${database}"
+    sql "USE ${database}"
+    try {
+        sql "set time_zone='+00:00'"
+        def formats = ["parquet", "orc", "avro"]
+        formats.each { fmt ->
+            // Never coalesce the two signs. A min/max range that already spans both hides the bug.
+            spark_paimon_multi """
+                CREATE TABLE paimon.${database}.zeros_${fmt} (id INT, d DOUBLE)
+                    USING paimon TBLPROPERTIES ('file.format'='${fmt}', 'bucket'='-1', 'write-only'='true');
+                INSERT INTO paimon.${database}.zeros_${fmt} VALUES (1, CAST('-0.0' AS DOUBLE));
+                INSERT INTO paimon.${database}.zeros_${fmt} VALUES (2, CAST('0.0' AS DOUBLE));
+                INSERT INTO paimon.${database}.zeros_${fmt} VALUES (3, NULL), (4, -1.0D), (5, 1.0D);
+                CREATE TABLE paimon.${database}.versions_${fmt} (id INT, v STRING, seq INT, rk STRING)
+                    USING paimon TBLPROPERTIES ('file.format'='${fmt}', 'primary-key'='id', 'bucket'='1',
+                        'write-only'='true', 'deletion-vectors.enabled'='false',
+                        'sequence.field'='seq', 'rowkind.field'='rk');
+                INSERT INTO paimon.${database}.versions_${fmt} VALUES
+                    (1,'old',1,'+I'), (2,'keep',3,'+I'), (3,'removed',2,'+I'), (4,'old',1,'+I');
+                INSERT INTO paimon.${database}.versions_${fmt} VALUES
+                    (1,'new',2,'+I'), (2,'stale',2,'+I'), (3,'removed',3,'-D'), (4,NULL,2,'+I');
+            """
+        }
+        spark_paimon_multi """
+            CREATE TABLE paimon.${database}.mixed_history (id INT, v VARCHAR(10), pt INT)
+                USING paimon PARTITIONED BY (pt) TBLPROPERTIES ('bucket'='-1', 'write-only'='true');
+            INSERT INTO paimon.${database}.mixed_history VALUES (1,'abcdef',1),(2,NULL,1),(3,'xyzuvw',1);
+            CREATE TABLE paimon.${database}.vectors (id INT, embedding ARRAY<FLOAT>)
+                USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet',
+                    'vector-field'='embedding', 'field.embedding.vector-dim'='2');
+            INSERT INTO paimon.${database}.vectors VALUES
+                (1,NULL), (2,array(CAST(1.5 AS FLOAT),CAST(-3.5 AS FLOAT)));
+            CREATE TABLE paimon.${database}.nested_history (
+                id INT, s STRUCT<a:INT,b:STRING>, items ARRAY<INT>, attrs MAP<STRING,INT>, ts TIMESTAMP_NTZ)
+                USING paimon TBLPROPERTIES ('file.format'='parquet','bucket'='-1','write-only'='true');
+            INSERT INTO paimon.${database}.nested_history VALUES
+                (1,struct(7,'x'),array(1,NULL,3),map('k',7),TIMESTAMP_NTZ '1969-12-31 23:59:59.999999'),
+                (2,NULL,NULL,NULL,NULL);
+            ALTER TABLE paimon.${database}.nested_history ADD COLUMN s.c INT;
+            INSERT INTO paimon.${database}.nested_history VALUES
+                (3,struct(9,NULL,33),array(),map(),TIMESTAMP_NTZ '1970-01-01 00:00:00.000001'),
+                (4,struct(NULL,'z',44),array(4),map('k',NULL),TIMESTAMP_NTZ '2000-02-29 12:34:56.123456');
+        """
+        // Paimon 2.1 bitmap and sketch encodings for {1,2}, {2,3} and their union.
+        // Preserve exact bytes because SQL equality and hash functions operate on VARBINARY.
+        def unions = [
+                rbm32: [
+                    "3a30000001000000000001001000000001000200",
+                    "3a30000001000000000001001000000002000300",
+                    "3a300000010000000000020010000000010002000300"],
+                rbm64: [
+                    "01010000000000000004000000000000000000000000000000000001000000fe010000000102020000000100020001000000000000000000000000000000",
+                    "01010000000000000004000000000000000000000000000000000001000000fe010000000102020000000200030001000000000000000000000000000000",
+                    "01010000000000000004000000000000000000000000000000000001000000fe0100000001020300000001000200030001000000000000000000000000000000"],
+                hll_sketch: [
+                    "0201070c030802002bf2fb06862ff90d",
+                    "0201070c03080200862ff90d75816607",
+                    "0201070c03080300862ff90d758166072bf2fb06"],
+                theta_sketch: [
+                    "02030300001acc93020000000000803f15f97dcbbd86a105c397fc1281709d1e",
+                    "02030300001acc93020000000000803fc397fc1281709d1eba40b3c1da06695d",
+                    "02030300001acc93030000000000803f15f97dcbbd86a105c397fc1281709d1eba40b3c1da06695d"]
+        ]
+        unions.each { fn, bytes ->
+            spark_paimon_multi """
+                CREATE TABLE paimon.${database}.binary_${fn} (id INT, v BINARY)
+                    USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+                        'deletion-vectors.enabled'='false', 'merge-engine'='aggregation',
+                        'fields.v.aggregate-function'='${fn}');
+                INSERT INTO paimon.${database}.binary_${fn} SELECT 1, unhex('${bytes[0]}');
+                INSERT INTO paimon.${database}.binary_${fn} SELECT 1, unhex('${bytes[1]}');
+            """
+        }
+        def aggregate = { String fn, String type, String options, String left, String right ->
+            spark_paimon_multi """
+                CREATE TABLE paimon.${database}.agg_${fn} (id INT, v ${type})
+                    USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+                        'deletion-vectors.enabled'='false', 'merge-engine'='aggregation',
+                        'fields.v.aggregate-function'='${fn}' ${options});
+                INSERT INTO paimon.${database}.agg_${fn} SELECT 1, ${left};
+                INSERT INTO paimon.${database}.agg_${fn} SELECT 1, ${right};
+            """
+        }
+        aggregate("listagg", "STRING", ", 'fields.v.list-agg-delimiter'='::'", "'aaa'", "'bbb'")
+        aggregate("collect", "ARRAY<INT>", ", 'fields.v.distinct'='true'", "array(1,2)", "array(2,3)")
+        aggregate("merge_map", "MAP<INT,INT>", "", "map(1,11,2,22)", "map(1,33,3,44)")
+        aggregate("merge_map_with_keytime", "MAP<INT,STRUCT<ts:STRING,x:INT>>", ", 'fields.v.ts-field'='ts'",
+                "map(1,struct('2025',1))", "map(1,struct('2024',2))")
+        ["nested_update", "nested_partial_update"].each { fn ->
+            aggregate(fn, "ARRAY<STRUCT<k:INT,x:INT,y:INT>>", ", 'fields.v.nested-key'='k'",
+                    "array(struct(1,10,20))", "array(struct(1,cast(null as int),30))")
+        }
+        // Only the old partition needs SDK string casts. New files must remain eligible.
+        sql "ALTER TABLE mixed_history MODIFY COLUMN v VARCHAR(3) NULL"
+        sql "INSERT INTO mixed_history VALUES (4,'abc',2),(5,'def',2),(6,NULL,2)"
+        checkPaimonReaders { check ->
+            formats.each { fmt ->
+                def raw = fmt == "avro" ? ["jni"] : [fmt]
+                String zeros = "zeros_${fmt}"
+                check("select id from ${zeros} order by id", [[1],[2],[3],[4],[5]], raw, ["rust"])
+                ["cast('0.0' as double)", "cast('-0.0' as double)"].each { z ->
+                    ["d = ${z}", "d <=> ${z}", "d in (${z},42)", "d between ${z} and ${z}"].each { pred ->
+                        check("select id from ${zeros} where ${pred} order by id", [[1],[2]])
+                    }
+                    check("select id from ${zeros} where d >= ${z} order by id", [[1],[2],[5]])
+                    check("select id from ${zeros} where d <= ${z} order by id", [[1],[2],[4]])
+                    check("select id from ${zeros} where d != ${z} order by id", [[4],[5]])
+                    check("select id from ${zeros} where d not in (${z},1) order by id", [[4]])
+                    check("select id from ${zeros} where d = ${z} or id=3 order by id", [[1],[2],[3]])
+                    check("select count(*),sum(id) from ${zeros} where d=${z}", [[2,3]])
+                }
+                check("select id from ${zeros} where d <=> null", [[3]])
+                check("select id from ${zeros} where id>1 and d=0", [[2]])
+                String pk = "versions_${fmt}"
+                check("select id,v,seq from ${pk} order by id", [[1,"new",2],[2,"keep",3],[4,null]],
+                        ["jni"], ["rust"])
+                check("select id from ${pk} where v in ('stale','removed','old')", [])
+                check("select id from ${pk} where v is null", [[4]])
+                check("select count(*),count(v),sum(id) from ${pk}", [[3,2,7]])
+                check("select v from ${pk} where seq>=2 order by id desc limit 2", [[null],["keep"]])
+            }
+            unions.each { fn, bytes ->
+                check("select lower(hex(cast(v as string))) from binary_${fn}", [[bytes[2]]],
+                        ["jni"], fn == "rbm64" ? ["jni"] : ["rust"])
+            }
+            check("select v from agg_listagg", [["aaa::bbb"]], ["jni"], ["rust"])
+            check("select size(v),array_sum(v) from agg_collect", [[3,6]], ["jni"], ["rust"])
+            check("select v[1],v[2],v[3] from agg_merge_map", [[33,22,44]], ["jni"], ["rust"])
+            check("select struct_element(v[1],'ts'),struct_element(v[1],'x') from agg_merge_map_with_keytime",
+                    [["2025",1]], ["jni"], ["rust"])
+            ["nested_update", "nested_partial_update"].each { fn ->
+                check("""select size(v),struct_element(v[1],'k'),struct_element(v[1],'x'),
+                        struct_element(v[1],'y') from agg_${fn}""",
+                        [[1,1,fn == "nested_update" ? null : 10,30]], ["jni"], ["jni"])
+            }
+            def oldRows = [[1,"abc"],[2,null],[3,"xyz"]]
+            def newRows = [[4,"abc"],[5,"def"],[6,null]]
+            check("select id,v from mixed_history where pt=1 order by id", oldRows, ["jni"], ["jni"])
+            check("select id,v from mixed_history where pt=2 order by id", newRows, ["parquet"], ["rust"])
+            check("select id,v from mixed_history order by id", oldRows + newRows,
+                    ["jni","parquet"], ["jni","rust"])
+            check("select id from mixed_history where v='abc' order by id", [[1],[4]])
+            check("select id from mixed_history where v is null order by id", [[2],[6]])
+            check("select v,count(*) from mixed_history group by v order by v nulls first",
+                    [[null,2],["abc",2],["def",1],["xyz",1]])
+            check("select id from mixed_history where v like 'xy%' or pt=2 order by id", [[3],[4],[5],[6]])
+            check("select id from vectors where embedding is null", [[1]])
+            check("select id from vectors where embedding[1]=1.5 and embedding[2]=-3.5", [[2]])
+            check("select id,size(embedding) from vectors order by id", [[1,null],[2,2]], ["parquet"], ["rust"])
+            check("""select id,struct_element(s,'a'),struct_element(s,'b'),struct_element(s,'c'),
+                    size(items),element_at(items,2),element_at(attrs,'k') from nested_history order by id""",
+                    [[1,7,"x",null,3,null,7],[2,null,null,null,null,null,null],
+                     [3,9,null,33,0,null,null],[4,null,"z",44,1,null,null]], ["parquet"], ["rust"])
+            check("select id from nested_history where struct_element(s,'c') is null order by id", [[1],[2]])
+            check("select id from nested_history where element_at(attrs,'k')=7", [[1]])
+            check("select id from nested_history where size(items)=0", [[3]])
+            check("select id from nested_history where ts<'1970-01-01 00:00:00'", [[1]])
+            check("select id from nested_history where ts='1970-01-01 00:00:00.000001'", [[3]])
+            check("select id from nested_history where ts='2000-02-29 12:34:56.123456'", [[4]])
+        }
+    } finally {
+        sql "set time_zone='${originalZone}'"
+        sql "SWITCH internal"
+        sql "DROP CATALOG IF EXISTS ${catalog}"
+    }
+}

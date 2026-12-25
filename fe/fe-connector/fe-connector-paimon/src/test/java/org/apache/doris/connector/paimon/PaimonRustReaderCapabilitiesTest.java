@@ -60,15 +60,29 @@ public class PaimonRustReaderCapabilitiesTest {
         assertAggregate("merge_map_with_keytime", DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()), false);
         DataType row = DataTypes.ROW(DataTypes.FIELD(2, "value", DataTypes.INT()),
                 DataTypes.FIELD(3, "ts", DataTypes.BIGINT()));
-        assertAggregate("merge_map_with_keytime", DataTypes.MAP(DataTypes.INT(), row), true);
+        assertAggregate("merge_map_with_keytime", DataTypes.MAP(DataTypes.INT(), row), false);
+        DataType timed = DataTypes.MAP(DataTypes.INT(), DataTypes.ROW(
+                DataTypes.FIELD(2, "v", DataTypes.INT()), DataTypes.FIELD(3, "ts", DataTypes.STRING())));
+        assertAggregate("merge_map_with_keytime", timed, true);
+        Map<String, String> options = options("aggregation");
+        options.put("fields.v.aggregate-function", "merge_map_with_keytime");
+        for (String ts : Arrays.asList("missing", "v", "ts")) {
+            options.put("fields.v.ts-field", ts);
+            Assertions.assertEquals("ts".equals(ts), compatible(timed, options));
+        }
         for (String function : Arrays.asList("nested_update", "nested_partial_update")) {
-            assertAggregate(function, DataTypes.ARRAY(row), true);
+            assertAggregate(function, DataTypes.ARRAY(row), "nested_update".equals(function));
+            Map<String, String> keyed = options("aggregation");
+            keyed.put("fields.v.aggregate-function", function);
+            keyed.put("fields.v.nested-key", "value");
+            Assertions.assertFalse(compatible(DataTypes.ARRAY(row), keyed));
             assertAggregate(function, DataTypes.ARRAY(DataTypes.INT()), false);
         }
-        for (String function : Arrays.asList("hll_sketch", "theta_sketch", "rbm32", "rbm64")) {
+        for (String function : Arrays.asList("hll_sketch", "theta_sketch", "rbm32")) {
             assertAggregate(function, DataTypes.BYTES(), true);
             assertAggregate(function, DataTypes.STRING(), false);
         }
+        assertAggregate("rbm64", DataTypes.BYTES(), false);
         assertAggregate("min", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), true);
         assertAggregate("max", DataTypes.ARRAY(DataTypes.INT()), false);
         assertAggregate("max", DataTypes.INT(), true);

@@ -71,6 +71,32 @@ public class PaimonPredicateConverterTest {
     }
 
     @Test
+    public void signedZeroPredicatesCannotPruneTheOppositeSign() {
+        RowType type = RowType.builder().field("d", DataTypes.DOUBLE()).field("id", DataTypes.INT()).build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(type);
+        ConnectorColumnRef d = new ConnectorColumnRef("d", ConnectorType.of("DOUBLE"));
+        ConnectorComparison safe = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("id", ANY), ConnectorLiteral.ofInt(7));
+        for (double zero : new double[] {-0.0d, 0.0d}) {
+            ConnectorLiteral literal = ConnectorLiteral.ofDouble(zero);
+            for (ConnectorComparison.Operator op : ConnectorComparison.Operator.values()) {
+                ConnectorComparison cmp = new ConnectorComparison(op, d, literal);
+                Assertions.assertTrue(converter.convert(cmp).isEmpty(), op.toString());
+                Assertions.assertEquals(converter.convert(safe),
+                        converter.convert(new ConnectorAnd(Arrays.asList(cmp, safe))));
+                Assertions.assertTrue(converter.convert(new ConnectorOr(Arrays.asList(cmp, safe))).isEmpty());
+            }
+            for (boolean negated : new boolean[] {true, false}) {
+                Assertions.assertTrue(converter.convert(new ConnectorIn(d,
+                        Arrays.asList(ConnectorLiteral.ofDouble(1), literal), negated)).isEmpty());
+            }
+        }
+        for (double nonzero : new double[] {-Double.MIN_VALUE, Double.MIN_VALUE, -1, 1}) {
+            Assertions.assertEquals(1, convertEq(type, "d", nonzero).size());
+        }
+    }
+
+    @Test
     public void ntzPushedWithUtcSemantics() {
         RowType rowType = RowType.builder().field("ts", DataTypes.TIMESTAMP()).build();
         LocalDateTime literal = LocalDateTime.of(2021, 3, 14, 1, 59, 26);

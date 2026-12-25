@@ -277,14 +277,15 @@ final class PaimonRustReaderCapabilities {
             if (function == null) {
                 function = options.get("fields.default-aggregate-function");
             }
-            if (function != null && !supportsAggregate(function, field.type())) {
+            if (function != null && !supportsAggregate(function, field.type(), options, "fields." + field.name())) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean supportsAggregate(String function, DataType type) {
+    private static boolean supportsAggregate(String function, DataType type, Map<String, String> options,
+            String prefix) {
         DataTypeRoot root = type.getTypeRoot();
         switch (function) {
             case "sum":
@@ -303,12 +304,26 @@ final class PaimonRustReaderCapabilities {
                     return false;
                 }
                 DataType value = ((MapType) type).getValueType();
-                return value instanceof RowType && ((RowType) value).getFieldCount() >= 2;
+                if (!(value instanceof RowType) || ((RowType) value).getFieldCount() < 2) {
+                    return false;
+                }
+                RowType row = (RowType) value;
+                String ts = options.get(prefix + ".ts-field");
+                int index = ts == null ? row.getFieldCount() - 1 : row.getFieldNames().indexOf(ts);
+                return index >= 0 && (row.getTypeAt(index).getTypeRoot() == DataTypeRoot.VARCHAR
+                        || row.getTypeAt(index).getTypeRoot() == DataTypeRoot.CHAR);
             case "nested_update":
+                // Keyed reductions enumerate different hash maps in Java and Rust. Array order
+                // is observable through subscripts, including when one nested key is null.
+                return !options.containsKey(prefix + ".nested-key") && type instanceof ArrayType
+                        && ((ArrayType) type).getElementType() instanceof RowType;
             case "nested_partial_update":
-                return type instanceof ArrayType && ((ArrayType) type).getElementType() instanceof RowType;
-            case "rbm32":
+                // The Java factory requires a nested key for this variant.
+                return false;
             case "rbm64":
+                // Rust 0.6 serializes the same union differently. SQL exposes the bytes to hashing.
+                return false;
+            case "rbm32":
             case "hll_sketch":
             case "theta_sketch":
                 return root == DataTypeRoot.VARBINARY;

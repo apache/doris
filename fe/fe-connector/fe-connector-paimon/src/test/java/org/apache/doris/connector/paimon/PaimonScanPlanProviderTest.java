@@ -602,6 +602,92 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void stringCastsTrackNestedFieldIdsAndIgnoreReusedNames() {
+        DataType before = DataTypes.ROW(DataTypes.FIELD(3, "old", DataTypes.STRING()));
+        DataType after = DataTypes.ROW(DataTypes.FIELD(3, "renamed", DataTypes.VARCHAR(3)));
+        DataType replaced = DataTypes.ROW(DataTypes.FIELD(4, "old", DataTypes.VARCHAR(3)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(before, after));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(after, before));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(before, replaced));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(after, after));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.ARRAY(before), DataTypes.ARRAY(after)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.MAP(DataTypes.INT(), before),
+                DataTypes.MAP(DataTypes.INT(), after)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.MAP(DataTypes.CHAR(6), before),
+                DataTypes.MAP(DataTypes.VARCHAR(3), before)));
+        Assertions.assertFalse(PaimonScanPlanProvider.hasTimestampPrecisionNarrowing(before, after));
+    }
+
+    @Test
+    public void historicalStringProjectionAndFilterUseSdkCast(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            for (String format : Arrays.asList("parquet", "orc")) {
+                Identifier id = Identifier.create("db", "narrow_" + format);
+                catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                        .column("v", DataTypes.VARCHAR(10)).column("pt", DataTypes.INT()).partitionKeys("pt")
+                        .option("file.format", format).option("write-only", "true").build(), false);
+                BatchWriteBuilder writer = catalog.getTable(id).newBatchWriteBuilder();
+                try (BatchTableWrite write = writer.newWrite(); BatchTableCommit commit = writer.newCommit()) {
+                    write.write(GenericRow.of(1, org.apache.paimon.data.BinaryString.fromString("abcdef"), 1));
+                    commit.commit(write.prepareCommit());
+                }
+                catalog.alterTable(id, Collections.singletonList(
+                        SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true)), false);
+                Table table = catalog.getTable(id);
+                PaimonTableHandle handle = new PaimonTableHandle(
+                        "db", id.getObjectName(), Collections.emptyList(), Collections.emptyList());
+                handle.setPaimonTable(table);
+                RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+                ops.table = table;
+                PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                        PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+                ConnectorSession session = sessionWithProps(Collections.emptyMap());
+                List<ConnectorColumnHandle> ids = Collections.singletonList(new PaimonColumnHandle("id", 0));
+                List<ConnectorColumnHandle> values = Collections.singletonList(new PaimonColumnHandle("v", 1));
+                ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                        new ConnectorColumnRef("v", ConnectorType.of("STRING")), ConnectorLiteral.ofString("abc"));
+                List<ConnectorScanRange> raw = provider.planScan(session,
+                        ConnectorScanRequest.builder(handle, ids).build());
+                Assertions.assertEquals(1, raw.size());
+                Assertions.assertTrue(raw.get(0).isNativeReadRange(), "unrelated projections remain native");
+                List<ConnectorScanRange> projection = provider.planScan(session,
+                        ConnectorScanRequest.builder(handle, values).aggregatePushdown(true).build());
+                Assertions.assertEquals(1, projection.size());
+                Assertions.assertFalse(projection.get(0).isNativeReadRange(), "footer values are historical");
+                List<ConnectorScanRange> filtered = provider.planScan(session,
+                        ConnectorScanRequest.builder(handle, ids).filter(Optional.of(filter)).build());
+                Assertions.assertEquals(1, filtered.size(), "the historical file must survive split pruning");
+                Assertions.assertFalse(filtered.get(0).isNativeReadRange(), "filter-only columns also need casts");
+                Map<String, String> props = provider.getScanNodeProperties(session, handle, ids, Optional.of(filter));
+                List<Predicate> predicates = InstantiationUtil.deserializeObject(
+                        Base64.getDecoder().decode(props.get("paimon.predicate")), getClass().getClassLoader());
+                Assertions.assertTrue(predicates.isEmpty(), "JNI must not filter historical bytes");
+
+                // A second partition written after ALTER must not inherit the first split's fallback.
+                BatchWriteBuilder current = table.newBatchWriteBuilder();
+                try (BatchTableWrite write = current.newWrite(); BatchTableCommit commit = current.newCommit()) {
+                    write.write(GenericRow.of(2, org.apache.paimon.data.BinaryString.fromString("abc"), 2));
+                    commit.commit(write.prepareCommit());
+                }
+                for (boolean rust : new boolean[] {false, true}) {
+                    ConnectorSession mode = sessionWithProps(Map.of("enable_paimon_rust_reader", String.valueOf(rust)));
+                    List<ConnectorScanRange> mixed = provider.planScan(mode,
+                            ConnectorScanRequest.builder(handle, values)
+                                    .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                                    .build());
+                    Assertions.assertEquals(2, mixed.size());
+                    List<String> routes = mixed.stream().map(range -> range.getProperties()
+                            .getOrDefault("paimon.reader_type", "PAIMON_NATIVE")).sorted().toList();
+                    Assertions.assertEquals(Arrays.asList("PAIMON_JNI", rust ? "PAIMON_RUST" : "PAIMON_NATIVE"),
+                            routes, format);
+                }
+            }
+        }
+    }
+
+    @Test
     public void crossFamilyTimestampHistoryEnablesRepair(@TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
@@ -3464,6 +3550,15 @@ public class PaimonScanPlanProviderTest {
             Assertions.assertEquals("5", emittedCount,
                     "the single count range must carry the cross-split SUM (2 + 3 = 5), "
                             + "a total unreachable from any single split");
+
+            // Both partitions match. A residual still needs their rows even if COUNT was requested.
+            ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.GT,
+                    new ConnectorColumnRef("val", ConnectorType.of("BIGINT")), ConnectorLiteral.ofLong(100));
+            List<ConnectorScanRange> filtered = provider.planScan(session,
+                    ConnectorScanRequest.builder(handle, noColumns).filter(Optional.of(filter))
+                            .countPushdown(true).build());
+            Assertions.assertTrue(filtered.size() >= 2);
+            Assertions.assertTrue(filtered.stream().noneMatch(r -> r.getProperties().containsKey("paimon.row_count")));
 
             // count pushdown OFF: no range may carry a pushed-down row count (normal scan; BE counts).
             // MUTATION: emitting row_count regardless of the flag -> red.

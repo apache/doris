@@ -17,6 +17,11 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
+import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+
 import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
@@ -42,6 +47,10 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
+import org.apache.paimon.utils.HllSketchUtil;
+import org.apache.paimon.utils.RoaringBitmap32;
+import org.apache.paimon.utils.RoaringBitmap64;
+import org.apache.paimon.utils.ThetaSketch;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -540,6 +549,108 @@ public class PaimonRustReaderCompatibilityTest {
         commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 11))));
         commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 33, 2, 22))));
         assertRead(map, true, row -> row.getMap(1).size(), Collections.singletonList(2));
+    }
+
+    @Test
+    public void signedZeroSurvivesActualFilePlanning() throws Exception {
+        for (String format : Arrays.asList("parquet", "orc", "avro")) {
+            FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("d", DataTypes.DOUBLE()), Map.of("file.format", format, "bucket", "-1"));
+            commit(table, GenericRow.of(1, -0.0d));
+            commit(table, GenericRow.of(2, 0.0d));
+            PaimonPredicateConverter converter = new PaimonPredicateConverter(table.rowType());
+            for (double zero : new double[] {-0.0d, 0.0d}) {
+                ConnectorComparison filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                        new ConnectorColumnRef("d", ConnectorType.of("DOUBLE")), ConnectorLiteral.ofDouble(zero));
+                ReadBuilder builder = table.newReadBuilder().withFilter(converter.convert(filter));
+                List<Integer> ids = new ArrayList<>();
+                int files = 0;
+                for (Split split : builder.newScan().plan().splits()) {
+                    files += ((DataSplit) split).dataFiles().size();
+                    try (RecordReader<InternalRow> reader = builder.newRead().createReader(split)) {
+                        reader.forEachRemaining(row -> {
+                            if (row.getDouble(1) == zero) {
+                                ids.add(row.getInt(0));
+                            }
+                        });
+                    }
+                }
+                Collections.sort(ids);
+                Assertions.assertEquals(2, files, format);
+                Assertions.assertEquals(Arrays.asList(1, 2), ids, format);
+            }
+        }
+    }
+
+    @Test
+    public void persistedNestedUpdatesRespectKeysAndNullReplacement() throws Exception {
+        DataType type = DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()),
+                DataTypes.FIELD(3, "x", DataTypes.INT()), DataTypes.FIELD(4, "y", DataTypes.INT())));
+        for (String function : Arrays.asList("nested_update", "nested_partial_update")) {
+            Map<String, String> options = new HashMap<>(aggregate(function));
+            options.put("fields.v.nested-key", "k");
+            FileStoreTable table = table(type, options);
+            commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(1, 10, 20)})));
+            commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(1, null, 30)})));
+            Integer expected = function.equals("nested_update") ? null : 10;
+            assertRead(table, false, row -> {
+                Assertions.assertEquals(1, row.getArray(1).size());
+                InternalRow value = row.getArray(1).getRow(0, 3);
+                return Arrays.asList(value.getInt(0), value.isNullAt(1) ? null : value.getInt(1), value.getInt(2));
+            }, Collections.singletonList(Arrays.asList(1, expected, 30)));
+        }
+    }
+
+    @Test
+    public void persistedMapUsesNamedTimestampInsteadOfCommitOrder() throws Exception {
+        DataType value = DataTypes.ROW(DataTypes.FIELD(2, "ts", DataTypes.STRING()),
+                DataTypes.FIELD(3, "x", DataTypes.INT()));
+        Map<String, String> options = new HashMap<>(aggregate("merge_map_with_keytime"));
+        options.put("fields.v.ts-field", "ts");
+        FileStoreTable table = table(DataTypes.MAP(DataTypes.INT(), value), options);
+        commit(table, GenericRow.of(1, new GenericMap(Map.of(1, GenericRow.of(BinaryString.fromString("2025"), 1)))));
+        commit(table, GenericRow.of(1, new GenericMap(Map.of(1, GenericRow.of(BinaryString.fromString("2024"), 2)))));
+        assertRead(table, true, row -> {
+            InternalRow winner = row.getMap(1).valueArray().getRow(0, 2);
+            return winner.getString(0) + ":" + winner.getInt(1);
+        }, Collections.singletonList("2025:1"));
+    }
+
+    @Test
+    public void persistedListAggregationPreservesDelimiterAndOrder() throws Exception {
+        Map<String, String> options = new HashMap<>(aggregate("listagg"));
+        options.put("fields.v.list-agg-delimiter", "::");
+        FileStoreTable table = table(DataTypes.STRING(), options);
+        for (String value : Arrays.asList("aaa", "bbb", "aaa")) {
+            commit(table, GenericRow.of(1, BinaryString.fromString(value)));
+        }
+        assertRead(table, true, row -> row.getString(1).toString(), Collections.singletonList("aaa::bbb::aaa"));
+    }
+
+    @Test
+    public void persistedBinaryAggregateUnions() throws Exception {
+        assertBinaryUnion("rbm32", RoaringBitmap32.bitmapOf(1, 2).serialize(),
+                RoaringBitmap32.bitmapOf(2, 3).serialize(), RoaringBitmap32.bitmapOf(1, 2, 3).serialize(), true);
+        assertBinaryUnion("rbm64", RoaringBitmap64.bitmapOf(1L, 2L).serialize(),
+                RoaringBitmap64.bitmapOf(2L, 3L).serialize(), RoaringBitmap64.bitmapOf(1L, 2L, 3L).serialize(), false);
+        // Direct construction and union can enumerate the same coupons in different orders.
+        byte[] left = HllSketchUtil.sketchOf(1, 2);
+        byte[] right = HllSketchUtil.sketchOf(2, 3);
+        assertBinaryUnion("hll_sketch", left, right, HllSketchUtil.union(left, right), true);
+        left = ThetaSketch.sketchOf(1, 2);
+        right = ThetaSketch.sketchOf(2, 3);
+        assertBinaryUnion("theta_sketch", left, right, ThetaSketch.union(left, right), true);
+    }
+
+    private void assertBinaryUnion(String function, byte[] left, byte[] right, byte[] expected, boolean rust)
+            throws Exception {
+        FileStoreTable table = table(DataTypes.BYTES(), aggregate(function));
+        commit(table, GenericRow.of(1, left));
+        commit(table, GenericRow.of(1, right));
+        assertRead(table, rust, row -> {
+            Assertions.assertArrayEquals(expected, row.getBinary(1), function);
+            return row.getInt(0);
+        }, Collections.singletonList(1));
     }
 
     @Test

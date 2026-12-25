@@ -139,6 +139,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -633,7 +634,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         FileStoreTable table = (FileStoreTable) resolved;
         PaimonRustReaderSelector selector = new PaimonRustReaderSelector(session,
                 backendCapabilities.contains(PaimonRustReaderSelector.BACKEND_CAPABILITY), table,
-                backendStorageProperties(),
+                rustStorageProperties(),
                 usesFallbackRead(table, paimonHandle), false, false);
         if (!selector.canPlanVectorSearch()) {
             return Optional.empty();
@@ -1009,7 +1010,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
         // Metadata predicates must be evaluated against actual rows. A merged-row-count range has no
         // file path or physical row positions, so it cannot satisfy the predicate correctly.
-        if (requiresMetadataColumns) {
+        // A residual may survive even when no predicate converts. Never collapse its input splits.
+        if (requiresMetadataColumns || filter.isPresent()) {
             countPushdown = false;
         }
 
@@ -1020,9 +1022,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // splits. Keep these predicates as Doris residuals so an old file cannot be pruned before JNI
         // widens and repairs its timestamp values.
         if (filter.isPresent()) {
-            PaimonPredicateConverter converter = new PaimonPredicateConverter(
-                    rowType, filterReadsTimestamp(rowType, filter.get())
-                            && requiresTimestampPrecisionRepair(session, table, paimonHandle));
+            PaimonPredicateConverter converter = predicateConverter(
+                    session, table, paimonHandle, filter.get());
             predicates = converter.convert(filter.get());
         }
 
@@ -1124,7 +1125,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 ? rustSource(session, table, paimonHandle) : null;
         PaimonRustReaderSelector rustReaderSelector = source != null
                 ? new PaimonRustReaderSelector(session, backendsSupportRust,
-                        source, backendStorageProperties(),
+                        source, rustStorageProperties(),
                         usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection)
                 : null;
 
@@ -1196,10 +1197,13 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
         // Schema IDs are branch-local, even when both branches expose the same current row type.
         Map<FileStoreTable, Map<Long, Boolean>> legacyOrcTimestampSchemas = new java.util.IdentityHashMap<>();
-        Map<FileStoreTable, Map<Long, Boolean>> crossFamilyTimestampSchemas = new java.util.IdentityHashMap<>();
+        Map<FileStoreTable, Map<Long, Boolean>> nativeCastSchemas = new java.util.IdentityHashMap<>();
         Set<Integer> readFieldIds = scanReadFieldIds(rowType, columns, filter);
-        RowType blobReadType = new RowType(rowType.getFields().stream()
+        RowType scanReadType = new RowType(rowType.getFields().stream()
                 .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
+        boolean readsTimestamp = containsTimestampType(scanReadType);
+        boolean checkNativeCasts = readsTimestamp
+                || containsType(scanReadType, PaimonPredicateConverter::isBoundedString);
         // Native INT96/ORC materialization currently narrows these values to microseconds.
         // JNI retains the source precision, including nested and filter-only timestamp fields.
         boolean needsNanosecondReader = rowType.getFields().stream()
@@ -1238,8 +1242,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     && !needsNanosecondReader && !usesFallbackRead(table, paimonHandle)) {
                 Optional<List<PaimonScanRange>> blobRanges = withSchemaHistoryAuthentication(() ->
                         new PaimonBlobScanPlanner((FileStoreTable) table, path -> normalizeUri(path, vendedToken),
-                                anchor -> supportsBlobAnchor((FileStoreTable) table, blobReadType, anchor,
-                                        crossFamilyTimestampSchemas.computeIfAbsent((FileStoreTable) table,
+                                anchor -> !checkNativeCasts || supportsBlobAnchor((FileStoreTable) table, scanReadType,
+                                        anchor, nativeCastSchemas.computeIfAbsent((FileStoreTable) table,
                                                 ignored -> new HashMap<>())))
                                 .planAppend(dataSplit, projectedNames, partitionValues,
                                         blobTargetSplitSize, weightDenominator));
@@ -1262,19 +1266,19 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
             boolean rustEligible = rustReaderSelector != null && !(audit && dataSplit.isStreaming())
                     && rustReaderSelector.canRead(dataSplit);
-            boolean legacyOrcTimestamp = false;
-            if (nativeEligible && containsTimestampType(rowType) && (!rustEligible || aggregatePushdown)) {
+            boolean needsSdkCast = false;
+            if (nativeEligible && checkNativeCasts && (!rustEligible || aggregatePushdown)) {
                 FileStoreTable splitTable = legacyOrcSplitTable((FileStoreTable) legacyOrcSchemaTable.get(), dataSplit);
                 Set<Integer> splitReadFieldIds = branchReadFieldIds(rowType, splitTable.rowType(), readFieldIds);
-                legacyOrcTimestamp = withSchemaHistoryAuthentication(() ->
-                        requiresCrossFamilyTimestampReader(splitTable, optRawFiles, splitReadFieldIds,
-                                crossFamilyTimestampSchemas.computeIfAbsent(splitTable, ignored -> new HashMap<>()))
-                        || requiresOrcTimestampReader(splitTable, optRawFiles, splitReadFieldIds,
-                                legacyOrcTimestampSchemas.computeIfAbsent(splitTable, ignored -> new HashMap<>())));
+                needsSdkCast = withSchemaHistoryAuthentication(() ->
+                        requiresSdkCast(splitTable, optRawFiles, splitReadFieldIds,
+                                nativeCastSchemas.computeIfAbsent(splitTable, ignored -> new HashMap<>()))
+                        || (readsTimestamp && requiresOrcTimestampReader(splitTable, optRawFiles, splitReadFieldIds,
+                                legacyOrcTimestampSchemas.computeIfAbsent(splitTable, ignored -> new HashMap<>()))));
             }
             // Only the native reader can answer COUNT(column) and MIN/MAX from file footers.
             // Keep ordinary compatible scans on Rust, but preserve native aggregate pushdown.
-            if (rustEligible && !(aggregatePushdown && nativeEligible && !legacyOrcTimestamp)) {
+            if (rustEligible && !(aggregatePushdown && nativeEligible && !needsSdkCast)) {
                 // Rust consumes logical splits, so IGNORE_JNI applies just as on branch-4.1.
                 if (ignoreJni) {
                     continue;
@@ -1283,7 +1287,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                         defaultFileFormat, partitionValues, weightDenominator, dataSplit::serialize, audit));
                 continue;
             }
-            if (nativeEligible && !legacyOrcTimestamp) {
+            if (nativeEligible && !needsSdkCast) {
                 if (ignoreNative) {
                     if (requiresMetadataColumns) {
                         throw new DorisConnectorException(
@@ -1328,10 +1332,10 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:483).
                     continue;
                 }
-                // Lossless timestamp fallbacks can expose metadata through the SDK's physical iterator.
+                // Schema evolution fallbacks can expose metadata through the SDK's physical iterator.
                 // Raw convertibility alone does not select the SDK raw reader: historical primary-key
                 // files without delete counts require merging and lose physical file/row positions.
-                if (requiresMetadataColumns && (!(legacyOrcTimestamp || needsNanosecondReader)
+                if (requiresMetadataColumns && (!(needsSdkCast || needsNanosecondReader)
                         || !supportsJniPhysicalMetadata(
                         legacyOrcSchemaTable.get(), dataSplit))) {
                     validateMetadataColumnReader(true, false);
@@ -1354,11 +1358,10 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private static boolean supportsBlobAnchor(FileStoreTable table, RowType readType, DataFileMeta anchor,
-            Map<Long, Boolean> schemaTimestamps) {
-        // Companion-file planning bypasses convertToRawFiles. Preserve the same timestamp fallback
-        // as ordinary native files when a historical timestamp changes family and narrows precision.
-        return !containsTimestampType(readType) || !schemaTimestamps.computeIfAbsent(anchor.schemaId(), id ->
-                hasTimestampPrecisionNarrowing(table.schemaManager().schema(id).logicalRowType(), readType, 0, true));
+            Map<Long, Boolean> schemaCasts) {
+        // Companion-file planning bypasses convertToRawFiles, but the anchor has the same casts.
+        return !schemaCasts.computeIfAbsent(anchor.schemaId(), id ->
+                needsSdkCast(table.schemaManager().schema(id).logicalRowType(), readType));
     }
 
     private static boolean supportsJniPhysicalMetadata(Table table, DataSplit split) {
@@ -1576,10 +1579,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // The same predicate must stay out of the BE Paimon reader: JNI materializes and repairs the
         // value first, then the generic scan path evaluates the residual against the repaired column.
         if (filter.isPresent()) {
-            RowType rowType = table.rowType();
-            PaimonPredicateConverter converter = new PaimonPredicateConverter(
-                    rowType, filterReadsTimestamp(rowType, filter.get())
-                            && requiresTimestampPrecisionRepair(session, table, paimonHandle));
+            PaimonPredicateConverter converter = predicateConverter(
+                    session, table, paimonHandle, filter.get());
             predicates = converter.convert(filter.get());
         }
         props.put("paimon.predicate", encodeObjectToString(predicates));
@@ -1713,29 +1714,43 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     static boolean containsTimestampType(DataType type) {
-        if (type instanceof org.apache.paimon.types.TimestampType
-                || type instanceof org.apache.paimon.types.LocalZonedTimestampType) {
-            return true;
-        }
-        if (type instanceof org.apache.paimon.types.RowType) {
-            return ((org.apache.paimon.types.RowType) type).getFields().stream()
-                    .anyMatch(field -> containsTimestampType(field.type()));
-        }
-        if (type instanceof org.apache.paimon.types.ArrayType) {
-            return containsTimestampType(((org.apache.paimon.types.ArrayType) type).getElementType());
-        }
-        if (type instanceof org.apache.paimon.types.MapType) {
-            org.apache.paimon.types.MapType mapType = (org.apache.paimon.types.MapType) type;
-            return containsTimestampType(mapType.getKeyType()) || containsTimestampType(mapType.getValueType());
-        }
-        return false;
+        return containsType(type, leaf -> leaf instanceof org.apache.paimon.types.TimestampType
+                || leaf instanceof org.apache.paimon.types.LocalZonedTimestampType);
     }
 
-    static boolean filterReadsTimestamp(RowType rowType, ConnectorExpression filter) {
+    private static boolean containsType(DataType type, java.util.function.Predicate<DataType> match) {
+        if (type instanceof RowType) {
+            return ((RowType) type).getFields().stream().anyMatch(field -> containsType(field.type(), match));
+        }
+        if (type instanceof ArrayType) {
+            return containsType(((ArrayType) type).getElementType(), match);
+        }
+        if (type instanceof MapType) {
+            MapType map = (MapType) type;
+            return containsType(map.getKeyType(), match) || containsType(map.getValueType(), match);
+        }
+        return match.test(type);
+    }
+
+    private PaimonPredicateConverter predicateConverter(ConnectorSession session, Table table,
+            PaimonTableHandle handle, ConnectorExpression filter) {
+        // Split planning and the serialized JNI predicate must see the same residuals. Historical
+        // bytes (e.g. "abcdef") can fail equality before the SDK casts them to VARCHAR(3).
+        RowType type = table.rowType();
         Set<String> names = new HashSet<>();
         collectFilterColumnNames(filter, names);
-        return rowType.getFields().stream().anyMatch(field ->
-                names.contains(field.name().toLowerCase(Locale.ROOT)) && containsTimestampType(field.type()));
+        boolean timestamp = false;
+        boolean bounded = false;
+        for (DataField field : type.getFields()) {
+            if (names.contains(field.name().toLowerCase(Locale.ROOT))) {
+                timestamp |= containsTimestampType(field.type());
+                bounded |= PaimonPredicateConverter.isBoundedString(field.type());
+            }
+        }
+        return new PaimonPredicateConverter(type,
+                timestamp && requiresTimestampPrecisionRepair(session, table, handle),
+                bounded && hasSchemaHistory(session, table, handle, "string",
+                        (oldType, newType) -> anyTypeChange(oldType, newType, PaimonScanPlanProvider::narrowsString)));
     }
 
     private boolean hasTimestampPolicy(Table table, PaimonTableHandle handle) {
@@ -1759,13 +1774,19 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         if (!containsTimestampType(table.rowType())) {
             return false;
         }
+        return hasSchemaHistory(session, table, handle, "timestamp",
+                PaimonScanPlanProvider::hasTimestampPrecisionNarrowing);
+    }
+
+    private boolean hasSchemaHistory(ConnectorSession session, Table table, PaimonTableHandle handle,
+            String kind, BiPredicate<DataType, DataType> match) {
         Supplier<Boolean> lookup = () -> withSchemaHistoryAuthentication(
-                () -> hasTimestampPrecisionHistory(resolveTimestampHistoryTable(table, handle)));
+                () -> hasSchemaHistory(resolveTimestampHistoryTable(table, handle), match));
         if (session == null || session.getStatementScope() == null
                 || session.getStatementScope() == ConnectorStatementScope.NONE) {
             return lookup.get();
         }
-        String memoKey = SCAN_REUSE_NAMESPACE + ":timestamp-history:"
+        String memoKey = SCAN_REUSE_NAMESPACE + ":" + kind + "-history:"
                 + session.getCatalogId() + ":" + session.getQueryId();
         Map<PaimonTableResolutionKey, Boolean> history = session.getStatementScope().computeIfAbsent(
                 memoKey, () -> new ConcurrentHashMap<>());
@@ -1786,21 +1807,26 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }
     }
 
-    private static boolean hasTimestampPrecisionHistory(Table schemaTable) {
+    private static boolean hasSchemaHistory(Table schemaTable, BiPredicate<DataType, DataType> match) {
         if (!(schemaTable instanceof FileStoreTable)) {
             return false;
         }
         FileStoreTable fileStoreTable = PaimonTableDecorators.unwrapToFallbackOrBase((FileStoreTable) schemaTable);
         if (fileStoreTable instanceof FallbackReadFileStoreTable) {
             FallbackReadFileStoreTable pair = (FallbackReadFileStoreTable) fileStoreTable;
-            return hasTimestampPrecisionHistory(pair.wrapped()) || hasTimestampPrecisionHistory(pair.other());
+            return hasSchemaHistory(pair.wrapped(), match) || hasSchemaHistory(pair.other(), match);
+        }
+        // Initial schemas cannot have older field widths or precisions. Avoid listing remote
+        // history for every predicate on an unevolved table.
+        if (fileStoreTable.schema().id() == 0) {
+            return false;
         }
         RowType currentType = schemaTable.rowType();
         SchemaManager schemaManager = fileStoreTable.schemaManager();
         for (Long schemaId : schemaManager.listAllIds()) {
             TableSchema historicalSchema = schemaManager.schema(schemaId);
             if (historicalSchema != null
-                    && hasTimestampPrecisionNarrowing(historicalSchema.logicalRowType(), currentType)) {
+                    && match.test(historicalSchema.logicalRowType(), currentType)) {
                 return true;
             }
         }
@@ -1813,11 +1839,27 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
     private static boolean hasTimestampPrecisionNarrowing(
             DataType historicalType, DataType currentType, int minimumHistoricalPrecision) {
-        return hasTimestampPrecisionNarrowing(historicalType, currentType, minimumHistoricalPrecision, false);
+        return anyTypeChange(historicalType, currentType,
+                (from, to) -> narrowsTimestamp(from, to, minimumHistoricalPrecision));
     }
 
-    private static boolean hasTimestampPrecisionNarrowing(
-            DataType historicalType, DataType currentType, int minimumHistoricalPrecision, boolean crossFamilyOnly) {
+    static boolean needsSdkCast(DataType historicalType, DataType currentType) {
+        // Native string reads retain historical bytes and generic timestamp casts can round
+        // across families. Reconcile only affected files and projected or predicate fields.
+        return anyTypeChange(historicalType, currentType, (from, to) -> narrowsString(from, to)
+                || (from.getTypeRoot() != to.getTypeRoot() && narrowsTimestamp(from, to, 0)));
+    }
+
+    private static boolean narrowsString(DataType from, DataType to) {
+        return PaimonPredicateConverter.isBoundedString(to)
+                && (from instanceof org.apache.paimon.types.VarCharType
+                        || from instanceof org.apache.paimon.types.CharType)
+                && org.apache.paimon.types.DataTypeChecks.getLength(from)
+                        > org.apache.paimon.types.DataTypeChecks.getLength(to);
+    }
+
+    private static boolean narrowsTimestamp(DataType historicalType, DataType currentType,
+            int minimumHistoricalPrecision) {
         if ((historicalType instanceof org.apache.paimon.types.TimestampType
                 || historicalType instanceof org.apache.paimon.types.LocalZonedTimestampType)
                 && (currentType instanceof org.apache.paimon.types.TimestampType
@@ -1825,40 +1867,38 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             // Paimon also casts between timestamp families before truncating precision.
             int historicalPrecision = org.apache.paimon.types.DataTypeChecks.getPrecision(historicalType);
             int currentPrecision = org.apache.paimon.types.DataTypeChecks.getPrecision(currentType);
-            return historicalPrecision > currentPrecision && historicalPrecision >= minimumHistoricalPrecision
-                    && (!crossFamilyOnly || historicalType.getTypeRoot() != currentType.getTypeRoot());
+            return historicalPrecision > currentPrecision && historicalPrecision >= minimumHistoricalPrecision;
         }
+        return false;
+    }
+
+    private static boolean anyTypeChange(DataType historicalType, DataType currentType,
+            BiPredicate<DataType, DataType> match) {
         if (historicalType instanceof RowType && currentType instanceof RowType) {
             RowType historicalRow = (RowType) historicalType;
-            RowType currentRow = (RowType) currentType;
+            Map<Integer, DataField> currentFields = new HashMap<>();
+            for (DataField field : ((RowType) currentType).getFields()) {
+                currentFields.put(field.id(), field);
+            }
             for (DataField historicalField : historicalRow.getFields()) {
-                DataField currentField = currentRow.getFields().stream()
-                        .filter(field -> field.id() == historicalField.id())
-                        .findFirst().orElse(null);
-                if (currentField != null
-                        && hasTimestampPrecisionNarrowing(
-                                historicalField.type(), currentField.type(), minimumHistoricalPrecision,
-                                crossFamilyOnly)) {
+                DataField currentField = currentFields.get(historicalField.id());
+                if (currentField != null && anyTypeChange(historicalField.type(), currentField.type(), match)) {
                     return true;
                 }
             }
             return false;
         }
         if (historicalType instanceof ArrayType && currentType instanceof ArrayType) {
-            return hasTimestampPrecisionNarrowing(
-                    ((ArrayType) historicalType).getElementType(), ((ArrayType) currentType).getElementType(),
-                    minimumHistoricalPrecision, crossFamilyOnly);
+            return anyTypeChange(((ArrayType) historicalType).getElementType(),
+                    ((ArrayType) currentType).getElementType(), match);
         }
         if (historicalType instanceof MapType && currentType instanceof MapType) {
-            MapType historicalMap = (MapType) historicalType;
-            MapType currentMap = (MapType) currentType;
-            return hasTimestampPrecisionNarrowing(
-                    historicalMap.getKeyType(), currentMap.getKeyType(), minimumHistoricalPrecision, crossFamilyOnly)
-                    || hasTimestampPrecisionNarrowing(
-                            historicalMap.getValueType(), currentMap.getValueType(), minimumHistoricalPrecision,
-                            crossFamilyOnly);
+            MapType from = (MapType) historicalType;
+            MapType to = (MapType) currentType;
+            return anyTypeChange(from.getKeyType(), to.getKeyType(), match)
+                    || anyTypeChange(from.getValueType(), to.getValueType(), match);
         }
-        return false;
+        return match.test(historicalType, currentType);
     }
 
     OptionalInt backendManifestParallelism(PaimonTableHandle handle, Table scanTable) {
@@ -2742,18 +2782,13 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }));
     }
 
-    private static boolean requiresCrossFamilyTimestampReader(FileStoreTable table, Optional<List<RawFile>> rawFiles,
-            Set<Integer> readFieldIds, Map<Long, Boolean> schemaTimestamps) {
+    private static boolean requiresSdkCast(FileStoreTable table, Optional<List<RawFile>> rawFiles,
+            Set<Integer> readFieldIds, Map<Long, Boolean> schemaCasts) {
         RowType readType = new RowType(table.rowType().getFields().stream()
                 .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
-        if (!containsTimestampType(readType)) {
-            return false;
-        }
         for (RawFile file : rawFiles.get()) {
-            if (schemaTimestamps.computeIfAbsent(file.schemaId(), id -> hasTimestampPrecisionNarrowing(
-                    table.schemaManager().schema(id).logicalRowType(), readType, 0, true))) {
-                // Generic native casts round after zone conversion. The SDK keeps its conversion
-                // semantics while the JNI widened read type delays truncation until materialization.
+            if (file.schemaId() != table.schema().id() && schemaCasts.computeIfAbsent(file.schemaId(),
+                    id -> needsSdkCast(table.schemaManager().schema(id).logicalRowType(), readType))) {
                 return true;
             }
         }
@@ -3607,6 +3642,16 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     /** This catalog's engine-owned storage services (see {@link ConnectorContext#getStorageContext()}). */
     private ConnectorStorageContext storage() {
         return context.getStorageContext();
+    }
+
+    private Map<String, String> rustStorageProperties() {
+        Map<String, String> properties = backendStorageProperties();
+        // Backend serialization loses the provider identity. Preserve it for normal and ANN routing.
+        if (context != null && storage().getStorageProperties().stream()
+                .anyMatch(storage -> "OSS_HDFS".equals(storage.providerName()))) {
+            properties.put("fs.oss-hdfs.support", "true");
+        }
+        return properties;
     }
 
     private Map<String, String> backendStorageProperties() {

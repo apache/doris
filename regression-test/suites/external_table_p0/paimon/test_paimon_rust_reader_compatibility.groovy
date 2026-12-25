@@ -258,6 +258,24 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
         check("select id,a,b from patch_values order by id", [[1,11,33],[2,44,22]], true)
         check("select b from patch_values where a=11", [[33]], true)
 
+        // Pin the same committed inputs across all modes including forced JNI with Rust enabled.
+        checkPaimonReaders { verify ->
+            verify("select id,cast(payload['n'] as int) from variant_values order by id",
+                    [[1,7],[2,null]], ["parquet"], ["rust"])
+            verify("select id from variant_values where payload is null", [[2]])
+            verify("select id from variant_values where cast(payload['n'] as int)=7", [[1]])
+            verify("select id,a,b from patch_values order by id", [[1,11,33],[2,44,22]], ["jni"], ["rust"])
+            verify("select b from patch_values where a=11", [[33]])
+            verify("select id from patch_values where a is null or b is null", [])
+            verify("select id,v from sequence_values order by id", [[1,20],[2,40]], ["jni"], ["rust"])
+            verify("select v from sequence_values where seq=4", [[40]])
+            verify("select id,v from audit_values order by id", [[1,33]])
+            verify("select rowkind,id,v from audit_values\$audit_log order by id", [["+I",1,33],["-D",2,22]])
+            verify("select id,v from events\$ro order by id", [[1,11],[2,22],[3,33]])
+            verify("""select id,v from events@incr('startSnapshotId'=${start}, 'endSnapshotId'=${end},
+                    'incrementalBetweenScanMode'='delta')""", [[2,22]])
+        }
+
         // Aggregation and filtering must run in this order even if the key is not projected.
         createPk("mixed_aggregates", "lo INT, hi INT, total BIGINT, flags BOOLEAN, any_flag BOOLEAN",
                 ", 'merge-engine'='aggregation', 'fields.lo.aggregate-function'='min', " +
@@ -302,6 +320,8 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                 sql "select v from ${name}"
                 exception "Aggregate function '${function}' overflowed on field 'v'"
             }
+            // A failed merge must leave the session usable for another scan with the same reader.
+            check("select id,v from sequence_values order by id", [[1,20],[2,40]], true)
         }
 
         def integerCases = [

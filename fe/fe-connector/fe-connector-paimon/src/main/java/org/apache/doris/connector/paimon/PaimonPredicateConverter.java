@@ -62,12 +62,18 @@ public class PaimonPredicateConverter {
     private final List<String> fieldNames;
     private final List<DataType> fieldTypes;
     private final boolean dropTimestampPredicates;
+    private final boolean dropBoundedStrings;
 
     public PaimonPredicateConverter(RowType rowType) {
         this(rowType, false);
     }
 
     public PaimonPredicateConverter(RowType rowType, boolean dropTimestampPredicates) {
+        this(rowType, dropTimestampPredicates, false);
+    }
+
+    PaimonPredicateConverter(RowType rowType, boolean dropTimestampPredicates, boolean dropBoundedStrings) {
+        this.dropBoundedStrings = dropBoundedStrings;
         this.builder = new PredicateBuilder(rowType);
         this.dropTimestampPredicates = dropTimestampPredicates;
         this.fieldNames = rowType.getFields().stream()
@@ -154,7 +160,7 @@ public class PaimonPredicateConverter {
             return null;
         }
         ConnectorColumnRef colRef = (ConnectorColumnRef) left;
-        if (dropTimestampPredicates && isTimestampColumn(colRef)) {
+        if (requiresResidual(colRef)) {
             return null;
         }
         ConnectorLiteral literal = (ConnectorLiteral) right;
@@ -204,7 +210,7 @@ public class PaimonPredicateConverter {
             return null;
         }
         ConnectorColumnRef colRef = (ConnectorColumnRef) valueExpr;
-        if (dropTimestampPredicates && isTimestampColumn(colRef)) {
+        if (requiresResidual(colRef)) {
             return null;
         }
         int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase());
@@ -232,7 +238,7 @@ public class PaimonPredicateConverter {
             return null;
         }
         ConnectorColumnRef colRef = (ConnectorColumnRef) operand;
-        if (dropTimestampPredicates && isTimestampColumn(colRef)) {
+        if (requiresResidual(colRef)) {
             return null;
         }
         int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase());
@@ -252,7 +258,7 @@ public class PaimonPredicateConverter {
                 || !(patternExpr instanceof ConnectorLiteral)) {
             return null;
         }
-        if (dropTimestampPredicates && isTimestampColumn((ConnectorColumnRef) valueExpr)) {
+        if (requiresResidual((ConnectorColumnRef) valueExpr)) {
             return null;
         }
         int idx = fieldNames.indexOf(
@@ -268,14 +274,24 @@ public class PaimonPredicateConverter {
         return builder.startsWith(idx, BinaryString.fromString(prefix));
     }
 
-    private boolean isTimestampColumn(ConnectorColumnRef column) {
+    private boolean requiresResidual(ConnectorColumnRef column) {
+        if (!dropTimestampPredicates && !dropBoundedStrings) {
+            return false;
+        }
         int idx = fieldNames.indexOf(column.getColumnName().toLowerCase());
         if (idx < 0) {
             return false;
         }
-        DataTypeRoot root = fieldTypes.get(idx).getTypeRoot();
-        return root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
-                || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
+        DataType type = fieldTypes.get(idx);
+        DataTypeRoot root = type.getTypeRoot();
+        return (dropTimestampPredicates && (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
+                || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE))
+                || (dropBoundedStrings && isBoundedString(type));
+    }
+
+    static boolean isBoundedString(DataType type) {
+        return type.getTypeRoot() == DataTypeRoot.CHAR || (type.getTypeRoot() == DataTypeRoot.VARCHAR
+                && org.apache.paimon.types.DataTypeChecks.getLength(type) < Integer.MAX_VALUE);
     }
 
     /**
@@ -340,7 +356,10 @@ public class PaimonPredicateConverter {
             case FLOAT:
                 return null;
             case DOUBLE:
-                return value instanceof Number ? ((Number) value).doubleValue() : null;
+                // Java file statistics order -0.0 before +0.0. Doris equates both signs, so even
+                // an inclusive bound or an IN list can discard matching files before the residual.
+                return value instanceof Number && ((Number) value).doubleValue() != 0.0d
+                        ? ((Number) value).doubleValue() : null;
             case DECIMAL:
                 if (value instanceof BigDecimal) {
                     BigDecimal bd = (BigDecimal) value;
