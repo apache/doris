@@ -63,6 +63,8 @@ suite("test_topn_pruned_struct_overlapping_segments", "nonConcurrent") {
         GetDebugPoint().enableDebugPointForAllBEs("MemTable.need_flush")
         // 4 blocks of 500 rows -> 4 segments per tablet; k1 NULL every 20 rows so
         // every segment starts at NULL -> overlapping key ranges -> OVERLAPPING rowset.
+        // V1 coalesces the four blocks into a single write.
+        sql "SET enable_memtable_on_sink_node = true"
         sql "SET batch_size = 500"
         sql """
             INSERT INTO test_topn_pruned_struct_ovlp_dict

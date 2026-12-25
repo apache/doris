@@ -80,6 +80,16 @@ public class RoutineLoadJobPersistenceTest {
     }
 
     @Test
+    public void testMemtableOnSinkNodeFromSession() {
+        ConnectContext context = new ConnectContext();
+        context.setThreadLocalInfo();
+        Assertions.assertFalse(createJob().isMemtableOnSinkNode());
+
+        context.getSessionVariable().enableMemtableOnSinkNode = true;
+        Assertions.assertTrue(createJob().isMemtableOnSinkNode());
+    }
+
+    @Test
     public void testCreateJournalBeforePublishingJob() throws Exception {
         RoutineLoadJob job = createJob();
         Mockito.doAnswer(invocation -> {
