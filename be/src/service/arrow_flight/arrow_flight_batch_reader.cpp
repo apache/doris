@@ -40,6 +40,7 @@
 #include "util/brpc_client_cache.h"
 #include "util/brpc_closure.h"
 #include "util/client_cache.h"
+#include "util/defer_op.h"
 
 namespace doris::flight {
 
@@ -439,6 +440,8 @@ arrow::Status ArrowFlightBatchRemoteReader::ReadNextImpl(std::shared_ptr<arrow::
     // parameter *out not nullptr
     *out = nullptr;
     SCOPED_ATTACH_TASK(_mem_tracker);
+    // Deserialization and conversion failures can also leave native state in the block.
+    Defer release_block {[this] { _block.reset(); }};
     ARROW_RETURN_NOT_OK(_fetch_data());
     if (_block == nullptr) {
         // eof, normal path end, last _fetch_data return block is nullptr
@@ -452,7 +455,6 @@ arrow::Status ArrowFlightBatchRemoteReader::ReadNextImpl(std::shared_ptr<arrow::
         st.prepend("ArrowFlightBatchRemoteReader convert block to arrow batch failed");
         ARROW_RETURN_NOT_OK(to_arrow_status(st));
     }
-    _block = nullptr;
 
     if (*out != nullptr) {
         VLOG_NOTICE << "ArrowFlightBatchRemoteReader read next: " << (*out)->num_rows() << ", "

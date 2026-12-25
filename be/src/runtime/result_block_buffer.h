@@ -45,6 +45,7 @@ class Controller;
 namespace doris {
 
 class Dependency;
+class ResourceContext;
 
 class GetArrowResultBatchCtx;
 class Block;
@@ -82,7 +83,7 @@ class ResultBlockBuffer : public ResultBlockBufferBase {
 public:
     using InBlockType = typename ResultCtxType::ResultType;
     ResultBlockBuffer(TUniqueId id, RuntimeState* state, int buffer_size);
-    ~ResultBlockBuffer() override = default;
+    ~ResultBlockBuffer() override;
 
     Status add_batch(RuntimeState* state, std::shared_ptr<InBlockType>& result);
     Status get_batch(std::shared_ptr<ResultCtxType> ctx);
@@ -127,6 +128,9 @@ protected:
     std::unordered_map<TUniqueId, std::shared_ptr<Dependency>> _result_sink_dependencies;
     std::unordered_map<TUniqueId, size_t> _instance_rows;
     std::list<std::unordered_map<TUniqueId, size_t>> _instance_rows_in_queue;
+    // Workload groups hold weak references to registered resource contexts.
+    // A Flight client can still be draining results after its query has finished.
+    std::shared_ptr<ResourceContext> _result_resource;
     std::shared_ptr<MemTrackerLimiter> _mem_tracker;
     int _packet_num = 0;
     const int _batch_size;

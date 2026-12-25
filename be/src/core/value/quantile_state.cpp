@@ -22,9 +22,18 @@
 #include <mutex>
 #include <ostream>
 #include <shared_mutex>
+#include <type_traits>
 #include <utility>
 
 #include "common/logging.h"
+#include "core/block/block.h"
+#include "core/column/column_array.h"
+#include "core/column/column_complex.h"
+#include "core/column/column_const.h"
+#include "core/column/column_map.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_struct.h"
+#include "core/custom_allocator.h"
 #include "util/coding.h"
 #include "util/slice.h"
 #include "util/tdigest.h"
@@ -65,6 +74,98 @@ struct QuantileState::TDigestHolder {
     TDigest digest;
     std::shared_mutex mutex;
 };
+
+namespace {
+
+// Only inspect materialized rows. For example, when an array grows by two
+// rows its element column can grow by many more than two cells.
+template <typename Column, typename Visit>
+bool visit_quantiles(Column& column, size_t first, const Visit& visit) {
+    if (auto* states = check_and_get_column<ColumnQuantileState>(column)) {
+        auto& data = states->get_data();
+        for (size_t i = first; i < data.size(); ++i) {
+            if (visit(data[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (auto* nullable = check_and_get_column<ColumnNullable>(column)) {
+        return visit_quantiles(nullable->get_nested_column(), first, visit);
+    }
+    if (auto* array = check_and_get_column<ColumnArray>(column)) {
+        return visit_quantiles(array->get_data(), array->offset_at(first), visit);
+    }
+    if (auto* map = check_and_get_column<ColumnMap>(column)) {
+        const auto start = map->offset_at(first);
+        return visit_quantiles(map->get_keys(), start, visit) ||
+               visit_quantiles(map->get_values(), start, visit);
+    }
+    if (auto* tuple = check_and_get_column<ColumnStruct>(column)) {
+        for (size_t i = 0; i < tuple->tuple_size(); ++i) {
+            if (visit_quantiles(tuple->get_column(i), first, visit)) {
+                return true;
+            }
+        }
+    }
+    // Both append paths materialize constants into mutable destination columns.
+    if constexpr (std::is_const_v<Column>) {
+        if (auto* constant = check_and_get_column<ColumnConst>(column)) {
+            return visit_quantiles(constant->get_data_column(), 0, visit);
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool QuantileState::has_digest(const Block& block) {
+    for (const auto& col : block) {
+        if (col.column && visit_quantiles(*col.column, 0, [](const QuantileState& state) {
+                return state._type == TDIGEST;
+            })) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Status QuantileState::prepare_for_serialization(const Block& block) {
+    RETURN_IF_CATCH_EXCEPTION({
+        for (const auto& col : block) {
+            if (!col.column) {
+                continue;
+            }
+            visit_quantiles(*col.column, 0, [](const QuantileState& state) {
+                if (state._type == TDIGEST) {
+                    (void)state._tdigest_ptr->lock_processed_digest();
+                }
+                return false;
+            });
+        }
+    });
+    return Status::OK();
+}
+
+void QuantileState::detach_digests(MutableBlock& block, size_t first_row) {
+    DorisMap<const TDigestHolder*, std::shared_ptr<TDigestHolder>> copies;
+    for (auto& column : block.mutable_columns()) {
+        visit_quantiles(*column, first_row, [&](QuantileState& state) {
+            if (state._type == TDIGEST) {
+                auto& source = state._tdigest_ptr;
+                auto [it, inserted] = copies.try_emplace(source.get());
+                if (inserted) {
+                    // Preserve pending samples. Compressing a shared partial here
+                    // can change a subsequent union in the source or another index.
+                    std::shared_lock lock(source->mutex);
+                    it->second = std::make_shared<TDigestHolder>(*source);
+                }
+                source = it->second;
+            }
+            return false;
+        });
+    }
+}
 
 QuantileState QuantileState::copy_for_result() const {
     if (_type != TDIGEST) {

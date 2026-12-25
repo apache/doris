@@ -55,6 +55,7 @@
 
 #include "common/factory_creator.h"
 #include "common/logging.h"
+#include "core/custom_allocator.h"
 
 namespace doris {
 
@@ -95,9 +96,9 @@ private:
 };
 
 struct CentroidList {
-    CentroidList(const std::vector<Centroid>& s) : iter(s.cbegin()), end(s.cend()) {}
-    std::vector<Centroid>::const_iterator iter;
-    std::vector<Centroid>::const_iterator end;
+    CentroidList(const DorisVector<Centroid>& s) : iter(s.cbegin()), end(s.cend()) {}
+    DorisVector<Centroid>::const_iterator iter;
+    DorisVector<Centroid>::const_iterator end;
 
     bool advance() { return ++iter != end; }
 };
@@ -152,7 +153,7 @@ public:
         // exactly the same compression thresholds as before.
     }
 
-    TDigest(std::vector<Centroid>&& processed, std::vector<Centroid>&& unprocessed,
+    TDigest(DorisVector<Centroid>&& processed, DorisVector<Centroid>&& unprocessed,
             Value compression, Index unmerged_size, Index merged_size)
             : TDigest(compression, unmerged_size, merged_size) {
         _processed = std::move(processed);
@@ -167,7 +168,7 @@ public:
         _update_cumulative();
     }
 
-    static Weight weight(std::vector<Centroid>& centroids) noexcept {
+    static Weight weight(DorisVector<Centroid>& centroids) noexcept {
         Weight w = 0.0;
         for (auto centroid : centroids) {
             w += centroid.weight();
@@ -183,6 +184,7 @@ public:
         _max_unprocessed = o._max_unprocessed;
         _processed_weight = o._processed_weight;
         _unprocessed_weight = o._unprocessed_weight;
+        _retry_compression = o._retry_compression;
         _processed = std::move(o._processed);
         _unprocessed = std::move(o._unprocessed);
         _cumulative = std::move(o._cumulative);
@@ -193,7 +195,9 @@ public:
 
     TDigest(TDigest&& o)
             : TDigest(std::move(o._processed), std::move(o._unprocessed), o._compression,
-                      o._max_unprocessed, o._max_processed) {}
+                      o._max_unprocessed, o._max_processed) {
+        _retry_compression = o._retry_compression;
+    }
 
     static inline Index processed_size(Index size, Value compression) noexcept {
         return (size == 0) ? static_cast<Index>(2 * std::ceil(compression)) : size;
@@ -240,15 +244,15 @@ public:
         // once per partial so capacities follow the compressed sizes rather than
         // the high-C source or prior geometric growth.
         // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
-        std::vector<Centroid>(_processed).swap(_processed);
-        std::vector<Centroid>().swap(_unprocessed);
+        DorisVector<Centroid>(_processed).swap(_processed);
+        DorisVector<Centroid>().swap(_unprocessed);
         // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
-        std::vector<Weight>(_cumulative).swap(_cumulative);
+        DorisVector<Weight>(_cumulative).swap(_cumulative);
     }
 
-    const std::vector<Centroid>& processed() const { return _processed; }
+    const DorisVector<Centroid>& processed() const { return _processed; }
 
-    const std::vector<Centroid>& unprocessed() const { return _unprocessed; }
+    const DorisVector<Centroid>& unprocessed() const { return _unprocessed; }
 
     Index max_unprocessed() const { return _max_unprocessed; }
 
@@ -522,6 +526,11 @@ public:
 
     void compress() { _process(); }
 
+    size_t allocated_bytes() const {
+        return (_processed.capacity() + _unprocessed.capacity()) * sizeof(Centroid) +
+               _cumulative.capacity() * sizeof(Weight);
+    }
+
     // add a single centroid to the unprocessed vector, processing previously unprocessed sorted if our limit has
     // been reached.
     bool add(Value x, Weight w) {
@@ -534,8 +543,8 @@ public:
         return true;
     }
 
-    void add(std::vector<Centroid>::const_iterator iter,
-             std::vector<Centroid>::const_iterator end) {
+    void add(DorisVector<Centroid>::const_iterator iter,
+             DorisVector<Centroid>::const_iterator end) {
         while (iter != end) {
             const size_t diff = std::distance(iter, end);
             const size_t room = _max_unprocessed - _unprocessed.size();
@@ -604,6 +613,7 @@ public:
     }
 
     void unserialize(const uint8_t* type_reader) {
+        _retry_compression = false;
         uint32_t total_length = 0;
         memcpy(&total_length, type_reader, sizeof(uint32_t));
         type_reader += sizeof(uint32_t);
@@ -663,12 +673,13 @@ private:
     Value _processed_weight = 0.0;
 
     Value _unprocessed_weight = 0.0;
+    bool _retry_compression = false;
 
-    std::vector<Centroid> _processed;
+    DorisVector<Centroid> _processed;
 
-    std::vector<Centroid> _unprocessed;
+    DorisVector<Centroid> _unprocessed;
 
-    std::vector<Weight> _cumulative;
+    DorisVector<Weight> _cumulative;
 
     // return mean of i-th centroid
     Value _mean(int64_t i) const noexcept { return _processed[i].mean(); }
@@ -718,7 +729,7 @@ private:
             total += _processed.size();
         }
 
-        std::vector<Centroid> sorted;
+        DorisVector<Centroid> sorted;
         VLOG_CRITICAL << "total " << total;
         sorted.reserve(total);
 
@@ -764,7 +775,12 @@ private:
         // select percentile_approx(lo_orderkey,0.5) from lineorder;
         // have test pdqsort and RadixSort, find here pdqsort performance is better when data is struct Centroid
         // But when sort plain type like int/float of std::vector<T>, find RadixSort is better
-        pdqsort(_unprocessed.begin(), _unprocessed.end(), cc);
+        // Re-sorting a merged run can reorder equal means with different weights.
+        // An intervening add may have appended more samples since a failed read.
+        if (!_retry_compression || !std::is_sorted(_unprocessed.begin(), _unprocessed.end(), cc)) {
+            pdqsort(_unprocessed.begin(), _unprocessed.end(), cc);
+        }
+        _retry_compression = true;
         auto count = _unprocessed.size();
         _unprocessed.insert(_unprocessed.end(), _processed.cbegin(), _processed.cend());
         std::inplace_merge(_unprocessed.begin(), _unprocessed.begin() + count, _unprocessed.end(),
@@ -774,6 +790,24 @@ private:
         _unprocessed_weight = 0;
         _processed.clear();
 
+        // Keep the merged inputs until both output vectors are complete. A
+        // checked allocation can fail during the first read of a shared state.
+        // The next reader must see all samples, including the old processed run.
+        try {
+            _compress_merged();
+            _update_cumulative();
+        } catch (...) {
+            _unprocessed_weight = _processed_weight;
+            _processed_weight = 0;
+            _processed.clear();
+            _cumulative.clear();
+            throw;
+        }
+        _unprocessed.clear();
+        _retry_compression = false;
+    }
+
+    void _compress_merged() {
         _processed.push_back(_unprocessed[0]);
         Weight w_so_far = _unprocessed[0].weight();
         Weight w_limit = _processed_weight * _integrated_q(1.0);
@@ -792,15 +826,13 @@ private:
                 _processed.emplace_back(centroid);
             }
         }
-        _unprocessed.clear();
         _min = std::min(_min, _processed[0].mean());
         VLOG_CRITICAL << "new _min " << _min;
         _max = std::max(_max, (_processed.cend() - 1)->mean());
         VLOG_CRITICAL << "new _max " << _max;
-        _update_cumulative();
     }
 
-    size_t _check_weights(const std::vector<Centroid>& sorted, Value total) {
+    size_t _check_weights(const DorisVector<Centroid>& sorted, Value total) {
         size_t bad_weight = 0;
         auto k1 = 0.0;
         auto q = 0.0;

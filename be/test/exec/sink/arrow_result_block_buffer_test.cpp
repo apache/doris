@@ -34,16 +34,21 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_string.h"
+#include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
+#include "core/value/quantile_state.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/sink/writer/varrow_flight_result_writer.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
+#include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/test_config.h"
 
@@ -386,6 +391,48 @@ public:
         throw Exception(ErrorCode::MEM_LIMIT_EXCEEDED, "injected serialize failure");
     }
 };
+
+TEST_F(ArrowResultBlockBufferTest, QueuedDigestIsIndependentOfProducer) {
+    ScopedInitThreadContext context;
+    for (bool waiter_first : {false, true}) {
+        MockRuntimeState state;
+        ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16);
+        ASSERT_EQ(state.get_query_ctx()->query_mem_tracker(), buffer.mem_tracker());
+        std::weak_ptr<ResourceContext> resource = state.get_query_ctx()->resource_ctx();
+        PFetchArrowDataResult result;
+        int calls = 0;
+        MockClosure done([&] { ++calls; });
+        auto ctx = GetArrowResultBatchCtx::create_shared(&result, &done);
+        auto input = Block::create_shared();
+        auto column = ColumnQuantileState::create();
+        QuantileState value;
+        for (int i = 0; i < 4096; ++i) {
+            value.add_value(i);
+        }
+        std::weak_ptr<void> source = value._tdigest_ptr;
+        column->insert_value(std::move(value));
+        input->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+        if (waiter_first) {
+            ASSERT_TRUE(buffer.get_batch(ctx).ok());
+        }
+        ASSERT_TRUE(buffer.add_batch(&state, input).ok());
+        input.reset();
+        EXPECT_TRUE(source.expired());
+        if (!waiter_first) {
+            ASSERT_EQ(1, buffer._result_batch_queue.size());
+            state._query_ctx = nullptr;
+            state._query_ctx_uptr.reset();
+            EXPECT_FALSE(resource.expired());
+            ASSERT_TRUE(buffer.get_batch(ctx).ok());
+        }
+        EXPECT_EQ(1, calls);
+        EXPECT_TRUE(result.has_block());
+        EXPECT_TRUE(buffer._result_batch_queue.empty());
+        buffer.cancel(Status::Cancelled("end"));
+        EXPECT_TRUE(buffer.mem_tracker()->_address_sanitizers.empty());
+        EXPECT_TRUE(buffer.mem_tracker()->_error_address_sanitizers.empty());
+    }
+}
 
 TEST_F(ArrowResultBlockBufferTest, SerializeFailureCompletesFetchWaiter) {
     for (bool waiter_first : {false, true}) {

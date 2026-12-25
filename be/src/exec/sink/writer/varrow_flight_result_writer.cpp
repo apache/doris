@@ -222,27 +222,19 @@ Status VArrowFlightResultWriter::write(RuntimeState* state, Block& input_block) 
         return Status::OK();
     }
 
+    auto output_block = Block::create_shared();
+    output_block->swap(block);
+    auto num_rows = output_block->rows();
+    uint64_t bytes_sent = output_block->bytes();
     {
-        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_sinker->mem_tracker());
-        std::unique_ptr<MutableBlock> mutable_block =
-                MutableBlock::create_unique(block.clone_empty());
-        RETURN_IF_ERROR(mutable_block->merge_ignore_overflow(std::move(block)));
-        std::shared_ptr<Block> output_block = Block::create_shared();
-        output_block->swap(mutable_block->to_block());
-
-        auto num_rows = output_block->rows();
-        // arrow::RecordBatch without `nbytes()` in C++
-        uint64_t bytes_sent = output_block->bytes();
-        {
-            SCOPED_TIMER(_result_send_timer);
-            status = _sinker->add_batch(state, output_block);
-            if (status.ok()) {
-                _written_rows += num_rows;
-                _bytes_sent += bytes_sent;
-            } else {
-                LOG(WARNING) << "append result batch to sink failed.";
-            }
-        }
+        SCOPED_TIMER(_result_send_timer);
+        status = _sinker->add_batch(state, output_block);
+    }
+    if (status.ok()) {
+        _written_rows += num_rows;
+        _bytes_sent += bytes_sent;
+    } else {
+        LOG(WARNING) << "append result batch to sink failed.";
     }
     return status;
 }

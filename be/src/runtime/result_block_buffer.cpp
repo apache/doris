@@ -25,6 +25,7 @@
 // IWYU pragma: no_include <bits/chrono.h>
 #include <chrono> // IWYU pragma: keep
 #include <limits>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -33,9 +34,11 @@
 #include "arrow/type_fwd.h"
 #include "common/config.h"
 #include "core/block/block.h"
+#include "core/value/quantile_state.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/sink/writer/varrow_flight_result_writer.h"
 #include "exec/sink/writer/vmysql_result_writer.h"
+#include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "util/thrift_util.h"
@@ -52,9 +55,29 @@ ResultBlockBuffer<ResultCtxType>::ResultBlockBuffer(TUniqueId id, RuntimeState* 
           _be_exec_version(state->be_exec_version()),
           _fragment_transmission_compression_type(state->fragement_transmission_compression_type()),
           _buffer_limit(buffer_size) {
+    if constexpr (std::is_same_v<InBlockType, Block>) {
+        if (auto* query = state->get_query_ctx()) {
+            // Keep the query's accounting live for queued Flight blocks without
+            // keeping its execution state or fragment graph alive.
+            _result_resource = query->resource_ctx();
+            _mem_tracker = query->query_mem_tracker();
+            return;
+        }
+    }
     _mem_tracker = MemTrackerLimiter::create_shared(
             MemTrackerLimiter::Type::QUERY,
             fmt::format("ResultBlockBuffer#FragmentInstanceId={}", print_id(_fragment_id)));
+}
+
+template <typename ResultCtxType>
+ResultBlockBuffer<ResultCtxType>::~ResultBlockBuffer() {
+    if constexpr (std::is_same_v<InBlockType, Block>) {
+        // A reader may disappear without fetching or cancelling the last batch.
+        if (!_result_batch_queue.empty()) {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_mem_tracker);
+            _result_batch_queue.clear();
+        }
+    }
 }
 
 template <typename ResultCtxType>
@@ -184,12 +207,50 @@ Status ResultBlockBuffer<ResultCtxType>::get_batch(std::shared_ptr<ResultCtxType
 
 template <typename ResultCtxType>
 Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
-                                                   std::shared_ptr<InBlockType>& result) {
+                                                   std::shared_ptr<InBlockType>& input) {
+    std::optional<SwitchThreadMemTrackerLimiter> result_tracker;
+    std::shared_ptr<InBlockType> owned;
     std::unique_lock<std::mutex> l(_lock);
+    RETURN_IF_ERROR(_status);
 
-    if (!_status.ok()) {
-        return _status;
+    if constexpr (std::is_same_v<InBlockType, Block>) {
+        // An already waiting Flight RPC can consume the producer's block and
+        // reservation directly. Compression can wait for GC, so leave the RPC
+        // cancellable and recheck it after dropping the lock.
+        if (!_waiting_rpc.empty()) {
+            l.unlock();
+            auto st = QuantileState::prepare_for_serialization(*input);
+            if (!st.ok()) {
+                cancel(st);
+                return st;
+            }
+            l.lock();
+            RETURN_IF_ERROR(_status);
+        }
+        if (_waiting_rpc.empty()) {
+            l.unlock();
+            result_tracker.emplace(_mem_tracker);
+            // Materialize once, as the writer did before enqueue. Keep the
+            // producer's columns alive through detachment, including on OOM.
+            auto prepare = [&]() -> Status {
+                MutableBlock batch(input->clone_empty());
+                RETURN_IF_ERROR(batch.merge_ignore_overflow(*input));
+                QuantileState::detach_digests(batch, 0);
+                owned = Block::create_shared();
+                owned->swap(batch.to_block());
+                return QuantileState::prepare_for_serialization(*owned);
+            };
+            Status st;
+            ASSIGN_STATUS_IF_CATCH_EXCEPTION(st = prepare(), st);
+            if (!st.ok()) {
+                cancel(st);
+                return st;
+            }
+            l.lock();
+            RETURN_IF_ERROR(_status);
+        }
     }
+    auto& result = owned ? owned : input;
 
     if (_waiting_rpc.empty()) {
         auto sz = 0;

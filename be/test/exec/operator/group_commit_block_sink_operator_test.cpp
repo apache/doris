@@ -19,20 +19,72 @@
 
 #include <gtest/gtest.h>
 
+#include "agent/be_exec_version_manager.h"
 #include "common/config.h"
 #include "core/column/column_array.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
+#include "core/value/quantile_state.h"
 #include "exec/sink/vtablet_block_convertor.h"
+#include "exec/sink/writer/vwal_writer.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/test_config.h"
 
 namespace doris {
+
+TEST(GroupCommitDigestTest, QueueDoesNotRetainProducerDigest) {
+    ScopedInitThreadContext context;
+    RuntimeState state;
+    std::string label = "quantile";
+    auto bytes = std::make_shared<std::atomic_size_t>(0);
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, label);
+    LoadBlockQueue queue(UniqueId(), label, 1, 0, 1, bytes, false, 60000, 1, tracker);
+    std::vector<TSlotDescriptor> slots;
+    queue._v_wal_writer = std::make_shared<VWalWriter>(1, 1, 1, label, nullptr, slots,
+                                                       BeExecVersionManager::get_newest_version());
+    UniqueId id(0, 1);
+    auto dep = std::make_shared<Dependency>(0, 0, label);
+    ASSERT_TRUE(queue.add_load_id(id, dep).ok());
+    for (bool cancel : {false, true}) {
+        auto input = Block::create_shared();
+        auto column = ColumnQuantileState::create();
+        QuantileState value;
+        for (int i = 0; i < 4096; ++i) {
+            value.add_value(i);
+        }
+        std::weak_ptr<void> source = value._tdigest_ptr;
+        column->insert_value(std::move(value));
+        input->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+        ASSERT_TRUE(queue.add_block(&state, std::move(input), false, id).ok());
+        EXPECT_TRUE(source.expired());
+        EXPECT_GT(bytes->load(), 0);
+        EXPECT_EQ(bytes->load(), tracker->consumption());
+        if (cancel) {
+            queue.cancel(Status::Cancelled("end"));
+        } else {
+            Block output;
+            bool found = false;
+            bool eos = false;
+            ASSERT_TRUE(queue.get_block(&state, &output, &found, &eos, dep).ok());
+            ASSERT_TRUE(found);
+            ASSERT_EQ(1, output.rows());
+            const auto& result =
+                    assert_cast<const ColumnQuantileState&>(*output.get_by_position(0).column);
+            EXPECT_DOUBLE_EQ(4095, result.get_element(0).get_value_by_percentile(1));
+        }
+        EXPECT_EQ(0, bytes->load());
+        EXPECT_EQ(0, tracker->consumption());
+    }
+}
 
 DORIS_TEST_CONFIG(GroupCommitBlockSinkTest, AsyncEosAfterInternalCancellation) {
     config::group_commit_wal_sync_before_ack = false;
