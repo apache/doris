@@ -197,8 +197,13 @@ public class MTMVPlanUtil {
      */
     public static ConnectContext createMTMVRefreshContext(MTMV mtmv, List<RuleType> disableRules,
             @Nullable Map<String, String> refreshSessionVariables) {
+        return createMTMVRefreshContext(mtmv, disableRules, refreshSessionVariables, mtmv.getOwner());
+    }
+
+    public static ConnectContext createMTMVRefreshContext(MTMV mtmv, List<RuleType> disableRules,
+            @Nullable Map<String, String> refreshSessionVariables, UserIdentity userIdentity) {
         ConnectContext previousContext = ConnectContext.get();
-        ConnectContext ctx = createMTMVContext(mtmv, disableRules);
+        ConnectContext ctx = createMTMVContext(mtmv, disableRules, userIdentity);
         try {
             MTMVRefreshHints mvRefreshHints = mtmv.getRefreshHints();
             Map<String, String> effectiveSessionVariables = mergeRefreshSessionVariables(
@@ -873,6 +878,7 @@ public class MTMVPlanUtil {
         LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
         if (ctx.getState().isInternal() && ctx.getStatementContext() != null) {
             ctx.getStatementContext().setMtmvRefreshTargetId(mtmv.getId());
+            ctx.getStatementContext().setMvCacheOwnerIdentity(mtmv.getOwner());
         }
         DistributionInfo defaultDistributionInfo = mtmv.getDefaultDistributionInfo();
         DistributionDescriptor distribution = new DistributionDescriptor(defaultDistributionInfo.getType().equals(

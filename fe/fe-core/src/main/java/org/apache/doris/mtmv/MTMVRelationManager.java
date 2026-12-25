@@ -661,8 +661,8 @@ public class MTMVRelationManager implements MTMVHookService {
         ConnectContext previousCtx = ConnectContext.get();
         try {
             analyzedQueryInfo = MTMVPlanUtil.ensureMTMVQueryUsable(mtmv,
-                    MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK,
-                            UserIdentity.ADMIN));
+                    MTMVPlanUtil.createMTMVRefreshContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK,
+                            null, UserIdentity.ADMIN));
         } catch (Exception e) {
             LOG.info("Invalidate MV, the MV query is no longer usable. baseTable={}, mtmv={}, reason={}",
                     baseTableInfo, mtmv.getName(), e.getMessage());

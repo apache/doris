@@ -83,20 +83,22 @@ public class AlterMTMVPropertyInfo extends AlterMTMVInfo {
         PropertyAnalyzer.rejectVariantEscapeDotsInKeysAlter(properties);
         boolean changesComputeGroup = properties.containsKey(PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP);
         boolean changesWorkloadGroup = properties.containsKey(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP);
+        boolean changesRefreshHints = properties.containsKey(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS);
         for (String key : properties.keySet()) {
             if (PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP.equals(key)
-                    || PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP.equals(key)) {
+                    || PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP.equals(key)
+                    || PropertyAnalyzer.PROPERTIES_REFRESH_HINTS.equals(key)) {
                 continue;
             }
             MTMVPropertyUtil.analyzeProperty(key, properties.get(key));
         }
-        if (changesComputeGroup || changesWorkloadGroup) {
-            validateResourcePropertiesForOwner(changesComputeGroup);
+        if (changesComputeGroup || changesWorkloadGroup || changesRefreshHints) {
+            validateResourcePropertiesForOwner(changesComputeGroup, changesRefreshHints);
         }
         validateIvmOnlyProperties();
     }
 
-    private void validateResourcePropertiesForOwner(boolean changesComputeGroup) {
+    private void validateResourcePropertiesForOwner(boolean changesComputeGroup, boolean changesRefreshHints) {
         MTMV mtmv;
         try {
             mtmv = (MTMV) Env.getCurrentInternalCatalog()
@@ -111,8 +113,12 @@ public class AlterMTMVPropertyInfo extends AlterMTMVInfo {
         String effectiveWg = properties.containsKey(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP)
                 ? properties.get(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP)
                 : mtmv.getWorkloadGroup().orElse(null);
+        String effectiveRefreshHints = properties.containsKey(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS)
+                ? properties.get(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS)
+                : mtmv.getMvProperties().get(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS);
         MTMVPropertyUtil.validateResourceBindingForOwner(
-                mtmv.getOwner(), effectiveCg, effectiveWg, changesComputeGroup);
+                mtmv.getOwner(), effectiveCg, effectiveWg, effectiveRefreshHints,
+                changesComputeGroup, changesRefreshHints);
     }
 
     private void validateIvmOnlyProperties() {

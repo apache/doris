@@ -25,6 +25,7 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.PropertyAnalyzer;
@@ -64,6 +65,7 @@ import org.apache.doris.persist.AlterMTMV;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
 import org.apache.doris.tablefunction.MvInfosTableValuedFunction;
 import org.apache.doris.thrift.TRow;
 import org.apache.doris.thrift.TStorageType;
@@ -431,5 +433,171 @@ public class MTMVOwnerTest {
         CreateMTMVInfo info = Mockito.mock(CreateMTMVInfo.class, Mockito.CALLS_REAL_METHODS);
         AnalysisException ex = Assertions.assertThrows(AnalysisException.class, () -> info.analyze(ctx));
         Assertions.assertTrue(ex.getMessage().contains("session-only integration roles"));
+    }
+
+    @Test
+    public void testValidateResourceBindingForOwnerChecksRefreshHintsAgainstOwner() {
+        UserIdentity alice = UserIdentity.createAnalyzedUserIdentWithIp("alice", "%");
+        AccessControllerManager originalAccess = Env.getCurrentEnv().getAccessManager();
+        AccessControllerManager mockAccess = Mockito.mock(AccessControllerManager.class);
+        // Caller is ADMIN, but owner is alice who lacks USAGE on wg_restricted and ai_restricted.
+        Mockito.when(mockAccess.checkWorkloadGroupPriv(
+                Mockito.argThat((ConnectContext c) -> c != null && alice.equals(c.getCurrentUserIdentity())),
+                Mockito.eq("wg_restricted"), Mockito.eq(PrivPredicate.USAGE))).thenReturn(false);
+        Mockito.when(mockAccess.checkWorkloadGroupPriv(
+                Mockito.argThat((ConnectContext c) -> c != null && alice.equals(c.getCurrentUserIdentity())),
+                Mockito.eq("wg_allowed"), Mockito.eq(PrivPredicate.USAGE))).thenReturn(true);
+        Mockito.when(mockAccess.checkResourcePriv(
+                Mockito.argThat((ConnectContext c) -> c != null && alice.equals(c.getCurrentUserIdentity())),
+                Mockito.eq("ai_restricted"), Mockito.eq(PrivPredicate.USAGE))).thenReturn(false);
+        Mockito.when(mockAccess.checkResourcePriv(
+                Mockito.argThat((ConnectContext c) -> c != null && alice.equals(c.getCurrentUserIdentity())),
+                Mockito.eq("ai_allowed"), Mockito.eq(PrivPredicate.USAGE))).thenReturn(true);
+        Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", mockAccess);
+
+        ConnectContext adminCaller = new ConnectContext();
+        adminCaller.setEnv(Env.getCurrentEnv());
+        adminCaller.setCurrentUserIdentity(UserIdentity.ADMIN);
+        adminCaller.setThreadLocalInfo();
+        try {
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> MTMVPropertyUtil.validateResourceBindingForOwner(
+                            alice, null, null, "SET_VAR(workload_group='wg_restricted')", false, true));
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> MTMVPropertyUtil.validateResourceBindingForOwner(
+                            alice, null, null, "SET_VAR(default_ai_resource='ai_restricted')", false, true));
+            Assertions.assertDoesNotThrow(() -> MTMVPropertyUtil.validateResourceBindingForOwner(
+                    alice, null, null, "SET_VAR(workload_group='wg_allowed', default_ai_resource='ai_allowed')",
+                    false, true));
+            Assertions.assertSame(adminCaller, ConnectContext.get());
+        } finally {
+            Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", originalAccess);
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testCreateMTMVRefreshContextWithAdminAppliesRefreshHintsAndOverrides() {
+        UserIdentity alice = UserIdentity.createAnalyzedUserIdentWithIp("alice", "%");
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getOwner()).thenReturn(alice);
+        Mockito.when(mtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(mtmv.getWorkloadGroup()).thenReturn(java.util.Optional.empty());
+        Mockito.when(mtmv.getRefreshHints()).thenReturn(
+                MTMVRefreshHints.parse("SET_VAR(default_ai_resource='mv_ai', parallel_pipeline_task_num=2)"));
+
+        Map<String, String> explicitVars = Maps.newLinkedHashMap();
+        explicitVars.put("parallel_pipeline_task_num", "6");
+
+        ConnectContext adminCtx = MTMVPlanUtil.createMTMVRefreshContext(
+                mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, explicitVars, UserIdentity.ADMIN);
+        try {
+            Assertions.assertEquals(UserIdentity.ADMIN, adminCtx.getCurrentUserIdentity());
+            Assertions.assertEquals("mv_ai", adminCtx.getSessionVariable().defaultAIResource);
+            Assertions.assertEquals(6, adminCtx.getSessionVariable().parallelPipelineTaskNum);
+            Assertions.assertFalse(adminCtx.getSessionVariable().isEnableMaterializedViewRewrite());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testMTMVCacheFromRestoresContextOnParseFailureAndNullCaller() {
+        ConnectContext callerCtx = new ConnectContext();
+        callerCtx.setEnv(Env.getCurrentEnv());
+        callerCtx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("alice", "%"));
+        callerCtx.setThreadLocalInfo();
+
+        ConnectContext cacheCtx = new ConnectContext();
+        cacheCtx.setEnv(Env.getCurrentEnv());
+        cacheCtx.setCurrentUserIdentity(UserIdentity.ADMIN);
+        cacheCtx.setThreadLocalInfo();
+
+        Assertions.assertThrows(RuntimeException.class,
+                () -> MTMVCache.from("SELECT FROM INVALID SYNTAX", cacheCtx, true, false, callerCtx, false,
+                        callerCtx.getCurrentUserIdentity()));
+        Assertions.assertSame(callerCtx, ConnectContext.get());
+        Assertions.assertFalse(cacheCtx.getStatementContext().isForceRecordTmpPlan());
+
+        // When caller context is null, thread-local must be removed rather than leaking ADMIN.
+        cacheCtx.setThreadLocalInfo();
+        Assertions.assertThrows(RuntimeException.class,
+                () -> MTMVCache.from("SELECT FROM INVALID SYNTAX", cacheCtx, true, false, null, false,
+                        callerCtx.getCurrentUserIdentity()));
+        Assertions.assertNull(ConnectContext.get());
+        Assertions.assertFalse(cacheCtx.getStatementContext().isForceRecordTmpPlan());
+    }
+
+    @Test
+    public void testCreateRewriteCacheReadsCallerCloudClusterBeforeSwitchingContext() throws Exception {
+        boolean originalCloudMode = Config.isCloudMode();
+        String originalCloudUniqueId = Config.cloud_unique_id;
+        Config.cloud_unique_id = "test_cloud_unique_id";
+        UserIdentity alice = UserIdentity.createAnalyzedUserIdentWithIp("alice", "%");
+
+        ConnectContext callerCtx = Mockito.spy(new ConnectContext());
+        callerCtx.setEnv(Env.getCurrentEnv());
+        callerCtx.setCurrentUserIdentity(alice);
+        callerCtx.setThreadLocalInfo();
+
+        // Assert ConnectContext.get() is still callerCtx when getCloudCluster(false) runs.
+        Mockito.doAnswer(inv -> {
+            Assertions.assertSame(callerCtx, ConnectContext.get());
+            return "cg_caller";
+        }).when(callerCtx).getCloudCluster(false);
+
+        MTMV mtmv = new MTMV();
+        Deencapsulation.setField(mtmv, "name", "mv_cloud_cache");
+        Deencapsulation.setField(mtmv, "querySql", "SELECT 1");
+        Deencapsulation.setField(mtmv, "owner", alice);
+        Deencapsulation.setField(mtmv, "sessionVariables", Collections.emptyMap());
+        Deencapsulation.setField(mtmv, "mvProperties", Collections.emptyMap());
+
+        MTMVCache fakeCache = Mockito.mock(MTMVCache.class);
+        try (MockedStatic<MTMVCache> cacheMock = Mockito.mockStatic(MTMVCache.class)) {
+            cacheMock.when(() -> MTMVCache.from(
+                    Mockito.eq("SELECT 1"),
+                    Mockito.argThat((ConnectContext c) -> c != null
+                            && UserIdentity.ADMIN.equals(c.getCurrentUserIdentity())
+                            && "cg_caller".equals(c.getSessionVariable().getCloudCluster())),
+                    Mockito.eq(true), Mockito.eq(false), Mockito.same(callerCtx),
+                    Mockito.eq(true), Mockito.eq(alice)))
+                    .thenReturn(fakeCache);
+            MTMVCache result = Deencapsulation.invoke(mtmv, "createRewriteCache", callerCtx, false, true);
+            Assertions.assertSame(fakeCache, result);
+        } finally {
+            Config.cloud_unique_id = originalCloudUniqueId;
+            Assertions.assertEquals(originalCloudMode, Config.isCloudMode());
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testExternalSearchTvfSkipsDataPoliciesDuringMtmvRefreshAndCache() {
+        UserIdentity alice = UserIdentity.createAnalyzedUserIdentWithIp("alice", "%");
+        ConnectContext ctx = new ConnectContext();
+        ctx.setEnv(Env.getCurrentEnv());
+        ctx.setCurrentUserIdentity(alice);
+        ctx.setThreadLocalInfo();
+
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        try (StatementContext stmtCtx = new StatementContext(ctx, null)) {
+            ctx.setStatementContext(stmtCtx);
+            // During MTMV refresh (mtmvRefreshTargetId != -1), refuseDataPolicies must return immediately
+            // without touching table.getDatabase() or AccessControllerManager.
+            stmtCtx.setMtmvRefreshTargetId(99L);
+            Assertions.assertDoesNotThrow(() -> Deencapsulation.invoke(
+                    ExternalSearchTableValuedFunction.class, "refuseDataPolicies",
+                    "es_ctl", table, Collections.singleton("c1"), "search", "t1"));
+
+            // During MTMV rewrite cache build (isForceRecordTmpPlan == true), also skipped.
+            stmtCtx.setMtmvRefreshTargetId(-1L);
+            stmtCtx.setForceRecordTmpPlan(true);
+            Assertions.assertDoesNotThrow(() -> Deencapsulation.invoke(
+                    ExternalSearchTableValuedFunction.class, "refuseDataPolicies",
+                    "es_ctl", table, Collections.singleton("c1"), "search", "t1"));
+        } finally {
+            ConnectContext.remove();
+        }
     }
 }
