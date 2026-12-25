@@ -227,13 +227,14 @@ AnalyzerProviderPtr InvertedIndexAnalyzer::create_search_analyzer(const TSearchA
         throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR,
                         "Invalid built-in search analyzer '{}'", binding.name);
     }
-    // Start from the named parser's defaults. For example, an edge n-gram
-    // index's char filter must never be applied to a standard query.
-    const std::map<std::string, std::string> properties {{INVERTED_INDEX_PARSER_KEY, binding.name}};
+    // Start from the defaults of an index declared with "analyzer" = name. For example, an edge
+    // n-gram index's char filter must never be applied to a standard query.
+    const std::map<std::string, std::string> properties {
+            {INVERTED_INDEX_ANALYZER_NAME_KEY, binding.name}};
     InvertedIndexAnalyzerConfig config;
     config.analyzer_name = binding.name;
     config.parser_mode = get_parser_mode_string_from_properties(properties);
-    config.lower_case = get_parser_lowercase_from_properties(properties);
+    config.lower_case = get_parser_lowercase_from_properties<true>(properties);
     config.stop_words = get_parser_stopwords_from_properties(properties);
     return create_analyzer_provider(&config);
 }

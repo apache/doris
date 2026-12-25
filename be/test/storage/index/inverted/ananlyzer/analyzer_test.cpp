@@ -18,8 +18,10 @@
 #include "storage/index/inverted/analyzer/analyzer.h"
 
 #include <gen_cpp/AgentService_types.h>
+#include <gen_cpp/Exprs_types.h>
 #include <gtest/gtest.h>
 
+#include "common/config.h"
 #include "runtime/exec_env.h"
 #include "runtime/index_policy/index_policy_mgr.h"
 #include "storage/index/inverted/inverted_index_parser.h"
@@ -342,6 +344,25 @@ TEST_F(AnalyzerTest, TestAnalyzerFunctionality) {
             EXPECT_FALSE(term_info.get_multi_terms().empty());
         }
         EXPECT_GE(term_info.position, 0);
+    }
+}
+
+// A builtin search_analyzer must cut the terms that an index on the same analyzer stores.
+TEST_F(AnalyzerTest, TestBuiltinSearchAnalyzerLowercasesLikeTheIndex) {
+    // Unit tests run from the source root.
+    config::inverted_index_dict_path =
+            "./contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict";
+
+    for (const auto& name : {INVERTED_INDEX_PARSER_STANDARD, INVERTED_INDEX_PARSER_UNICODE,
+                             INVERTED_INDEX_PARSER_ENGLISH, INVERTED_INDEX_PARSER_CHINESE,
+                             INVERTED_INDEX_PARSER_BASIC}) {
+        TSearchAnalyzer binding;
+        binding.__set_name(name);
+        InvertedIndexAnalyzerCtx ctx;
+        ctx.search_analyzer = InvertedIndexAnalyzer::create_search_analyzer(binding);
+        const auto terms = InvertedIndexAnalyzer::get_query_tokens("APP", ctx);
+        ASSERT_EQ(terms.size(), 1) << name;
+        EXPECT_EQ(terms[0].get_single_term(), "app") << name;
     }
 }
 
