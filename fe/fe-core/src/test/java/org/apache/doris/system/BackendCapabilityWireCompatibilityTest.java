@@ -42,6 +42,9 @@ class BackendCapabilityWireCompatibilityTest {
     void masterCapabilityFieldIdsKeepIndependentMeanings() {
         Assertions.assertEquals("supports_lance_approx_mode", TBackendInfo._Fields.findByThriftId(13).getFieldName());
         Assertions.assertEquals("native_file_encryption_version", TBackendInfo._Fields.findByThriftId(14).getFieldName());
+        Assertions.assertEquals("supports_paimon_avro_reader", TBackendInfo._Fields.findByThriftId(16).getFieldName());
+        Assertions.assertEquals(TType.BOOL,
+                TBackendInfo.metaDataMap.get(TBackendInfo._Fields.findByThriftId(16)).valueMetaData.type);
         Assertions.assertEquals("supports_native_avro_reader", TBackendInfo._Fields.findByThriftId(15).getFieldName());
         Assertions.assertEquals(TType.BOOL,
                 TBackendInfo.metaDataMap.get(TBackendInfo._Fields.findByThriftId(15)).valueMetaData.type);
@@ -60,7 +63,8 @@ class BackendCapabilityWireCompatibilityTest {
                     TBackendInfo original = new TBackendInfo(1, 2)
                             .setSupportsLanceApproxMode(lance)
                             .setSupportsNativeFileEncryption(encryption > 0)
-                            .setNativeFileEncryptionVersion(encryption).setSupportsNativeAvroReader(avro);
+                            .setNativeFileEncryptionVersion(encryption).setSupportsNativeAvroReader(avro)
+                            .setSupportsPaimonAvroReader(!avro);
                     TBackendInfo decoded = new TBackendInfo();
                     new TDeserializer(factory).deserialize(decoded, new TSerializer(factory).serialize(original));
                     Assertions.assertTrue(decoded.isSetSupportsLanceApproxMode());
@@ -68,6 +72,8 @@ class BackendCapabilityWireCompatibilityTest {
                     Assertions.assertEquals(lance, decoded.isSupportsLanceApproxMode());
                     Assertions.assertTrue(decoded.isSetSupportsNativeAvroReader());
                     Assertions.assertEquals(avro, decoded.isSupportsNativeAvroReader());
+                    Assertions.assertTrue(decoded.isSetSupportsPaimonAvroReader());
+                    Assertions.assertEquals(!avro, decoded.isSupportsPaimonAvroReader());
                     Assertions.assertEquals(encryption, decoded.getNativeFileEncryptionVersion());
                     Assertions.assertEquals(encryption > 0, decoded.isSupportsNativeFileEncryption());
                 }

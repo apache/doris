@@ -220,7 +220,7 @@ public final class CreateAvroFixtures {
                 """);
         Map<String, CodecFactory> codecs = Map.of("null", CodecFactory.nullCodec(),
                 "deflate", CodecFactory.deflateCodec(6), "snappy", CodecFactory.snappyCodec(),
-                "zstandard", CodecFactory.zstandardCodec(3));
+                "zstandard", CodecFactory.zstandardCodec(3), "bzip2", CodecFactory.bzip2Codec());
         for (Map.Entry<String, CodecFactory> codec : codecs.entrySet()) {
             String path = "s3://warehouse/" + namespace + "/tvf/" + codec.getKey() + ".avro";
             try (DataFileWriter<GenericData.Record> writer = new DataFileWriter<>(new GenericDatumWriter<>(schema))) {

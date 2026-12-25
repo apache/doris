@@ -136,7 +136,8 @@ protected:
 
     void write_header_json(const std::string& json,
                            const std::optional<std::vector<uint8_t>>& payload = std::nullopt,
-                           int64_t count = 1, size_t metadata_entries = 0) {
+                           int64_t count = 1, size_t metadata_entries = 0,
+                           const std::string& codec = {}) {
         std::ofstream out(path, std::ios::binary);
         out.write("Obj\x01", 4);
         auto write_long = [&](uint64_t value) {
@@ -147,7 +148,13 @@ protected:
             }
             out.put(static_cast<char>(value));
         };
-        write_long(1 + metadata_entries);
+        write_long(1 + metadata_entries + !codec.empty());
+        if (!codec.empty()) {
+            write_long(10);
+            out.write("avro.codec", 10);
+            write_long(codec.size());
+            out.write(codec.data(), codec.size());
+        }
         const std::string key = "avro.schema";
         write_long(key.size());
         out.write(key.data(), key.size());
@@ -169,6 +176,34 @@ protected:
             out.write(reinterpret_cast<const char*>(payload->data()), payload->size());
             out.write("0123456789abcdef", 16);
         }
+    }
+
+    void check_compressed_frame(const std::string& codec, const std::vector<uint8_t>& bytes,
+                                int delta) {
+        const std::string json =
+                R"({"type":"record","name":"r","fields":[{"name":"id","type":"int"}]})";
+        auto payload = bytes;
+        payload.resize(static_cast<size_t>(static_cast<int>(bytes.size()) + delta));
+        write_header_json(json, payload, 1, 0, codec);
+        auto input = reader();
+        ASSERT_TRUE(initialize(input.get()).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({0}, request.get());
+        auto status = input->open(request);
+        if (delta == 0) {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(read_all(input.get(), block),
+                      (std::vector<std::vector<std::string>> {{"42"}}));
+        } else {
+            size_t rows = 0;
+            bool eof = false;
+            if (status.ok()) {
+                status = input->get_block(&block, &rows, &eof);
+            }
+            EXPECT_FALSE(status.ok());
+            EXPECT_EQ(rows, 0);
+        }
+        EXPECT_TRUE(input->close().ok());
     }
 
     void check_immutable_metadata_count(size_t metadata_entries) {
@@ -205,6 +240,19 @@ protected:
                                        std::optional<GlobalRowIdContext> context = std::nullopt,
                                        bool hive_compatible = false,
                                        bool iceberg_compatible = false) {
+        auto dialect = SchemaInterpretation::STANDARD;
+        if (hive_compatible) {
+            dialect = SchemaInterpretation::HIVE;
+        } else if (iceberg_compatible) {
+            dialect = SchemaInterpretation::ICEBERG;
+        }
+        return dialect_reader(dialect, start, size, timestamp_tz, varbinary, context);
+    }
+
+    std::unique_ptr<AvroReader> dialect_reader(
+            SchemaInterpretation dialect, int64_t start = 0, int64_t size = -1,
+            bool timestamp_tz = false, bool varbinary = false,
+            std::optional<GlobalRowIdContext> context = std::nullopt) {
         properties->system_type = TFileType::FILE_LOCAL;
         auto file = std::make_unique<io::FileDescription>();
         file->path = path;
@@ -214,8 +262,7 @@ protected:
         auto io_context = std::make_shared<io::IOContext>();
         io_context->file_reader_stats = &io_stats;
         return std::make_unique<AvroReader>(properties, file, io_context, &profile, timestamp_tz,
-                                            varbinary, context, hive_compatible,
-                                            iceberg_compatible);
+                                            varbinary, context, dialect);
     }
 
     Status scan_hive(DataTypePtr type, const std::string& literal, bool hdfs, Block* block,
@@ -2778,6 +2825,57 @@ TEST_F(AvroReaderTest, LogicalUuidsAndWideFixedDecimals) {
     EXPECT_EQ(rows[0],
               (std::vector<std::string> {"00112233-4455-6677-8899-aabbccddeeff",
                                          "00112233-4455-6677-8899-aabbccddeeff", "-123.45"}));
+}
+
+TEST_F(AvroReaderTest, PaimonLogicalTypesAreScopedToTheTableReader) {
+    state.set_timezone("Asia/Shanghai");
+    const std::string json = R"({"type":"record","name":"r","fields":[
+        {"name":"civil","type":{"type":"long","logicalType":"timestamp-micros"}},
+        {"name":"instant","type":{"type":"long","logicalType":"local-timestamp-millis"}},
+        {"name":"m","type":{"type":"array","logicalType":"map","items":{"type":"record",
+         "name":"pair","fields":[{"name":"key","type":["null","int"]},
+         {"name":"value","type":["null","string"]}]}}}]})";
+    // Two epoch zeros and one map entry with the non-null key 7 and a null value.
+    write_header_json(json, std::vector<uint8_t> {0, 0, 2, 2, 14, 0, 0});
+    auto input = dialect_reader(SchemaInterpretation::PAIMON);
+    auto status = initialize(input.get());
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(schema.size(), 3);
+    EXPECT_EQ(schema[0].timestamp_is_adjusted_to_utc, std::optional<bool>(false));
+    EXPECT_EQ(schema[1].timestamp_is_adjusted_to_utc, std::optional<bool>(true));
+    EXPECT_EQ(remove_nullable(schema[2].type)->get_primitive_type(), TYPE_MAP);
+    auto request = std::make_shared<FileScanRequest>();
+    auto block = block_for({0, 1, 2}, request.get());
+    ASSERT_TRUE(input->open(request).ok());
+    EXPECT_EQ(read_all(input.get(), block),
+              (std::vector<std::vector<std::string>> {
+                      {"1970-01-01 00:00:00.000000", "1970-01-01 08:00:00.000", "{7:null}"}}));
+    ASSERT_TRUE(input->close().ok());
+    auto plain = reader();
+    ASSERT_TRUE(initialize(plain.get()).ok());
+    ASSERT_EQ(schema.size(), 3);
+    EXPECT_EQ(schema[0].timestamp_is_adjusted_to_utc, std::optional<bool>(true));
+    EXPECT_EQ(schema[1].timestamp_is_adjusted_to_utc, std::optional<bool>(false));
+    EXPECT_EQ(remove_nullable(schema[2].type)->get_primitive_type(), TYPE_ARRAY);
+}
+
+TEST_F(AvroReaderTest, Bzip2AndXzBlocksRequireCompleteFrames) {
+    // Independent BZip2 and XZ (preset 7) encoders compressed the zigzag encoding of INT 42.
+    const std::vector<std::pair<std::string, std::vector<uint8_t>>> frames {
+            {"bzip2",
+             {66, 90, 104, 57, 49, 65, 89, 38,  83,  89, 218, 100, 157, 144, 0,  0,   0,   2, 0,
+              4,  0,  32,  0,  33, 24, 70, 130, 238, 72, 167, 10,  18,  27,  76, 147, 178, 0}},
+            {"xz", {253, 55,  122, 88,  90,  0,   0,   4,   230, 214, 180, 70, 2,  0,  33,
+                    1,   24,  0,   0,   0,   71,  88,  58,  67,  1,   0,   0,  84, 0,  0,
+                    0,   0,   130, 128, 24,  33,  5,   232, 80,  125, 0,   1,  25, 1,  165,
+                    44,  129, 204, 31,  182, 243, 125, 1,   0,   0,   0,   0,  4,  89, 90}}};
+    for (const auto& [codec, bytes] : frames) {
+        SCOPED_TRACE(codec);
+        for (int delta : {0, -1, 1}) {
+            SCOPED_TRACE(delta);
+            check_compressed_frame(codec, bytes, delta);
+        }
+    }
 }
 
 TEST_F(AvroReaderTest, IcebergLogicalMapPreservesNonStringKeysAndNullValues) {

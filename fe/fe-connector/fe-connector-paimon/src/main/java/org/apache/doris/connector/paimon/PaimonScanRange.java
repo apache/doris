@@ -46,7 +46,7 @@ import java.util.Optional;
  *       and sent to BE. BE calls back into Paimon Java code via JNI.
  *       Properties carry {@code paimon.split} (serialized split).</li>
  *   <li><b>Native reader</b>: When {@code DataSplit.convertToRawFiles()} succeeds and
- *       all files are ORC/Parquet. Properties carry {@code paimon.schema_id} and
+ *       all files are ORC/Parquet/Avro. Properties carry {@code paimon.schema_id} and
  *       optional {@code paimon.deletion_file.*}.</li>
  *   <li><b>COUNT pushdown</b>: When the query is a simple COUNT(*) and the split
  *       has pre-computed merged row count. Properties carry {@code paimon.row_count}.</li>
@@ -202,7 +202,7 @@ public class PaimonScanRange implements ConnectorScanRange {
     }
 
     /**
-     * Whether this range takes BE's native (ORC/Parquet) reader: true iff it is NOT a JNI split
+     * Whether this range takes BE's native (ORC/Parquet/Avro) reader: true iff it is NOT a JNI split
      * (no {@code paimon.split} property — that property gates the JNI path in
      * {@link #populateRangeParams}) AND it has a data-file path. Drives the native/total split
      * accounting for the EXPLAIN {@code paimonNativeReadSplits=<native>/<total>} line. Under
@@ -216,7 +216,8 @@ public class PaimonScanRange implements ConnectorScanRange {
 
     @Override
     public boolean supportsBeSplitRefinement() {
-        return isNativeReadRange();
+        // OCF byte ranges are final. Only columnar readers can refine them on the BE.
+        return isNativeReadRange() && !"avro".equals(getFileFormat());
     }
 
     @Override
@@ -259,13 +260,15 @@ public class PaimonScanRange implements ConnectorScanRange {
             }
         } else {
             // Native reader path — format already set by file extension
-            // FIX-READER-TYPE (3645dc94306): native (ORC/Parquet) reader stack.
+            // FIX-READER-TYPE (3645dc94306): native (ORC/Parquet/Avro) reader stack.
             fileDesc.setReaderType(TPaimonReaderType.PAIMON_NATIVE);
             String fmt = getFileFormat();
             if ("orc".equals(fmt)) {
                 rangeDesc.setFormatType(TFileFormatType.FORMAT_ORC);
             } else if ("parquet".equals(fmt)) {
                 rangeDesc.setFormatType(TFileFormatType.FORMAT_PARQUET);
+            } else if ("avro".equals(fmt)) {
+                rangeDesc.setFormatType(TFileFormatType.FORMAT_AVRO);
             }
             String schemaIdStr = props.get("paimon.schema_id");
             if (schemaIdStr != null) {

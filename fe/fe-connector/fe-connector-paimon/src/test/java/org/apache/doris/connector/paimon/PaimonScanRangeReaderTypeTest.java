@@ -50,6 +50,20 @@ public class PaimonScanRangeReaderTypeTest {
     }
 
     @Test
+    public void avroRawFileUsesNativeReaderWithoutColumnarRefinement() {
+        PaimonScanRange range = new PaimonScanRange.Builder()
+                .path("file:/warehouse/part.avro").fileFormat("avro").schemaId(17L).build();
+        TFileRangeDesc wireRange = new TFileRangeDesc();
+        TTableFormatFileDesc format = new TTableFormatFileDesc();
+        range.populateRangeParams(format, wireRange);
+        Assertions.assertTrue(range.isNativeReadRange());
+        Assertions.assertFalse(range.supportsBeSplitRefinement());
+        Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, wireRange.getFormatType());
+        Assertions.assertEquals(17L, format.getPaimonParams().getSchemaId());
+        Assertions.assertEquals(TPaimonReaderType.PAIMON_NATIVE, format.getPaimonParams().getReaderType());
+    }
+
+    @Test
     public void avroPhysicalFilesKeepThePaimonSdkMergeReader() {
         PaimonScanRange range = new PaimonScanRange.Builder()
                 .fileFormat("avro")

@@ -3850,6 +3850,26 @@ public class PaimonScanPlanProviderTest {
             reader.forEachRemaining(row -> ids.add(row.getInt(0)));
             Assertions.assertEquals(Collections.singletonList(2), ids,
                     "routing after split planning must not turn a non-empty scan into zero rows");
+
+            // A reused plan must not bypass the assignment cohort's reader capabilities.
+            ConnectorSession session = sessionWithProps(
+                    Collections.singletonMap("enable_external_scan_task_reuse", "true"),
+                    new TestStatementScope());
+            ConnectorScanRequest supported = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .backendCapabilities(Collections.singleton(PaimonScanPlanProvider.AVRO_CAPABILITY)).build();
+            List<ConnectorScanRange> nativeRanges = provider.planScan(session, supported);
+            Assertions.assertSame(nativeRanges, provider.planScan(session, supported));
+            Assertions.assertEquals(2, nativeRanges.size());
+            Assertions.assertTrue(nativeRanges.stream().allMatch(ConnectorScanRange::isNativeReadRange));
+            Assertions.assertEquals("avro", ((PaimonScanRange) nativeRanges.get(1)).getFileFormat());
+            List<ConnectorScanRange> mixedRanges = provider.planScan(session,
+                    ConnectorScanRequest.builder(handle, Collections.emptyList())
+                            .backendCapabilities(Collections.singleton("native-avro-reader")).build());
+            Assertions.assertTrue(mixedRanges.get(0).isNativeReadRange());
+            Assertions.assertFalse(mixedRanges.get(1).isNativeReadRange());
+            List<ConnectorScanRange> forced = provider.planScan(
+                    sessionWithProps(Collections.singletonMap("force_jni_scanner", "true")), supported);
+            Assertions.assertTrue(forced.stream().noneMatch(ConnectorScanRange::isNativeReadRange));
         }
     }
 
@@ -4205,6 +4225,50 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void fallbackAvroReadsUseTheWritingBranchHistory(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier main = Identifier.create("db", "main");
+            Identifier other = Identifier.create("db", "other");
+            for (Identifier id : Arrays.asList(main, other)) {
+                catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT()).partitionKeys("id").option("file.format", "avro")
+                        .build(), false);
+            }
+            // Schema 1 names the same field differently in the two histories.
+            catalog.alterTable(main, SchemaChange.setOption("test.option", "1"), false);
+            catalog.alterTable(other, SchemaChange.renameColumn("v", "old_v"), false);
+            BatchWriteBuilder writer = catalog.getTable(other).newBatchWriteBuilder();
+            try (BatchTableWrite write = writer.newWrite()) {
+                write.write(GenericRow.of(1, 7));
+                try (BatchTableCommit commit = writer.newCommit()) {
+                    commit.commit(write.prepareCommit());
+                }
+            }
+            catalog.alterTable(other, SchemaChange.renameColumn("old_v", "v"), false);
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = new FallbackReadFileStoreTable((FileStoreTable) catalog.getTable(main),
+                    (FileStoreTable) catalog.getTable(other), true);
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle(
+                    "db", "main", Collections.singletonList("id"), Collections.emptyList());
+            List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Collections.emptyMap()),
+                    ConnectorScanRequest.builder(handle, Collections.singletonList(new PaimonColumnHandle("v", 1)))
+                            .backendCapabilities(Collections.singleton(PaimonScanPlanProvider.AVRO_CAPABILITY)).build());
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertFalse(ranges.get(0).isNativeReadRange());
+            List<Integer> values = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = ops.table.newReadBuilder().newRead()
+                    .createReader(deserializeJniSplits(ranges))) {
+                reader.forEachRemaining(row -> values.add(row.getInt(1)));
+            }
+            Assertions.assertEquals(Collections.singletonList(7), values);
+        }
+    }
+
+    @Test
     public void fallbackTimestampRoutingTranslatesIndependentFieldIds(@TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
@@ -4506,6 +4570,31 @@ public class PaimonScanPlanProviderTest {
             long wholeNative = whole.stream().filter(r -> r.getPath().isPresent()).count();
             Assertions.assertEquals(1, wholeNative,
                     "with the default 32MB+ split size the small fixture file stays one native range");
+        }
+    }
+
+    @Test
+    public void avroRangesPreserveDeletionVectorAndBoundPrefixScans() {
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                PaimonCatalogProperties.of(new HashMap<>()), new RecordingPaimonCatalogOps(),
+                new RecordingConnectorContext());
+        RawFile file = new RawFile("oss://bkt/a/part.AVRO", 0L, 101L, 101L, "avro", 0L, 0L);
+        DeletionFile dv = new DeletionFile("oss://bkt/a/index/dv.index", 8L, 16L, 4L);
+        for (long target : new long[] {0, 1, 1024}) {
+            List<PaimonScanRange> ranges = provider.buildNativeRanges(file, dv, "parquet",
+                    Collections.emptyMap(), Collections.emptyMap(), target, 1024, 0);
+            Assertions.assertEquals(target == 1 ? 2 : 1, ranges.size());
+            long offset = 0;
+            for (PaimonScanRange range : ranges) {
+                Assertions.assertEquals(offset, range.getStart());
+                Assertions.assertEquals("avro", range.getFileFormat());
+                Assertions.assertFalse(range.supportsBeSplitRefinement());
+                Assertions.assertNotNull(range.getProperties().get("paimon.deletion_file.path"));
+                Assertions.assertEquals("8", range.getProperties().get("paimon.deletion_file.offset"));
+                Assertions.assertEquals("16", range.getProperties().get("paimon.deletion_file.length"));
+                offset += range.getLength();
+            }
+            Assertions.assertEquals(file.length(), offset);
         }
     }
 

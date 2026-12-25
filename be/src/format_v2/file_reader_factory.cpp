@@ -55,8 +55,7 @@ Status FileReaderFactory::create(FileFormat format, const FileReadResource& reso
     case FileFormat::AVRO:
         *reader = std::make_unique<avro::AvroReader>(
                 properties, file, services.io_ctx, services.profile, decode.mapping_timestamp_tz,
-                true, decode.global_rowid_context, semantics.schema == SchemaInterpretation::HIVE,
-                semantics.schema == SchemaInterpretation::ICEBERG, resource.encryption,
+                true, decode.global_rowid_context, semantics.schema, resource.encryption,
                 services.encrypted_file_cache);
         return Status::OK();
     case FileFormat::CSV:

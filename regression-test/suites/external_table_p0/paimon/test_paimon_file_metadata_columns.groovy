@@ -152,7 +152,7 @@ suite("test_paimon_file_metadata_columns", "p0,external") {
         sql """set force_jni_scanner=true"""
         test {
             sql """select `__paimon_file_path` from deletion_vector_parquet"""
-            exception "Paimon metadata columns are only supported by FileScannerV2 native Parquet/ORC reader"
+            exception "Paimon metadata columns are only supported by FileScannerV2 native Parquet/ORC/Avro reader"
         }
 
         sql """set force_jni_scanner=false"""

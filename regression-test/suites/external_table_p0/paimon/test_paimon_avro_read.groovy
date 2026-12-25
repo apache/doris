@@ -35,6 +35,16 @@ suite("test_paimon_avro_read", "p0,external,paimon") {
             (1,'old','+I'),(2,'becomes-null','+I'),(3,'deleted','+I');
         INSERT INTO paimon.${database}.avro_primary_key VALUES
             (1,'updated','+I'),(2,NULL,'+I'),(3,'deleted','-D');
+        DROP TABLE IF EXISTS paimon.${database}.avro_append;
+        CREATE TABLE paimon.${database}.avro_append (
+            id INT, event_at TIMESTAMP_NTZ, attrs MAP<INT, STRING>, nums ARRAY<INT>, amount DECIMAL(10,2))
+        USING paimon TBLPROPERTIES ('bucket'='-1','file.format'='avro');
+        INSERT INTO paimon.${database}.avro_append VALUES
+            (1,CAST('1969-12-31 23:59:59.123456' AS TIMESTAMP_NTZ),map(7,'seven'),array(1,2),12.34),
+            (2,NULL,NULL,NULL,NULL);
+        ALTER TABLE paimon.${database}.avro_append ADD COLUMNS (extra STRING);
+        INSERT INTO paimon.${database}.avro_append VALUES
+            (3,CAST('2024-02-29 03:04:05.654321' AS TIMESTAMP_NTZ),map(7,'next'),array(3,NULL),-0.01,'new');
     """
     sql "DROP CATALOG IF EXISTS ${catalog}"
     sql """CREATE CATALOG ${catalog} PROPERTIES (
@@ -45,12 +55,48 @@ suite("test_paimon_avro_read", "p0,external,paimon") {
         sql "SWITCH ${catalog}"
         sql "USE ${database}"
         sql "SET enable_file_scanner_v2 = true"
-        // Avro must retain the SDK merge/delete path instead of exposing obsolete raw records.
+        sql "SET enable_paimon_rust_reader = false"
+        sql "SET enable_sql_cache = false"
+        sql "SET force_jni_scanner = false"
+        // Splits that still require a merge must not expose obsolete primary-key records.
         order_qt_merged "SELECT value,id FROM avro_primary_key ORDER BY id"
         qt_count "SELECT COUNT(*),COUNT(value) FROM avro_primary_key"
         order_qt_filtered "SELECT id FROM avro_primary_key WHERE value IS NULL ORDER BY id"
         order_qt_topn "SELECT id,value FROM avro_primary_key ORDER BY id DESC LIMIT 1"
+
+        String rows = """SELECT id, CAST(event_at AS STRING), attrs[7], nums[2], amount, extra
+                         FROM avro_append ORDER BY id"""
+        def assertRoute = { boolean nativeRead ->
+            def plan = sql("EXPLAIN VERBOSE ${rows}").collect { it[0] }.join("\n")
+            def splits = plan =~ /paimonNativeReadSplits=(\d+)\/(\d+)/
+            assertTrue(splits.find(), plan)
+            int total = splits.group(2).toInteger()
+            assertTrue(total > 0, plan)
+            assertEquals(nativeRead ? total : 0, splits.group(1).toInteger())
+        }
+        for (String zone : ["+00:00", "+08:00"]) {
+            sql "SET time_zone = '${zone}'"
+            sql "SET force_jni_scanner = true"
+            assertRoute(false)
+            def baseline = sql(rows)
+            sql "SET force_jni_scanner = false"
+            assertRoute(true)
+            def actual = sql(rows)
+            assertEquals(3, actual.size())
+            assertEquals(baseline, actual)
+            assertEquals("1969-12-31 23:59:59.123456", actual[0][1])
+            assertEquals("seven", actual[0][2])
+            assertEquals(null, actual[0][5])
+            assertEquals("new", actual[2][5])
+            check_sqls_result_equal """SELECT id FROM avro_append WHERE extra IS NULL AND amount > 0
+                    ORDER BY id LIMIT 1""", "SELECT 1"
+            check_sqls_result_equal "SELECT COUNT(*), COUNT(amount), COUNT(extra) FROM avro_append",
+                    "SELECT 3, 2, 1"
+        }
+        check_sqls_result_equal """SELECT COUNT(*), COUNT(DISTINCT `__paimon_file_path`) >= 2,
+                MIN(`__paimon_row_index`) FROM avro_append""", "SELECT 3, TRUE, 0"
     } finally {
+        sql "UNSET VARIABLE time_zone"
         sql "SWITCH internal"
         sql "DROP CATALOG IF EXISTS ${catalog}"
     }

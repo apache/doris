@@ -63,11 +63,10 @@ suite("test_iceberg_avro_read", "p0,external,iceberg,external_docker,external_do
     String catalogName = "avro_read_catalog"
     sql "SET enable_file_scanner_v2 = true"
     sql "SET time_zone = '+08:00'"
+    String storage = """'s3.endpoint'='http://${host}:${minioPort}', 's3.region'='us-east-1',
+            's3.access_key'='admin', 's3.secret_key'='password', 'use_path_style'='true'"""
     def tvf = { String codec, String format ->
-        return """s3('uri'='s3://warehouse/${namespace}/tvf/${codec}.avro',
-            's3.endpoint'='http://${host}:${minioPort}', 's3.region'='us-east-1',
-            's3.access_key'='admin', 's3.secret_key'='password',
-            'use_path_style'='true', 'format'='${format}')"""
+        return """s3('uri'='s3://warehouse/${namespace}/tvf/${codec}.avro', ${storage}, 'format'='${format}')"""
     }
     for (String codec : ['null', 'deflate', 'snappy', 'zstandard']) {
         String sourceTvf = tvf(codec, 'AVRO')
@@ -75,6 +74,8 @@ suite("test_iceberg_avro_read", "p0,external,iceberg,external_docker,external_do
         "order_qt_tvf_${codec}_projection" "SELECT label,id FROM ${sourceTvf} WHERE id >= 3 ORDER BY id"
         "qt_tvf_${codec}_count" "SELECT COUNT(*),COUNT(label),SUM(amount) FROM ${sourceTvf}"
     }
+    check_sqls_result_equal "SELECT id,label,items,amount,day,clock FROM ${tvf('bzip2', 'avro')} ORDER BY id",
+            "SELECT id,label,items,amount,day,clock FROM ${tvf('null', 'avro')} ORDER BY id"
     qt_tvf_empty "SELECT COUNT(*) FROM ${tvf('empty', 'avro')}"
     sql "SWITCH internal"
     sql "CREATE DATABASE IF NOT EXISTS ${namespace}"
@@ -85,6 +86,26 @@ suite("test_iceberg_avro_read", "p0,external,iceberg,external_docker,external_do
     sql "INSERT INTO avro_tvf_import SELECT id,label,amount FROM ${tvf('snappy', 'avro')}"
     order_qt_tvf_insert "SELECT * FROM avro_tvf_import ORDER BY id"
     sql "TRUNCATE TABLE avro_tvf_import"
+    // Mix codecs with an empty container. Exercise both explicit and suffix-inferred Avro.
+    for (boolean explicit : [true, false]) {
+        String label = "avro_broker_" + UUID.randomUUID().toString().replace("-", "")
+        String formatClause = explicit ? 'FORMAT AS "avro"' : ''
+        sql """LOAD LABEL ${label} (
+            DATA INFILE ("s3://warehouse/${namespace}/tvf/empty.avro",
+                         "s3://warehouse/${namespace}/tvf/snappy.avro",
+                         "s3://warehouse/${namespace}/tvf/bzip2.avro")
+            INTO TABLE avro_tvf_import ${formatClause}
+            WHERE id >= 3
+        ) WITH S3 (${storage}) PROPERTIES ("strict_mode"="true")"""
+        waitForBrokerLoadDone(label, 120)
+        def loads = sql("SHOW LOAD WHERE LABEL = '${label}'")
+        assertEquals(1, loads.size())
+        assertEquals("FINISHED", loads[0][2])
+        check_sqls_result_equal "SELECT id,label,amount FROM avro_tvf_import ORDER BY id",
+                """SELECT id,label,amount FROM ${tvf('null','avro')} WHERE id >= 3
+                   UNION ALL SELECT id,label,amount FROM ${tvf('null','avro')} WHERE id >= 3 ORDER BY id"""
+        sql "TRUNCATE TABLE avro_tvf_import"
+    }
     String streamData = output.readLines().find { it.startsWith('AVRO_STREAM_BASE64 ') }.split(' ')[1]
     File streamFile = File.createTempFile('doris-avro-', '.avro')
     streamFile.bytes = streamData.decodeBase64()
