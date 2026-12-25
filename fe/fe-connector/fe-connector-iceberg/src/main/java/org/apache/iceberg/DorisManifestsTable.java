@@ -25,6 +25,8 @@ import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.StructProjection;
 
+import org.apache.doris.connector.iceberg.IcebergAvroInputFile;
+
 import java.nio.ByteBuffer;
 import java.util.AbstractList;
 import java.util.List;
@@ -78,10 +80,7 @@ public final class DorisManifestsTable extends ManifestsTable {
                 // metadata rows must still be projected/formatted lazily like external lists.
                 CloseableIterable<ManifestFile> manifests = inline
                         ? CloseableIterable.withNoopClose(scan.snapshot().allManifests(table().io()))
-                        : InternalData.read(FileFormat.AVRO, input).setRootType(GenericManifestFile.class)
-                                .setCustomType(ManifestFile.PARTITION_SUMMARIES_ELEMENT_ID,
-                                        GenericPartitionFieldSummary.class)
-                                .project(ManifestFile.schema()).build();
+                        : openManifests(input);
                 return CloseableIterable.transform(manifests, manifest -> {
                     checkCancelled.run();
                     return projection.wrap(new ManifestRow(manifest, specs, checkCancelled));
@@ -118,6 +117,19 @@ public final class DorisManifestsTable extends ManifestsTable {
                 return List.of(this);
             }
         };
+    }
+
+    private static CloseableIterable<ManifestFile> openManifests(InputFile input) {
+        IcebergAvroInputFile owned = new IcebergAvroInputFile(input);
+        CloseableIterable<ManifestFile> manifests = InternalData.read(FileFormat.AVRO, owned)
+                .setRootType(GenericManifestFile.class)
+                .setCustomType(ManifestFile.PARTITION_SUMMARIES_ELEMENT_ID, GenericPartitionFieldSummary.class)
+                .project(ManifestFile.schema()).build();
+        return CloseableIterable.combine(manifests, () -> {
+            try (IcebergAvroInputFile ignored = owned) {
+                manifests.close();
+            }
+        });
     }
 
     private static final class ManifestRow implements StructLike {

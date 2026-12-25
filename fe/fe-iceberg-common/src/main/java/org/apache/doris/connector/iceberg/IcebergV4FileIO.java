@@ -45,6 +45,7 @@ import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.util.JsonUtil;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -265,10 +266,10 @@ public final class IcebergV4FileIO implements FileIO {
         MetadataHeader header = null;
         RuntimeException nonAvroCandidate = null;
         try {
-            if (path.startsWith("/") && relative != null && file.encryptionKeyID() != null) {
-                checkEncryptedManifestHeader(relative);
+            if (relative != null && (!path.startsWith("/") || file.encryptionKeyID() == null
+                    || checkEncryptedManifestHeader(relative))) {
+                header = existingAvroHeader(file, relative);
             }
-            header = relative == null ? null : existingAvroHeader(file, relative);
         } catch (RuntimeException failure) {
             if (!path.startsWith("/") || !(failure instanceof MetadataFormatMismatch
                     || (failure instanceof RuntimeIOException
@@ -298,11 +299,11 @@ public final class IcebergV4FileIO implements FileIO {
         throw new NotFoundException("Cannot find manifest list for snapshot %s: %s", snapshotId, path);
     }
 
-    private void checkEncryptedManifestHeader(String location) {
+    private boolean checkEncryptedManifestHeader(String location) {
         try {
             InputFile raw = delegate.newInputFile(location);
             if (!raw.exists()) {
-                return;
+                return false;
             }
             // Namespace collisions can fail in AGS1 before Avro opens. Inspect only the public header;
             // valid AGS1 followed by truncation or a bad tag must still fail rather than probe another file.
@@ -319,10 +320,11 @@ public final class IcebergV4FileIO implements FileIO {
                     throw new MetadataFormatMismatch();
                 }
             }
-        } catch (NotFoundException missing) {
-            // exists() cannot pin an unrelated candidate: it may disappear before stat/open. Match
-            // existingAvroHeader's missing-object behavior while leaving permission and auth failures terminal.
-            return;
+            return true;
+        } catch (NotFoundException | FileNotFoundException missing) {
+            // S3A may defer the first GET until read. Never reopen a vanished relative candidate,
+            // and let permission, truncation and authentication failures remain terminal.
+            return false;
         } catch (IOException failure) {
             throw new RuntimeIOException(failure, "Cannot read encrypted manifest header");
         }
@@ -421,8 +423,10 @@ public final class IcebergV4FileIO implements FileIO {
     private static MetadataHeader readAvroHeader(InputFile input) {
         try {
             Map<String, String> metadata;
-            try (CloseableIterable<?> header = InternalData.read(FileFormat.AVRO, input)
-                    .project(new Schema()).build()) {
+            // A first-block failure may occur before Avro registers its reader for cleanup.
+            try (IcebergAvroInputFile owned = new IcebergAvroInputFile(input);
+                    CloseableIterable<?> header = InternalData.read(FileFormat.AVRO, owned)
+                            .project(new Schema()).build()) {
                 metadata = ((AvroIterable<?>) header).getMetadata();
             }
             String snapshot = metadata.get("snapshot-id");

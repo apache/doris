@@ -694,11 +694,13 @@ public class IcebergScanPlanProviderTest {
                     opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
             ConnectorScanRequest request = ConnectorScanRequest.builder(
                     new IcebergTableHandle("db1", "orc_encrypted_deletes"), List.of()).build();
+            ConnectorSession session = new FakeScanSession("UTC", Collections.emptyMap())
+                    .withScope(new TestStatementScope());
             org.junit.jupiter.api.function.ThrowingSupplier<List<ConnectorScanRange>> plan = () -> {
                 if (!streaming) {
-                    return provider.planScan(emptySession(), request);
+                    return provider.planScan(session, request);
                 }
-                try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+                try (ConnectorSplitSource source = provider.streamSplits(session, request)) {
                     return drain(source);
                 }
             };
@@ -709,6 +711,8 @@ public class IcebergScanPlanProviderTest {
             }
             List<ConnectorScanRange> ranges = Assertions.assertDoesNotThrow(plan);
             Assertions.assertEquals(1, ranges.size());
+            Assertions.assertTrue(IcebergStatementScope.rewritableDeleteSupply(session).isEmpty(),
+                    "Read-only encrypted scans must not retain a second copy of deletion vector keys");
             TFileRangeDesc range = populate(ranges.get(0));
             Assertions.assertEquals(TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES, range.getFormatType());
             Assertions.assertFalse(range.getTableFormatParams().getIcebergParams().isSetEncryptionInfo());
