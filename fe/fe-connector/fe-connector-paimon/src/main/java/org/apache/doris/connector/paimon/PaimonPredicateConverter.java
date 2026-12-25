@@ -64,7 +64,7 @@ public class PaimonPredicateConverter {
     private final List<String> fieldNames;
     private final List<DataType> fieldTypes;
     private final boolean dropTimestampPredicates;
-    private final Set<String> residualStrings;
+    private final Set<String> residualColumns;
 
     public PaimonPredicateConverter(RowType rowType) {
         this(rowType, false);
@@ -74,8 +74,8 @@ public class PaimonPredicateConverter {
         this(rowType, dropTimestampPredicates, Set.of());
     }
 
-    PaimonPredicateConverter(RowType rowType, boolean dropTimestampPredicates, Set<String> residualStrings) {
-        this.residualStrings = residualStrings;
+    PaimonPredicateConverter(RowType rowType, boolean dropTimestampPredicates, Set<String> residualColumns) {
+        this.residualColumns = residualColumns;
         this.builder = new PredicateBuilder(rowType);
         this.dropTimestampPredicates = dropTimestampPredicates;
         this.fieldNames = rowType.getFields().stream()
@@ -281,7 +281,7 @@ public class PaimonPredicateConverter {
     }
 
     private boolean requiresResidual(ConnectorColumnRef column) {
-        if (!dropTimestampPredicates && residualStrings.isEmpty()) {
+        if (!dropTimestampPredicates && residualColumns.isEmpty()) {
             return false;
         }
         int idx = fieldNames.indexOf(column.getColumnName().toLowerCase(Locale.ROOT));
@@ -292,11 +292,7 @@ public class PaimonPredicateConverter {
         DataTypeRoot root = type.getTypeRoot();
         return (dropTimestampPredicates && (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
                 || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE))
-                || residualStrings.contains(fieldNames.get(idx));
-    }
-
-    static boolean isStringType(DataType type) {
-        return type.getTypeRoot() == DataTypeRoot.CHAR || type.getTypeRoot() == DataTypeRoot.VARCHAR;
+                || residualColumns.contains(fieldNames.get(idx));
     }
 
     /**

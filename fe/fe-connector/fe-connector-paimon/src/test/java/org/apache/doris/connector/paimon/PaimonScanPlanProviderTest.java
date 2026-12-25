@@ -676,6 +676,74 @@ public class PaimonScanPlanProviderTest {
         }
     }
 
+    @Test
+    public void nativeCastsKeepOnlyCompatibleLeafConversions() {
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.INT(), DataTypes.TINYINT()));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.DOUBLE(), DataTypes.DECIMAL(3, 2)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.DECIMAL(9, 4), DataTypes.DECIMAL(9, 2)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(
+                DataTypes.ARRAY(DataTypes.INT()), DataTypes.ARRAY(DataTypes.TIMESTAMP(3))));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.INT(), DataTypes.BIGINT()));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.FLOAT(), DataTypes.DOUBLE()));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.DECIMAL(9, 2), DataTypes.DECIMAL(12, 4)));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.TIMESTAMP(6), DataTypes.TIMESTAMP(3)));
+    }
+
+    @Test
+    public void projectionCannotChangeHistoricalNumericConversions(@TempDir Path warehouse) throws Exception {
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        TimestampHistoryFileIO io = new TimestampHistoryFileIO(context);
+        try (Catalog catalog = new FileSystemCatalog(io, new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("a", DataTypes.VARCHAR(10))
+                    .column("b", DataTypes.INT()).column("c", DataTypes.INT()).column("d", DataTypes.DOUBLE())
+                    .column("e", DataTypes.INT()).option("file.format", "parquet").build(), false);
+            FileStoreTable old = (FileStoreTable) catalog.getTable(id);
+            BatchWriteBuilder writer = old.newBatchWriteBuilder();
+            try (BatchTableWrite write = writer.newWrite(); BatchTableCommit commit = writer.newCommit()) {
+                write.write(GenericRow.of(BinaryString.fromString("abcdef"), 20240101, 383, 1.005, 7));
+                commit.commit(write.prepareCommit());
+            }
+            catalog.alterTable(id, Arrays.asList(
+                    SchemaChange.updateColumnType("a", DataTypes.VARCHAR(3), true),
+                    SchemaChange.updateColumnType("b", DataTypes.TIMESTAMP(3), true),
+                    SchemaChange.updateColumnType("c", DataTypes.TINYINT(), true),
+                    SchemaChange.updateColumnType("d", DataTypes.DECIMAL(3, 2), true),
+                    SchemaChange.updateColumnType("e", DataTypes.BIGINT(), true)), false);
+            FileStoreTable current = (FileStoreTable) catalog.getTable(id);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of());
+            handle.setPaimonTable(current);
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = current;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops, context);
+            ConnectorSession session = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
+            List<ConnectorColumnHandle> widened = List.of(new PaimonColumnHandle("e", 4));
+            Assertions.assertTrue(provider.planScan(session, ConnectorScanRequest.builder(handle, widened)
+                    .build()).get(0).isNativeReadRange());
+            for (int index = 1; index <= 3; index++) {
+                ConnectorColumnHandle column = new PaimonColumnHandle(current.rowType().getFieldNames().get(index), index);
+                for (boolean sibling : new boolean[] {false, true}) {
+                    List<ConnectorColumnHandle> columns = sibling
+                            ? List.of(new PaimonColumnHandle("a", 0), column) : List.of(column);
+                    Assertions.assertFalse(provider.planScan(session, ConnectorScanRequest.builder(handle, columns)
+                            .build()).get(0).isNativeReadRange(), "index=" + index + " sibling=" + sibling);
+                }
+            }
+            ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("c", ConnectorType.of("TINYINT")), ConnectorLiteral.ofInt(127));
+            Map<String, String> props = provider.getScanNodeProperties(session, handle, widened, Optional.of(filter));
+            List<Predicate> pushed = InstantiationUtil.deserializeObject(
+                    Base64.getDecoder().decode(props.get("paimon.predicate")), getClass().getClassLoader());
+            Assertions.assertTrue(pushed.isEmpty(), "383 is 127 after Paimon's narrowing cast");
+            int reads = io.schemaReads;
+            provider.requiresTimestampPrecisionRepair(
+                    sessionWithProps(Collections.emptyMap(), new TestStatementScope()), current, handle);
+            Assertions.assertEquals(reads, io.schemaReads, "a warm catalog must reuse committed schemas");
+        }
+    }
+
     private static List<Arguments> historicalStringCasts() {
         BinaryString text = BinaryString.fromString("abcdef");
         return Arrays.asList(
@@ -899,6 +967,14 @@ public class PaimonScanPlanProviderTest {
             ro.setSysBaseTable(fallback);
             Table readOptimized = new ReadOptimizedTable(fallback);
             ro.setPaimonTable(readOptimized);
+            // Equal system aliases retain independently resolved source generations.
+            PaimonTableHandle earlier = PaimonTableHandle.forSystemTable("db", "fallback", "ro", false);
+            earlier.setSysBaseTable(main);
+            Table previous = new ReadOptimizedTable(main);
+            earlier.setPaimonTable(previous);
+            Assertions.assertEquals(earlier, ro);
+            Assertions.assertFalse(provider.requiresTimestampPrecisionRepair(session, previous, earlier));
+            Assertions.assertTrue(provider.requiresTimestampPrecisionRepair(session, readOptimized, ro));
             Assertions.assertTrue(provider.requiresTimestampPrecisionRepair(
                     sessionWithProps(Collections.emptyMap()), readOptimized, ro),
                     "$ro history reads must also stay inside the plugin authentication scope");
@@ -1007,6 +1083,7 @@ public class PaimonScanPlanProviderTest {
         private final transient RecordingConnectorContext context;
         private boolean requireAuthentication;
         private int schemaLists;
+        private int schemaReads;
 
         private TimestampHistoryFileIO(RecordingConnectorContext context) {
             this.context = context;
@@ -1026,6 +1103,9 @@ public class PaimonScanPlanProviderTest {
         @Override
         public org.apache.paimon.fs.SeekableInputStream newInputStream(org.apache.paimon.fs.Path path)
                 throws IOException {
+            if (path.getName().startsWith("schema-")) {
+                schemaReads++;
+            }
             if (requireAuthentication && path.getName().startsWith("schema-")) {
                 Assertions.assertTrue(context.authDepth > 0, "schema loading must be authenticated");
             }
