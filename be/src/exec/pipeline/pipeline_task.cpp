@@ -160,7 +160,6 @@ Status PipelineTask::prepare(const std::vector<TScanRangeParams>& scan_range, co
     RETURN_IF_ERROR(_extract_dependencies());
     if (auto fragment = _fragment_context.lock()) {
         if (fragment->get_query_ctx()->is_cancelled()) {
-            unblock_all_dependencies();
             return fragment->get_query_ctx()->exec_status();
         }
     } else {
