@@ -1199,6 +1199,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 : Collections.emptySet();
 
         // Schema IDs are branch-local, even when both branches expose the same current row type.
+        // Only a single physical source can use this relation's catalog key.
+        PaimonTableHandle historyHandle = paimonHandle.isSystemTable() || usesFallbackRead(table, paimonHandle)
+                ? null : paimonHandle;
         Map<FileStoreTable, NativeCastChecks> branchChecks = new java.util.IdentityHashMap<>();
         Map<FileStoreTable, Map<Long, Boolean>> nativeCastSchemas = new java.util.IdentityHashMap<>();
         Set<Integer> readFieldIds = scanReadFieldIds(rowType, columns, filter);
@@ -1244,9 +1247,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     && !needsNanosecondReader && !usesFallbackRead(table, paimonHandle)) {
                 Optional<List<PaimonScanRange>> blobRanges = withSchemaHistoryAuthentication(() ->
                         new PaimonBlobScanPlanner((FileStoreTable) table, path -> normalizeUri(path, vendedToken),
-                                anchor -> !checkNativeCasts || supportsBlobAnchor((FileStoreTable) table, scanReadType,
-                                        anchor, nativeCastSchemas.computeIfAbsent((FileStoreTable) table,
-                                                ignored -> new HashMap<>())))
+                                anchor -> !checkNativeCasts || supportsBlobAnchor(historyHandle, (FileStoreTable) table,
+                                        scanReadType, anchor, nativeCastSchemas.computeIfAbsent(
+                                                (FileStoreTable) table, ignored -> new HashMap<>())))
                                 .planAppend(dataSplit, projectedNames, partitionValues,
                                         blobTargetSplitSize, weightDenominator));
                 if (blobRanges.isPresent()) {
@@ -1273,7 +1276,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     && legacyOrcSchemaTable.get() instanceof FileStoreTable schemaSource) {
                 FileStoreTable splitTable = legacyOrcSplitTable(schemaSource, dataSplit);
                 NativeCastChecks checks = branchChecks.computeIfAbsent(splitTable, branch ->
-                        new NativeCastChecks(branch, nativeCastSchemas.computeIfAbsent(branch, k -> new HashMap<>()),
+                        new NativeCastChecks(historyHandle, branch,
+                                nativeCastSchemas.computeIfAbsent(branch, k -> new HashMap<>()),
                                 () -> branch == table ? scanReadType : branchReadType(rowType, branch, readFieldIds)));
                 needsSdkCast = checks.requiresSdkCast(optRawFiles.get(), readsTimestamp);
             }
@@ -1358,11 +1362,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         return ranges;
     }
 
-    private static boolean supportsBlobAnchor(FileStoreTable table, RowType readType, DataFileMeta anchor,
-            Map<Long, Boolean> schemaCasts) {
+    private boolean supportsBlobAnchor(PaimonTableHandle handle, FileStoreTable table, RowType readType,
+            DataFileMeta anchor, Map<Long, Boolean> schemaCasts) {
         // Companion-file planning bypasses convertToRawFiles, but the anchor has the same casts.
-        return !schemaCasts.computeIfAbsent(anchor.schemaId(), id ->
-                needsSdkCast(table.schemaManager().schema(id).logicalRowType(), readType));
+        return anchor.schemaId() == table.schema().id() || !schemaCasts.computeIfAbsent(anchor.schemaId(),
+                id -> needsSdkCast(historicalType(handle, table, id), readType));
     }
 
     private static boolean supportsJniPhysicalMetadata(Table table, DataSplit split) {
@@ -1782,7 +1786,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             CastHistory result = new CastHistory();
             Table source = resolveTimestampHistoryTable(table, handle);
             if (source instanceof FileStoreTable data) {
-                collectHistory(data, data.rowType(), handle, result);
+                collectHistory(data, data.rowType(), handle.isSystemTable() ? null : handle, result);
             }
             return result;
         });
@@ -1827,13 +1831,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }
         RowType current = table.rowType();
         SchemaManager manager = base.schemaManager();
-        boolean reusable = handle != null && !handle.isSystemTable()
-                && !PaimonScanParams.preservesBoundSchema(handle.getScanOptions());
         for (long id : manager.listAllIds()) {
             if (id == base.schema().id()) {
                 continue;
             }
-            List<DataField> fields = reusable ? committedFields(handle, manager, id) : manager.schema(id).fields();
+            List<DataField> fields = committedFields(handle, manager, id);
             Map<Integer, DataType> oldTypes = new HashMap<>();
             for (DataField field : fields) {
                 oldTypes.put(field.id(), field.type());
@@ -1854,7 +1856,14 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }
     }
 
+    private RowType historicalType(PaimonTableHandle handle, FileStoreTable branch, long id) {
+        return new RowType(committedFields(handle, branch.schemaManager(), id));
+    }
+
     private List<DataField> committedFields(PaimonTableHandle handle, SchemaManager manager, long id) {
+        if (handle == null) {
+            return manager.schema(id).fields();
+        }
         // Share immutable schema files with the native schema dictionary across statements.
         return schemaAtMemo.getOrLoad(handle, id, () -> {
             TableSchema schema = manager.schema(id);
@@ -2832,6 +2841,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     // One instance per branch per scan. Building a RowType validates every field name, so
     // rebuilding it for each split would make planning proportional to splits times table width.
     final class NativeCastChecks {
+        private final PaimonTableHandle handle;
         private final FileStoreTable branch;
         private final long currentSchemaId;
         private final Supplier<RowType> projection;
@@ -2839,7 +2849,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final Map<Long, Boolean> casts;
         private final Map<Long, Boolean> orcTimestamps = new HashMap<>();
 
-        NativeCastChecks(FileStoreTable branch, Map<Long, Boolean> casts, Supplier<RowType> projection) {
+        NativeCastChecks(PaimonTableHandle handle, FileStoreTable branch, Map<Long, Boolean> casts,
+                Supplier<RowType> projection) {
+            this.handle = handle;
             this.branch = branch;
             this.currentSchemaId = branch.schema().id();
             this.casts = casts;
@@ -2852,13 +2864,14 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             for (RawFile file : files) {
                 long id = file.schemaId();
                 if (id != currentSchemaId && casts.computeIfAbsent(id, key -> withSchemaHistoryAuthentication(() ->
-                        needsSdkCast(branch.schemaManager().schema(key).logicalRowType(), projection.get())))) {
+                        needsSdkCast(historicalType(handle, branch, key), projection.get())))) {
                     return true;
                 }
                 // Legacy ORC can require timezone conversion even for the current schema.
                 if (readsTimestamp && file.path().endsWith(".orc")
                         && orcTimestamps.computeIfAbsent(id, key -> withSchemaHistoryAuthentication(() ->
-                                needsOrcTimestampCast(branch, key, projection.get(), fieldIds.get())))) {
+                                needsOrcTimestampCast(branch, projection.get(), fieldIds.get(),
+                                        () -> historicalType(handle, branch, key))))) {
                     return true;
                 }
             }
@@ -2877,21 +2890,22 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
         for (RawFile file : rawFiles.get()) {
             if (file.path().endsWith(".orc") && schemaTimestamps.computeIfAbsent(file.schemaId(),
-                    id -> needsOrcTimestampCast(branch, id, readType, readFieldIds))) {
+                    id -> needsOrcTimestampCast(branch, readType, readFieldIds,
+                            () -> branch.schemaManager().schema(id).logicalRowType()))) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean needsOrcTimestampCast(FileStoreTable branch, long id, RowType readType,
-            Set<Integer> readFieldIds) {
+    private static boolean needsOrcTimestampCast(FileStoreTable branch, RowType readType,
+            Set<Integer> readFieldIds, Supplier<RowType> loadHistory) {
         boolean legacyLtz = new org.apache.paimon.options.Options(branch.options()).get(
                 org.apache.paimon.format.OrcOptions.ORC_TIMESTAMP_LTZ_LEGACY_TYPE);
         if (!legacyLtz && !containsTimestampType(readType)) {
             return false;
         }
-        RowType historicalType = branch.schemaManager().schema(id).logicalRowType();
+        RowType historicalType = loadHistory.get();
         // Only LTZ fields present in the file need timezone conversion. Native ORC also
         // rounds nanoseconds before the precision cast, potentially crossing a second.
         return (legacyLtz && readsTimestampLtz(historicalType, readFieldIds))

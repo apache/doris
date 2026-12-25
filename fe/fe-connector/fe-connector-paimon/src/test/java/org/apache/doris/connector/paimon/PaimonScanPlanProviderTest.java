@@ -653,7 +653,7 @@ public class PaimonScanPlanProviderTest {
                     });
             PaimonScanPlanProvider.NativeCastChecks checks = new PaimonScanPlanProvider(
                     PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps())
-                    .new NativeCastChecks(counted, new HashMap<>(), () -> {
+                    .new NativeCastChecks(null, counted, new HashMap<>(), () -> {
                         projections.incrementAndGet();
                         return table.rowType();
                     });
@@ -741,6 +741,24 @@ public class PaimonScanPlanProviderTest {
             provider.requiresTimestampPrecisionRepair(
                     sessionWithProps(Collections.emptyMap(), new TestStatementScope()), current, handle);
             Assertions.assertEquals(reads, io.schemaReads, "a warm catalog must reuse committed schemas");
+
+            Map<String, String> options = PaimonScanParams.withBoundSchema(
+                    PaimonScanParams.pinOptionsToSnapshot(Collections.emptyMap(), 1L), current.schema().id());
+            options.putAll(PaimonSchemaPin.capture(current, current.schema().id(), 1L));
+            PaimonTableHandle pinned = handle.withScanOptions(options);
+            for (PaimonTableHandle scan : List.of(handle, pinned)) {
+                ConnectorScanRequest request = ConnectorScanRequest.builder(scan, widened)
+                        .filter(Optional.of(filter)).build();
+                int before = io.initialSchemaReads;
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    ConnectorSession fresh = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
+                    Assertions.assertFalse(provider.planScan(fresh, request).isEmpty());
+                    provider.getScanNodeProperties(fresh, scan, widened, Optional.of(filter));
+                    // The pin has its own generation. Pruning, physical files, and the dictionary
+                    // must all share its first schema-0 load, even across statement scopes.
+                    Assertions.assertEquals(before + (scan == pinned ? 1 : 0), io.initialSchemaReads);
+                }
+            }
         }
     }
 
@@ -1084,6 +1102,7 @@ public class PaimonScanPlanProviderTest {
         private boolean requireAuthentication;
         private int schemaLists;
         private int schemaReads;
+        private int initialSchemaReads;
 
         private TimestampHistoryFileIO(RecordingConnectorContext context) {
             this.context = context;
@@ -1105,6 +1124,9 @@ public class PaimonScanPlanProviderTest {
                 throws IOException {
             if (path.getName().startsWith("schema-")) {
                 schemaReads++;
+                if (path.getName().equals("schema-0")) {
+                    initialSchemaReads++;
+                }
             }
             if (requireAuthentication && path.getName().startsWith("schema-")) {
                 Assertions.assertTrue(context.authDepth > 0, "schema loading must be authenticated");
