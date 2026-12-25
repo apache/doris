@@ -94,19 +94,19 @@ Status TabletReader::_capture_rs_readers(const ReaderParams& read_params) {
     for (int i = 0; i < _keys_param.start_keys.size(); ++i) {
         // lower bound
         RowCursor& start_key = _keys_param.start_keys[i];
-        RowCursor& end_key = _keys_param.end_keys[i];
-
-        if (!is_lower_key_included) {
-            if (compare_row_key(start_key, end_key) >= 0) {
-                VLOG_NOTICE << "return EOF when lower key not include"
-                            << ", start_key=" << start_key.to_string()
-                            << ", end_key=" << end_key.to_string();
-                eof = true;
-                break;
-            }
-        } else {
-            if (compare_row_key(start_key, end_key) > 0) {
-                VLOG_NOTICE << "return EOF when lower key include="
+        if (i < _keys_param.end_keys.size()) {
+            RowCursor& end_key = _keys_param.end_keys[i];
+            const int cmp = compare_row_key(start_key, end_key);
+            // When end_key is a shorter prefix (e.g. (k1) representing (k1, +inf) for an
+            // unbounded trailing string key), compare_row_key only compares the shared prefix:
+            // an inclusive prefix spans all (k1, *), whereas an exclusive prefix stops before k1.
+            const bool empty_on_equal = start_key.field_count() > end_key.field_count()
+                                                ? !is_upper_key_included
+                                                : !is_lower_key_included;
+            if (cmp > 0 || (cmp == 0 && empty_on_equal)) {
+                VLOG_NOTICE << "return EOF when key range is empty"
+                            << ", lower_include=" << is_lower_key_included
+                            << ", upper_include=" << is_upper_key_included
                             << ", start_key=" << start_key.to_string()
                             << ", end_key=" << end_key.to_string();
                 eof = true;
@@ -357,13 +357,39 @@ Status TabletReader::_init_keys_param(const ReaderParams& read_params) {
     }
 
     size_t end_key_size = read_params.end_key.size();
-    //_keys_param.end_keys.resize(end_key_size);
+    if (end_key_size == 0) {
+        _keys_param.end_keys.clear();
+        return Status::OK();
+    }
+    if (end_key_size != start_key_size) {
+        return Status::Error<INVALID_ARGUMENT>(
+                "The end_key.size={} not equals the start_key.size={}", end_key_size,
+                start_key_size);
+    }
+    size_t end_scan_key_size = read_params.end_key.front().size();
+    if (end_scan_key_size > scan_key_size) {
+        return Status::Error<INVALID_ARGUMENT>(
+                "The end_key.front().size={} is bigger than scan_key_size={}", end_scan_key_size,
+                scan_key_size);
+    }
+    if (end_scan_key_size == 0) {
+        for (size_t i = 0; i < end_key_size; ++i) {
+            if (read_params.end_key[i].size() != 0) {
+                return Status::Error<INVALID_ARGUMENT>(
+                        "The end_key.at({}).size={}, not equals the end_scan_key_size=0", i,
+                        read_params.end_key[i].size());
+            }
+        }
+        _keys_param.end_keys.clear();
+        return Status::OK();
+    }
+
     std::vector<RowCursor>(end_key_size).swap(_keys_param.end_keys);
     for (size_t i = 0; i < end_key_size; ++i) {
-        if (read_params.end_key[i].size() != scan_key_size) {
+        if (read_params.end_key[i].size() != end_scan_key_size) {
             return Status::Error<INVALID_ARGUMENT>(
-                    "The end_key.at({}).size={}, not equals the scan_key_size={}", i,
-                    read_params.end_key[i].size(), scan_key_size);
+                    "The end_key.at({}).size={}, not equals the end_scan_key_size={}", i,
+                    read_params.end_key[i].size(), end_scan_key_size);
         }
 
         Status res = _keys_param.end_keys[i].init(_tablet_schema, read_params.end_key[i]);
