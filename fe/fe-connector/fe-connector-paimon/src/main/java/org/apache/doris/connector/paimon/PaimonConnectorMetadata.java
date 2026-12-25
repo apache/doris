@@ -550,11 +550,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
      * {@code "main"}: non-"main" branch system tables are unsupported (legacy parity, see
      * {@code PaimonSysExternalTable#getSysPaimonTable}).
      *
-     * <p>{@code forceJni} mirrors legacy {@code PaimonScanNode.shouldForceJniForSystemTable}: only
-     * {@code binlog} / {@code audit_log} / {@code row_tracking} are NAME-forced to the JNI reader (the
-     * {@link PaimonScanParams#requiresPaimonReader} set). Other sys tables ("ro", metadata tables) are NOT
-     * force-forced here; their JNI-vs-native routing is decided at scan time by split type (T19), so this
-     * must not over-force.
+     * <p>{@link PaimonScanParams#requiresPaimonSdkReader} identifies system tables whose rows
+     * cannot be reconstructed from raw files. The scan planner selects Rust or JNI for those tables.
      */
     @Override
     public Optional<ConnectorTableHandle> getSysTableHandle(ConnectorSession session,
@@ -617,9 +614,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
         // #65984 widened the name-forced set to include row_tracking: like binlog/audit_log its rows
         // are materialized by the paimon reader itself, so the native reader would return wrong rows.
         // Single source of truth with the sys-table capability matrix (PaimonScanParams).
-        boolean forceJni = PaimonScanParams.requiresPaimonReader(sys);
         PaimonTableHandle handle = PaimonTableHandle.forSystemTable(
-                base.getDatabaseName(), base.getTableName(), sys, forceJni);
+                base.getDatabaseName(), base.getTableName(), sys, PaimonScanParams.requiresPaimonSdkReader(sys));
         handle.setPaimonTable(sysTable);
         handle.setSysBaseTable(sysBase);
         // Validation must retain the decorated relation generation, while sysBaseTable intentionally

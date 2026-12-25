@@ -82,7 +82,7 @@ final class PaimonRustReaderCapabilities {
         // Mirror TableRead::read_pk. Streaming files and materialized DV splits bypass
         // sort-merge entirely. Even a single non-raw file can retain batches during reduction.
         boolean merge = primaryKey && !split.isStreaming() && (deletionVectors
-                ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
+                ? !PaimonRustReadChecks.isFullyMaterializedPkDvSplit(split)
                 : requiresReduction || !split.rawConvertible());
         if (merge && split.dataFiles().size() > MAX_MERGE_FILES) {
             return false;

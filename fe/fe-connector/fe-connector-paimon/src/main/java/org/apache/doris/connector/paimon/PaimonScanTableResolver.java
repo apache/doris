@@ -246,11 +246,7 @@ final class PaimonScanTableResolver {
         return resolveScanTable(paimonHandle);
     }
 
-    FileStoreTable rustSource(ConnectorSession session, Table table, PaimonTableHandle handle) {
-        if (session == null || PaimonScanUtils.isForceJniScannerEnabled(session)
-                || !Boolean.parseBoolean(session.getSessionProperties().get("enable_paimon_rust_reader"))) {
-            return null;
-        }
+    FileStoreTable rustSource(Table table, PaimonTableHandle handle) {
         if (!handle.isSystemTable()) {
             return table instanceof FileStoreTable ? (FileStoreTable) table : null;
         }

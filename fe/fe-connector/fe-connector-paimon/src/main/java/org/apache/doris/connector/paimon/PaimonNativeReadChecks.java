@@ -43,6 +43,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -55,35 +56,63 @@ import java.util.stream.Collectors;
 /** Checks physical files and historical schemas before native reads. */
 final class PaimonNativeReadChecks {
     private final PaimonScanTableResolver tables;
+    private final Table table;
+    private final Supplier<Table> schemaTable;
+    private final boolean hasTimestamp;
+    private final Map<FileStoreTable, Map<Long, Boolean>> orcSchemas = new IdentityHashMap<>();
+    private final Map<FileStoreTable, Map<Long, Boolean>> timestampSchemas = new IdentityHashMap<>();
 
-    PaimonNativeReadChecks(PaimonScanTableResolver tables) {
+    PaimonNativeReadChecks(PaimonScanTableResolver tables, Table table, PaimonTableHandle handle) {
         this.tables = tables;
+        this.table = table;
+        this.schemaTable = com.google.common.base.Suppliers.memoize(() -> tables.resolveSchemaDictTable(table, handle));
+        this.hasTimestamp = PaimonScanTableResolver.containsTimestampType(table.rowType());
     }
 
-    // Raw files alone cannot reproduce binlog merge or audit row-kind semantics.
-    static boolean shouldUseNativeReader(boolean forceJni, boolean forceJniScanner,
-            Optional<List<RawFile>> optRawFiles) {
-        return shouldUseNativeReader(forceJni, forceJniScanner, false, optRawFiles);
+    Table schemaTable() {
+        return schemaTable.get();
     }
 
-    static boolean shouldUseNativeReader(boolean forceJni, boolean forceJniScanner,
-            boolean hasVariantProjection, Optional<List<RawFile>> optRawFiles) {
-        Set<Long> physicalVariantSchemaIds = hasVariantProjection && optRawFiles.isPresent()
-                ? optRawFiles.get().stream().map(RawFile::schemaId).collect(Collectors.toSet())
-                : Collections.emptySet();
-        return shouldUseNativeReader(forceJni, forceJniScanner, hasVariantProjection,
-                physicalVariantSchemaIds, optRawFiles);
+    boolean requiresTimestampReader(DataSplit split, Optional<List<RawFile>> files, Set<Integer> readFieldIds) {
+        if (!hasTimestamp) {
+            return false;
+        }
+        FileStoreTable source = legacyOrcSplitTable(
+                (FileStoreTable) schemaTable.get(), split);
+        Set<Integer> fields = branchReadFieldIds(
+                table.rowType(), source.rowType(), readFieldIds);
+        return tables.withSchemaHistoryAuthentication(() ->
+                requiresCrossFamilyTimestampReader(source, files, fields,
+                        timestampSchemas.computeIfAbsent(source, ignored -> new HashMap<>()))
+                || requiresOrcTimestampReader(source, files, fields,
+                        orcSchemas.computeIfAbsent(source, ignored -> new HashMap<>())));
     }
 
-    static boolean shouldUseNativeReader(boolean forceJni, boolean forceJniScanner,
-            boolean hasVariantProjection, Set<Long> physicalVariantSchemaIds,
-            Optional<List<RawFile>> optRawFiles) {
-        // An ORC file is safe only when its historical physical schema predates the projected Variant
-        // field; BE never needs to install a Variant schema override for that file. All JNI forcing remains
-        // unconditional because the JNI scanner supports the Variant execution carrier.
-        return !forceJni && !forceJniScanner && (hasVariantProjection
-                ? supportNativeVariantReader(optRawFiles, physicalVariantSchemaIds)
-                : supportNativeReader(optRawFiles));
+    boolean supportsBlobAnchor(FileStoreTable table, RowType readType, DataFileMeta anchor) {
+        Map<Long, Boolean> schemaTimestamps = timestampSchemas.computeIfAbsent(table, ignored -> new HashMap<>());
+        // Companion-file planning bypasses convertToRawFiles. Preserve the same timestamp fallback
+        // as ordinary native files when a historical timestamp changes family and narrows precision.
+        return !PaimonScanTableResolver.containsTimestampType(readType)
+                || !schemaTimestamps.computeIfAbsent(anchor.schemaId(), id ->
+                        PaimonScanTableResolver.hasTimestampPrecisionNarrowing(
+                                table.schemaManager().schema(id).logicalRowType(), readType, 0, true));
+    }
+
+    boolean supportsJniPhysicalMetadata(DataSplit split) {
+        if (!split.rawConvertible() || split.isStreaming()) {
+            return false;
+        }
+        // Match Paimon's PrimaryKeyTableRawFileSplitReadProvider eligibility, not convertToRawFiles().
+        return schemaTable.get().primaryKeys().isEmpty()
+                || split.dataFiles().stream().allMatch(file -> file.deleteRowCount().isPresent());
+    }
+
+    static boolean supportsRawFiles(Optional<List<RawFile>> files, boolean hasVariantProjection,
+            Set<Long> physicalVariantSchemaIds) {
+        // An ORC schema that predates the projected Variant field needs no schema override.
+        return hasVariantProjection
+                ? supportNativeVariantReader(files, physicalVariantSchemaIds)
+                : supportNativeReader(files);
     }
 
     Set<Long> physicalVariantSchemaIds(Table table, PaimonTableHandle handle,

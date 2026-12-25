@@ -42,14 +42,13 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Chooses the Rust reader only for table, split, storage and backend shapes it can read safely.
+ * Checks whether the Rust SDK can read the table, split and storage configuration.
  * Precision 7-9 timestamps still require JNI because the Arrow nanosecond range is narrower.
- * COUNT(*) metadata ranges bypass this selector entirely.
+ * COUNT(*) metadata ranges bypass these checks.
  */
-final class PaimonRustReaderSelector {
+final class PaimonRustReadChecks {
     static final String BACKEND_CAPABILITY = "paimon-rust-reader";
     private static final String ENABLE_PAIMON_RUST_READER = "enable_paimon_rust_reader";
-    private static final String FORCE_JNI_SCANNER = "force_jni_scanner";
     private static final String DELETION_VECTORS_MERGE_ON_READ = "deletion-vectors.merge-on-read";
     private static final Set<String> VERIFIED_LOCATION_SCHEMES =
             new HashSet<>(Arrays.asList("s3", "s3a", "oss", "hdfs", "file"));
@@ -69,7 +68,7 @@ final class PaimonRustReaderSelector {
     private final boolean partialUpdateOrAggregateWithDeletionVectors;
     private final boolean deletionVectorsMergeOnRead;
 
-    PaimonRustReaderSelector(ConnectorSession session, boolean backendsSupportRust,
+    PaimonRustReadChecks(ConnectorSession session, boolean backendsSupportRust,
             FileStoreTable table,
             Map<String, String> backendStorageProperties, boolean usesFallbackRead,
             boolean incrementalRead, boolean projectedVariant) {
@@ -87,10 +86,6 @@ final class PaimonRustReaderSelector {
         deletionVectorsMergeOnRead = "true".equalsIgnoreCase(mergeOnRead);
 
         String location = table.location().toString();
-        boolean enabled = session != null && "true".equalsIgnoreCase(
-                session.getSessionProperties().get(ENABLE_PAIMON_RUST_READER));
-        boolean forceJniScanner = session != null && "true".equalsIgnoreCase(
-                session.getSessionProperties().get(FORCE_JNI_SCANNER));
         boolean restTokenTable = PaimonTableDescriptor.usesRestDataToken(table);
         boolean unsupportedMergeOption = (mergeEngine == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || mergeEngine == CoreOptions.MergeEngine.AGGREGATE)
@@ -102,7 +97,7 @@ final class PaimonRustReaderSelector {
         boolean scanModeSupported = scanMode == null || "default".equalsIgnoreCase(scanMode)
                 || "latest".equalsIgnoreCase(scanMode) || "latest-full".equalsIgnoreCase(scanMode);
 
-        scanCompatible = enabled && !forceJniScanner
+        scanCompatible = isEnabled(session)
                 && backendsSupportRust
                 && !usesFallbackRead
                 && !options.queryAuthEnabled() && !restTokenTable
@@ -112,6 +107,11 @@ final class PaimonRustReaderSelector {
                         || isRustVerifiedHdfsBackend(backendStorageProperties))
                 && isCredentialProviderTranslatable(location, backendStorageProperties);
         capabilities = new PaimonRustReaderCapabilities(table);
+    }
+
+    static boolean isEnabled(ConnectorSession session) {
+        return session != null && !PaimonScanUtils.isForceJniScannerEnabled(session)
+                && Boolean.parseBoolean(session.getSessionProperties().get(ENABLE_PAIMON_RUST_READER));
     }
 
     boolean canPlanVectorSearch() {

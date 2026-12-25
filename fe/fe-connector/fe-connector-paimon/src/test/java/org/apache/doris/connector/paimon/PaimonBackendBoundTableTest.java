@@ -1028,7 +1028,7 @@ public class PaimonBackendBoundTableTest {
 
     private static PaimonTableHandle sysHandle(String sysTableType, FileStoreTable base) {
         PaimonTableHandle handle = PaimonTableHandle.forSystemTable("db", "tbl", sysTableType,
-                PaimonScanParams.requiresPaimonReader(sysTableType));
+                PaimonScanParams.requiresPaimonSdkReader(sysTableType));
         handle.setSysBaseTable(base);
         return handle;
     }

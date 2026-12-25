@@ -36,7 +36,7 @@ import java.util.Arrays;
  * <p>For native ORC/Parquet reads BE materializes partition columns from this string (columnsFromPath);
  * a wrong string ⇒ wrong materialized rows. The pure static is the established testable seam (the
  * map wrapper {@code getPartitionInfoMap} needs a real {@code BinaryRow}+converter, heavy offline —
- * the same reason {@code shouldUseNativeReader} is tested as a pure static). Each test FAILS before
+ * the same reason {@code supportsRawFiles} is tested as a pure static). Each test FAILS before
  * the fix (raw {@code Object.toString()}) and PASSES after, and encodes WHY (the BE contract), not
  * just WHAT. Offline, no fe-core, no Mockito — pure paimon {@code DataTypes}/{@code Timestamp}.
  */

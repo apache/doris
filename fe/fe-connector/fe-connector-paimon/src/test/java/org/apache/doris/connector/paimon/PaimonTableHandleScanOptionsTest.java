@@ -88,7 +88,7 @@ public class PaimonTableHandleScanOptionsTest {
                 "withScanOptions must preserve primaryKeys");
         Assertions.assertNull(pinned.getSysTableName(),
                 "withScanOptions must preserve sysTableName (null for a normal handle)");
-        Assertions.assertFalse(pinned.isForceJni(),
+        Assertions.assertFalse(pinned.requiresPaimonSdkReader(),
                 "withScanOptions must preserve forceJni");
         Assertions.assertSame(table, pinned.getPaimonTable(),
                 "withScanOptions must carry over the transient Table");
@@ -110,7 +110,7 @@ public class PaimonTableHandleScanOptionsTest {
         Assertions.assertTrue(pinned.isSystemTable(),
                 "withScanOptions must preserve sys-table identity");
         Assertions.assertEquals("binlog", pinned.getSysTableName());
-        Assertions.assertTrue(pinned.isForceJni(),
+        Assertions.assertTrue(pinned.requiresPaimonSdkReader(),
                 "withScanOptions must preserve the forceJni hint");
     }
 

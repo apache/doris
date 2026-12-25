@@ -18,35 +18,137 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.ConnectorContext;
+import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 
+import org.apache.paimon.globalindex.IndexedSplit;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.RawFile;
 
-/** Per-scan policy for ordinary data splits. Each split can have different reader capabilities. */
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * Selects a reader for each ordinary Paimon split.
+ * Raw Parquet and ORC files go to native readers when the projected types and file schemas permit it.
+ * Logical reads (for example, merging primary-key files) use Rust when enabled and supported, else JNI.
+ * Indexed splits must preserve their row selections. COUNT and companion BLOB ranges have dedicated plans.
+ */
 final class PaimonReaderSelector {
     enum Reader {
         NATIVE, RUST, JNI
     }
 
-    private final PaimonRustReaderSelector rust;
-    private final boolean audit;
+    private final PaimonScanProjection projection;
+    final PaimonNativeReadChecks nativeChecks;
+    private final PaimonRustReadChecks rust;
+    private final boolean forceJniScanner;
+    private final boolean requiresLogicalRead;
     private final boolean testRustReader;
+    private final Set<Long> variantSchemas;
+    final boolean audit;
+    final boolean nativeBlob;
+    final List<Integer> blobDescriptorIds;
 
-    PaimonReaderSelector(ConnectorContext context, PaimonRustReaderSelector rust,
-            boolean audit, boolean aggregatePushdown) {
-        this.rust = rust;
-        this.audit = audit;
-        // Scope Rust reader regression coverage to the fixture catalog. Footer aggregates stay native.
-        this.testRustReader = rust != null && !aggregatePushdown && context != null
+    PaimonReaderSelector(ConnectorContext context, ConnectorSession session, ConnectorScanRequest request,
+            Table table, PaimonScanProjection projection, PaimonScanTableResolver tables, List<DataSplit> splits) {
+        PaimonTableHandle handle = (PaimonTableHandle) request.getTableHandle();
+        this.projection = projection;
+        nativeChecks = new PaimonNativeReadChecks(tables, table, handle);
+        forceJniScanner = PaimonScanUtils.isForceJniScannerEnabled(session);
+        requiresLogicalRead = handle.requiresPaimonSdkReader();
+        audit = "audit_log".equals(handle.getSysTableName());
+        variantSchemas = projection.hasVariant
+                ? nativeChecks.physicalVariantSchemaIds(table, handle, table.rowType(), request.getColumns(), splits)
+                : Collections.emptySet();
+        nativeBlob = projection.hasBlob && !requiresLogicalRead && !forceJniScanner
+                && !PaimonScanUtils.usesFallbackRead(table, handle);
+        blobDescriptorIds = nativeBlob ? PaimonBlobScanPlanner.descriptorFieldIds(table, projection.projectedNames)
+                : Collections.emptyList();
+        rust = rustChecks(context, session, request, table, handle, tables);
+        // Keep Rust regression coverage scoped to the fixture catalog. Footer aggregates stay native.
+        testRustReader = rust != null && !request.isAggregatePushdown() && context != null
                 && context.isDebugPointEnabled("PaimonScan.testRustReader." + context.getCatalogName());
     }
 
-    Reader select(DataSplit split, boolean nativeEligible) {
-        if (nativeEligible && !testRustReader) {
-            return Reader.NATIVE;
-        }
-        if (rust != null && !(audit && split.isStreaming()) && rust.canRead(split)) {
+    Reader select(DataSplit split, Optional<List<RawFile>> files) {
+        Reader reader = selectDefaultReader(split, files);
+        // Only Rust regression tests may override an otherwise native read.
+        if (testRustReader && reader == Reader.NATIVE && canUseRustReader(split)) {
             return Reader.RUST;
         }
-        return nativeEligible ? Reader.NATIVE : Reader.JNI;
+        return reader;
+    }
+
+    private Reader selectDefaultReader(DataSplit split, Optional<List<RawFile>> files) {
+        if (forceJniScanner) {
+            return Reader.JNI;
+        }
+        if (canUseNativeReader(split, files)) {
+            return Reader.NATIVE;
+        }
+        if (canUseRustReader(split)) {
+            return Reader.RUST;
+        }
+        return Reader.JNI;
+    }
+
+    private boolean canUseNativeReader(DataSplit split, Optional<List<RawFile>> files) {
+        // Historical timestamp conversions can lose precision in the native reader.
+        return canReadRawFiles(files) && !nativeChecks.requiresTimestampReader(split, files, projection.readFieldIds);
+    }
+
+    private boolean canReadRawFiles(Optional<List<RawFile>> files) {
+        // System-table row kinds and nanosecond precision require a logical reader.
+        if (requiresLogicalRead || projection.needsNanosecondReader) {
+            return false;
+        }
+        // Only raw Parquet or ORC files qualify. ORC cannot decode a physical Variant field.
+        if (!PaimonNativeReadChecks.supportsRawFiles(files, projection.hasVariant, variantSchemas)) {
+            return false;
+        }
+        // Raw BLOB reads require Parquet files with descriptor columns.
+        return !projection.hasBlob || (!blobDescriptorIds.isEmpty()
+                && files.get().stream().allMatch(file -> file.path().endsWith(".parquet")));
+    }
+
+    // For metadata projections, JNI can preserve positions only on the timestamp fallback path.
+    boolean supportsJniMetadata(DataSplit split, Optional<List<RawFile>> files) {
+        return (projection.needsNanosecondReader || canReadRawFiles(files))
+                && nativeChecks.supportsJniPhysicalMetadata(split);
+    }
+
+    private boolean canUseRustReader(DataSplit split) {
+        // A null checker means the scan is ineligible. Streaming audit logs need JNI to reconstruct row kinds.
+        return rust != null && !(audit && split.isStreaming()) && rust.canRead(split);
+    }
+
+    // Native file ranges cannot represent the row selections in an IndexedSplit.
+    Reader select(IndexedSplit split) {
+        return !audit && canUseRustReader(split.dataSplit()) ? Reader.RUST : Reader.JNI;
+    }
+
+    private PaimonRustReadChecks rustChecks(ConnectorContext context, ConnectorSession session,
+            ConnectorScanRequest request, Table table, PaimonTableHandle handle, PaimonScanTableResolver tables) {
+        // All target BEs must support Rust. Its reader cannot return BLOB or physical metadata columns.
+        if (!PaimonRustReadChecks.isEnabled(session)
+                || !request.allBackendsSupport(PaimonRustReadChecks.BACKEND_CAPABILITY)
+                || projection.hasBlob || PaimonScanUtils.requiresMetadataColumns(request.getColumns())) {
+            return null;
+        }
+        FileStoreTable source = tables.rustSource(table, handle);
+        if (source == null) {
+            return null;
+        }
+        Map<String, String> options = handle.getScanOptions();
+        boolean incremental = options.containsKey("incremental-between")
+                || options.containsKey("incremental-between-timestamp");
+        return new PaimonRustReadChecks(session, true, source, PaimonScanUtils.backendStorageProperties(context),
+                PaimonScanUtils.usesFallbackRead(table, handle), incremental, projection.hasVariant);
     }
 }

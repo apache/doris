@@ -181,7 +181,7 @@ public class PaimonGlobalIndexScanTest {
     private static ConnectorScanRequest.Builder request(PaimonTableHandle handle,
             List<ConnectorColumnHandle> columns) {
         return ConnectorScanRequest.builder(handle, columns)
-                .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY));
+                .backendCapabilities(Collections.singleton(PaimonRustReadChecks.BACKEND_CAPABILITY));
     }
 
     private static ConnectorSession nativeSession() {

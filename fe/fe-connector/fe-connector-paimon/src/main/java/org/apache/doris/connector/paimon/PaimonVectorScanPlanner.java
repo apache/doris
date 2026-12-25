@@ -74,7 +74,7 @@ final class PaimonVectorScanPlanner {
             PaimonCatalogProperties catalogProps, ConnectorSession session, PaimonTableHandle paimonHandle,
             Set<String> backendCapabilities) {
         Map<String, String> scanOptions = tables.effectiveScanOptions(paimonHandle);
-        if (paimonHandle.isSystemTable() || paimonHandle.isForceJni()
+        if (paimonHandle.isSystemTable() || paimonHandle.requiresPaimonSdkReader()
                 || scanOptions.containsKey("incremental-between")
                 || scanOptions.containsKey("incremental-between-timestamp")
                 || scanOptions.containsKey(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key())
@@ -87,11 +87,11 @@ final class PaimonVectorScanPlanner {
             return Optional.empty();
         }
         FileStoreTable table = (FileStoreTable) resolved;
-        PaimonRustReaderSelector selector = new PaimonRustReaderSelector(session,
-                backendCapabilities.contains(PaimonRustReaderSelector.BACKEND_CAPABILITY), table,
+        PaimonRustReadChecks checks = new PaimonRustReadChecks(session,
+                backendCapabilities.contains(PaimonRustReadChecks.BACKEND_CAPABILITY), table,
                 PaimonScanUtils.backendStorageProperties(context),
                 PaimonScanUtils.usesFallbackRead(table, paimonHandle), false, false);
-        if (!selector.canPlanVectorSearch()) {
+        if (!checks.canPlanVectorSearch()) {
             return Optional.empty();
         }
         if ("true".equalsIgnoreCase(catalogProps.getRaw().get("paimon.resolving-file-io.enabled"))
@@ -223,9 +223,9 @@ final class PaimonVectorScanPlanner {
                 throw new RuntimeException("Failed to serialize Paimon vector split", e);
             }
             DataSplit data = bucket.dataSplit();
-            if (PaimonRustReaderSelector.splitHasExternalFiles(data)
-                    || (PaimonRustReaderSelector.splitHasOrcFile(data) && table.schema().fields().stream()
-                            .anyMatch(field -> PaimonRustReaderSelector.containsTimestampLtz(field.type())))) {
+            if (PaimonRustReadChecks.splitHasExternalFiles(data)
+                    || (PaimonRustReadChecks.splitHasOrcFile(data) && table.schema().fields().stream()
+                            .anyMatch(field -> PaimonRustReadChecks.containsTimestampLtz(field.type())))) {
                 throw new IllegalArgumentException("Unsupported storage layout for Paimon vector search");
             }
             ranges.add(new PaimonScanRange.Builder()

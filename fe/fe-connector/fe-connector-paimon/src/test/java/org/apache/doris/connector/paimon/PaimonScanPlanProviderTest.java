@@ -1648,7 +1648,7 @@ public class PaimonScanPlanProviderTest {
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
                 PaimonCatalogProperties.of(Collections.emptyMap()), ops);
         PaimonTableHandle handle = PaimonTableHandle.forSystemTable("db", source.name(), kind,
-                PaimonScanParams.requiresPaimonReader(kind));
+                PaimonScanParams.requiresPaimonSdkReader(kind));
         handle.setPaimonTable(SystemTableLoader.load(kind, source));
         handle.setSysBaseTable(source);
         handle.setSystemTableSource(source);
@@ -2121,7 +2121,7 @@ public class PaimonScanPlanProviderTest {
             List<ConnectorScanRange> rustBackendProjected = provider.planScan(session,
                     ConnectorScanRequest.builder(latest, Collections.singletonList(fullColumn))
                             .backendCapabilities(Collections.singleton(
-                                    PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                                    PaimonRustReadChecks.BACKEND_CAPABILITY))
                             .build());
             List<ConnectorScanRange> aggregated = provider.planScan(session,
                     scanOf(latest).aggregatePushdown(true).build());
@@ -2249,7 +2249,7 @@ public class PaimonScanPlanProviderTest {
                     new PaimonColumnHandle("v", 0).withProjectedFieldIds(Collections.singleton(2)));
 
             ConnectorScanRequest request = ConnectorScanRequest.builder(handle, columns)
-                    .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                    .backendCapabilities(Collections.singleton(PaimonRustReadChecks.BACKEND_CAPABILITY))
                     .build();
             Map<String, String> properties = new HashMap<>();
             properties.put("enable_paimon_rust_reader", "true");
@@ -2297,7 +2297,7 @@ public class PaimonScanPlanProviderTest {
                 }
                 List<ConnectorColumnHandle> columns = List.of(new PaimonColumnHandle(audit ? "rowkind" : "id", 0));
                 ConnectorScanRequest request = ConnectorScanRequest.builder(handle, columns)
-                        .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                        .backendCapabilities(Collections.singleton(PaimonRustReadChecks.BACKEND_CAPABILITY))
                         .build();
                 Map<String, String> props = new HashMap<>();
                 props.put("enable_paimon_rust_reader", "true");
@@ -2359,7 +2359,7 @@ public class PaimonScanPlanProviderTest {
             rustProperties.put("force_jni_scanner", "false");
             ConnectorScanRequest rustRequest = ConnectorScanRequest.builder(handle, columns)
                     .backendCapabilities(Collections.singleton(
-                            PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                            PaimonRustReadChecks.BACKEND_CAPABILITY))
                     .build();
             List<ConnectorScanRange> nativeRanges = provider.planScan(
                     sessionWithProps(rustProperties), rustRequest);
@@ -2382,7 +2382,7 @@ public class PaimonScanPlanProviderTest {
                     "Rust test point must select Rust on compatible files");
 
             ConnectorScanRequest aggregateRequest = ConnectorScanRequest.builder(handle, columns)
-                    .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                    .backendCapabilities(Collections.singleton(PaimonRustReadChecks.BACKEND_CAPABILITY))
                     .aggregatePushdown(true)
                     .build();
             List<ConnectorScanRange> aggregateRanges = provider.planScan(
@@ -2398,7 +2398,7 @@ public class PaimonScanPlanProviderTest {
                     "IGNORE_JNI must drop logical Rust ranges");
 
             ConnectorScanRequest countRequest = ConnectorScanRequest.builder(handle, columns)
-                    .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                    .backendCapabilities(Collections.singleton(PaimonRustReadChecks.BACKEND_CAPABILITY))
                     .countPushdown(true).aggregatePushdown(true).build();
             List<ConnectorScanRange> countRanges = provider.planScan(sessionWithProps(rustProperties), countRequest);
             Assertions.assertEquals(1, countRanges.size());
@@ -2412,7 +2412,7 @@ public class PaimonScanPlanProviderTest {
             PaimonTableHandle pinned = handle.withScanOptions(relationOptions);
             List<ConnectorScanRange> pinnedRanges = provider.planScan(sessionWithProps(rustProperties),
                     ConnectorScanRequest.builder(pinned, columns)
-                            .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                            .backendCapabilities(Collections.singleton(PaimonRustReadChecks.BACKEND_CAPABILITY))
                             .build());
             Assertions.assertFalse(pinnedRanges.isEmpty());
             Map<String, String> payload = pinnedRanges.get(0).getProperties();
@@ -2483,93 +2483,22 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
-    public void forceJniSysTableSplitDoesNotTakeNativePathEvenWithRawFiles() {
-        // A binlog/audit_log sys handle: forceJni=true. Its DataSplit WOULD support native (raw
-        // parquet files present), but the binlog/audit_log read semantics (pack/merge, rowkind/
-        // sequence-number projection) are not reproducible by the native ORC/Parquet reader.
-        Optional<List<RawFile>> rawFiles = Optional.of(
-                Arrays.asList(parquetRawFile("/data/part-0.parquet")));
-
-        // WHY: legacy forces binlog/audit_log to JNI (PaimonScanNode.shouldForceJniForSystemTable,
-        // captured as handle.isForceJni()). Without the gate the native path would silently return
-        // wrong rows. MUTATION: dropping the `!forceJni` guard in shouldUseNativeReader ->
-        // returns true here (native) -> red.
-        Assertions.assertFalse(
-                PaimonNativeReadChecks.shouldUseNativeReader(
-                        /*forceJni*/ true, /*forceJniScanner*/ false, rawFiles),
-                "a forceJni (binlog/audit_log) sys split must route to JNI, never native, "
-                        + "even when its raw files would otherwise support the native reader");
+    public void nativeFilesRequireSupportedFormat() {
+        Optional<List<RawFile>> parquet = Optional.of(Collections.singletonList(parquetRawFile("/data/f.parquet")));
+        Assertions.assertTrue(PaimonNativeReadChecks.supportsRawFiles(parquet, false, Collections.emptySet()));
+        Assertions.assertFalse(PaimonNativeReadChecks.supportsRawFiles(
+                Optional.empty(), false, Collections.emptySet()));
     }
 
     @Test
-    public void nonForcedSplitWithRawFilesStillTakesNativePath() {
-        // A normal table (or a non-forced DataTable sys table like "ro"): forceJni=false. With raw
-        // files that support the native reader, it must still be allowed the native path.
-        Optional<List<RawFile>> rawFiles = Optional.of(
-                Arrays.asList(parquetRawFile("/data/part-0.parquet")));
-
-        // WHY: the gate must be the forceJni flag ONLY — over-forcing JNI for non-forced splits
-        // would regress the native fast path for normal tables and "ro". MUTATION: gating native on
-        // anything stricter (e.g. isSystemTable) -> returns false here -> red.
-        Assertions.assertTrue(
-                PaimonNativeReadChecks.shouldUseNativeReader(
-                        /*forceJni*/ false, /*forceJniScanner*/ false, rawFiles),
-                "a non-forced split with native-eligible raw files must still take the native path");
-    }
-
-    @Test
-    public void nonForcedSplitWithoutNativeFilesTakesJni() {
-        // Sanity: even when not forced, a split whose raw files are absent must not go native.
-        // MUTATION: making shouldUseNativeReader ignore supportNativeReader -> returns true -> red.
-        Assertions.assertFalse(
-                PaimonNativeReadChecks.shouldUseNativeReader(
-                        /*forceJni*/ false, /*forceJniScanner*/ false, Optional.empty()),
-                "a split without convertible raw files must route to JNI regardless of forceJni");
-    }
-
-    @Test
-    public void forceJniScannerRoutesNativeEligibleSplitToJni() {
-        // FIX-FORCE-JNI-SCANNER (M-1): a normal (non-name-forced) split whose raw files DO support the
-        // native reader must STILL route to JNI when the session sets force_jni_scanner=true — this is the
-        // user escape hatch legacy honors (PaimonScanNode.getSplits gate: !forceJniScanner && ...). Without
-        // it the native-reader bug the user is trying to dodge stays on the native path.
-        Optional<List<RawFile>> rawFiles = Optional.of(
-                Arrays.asList(parquetRawFile("/data/part-0.parquet")));
-
-        // WHY: routing-correctness — force_jni_scanner is a sibling of the handle name-force, ANDed into
-        // the same native gate. MUTATION: dropping the `!forceJniScanner` conjunct in shouldUseNativeReader
-        // -> this native-eligible split goes native despite force_jni_scanner=true -> red.
-        Assertions.assertFalse(
-                PaimonNativeReadChecks.shouldUseNativeReader(
-                        /*forceJni*/ false, /*forceJniScanner*/ true, rawFiles),
-                "force_jni_scanner=true must route even native-eligible ORC/Parquet splits to JNI");
-    }
-
-    @Test
-    public void variantProjectionHonorsJniForcingAndUsesNativeOnlyForCompatibleFiles() {
-        Optional<List<RawFile>> rawFiles = Optional.of(
-                Arrays.asList(parquetRawFile("/data/part-0.parquet")));
-
-        Assertions.assertFalse(PaimonNativeReadChecks.shouldUseNativeReader(
-                        true, false, true, rawFiles),
-                "system-table forceJni preserves semantics that the raw-file reader cannot reproduce");
-        Assertions.assertFalse(PaimonNativeReadChecks.shouldUseNativeReader(
-                        false, true, true, rawFiles),
-                "force_jni_scanner must route Variant projections through the JNI carrier");
-        Assertions.assertTrue(PaimonNativeReadChecks.shouldUseNativeReader(
-                        false, false, true, rawFiles),
-                "physical Variant fields in Parquet use the native schema override");
-
-        Optional<List<RawFile>> orcFiles = Optional.of(Arrays.asList(
-                new RawFile("/data/part-0.orc", 0L, 100L, 100L, "orc", 0L, 0L)));
-        Assertions.assertFalse(PaimonNativeReadChecks.shouldUseNativeReader(
-                        false, false, true, orcFiles),
-                "BE installs the Paimon Variant schema override only for Parquet files");
-        Assertions.assertTrue(PaimonNativeReadChecks.shouldUseNativeReader(
-                        false, false, true, Collections.emptySet(), orcFiles),
+    public void nativeVariantRequiresCompatiblePhysicalSchema() {
+        Optional<List<RawFile>> parquet = Optional.of(Collections.singletonList(parquetRawFile("/data/f.parquet")));
+        Optional<List<RawFile>> orc = Optional.of(Collections.singletonList(
+                new RawFile("/data/f.orc", 0L, 100L, 100L, "orc", 0L, 0L)));
+        Assertions.assertTrue(PaimonNativeReadChecks.supportsRawFiles(parquet, true, Collections.singleton(0L)));
+        Assertions.assertTrue(PaimonNativeReadChecks.supportsRawFiles(orc, true, Collections.emptySet()),
                 "an ORC file without a physical Variant field needs no schema override");
-        Assertions.assertFalse(PaimonNativeReadChecks.shouldUseNativeReader(
-                        false, false, true, Collections.singleton(0L), orcFiles),
+        Assertions.assertFalse(PaimonNativeReadChecks.supportsRawFiles(orc, true, Collections.singleton(0L)),
                 "a physical Variant field in ORC remains unsupported");
     }
 
@@ -4489,7 +4418,7 @@ public class PaimonScanPlanProviderTest {
                     sessionWithProps(rustProperties),
                     ConnectorScanRequest.builder(handle, metadataProjection)
                             .backendCapabilities(Collections.singleton(
-                                    PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                                    PaimonRustReadChecks.BACKEND_CAPABILITY))
                             .build());
             Assertions.assertTrue(rustEnabledMetadataRanges.stream()
                             .allMatch(range -> range.getPath().isPresent()),

@@ -124,7 +124,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         PaimonTableHandle handle = (PaimonTableHandle) request.getTableHandle();
         boolean metadata = PaimonScanUtils.requiresMetadataColumns(request.getColumns());
         PaimonNormalScanPlanner.validateMetadataColumnReader(metadata,
-                !handle.isForceJni() && !PaimonScanUtils.isForceJniScannerEnabled(session));
+                !handle.requiresPaimonSdkReader() && !PaimonScanUtils.isForceJniScannerEnabled(session));
         if (PaimonScanParams.isPinnedEmptyScan(handle.getScanOptions())) {
             return Collections.emptyList();
         }
@@ -486,7 +486,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     .map(PaimonScanReuseKey::hasNestedProjection)
                     .collect(Collectors.toList());
             this.rustBackendCapable = request.allBackendsSupport(
-                    PaimonRustReaderSelector.BACKEND_CAPABILITY);
+                    PaimonRustReadChecks.BACKEND_CAPABILITY);
             this.filter = request.getFilter();
             this.limit = request.getLimit();
             this.countPushdown = request.isCountPushdown();

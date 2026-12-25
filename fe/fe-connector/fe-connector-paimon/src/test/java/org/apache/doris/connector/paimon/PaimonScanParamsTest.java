@@ -290,12 +290,12 @@ public class PaimonScanParamsTest {
         Assertions.assertFalse(PaimonScanParams.supportsIncrementalRead("files"));
         for (String type : new String[] {"partitions", "ro"}) {
             Assertions.assertTrue(PaimonScanParams.supportsIncrementalRead(type), type);
-            Assertions.assertFalse(PaimonScanParams.requiresPaimonReader(type), type);
+            Assertions.assertFalse(PaimonScanParams.requiresPaimonSdkReader(type), type);
         }
         Assertions.assertFalse(PaimonScanParams.supportsOptions("buckets"));
         Assertions.assertFalse(PaimonScanParams.supportsOptions("files"));
         Assertions.assertTrue(PaimonScanParams.supportsOptions("table_indexes"));
-        Assertions.assertTrue(PaimonScanParams.requiresPaimonReader("audit_log"));
+        Assertions.assertTrue(PaimonScanParams.requiresPaimonSdkReader("audit_log"));
 
         // The residual per-option check no system table can satisfy: a creation-time file filter is a
         // manifest-entry predicate, and the generic system-table wrapper has nowhere to carry it. Dropping

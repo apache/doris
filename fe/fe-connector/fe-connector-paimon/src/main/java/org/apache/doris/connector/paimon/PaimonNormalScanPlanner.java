@@ -26,7 +26,6 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.globalindex.IndexedSplit;
-import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.BucketMode;
@@ -51,7 +50,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -67,7 +65,6 @@ final class PaimonNormalScanPlanner {
     private static final String IGNORE_SPLIT_TYPE_NATIVE = "IGNORE_NATIVE";
 
     private final PaimonScanTableResolver tables;
-    private final PaimonNativeReadChecks checks;
     private final ConnectorContext context;
     final PaimonMetricRegistry metricRegistry = new PaimonMetricRegistry();
     private final ConnectorSession session;
@@ -79,17 +76,12 @@ final class PaimonNormalScanPlanner {
     private final boolean countPushdown;
     private final boolean ignoreNative;
     private final boolean ignoreJni;
-    private final boolean audit;
-    private final boolean forceJniScanner;
     private final String defaultFileFormat;
     private final long weightDenominator;
-    private final PaimonRustReaderSelector rust;
-    private final PaimonReaderSelector readers;
 
     PaimonNormalScanPlanner(PaimonScanTableResolver tables, ConnectorContext context,
             ConnectorSession session, ConnectorScanRequest request, Table table, boolean metadata) {
         this.tables = tables;
-        this.checks = new PaimonNativeReadChecks(tables);
         this.context = context;
         this.session = session;
         this.request = request;
@@ -104,42 +96,29 @@ final class PaimonNormalScanPlanner {
         String ignore = resolveIgnoreSplitType(session);
         ignoreJni = IGNORE_SPLIT_TYPE_JNI.equals(ignore);
         ignoreNative = IGNORE_SPLIT_TYPE_NATIVE.equals(ignore);
-        forceJniScanner = PaimonScanUtils.isForceJniScannerEnabled(session);
-        audit = "audit_log".equals(paimonHandle.getSysTableName());
         defaultFileFormat = table.options().getOrDefault(CoreOptions.FILE_FORMAT.key(), "parquet");
         weightDenominator = PaimonScanUtils.resolveSplitWeightDenominator(session);
-        rust = rustSelector(options);
-        readers = new PaimonReaderSelector(context, rust, audit, request.isAggregatePushdown());
     }
 
     List<ConnectorScanRange> plan() {
         List<DataSplit> dataSplits = new ArrayList<>();
-        List<ConnectorScanRange> ranges = new ArrayList<>();
+        List<Split> logicalSplits = new ArrayList<>();
         for (Split split : planTableSplits()) {
             if (split instanceof DataSplit) {
                 dataSplits.add((DataSplit) split);
             } else {
-                addLogicalRange(split, ranges);
+                logicalSplits.add(split);
             }
         }
+        PaimonReaderSelector readers = new PaimonReaderSelector(
+                context, session, request, table, projection, tables, dataSplits);
+        List<ConnectorScanRange> ranges = new ArrayList<>();
+        for (Split split : logicalSplits) {
+            addLogicalRange(split, readers, ranges);
+        }
         // Native split sizing needs the total size across all raw files in this scan.
-        addDataRanges(dataSplits, ranges);
+        addDataRanges(dataSplits, readers, ranges);
         return ranges;
-    }
-
-    private PaimonRustReaderSelector rustSelector(Map<String, String> options) {
-        if (metadata || projection.hasBlob
-                || !request.allBackendsSupport(PaimonRustReaderSelector.BACKEND_CAPABILITY)) {
-            return null;
-        }
-        FileStoreTable source = tables.rustSource(session, table, paimonHandle);
-        if (source == null) {
-            return null;
-        }
-        boolean incremental = options.containsKey("incremental-between")
-                || options.containsKey("incremental-between-timestamp");
-        return new PaimonRustReaderSelector(session, true, source, PaimonScanUtils.backendStorageProperties(context),
-                PaimonScanUtils.usesFallbackRead(table, paimonHandle), incremental, projection.hasVariant);
     }
 
     private List<Split> planTableSplits() {
@@ -248,20 +227,17 @@ final class PaimonNormalScanPlanner {
         }
     }
 
-    private void addLogicalRange(Split split, List<ConnectorScanRange> ranges) {
+    private void addLogicalRange(Split split, PaimonReaderSelector readers, List<ConnectorScanRange> ranges) {
         if (ignoreJni) {
             return;
         }
         validateMetadataColumnReader(metadata, false);
         // Resolved index ranges must survive serialization. Deferred queries need Java evaluation.
-        if (!audit && split instanceof IndexedSplit && rust != null) {
-            IndexedSplit indexed = (IndexedSplit) split;
+        if (split instanceof IndexedSplit indexed && readers.select(indexed) == PaimonReaderSelector.Reader.RUST) {
             DataSplit data = indexed.dataSplit();
-            if (rust.canRead(data)) {
-                ranges.add(buildRustScanRange(data, defaultFileFormat, partitionValues(data),
-                        weightDenominator, indexed::serialize, false));
-                return;
-            }
+            ranges.add(buildRustScanRange(data, defaultFileFormat, partitionValues(data),
+                    weightDenominator, indexed::serialize, false));
+            return;
         }
         ranges.add(buildJniScanRange(split, defaultFileFormat, Collections.emptyMap(), false, weightDenominator));
     }
@@ -270,8 +246,9 @@ final class PaimonNormalScanPlanner {
         return PaimonScanUtils.getPartitionInfoMap(table, split.partition(), session.getTimeZone());
     }
 
-    private void addDataRanges(List<DataSplit> splits, List<ConnectorScanRange> ranges) {
-        DataRangePlanner planner = new DataRangePlanner(splits);
+    private void addDataRanges(List<DataSplit> splits, PaimonReaderSelector readers,
+            List<ConnectorScanRange> ranges) {
+        DataRangePlanner planner = new DataRangePlanner(splits, readers);
         DataSplit representative = null;
         long count = 0;
         for (DataSplit split : splits) {
@@ -292,45 +269,31 @@ final class PaimonNormalScanPlanner {
 
     /** Cache schema checks by branch and file lookups across the data splits of this scan. */
     private final class DataRangePlanner {
-        private final Supplier<Table> schemaTable = com.google.common.base.Suppliers.memoize(
-                () -> tables.resolveSchemaDictTable(table, paimonHandle));
-        private final Supplier<Table> partitionTable = paimonHandle.isForceJni()
-                ? com.google.common.base.Suppliers.memoize(() -> tables.withSchemaHistoryAuthentication(
-                        () -> tables.resolveTimestampHistoryTable(table, paimonHandle)))
-                : schemaTable;
+        private final PaimonReaderSelector readers;
+        private final Supplier<Table> partitionTable;
         private final int[] binaryFields = PaimonNativeReadChecks.binaryPartitionFields(table);
         private final Map<String, Boolean> fileExistence = new HashMap<>();
         private final Map<FileStoreTable, Map<Long, Boolean>> partitionSchemas = new java.util.IdentityHashMap<>();
-        private final Map<FileStoreTable, Map<Long, Boolean>> orcSchemas = new java.util.IdentityHashMap<>();
-        private final Map<FileStoreTable, Map<Long, Boolean>> timestampSchemas = new java.util.IdentityHashMap<>();
-        private final boolean hasTimestamp = PaimonScanTableResolver.containsTimestampType(table.rowType());
-        private final Set<Long> variantSchemas;
         private final PaimonNativeRangePlanner nativePlanner;
         private final PaimonBlobScanPlanner blobPlanner;
         private final long blobTargetSize;
-        private final boolean allowRawBlob;
 
-        DataRangePlanner(List<DataSplit> splits) {
+        DataRangePlanner(List<DataSplit> splits, PaimonReaderSelector readers) {
+            this.readers = readers;
+            partitionTable = paimonHandle.requiresPaimonSdkReader()
+                    ? com.google.common.base.Suppliers.memoize(() -> tables.withSchemaHistoryAuthentication(
+                            () -> tables.resolveTimestampHistoryTable(table, paimonHandle)))
+                    : readers.nativeChecks::schemaTable;
             long coarse = request.getCoarseSplitSize();
             Map<String, String> token = context == null
                     ? Collections.emptyMap() : PaimonScanUtils.extractVendedToken(table);
-            variantSchemas = projection.hasVariant
-                    ? checks.physicalVariantSchemaIds(table, paimonHandle, table.rowType(),
-                            request.getColumns(), splits)
-                    : Collections.emptySet();
-            boolean nativeBlob = projection.hasBlob && !paimonHandle.isForceJni() && !forceJniScanner
-                    && !PaimonScanUtils.usesFallbackRead(table, paimonHandle);
-            List<Integer> descriptors = nativeBlob
-                    ? PaimonBlobScanPlanner.descriptorFieldIds(table, projection.projectedNames)
-                    : Collections.emptyList();
-            allowRawBlob = !projection.hasBlob || !descriptors.isEmpty();
-            blobPlanner = nativeBlob && !projection.needsNanosecondReader && table instanceof FileStoreTable
+            blobPlanner = readers.nativeBlob && !projection.needsNanosecondReader && table instanceof FileStoreTable
                     ? createBlobPlanner((FileStoreTable) table, token) : null;
             blobTargetSize = blobPlanner == null ? -1 : PaimonScanUtils.resolveTargetSplitSize(session, splits, coarse);
             // A COUNT(*) split without a reliable merged row count must keep the entire file.
             nativePlanner = new PaimonNativeRangePlanner(defaultFileFormat,
                     path -> PaimonScanUtils.normalizeUri(context, path, token),
-                    descriptors, weightDenominator, countPushdown ? -1 : coarse,
+                    readers.blobDescriptorIds, weightDenominator, countPushdown ? -1 : coarse,
                     size -> countPushdown ? 0 : PaimonScanUtils.resolveTargetSplitSize(session, splits, size));
         }
 
@@ -338,14 +301,13 @@ final class PaimonNormalScanPlanner {
             RowType readType = new RowType(table.rowType().getFields().stream()
                     .filter(field -> projection.readFieldIds.contains(field.id())).collect(Collectors.toList()));
             return new PaimonBlobScanPlanner(source, path -> PaimonScanUtils.normalizeUri(context, path, token),
-                    anchor -> supportsBlobAnchor(source, readType, anchor,
-                            timestampSchemas.computeIfAbsent(source, ignored -> new HashMap<>())));
+                    anchor -> readers.nativeChecks.supportsBlobAnchor(source, readType, anchor));
         }
 
         void addRanges(DataSplit split, List<ConnectorScanRange> ranges) {
             if (binaryFields.length > 0) {
-                checks.checkBinaryPartitionFiles(paimonHandle, table, split, binaryFields, partitionTable,
-                        partitionSchemas, fileExistence);
+                readers.nativeChecks.checkBinaryPartitionFiles(paimonHandle, table, split, binaryFields,
+                        partitionTable, partitionSchemas, fileExistence);
             }
             Map<String, String> partition = partitionValues(split);
             if (blobPlanner != null) {
@@ -361,9 +323,7 @@ final class PaimonNormalScanPlanner {
             }
 
             Optional<List<RawFile>> files = split.convertToRawFiles();
-            boolean raw = canReadRawFiles(files);
-            boolean timestampFallback = raw && requiresTimestampReader(split, files);
-            PaimonReaderSelector.Reader reader = readers.select(split, raw && !timestampFallback);
+            PaimonReaderSelector.Reader reader = readers.select(split, files);
             if (reader == PaimonReaderSelector.Reader.NATIVE) {
                 if (!ignoreNative) {
                     nativePlanner.addRanges(ranges, split, files.get(), partition);
@@ -371,62 +331,22 @@ final class PaimonNormalScanPlanner {
                     throw new DorisConnectorException(
                             "Paimon metadata columns require FileScannerV2 native Parquet/ORC reader");
                 }
-            } else if (!ignoreJni) {
-                // IGNORE_JNI excludes both kinds of logical split.
-                if (reader == PaimonReaderSelector.Reader.RUST) {
-                    ranges.add(buildRustScanRange(split, defaultFileFormat, partition,
-                            weightDenominator, split::serialize, audit));
-                } else {
-                    if (metadata) {
-                        validateMetadataColumnReader(true, (timestampFallback || projection.needsNanosecondReader)
-                                && supportsJniPhysicalMetadata(schemaTable.get(), split));
-                    }
-                    ranges.add(buildJniScanRange(split, defaultFileFormat, partition, true, weightDenominator));
-                }
+                return;
             }
-        }
-
-        private boolean canReadRawFiles(Optional<List<RawFile>> files) {
-            return allowRawBlob && PaimonNativeReadChecks.shouldUseNativeReader(
-                    paimonHandle.isForceJni() || projection.needsNanosecondReader, forceJniScanner,
-                    projection.hasVariant, variantSchemas, files)
-                    && (!projection.hasBlob || files.get().stream()
-                            .allMatch(file -> file.path().endsWith(".parquet")));
-        }
-
-        private boolean requiresTimestampReader(DataSplit split, Optional<List<RawFile>> files) {
-            if (!hasTimestamp) {
-                return false;
+            // IGNORE_JNI excludes both kinds of logical split.
+            if (ignoreJni) {
+                return;
             }
-            FileStoreTable source = PaimonNativeReadChecks.legacyOrcSplitTable(
-                    (FileStoreTable) schemaTable.get(), split);
-            Set<Integer> fields = PaimonNativeReadChecks.branchReadFieldIds(
-                    table.rowType(), source.rowType(), projection.readFieldIds);
-            return tables.withSchemaHistoryAuthentication(() ->
-                    PaimonNativeReadChecks.requiresCrossFamilyTimestampReader(source, files, fields,
-                            timestampSchemas.computeIfAbsent(source, ignored -> new HashMap<>()))
-                    || PaimonNativeReadChecks.requiresOrcTimestampReader(source, files, fields,
-                            orcSchemas.computeIfAbsent(source, ignored -> new HashMap<>())));
+            if (reader == PaimonReaderSelector.Reader.RUST) {
+                ranges.add(buildRustScanRange(split, defaultFileFormat, partition,
+                        weightDenominator, split::serialize, readers.audit));
+                return;
+            }
+            if (metadata) {
+                validateMetadataColumnReader(true, readers.supportsJniMetadata(split, files));
+            }
+            ranges.add(buildJniScanRange(split, defaultFileFormat, partition, true, weightDenominator));
         }
-    }
-
-    private static boolean supportsBlobAnchor(FileStoreTable table, RowType readType, DataFileMeta anchor,
-            Map<Long, Boolean> schemaTimestamps) {
-        // Companion-file planning bypasses convertToRawFiles. Preserve the same timestamp fallback
-        // as ordinary native files when a historical timestamp changes family and narrows precision.
-        return !PaimonScanTableResolver.containsTimestampType(readType)
-                || !schemaTimestamps.computeIfAbsent(anchor.schemaId(), id ->
-                        PaimonScanTableResolver.hasTimestampPrecisionNarrowing(
-                                table.schemaManager().schema(id).logicalRowType(), readType, 0, true));
-    }
-
-    private static boolean supportsJniPhysicalMetadata(Table table, DataSplit split) {
-        if (!split.rawConvertible() || split.isStreaming()) {
-            return false;
-        }
-        // Match Paimon's PrimaryKeyTableRawFileSplitReadProvider eligibility, not convertToRawFiles().
-        return table.primaryKeys().isEmpty()
-                || split.dataFiles().stream().allMatch(file -> file.deleteRowCount().isPresent());
     }
 
     static String resolveIgnoreSplitType(ConnectorSession session) {
@@ -511,7 +431,7 @@ final class PaimonNormalScanPlanner {
      * count is precomputed by the paimon SDK. Mirrors legacy {@code PaimonScanNode}'s count gate
      * ({@code applyCountPushdown && dataSplit.mergedRowCount().isPresent()}, the FIRST routing arm).
      * Extracted as a pure static so the correctness-critical count routing decision is unit-testable
-     * with a real {@link DataSplit}, like {@link PaimonNativeReadChecks#shouldUseNativeReader}.
+     * with a real {@link DataSplit}, like {@link PaimonNativeReadChecks#supportsRawFiles}.
      */
     static boolean isCountPushdownSplit(boolean countPushdown, DataSplit dataSplit) {
         return countPushdown && dataSplit.mergedRowCount().isPresent();
