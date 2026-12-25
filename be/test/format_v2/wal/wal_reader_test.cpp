@@ -723,7 +723,7 @@ TEST(WalReaderV2Test, ReplaysLegacyDottedPathsWithDifferentProjections) {
     tail_value->insert(Field::create_field<TYPE_BIGINT>(201));
     current.insert({std::move(tail_value), int_type, "tail"});
     auto current_wire = serialize_block(current);
-    ASSERT_EQ(current_wire.be_exec_version(), 14);
+    ASSERT_EQ(current_wire.be_exec_version(), BeExecVersionManager::get_newest_version());
     ASSERT_TRUE(current_wire.column_metas(1).variant_is_v2());
 
     const auto tail = wal_projection(9, "tail", int_type);
