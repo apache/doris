@@ -236,12 +236,13 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                         argument_types, _data_type->is_nullable() && !nullable_payload, attr,
                         nested, nullable_payload ? _data_type : input);
             } else if (type_function_name + AGG_MERGE_SUFFIX == _fn.name.function_name) {
-                // The inner state decides whether its inputs were empty, even when every
-                // outer row is non-NULL. The unary adapter only skips SQL NULL states.
+                // As for UNION, let the unary adapter track SQL NULL states only when
+                // the nested function does not already produce a nullable result.
                 const auto type = state_type->get_finalized_type();
                 _function = creator_without_type::create_unary_arguments<AggregateStateMerge>(
-                        argument_types, false, attr, nested, type);
-                if (!type->equals(*_data_type)) {
+                        argument_types, _data_type->is_nullable() && !type->is_nullable(), attr,
+                        nested, type);
+                if (!remove_nullable(type)->equals(*remove_nullable(_data_type))) {
                     return Status::InternalError("{}'s expect return type is {}, but input {}",
                                                  argument_types[0]->get_name(), type->get_name(),
                                                  _data_type->get_name());
