@@ -2655,7 +2655,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public Column getBaseColumn(String columnName) {
-        return getBaseColumn(columnName, false);
+        return getBaseColumn(columnName, Util.showHiddenColumns());
     }
 
     public Column getBaseColumn(String columnName, boolean full) {

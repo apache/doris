@@ -50,7 +50,7 @@ suite("test_ivm_random_distribution_schema_change") {
     sql """
         CREATE MATERIALIZED VIEW ivm_rand_sc_det_mv
         BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
-        DISTRIBUTED BY RANDOM BUCKETS 1
+        DISTRIBUTED BY RANDOM BUCKETS 4
         PROPERTIES ("replication_num" = "1")
         AS SELECT id, grp, txt, v FROM ivm_rand_sc_src
     """
@@ -61,7 +61,7 @@ suite("test_ivm_random_distribution_schema_change") {
     sql """
         CREATE MATERIALIZED VIEW ivm_rand_sc_agg_mv
         BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
-        DISTRIBUTED BY RANDOM BUCKETS 1
+        DISTRIBUTED BY RANDOM BUCKETS 4
         PROPERTIES ("replication_num" = "1")
         AS SELECT grp, COUNT(*) AS cnt, SUM(v) AS sv FROM ivm_rand_sc_src GROUP BY grp
     """
