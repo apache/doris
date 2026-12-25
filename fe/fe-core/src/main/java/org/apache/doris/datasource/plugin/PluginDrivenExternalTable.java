@@ -91,6 +91,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -425,6 +426,15 @@ public class PluginDrivenExternalTable extends ExternalTable {
 
     /** Returns the connector-owned transaction-label prefix for one row-level operation. */
     public String getConnectorRowLevelDmlLabelPrefix(WriteOperation operation) {
+        return withRowLevelWriteProvider(provider -> provider.getRowLevelDmlLabelPrefix(operation));
+    }
+
+    /** A required distribution must survive even when replica consistency is disabled. */
+    public boolean requiresRowLevelWriteDistribution() {
+        return withRowLevelWriteProvider(ConnectorWritePlanProvider::requiresRowLevelWriteDistribution);
+    }
+
+    private <T> T withRowLevelWriteProvider(Function<ConnectorWritePlanProvider, T> action) {
         if (!(catalog instanceof PluginDrivenExternalCatalog)) {
             throw new DorisConnectorException("Row-level DML requires a plugin-driven catalog");
         }
@@ -433,8 +443,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
             throw new DorisConnectorException("Connector is unavailable for row-level DML");
         }
         return resolveWritePlanProvider(connector)
-                .map(provider -> withPluginContextClassLoader(provider,
-                        () -> provider.getRowLevelDmlLabelPrefix(operation)))
+                .map(provider -> withPluginContextClassLoader(provider, () -> action.apply(provider)))
                 .orElseThrow(() -> new DorisConnectorException(
                         "Cannot resolve the connector write provider for row-level DML"));
     }

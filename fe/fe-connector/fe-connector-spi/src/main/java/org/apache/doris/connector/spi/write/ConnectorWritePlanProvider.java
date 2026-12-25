@@ -222,6 +222,15 @@ public interface ConnectorWritePlanProvider {
     }
 
     /**
+     * Whether the row-level sink distribution is required for correctness even with optional
+     * DML consistency disabled. A writer that replaces a file or its deletion vector needs all
+     * positions from that file on one worker, including for an unpartitioned table.
+     */
+    default boolean requiresRowLevelWriteDistribution() {
+        return false;
+    }
+
+    /**
      * Returns the connector-owned operation-column encoding for {@link ConnectorRowChangeStyle#CHANGELOG}.
      * A provider declaring another row-change style keeps the empty default.
      */

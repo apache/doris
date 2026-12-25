@@ -76,9 +76,9 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
 
     private DeltaLakeConnectorTransaction transaction(Snapshot snapshot) throws Exception {
         var txn = new DeltaLakeConnectorTransaction(1, runtime, QUERY);
-        var reports = new DeltaLakeDeleteReports(base.getPath(), QUERY, Map.of(SOURCE, target), 0,
+        var reports = new DeltaLakeRowChangeReports(base.getPath(), QUERY, Map.of(SOURCE, target), 0,
                 DeltaLakeWriteSchema.from(base), DeltaKernelCompat.changeDataFeedEnabled(base));
-        txn.beginRowDelete(snapshot, null, new DeltaLakeUnityCatalog.WriteStorage(
+        txn.beginRowChange(snapshot, null, new DeltaLakeUnityCatalog.WriteStorage(
                         runtime.engine, runtime.fileIO(), Map.of()), null,
                 DeltaLakeStatementScope.ReadFence.NONE, reports, invalidations::incrementAndGet);
         return txn;
@@ -170,7 +170,8 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
         log(2, Map.of("metaData", metadata));
         Snapshot suspended = latest();
         var failure = Assertions.assertThrows(DorisConnectorException.class,
-                () -> DeltaKernelCompat.validateDelete(suspended, DeltaLakeCatalogType.FILESYSTEM));
+                () -> DeltaKernelCompat.validateRowChange(suspended, DeltaLakeCatalogType.FILESYSTEM,
+                        WriteOperation.DELETE));
         Assertions.assertTrue(failure.getMessage().contains("suspended"));
         Assertions.assertFalse(Files.exists(version(3)));
     }
@@ -178,14 +179,14 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
     @Test
     void sameIdWithWrongCdcSizeOrPartitionCannotProveACommit() throws Exception {
         fixture("p", true);
-        var reports = new DeltaLakeDeleteReports(base.getPath(), QUERY, Map.of(SOURCE, target), 0,
+        var reports = new DeltaLakeRowChangeReports(base.getPath(), QUERY, Map.of(SOURCE, target), 0,
                 DeltaLakeWriteSchema.from(base), true);
         reports.add(remove.setAffectedRows(3));
         var cdc = change(1).setRowCount(3);
         reports.addData(cdc);
         reports.validateComplete();
         String path = cdc.getFilePath().substring(base.getPath().length() + 1);
-        var changes = DeltaKernelCompat.rowDelete(runtime.engine, base, reports, Map.of(), Map.of(path, cdc),
+        var changes = DeltaKernelCompat.rowChanges(runtime.engine, base, reports, Map.of(), Map.of(path, cdc),
                 value -> value, () -> false);
         var receipt = new DeltaLakeCommitReceipt(DeltaKernelCompat.filesystemCommitSource(base.getPath()),
                 DeltaKernelCompat.commitProbe(null, changes, java.util.Set.of()));

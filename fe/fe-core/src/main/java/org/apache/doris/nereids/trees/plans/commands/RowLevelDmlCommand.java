@@ -17,12 +17,17 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -32,6 +37,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelDeleteSink;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
@@ -83,6 +89,9 @@ public class RowLevelDmlCommand {
      */
     public void run(ConnectContext ctx, StmtExecutor stmtExecutor) throws Exception {
         TableIf table = args.getTable();
+        // This command drives its own executor. Authorize the target just as InsertIntoTableCommand
+        // does, before obtaining a connector write handle or trying a metadata-only operation.
+        requirePrivilege(ctx, table, PrivPredicate.LOAD, "LOAD");
         transform.checkMode(table, op);
         pinWriteSchema(ctx, table);
         long previousTargetTableId = ctx.getSyntheticWriteColTargetTableId();
@@ -149,6 +158,17 @@ public class RowLevelDmlCommand {
             }
         } finally {
             ctx.setSyntheticWriteColTargetTableId(previousTargetTableId);
+        }
+    }
+
+    private static void requirePrivilege(ConnectContext ctx, TableIf table, PrivPredicate privilege,
+            String operation) throws UserException {
+        DatabaseIf<?> db = table.getDatabase();
+        if (!ctx.getEnv().getAccessManager().checkTblPriv(ctx, db.getCatalog().getName(), db.getFullName(),
+                table.getName(), privilege)) {
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, operation,
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
+                    db.getFullName() + "." + Util.getTempTableDisplayName(table.getName()));
         }
     }
 
@@ -232,9 +252,10 @@ public class RowLevelDmlCommand {
             return false;
         }
         Plan input = sink.child(0);
-        // DELETE WHERE false and LIMIT 0 can retain a required file-path shuffle above the
+        // WHERE false and LIMIT 0 can retain a required file-path shuffle above the
         // empty input. No scan ran in that case, so there is no target-file set to bind.
-        if (sink instanceof PhysicalExternalRowLevelDeleteSink && input instanceof PhysicalDistribute) {
+        if ((sink instanceof PhysicalExternalRowLevelDeleteSink || sink instanceof PhysicalExternalRowLevelMergeSink)
+                && input instanceof PhysicalDistribute) {
             input = input.child(0);
         }
         return input instanceof PhysicalEmptyRelation;

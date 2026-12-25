@@ -54,6 +54,7 @@ import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalAssertNumRows;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalConnectorTableSink;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelDeleteSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashAggregate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
@@ -122,6 +123,29 @@ class RequestPropertyDeriverTest {
                 ImmutableList.of(ImmutableList.of(PhysicalProperties.ANY)),
                 requestChildrenPropertiesForMergeSink(false, false),
                 "an UPDATE has no cardinality rule, so strict-consistency DML off still relaxes it to ANY");
+    }
+
+    @Test
+    void mandatoryFileOwnershipSurvivesRelaxedReplicaConsistencyForUpdateAndDelete() {
+        ConnectContext ctx = new ConnectContext();
+        ctx.getSessionVariable().enableStrictConsistencyDml = false;
+        PluginDrivenExternalTable target = Mockito.mock(PluginDrivenExternalTable.class);
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
+        PhysicalExternalRowLevelMergeSink<GroupPlan> update = new PhysicalExternalRowLevelMergeSink<>(
+                db, target, ImmutableList.of(), ImmutableList.of(), false,
+                Optional.empty(), logicalProperties, groupPlan);
+        PhysicalExternalRowLevelDeleteSink<GroupPlan> delete = new PhysicalExternalRowLevelDeleteSink<>(
+                db, target, ImmutableList.of(), ImmutableList.of(), Optional.empty(), logicalProperties, groupPlan);
+        for (Plan sink : ImmutableList.<Plan>of(update, delete)) {
+            GroupExpression expression = new GroupExpression(sink);
+            new Group(null, expression, null);
+            for (boolean required : new boolean[] {true, false}) {
+                Mockito.when(target.requiresRowLevelWriteDistribution()).thenReturn(required);
+                Assertions.assertEquals(ImmutableList.of(ImmutableList.of(
+                                required ? PhysicalProperties.GATHER : PhysicalProperties.ANY)),
+                        new RequestPropertyDeriver(ctx, jobContext).getRequestChildrenPropertyList(expression));
+            }
+        }
     }
 
     private List<List<PhysicalProperties>> requestChildrenPropertiesForMergeSink(

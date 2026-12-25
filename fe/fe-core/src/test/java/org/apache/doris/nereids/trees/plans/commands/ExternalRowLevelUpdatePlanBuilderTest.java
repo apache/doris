@@ -26,6 +26,8 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -79,7 +81,8 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
                 basePlan);
 
         List<Column> columns = ImmutableList.of(new Column("c1", ScalarType.createType(PrimitiveType.INT)));
-        LogicalPlan plan = command.buildMergeProjectPlan(ctx, basePlan, ImmutableList.of(), columns, "t");
+        LogicalPlan plan = command.buildMergeProjectPlan(
+                ctx, basePlan, ImmutableList.of(), columns, "t");
         Assertions.assertTrue(plan instanceof LogicalProject);
         List<NamedExpression> projects = ((LogicalProject<?>) plan).getProjects();
         Assertions.assertEquals(3, projects.size());
@@ -92,8 +95,8 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
                 hasOperation = true;
             }
             if (project instanceof UnboundSlot
-                    && Column.ICEBERG_ROWID_COL.equalsIgnoreCase(
-                            ((UnboundSlot) project).getNameParts().get(0))) {
+                    && ImmutableList.of("test_catalog", "test_db", "test_table", Column.ICEBERG_ROWID_COL)
+                            .equals(((UnboundSlot) project).getNameParts())) {
                 hasRowId = true;
             }
             if (project instanceof UnboundSlot
@@ -105,6 +108,27 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
         Assertions.assertTrue(hasOperation);
         Assertions.assertTrue(hasRowId);
         Assertions.assertTrue(hasC1);
+    }
+
+    @Test
+    public void updateUsesTargetAliasAndRejectsDuplicateAssignments() {
+        ConnectContext ctx = new ConnectContext();
+        LogicalPlan input = new LogicalOneRowRelation(new RelationId(0),
+                ImmutableList.of(new UnboundAlias(new IntegerLiteral(1), "dummy")));
+        ExternalRowLevelUpdatePlanBuilder builder = new ExternalRowLevelUpdatePlanBuilder(
+                ImmutableList.of("db", "tbl"), "dest", ImmutableList.of(), input);
+        List<Column> columns = ImmutableList.of(new Column("c1", ScalarType.createType(PrimitiveType.INT)));
+        EqualTo assignment = new EqualTo(new UnboundSlot("c1"), new IntegerLiteral(1));
+        LogicalProject<?> project = (LogicalProject<?>) builder.buildMergeProjectPlan(
+                ctx, input, ImmutableList.of(assignment), columns, "dest");
+        Assertions.assertFalse(project.getProjects().get(2).anyMatch(e -> e instanceof Cast));
+        Assertions.assertEquals(ImmutableList.of("dest", Column.ICEBERG_ROWID_COL),
+                ((UnboundSlot) project.getProjects().get(1)).getNameParts());
+        EqualTo duplicate = new EqualTo(new UnboundSlot("C1"), new IntegerLiteral(2));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> builder.buildMergeProjectPlan(ctx, input, ImmutableList.of(assignment, duplicate),
+                        columns, "dest"));
+        Assertions.assertTrue(error.getMessage().contains("Duplicate UPDATE assignment"));
     }
 
     @Test
@@ -176,6 +200,8 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
                 ImmutableList.of(new EqualTo(new UnboundSlot("c1"), new IntegerLiteral(1))), table);
 
         List<NamedExpression> outputs = ((LogicalProject<?>) plan.child(0)).getProjects();
+        Assertions.assertFalse(outputs.get(2).anyMatch(e -> e instanceof Cast));
+        Assertions.assertInstanceOf(UnboundSlot.class, outputs.get(3));
         Assertions.assertTrue(outputs.stream().anyMatch(output -> output instanceof UnboundSlot
                 && "c2".equalsIgnoreCase(((UnboundSlot) output).getNameParts().get(
                         ((UnboundSlot) output).getNameParts().size() - 1))), outputs.toString());

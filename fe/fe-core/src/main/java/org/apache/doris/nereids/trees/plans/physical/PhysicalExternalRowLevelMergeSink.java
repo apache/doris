@@ -261,7 +261,10 @@ public class PhysicalExternalRowLevelMergeSink<CHILD_TYPE extends Plan>
         }
 
         ConnectContext ctx = ConnectContext.get();
-        if (ctx == null || !ctx.getSessionVariable().isEnableIcebergMergePartitioning()) {
+        // A connector can require distribution independently of the optional Iceberg setting.
+        if (ctx == null || (!ctx.getSessionVariable().isEnableIcebergMergePartitioning()
+                && (!(targetTable instanceof PluginDrivenExternalTable)
+                        || !((PluginDrivenExternalTable) targetTable).requiresRowLevelWriteDistribution()))) {
             if (rowIdExprId != null && operationExprId != null) {
                 // Route only delete images by row ID; unmatched inserts have NULL row IDs and must
                 // remain distributable instead of collapsing onto one exchange channel.
@@ -356,9 +359,12 @@ public class PhysicalExternalRowLevelMergeSink<CHILD_TYPE extends Plan>
 
     private List<Slot> getDataSlots(List<Slot> outputSlots) {
         List<Slot> dataSlots = new ArrayList<>();
+        // Only the first operation slot is routing metadata. A user column may share its name.
+        boolean foundOperation = false;
         for (Slot slot : outputSlots) {
             String name = slot.getName();
-            if (MergeOperation.OPERATION_COLUMN.equalsIgnoreCase(name)) {
+            if (!foundOperation && MergeOperation.OPERATION_COLUMN.equalsIgnoreCase(name)) {
+                foundOperation = true;
                 continue;
             }
             if (Column.ICEBERG_ROWID_COL.equalsIgnoreCase(name)) {
@@ -507,8 +513,11 @@ public class PhysicalExternalRowLevelMergeSink<CHILD_TYPE extends Plan>
                 insertPartitionFields.clear();
                 return new InsertPartitionFieldResult(false, hasNonIdentity, spec.getSpecId());
             }
-            List<Integer> sourceFieldPath = resolveSourceFieldPath(
-                    tableColumns, sourceColumnName, field.getSourceId());
+            // A name-only identity field is explicitly top-level. A positive source ID
+            // still requires a matching bound ID, including for nested Iceberg fields.
+            List<Integer> sourceFieldPath = field.getSourceId() == -1 && "identity".equals(field.getTransform())
+                    ? ImmutableList.of()
+                    : resolveSourceFieldPath(tableColumns, sourceColumnName, field.getSourceId());
             if (sourceFieldPath == null) {
                 insertPartitionFields.clear();
                 return new InsertPartitionFieldResult(false, hasNonIdentity, spec.getSpecId());

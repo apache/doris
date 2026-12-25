@@ -24,8 +24,19 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Set;
 
 class ConnectorRowLevelDmlContractTest {
+
+    @Test
+    void existingProvidersDoNotOptIntoNewPositionOrMergeSemantics() {
+        ConnectorWritePlanProvider provider = (session, handle) -> {
+            throw new AssertionError("Probing planning capabilities must not create a sink");
+        };
+        Assertions.assertEquals(Set.of(WriteOperation.INSERT), provider.supportedOperations());
+        Assertions.assertEquals(ConnectorRowChangeStyle.NONE, provider.getRowChangeStyle());
+        Assertions.assertFalse(provider.requiresRowLevelWriteDistribution());
+    }
 
     @Test
     void changelogModeOwnsOperationColumnAndValues() {
