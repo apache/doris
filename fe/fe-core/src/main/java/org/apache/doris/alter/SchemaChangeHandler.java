@@ -932,6 +932,9 @@ public class SchemaChangeHandler extends AlterHandler {
     private boolean processModifyColumn(ModifyColumnOp modifyColumnOp, OlapTable olapTable,
                                         Map<Long, LinkedList<Column>> indexSchemaMap) throws DdlException {
         Column modColumn = modifyColumnOp.getColumn();
+        if (modColumn.getType().typeContainsTime()) {
+            throw new DdlException("Time type is not supported for olap table");
+        }
         boolean lightSchemaChange = false;
 
         // Defensive guard: no type conversions to VARIANT are allowed today, but legacy metadata
@@ -1397,7 +1400,7 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
 
-        if (newColumn.getType().isTimeV2()) {
+        if (newColumn.getType().typeContainsTime()) {
             throw new DdlException("Time type is not supported for olap table");
         }
 

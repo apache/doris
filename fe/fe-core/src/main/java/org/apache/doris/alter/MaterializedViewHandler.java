@@ -687,6 +687,9 @@ public class MaterializedViewHandler extends AlterHandler {
                 throw new DdlException("The " + column.getDataType() + " column[" + column + "] not support "
                         + "to create materialized view");
             }
+            if (column.getType().typeContainsTime()) {
+                throw new DdlException("Time type is not supported for olap table");
+            }
             if (createMvCommand.getMVKeysType() != KeysType.AGG_KEYS
                     && (column.getType().isBitmapType() || column.getType().isHllType())) {
                 throw new DdlException("Bitmap/HLL type only support aggregate table");

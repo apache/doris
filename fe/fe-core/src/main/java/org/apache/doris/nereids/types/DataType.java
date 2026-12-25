@@ -816,6 +816,23 @@ public abstract class DataType {
         return isFileType();
     }
 
+    /** Whether this type or a nested complex type contains TIME. */
+    public boolean typeContainsTime() {
+        if (this instanceof ArrayType) {
+            return ((ArrayType) this).getItemType().typeContainsTime();
+        } else if (this instanceof MapType) {
+            return ((MapType) this).getKeyType().typeContainsTime()
+                    || ((MapType) this).getValueType().typeContainsTime();
+        } else if (this instanceof StructType) {
+            return ((StructType) this).getFields().stream().anyMatch(field -> field.getDataType().typeContainsTime());
+        } else if (this instanceof AggStateType) {
+            AggStateType aggStateType = (AggStateType) this;
+            return aggStateType.getSubTypes().stream().anyMatch(DataType::typeContainsTime)
+                    || (aggStateType.getResultType() != null && aggStateType.getResultType().typeContainsTime());
+        }
+        return isTimeType();
+    }
+
     public boolean isFileType() {
         return this instanceof FileType;
     }

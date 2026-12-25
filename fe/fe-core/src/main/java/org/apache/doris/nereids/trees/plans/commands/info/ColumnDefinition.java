@@ -683,7 +683,7 @@ public class ColumnDefinition {
             }
         }
 
-        if (type.isTimeType()) {
+        if (type.typeContainsTime()) {
             throw new AnalysisException("Time type is not supported for olap table");
         }
         validateGeneratedColumnInfo();

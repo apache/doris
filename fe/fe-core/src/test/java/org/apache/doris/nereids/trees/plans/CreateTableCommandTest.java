@@ -36,12 +36,14 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.ConfigException;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.UserException;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -1227,5 +1229,89 @@ public class CreateTableCommandTest extends TestWithFeService {
                 + "properties('replication_num' = '1', 'inverted_index_storage_format' = 'V3');";
 
         Assertions.assertDoesNotThrow(() -> createTable(validSql));
+    }
+
+    @Test
+    public void testTimeTypeNotSupportedInOlapTable() throws Exception {
+        boolean prevEnableAggState = connectContext.getSessionVariable().enableAggState;
+        connectContext.getSessionVariable().enableAggState = true;
+        try {
+            runTimeTypeNotSupportedAssertions();
+        } finally {
+            connectContext.getSessionVariable().enableAggState = prevEnableAggState;
+        }
+    }
+
+    private void runTimeTypeNotSupportedAssertions() throws Exception {
+        createTable("create table test.tbl_time_base ("
+                + "k1 int not null, v_arr array<varchar(10)>, v_struct struct<a:int>, v_str string) "
+                + "duplicate key(k1) distributed by hash(k1) buckets 1 "
+                + "properties('replication_num' = '1')");
+
+        String[] invalidCreateSqls = new String[] {
+            "create table test.tbl_time_scalar (k1 int, v time) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_time_array (k1 int, v array<time>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_time_array_scale (k1 int, v array<array<time(6)>>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_time_map_val (k1 int, v map<string, time>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_time_map_key (k1 int, v map<time, int>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_time_struct (k1 int, v struct<a:int, t:time>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_time_deep (k1 int, v array<struct<m:map<string, time(3)>>>) duplicate key(k1) "
+                    + "distributed by hash(k1) buckets 1 properties('replication_num' = '1')",
+            "create table test.tbl_time_agg_state (k1 int, v agg_state<max_by(int, time)> generic) "
+                    + "aggregate key(k1) distributed by hash(k1) buckets 1 "
+                    + "properties('replication_num' = '1')",
+            "create table test.tbl_time_ctas properties('replication_num' = '1') "
+                    + "as select k1, cast(v_str as array<time>) as times from test.tbl_time_base"
+        };
+        for (String sql : invalidCreateSqls) {
+            AnalysisException ex = Assertions.assertThrows(
+                    AnalysisException.class, () -> createTable(sql), "Expected failure for SQL: " + sql);
+            Assertions.assertTrue(ex.getMessage().contains("Time type is not supported for olap table"),
+                    "Unexpected message for SQL [" + sql + "]: " + ex.getMessage());
+        }
+
+        String[] invalidAlterSqls = new String[] {
+            "alter table test.tbl_time_base add column c_arr array<time>",
+            "alter table test.tbl_time_base add column c_map map<int, time>",
+            "alter table test.tbl_time_base add column c_struct struct<a:int, t:time>",
+            "alter table test.tbl_time_base add column (c1 array<time>, c2 int)",
+            "alter table test.tbl_time_base modify column v_arr array<time>",
+            "alter table test.tbl_time_base modify column v_struct struct<a:int, t:time>"
+        };
+        for (String sql : invalidAlterSqls) {
+            Exception ex = Assertions.assertThrows(
+                    Exception.class, () -> alterTableSync(sql), "Expected failure for SQL: " + sql);
+            Assertions.assertTrue(ex instanceof AnalysisException || ex instanceof UserException,
+                    "Unexpected exception type: " + ex.getClass().getName());
+            Assertions.assertTrue(ex.getMessage().contains("Time type is not supported for olap table"),
+                    "Unexpected message for SQL [" + sql + "]: " + ex.getMessage());
+        }
+
+        Exception syncMvEx = Assertions.assertThrows(
+                Exception.class,
+                () -> createMv("create materialized view mv_time as "
+                        + "select k1 as k, cast(v_str as time) as t from test.tbl_time_base order by k1"));
+        Assertions.assertTrue(syncMvEx.getMessage().contains("Time type is not supported for olap table"),
+                "Unexpected sync MV message: " + syncMvEx.getMessage());
+
+        Exception mtmvEx = Assertions.assertThrows(
+                Exception.class,
+                () -> createMvByNereids("create materialized view mtmv_time build deferred refresh complete on manual "
+                        + "distributed by random buckets 1 properties('replication_num' = '1') as "
+                        + "select k1, cast(v_str as array<time>) as times from test.tbl_time_base"));
+        Assertions.assertTrue(mtmvEx.getMessage().contains("Time type is not supported for olap table"),
+                "Unexpected MTMV message: " + mtmvEx.getMessage());
+
+        // Runtime expressions using TIME inside complex types must remain valid.
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "select k1, cast(v_str as time), cast(v_str as array<time>), "
+                        + "cast(v_str as map<string, time>), cast(v_str as struct<t:time>) "
+                        + "from test.tbl_time_base"));
     }
 }

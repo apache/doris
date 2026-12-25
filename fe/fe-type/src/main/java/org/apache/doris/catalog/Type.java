@@ -540,6 +540,27 @@ public abstract class Type {
         return isFileType();
     }
 
+    /** Whether this type or a nested complex type contains TIME. */
+    public boolean typeContainsTime() {
+        if (isTimeType()) {
+            return true;
+        } else if (isStructType()) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getType().typeContainsTime());
+        } else if (isMapType()) {
+            MapType mapType = (MapType) this;
+            return mapType.getKeyType().typeContainsTime()
+                    || mapType.getValueType().typeContainsTime();
+        } else if (isArrayType()) {
+            return ((ArrayType) this).getItemType().typeContainsTime();
+        } else if (isAggStateType()) {
+            AggStateType aggStateType = (AggStateType) this;
+            return aggStateType.getSubTypes().stream().anyMatch(Type::typeContainsTime)
+                    || (aggStateType.getResultType() != null && aggStateType.getResultType().typeContainsTime());
+        }
+        return false;
+    }
+
     /** Whether this type or a nested complex type contains Variant. */
     public boolean typeContainsVariant() {
         if (isVariantType()) {
