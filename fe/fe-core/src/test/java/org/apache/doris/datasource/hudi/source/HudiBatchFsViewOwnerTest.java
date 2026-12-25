@@ -107,6 +107,11 @@ class HudiBatchFsViewOwnerTest {
     void partitionAdmissionIsHeldUntilQueuedDeliveryTerminates() throws Exception {
         try (BatchScanFixture f = new BatchScanFixture()) {
             Semaphore admission = new Semaphore(1);
+            CountDownLatch leaseClosed = new CountDownLatch(1);
+            Mockito.doAnswer(call -> {
+                leaseClosed.countDown();
+                return null;
+            }).when(f.lease).close();
             HivePartition partition = Mockito.mock(HivePartition.class);
             Mockito.when(partition.isDummyPartition()).thenReturn(true);
             f.variables.setForceJniScanner(false);
@@ -128,6 +133,8 @@ class HudiBatchFsViewOwnerTest {
             Assertions.assertEquals(0, admission.availablePermits());
             Mockito.verify(f.lease, Mockito.never()).close();
             f.node.stop();
+            // Queued delivery cleanup runs asynchronously and returns the permit before closing the lease.
+            Assertions.assertTrue(leaseClosed.await(3, TimeUnit.SECONDS), "Queued delivery did not close the lease");
             Assertions.assertEquals(1, admission.availablePermits());
             Mockito.verify(f.lease).close();
         }
