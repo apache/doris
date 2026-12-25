@@ -801,6 +801,10 @@ public class PipelineCoordinator {
         if (cancelled.getAsBoolean()
                 || !Env.getCurrentEnv()
                         .isOwner(writeRecordRequest.getJobId(), writeRecordRequest.getTaskId())) {
+            LOG.info(
+                    "Skip offset commit after flush for job {} task {}: task cancelled or reader released or taken over",
+                    jobId,
+                    taskId);
             return;
         }
 
