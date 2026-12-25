@@ -2215,6 +2215,109 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void prunedSecondStructFieldCanUseRust(
+            @TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "rust_nested");
+            catalog.createTable(id, Schema.newBuilder()
+                    .column("v", DataTypes.ROW(DataTypes.FIELD(1, "a", DataTypes.INT()),
+                            DataTypes.FIELD(2, "b", DataTypes.INT())))
+                    .option("bucket", "-1")
+                    .option("file.format", "parquet")
+                    .build(), false);
+            Table table = catalog.getTable(id);
+            commitRows(table, GenericRow.of(GenericRow.of(11, 22)));
+
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle(
+                    "db", "rust_nested", Collections.emptyList(), Collections.emptyList());
+            List<ConnectorColumnHandle> columns = Collections.singletonList(
+                    new PaimonColumnHandle("v", 0).withProjectedFieldIds(Collections.singleton(2)));
+
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, columns)
+                    .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                    .build();
+            Map<String, String> properties = new HashMap<>();
+            properties.put("enable_paimon_rust_reader", "true");
+            for (boolean forceJni : Arrays.asList(false, true)) {
+                properties.put("force_jni_scanner", Boolean.toString(forceJni));
+                List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(properties), request);
+                Assertions.assertFalse(ranges.isEmpty());
+                for (ConnectorScanRange range : ranges) {
+                    Assertions.assertEquals(!forceJni, "PAIMON_RUST".equals(
+                            range.getProperties().get("paimon.reader_type")));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void rustSystemAndIncrementalRangesUseThePhysicalSchema(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "rust_source");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                    .option("bucket", "-1").option("file.format", "parquet").build(), false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            commitRows(table, GenericRow.of(1));
+            commitRows(table, GenericRow.of(2));
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            for (String kind : List.of("audit_log", "ro", "incremental")) {
+                boolean audit = "audit_log".equals(kind);
+                PaimonTableHandle handle;
+                if ("incremental".equals(kind)) {
+                    handle = new PaimonTableHandle("db", table.name(), Collections.emptyList(), Collections.emptyList())
+                            .withScanOptions(Map.of("incremental-between", "1,2",
+                                    "incremental-between-scan-mode", "delta"));
+                } else {
+                    handle = PaimonTableHandle.forSystemTable("db", table.name(), kind, audit);
+                    handle.setPaimonTable(SystemTableLoader.load(kind, table));
+                    handle.setSysBaseTable(table);
+                    handle.setSystemTableSource(table);
+                }
+                List<ConnectorColumnHandle> columns = List.of(new PaimonColumnHandle(audit ? "rowkind" : "id", 0));
+                ConnectorScanRequest request = ConnectorScanRequest.builder(handle, columns)
+                        .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                        .build();
+                Map<String, String> props = new HashMap<>();
+                props.put("enable_paimon_rust_reader", "true");
+                props.put("enable_file_scanner_v2", "true");
+                ConnectorSession session = sessionWithProps(props, new TestStatementScope());
+                List<ConnectorScanRange> ranges = provider.planScan(session, request);
+                Assertions.assertFalse(ranges.isEmpty(), kind);
+                for (ConnectorScanRange range : ranges) {
+                    Assertions.assertEquals(audit ? "PAIMON_RUST_AUDIT" : "PAIMON_RUST",
+                            range.getProperties().get("paimon.reader_type"), kind);
+                }
+                TFileScanRangeParams params = new TFileScanRangeParams();
+                provider.populateScanLevelParams(params,
+                        provider.getScanNodeProperties(session, handle, columns, Optional.empty()));
+                Assertions.assertEquals(table.name(), params.getPaimonTableDesc().getTableName());
+                TableSchema schema = JsonSerdeUtil.fromJson(params.getPaimonTableDesc().getSchemaJson(),
+                        TableSchema.class);
+                Assertions.assertEquals(table.rowType(), schema.logicalRowType());
+                Assertions.assertFalse(schema.options().containsKey("incremental-between"));
+                props.put("force_jni_scanner", "true");
+                List<ConnectorScanRange> forced = provider.planScan(
+                        sessionWithProps(props, new TestStatementScope()), request);
+                Assertions.assertFalse(forced.isEmpty());
+                for (ConnectorScanRange range : forced) {
+                    Assertions.assertEquals("PAIMON_JNI", range.getProperties().get("paimon.reader_type"), kind);
+                }
+            }
+        }
+    }
+
+    @Test
     public void explicitlyEnabledRustReaderPrecedesNativeAndForceJniStillWins(
             @TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
