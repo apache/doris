@@ -19,6 +19,7 @@
 set -eo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
+unset s3BucketName s3Endpoint JUICEFS_THIRDPARTY_REPOSITORY_URL REPOSITORY_URL JUICEFS_DEFAULT_THIRDPARTY_REPOSITORY_URL
 . "${ROOT}/juicefs-helpers.sh"
 
 fail() {

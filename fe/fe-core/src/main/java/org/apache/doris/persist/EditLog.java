@@ -511,7 +511,6 @@ public class EditLog {
                 case OperationType.OP_RECOVER_PARTITION: {
                     RecoverInfo info = (RecoverInfo) journal.getData();
                     env.replayRecoverPartition(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
                     env.getBinlogManager().addRecoverTableRecord(info, logId);
                     break;
                 }

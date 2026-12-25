@@ -34,9 +34,61 @@ final class StorageConfig {
         return url.contains("://") ? url : "${defaultScheme}://${url}".toString()
     }
 
-    static String fixtureUrl(String provider, String bucket, String endpoint, String defaultScheme) {
+    static String endpointAuthority(String endpoint) {
+        URI url = URI.create(endpointUrl(endpoint))
+        if (!url.rawAuthority || url.rawUserInfo != null || url.rawPath || url.rawQuery != null || url.rawFragment != null) {
+            throw new IllegalArgumentException("Storage endpoint must be a host with optional scheme and port")
+        }
+        return url.rawAuthority
+    }
+
+    // OSS can infer a regional endpoint only from an unqualified Aliyun host.
+    // For a port or custom host, pass the configured endpoint instead of falling back to the internal network.
+    static String ossTvfEndpointKey(String authority) {
+        return authority ==~ /(?:s3\.)?oss-[a-z0-9-]+\.aliyuncs\.com/ ? "" : "s3.endpoint"
+    }
+
+    // Without an endpoint FE builds this exact address from the region, even for China regions.
+    static String awsTvfEndpointKey(String endpoint, String region) {
+        return endpointUrl(endpoint) == "https://s3.${region}.amazonaws.com".toString() ? "" : "s3.endpoint"
+    }
+
+    // The COS SDK expects a DNS suffix after removing the scheme. Keep non-default ports explicit.
+    static void normalizeCosEndpoint(Properties properties) {
+        String endpoint = configured(properties, "cosEndpoint")
+        if (endpoint != null) {
+            String value = endpoint.replaceFirst('/+$', '')
+            if (value.startsWith("http://")) {
+                value = value.replaceFirst(':80$', '')
+            } else {
+                value = value.replaceFirst(':443$', '')
+            }
+            properties.setProperty("cosEndpoint", value)
+        }
+    }
+
+    // Migrate the legacy generic profile once so every consumer sees the same Blob URL.
+    static void normalizeAzureEndpoint(Properties properties) {
+        if (!"azure".equalsIgnoreCase(configured(properties, "s3Provider"))) {
+            return
+        }
+        String endpoint = configured(properties, "s3Endpoint")
+        if (endpoint == "azure-endpoint") {
+            String account = configured(properties, "ak")
+            if (account == null) {
+                throw new IllegalArgumentException("Missing regression config: ak")
+            }
+            endpoint = "${account}.blob.core.windows.net"
+        }
+        if (endpoint != null) {
+            properties.setProperty("s3Endpoint", endpointUrl(endpoint))
+        }
+    }
+
+    static String fixtureUrl(String provider, String bucket, String endpoint, String defaultScheme,
+                             boolean pathStyle = false) {
         String url = endpointUrl(endpoint, defaultScheme)
-        if (provider.equalsIgnoreCase("azure")) {
+        if (pathStyle || provider.equalsIgnoreCase("azure")) {
             return "${url}/${bucket}"
         }
         int host = url.indexOf("://") + 3

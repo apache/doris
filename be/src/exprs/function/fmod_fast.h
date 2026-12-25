@@ -27,6 +27,13 @@ bool is_x87_fast_path_enabled();
 double scalar(double a, double b);
 float scalar(float a, float b);
 
+// Both masked kernels read only valid operands. The caller handles zero divisors.
+void vector_constant_masked(const double* lhs, double rhs, double* result, const uint8_t* null_map,
+                            size_t size);
+
+void vector_vector_masked(const double* lhs, const double* rhs, double* result,
+                          const uint8_t* null_map, size_t size);
+
 void vector_vector(const double* lhs, const double* rhs, double* result, uint8_t* null_map,
                    size_t size);
 void vector_vector(const float* lhs, const float* rhs, float* result, uint8_t* null_map,

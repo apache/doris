@@ -162,6 +162,8 @@ extArrowFlightSqlPassword= ""
 max_failure_num=-1
 
 externalEnvIp="127.0.0.1"
+// Exercise real Fluss reads without the frozen lake fixtures owned by the external pipeline.
+enableFlussEmbeddedTest = true
 
 // trino-connector catalog test config
 enableTrinoConnectorTest = false

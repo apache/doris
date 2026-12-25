@@ -17,7 +17,9 @@
 
 package org.apache.doris.cdcclient.utils;
 
+import org.apache.doris.cdcclient.exception.CdcClientException;
 import org.apache.doris.job.cdc.request.AlterTableRequest;
+import org.apache.doris.job.cdc.request.WriteRecordRequest;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.http.client.methods.CloseableHttpResponse;
@@ -30,6 +32,7 @@ import org.apache.http.util.EntityUtils;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -234,7 +237,52 @@ public class SchemaChangeManager {
                 : !columnExists;
     }
 
-    private static Set<String> fetchTargetColumnNames(
+    public static Set<String> fetchTargetKeys(WriteRecordRequest request, String table) {
+        String db = request.getTargetDb();
+        JsonNode schema;
+        try {
+            schema =
+                    fetchTargetSchema(
+                            request.getFrontendAddress(),
+                            db,
+                            request.getToken(),
+                            request.getJobId(),
+                            table);
+        } catch (IOException e) {
+            String message =
+                    String.format(
+                            "Failed to fetch target keys for %s.%s. Reason: %s",
+                            db, table, ExceptionUtils.getRootCauseMessage(e));
+            CdcClientException error = new CdcClientException(message);
+            error.addSuppressed(e);
+            throw error;
+        }
+        if (!schema.hasNonNull("keysType")) {
+            LOG.warn(
+                    "Missing key type for {}.{}, updates will only write the after image",
+                    db,
+                    table);
+            return Set.of();
+        }
+        if (!"UNIQUE_KEYS".equals(schema.path("keysType").asText())) {
+            return Set.of();
+        }
+        Set<String> keys = new HashSet<>();
+        for (JsonNode column : schema.path("properties")) {
+            if ("Yes".equals(column.path("is_key").asText())) {
+                keys.add(column.path("name").asText());
+            }
+        }
+        if (keys.isEmpty()) {
+            LOG.warn(
+                    "Missing key columns for {}.{}, updates will only write the after image",
+                    db,
+                    table);
+        }
+        return keys;
+    }
+
+    private static JsonNode fetchTargetSchema(
             String feAddr, String db, String token, String jobId, String tableName)
             throws IOException {
         String url = String.format(TABLE_SCHEMA_API, feAddr, db, tableName);
@@ -257,7 +305,14 @@ public class SchemaChangeManager {
                 || !properties.isArray()) {
             throw new IOException("Failed to query Doris table schema: " + responseBody);
         }
+        return data;
+    }
 
+    private static Set<String> fetchTargetColumnNames(
+            String feAddr, String db, String token, String jobId, String tableName)
+            throws IOException {
+        JsonNode properties =
+                fetchTargetSchema(feAddr, db, token, jobId, tableName).path("properties");
         Set<String> columnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (JsonNode property : properties) {
             columnNames.add(property.path("name").asText());

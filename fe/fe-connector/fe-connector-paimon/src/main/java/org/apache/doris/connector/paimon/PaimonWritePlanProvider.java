@@ -167,12 +167,18 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
         TPaimonTableSink sink = new TPaimonTableSink();
         List<String> columns = outputColumnNames(handle);
         Map<String, String> storageOptions = new LinkedHashMap<>(binding.getHadoopConfig());
+        boolean ossHdfs = false;
         for (StorageProperties storage : context.getStorageContext().getStorageProperties()) {
+            // The provider still identifies OSS-HDFS when a custom endpoint obscures the namespace.
+            ossHdfs |= "OSS_HDFS".equals(storage.providerName());
             storage.toBackendProperties().ifPresent(properties -> storageOptions.putAll(properties.toMap()));
         }
         storageOptions.putAll(table.options());
         TPaimonWriteMode mode = writeMode(handle);
         Optional<String> fallbackReason = rustWriterFallbackReason(session, table, columns, storageOptions, mode);
+        if (fallbackReason.isEmpty() && ossHdfs && "oss".equals(table.location().toUri().getScheme())) {
+            fallbackReason = Optional.of("oss_hdfs");
+        }
         boolean rust = fallbackReason.isEmpty();
         sink.setSerializedTable(LEGACY_BE_REJECTION_MARKER);
         sink.setTableDesc(binding.getTableDescriptor(storageOptions, rust));

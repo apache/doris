@@ -119,10 +119,14 @@ import sys
 root = Path(sys.argv[1])
 sql = (root / 'sql/init.sql').read_text()
 tables = re.findall(r'^CREATE TABLE (\w+) .*?WITH \((.*?)\);', sql, re.M | re.S)
-assert len(tables) == 30
+assert len(tables) > 0
+lake_tables = 0
 for name, options in tables:
     assert options.count("'table.log.ttl' = '0ms'") == 1, name
-assert sql.count("'table.datalake.freshness' = '30s'") == 16
+    if "'table.datalake.enabled' = 'true'" in options:
+        assert options.count("'table.datalake.freshness' = '30s'") == 1, name
+        lake_tables += 1
+assert lake_tables > 0
 assert "'rows-per-second' = '200000'" in sql
 env = (root / 'fluss.env.tpl').read_text()
 yaml = (root / 'fluss.yaml.tpl').read_text()

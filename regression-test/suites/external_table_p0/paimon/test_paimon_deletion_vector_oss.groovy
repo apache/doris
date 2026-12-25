@@ -29,6 +29,7 @@ suite("test_paimon_deletion_vector_oss", "p2,external") {
         String ossAccessKey = requireConf("ossAccessKey")
         String ossSecretKey = requireConf("ossSecretKey")
         String ossEndpoint = requireConf("ossEndpoint")
+        String ossRegion = requireConf("ossRegion").replaceFirst(/^oss-/, "")
         String bucket = requireConf("ossBucket")
 
         sql """drop catalog if exists ${catalog_name}"""
@@ -38,7 +39,8 @@ suite("test_paimon_deletion_vector_oss", "p2,external") {
             "warehouse" = "oss://${bucket}/regression/paimon1",
             "oss.access_key"="${ossAccessKey}",
             "oss.secret_key"="${ossSecretKey}",
-            "oss.endpoint"="${ossEndpoint}"
+            "oss.endpoint"="${ossEndpoint}",
+            "oss.region"="${ossRegion}"
         );"""
 
         sql """use `${catalog_name}`.`db1`"""

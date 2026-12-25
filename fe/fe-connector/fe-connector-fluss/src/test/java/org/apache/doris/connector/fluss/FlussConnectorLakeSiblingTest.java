@@ -22,12 +22,16 @@ import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.SiblingConnector;
 
+import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.metadata.TablePath;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -219,6 +223,32 @@ public class FlussConnectorLakeSiblingTest {
                 "invalidateDb:db",
                 "invalidateDb:archive",
                 "invalidateDb:cold"), sibling.calls);
+    }
+
+    @Test
+    public void catalogClosesSharedAdminOnceEvenIfCleanupFails() throws Exception {
+        FlussConnector connector = connector(new RecordingContext());
+        List<String> calls = new ArrayList<>();
+        ClassLoader loader = getClass().getClassLoader();
+        Admin admin = (Admin) Proxy.newProxyInstance(loader, new Class<?>[] {Admin.class}, (proxy, method, args) -> {
+            calls.add("admin." + method.getName());
+            throw new IllegalStateException("admin cleanup failed");
+        });
+        Connection connection = (Connection) Proxy.newProxyInstance(loader, new Class<?>[] {Connection.class},
+                (proxy, method, args) -> {
+                    calls.add("connection." + method.getName());
+                    return method.getName().equals("getAdmin") ? admin : null;
+                });
+        Field field = FlussConnector.class.getDeclaredField("connection");
+        field.setAccessible(true);
+        FlussAdminSession session = new FlussAdminSession(() -> connection);
+        field.set(connector, session);
+        session.call(client -> null);
+
+        IOException error = Assertions.assertThrows(IOException.class, connector::close);
+        Assertions.assertEquals("admin cleanup failed", error.getCause().getMessage());
+        connector.close();
+        Assertions.assertEquals(List.of("connection.getAdmin", "connection.close", "admin.close"), calls);
     }
 
     @Test

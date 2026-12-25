@@ -47,6 +47,96 @@ class StorageConfigTest {
     }
 
     @Test
+    void explicitHttpTestsKeepHostAndPortOnly() {
+        assertEquals("cos.example.test:443", StorageConfig.endpointAuthority("https://cos.example.test:443/"))
+        assertEquals("s3.example.test:9000", StorageConfig.endpointAuthority("s3.example.test:9000"))
+        assertThrows(IllegalArgumentException) { StorageConfig.endpointAuthority("https://s3.example.test/bucket") }
+        assertEquals("https://fixtures.s3.example.test:443",
+                StorageConfig.fixtureUrl("S3", "fixtures", "https://s3.example.test:443/", "http"))
+    }
+
+    @Test
+    void ossTvfInfersOnlyRegionalHostsWithoutPorts() {
+        assertEquals("", StorageConfig.ossTvfEndpointKey("oss-cn-beijing.aliyuncs.com"))
+        assertEquals("", StorageConfig.ossTvfEndpointKey("oss-cn-beijing-internal.aliyuncs.com"))
+        assertEquals("s3.endpoint", StorageConfig.ossTvfEndpointKey("oss-cn-beijing.aliyuncs.com:443"))
+        assertEquals("s3.endpoint", StorageConfig.ossTvfEndpointKey("storage.example.test:9000"))
+        assertEquals("s3.endpoint", StorageConfig.ossTvfEndpointKey("storage.example.test"))
+    }
+
+    @Test
+    void awsTvfPreservesEndpointAndDottedBucket() {
+        assertEquals("", StorageConfig.awsTvfEndpointKey("s3.us-east-1.amazonaws.com", "us-east-1"))
+        assertEquals("s3.endpoint", StorageConfig.awsTvfEndpointKey("https://s3.cn-north-1.amazonaws.com.cn", "cn-north-1"))
+        assertEquals("s3.endpoint", StorageConfig.awsTvfEndpointKey("https://s3.ap-east-1.amazonaws.com:443", "ap-east-1"))
+        assertEquals("https://s3.us-east-1.amazonaws.com/logs.prod",
+                StorageConfig.fixtureUrl("S3", "logs.prod", "https://s3.us-east-1.amazonaws.com", "http", true))
+    }
+
+    @Test
+    void cosEndpointIsNormalizedBeforeFixtureSelection() {
+        File conf = new File(configDirectory, "regression-conf.groovy")
+        conf.text = """
+            fixtureStorageProvider = "cos"
+            cosRegion = "ap-beijing"
+            cosEndpoint = "https://cos.ap-beijing.myqcloud.com:443/"
+            cosBucket = "fixtures-1234567890"
+            cosAccessKey = "test-access"
+            cosSecretKey = "test-secret"
+            awsEndpoint = "https://s3.ap-east-1.amazonaws.com:443"
+        """
+        def settings = Config.parseCommandLine(ConfigOptions.initCommands(["-cf", conf.path] as String[])).otherConfigs
+        assertEquals("https://cos.ap-beijing.myqcloud.com", settings.cosEndpoint)
+        assertEquals(settings.cosEndpoint, settings.s3Endpoint)
+        assertEquals("https://s3.ap-east-1.amazonaws.com:443", settings.awsEndpoint)
+        settings.cosEndpoint = "http://cos.example.test:9000/"
+        StorageConfig.normalizeCosEndpoint(settings)
+        assertEquals("http://cos.example.test:9000", settings.cosEndpoint)
+    }
+
+    @Test
+    void legacyAzureProfileMigratesToTheAccountEndpoint() {
+        File conf = new File(configDirectory, "regression-conf.groovy")
+        conf.text = """
+            s3Provider = "Azure"
+            s3Endpoint = "azure-endpoint"
+            s3BucketName = "fixtures"
+            s3Region = "east"
+            ak = "acct"
+            sk = "test-key"
+        """
+        def settings = Config.parseCommandLine(ConfigOptions.initCommands(["-cf", conf.path] as String[])).otherConfigs
+        assertEquals("https://acct.blob.core.windows.net", settings.get("s3Endpoint"))
+        assertEquals("https://acct.blob.core.windows.net/fixtures", StorageConfig.fixtureUrl(
+                settings.get("s3Provider"), settings.get("s3BucketName"), settings.get("s3Endpoint"), "http"))
+    }
+
+    @Test
+    void smokeChecksTheSelectedProviderAfterCommandLineOverrides() {
+        File conf = new File(configDirectory, "regression-conf.groovy")
+        conf.text = """
+            isSmokeTest = true
+            feCloudHttpAddress = "127.0.0.1:8876"
+            fixtureStorageProvider = "aws"
+            awsBucket = "fixtures"
+            awsEndpoint = "https://s3.ap-east-1.amazonaws.com:443"
+            awsRegion = "ap-east-1"
+            awsAccessKey = "test-access"
+        """
+        def config = Config.parseCommandLine(ConfigOptions.initCommands(
+                ["-cf", conf.path, "-conf", "awsSecretKey=test-secret"] as String[]))
+        assertEquals(true, config.isSmokeTest)
+        assertEquals("ap-east-1", config.otherConfigs.get("s3Region"))
+        assertEquals("test-secret", config.otherConfigs.get("sk"))
+
+        conf.text = 'isSmokeTest = true\nfeCloudHttpAddress = "127.0.0.1:8876"'
+        def failure = assertThrows(IllegalStateException) {
+            Config.parseCommandLine(ConfigOptions.initCommands(["-cf", conf.path] as String[]))
+        }
+        assertEquals("cloud smoke conf err, plz check s3RegionConf", failure.message)
+    }
+
+    @Test
     void awsFixtureSettingsAreAvailableWhenLoadedFromConf() {
         File conf = new File(configDirectory, "regression-conf.groovy")
         File custom = new File(configDirectory, "regression-conf-custom.groovy")
@@ -60,7 +150,7 @@ class StorageConfigTest {
         """
 
         def loadConfig = {
-            Config.fromCommandLine(ConfigOptions.initCommands(["-cf", conf.path] as String[]))
+            Config.parseCommandLine(ConfigOptions.initCommands(["-cf", conf.path] as String[]))
         }
         def direct = loadConfig()
         assertEquals("aws-fixture", direct.otherConfigs.get("awsBucket"))

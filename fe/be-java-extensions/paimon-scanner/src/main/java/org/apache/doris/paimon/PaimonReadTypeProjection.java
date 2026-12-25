@@ -50,10 +50,15 @@ final class PaimonReadTypeProjection {
     static DataType project(DataType tableType, ColumnType requiredType) {
         NestedProjection<DataType> shape =
                 NestedProjection.of(requiredType, tableType, PaimonNestedTypeSource.INSTANCE);
-        return shape.isIdentity() ? tableType : rebuild(shape);
+        return rebuild(shape);
     }
 
     private static DataType rebuild(NestedProjection<DataType> shape) {
+        // Identity children also retain their source type when a sibling is pruned.
+        // In particular, Doris exposes VECTOR as ARRAY but Paimon needs its fixed dimension.
+        if (shape.isIdentity()) {
+            return shape.getSourceType();
+        }
         switch (shape.getKind()) {
             case STRUCT: {
                 RowType rowType = (RowType) shape.getSourceType();

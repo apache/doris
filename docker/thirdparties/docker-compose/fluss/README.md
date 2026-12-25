@@ -71,6 +71,47 @@ Then enable the suites in `regression-test/conf/regression-conf.groovy`:
 enableFlussTest=true
 ```
 
+## P0 and live changes
+
+The ordinary P0 CI profile enables `enableFlussEmbeddedTest`. It runs
+`test_fluss_embedded` against a temporary Fluss cluster with two tablet
+servers. During `./run-regression-test.sh --clean --compile`, Maven resolves
+the Fluss version from the FE parent POM. The build packages the cluster
+and its dependencies as isolated resources in the regression JAR. The suite
+starts a child JVM without resolving dependencies on the worker. FE and BE
+must be able to reach the runner. A missing fixture or a startup failure
+fails the test. To reproduce locally, rebuild the regression JAR with the
+command above, set the flag and run
+`./run-regression-test.sh --run -s test_fluss_embedded`.
+
+Both P0 profiles compare Doris results against Fluss lookups and a seeded
+sequence of changes. They check merge engines, partial updates, partitioned
+primary keys and new columns on older batches. The embedded suite also
+moves a leader, restarts the coordinator and hides a snapshot file. Only
+the private cluster is disrupted. The external suite waits for real KV
+snapshots and needs the shared storage in [Ports and paths](#ports-and-paths).
+
+The external P0 suites `test_fluss_live_changes` and
+`test_fluss_read_consistency` use the Fluss client from the built FE
+connector to write to the default `fluss` database. The runner needs write and
+DDL access to a disposable Fluss test cluster. If FE is installed separately,
+set `flussClientJar` in the regression configuration to the path of its
+`fluss-client-1.0.0.jar`. Each suite creates its own catalog and tables and
+removes the Doris catalog and Fluss tables after the run. The frozen tables
+in `fluss_test` stay untouched. Use a disposable Paimon warehouse for live
+tiering. Fluss 1.0 leaves the lake table and its files behind when dropping
+the source table. The test environment owner should discard that warehouse
+when tearing down the isolated cluster.
+
+These additional suites are disabled by default. Set the corresponding flag
+to `true` and use the same coordinator settings as P0.
+
+| Suite | Flag | Requirements |
+|---|---|---|
+| P1 `test_fluss_live_tiering`, `test_fluss_tiered_updates` | `enableFlussLiveTieringTest` | A separate cluster with continuous Flink tiering and a Paimon filesystem warehouse accessible to Doris. Restarting tiering on the frozen fixture would invalidate its expected results. |
+| P1 `test_fluss_log_retention` | `enableFlussRetentionTest` | Disable remote log offload and enable active segment rolling with a short retention check interval so that a five-second TTL advances the earliest offset within 90 seconds. |
+| P2 `test_fluss_concurrent_reads` | `enableFlussStressTest` | The regression account must be able to view and cancel its own queries. Adjust `flussStressRows` (100000), `flussStressReaders` (4) and `flussStressRounds` (5) for longer runs. |
+
 ## Ports and paths
 
 | What | Host port |

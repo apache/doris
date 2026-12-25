@@ -22,6 +22,9 @@ import org.apache.doris.job.cdc.request.AlterTableRequest;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import org.apache.doris.cdcclient.exception.CdcClientException;
+import org.apache.doris.job.cdc.request.WriteRecordRequest;
+
 import org.apache.commons.lang3.exception.ExceptionUtils;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -322,6 +325,32 @@ class SchemaChangeManagerTest {
                                         .doesNotContain("first_col"));
         assertThat(ddlRequests).hasValue(2);
         assertThat(schemaRequests).hasValue(1);
+    }
+
+    @Test
+    void targetKeyLookupDistinguishesMissingMetadataFromQueryFailure() throws Exception {
+        respondToSchemaWithColumns("id");
+        server.createContext("/api/streaming/schema/target_db/no_keys",
+                exchange -> respond(exchange, "{\"code\":0,\"data\":{\"status\":200,"
+                        + "\"keysType\":\"UNIQUE_KEYS\",\"properties\":[{\"name\":\"id\"}]}}"));
+        server.createContext("/api/streaming/schema/target_db/dup",
+                exchange -> respond(exchange, "{\"code\":0,\"data\":{\"status\":200,"
+                        + "\"keysType\":\"DUP_KEYS\",\"properties\":[{\"name\":\"id\",\"is_key\":\"Yes\"}]}}"));
+        server.createContext("/api/streaming/schema/target_db/failed",
+                exchange -> respond(exchange, "{\"code\":1,\"msg\":\"schema unavailable\"}"));
+        WriteRecordRequest request = new WriteRecordRequest();
+        request.setFrontendAddress(feAddr);
+        request.setTargetDb("target_db");
+        request.setToken("token");
+        request.setJobId("123");
+
+        assertThat(SchemaChangeManager.fetchTargetKeys(request, "target_table")).isEmpty();
+        assertThat(SchemaChangeManager.fetchTargetKeys(request, "no_keys")).isEmpty();
+        assertThat(SchemaChangeManager.fetchTargetKeys(request, "dup")).isEmpty();
+        assertThatThrownBy(() -> SchemaChangeManager.fetchTargetKeys(request, "failed"))
+                .isInstanceOf(CdcClientException.class)
+                .satisfies(error -> assertThat(ExceptionUtils.getRootCauseMessage(error))
+                        .contains("target_db.failed", "schema unavailable"));
     }
 
     @Test

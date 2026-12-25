@@ -90,6 +90,7 @@ import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
@@ -861,6 +862,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             }
         }
         Map<String, String> props = getOrLoadScanNodeProperties();
+        // Only the array preserves column boundaries when a source name contains a comma.
+        String keyArray = props.get(ScanNodePropertyKeys.PATH_PARTITION_KEYS + ".json");
+        if (keyArray != null) {
+            return Arrays.asList(GsonUtils.GSON.fromJson(keyArray, String[].class));
+        }
         String keys = props.get(ScanNodePropertyKeys.PATH_PARTITION_KEYS);
         if (keys != null && !keys.isEmpty()) {
             return Arrays.asList(keys.split(","));

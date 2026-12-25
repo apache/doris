@@ -647,7 +647,8 @@ bool PaimonHybridReader::_is_rust_split(const TFileRangeDesc& range) {
     }
     const auto& params = range.table_format_params.paimon_params;
     return params.__isset.paimon_split && params.__isset.reader_type &&
-           params.reader_type == TPaimonReaderType::PAIMON_RUST;
+           (params.reader_type == TPaimonReaderType::PAIMON_RUST ||
+            params.reader_type == TPaimonReaderType::PAIMON_RUST_AUDIT);
 }
 
 Status PaimonHybridReader::_to_file_format(const TFileRangeDesc& range,
