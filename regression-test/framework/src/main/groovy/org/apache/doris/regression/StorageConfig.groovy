@@ -108,6 +108,8 @@ final class StorageConfig {
         List<String> keys = provider == "azure"
                 ? ["azureContainer", "azureBlobEndpoint", "azureRegion", "azureAccountName", "azureAccountKey"]
                 : ["Bucket", "Endpoint", "Region", "AccessKey", "SecretKey"].collect { String suffix -> provider + suffix }
+        String previousAk = configured(properties, "ak")
+        String previousSk = configured(properties, "sk")
         List<String> fixtureKeys = ["s3BucketName", "s3Endpoint", "s3Region", "ak", "sk"]
         keys.eachWithIndex { String key, int index ->
             String value = configured(properties, key)
@@ -115,6 +117,11 @@ final class StorageConfig {
                 throw new IllegalArgumentException("Missing regression config: ${key}")
             }
             properties.setProperty(fixtureKeys[index], value)
+        }
+        // A session token belongs to the key pair that was supplied with it.
+        if ((previousAk != null && previousAk != configured(properties, "ak"))
+                || (previousSk != null && previousSk != configured(properties, "sk"))) {
+            properties.remove("s3SessionToken")
         }
         properties.setProperty("s3Provider", PROVIDERS[provider])
         return source

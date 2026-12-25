@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 
 import static org.junit.jupiter.api.Assertions.assertEquals
+import static org.junit.jupiter.api.Assertions.assertNull
 import static org.junit.jupiter.api.Assertions.assertThrows
 
 class StorageConfigTest {
@@ -194,6 +195,29 @@ class StorageConfigTest {
         assertEquals("oss-access", config.otherConfigs.get("ak"))
         assertEquals("oss-secret", config.otherConfigs.get("sk"))
         assertEquals("aws-access", config.otherConfigs.get("awsAccessKey"))
+    }
+
+    @Test
+    void fixtureSessionTokenFollowsTheOriginalKeyPair() {
+        def properties = new Properties()
+        properties.putAll([
+            ak: "access", sk: "secret", s3SessionToken: "session",
+            awsBucket: "fixtures", awsEndpoint: "s3.example.test", awsRegion: "us-west-2",
+            awsAccessKey: "access", awsSecretKey: "secret",
+        ])
+        StorageConfig.selectFixtureProvider(properties)
+        assertEquals("session", properties.getProperty("s3SessionToken"))
+
+        properties.setProperty("fixtureStorageProvider", "aws")
+        StorageConfig.selectFixtureProvider(properties)
+        assertEquals("session", properties.getProperty("s3SessionToken"))
+
+        ["awsAccessKey", "awsSecretKey"].each { key ->
+            def changed = properties.clone()
+            changed.setProperty(key, "changed")
+            StorageConfig.selectFixtureProvider(changed)
+            assertNull(changed.getProperty("s3SessionToken"))
+        }
     }
 
     @Test

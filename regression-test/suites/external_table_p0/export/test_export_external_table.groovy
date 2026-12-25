@@ -91,7 +91,6 @@ suite("test_export_external_table", "p0,external,mysql,external_docker,external_
 
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
         String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
-        def helper = new ExportTestHelper(delegate)
         String catalog_name = "test_export_external_table";
         String internal_db_name = "regression_test_external_table_p0_export";
         String ex_db_name = "doris_test";

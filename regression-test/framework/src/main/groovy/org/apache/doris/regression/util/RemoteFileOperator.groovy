@@ -17,8 +17,15 @@
 
 package org.apache.doris.regression.util
 
+import com.amazonaws.services.s3.AmazonS3
+import com.azure.storage.blob.BlobContainerClient
+import com.azure.storage.blob.BlobContainerClientBuilder
+import com.azure.storage.blob.models.ListBlobsOptions
+import com.azure.storage.common.StorageSharedKeyCredential
+import org.apache.doris.regression.suite.Suite
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import java.time.Duration
 import java.util.concurrent.TimeUnit
 import java.security.SecureRandom
 
@@ -358,6 +365,10 @@ class ExportTestHelper implements AutoCloseable {
     RemoteFileOperator operator
     boolean deleteTmpFile = false
 
+    static ExportInputFixture forInputFixture(Suite suite) {
+        return new ExportInputFixture(suite)
+    }
+
     public ExportTestHelper(List<String> hosts) {
         localDir = UniquePathGenerator.generateUniqueLocalPath("/tmp", RemoteFileOperator.SAFETY_PREFIX+"_l")
         remoteDir = UniquePathGenerator.generateUniqueLocalPath("/tmp", RemoteFileOperator.SAFETY_PREFIX)
@@ -380,6 +391,73 @@ class ExportTestHelper implements AutoCloseable {
                 if (localDirFile.deleteDir()) {
                     logger.info("Successfully deleted local temporary directory: ${localDir}");
                 }
+            }
+        }
+    }
+}
+
+// Keep object storage separate from the SSH lifecycle used by the 4.2 Nereids suites.
+class ExportInputFixture {
+    private final String bucket
+    private final String properties
+    private final AmazonS3 s3
+    private final BlobContainerClient azure
+
+    ExportInputFixture(Suite suite) {
+        bucket = suite.getS3BucketName()
+        String endpoint = suite.getS3Endpoint()
+        String provider = suite.getS3Provider()
+        String accessKey = suite.getS3AK()
+        String secretKey = suite.getS3SK()
+        String token = suite.getS3SessionToken()
+        String session = token ? """, "s3.session_token"="${token}" """ : ""
+        properties = """
+            "s3.endpoint"="${endpoint}", "s3.region"="${suite.getS3Region()}",
+            "s3.access_key"="${accessKey}", "s3.secret_key"="${secretKey}",
+            "provider"="${provider}"${session}
+        """
+        if ("azure".equalsIgnoreCase(provider)) {
+            azure = new BlobContainerClientBuilder()
+                    .endpoint(endpoint)
+                    .containerName(bucket)
+                    .credential(new StorageSharedKeyCredential(accessKey, secretKey))
+                    .buildClient()
+            s3 = null
+        } else {
+            azure = null
+            s3 = suite.getS3Client()
+        }
+    }
+
+    String storageProperties() {
+        return properties
+    }
+
+    String uri(String prefix) {
+        return "s3://${bucket}/${prefix}"
+    }
+
+    List<String> keys(String prefix) {
+        if (azure != null) {
+            return azure.listBlobs(new ListBlobsOptions().setPrefix(prefix), Duration.ofMinutes(1)).collect { it.name }
+        }
+        def result = []
+        def page = s3.listObjects(bucket, prefix)
+        while (true) {
+            result.addAll(page.objectSummaries.collect { it.key })
+            if (!page.truncated) {
+                return result
+            }
+            page = s3.listNextBatchOfObjects(page)
+        }
+    }
+
+    void deleteFiles(String prefix) {
+        keys(prefix).each { key ->
+            if (azure != null) {
+                azure.getBlobClient(key).delete()
+            } else {
+                s3.deleteObject(bucket, key)
             }
         }
     }

@@ -278,7 +278,7 @@ Suite.metaClass.testPaimonHmsProvider = { String provider ->
         fixture.properties.each { propertyPrefix ->
             String tag = provider == "gcs" && propertyPrefix == "s3" ? "gcs_s3" : provider
             String storage = fsSupport + storageProperties(propertyPrefix)
-            readers["${support}${tag}".toString()] = [paimon: hiveCatalog + warehouse + storage, hive: hms + storage]
+            readers["${support}${tag}".toString()] = [paimon: hiveCatalog + warehouse + storage, hive: hms + warehouse + storage]
         }
     }
     suite.checkPaimonHmsFixture("ph_${provider}_writer_${runId}", hiveCatalog + warehouse + storageProperties(writerPrefix),
