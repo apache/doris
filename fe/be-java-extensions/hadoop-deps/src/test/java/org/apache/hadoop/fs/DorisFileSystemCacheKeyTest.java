@@ -54,6 +54,33 @@ public class DorisFileSystemCacheKeyTest {
     }
 
     @Test
+    public void testShortCircuitUsesEffectiveClientConfiguration() throws IOException {
+        String flag = "dfs.client.read.shortcircuit";
+        String legacy = "dfs.client.use.legacy.blockreader.local";
+        String socket = "dfs.domain.socket.path";
+        Configuration conf = new Configuration(false);
+        // Exercise the same initialization boundary as libhdfs without connecting to a NameNode.
+        conf.setClass("fs.hdfs.impl", RawLocalFileSystem.class, FileSystem.class);
+        conf.setBoolean(flag, true);
+        URI uri = URI.create("hdfs://nn");
+        try (FileSystem fs = FileSystem.newInstance(uri, conf)) {
+            Assertions.assertFalse(fs.getConf().getBoolean(flag, true));
+        }
+        Assertions.assertTrue(conf.getBoolean(flag, false));
+        conf.set("local.dir", "/data");
+        conf.set(socket, "${local.dir}/dn._PORT");
+        try (FileSystem fs = FileSystem.newInstance(uri, conf)) {
+            Assertions.assertTrue(fs.getConf().getBoolean(flag, false));
+            Assertions.assertEquals("/data/dn._PORT", fs.getConf().getTrimmed(socket));
+        }
+        conf.set(socket, "  ");
+        conf.setBoolean(legacy, true);
+        try (FileSystem fs = FileSystem.newInstance(uri, conf)) {
+            Assertions.assertTrue(fs.getConf().getBoolean(flag, false));
+        }
+    }
+
+    @Test
     public void testDefaultBehaviorUnchanged() throws IOException {
         // Without doris.fs.cache.key, caching must behave exactly like vanilla hadoop:
         // same URI + same UGI -> same instance.

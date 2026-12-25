@@ -118,7 +118,7 @@ suite("test_hive_ha_catalog_validation", "p0,external") {
         'dfs.ha.namenodes.ns2' = 'a,b',
         'dfs.namenode.rpc-address.ns2.a' = '127.0.0.1:8022',
         'dfs.namenode.rpc-address.ns2.b' = '127.0.0.1:8023',
-        'dfs.client.failover.proxy.provider.ns2' = 'org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider'
+        'dfs.client.failover.proxy.provider.ns2' = '  org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider  '
     )"""
     test {
         sql """alter catalog test_hive_ha_catalog_validation set properties (

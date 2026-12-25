@@ -26,6 +26,22 @@ suite("test_hive_mixed_hadoop_bindings", "p0,external") {
         exception "Unsupported Hadoop property: fs.defaultFS"
     }
 
+    sql "drop catalog if exists test_hive_optional_oss_root"
+    sql """create catalog test_hive_optional_oss_root properties (
+        "type" = "hms", "hive.metastore.uris" = "thrift://127.0.0.1:9083", "test_connection" = "false",
+        "fs.defaultFS" = "viewfs://mounts",
+        "oss.endpoint" = "cn-hangzhou.oss-dls.aliyuncs.com", "oss.access_key" = "ak", "oss.secret_key" = "sk"
+    )"""
+    sql """alter catalog test_hive_optional_oss_root set properties (
+        "fs.defaultFS" = "jfs://volume", "oss.hdfs.fs.defaultFS" = "oss://bucket",
+        "fs.jfs.impl" = "io.juicefs.JuiceFileSystem", "fs.AbstractFileSystem.jfs.impl" = "io.juicefs.JuiceFS",
+        "juicefs.volume.meta" = "redis://127.0.0.1:6379/0"
+    )"""
+    test {
+        sql """alter catalog test_hive_optional_oss_root set properties ("juicefs.volume.unlisted" = "unused")"""
+        exception "Unsupported Hadoop property: juicefs.volume.unlisted"
+    }
+
     sql "drop catalog if exists test_hive_juicefs_gcs"
     sql """create catalog test_hive_juicefs_gcs properties (
         "type" = "hms", "hive.metastore.uris" = "thrift://127.0.0.1:9083", "test_connection" = "false",

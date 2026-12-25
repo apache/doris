@@ -190,7 +190,7 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
                 ? storageAdapter.normalizeSinkPath(props.get("file_path"), storageAdapter.getBackendConfigProperties())
                 : storageAdapter.validateAndNormalizeUri(props.get("file_path"));
         // Extract parent directory from prefix path: s3://bucket/path/to/prefix_ -> s3://bucket/path/to/
-        String parentDir = FileSystemUtil.extractParentDirectory(filePath);
+        String parentDir = FileSystemUtil.outputDirectoryForDeletion(filePath);
         LOG.info("TVF sink: deleting existing files in directory: {}", parentDir);
         try (org.apache.doris.filesystem.FileSystem fs = FileSystemFactory.getFileSystem(storageAdapter)) {
             fs.delete(Location.of(parentDir), true);

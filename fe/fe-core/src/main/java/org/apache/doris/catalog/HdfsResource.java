@@ -100,13 +100,8 @@ public class HdfsResource extends Resource {
     }
 
     public THdfsParams toStoragePolicyParams() {
-        // Cooldown sends the raw resource. The BE cannot resolve the socket from an FE XML reference.
-        Map<String, String> params = getCopiedProperties();
-        if (StringUtils.isBlank(params.get(HADOOP_SOCKET_PATH))
-                && !Boolean.parseBoolean(StringUtils.trim(params.get("dfs.client.use.legacy.blockreader.local")))) {
-            params.put(HADOOP_SHORT_CIRCUIT, "false");
-        }
-        return generateHdfsParam(params);
+        // libhdfs overlays these properties on the worker's own site configuration.
+        return generateHdfsParam(getCopiedProperties());
     }
 
     // Will be removed after BE unified storage params

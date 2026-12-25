@@ -25,6 +25,8 @@ import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.storage.StorageTypeId;
+import org.apache.doris.filesystem.FileSystemUtil;
+import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TFileType;
@@ -157,7 +159,11 @@ public class BrokerDesc extends StorageDesc implements Writable {
         // OUTFILE extracts fs.defaultFS from the destination.
         if (type == StorageType.HDFS && location.startsWith("hdfs:///")
                 && getBackendConfigProperties().containsKey(HdfsResource.DSF_NAMESERVICES)) {
-            return getFileLocation(location);
+            location = getFileLocation(location);
+        }
+        StorageAdapter adapter = getStorageAdapter();
+        if (adapter != null && adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE) {
+            return adapter.resolveHadoopSinkPath(location);
         }
         // BE parses HTTP(S) paths as path-style, while FE defaults to virtual-hosted parsing.
         // Preserve the path spelling expected by each writer.
@@ -167,6 +173,14 @@ public class BrokerDesc extends StorageDesc implements Writable {
             return getFileLocation(location);
         }
         return location;
+    }
+
+    public String getDirectoryForDeletion(String path) throws UserException {
+        try {
+            return FileSystemUtil.outputDirectoryForDeletion(getFileLocation(path));
+        } catch (IllegalArgumentException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
     }
 
     static void checkExportDestinationPath(String location) throws AnalysisException {

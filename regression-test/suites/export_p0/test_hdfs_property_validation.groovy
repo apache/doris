@@ -29,6 +29,38 @@ suite("test_hdfs_property_validation", "p0") {
             "dfs.client.use.datanode.hostname" = "true")
     """
 
+    // Plan only. A rejected cleanup must never issue a filesystem operation.
+    for (String path : ["out_", "hdfs://ns/out_", "hdfs://ns/data/../out_"]) {
+        test {
+            sql """
+                EXPLAIN INSERT INTO hdfs(
+                    "file_path" = "${path}", "format" = "csv", "fs.defaultFS" = "hdfs://ns",
+                    "delete_existing_files" = "true") SELECT 1
+            """
+            exception "non-root output directory"
+        }
+    }
+    test {
+        sql """
+            EXPLAIN INSERT INTO hdfs(
+                "file_path" = "hdfs://ns/data/out_", "format" = "csv", "fs.defaultFS" = "hdfs://other/data",
+                "delete_existing_files" = "true") SELECT 1
+        """
+        exception "conflicts with fs.defaultFS"
+    }
+    test {
+        sql """
+            EXPLAIN SELECT 1 INTO OUTFILE "hdfs://ns/data/out_" FORMAT AS CSV PROPERTIES (
+                "fs.defaultFS" = "hdfs://other")
+        """
+        exception "conflicts with fs.defaultFS"
+    }
+    sql """
+        EXPLAIN SELECT 1 INTO OUTFILE "jfs://cluster/test/output/" FORMAT AS CSV PROPERTIES (
+            "hadoop.username" = "writer", "fs.jfs.impl" = "io.juicefs.JuiceFileSystem",
+            "juicefs.meta" = "redis://127.0.0.1:6379/1")
+    """
+
     // Check provider selection both before and after binding typed values.
     sql """
         EXPLAIN SELECT 1 INTO OUTFILE "jfs://cluster/test/output/" FORMAT AS CSV PROPERTIES (

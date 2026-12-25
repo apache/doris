@@ -43,6 +43,7 @@ import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.Set;
@@ -354,22 +355,33 @@ public class FileSystemPluginManager {
                         && entry.getKey().regionMatches(true, 0, "fs.oss.", 0, "fs.oss.".length())) {
                     return true;
                 }
-                if (!"fs.defaultFS".equalsIgnoreCase(entry.getKey())) {
+                // The JFS binding still validates every JuiceFS option, including unknown ones.
+                String key = entry.getKey();
+                if (target == StorageRegistry.Provider.OSS_HDFS && matches.contains(StorageRegistry.Provider.JFS)
+                        && (key.startsWith("juicefs.") || "fs.jfs.impl".equals(key)
+                                || "fs.AbstractFileSystem.jfs.impl".equals(key))) {
+                    return true;
+                }
+                if (!"fs.defaultFS".equalsIgnoreCase(key)) {
                     return false;
                 }
-                boolean ossDefault = entry.getValue().trim().regionMatches(true, 0, "oss://", 0, "oss://".length());
-                return target == StorageRegistry.Provider.OSS_HDFS ? dedicated && !ossDefault : ossDefault;
+                String root = entry.getValue().trim().toLowerCase(Locale.ROOT);
+                boolean ossDefault = root.startsWith("oss://");
+                if (target != StorageRegistry.Provider.OSS_HDFS) {
+                    return ossDefault;
+                }
+                return !ossDefault && (dedicated || root.startsWith("viewfs:") || root.startsWith("jfs:"));
             });
         }
         return inputs;
     }
 
     private boolean isExternalRoutingFlag(String key, String value) {
-        if (!isExplicitFsSupport(key, value)) {
+        if (!isFsSupportKey(key) || !("true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value))) {
             return false;
         }
-        // Probe this one flag in isolation. An unrelated flag or a matching name alone is not a claim.
-        Map<String, String> flag = Map.of(key, value);
+        // Ask who owns the flag without enabling a disabled provider in the actual routing map.
+        Map<String, String> flag = Map.of(key, "true");
         return providers.stream().anyMatch(provider -> StorageRegistry.Provider.byName(provider.name()).isEmpty()
                 && provider.supportsExplicit(flag));
     }
@@ -455,8 +467,11 @@ public class FileSystemPluginManager {
     }
 
     private static boolean isExplicitFsSupport(String key, String value) {
-        return key != null && key.startsWith("fs.") && key.endsWith(".support")
-                && "true".equalsIgnoreCase(value);
+        return isFsSupportKey(key) && "true".equalsIgnoreCase(value);
+    }
+
+    private static boolean isFsSupportKey(String key) {
+        return key != null && key.startsWith("fs.") && key.endsWith(".support");
     }
 
     private String providerNames() {

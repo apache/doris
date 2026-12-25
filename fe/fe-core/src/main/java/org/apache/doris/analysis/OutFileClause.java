@@ -223,6 +223,9 @@ public class OutFileClause {
         analyzeFilePath();
 
         analyzeProperties();
+        if (deleteExistingFiles) {
+            brokerDesc.getDirectoryForDeletion(filePath);
+        }
 
         isAnalyzed = true;
 
@@ -690,11 +693,6 @@ public class OutFileClause {
             String defaultFs = FileSystemUtil.fileSystemRoot(filePath);
             if (defaultFs == null) {
                 return;
-            }
-            if (defaultFs.endsWith(":///")) {
-                filePath = StorageAdapter.qualifyHadoopPath(filePath,
-                        brokerDesc.getBackendConfigProperties().get("fs.defaultFS"));
-                defaultFs = FileSystemUtil.fileSystemRoot(filePath);
             }
             // The writer strips the filesystem root from the path. Override the provider's preferred
             // alias so a short OSS bucket name cannot mask the endpoint-qualified export root.

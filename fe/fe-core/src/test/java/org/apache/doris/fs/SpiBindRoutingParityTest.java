@@ -387,6 +387,28 @@ public class SpiBindRoutingParityTest {
     }
 
     @Test
+    public void testOssHdfsKeepsOnlyItsOwnOptionsAlongsideViewFsOrJuiceFs() {
+        Map<String, String> props = new HashMap<>(Map.of("oss.endpoint", "cn-hangzhou.oss-dls.aliyuncs.com",
+                "oss.access_key", "ak", "oss.secret_key", "sk", "fs.defaultFS", "viewfs://mounts"));
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals("viewfs://mounts", bindings.get(0).matchedProperties().get("fs.defaultFS"));
+        Assertions.assertFalse(bindings.get(1).matchedProperties().containsKey("fs.defaultFS"));
+
+        props.put("fs.defaultFS", "jfs://volume");
+        props.put("fs.jfs.impl", "io.juicefs.JuiceFileSystem");
+        props.put("fs.AbstractFileSystem.jfs.impl", "io.juicefs.JuiceFS");
+        props.put("juicefs.volume.meta", "redis://localhost:6379/0");
+        props.put("oss.hdfs.fs.defaultFS", "oss://bucket");
+        bindings = manager.bindAll(props);
+        Assertions.assertEquals("JFS", bindings.get(0).providerName());
+        Assertions.assertEquals("redis://localhost:6379/0", bindings.get(0).matchedProperties().get("juicefs.volume.meta"));
+        Assertions.assertEquals("OSS_HDFS", bindings.get(1).providerName());
+        Assertions.assertFalse(bindings.get(1).rawProperties().containsKey("juicefs.volume.meta"));
+        props.put("juicefs.volume.unlisted", "unused");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+    }
+
+    @Test
     public void testTypedKeysRouteBeforeBinding() {
         Assertions.assertEquals("HDFS", manager.bindPrimary(Map.of("Hadoop.User.Name", "reader")).providerName());
         Assertions.assertEquals("JFS", manager.bindPrimary(Map.of("FS.DEFAULTFS", "jfs://volume")).providerName());

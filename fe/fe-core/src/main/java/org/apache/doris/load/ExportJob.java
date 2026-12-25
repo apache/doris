@@ -514,6 +514,10 @@ public class ExportJob implements Writable {
                 // provider explicit when OUTFILE binds the matched properties again.
                 if (adapter.getType() == StorageTypeId.OSS_HDFS) {
                     outfileProperties.put("fs.oss-hdfs.support", "true");
+                } else if ("HDFS".equals(adapter.getSpiProperties().providerName())) {
+                    // A blank fs.defaultFS is absent from matchedProperties, but it may have
+                    // been the only HDFS hint in the original EXPORT statement.
+                    outfileProperties.put("fs.hdfs.support", "true");
                 }
                 // A URI alone can select HDFS and supply its default. OUTFILE needs the same routing hint
                 // before it can derive fs.defaultFS from the destination.

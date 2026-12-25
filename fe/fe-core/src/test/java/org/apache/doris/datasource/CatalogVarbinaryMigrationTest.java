@@ -23,6 +23,7 @@ import org.apache.doris.datasource.log.InitCatalogLog;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
+import org.apache.doris.persist.gson.GsonUtils;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -202,6 +203,68 @@ class CatalogVarbinaryMigrationTest {
         catalog.setDefaultPropsIfMissing(false);
         Assertions.assertEquals("true", catalog.getProperties().get(MARKER));
         Assertions.assertEquals("true", catalog.getProperties().get(CatalogProperty.ENABLE_MAPPING_TIMESTAMP_TZ));
+    }
+
+    @Test
+    void testLegacyHmsAlterRetainsInactiveTopologyAcrossReplay() throws Exception {
+        CatalogMgr follower = new CatalogMgr();
+        BinaryCatalog catalog = new BinaryCatalog(51, topology("ns1"));
+        String checkpoint = GsonUtils.GSON.toJson(catalog.getCatalogProperty());
+        catalog.catalogProperty = GsonUtils.GSON.fromJson(checkpoint, CatalogProperty.class);
+        addCatalog(follower, catalog);
+        catalog.getCatalogProperty().setPluginDerivedStorageDefaultsSupplier(Collections::emptyMap);
+        List<CatalogLog> persisted = new ArrayList<>();
+        Env env = journalEnv(persisted);
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class)) {
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            for (Map<String, String> changes : List.of(topology("ns2"),
+                    Map.of("dfs.nameservices", "ns1", "fs.defaultFS", "hdfs://ns1"))) {
+                CatalogLog log = new CatalogLog();
+                log.setCatalogId(catalog.getId());
+                log.setNewProps(changes);
+                env.getEditLog().logCatalogLog(OperationType.OP_ALTER_CATALOG_PROPS, log);
+                follower.replayAlterCatalogProps(persisted.get(persisted.size() - 1), null, true);
+            }
+            Assertions.assertEquals("nn,NN", catalog.getProperties().get("dfs.ha.namenodes.ns1"));
+            Assertions.assertEquals("nn,NN", catalog.getProperties().get("dfs.ha.namenodes.ns2"));
+            Map<String, String> active = catalog.getCatalogProperty().getEffectiveRawStorageProperties();
+            Assertions.assertEquals("ns1:8020", active.get("dfs.namenode.rpc-address.ns1.nn"));
+            Assertions.assertEquals("ns1:8021", active.get("dfs.namenode.rpc-address.ns1.NN"));
+            Assertions.assertFalse(active.containsKey("dfs.namenode.rpc-address.ns2.nn"));
+            Assertions.assertDoesNotThrow(() -> catalog.getCatalogProperty().getStorageAdaptersMap());
+        }
+    }
+
+    @Test
+    void testNewHmsAlterReplaysRetiredKeysIdempotently() throws Exception {
+        CatalogMgr manager = new CatalogMgr();
+        CatalogMgr follower = new CatalogMgr();
+        BinaryCatalog leader = new BinaryCatalog(52, topology("ns1"));
+        BinaryCatalog replica = new BinaryCatalog(52, topology("ns1"));
+        addCatalog(manager, leader);
+        addCatalog(follower, replica);
+        List<CatalogLog> persisted = new ArrayList<>();
+        Env env = journalEnv(persisted);
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class)) {
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            Map<String, String> updates = new HashMap<>(topology("ns2"));
+            updates.remove("type");
+            manager.alterCatalogProps(leader.getName(), updates);
+            Assertions.assertEquals(1, persisted.size());
+            follower.replayAlterCatalogProps(persisted.get(0), null, true);
+            follower.replayAlterCatalogProps(persisted.get(0), null, true);
+            Assertions.assertFalse(replica.getProperties().containsKey("dfs.ha.namenodes.ns1"));
+            Assertions.assertEquals(leader.getProperties(), replica.getProperties());
+        }
+    }
+
+    private static Map<String, String> topology(String service) {
+        return Map.of("type", "hms", "dfs.nameservices", service, "fs.defaultFS", "hdfs://" + service,
+                "dfs.ha.namenodes." + service, "nn,NN",
+                "dfs.namenode.rpc-address." + service + ".nn", service + ":8020",
+                "dfs.namenode.rpc-address." + service + ".NN", service + ":8021",
+                "dfs.client.failover.proxy.provider." + service,
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider");
     }
 
     private static Env journalEnv(List<CatalogLog> persisted) throws Exception {

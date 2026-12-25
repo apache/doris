@@ -102,7 +102,8 @@ final class HadoopUserConfigPolicy {
             }
             // Match ConnectorPropertiesUtils for typed values. Keep ordinary Hadoop tuning text intact.
             boolean defaultFs = "fs.defaultFS".equals(key) || "oss.hdfs.fs.defaultFS".equals(key);
-            if (defaultFs || "hdfs.authentication.type".equals(key) || "hadoop.security.authentication".equals(key)
+            if (defaultFs || key.startsWith(FAILOVER) || "hdfs.authentication.type".equals(key)
+                    || "hadoop.security.authentication".equals(key)
                     || "ipc.client.fallback-to-simple-auth-allowed".equals(key)) {
                 value = value.trim();
             }

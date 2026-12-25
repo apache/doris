@@ -22,6 +22,8 @@ import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
@@ -187,6 +189,30 @@ public class ExportJobTest {
     }
 
     @Test
+    public void testJuiceFsOutfileInfersProviderFromDestination() throws Exception {
+        String path = "jfs://cluster/data/out_";
+        String meta = "redis://localhost:6379/0";
+        OutFileClause clause = new OutFileClause(path, "parquet", Map.of("hadoop.username", "writer",
+                "fs.jfs.impl", "io.juicefs.JuiceFileSystem", "juicefs.meta", meta));
+        clause.analyze(List.of(new SlotRef(Type.INT, true)), List.of("id"));
+        Assertions.assertEquals("JFS", clause.getBrokerDesc().getStorageAdapter().getSpiProperties().providerName());
+        Assertions.assertEquals("jfs://cluster", clause.toSinkOptions().getBrokerProperties().get("fs.defaultFS"));
+        Assertions.assertEquals(meta, clause.toSinkOptions().getBrokerProperties().get("juicefs.meta"));
+    }
+
+    @Test
+    public void testExportWithOnlyBlankDefaultRebindsToHdfs() throws Exception {
+        String path = "hdfs://nn/data/out_";
+        ExportJob job = new ExportJob(1);
+        job.setFormat("parquet");
+        job.setMaxFileSize("");
+        BrokerDesc desc = new BrokerDesc("HDFS", StorageType.HDFS, Map.of("fs.defaultFS", ""), path);
+        job.setExportPath(desc.getFileLocationForExport(path));
+        job.setBrokerDesc(desc);
+        assertWriterRoot(path, Deencapsulation.invoke(job, "convertOutfileProperties"), "hdfs://nn");
+    }
+
+    @Test
     public void testJuiceFsOutfileTrimsDefaultBeforeRouting() throws Exception {
         String meta = "redis://localhost:6379/0";
         OutFileClause clause = new OutFileClause("jfs://cluster/results/output_", "parquet",
@@ -255,6 +281,36 @@ public class ExportJobTest {
         assertWriterRoot("hdfs://ns/data/out_", Map.of(name, "hdfs://ns"), "hdfs://ns");
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> new BrokerDesc(null, Map.of(name, "file:///"), "hdfs://ns/data/out_"));
+    }
+
+    @Test
+    public void testOutfileRejectsRootCleanupAtAnalysis() {
+        boolean previous = Config.enable_delete_existing_files;
+        try {
+            Config.enable_delete_existing_files = true;
+            OutFileClause clause = new OutFileClause("hdfs://nn/out_", "csv",
+                    Map.of("fs.defaultFS", "hdfs://nn", "delete_existing_files", "true"));
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> clause.analyze(List.of(new SlotRef(Type.INT, true)), List.of("id")));
+            Assertions.assertTrue(error.getMessage().contains("non-root output directory"), error.getMessage());
+        } finally {
+            Config.enable_delete_existing_files = previous;
+        }
+    }
+
+    @Test
+    public void testWriterChecksExplicitDefaultBeforeRebinding() throws Exception {
+        String path = "hdfs://nn/data/out_";
+        Map<String, String> inputs = Map.of("FS.DEFAULTFS", "hdfs://nn/data");
+        assertWriterRoot(path, inputs, "hdfs://nn");
+        Map<String, String> different = Map.of("fs.defaultFS", "hdfs://other/data");
+        BrokerDesc desc = new BrokerDesc("HDFS", StorageType.HDFS, different, path);
+        IllegalArgumentException export = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> desc.getFileLocationForExport(path));
+        Assertions.assertTrue(export.getMessage().contains("conflicts with fs.defaultFS"), export.getMessage());
+        AnalysisException outfile = Assertions.assertThrows(AnalysisException.class,
+                () -> assertWriterRoot(path, different, "hdfs://nn"));
+        Assertions.assertTrue(outfile.getMessage().contains("conflicts with fs.defaultFS"), outfile.getMessage());
     }
 
     @Test

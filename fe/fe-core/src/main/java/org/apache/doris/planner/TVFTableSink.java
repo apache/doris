@@ -25,6 +25,7 @@ import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.OrcFileFormatProperties;
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.filesystem.FileSystemUtil;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
@@ -129,6 +130,9 @@ public class TVFTableSink extends DataSink {
                 backendConnectProps = storageAdapter.getBackendConfigProperties();
                 if (fileType == TFileType.FILE_HDFS) {
                     filePath = storageAdapter.normalizeSinkPath(filePath, backendConnectProps);
+                    if (Boolean.parseBoolean(properties.get("delete_existing_files"))) {
+                        FileSystemUtil.outputDirectoryForDeletion(filePath);
+                    }
                 }
             } catch (Exception e) {
                 throw new AnalysisException("Failed to parse storage properties: " + e.getMessage(), e);

@@ -33,6 +33,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -279,6 +280,19 @@ public class UnlistedProviderExtensibilityTest {
         Assertions.assertEquals("XYZ",
                 manager.bindPrimary(ImmutableMap.of("fs.xyz.support", "true",
                         "xyz.endpoint", "https://oss.internal")).providerName());
+    }
+
+    @Test
+    public void testDisabledFlagBelongsToRegisteredProviderWithoutSelectingIt() {
+        List<FileSystemProperties> bindings = manager.bindAll(
+                Map.of("fs.defaultFS", "hdfs://ns", "fs.xyz.support", "FALSE"));
+        Assertions.assertEquals(1, bindings.size());
+        Assertions.assertEquals("HDFS", bindings.get(0).providerName());
+        Assertions.assertFalse(bindings.get(0).rawProperties().containsKey("fs.xyz.support"));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> manager.bindAll(Map.of("fs.defaultFS", "hdfs://ns", "fs.unknown.support", "false")));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> manager.bindAll(Map.of("fs.defaultFS", "hdfs://ns", "fs.xyz.support", "invalid")));
     }
 
     @Test

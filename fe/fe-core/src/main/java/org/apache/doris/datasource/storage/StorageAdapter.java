@@ -222,6 +222,15 @@ public final class StorageAdapter {
     }
 
     public static StorageAdapter of(Map<String, String> origProps, String exportPath) {
+        // JuiceFS has no explicit support flag. An OUTFILE destination can be its only routing hint.
+        if (StringUtils.startsWithIgnoreCase(exportPath, "jfs://")
+                && origProps.entrySet().stream().noneMatch(e -> ("uri".equalsIgnoreCase(e.getKey())
+                        || "fs.defaultFS".equalsIgnoreCase(e.getKey())) && StringUtils.isNotBlank(e.getValue()))) {
+            Map<String, String> inputs = new HashMap<>(origProps);
+            inputs.keySet().removeIf("uri"::equalsIgnoreCase);
+            inputs.put("uri", FileSystemUtil.fileSystemRoot(exportPath));
+            return new StorageAdapter(manager().bindPrimary(inputs, exportPath), origProps);
+        }
         return new StorageAdapter(manager().bindPrimary(origProps, exportPath), origProps);
     }
 
@@ -257,7 +266,7 @@ public final class StorageAdapter {
     }
 
     /** Supply the authority from a matching site default before the BE strips the filesystem root. */
-    public static String qualifyHadoopPath(String path, String defaultFs) {
+    private static String qualifyHadoopPath(String path, String defaultFs) {
         String root = FileSystemUtil.fileSystemRoot(path);
         if (root != null && !root.endsWith(":///")) {
             return path;
@@ -276,24 +285,50 @@ public final class StorageAdapter {
         return Location.of(configured).resolve(StringUtils.stripStart(path, "/")).uri();
     }
 
-    /** Resolve the Hadoop writer prefix and its cleanup directory from the same filesystem root. */
-    public String normalizeSinkPath(String path, Map<String, String> backend) {
-        String qualifiedPath = qualifyHadoopPath(path, backend.get("fs.defaultFS"));
-        String root = FileSystemUtil.fileSystemRoot(qualifiedPath);
-        if (!qualifiedPath.equals(path) || root.endsWith(":///")) {
-            backend.put("fs.defaultFS", root);
+    /** Resolve the same Hadoop destination for OUTFILE, EXPORT and both sides of an INSERT. */
+    public String resolveHadoopSinkPath(String path) {
+        return resolveHadoopSinkPath(path, getBackendConfigProperties());
+    }
+
+    private String resolveHadoopSinkPath(String path, Map<String, String> backend) {
+        String qualified = qualifyHadoopPath(path, backend.get("fs.defaultFS"));
+        String root = FileSystemUtil.fileSystemRoot(qualified);
+        String target = writerRoot(root);
+        // An explicit destination can override an operator's site default. A conflicting SQL
+        // authority, on the other hand, would send cleanup and the writer to different filesystems.
+        Map<String, String> inputs = spi.matchedProperties();
+        for (String key : List.of("fs.defaultFS", "oss.hdfs.fs.defaultFS")) {
+            String value = StringUtils.trimToEmpty(inputs.get(key));
+            String configured = FileSystemUtil.fileSystemRoot(value);
+            if (configured == null || configured.endsWith(":///")) {
+                continue;
+            }
+            Location expected = Location.of(writerRoot(configured));
+            Location actual = Location.of(target);
+            // Scheme spelling is case-insensitive. A logical nameservice or mount table is not.
+            if (!expected.scheme().equalsIgnoreCase(actual.scheme())
+                    || !expected.withoutScheme().equals(actual.withoutScheme())) {
+                throw new IllegalArgumentException("Output filesystem conflicts with fs.defaultFS");
+            }
         }
+        return root.equals(target) ? qualified : target + qualified.substring(root.length());
+    }
+
+    private String writerRoot(String root) {
+        // Qualify the Jindo bucket only, preserving literal spaces and percent signs in the prefix.
+        return type == StorageTypeId.OSS_HDFS ? validateAndNormalizeUri(root) : root;
+    }
+
+    public String normalizeSinkPath(String path, Map<String, String> backend) {
+        String qualified = resolveHadoopSinkPath(path, backend);
+        String root = FileSystemUtil.fileSystemRoot(qualified);
         String scheme = Location.of(root).scheme();
         if (!spi.getSupportedSchemes().contains(scheme.toLowerCase(Locale.ROOT))) {
             throw new IllegalArgumentException("Unsupported HDFS file_path scheme: " + scheme);
         }
-        if (type == StorageTypeId.OSS_HDFS) {
-            // Jindo expects a qualified bucket. Leave literal spaces and percent signs in the filename alone.
-            String qualified = validateAndNormalizeUri(root);
-            backend.put("fs.defaultFS", qualified);
-            return qualified + qualifiedPath.substring(root.length());
-        }
-        return qualifiedPath;
+        // BE strips this exact prefix. A configured path such as hdfs://nn/base would lose /base.
+        backend.put("fs.defaultFS", root);
+        return qualified;
     }
 
     /**

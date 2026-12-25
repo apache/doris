@@ -286,6 +286,29 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void resolvesShortCircuitSocketInTheConsumingProcess() throws Exception {
+        String key = "doris.test.hdfs.socket.dir";
+        String socket = "dfs.domain.socket.path";
+        String expression = "${" + key + "}/dn._PORT";
+        Files.write(tmp.resolve("socket.xml"), config(socket, expression));
+        String previous = System.setProperty(key, "/fe");
+        try {
+            Map<String, String> props = resolve(Map.of("hadoop.config.resources", "socket.xml",
+                    "dfs.client.read.shortcircuit", "true"));
+            Assertions.assertEquals(expression, props.get(socket));
+            Assertions.assertEquals("/fe/dn._PORT", HdfsConfigBuilder.build(props).getTrimmed(socket));
+            System.setProperty(key, "/worker");
+            Assertions.assertEquals("/worker/dn._PORT", HdfsConfigBuilder.build(props).getTrimmed(socket));
+        } finally {
+            if (previous == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, previous);
+            }
+        }
+    }
+
+    @Test
     void resolvesLegacyShortCircuitAfterMergingXmlAndSql() throws Exception {
         String flag = "dfs.client.read.shortcircuit";
         String legacy = "dfs.client.use.legacy.blockreader.local";
@@ -299,7 +322,7 @@ class HdfsPropertiesTest {
         props.initNormalizeAndCheckProps();
         Assertions.assertEquals(raw, props.matchedProperties());
         Assertions.assertEquals("true", props.toMap().get(flag));
-        Assertions.assertEquals("true", props.toMap().get(legacy));
+        Assertions.assertEquals("${local.reader}", props.toMap().get(legacy));
         DfsClientConf.ShortCircuitConf reader = new DfsClientConf.ShortCircuitConf(
                 HdfsConfigBuilder.build(props.toHadoopConfigurationMap()));
         Assertions.assertTrue(reader.isUseLegacyBlockReaderLocal());
@@ -400,6 +423,17 @@ class HdfsPropertiesTest {
         hostB.put("dfs.namenode.rpc-address.ns.nn1", "hostB:8020");
 
         Assertions.assertNotEquals(fingerprint(hostA), fingerprint(hostB));
+    }
+
+    @Test
+    void trimsOnlyTheSurroundingWhitespaceOfAnAllowedFailoverClass() {
+        Map<String, String> ha = new HashMap<>(haConfig());
+        String key = "dfs.client.failover.proxy.provider.ns";
+        String provider = ha.get(key);
+        ha.put(key, "  " + provider + "  ");
+        Assertions.assertEquals(provider, resolve(ha).get(key));
+        ha.put(key, "  " + provider + "Other  ");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(ha));
     }
 
     private static Map<String, String> haConfig() {

@@ -518,6 +518,13 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                     log.setNewProps(validatedUpdates);
                     update.resourceCleanup = applyAlterCatalogProps(
                             log, oldProperties, false, true, validatedWithoutMutation);
+                    if ("hms".equalsIgnoreCase(oldProperties.get("type"))) {
+                        Set<String> removed = new HashSet<>(oldProperties.keySet());
+                        removed.removeAll(catalog.getProperties().keySet());
+                        if (!removed.isEmpty()) {
+                            log.setRemovedProps(removed);
+                        }
+                    }
                     update.appliedLog = log;
                 }, () -> {
                     if (update.appliedLog != null) {
@@ -797,9 +804,9 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
             throws DdlException {
         CatalogIf catalog = idToCatalog.get(log.getCatalogId());
         if (catalog instanceof ExternalCatalog) {
+            ExternalCatalog externalCatalog = (ExternalCatalog) catalog;
             Map<String, String> newProps = log.getNewProps();
             if (!isReplay && !validatedWithoutMutation) {
-                ExternalCatalog externalCatalog = (ExternalCatalog) catalog;
                 try {
                     boolean validatedWithoutMutationInLock = externalCatalog.validatePropertiesBeforeUpdate(
                             oldProperties, newProps);
@@ -830,9 +837,11 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                 Integer[] sec = {metadataRefreshIntervalSec, metadataRefreshIntervalSec};
                 Env.getCurrentEnv().getRefreshManager().addToRefreshMap(catalogId, sec);
             }
+            if (isReplay && "hms".equalsIgnoreCase(externalCatalog.getProperties().get("type"))) {
+                return externalCatalog.replayHmsProperties(newProps, log.getRemovedProps(), deferResourceCleanup);
+            }
             if (deferResourceCleanup) {
-                return ((ExternalCatalog) catalog)
-                        .modifyCatalogPropsWithDeferredResourceCleanup(log.getNewProps());
+                return externalCatalog.modifyCatalogPropsWithDeferredResourceCleanup(newProps);
             }
         }
         catalog.modifyCatalogProps(log.getNewProps());

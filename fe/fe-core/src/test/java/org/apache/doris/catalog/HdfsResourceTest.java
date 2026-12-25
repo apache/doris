@@ -61,7 +61,7 @@ public class HdfsResourceTest {
             checkShortCircuit(ImmutableMap.of(xml, "site.xml"), "true");
             checkShortCircuit(ImmutableMap.of(xml, "site.xml", flag, "false"), "false");
             checkShortCircuit(ImmutableMap.of(xml, "socket.xml", flag, "true"), "true");
-            checkShortCircuit(ImmutableMap.of(xml, "flag.xml"), "false");
+            checkShortCircuit(ImmutableMap.of(xml, "flag.xml"), "true");
             checkShortCircuit(ImmutableMap.of(xml, "legacy.xml"), "true");
             checkShortCircuit(ImmutableMap.of(xml, "legacy.xml", flag, "false"), "false");
         } finally {
@@ -74,15 +74,18 @@ public class HdfsResourceTest {
     }
 
     @Test
-    public void testStoragePolicyShortCircuitUsesOnlyTheWireProperties() throws Exception {
+    public void testStoragePolicyKeepsShortCircuitForWorkerSiteConfiguration() throws Exception {
         String flag = HdfsResource.HADOOP_SHORT_CIRCUIT;
         String socket = HdfsResource.HADOOP_SOCKET_PATH;
         HdfsResource resource = new HdfsResource("cooldown");
+        resource.setProperties(ImmutableMap.of("fs.defaultFS", "hdfs://ns", "root_path", "/cold"));
+        resource.modifyProperties(Map.of(flag, "true"));
+        Assertions.assertEquals("true", storagePolicyConf(resource).get(flag));
         resource.setProperties(ImmutableMap.of("fs.defaultFS", "hdfs://ns", "root_path", "/cold",
                 "hadoop.config.resources", "socket.xml", flag, "true"));
 
         Map<String, String> conf = storagePolicyConf(resource);
-        Assertions.assertEquals("false", conf.get(flag));
+        Assertions.assertEquals("true", conf.get(flag));
         Assertions.assertFalse(conf.containsKey(socket));
         Assertions.assertEquals("true", resource.getCopiedProperties().get(flag));
 
@@ -92,7 +95,7 @@ public class HdfsResourceTest {
         Assertions.assertEquals("/test/socket", conf.get(socket));
 
         resource.modifyProperties(Map.of(socket, " "));
-        Assertions.assertEquals("false", storagePolicyConf(resource).get(flag));
+        Assertions.assertEquals("true", storagePolicyConf(resource).get(flag));
         resource.modifyProperties(Map.of("dfs.client.use.legacy.blockreader.local", "true"));
         Assertions.assertEquals("true", storagePolicyConf(resource).get(flag));
     }

@@ -40,6 +40,12 @@ suite("test_hdfs_sink_paths", "p0,external") {
         "uri" = "${root}/${base}/relative/*", "hadoop.username" = "doris", "format" = "csv"
     )"""
 
+    // The default includes a path already present in the qualified prefix. The BE strips only the root.
+    writeTwice("${root}/${base}/qualified/out_", "'fs.defaultFS'='${root}/${base}'")
+    order_qt_qualified """SELECT * FROM hdfs(
+        "uri" = "${root}/${base}/qualified/*", "hadoop.username" = "doris", "format" = "csv"
+    )"""
+
     if (context.config.otherConfigs.get("provisionViewfsFixture")?.toBoolean()) {
         // The single-container profile shares the FE configuration directory with this runner.
         def frontends = sql_return_maparray("SHOW FRONTENDS")

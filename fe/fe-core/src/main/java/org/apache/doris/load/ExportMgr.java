@@ -35,7 +35,6 @@ import org.apache.doris.common.util.ListComparator;
 import org.apache.doris.common.util.OrderByPair;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.filesystem.FileSystemUtil;
 import org.apache.doris.filesystem.Location;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -120,10 +119,10 @@ public class ExportMgr {
                 // Concrete filesystems only accept their native schemes; normalize legacy
                 // compatibility schemes (e.g. cos:// with s3.* properties) before crossing
                 // the plugin boundary.
-                String exportPath = job.getBrokerDesc().getFileLocation(job.getExportPath());
+                String directory = job.getBrokerDesc().getDirectoryForDeletion(job.getExportPath());
                 try (org.apache.doris.filesystem.FileSystem fs =
                         FileSystemFactory.getFileSystem(job.getBrokerDesc())) {
-                    fs.delete(Location.of(FileSystemUtil.extractParentDirectory(exportPath)), true);
+                    fs.delete(Location.of(directory), true);
                 } catch (java.io.IOException e) {
                     throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
                 }

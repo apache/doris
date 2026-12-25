@@ -58,9 +58,9 @@ class TVFTableSinkTest {
     @Test
     void bindsTypedNamesCaseInsensitivelyAndChecksTheirValues() throws Exception {
         String path = "hdfs://nn:8020/output_";
-        TTVFTableSink sink = bind(path, Map.of("HADOOP.USERNAME", "etl", "FS.DEFAULTFS", "hdfs://ns"));
+        TTVFTableSink sink = bind(path, Map.of("HADOOP.USERNAME", "etl", "FS.DEFAULTFS", "hdfs://nn:8020/base"));
         Assertions.assertEquals("etl", sink.getProperties().get("hadoop.username"));
-        Assertions.assertEquals("hdfs://ns", sink.getProperties().get("fs.defaultFS"));
+        Assertions.assertEquals("hdfs://nn:8020", sink.getProperties().get("fs.defaultFS"));
         Assertions.assertFalse(sink.getProperties().containsKey("HADOOP.USERNAME"));
         Assertions.assertEquals("etl", bind(path, Map.of("Hadoop.User.Name", "etl"))
                 .getProperties().get("hadoop.username"));
@@ -107,6 +107,10 @@ class TVFTableSinkTest {
     @ParameterizedTest
     @CsvSource({
             "hdfs://nn, data/out_, hdfs://nn",
+            "hdfs://nn/data, hdfs://nn/data/out_, hdfs://nn",
+            "hdfs://nn/data/, hdfs://nn/data/out_, hdfs://nn",
+            "viewfs://reports/data, viewfs://reports/data/out_, viewfs://reports",
+            "jfs://volume/data, jfs://volume/data/out_, jfs://volume",
             "hdfs://nn, data/part:/out_, hdfs://nn",
             "hdfs://nn/base, /data/out_, hdfs://nn",
             "hdfs://[2001:db8::10]:8020, data/report #1_%, hdfs://[2001:db8::10]:8020",
@@ -174,6 +178,27 @@ class TVFTableSinkTest {
                 System.setProperty("doris.hadoop.config.dir", previous);
             }
         }
+    }
+
+    @Test
+    void rejectsDifferentAuthoritiesBeforeCleanup() {
+        for (String path : List.of("hdfs://other/data/out_", "hdfs://nn:8020/data/out_")) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> bind(path,
+                    Map.of("FS.DEFAULTFS", "hdfs://nn/base", "delete_existing_files", "true")));
+            Assertions.assertTrue(error.getMessage().contains("conflicts with fs.defaultFS"), error.getMessage());
+        }
+    }
+
+    @Test
+    void rejectsRootCleanupOnlyWhenRequested() throws Exception {
+        Map<String, String> delete = Map.of("fs.defaultFS", "hdfs://nn", "delete_existing_files", "true");
+        for (String path : List.of("out_", "/out_", "hdfs://nn/out_", "hdfs://nn/", "hdfs://nn",
+                "hdfs://nn//out_", "hdfs://nn/./out_", "hdfs://nn/data/../out_")) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> bind(path, delete), path);
+            Assertions.assertTrue(error.getMessage().contains("non-root output directory"), error.getMessage());
+        }
+        Assertions.assertEquals("hdfs://nn/out_", bind("out_", Map.of("fs.defaultFS", "hdfs://nn")).getFilePath());
+        Assertions.assertEquals("hdfs://nn/data/", bind("data/", delete).getFilePath());
     }
 
     @Test

@@ -31,13 +31,14 @@
 //    lands in fe/lib/, and bin/start_fe.sh prepends it explicitly; plugin
 //    classloaders resolve org.apache.hadoop.* parent-first, so they see it.
 //
-// The only functional change: Cache.Key carries one extra dimension read from
+// Cache.Key carries one extra dimension read from
 // the configuration property "doris.fs.cache.key". FE injects a per-catalog /
 // per-TVF credential fingerprint under that property, so FileSystem instances
 // created with different credentials for the same scheme://authority no longer
 // collide in the global FileSystem.CACHE. When the property is absent the key
-// is the empty string and behavior is byte-for-byte identical to vanilla
-// Hadoop. Grep for "DORIS-PATCH" to find every modified line.
+// is the empty string. HDFS also checks short-circuit prerequisites on the
+// consuming client after site configuration and per-request overrides merge.
+// Grep for "DORIS-PATCH" to find every modified line.
 //
 // When upgrading hadoop.version, re-copy this file from the matching sources
 // jar and re-apply the patch; hadoop-deps/pom.xml pins the expected version.
@@ -3651,6 +3652,16 @@ public abstract class FileSystem extends Configured
       scope.addKVAnnotation("scheme", uri.getScheme());
       Class<? extends FileSystem> clazz =
           getFileSystemClass(uri.getScheme(), conf);
+      // DORIS-PATCH: the socket may come from worker-local XML or variables.
+      // Only the modern short-circuit reader requires one. Keep the original
+      // configuration intact for other filesystems and subsequent requests.
+      if ("hdfs".equalsIgnoreCase(uri.getScheme())
+          && conf.getBoolean("dfs.client.read.shortcircuit", false)
+          && !conf.getBoolean("dfs.client.use.legacy.blockreader.local", false)
+          && conf.getTrimmed("dfs.domain.socket.path", "").isEmpty()) {
+        conf = new Configuration(conf);
+        conf.setBoolean("dfs.client.read.shortcircuit", false);
+      }
       FileSystem fs = ReflectionUtils.newInstance(clazz, conf);
       try {
         fs.initialize(uri, conf);
