@@ -19,10 +19,96 @@ import org.apache.doris.regression.suite.Suite
 import org.apache.doris.regression.util.Http
 
 import groovy.json.JsonSlurper
+import org.awaitility.core.ConditionTimeoutException
+import java.sql.SQLException
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 def delta_time = 1000
+
+// Use the FE roster even while a restarting BE reports a local BE_ID of zero.
+// A standalone TOKENIZE can run on any queryable BE in shared-nothing mode.
+def analyzerBackends = { Suite suite ->
+    def candidates = suite.sql_return_maparray("SHOW BACKENDS").findAll { be ->
+        def status = suite.parseJson(be.Status)
+        be.Alive.toBoolean() && !status.isQueryDisabled && !status.isShutdown
+    }
+    if (suite.isCloudMode()) {
+        def group = suite.sql_return_maparray("SHOW COMPUTE GROUPS").find { it.IsCurrent.toBoolean() }
+        if (!group) {
+            return [:]
+        }
+        def byGroup = candidates.groupBy { suite.parseJson(it.Tag).compute_group_name }
+        candidates = byGroup[group.Name] ?: []
+        if (group.SubComputeGroups) {
+            // A virtual group can fail over. Use one row to identify the serving physical
+            // group, then check its full FE roster, including BEs that did not return a row.
+            def groups = group.SubComputeGroups.split(',')*.trim()
+            def ids = groups.collectMany { byGroup[it] ?: [] }*.BackendId
+            if (!ids) {
+                return [:]
+            }
+            def rows = suite.sql("""SELECT /*+ SET_VAR(enable_sql_cache=false, sql_select_limit='-1') */ BE_ID
+                                    FROM information_schema.backend_configuration
+                                    WHERE CONFIG_NAME = 'be_port' AND BE_ID IN (${ids.join(',')}) LIMIT 1""")
+            def serving = groups.find { name ->
+                rows && byGroup[name]?.any { it.BackendId.toLong() == rows[0][0] }
+            }
+            candidates = serving ? byGroup[serving] : []
+        }
+    }
+    candidates.collectEntries { [(it.BackendId.toLong()): it.LastStartTime] }
+}
+
+// A successful unqualified TOKENIZE only checks one BE. On same-name recreation,
+// pass a sample and ordered tokens that distinguish the new analyzer from the old one.
+Suite.metaClass.waitAnalyzerReady = { String name, String text = "abcdefgh", List<String> expectedTokens = null ->
+    Suite suite = delegate as Suite
+    String input = text.replace('\\', '\\\\').replace("'", "\\'")
+    def pending = [:]
+    try {
+        suite.awaitUntil(180) {
+            def targets = analyzerBackends(suite)
+            pending.clear()
+            if (targets.isEmpty()) {
+                pending["targets"] = "no queryable backends in scope"
+                return false
+            }
+            for (def beId : targets.keySet()) {
+                def rows
+                try {
+                    // BE_ID pins the scan. Constant folding could evaluate TOKENIZE on another BE.
+                    rows = suite.sql("""SELECT /*+ SET_VAR(enable_fold_constant_by_be=false, enable_sql_cache=false,
+                                                       sql_select_limit='-1') */
+                                          BE_ID, TOKENIZE('${input}', '"analyzer"="${name}"')
+                                      FROM information_schema.backend_configuration
+                                      WHERE CONFIG_NAME = 'be_port' AND BE_ID = ${beId}""")
+                } catch (SQLException e) {
+                    if (!e.message.contains("[E33] Policy not found with name: ${name}")) {
+                        throw e
+                    }
+                    pending[beId] = "policy not found"
+                    continue
+                }
+                if (rows.size() != 1 || rows[0][0] != beId) {
+                    pending[beId] = "unexpected result: ${rows}"
+                } else if (expectedTokens != null) {
+                    def tokens = suite.parseJson(rows[0][1])*.token
+                    if (tokens != expectedTokens) {
+                        pending[beId] = tokens
+                    }
+                }
+            }
+            if (pending.isEmpty() && targets != analyzerBackends(suite)) {
+                pending["targets"] = "backend membership or start time changed"
+            }
+            return pending.isEmpty()
+        }
+    } catch (ConditionTimeoutException e) {
+        throw new IllegalStateException("Analyzer ${name} not ready on all queryable BEs, expected tokens: ${expectedTokens}, " +
+                "pending: ${pending}", e)
+    }
+}
 
 Suite.metaClass.wait_for_last_build_index_finish = {table_name, OpTimeout ->
     def useTime = 0

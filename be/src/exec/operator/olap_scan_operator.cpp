@@ -879,10 +879,6 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
         scanner_builder.set_scan_parallelism_by_per_segment(_use_scan_parallelism_by_per_segment());
 
         RETURN_IF_ERROR(scanner_builder.build_scanners(*scanners));
-        for (auto& scanner : *scanners) {
-            auto* olap_scanner = assert_cast<OlapScanner*>(scanner.get());
-            RETURN_IF_ERROR(olap_scanner->init(state(), _conjuncts));
-        }
 
         const OlapReaderStatistics* stats = scanner_builder.builder_stats();
         io::FileCacheProfileReporter cache_profile(_segment_profile.get());
@@ -972,7 +968,6 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                                   // Each scanner reads the tablet's entire read source.
                                   nullptr,
                           });
-            RETURN_IF_ERROR(scanner->init(state(), _conjuncts));
             scanners->push_back(std::move(scanner));
         }
     }
@@ -1016,8 +1011,8 @@ Status OlapScanLocalState::_sync_cloud_tablets(RuntimeState* state) {
                     }
                     Defer defer([&] {
                         if (_pending_tablets_num.fetch_sub(1) == 1) {
-                            _cloud_tablet_dependency->set_ready();
                             _sync_cloud_tablets_watcher.stop();
+                            _cloud_tablet_dependency->set_ready();
                         }
                     });
                     auto tablet =
@@ -1052,8 +1047,7 @@ Status OlapScanLocalState::prepare(RuntimeState* state) {
     _read_sources.resize(_scan_ranges.size());
 
     if (config::is_cloud_mode()) {
-        if (!_cloud_tablet_dependency ||
-            _cloud_tablet_dependency->is_blocked_by(nullptr) != nullptr) {
+        if (!_cloud_tablet_dependency || !_cloud_tablet_dependency->ready()) {
             // Remote tablet still in-flight.
             return Status::OK();
         }

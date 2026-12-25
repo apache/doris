@@ -176,10 +176,10 @@ Status FileScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
     _parquet_profile_cache =
             std::make_unique<format::parquet::ParquetProfileCache>(_scanner_profile.get());
     for (int i = 0; i < _max_scanners; ++i) {
-        ScannerSPtr scanner = FileScannerV2::create_shared(
-                state(), this, p._limit, _split_source, _scanner_profile.get(), p._kv_cache.get(),
-                &p._colname_to_slot_id);
-        RETURN_IF_ERROR(scanner->init(state(), _conjuncts));
+        auto scanner = FileScannerV2::create_shared(state(), this, p._limit, _split_source,
+                                                    _scanner_profile.get(), p._kv_cache.get(),
+                                                    &p._colname_to_slot_id);
+        RETURN_IF_ERROR(scanner->init(state()));
         scanners->push_back(std::move(scanner));
     }
     return Status::OK();

@@ -39,7 +39,7 @@ suite("test_schema_change_add_key_column", "nonConcurrent") {
         for (Map<String, String> tablet : tablets) {
             compactionUrl = tablet["CompactionStatus"]
         }
-        def (code, out, err) = curl("GET", compactionUrl)
+        def (code, out, err) = opsGet(compactionUrl)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())

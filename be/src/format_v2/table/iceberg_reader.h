@@ -89,6 +89,7 @@ protected:
     // instead of silently materializing NULL. Only top-level fields are stamped: Iceberg assigns
     // no ids to nested fields, so struct children of an id-less file stay unreadable without a
     // name mapping (or a rewrite that persists field ids).
+    // ID-less ORC and Avro derive IDs by exact current names when the mapping is absent.
     Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema);
 
     // Iceberg's positional fallback matches an ID-less Parquet file by physical ordinals, so the
@@ -168,8 +169,7 @@ private:
         }
         if (!file_schema.empty() && supports_iceberg_scan_semantics_v2(_scan_params) &&
             !_scan_has_any_authoritative_name_mapping()) {
-            // ID-less migrated files are name-readable only while Iceberg's explicit default name
-            // mapping exists; current names must not resurrect file fields after it is removed.
+            // No fallback IDs matched. A case-insensitive name lookup could read another field.
             return format::TableColumnMappingMode::BY_FIELD_ID;
         }
         return format::TableColumnMappingMode::BY_NAME;
@@ -239,6 +239,7 @@ private:
             EqualityDeleteColumnPath* data_path, bool* complete_path) const;
     Status _find_equality_delete_table_field(const EqualityDeleteKey& key,
                                              format::ColumnDefinition* table_field) const;
+    Status _ensure_physical_count_column(format::FileScanRequest* request);
     void _append_equality_delete_row_count_carrier(format::FileScanRequest* request);
     std::string _delete_file_cache_key(const char* prefix, const std::string& path) const;
 

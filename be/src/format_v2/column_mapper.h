@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -161,6 +162,9 @@ struct ColumnMapping {
     // Paimon TIMESTAMP precision narrowing uses truncation instead of the ordinary SQL CAST
     // rounding behavior. This is carried recursively so nested timestamp children follow it too.
     bool truncate_datetimev2_precision = false;
+    // The table reader materializes this BLOB column after ordinary finalize.
+    // Preserve any physical source, but never cast it or push logical BLOB predicates into it.
+    bool requires_blob_materialization = false;
     // How filters referencing this table/global column can be converted below table-reader
     // finalize. This is metadata for localize_filters() and future constant-filter evaluation.
     FilterConversionType filter_conversion = FilterConversionType::FINALIZE_ONLY;
@@ -174,6 +178,10 @@ struct ColumnMapping {
     std::string debug_string() const;
 };
 
+// Inputs needed by a BLOB column materialized by the owning TableReader.
+// PHYSICAL_COLUMN preserves the matched physical tree without interpreting it as the output type.
+enum class BlobMaterializationInput { NONE, PHYSICAL_COLUMN };
+
 struct TableColumnMapperOptions {
     TableColumnMappingMode mode = TableColumnMappingMode::BY_FIELD_ID;
     // Iceberg requires a missing required field to fail unless an initial default is present.
@@ -186,15 +194,20 @@ struct TableColumnMapperOptions {
     // Paimon schema evolution truncates timestamp precision. This must not reuse the SQL CAST
     // behavior, which rounds when reducing DATETIMEV2 scale.
     bool truncate_datetimev2_precision_for_paimon = false;
+    // BLOB columns materialized by TableReader, keyed by query output position rather than
+    // file ordinal or field ID. Matching, physical projection and local positions remain
+    // mapper-owned; logical BLOB predicates stay above physical input materialization.
+    std::map<GlobalIndex, BlobMaterializationInput> table_reader_materialized_blob_columns {};
 
     std::string debug_string() const;
 };
 
 Status clone_table_expr_tree(const VExprSPtr& expr, VExprSPtr* cloned_expr);
+Status parse_partition_value(const DataTypePtr& type, const std::string& value, bool is_null,
+                             RuntimeState* state, Field* field);
 const Field* find_partition_value(const ColumnDefinition& table_column,
                                   const std::map<std::string, Field>& partition_values);
-// Apply the same case-insensitive logical name, string identifier, and bidirectional alias rules
-// used by TableColumnMapper's BY_NAME mode.
+// Use the same physical name and alias rules as TableColumnMapper's BY_NAME mode.
 const ColumnDefinition* find_column_by_name(const ColumnDefinition& table_column,
                                             const std::vector<ColumnDefinition>& file_schema);
 // Apply BY_FIELD_ID matching and, when requested, retain a unique ID-less complex wrapper that
@@ -211,19 +224,14 @@ void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted
                                 const std::vector<ColumnDefinition>& file_children,
                                 LocalColumnIndex* projection);
 
-// The smallest nested projection a reader can materialize. A null map alone preserves
-// a NULL parent when all projected STRUCT children come from table defaults.
-enum class NestedProjection { FULL, CHILDREN, CHILDREN_OR_NULL_MAP };
-
 // Generic mapping layer from table schema to file schema.
 // Iceberg uses BY_FIELD_ID. Plain by-name formats can reuse this component as well, so keep this
 // abstraction table-format neutral instead of making it Iceberg-only.
 class TableColumnMapper {
 public:
     explicit TableColumnMapper(TableColumnMapperOptions options = {},
-                               NestedProjection projection = NestedProjection::CHILDREN)
-            : _options(options), _nested_projection(projection) {}
-    NestedProjection nested_projection() const { return _nested_projection; }
+                               FileProjectionCapabilities capabilities = {})
+            : _options(options), _projection_capabilities(capabilities) {}
     virtual ~TableColumnMapper() = default;
 
     // Resolve table requirements through the mapper's authoritative name/ID/position matcher.
@@ -281,18 +289,6 @@ protected:
     // lazily read the rest. Row-oriented readers such as CSV/Text materialize one row at a time and
     // should keep all required columns in one scan list.
     virtual bool enable_lazy_materialization() const { return true; }
-    // Row-oriented readers such as CSV/Text cannot physically read only a nested child from one
-    // delimited text field. They must scan the whole complex top-level field and let NativeTableReader
-    // rematerialize the requested table child after row-level filters have run.
-    bool force_full_complex_scan_projection() const {
-        return _nested_projection == NestedProjection::FULL;
-    }
-    // Only Parquet currently has a Variant physical shredding schema and a reader that can
-    // validate residual-value completeness before honoring a typed-leaf projection.
-    virtual bool enable_variant_leaf_projection() const { return false; }
-    // Parquet can keep two independent readers/cursors for the same complex root: a narrow eager
-    // predicate subtree and the final output subtree materialized only for surviving rows.
-    virtual bool enable_independent_predicate_projection() const { return false; }
 
     const ColumnDefinition* _find_file_field(
             const ColumnDefinition& table_column,
@@ -319,7 +315,7 @@ protected:
     ColumnMapping* _find_filter_mapping(GlobalIndex global_index);
 
     TableColumnMapperOptions _options;
-    const NestedProjection _nested_projection;
+    const FileProjectionCapabilities _projection_capabilities;
     // Column mapping for each projected column, in the same order as projected_columns. Each entry
     // describes how to get one table/global column from file-local sources, and carries metadata
     // for filter localization and result finalize.
@@ -338,25 +334,12 @@ protected:
     std::map<std::string, Field> _partition_values;
 };
 
-// Parquet consumes the full FileScanRequest shape: predicate columns for lazy materialization and
-// file-local conjuncts for ZoneMap, dictionary, and bloom-filter pruning.
-class ParquetColumnMapper final : public TableColumnMapper {
-public:
-    using TableColumnMapper::TableColumnMapper;
-
-protected:
-    bool enable_variant_leaf_projection() const override { return true; }
-    bool enable_independent_predicate_projection() const override { return true; }
-};
-
 // Mapper for readers that always materialize every required file column before filtering. The
 // table-to-file schema mapping is still generic, but the FileScanRequest layout is simpler:
 // predicate_columns are not populated.
 class MaterializedColumnMapper final : public TableColumnMapper {
 public:
-    explicit MaterializedColumnMapper(TableColumnMapperOptions options = {},
-                                      NestedProjection projection = NestedProjection::FULL)
-            : TableColumnMapper(options, projection) {}
+    using TableColumnMapper::TableColumnMapper;
 
 protected:
     bool enable_lazy_materialization() const override { return false; }

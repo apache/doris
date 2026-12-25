@@ -34,6 +34,7 @@
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_nullable.h"
 #include "exprs/function/cast/cast_base.h"
+#include "exprs/json_member_extract.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/runtime_state.h"
@@ -82,14 +83,7 @@ const DataTypePtr& VCastExpr::get_target_type() const {
 doris::Status VCastExpr::open(doris::RuntimeState* state, VExprContext* context,
                               FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
-    for (auto& i : _children) {
-        RETURN_IF_ERROR(i->open(state, context, scope));
-    }
-    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
-        RETURN_IF_ERROR(VExpr::get_const_col(context, nullptr));
-    }
-    _open_finished = true;
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 void VCastExpr::close(VExprContext* context, FunctionContext::FunctionStateScope scope) {
@@ -113,10 +107,19 @@ Status VCastExpr::execute_column_impl(VExprContext* context, const Block* block,
         result_column = get_result_from_const(count);
         return Status::OK();
     }
-    // for each child call execute
 
     ColumnPtr from_column;
-    RETURN_IF_ERROR(_children[0]->execute_column(context, block, selector, count, from_column));
+    if (!selector && _children[0]->node_type() == TExprNodeType::FUNCTION_CALL) {
+        RETURN_IF_ERROR(try_extract_json_member(*this, context, block, count, from_column));
+        if (from_column && _data_type->get_primitive_type() == TYPE_STRING) {
+            result_column = std::move(from_column);
+            return Status::OK();
+        }
+    }
+
+    if (!from_column) {
+        RETURN_IF_ERROR(_children[0]->execute_column(context, block, selector, count, from_column));
+    }
 
     ColumnWithTypeAndName source {from_column, _children[0]->execute_type(block),
                                   _children[0]->expr_name()};

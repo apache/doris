@@ -27,7 +27,8 @@ suite("test_mow_topn_key_prefix_overlapping_segments", "nonConcurrent") {
     // task writes the Blocks in order, and a Block of 8192 rows is one write on both sinks: the
     // legacy sink sends a Block once it holds 8192 rows (VNodeChannel floors its batch size at
     // 8192), and the sink with the memtable on it writes every Block. The test is void unless the
-    // load really wrote an OVERLAPPING rowset with two segments.
+    // load really wrote an OVERLAPPING rowset with two segments. In cloud mode the tablet header has
+    // no rowsets unless include_cloud_rowsets asks for them.
     def loadTwoOverlappingSegments = { String table, String insertSql ->
         try {
             GetDebugPoint().enableDebugPointForAllBEs("MemTable.need_flush")
@@ -39,7 +40,7 @@ suite("test_mow_topn_key_prefix_overlapping_segments", "nonConcurrent") {
         }
         sql "sync"
         def tablets = sql_return_maparray("SHOW TABLETS FROM ${table}")
-        def (code, out, err) = curl("GET", tablets[0].MetaUrl)
+        def (code, out, err) = opsGet(tablets[0].MetaUrl + "?include_cloud_rowsets=true")
         assertEquals(0, code)
         def hasMergeLayout = parseJson(out.trim()).rs_metas.any { meta ->
             meta.segments_overlap_pb == "OVERLAPPING" && meta.num_segments > 1

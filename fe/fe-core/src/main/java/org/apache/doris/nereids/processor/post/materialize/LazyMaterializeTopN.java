@@ -140,6 +140,10 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
 
     private Plan doComputeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx, List<Slot> effectiveOutput,
             boolean thresholdAdmitsTopN) {
+        // The probe would reject every output at this sort, so skip the subtree walks.
+        if (topN.getInputSlots().containsAll(effectiveOutput)) {
+            return topN;
+        }
         Map<Slot, MaterializeSource> materializeMap = new HashMap<>();
         List<Slot> materializedSlots = new ArrayList<>();
         Set<Slot> requiredMaterializedSlots = new HashSet<>();
@@ -168,9 +172,9 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
                             || MaterializeProbeVisitor.isExternalSearch(candidate.relation));
             if (source.isPresent()) {
                 SlotReference baseSlot = source.get().baseSlot;
-                if (source.get().baseSlot.hasSubColPath()
-                        || source.get().baseSlot.getAllAccessPaths().isPresent()) {
-                    slot = baseSlot.withExprId(slot.getExprId());
+                if (baseSlot.hasSubColPath() || baseSlot.getAllAccessPaths().isPresent()) {
+                    // An outer join can make a NOT NULL scan column nullable before the fetch.
+                    slot = baseSlot.withExprId(slot.getExprId()).withNullable(slot.nullable());
                 }
                 materializeMap.put(slot, source.get());
             } else {

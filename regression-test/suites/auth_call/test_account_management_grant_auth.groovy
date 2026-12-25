@@ -91,7 +91,12 @@ suite("test_account_management_grant_auth","p0,auth_call") {
         sql """SET PASSWORD FOR '${user_derive}' = PASSWORD('${pwd}')"""
         sql """SET PROPERTY FOR '${user_derive}' 'max_user_connections' = '1000';"""
         sql """DROP user ${user_derive}"""
-        sql """SET LDAP_ADMIN_PASSWORD = PASSWORD('${pwd}')"""
+        try {
+            sql """SET LDAP_ADMIN_PASSWORD = PASSWORD('${pwd}')"""
+        } catch (Exception e) {
+            // An authorized update can still require the deployment's LDAP encryption key.
+            assertTrue(e.getMessage().contains("Set ldap_password_encryption_key_file on all FEs"))
+        }
     }
 
     sql """drop database if exists ${dbName}"""

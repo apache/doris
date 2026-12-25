@@ -44,6 +44,7 @@
 #include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
 #include "exprs/function/cast/cast_to_datetimev2_impl.hpp"
 #include "exprs/function/cast/cast_to_datev2_impl.hpp"
+#include "util/string_parser.hpp"
 #include "util/timezone_utils.h"
 
 namespace doris {
@@ -607,6 +608,29 @@ void DateV2Value<T>::set_zero() {
     int_val_ = 0;
 }
 
+// Keep support for signed input without inlining str_to_int64 at every format specifier.
+static NO_INLINE bool read_signed_date_field(const char*& val, const char* end, int width,
+                                             int& field) {
+    const char* next = val + std::min<ptrdiff_t>(width, end - val);
+    int64_t number = 0;
+    if (!str_to_int64(val, &next, &number)) {
+        return false;
+    }
+    field = static_cast<int>(number);
+    val = next;
+    return true;
+}
+
+// A numeric format specifies a maximum width. For example, %m accepts both "2" and "02".
+template <int Width>
+static ALWAYS_INLINE bool read_date_field(const char*& val, const char* end, int& field) {
+    if (consume_digit<int, 1, Width>(val, end, field)) {
+        return true;
+    }
+    // With a minimum of one digit, consume_digit leaves val untouched on failure.
+    return read_signed_date_field(val, end, Width, field);
+}
+
 // this method is exactly same as fromDateFormatStr() in DateLiteral.java in FE
 // change this method should also change that.
 template <typename T>
@@ -665,37 +689,30 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
                 // Year
             case 'y':
                 // Year, numeric (two digits)
-                tmp = val + min(2, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                if (!read_date_field<2>(val, val_end, year)) {
                     return false;
                 }
-                int_value += int_value >= 70 ? 1900 : 2000;
-                year = int_value;
-                val = tmp;
+                year += year >= 70 ? 1900 : 2000;
                 part_used |= YEAR_PART;
                 break;
-            case 'Y':
+            case 'Y': {
                 // Year, numeric, four digits
-                tmp = val + min(4, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                const char* start = val;
+                if (!read_date_field<4>(val, val_end, year)) {
                     return false;
                 }
-                if (tmp - val <= 2) {
-                    int_value += int_value >= 70 ? 1900 : 2000;
+                if (val - start <= 2) {
+                    year += year >= 70 ? 1900 : 2000;
                 }
-                year = int_value;
-                val = tmp;
                 part_used |= YEAR_PART;
                 break;
+            }
                 // Month
             case 'm':
             case 'c':
-                tmp = val + min(2, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                if (!read_date_field<2>(val, val_end, month)) {
                     return false;
                 }
-                month = int_value;
-                val = tmp;
                 part_used |= MONTH_PART;
                 break;
             case 'M':
@@ -717,21 +734,16 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
                 // Day
             case 'd':
             case 'e':
-                tmp = val + min(2, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                if (!read_date_field<2>(val, val_end, day)) {
                     return false;
                 }
-                day = int_value;
-                val = tmp;
                 part_used |= DAY_PART;
                 break;
             case 'D':
-                tmp = val + min(2, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                if (!read_date_field<2>(val, val_end, day)) {
                     return false;
                 }
-                day = int_value;
-                val = tmp + min(2, val_end - tmp);
+                val += min(2, val_end - val);
                 part_used |= DAY_PART;
                 break;
                 // Hour
@@ -743,33 +755,24 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
                 // Fall through
             case 'k':
             case 'H':
-                tmp = val + min(2, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                if (!read_date_field<2>(val, val_end, hour)) {
                     return false;
                 }
-                hour = int_value;
-                val = tmp;
                 part_used |= HOUR_PART;
                 break;
                 // Minute
             case 'i':
-                tmp = val + min(2, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                if (!read_date_field<2>(val, val_end, minute)) {
                     return false;
                 }
-                minute = int_value;
-                val = tmp;
                 part_used |= MINUTE_PART;
                 break;
                 // Second
             case 's':
             case 'S':
-                tmp = val + min(2, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                if (!read_date_field<2>(val, val_end, second)) {
                     return false;
                 }
-                second = int_value;
-                val = tmp;
                 part_used |= SECOND_PART;
                 break;
             // Micro second
@@ -827,27 +830,21 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
                 part_used |= WEEKDAY_PART;
                 break;
             case 'w':
-                tmp = val + min(1, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                if (!read_date_field<1>(val, val_end, weekday)) {
                     return false;
                 }
-                if (int_value >= 7) {
+                if (weekday >= 7) {
                     return false;
                 }
-                if (int_value == 0) {
-                    int_value = 7;
+                if (weekday == 0) {
+                    weekday = 7;
                 }
-                weekday = int_value;
-                val = tmp;
                 part_used |= WEEKDAY_PART;
                 break;
             case 'j':
-                tmp = val + min(3, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                if (!read_date_field<3>(val, val_end, yearday)) {
                     return false;
                 }
-                yearday = int_value;
-                val = tmp;
                 part_used |= YEARDAY_PART;
                 break;
             case 'u':
@@ -857,27 +854,21 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
                 sunday_first = (*(ptr - 1) == 'U' || *(ptr - 1) == 'V');
                 // Used to check if there is %x or %X
                 strict_week_number = (*(ptr - 1) == 'V' || *(ptr - 1) == 'v');
-                tmp = val + min(2, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                if (!read_date_field<2>(val, val_end, week_num)) {
                     return false;
                 }
-                week_num = int_value;
                 if (week_num > 53 || (strict_week_number && week_num == 0)) {
                     return false;
                 }
-                val = tmp;
                 part_used |= WEEK_NUM_PART;
                 break;
                 // strict week number, must be used with %V or %v
             case 'x':
             case 'X':
                 strict_week_number_year_type = (*(ptr - 1) == 'X');
-                tmp = val + min(4, val_end - val);
-                if (!str_to_int64(val, &tmp, &int_value)) {
+                if (!read_date_field<4>(val, val_end, strict_week_number_year)) {
                     return false;
                 }
-                strict_week_number_year = int_value;
-                val = tmp;
                 part_used |= WEEK_NUM_PART;
                 break;
             case 'r':

@@ -66,6 +66,8 @@ class IvmDeltaRewriteState {
      * value means the table is unlimited (full table).
      */
     private final Map<OlapTable, List<Long>> windowPartitionIdsByTable;
+    /** Normalized query root above any aggregate; used to trace MV visible keys to group keys. */
+    private final Plan normalizedRootPlan;
     private int nextDeltaScanIndex;
 
     /**
@@ -121,17 +123,18 @@ class IvmDeltaRewriteState {
         applyScopePartitionIds(windowPartitionIdsByTable, planTables, scopePartitionIds);
         return new IvmDeltaRewriteState(streams, ctx.isIncludeExhaustedStreams(),
                 ctx.getConnectContext().getStatementContext().hasSuccessfulJoinOrderHint(), sequenceCalculator,
-                windowPartitionIdsByTable);
+                windowPartitionIdsByTable, plan);
     }
 
     private IvmDeltaRewriteState(Map<OlapTable, OlapTableStream> streams,
             boolean includeExhaustedStreams, boolean keepJoinOrder, IvmSequenceCalculator sequenceCalculator,
-            Map<OlapTable, List<Long>> windowPartitionIdsByTable) {
+            Map<OlapTable, List<Long>> windowPartitionIdsByTable, Plan normalizedRootPlan) {
         this.streams = new HashMap<>(streams);
         this.includeExhaustedStreams = includeExhaustedStreams;
         this.keepJoinOrder = keepJoinOrder;
         this.sequenceCalculator = sequenceCalculator;
         this.windowPartitionIdsByTable = windowPartitionIdsByTable;
+        this.normalizedRootPlan = normalizedRootPlan;
     }
 
     /**
@@ -140,7 +143,11 @@ class IvmDeltaRewriteState {
     IvmDeltaRewriteState(Map<OlapTable, OlapTableStream> streams, boolean includeExhaustedStreams,
             long sequencePrefix, DataType sequenceType, Map<OlapTable, List<Long>> windowPartitionIdsByTable) {
         this(streams, includeExhaustedStreams, false, IvmSequenceCalculator.create(sequencePrefix, sequenceType),
-                windowPartitionIdsByTable);
+                windowPartitionIdsByTable, null);
+    }
+
+    Plan normalizedRootPlan() {
+        return normalizedRootPlan;
     }
 
     boolean keepJoinOrder() {

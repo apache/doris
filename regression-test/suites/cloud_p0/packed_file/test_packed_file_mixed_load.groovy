@@ -66,26 +66,13 @@ suite("test_packed_file_mixed_load", "p0, nonConcurrent") {
 
     // Get local delete bitmap status for a tablet
     def getLocalDeleteBitmapStatus = { be_host, be_http_port, tablet_id ->
-        StringBuilder sb = new StringBuilder();
-        sb.append("curl -X GET http://${be_host}:${be_http_port}")
-        sb.append("/api/delete_bitmap/count_local?tablet_id=")
-        sb.append(tablet_id)
-
-        String command = sb.toString()
-        logger.info("Get local delete bitmap command: ${command}")
-        def process = command.execute()
-        def code = process.waitFor()
-        def out = process.getText()
-        logger.info("Get local delete bitmap status: code=${code}, out=${out}")
-        assertEquals(code, 0)
-        def deleteBitmapStatus = parseJson(out.trim())
-        return deleteBitmapStatus
+        return be_get_delete_bitmap(be_host, be_http_port, tablet_id, "local", false)
     }
 
     // Get nested index file info for a tablet
     def getNestedIndexFileInfo = { be_host, be_http_port, tablet_id ->
         try {
-            def (code, out, err) = http_client("GET", String.format("http://%s:%s/api/show_nested_index_file?tablet_id=%s", be_host, be_http_port, tablet_id))
+            def (code, out, err) = be_show_nested_index_file(be_host, be_http_port, tablet_id)
             logger.info("Get nested index file info: code=${code}, out=${out}, err=${err}")
             if (code == 500 || code != 0) {
                 logger.warn("Failed to get nested index file info, may not exist yet")
@@ -106,7 +93,7 @@ suite("test_packed_file_mixed_load", "p0, nonConcurrent") {
         backendSockets.each { socket ->
             httpTest {
                 endpoint ""
-                uri socket + "/api/file_cache?op=clear&sync=true&value=" + file_path
+                opsUri socket + "/api/file_cache?op=clear&sync=true&value=" + file_path
                 op "get"
                 check { respCode, body ->
                     assertEquals(respCode, 200, "clear local cache fail, maybe you can find something in respond: " + parseJson(body))
@@ -145,7 +132,7 @@ suite("test_packed_file_mixed_load", "p0, nonConcurrent") {
             try {
                 httpTest {
                     endpoint ""
-                    uri socket + "/api/compaction/show?tablet_id=" + tablet_id
+                    opsUri socket + "/api/compaction/show?tablet_id=" + tablet_id
                     op "get"
                     check { respCode, body ->
                         assertEquals(respCode, 200)

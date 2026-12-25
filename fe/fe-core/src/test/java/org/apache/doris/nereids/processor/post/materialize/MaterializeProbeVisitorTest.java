@@ -25,6 +25,7 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
@@ -40,6 +41,7 @@ import org.apache.doris.nereids.trees.expressions.functions.table.VectorSearch;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.SortPhase;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
@@ -59,11 +61,30 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.BitSet;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 
 public class MaterializeProbeVisitorTest {
+
+    @Test
+    public void testNestedTopNSkipsCollectorsWhenSortNeedsEveryOutput() {
+        LazyMaterializeTopN rule = new LazyMaterializeTopN();
+        SlotReference id = new SlotReference("id", IntegerType.INSTANCE);
+        PhysicalOlapScan scan = mockBaseOlapScan(id);
+        Mockito.when(scan.getAllChildrenTypes()).thenReturn(new BitSet());
+        Mockito.when(scan.accept(rule, null)).thenReturn(scan);
+        PhysicalTopN<?> inner = new PhysicalTopN<>(ImmutableList.of(new OrderKey(id, true, true)),
+                1024, 1, SortPhase.GATHER_SORT, null, scan);
+        PhysicalTopN<?> outer = new PhysicalTopN<>(ImmutableList.of(new OrderKey(id, false, false)),
+                1024, 1, SortPhase.GATHER_SORT, null, inner);
+
+        Assertions.assertSame(outer, rule.processRoot(outer, null));
+        // The rewriter still visits the scan once. Only the subtree collectors would inspect its children.
+        Mockito.verify(scan).accept(rule, null);
+        Mockito.verify(scan, Mockito.never()).children();
+    }
 
     @Test
     public void testNestedTopNReusesExternalSearchCheck() {

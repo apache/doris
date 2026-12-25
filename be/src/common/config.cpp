@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream> // IWYU pragma: keep
 #include <functional>
 #include <iostream>
@@ -64,6 +65,9 @@ namespace doris::config {
 
 // Dir of custom config file
 DEFINE_String(custom_config_dir, "${DORIS_HOME}/conf");
+
+// Operations HTTP token for node-local http_token rotation endpoints.
+DEFINE_String(http_token, "");
 
 // Dir of jdbc drivers
 DEFINE_String(jdbc_drivers_dir, "${DORIS_HOME}/plugins/jdbc_drivers");
@@ -682,8 +686,8 @@ DEFINE_Validator(async_reply_timeout_s, [](const int config) -> bool { return co
 DEFINE_Int64(load_data_reserve_hours, "4");
 // log error log will be removed after this time
 DEFINE_mInt64(load_error_log_reserve_hours, "48");
-// error log size limit, default 200MB
-DEFINE_mInt64(load_error_log_limit_bytes, "209715200");
+// Bytes retained per load error record, excluding the truncation marker and newline.
+DEFINE_mInt64(load_error_log_limit_bytes, "512");
 
 // Dedicated load cancellation workers. Requires a restart.
 DEFINE_Int32(brpc_load_light_work_pool_threads, "32");
@@ -856,14 +860,6 @@ DEFINE_Int32(max_routine_load_thread_pool_size, "1024");
 
 // the timeout of condition variable wait in blocking_get and blocking_put
 DEFINE_mInt32(blocking_queue_cv_wait_timeout_ms, "1000");
-
-// max external scan cache batch count, means cache max_memory_cache_batch_count * batch_size row
-// default is 20, batch_size's default value is 1024 means 20 * 1024 rows will be cached
-DEFINE_mInt32(max_memory_sink_batch_count, "20");
-
-// This configuration is used for the context gc thread schedule period
-// note: unit is minute, default is 5min
-DEFINE_mInt32(scan_context_gc_interval_min, "5");
 
 // es scroll keep-alive
 DEFINE_String(es_scroll_keepalive, "5m");
@@ -1215,8 +1211,8 @@ DEFINE_String(python_conda_root_path, "");
 DEFINE_String(python_venv_root_path, "${DORIS_HOME}/lib/udf/python");
 // python interpreter paths used by venv, e.g. /usr/bin/python3.7:/usr/bin/python3.6
 DEFINE_String(python_venv_interpreter_paths, "");
-// max python processes in global shared pool, each version can have up to this many processes
-// 0 means use CPU core count as default, otherwise use the specified value
+// Maximum total number of Python UDF processes across all function pools on this BE.
+// Values <= 0 use the CPU core count as the default.
 DEFINE_mInt32(max_python_process_num, "0");
 // Memory limit in bytes for all Python UDF processes; warning is logged when exceeded
 // default is 10GB
@@ -1365,7 +1361,7 @@ DEFINE_Validator(file_cache_io_adaptor_skip_read_factor,
                  [](double v) { return std::isfinite(v) && v > 0; });
 
 // async file cache write
-DEFINE_mBool(enable_async_file_cache_write, "false");
+DEFINE_mBool(enable_async_file_cache_write, "true");
 DEFINE_mInt32(async_file_cache_write_workers_per_disk, "16");
 // A positive value is the BE-wide queued+active task ownership limit. The successfully initialized
 // cache instances receive equal shares. -1 selects max(1 GiB, 1% of the BE memory limit) before
@@ -1718,6 +1714,11 @@ DEFINE_mInt32(group_commit_queue_mem_limit, "67108864");
 // group_commit_wal_max_disk_limit=1024 or group_commit_wal_max_disk_limit=10% can be automatically identified.
 DEFINE_String(group_commit_wal_max_disk_limit, "10%");
 DEFINE_Bool(group_commit_wait_replay_wal_finish, "false");
+// Startup flag: require async group commit ACKs to wait for a shared WAL sync on this BE.
+DEFINE_Bool(group_commit_wal_sync_before_ack, "false");
+DEFINE_Int32(group_commit_wal_sync_max_threads, "8");
+DEFINE_Validator(group_commit_wal_sync_max_threads, [](int32_t value) { return value > 0; });
+
 // Max WAL count for one table before rejecting async group commit loads.
 // 0 means no limit.
 DEFINE_mInt32(group_commit_max_wal_num_per_table, "10");
@@ -2504,6 +2505,7 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
     return out;
 }
 
+// A failed environment expansion can leave part of the HTTP token in raw_value.
 #define SET_FIELD(FIELD, TYPE, FILL_CONF_MAP, SET_TO_DEFAULT)                                  \
     if (strcmp((FIELD).type, #TYPE) == 0) {                                                    \
         TYPE new_value = TYPE();                                                               \
@@ -2511,6 +2513,9 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
         std::string raw_value;                                                                 \
         if (!props.get_or_default((FIELD).name, ((SET_TO_DEFAULT) ? (FIELD).defval : nullptr), \
                                   new_value, &is_newval_set, raw_value)) {                     \
+            if (strcmp((FIELD).name, "http_token") == 0) {                                     \
+                raw_value = "******";                                                          \
+            }                                                                                  \
             std::cerr << "config field error: " << (FIELD).name << " = \"" << raw_value << '"' \
                       << std::endl;                                                            \
             return false;                                                                      \
@@ -2595,6 +2600,13 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     // load properties file
     if (!props.load(conf_file, must_exist)) {
         return false;
+    }
+    if (conf_file != nullptr) {
+        if (set_to_default) {
+            set_base_conf_path(conf_file);
+        } else {
+            set_custom_conf_path(conf_file);
+        }
     }
     // fill full_conf_map ?
     if (fill_conf_map && full_conf_map == nullptr) {
@@ -2862,7 +2874,8 @@ std::vector<std::vector<std::string>> get_config_info() {
         if (it.first == "sys_log_dir" && config_val == "") {
             config_val = fmt::format("{}/log", std::getenv("DORIS_HOME"));
         }
-        if (it.first == "tls_private_key_password") {
+        if (it.first == "tls_private_key_password" ||
+            (it.first == "http_token" && !config_val.empty())) {
             config_val = "******";
         }
 
@@ -2877,6 +2890,77 @@ std::vector<std::vector<std::string>> get_config_info() {
         configs.push_back(_config);
     }
     return configs;
+}
+
+namespace {
+std::mutex g_conf_paths_lock;
+std::string g_base_conf_path;
+std::string g_custom_conf_path;
+} // namespace
+
+void set_base_conf_path(const std::string& conf_path) {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    g_base_conf_path = conf_path;
+}
+
+std::string get_base_conf_path() {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    return g_base_conf_path;
+}
+
+void set_custom_conf_path(const std::string& conf_path) {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    g_custom_conf_path = conf_path;
+}
+
+std::string get_custom_conf_path() {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    return g_custom_conf_path;
+}
+
+Status read_effective_string_config(const std::string& key, std::string* value, bool* found,
+                                    const std::string& base_conf_path,
+                                    const std::string& custom_conf_path) {
+    *found = false;
+    value->clear();
+    std::string base_path = base_conf_path.empty() ? get_base_conf_path() : base_conf_path;
+    std::string custom_path = custom_conf_path.empty() ? get_custom_conf_path() : custom_conf_path;
+    if (custom_path.empty() && !config::custom_config_dir.empty()) {
+        custom_path = config::custom_config_dir + "/be_custom.conf";
+    }
+
+    std::error_code ec;
+    Properties props;
+    if (base_path.empty() || !std::filesystem::is_regular_file(base_path, ec) ||
+        !props.load(base_path.c_str(), true)) {
+        return Status::InternalError("Failed to read base config file");
+    }
+    std::string raw_val;
+    if (!custom_path.empty() && custom_path != base_path) {
+        bool custom_exists = std::filesystem::exists(custom_path, ec);
+        if (ec) {
+            return Status::InternalError("Failed to stat custom config file");
+        }
+        if (custom_exists) {
+            // Startup rejects an invalid base value even when the custom file overrides it.
+            std::string base_value;
+            bool base_found = false;
+            if (!props.get_or_default(key.c_str(), nullptr, base_value, &base_found, raw_val)) {
+                return Status::InternalError("Failed to resolve base config value");
+            }
+            if (!std::filesystem::is_regular_file(custom_path, ec) || ec ||
+                !props.load(custom_path.c_str(), true)) {
+                return Status::InternalError("Failed to read custom config file");
+            }
+        }
+    }
+
+    if (!props.get_or_default(key.c_str(), nullptr, *value, found, raw_val)) {
+        value->clear();
+        *found = false;
+        return Status::InternalError("Failed to resolve config value");
+    }
+    return Status::OK();
 }
 
 #include "common/compile_check_avoid_end.h"
