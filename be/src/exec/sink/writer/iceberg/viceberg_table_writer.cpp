@@ -622,14 +622,16 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                 RETURN_IF_ERROR(create_and_open_writer(partition_name, i, nullptr, 0, writer));
             } else {
                 std::shared_ptr<IPartitionWriterBase> writer;
-                if (writer_iter->second->written_len() > _target_file_size_bytes) {
+                // A new file header alone may exceed the target. Keep this block's pending
+                // rows until the write loop below, then roll on the next block.
+                if (writer_iter->second->written_len() > _target_file_size_bytes &&
+                    !writer_positions.contains(writer_iter->second)) {
                     std::string file_name(writer_iter->second->file_name());
                     int file_name_index = writer_iter->second->file_name_index();
                     {
                         SCOPED_RAW_TIMER(&_close_ns);
                         RETURN_IF_ERROR(writer_iter->second->close(Status::OK()));
                     }
-                    writer_positions.erase(writer_iter->second);
                     _partitions_to_writers.erase(writer_iter);
                     RETURN_IF_ERROR(create_and_open_writer(partition_name, i, &file_name,
                                                            file_name_index + 1, writer));
