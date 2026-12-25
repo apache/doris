@@ -203,6 +203,12 @@ Status IcebergPositionDeleteSysTableV2Reader::prepare_split(
 }
 
 Status IcebergPositionDeleteSysTableV2Reader::get_block(Block* block, bool* eos) {
+    RETURN_IF_ERROR(_read_block(block, eos));
+    // close() charges the same total timer. End the read scope first for both file kinds.
+    return *eos && _has_split ? close() : Status::OK();
+}
+
+Status IcebergPositionDeleteSysTableV2Reader::_read_block(Block* block, bool* eos) {
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.exec_timer);
     DORIS_CHECK(block != nullptr);
@@ -244,7 +250,6 @@ Status IcebergPositionDeleteSysTableV2Reader::get_block(Block* block, bool* eos)
             return Status::OK();
         }
         if (position_reader_eof) {
-            RETURN_IF_ERROR(close());
             *eos = true;
             return Status::OK();
         }
@@ -476,7 +481,6 @@ Status IcebergPositionDeleteSysTableV2Reader::_append_deletion_vector_block(Bloc
     if (!_next_dv_position.has_value() || *_next_dv_position == _dv_positions.end()) {
         *read_rows = 0;
         *eof = true;
-        RETURN_IF_ERROR(close());
         return Status::OK();
     }
 

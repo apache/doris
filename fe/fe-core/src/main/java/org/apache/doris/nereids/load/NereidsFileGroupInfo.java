@@ -28,6 +28,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.ConnectorBackendCapabilities;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.datasource.scan.FileGroupInfo;
 import org.apache.doris.datasource.scan.FilePartitionUtils;
@@ -234,6 +235,10 @@ public class NereidsFileGroupInfo {
         for (TBrokerFileStatus fileStatus : fileStatuses) {
             TFileFormatType formatType = formatType(context.fileGroup.getFileFormatProperties().getFormatName(),
                     fileStatus.path);
+            // Broker Load and COPY use the same round-robin policy for unsplittable files.
+            if (jobType == FileGroupInfo.JobType.BULK_LOAD && formatType == TFileFormatType.FORMAT_AVRO) {
+                ConnectorBackendCapabilities.requireNativeAvro(backendPolicy.getBackends());
+            }
             TFileCompressType compressType = Util.getOrInferCompressType(
                     context.fileGroup.getFileFormatProperties().getCompressionType(),
                     fileStatus.path);

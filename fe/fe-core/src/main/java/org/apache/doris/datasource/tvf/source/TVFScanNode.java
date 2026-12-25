@@ -28,6 +28,7 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.ConnectorBackendCapabilities;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.datasource.scan.TableFormatType;
@@ -96,6 +97,10 @@ public class TVFScanNode extends FileQueryScanNode {
             }
         }
         backendPolicy.init(preferLocations);
+        // A successful schema RPC says nothing about the other possible scan targets.
+        if (getFileFormatType() == TFileFormatType.FORMAT_AVRO && !isFileStreamType()) {
+            ConnectorBackendCapabilities.requireNativeAvro(backendPolicy.getBackends());
+        }
         numNodes = backendPolicy.numBackends();
     }
 
@@ -158,6 +163,12 @@ public class TVFScanNode extends FileQueryScanNode {
 
         for (TBrokerFileStatus fileStatus : fileStatuses) {
             try {
+                // A chunked HTTP body has no HEAD length. Keep it as one open-ended OCF range.
+                if (avro && tableValuedFunction.getTFileType() == TFileType.FILE_HTTP && fileStatus.getSize() < 0) {
+                    splits.add(new FileSplit(LocationPath.of(fileStatus.getPath()), 0, -1, -1,
+                            fileStatus.getModificationTime(), null, null));
+                    continue;
+                }
                 splits.addAll(fileSplitter.splitFile(
                         LocationPath.of(fileStatus.getPath()),
                         avro ? AvroFileSplitSize.bounded(fileStatus.getSize(), targetFileSplitSize)

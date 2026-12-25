@@ -18,6 +18,7 @@
 #include "exec/scan/file_scanner_v2.h"
 
 #include <bvar/variable.h>
+#include <fmt/format.h>
 #include <gen_cpp/PlanNodes_types.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -415,6 +416,8 @@ protected:
         bool parser_fallback = false;
         bool try_cast = false;
         bool outer_cast = false;
+        bool filter_on_payload = false;
+        std::string next_file {};
     };
 
     static void share_load_source(TFileScanRangeParams* params, const DataTypes& types,
@@ -481,6 +484,13 @@ protected:
             fallback.__set_json_literal(literal);
             expression.nodes.push_back(std::move(fallback));
         }
+        if (options.filter_on_payload) {
+            // Save the payload slot before all destinations are rebound to the record.
+            auto filter = params.expr_of_dest_slot.at(3);
+            filter.nodes[0] =
+                    load_conversion_node(make_nullable(std::make_shared<DataTypeUInt8>()));
+            params.__set_pre_filter_exprs_list({filter});
+        }
         if (options.raw_source_position >= 0) {
             share_load_source(&params, destination_types, options.raw_source_position);
         } else if (options.repeat_source) {
@@ -535,13 +545,19 @@ protected:
         format::SplitReadOptions split;
         split.current_range = range;
         split.current_split_format = format::FileFormat::AVRO;
-        if (second_output != nullptr) {
+        if (second_output != nullptr && options.next_file.empty()) {
             scanner._table_reader->set_batch_size(1);
         }
         RETURN_IF_ERROR(scanner._table_reader->prepare_split(split));
         bool eof = false;
         RETURN_IF_ERROR(scanner._table_reader->get_block(output, &eof));
         if (second_output != nullptr) {
+            if (!options.next_file.empty()) {
+                split.current_range.__set_path(options.next_file);
+                split.current_range.__set_file_size(std::filesystem::file_size(options.next_file));
+                RETURN_IF_ERROR(scanner._table_reader->prepare_split(split));
+                eof = false;
+            }
             *second_output = output->clone_empty();
             RETURN_IF_ERROR(scanner._table_reader->get_block(second_output, &eof));
         }
@@ -1108,6 +1124,35 @@ TEST_F(AvroLoadSourceTest, ReorderedStructRetainsBytesAndIndependentAliases) {
               R"({"blob":0xAB00, "n":42})");
 }
 
+TEST_F(AvroLoadSourceTest, WidenedMapKeepsLastValueWithoutChangingRawAlias) {
+    const auto path = (temp.path() / "widen_map.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"map","values":"int"}},
+                {"name":"payload","type":"string"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& entries =
+                datum.value<::avro::GenericRecord>().fieldAt(0).value<::avro::GenericMap>().value();
+        entries.emplace_back("k", ::avro::GenericDatum(int32_t {1}));
+        entries.emplace_back("k", ::avro::GenericDatum(int32_t {2}));
+        writer.write(datum);
+        writer.close();
+    }
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    const auto map = make_nullable(
+            std::make_shared<DataTypeMap>(text, make_nullable(std::make_shared<DataTypeInt64>())));
+    Block output;
+    const auto status =
+            read_load_destinations(path, {map, text}, {.raw_source_position = 1}, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    const auto entries = (*output.get_by_position(0).column)[0].get<TYPE_MAP>();
+    ASSERT_EQ(entries[1].get<TYPE_ARRAY>().size(), 1);
+    EXPECT_EQ(entries[1].get<TYPE_ARRAY>()[0].get<TYPE_BIGINT>(), 2);
+    EXPECT_EQ(output.get_by_position(1).column->get_data_at(0).to_string(), R"({"k":1, "k":2})");
+}
+
 TEST_F(AvroLoadSourceTest, ReorderedStructKeepsLastMapValueWithoutChangingRawAlias) {
     const auto path = (temp.path() / "reorder_map.avro").string();
     const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
@@ -1144,6 +1189,79 @@ TEST_F(AvroLoadSourceTest, ReorderedStructKeepsLastMapValueWithoutChangingRawAli
     EXPECT_EQ(entries[1].get<TYPE_ARRAY>()[0].get<TYPE_INT>(), 2);
     EXPECT_EQ(output.get_by_position(1).column->get_data_at(0).to_string(),
               R"({"m":{"k":1, "k":2}, "blob":0xAB00})");
+}
+
+void check_typed_duplicate_key(const Block& block, size_t i, int expected) {
+    const auto fields = (*block.get_by_position(i).column)[0].get<TYPE_STRUCT>();
+    EXPECT_EQ(fields[1 - i].get<TYPE_INT>(), expected);
+    const auto array = fields[i].get<TYPE_ARRAY>();
+    ASSERT_EQ(array.size(), 1);
+    const auto map = array[0].get<TYPE_MAP>();
+    ASSERT_EQ(map[0].get<TYPE_ARRAY>().size(), 1);
+    EXPECT_EQ(map[0].get<TYPE_ARRAY>()[0].get<TYPE_STRING>(), "k");
+    ASSERT_EQ(map[1].get<TYPE_ARRAY>().size(), 1);
+    EXPECT_EQ(map[1].get<TYPE_ARRAY>()[0].get<TYPE_INT>(), expected);
+}
+
+void check_duplicate_key_views(const Block& block, int expected) {
+    ASSERT_EQ(block.rows(), 1);
+    for (size_t i = 0; i < 2; ++i) {
+        check_typed_duplicate_key(block, i, expected);
+    }
+    EXPECT_EQ(block.get_by_position(2).column->get_data_at(0).to_string(),
+              fmt::format(R"({{"items":[{{"k":0, "k":{}}}], "n":{}}})", expected, expected));
+}
+
+TEST_F(AvroLoadSourceTest, NestedDuplicateKeysStayIndependentAcrossBatchesAndFilteredSplits) {
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"record","name":"p","fields":[
+        {"name":"items","type":{"type":"array","items":{"type":"map","values":"int"}}},
+        {"name":"n","type":"int"}]}},{"name":"payload","type":"string"}]})");
+    const auto first = (temp.path() / "first.avro").string();
+    const auto second = (temp.path() / "second.avro").string();
+    int32_t value = 0;
+    for (const auto& path : {first, second}) {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        for (const auto* keep : {"0", "1"}) {
+            ::avro::GenericDatum datum(schema);
+            auto& row = datum.value<::avro::GenericRecord>();
+            row.fieldAt(1).value<std::string>() = keep;
+            auto& record = row.fieldAt(0).value<::avro::GenericRecord>();
+            record.fieldAt(1).value<int32_t>() = ++value;
+            auto& items = record.fieldAt(0).value<::avro::GenericArray>().value();
+            items.emplace_back(schema.root()->leafAt(0)->leafAt(0)->leafAt(0));
+            auto& map = items.back().value<::avro::GenericMap>().value();
+            map.emplace_back("k", ::avro::GenericDatum(int32_t {0}));
+            map.emplace_back("k", ::avro::GenericDatum(value));
+            writer.write(datum);
+        }
+        writer.close();
+    }
+
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    const auto number = make_nullable(std::make_shared<DataTypeInt32>());
+    const auto items = make_nullable(std::make_shared<DataTypeArray>(
+            make_nullable(std::make_shared<DataTypeMap>(text, number))));
+    const auto original = make_nullable(
+            std::make_shared<DataTypeStruct>(DataTypes {items, number}, Strings {"items", "n"}));
+    const auto reordered = make_nullable(
+            std::make_shared<DataTypeStruct>(DataTypes {number, items}, Strings {"n", "items"}));
+    for (bool filtered : {false, true}) {
+        SCOPED_TRACE(filtered);
+        Block blocks[2];
+        const auto status = read_load_destinations(first, {original, reordered, text},
+                                                   {.raw_source_position = 2,
+                                                    .filter_on_payload = filtered,
+                                                    .next_file = filtered ? second : ""},
+                                                   &blocks[0], &blocks[1]);
+        ASSERT_TRUE(status.ok()) << status;
+        // Check the retained first block after reusing the reader for a batch or a new file.
+        int expected = filtered ? 2 : 1;
+        for (const auto& block : blocks) {
+            check_duplicate_key_views(block, expected);
+            expected += filtered ? 2 : 1;
+        }
+    }
 }
 
 TEST_F(AvroLoadSourceTest, ReorderStructUnderArrayAndMapPreservesOffsets) {

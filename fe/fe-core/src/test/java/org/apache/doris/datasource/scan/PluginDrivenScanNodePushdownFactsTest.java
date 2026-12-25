@@ -38,6 +38,7 @@ import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TFileType;
+import org.apache.doris.thrift.THdfsParams;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import org.apache.iceberg.BaseTable;
@@ -177,7 +178,19 @@ public class PluginDrivenScanNodePushdownFactsTest {
             ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
             PluginDrivenScanNode node = nativeNode(provider, Mockito.mock(ConnectorTableHandle.class), Map.of());
             Mockito.doReturn(format).when(node).getFileFormatType();
-            Map<String, String> storage = Map.of("storage.setting", "object-store", "dfs.nameservices", "warehouse");
+            Map<String, String> storage = new HashMap<>(Map.of(
+                    "AWS_ACCESS_KEY", "example-access",
+                    "AWS_SECRET_KEY", "example-secret", "AWS_TOKEN", "example-token",
+                    "fs.s3a.access.key", "example-alias",
+                    "fs.defaultFS", "hdfs://warehouse", "hadoop.username", "reader"));
+            for (String alias : List.of("s3a.access.key", "cos.secret_key", "OBS.secret_key", "oss.access_key",
+                    "gs.credential_provider_type", "gs.impersonation_service_account")) {
+                storage.put(alias, "example-alias");
+            }
+            Map<String, String> expectedHadoopConf = Map.of("dfs.nameservices", "warehouse",
+                    "fs.oss.impl", "example", "oss.hdfs.enabled", "true",
+                    "fs.gs.impl", "example", "fs.azure.impl", "example");
+            storage.putAll(expectedHadoopConf);
             Mockito.doAnswer(invocation -> {
                 TFileScanRangeParams params = invocation.getArgument(0);
                 params.putToProperties("reader.setting", "schema");
@@ -185,19 +198,24 @@ public class PluginDrivenScanNodePushdownFactsTest {
             }).when(provider).populateScanLevelParams(Mockito.any(), Mockito.any());
             node.prepareScanRangeParams(storage);
             Assertions.assertTrue(node.params.isSetHdfsParams());
-            Assertions.assertEquals("object-store", node.params.getProperties().get("storage.setting"));
+            Assertions.assertTrue(node.params.getProperties().entrySet().containsAll(storage.entrySet()));
             Assertions.assertEquals("schema", node.params.getProperties().get("reader.setting"));
-            Assertions.assertTrue(node.params.getHdfsParams().getHdfsConf().stream()
-                    .anyMatch(conf -> "dfs.nameservices".equals(conf.getKey()) && "warehouse".equals(conf.getValue())));
-            Assertions.assertTrue(node.params.getHdfsParams().getHdfsConf().stream()
-                    .noneMatch(conf -> "reader.setting".equals(conf.getKey())));
+            THdfsParams publishedHdfs = node.params.getHdfsParams().deepCopy();
+            Assertions.assertEquals("hdfs://warehouse", publishedHdfs.getFsName());
+            Assertions.assertEquals("reader", publishedHdfs.getUser());
+            Map<String, String> actualHadoopConf = new HashMap<>();
+            publishedHdfs.getHdfsConf().forEach(entry -> actualHadoopConf.put(entry.getKey(), entry.getValue()));
+            Assertions.assertEquals(expectedHadoopConf, actualHadoopConf);
             Map<String, String> publishedProperties = Map.copyOf(node.params.getProperties());
             Method setStorage = FileQueryScanNode.class.getDeclaredMethod("setLocationPropertiesIfNecessary",
                     Backend.class, TFileType.class, Map.class);
             setStorage.setAccessible(true);
             setStorage.invoke(node, null, first, storage);
+            Assertions.assertEquals(publishedHdfs, node.params.getHdfsParams());
+            Assertions.assertEquals(publishedProperties, node.params.getProperties());
             setStorage.invoke(node, null,
                     first == TFileType.FILE_HDFS ? TFileType.FILE_S3 : TFileType.FILE_HDFS, storage);
+            Assertions.assertEquals(publishedHdfs, node.params.getHdfsParams());
             Assertions.assertEquals(publishedProperties, node.params.getProperties());
         }
     }
@@ -247,6 +265,8 @@ public class PluginDrivenScanNodePushdownFactsTest {
             Assertions.assertTrue(node.params.getHdfsParams().getHdfsConf().stream()
                     .anyMatch(conf -> "dfs.nameservices".equals(conf.getKey()) && "warehouse".equals(conf.getValue())));
             Assertions.assertEquals("s3.example", node.params.getProperties().get("AWS_ENDPOINT"));
+            Assertions.assertTrue(node.params.getHdfsParams().getHdfsConf().stream()
+                    .noneMatch(conf -> conf.getKey().startsWith("AWS_")));
 
             var ranges = provider.planScan(null, ConnectorScanRequest.builder(handle, List.of()).build());
             Assertions.assertEquals(1, ranges.size());

@@ -20,6 +20,8 @@ package org.apache.doris.nereids.load;
 import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.datasource.property.fileformat.AvroFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.load.loadv2.LoadTask;
@@ -41,6 +43,37 @@ import java.util.HashMap;
 import java.util.List;
 
 class NereidsFileGroupInfoTest {
+    @Test
+    void avroBulkLoadChecksEveryCandidateBeforeAssignment() throws Exception {
+        NereidsBrokerFileGroup group = new NereidsBrokerFileGroup(1L, false, null,
+                Lists.newArrayList("s3://bucket/data.avro"), null, null, Lists.newArrayList(),
+                Lists.newArrayList(), null, null, null, null, LoadTask.MergeType.APPEND, null, -1L,
+                false, false, new AvroFileFormatProperties());
+        BrokerDesc broker = Mockito.mock(BrokerDesc.class);
+        Mockito.when(broker.getFileType()).thenReturn(TFileType.FILE_S3);
+        Mockito.when(broker.getStorageType()).thenReturn(StorageBackend.StorageType.S3);
+        Backend capable = Mockito.mock(Backend.class);
+        Mockito.when(capable.getConnectorCapabilities()).thenReturn(Collections.singleton("native-avro-reader"));
+        FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+        Mockito.when(policy.numBackends()).thenReturn(2);
+        Mockito.when(policy.getBackends()).thenReturn(List.of(capable, new Backend(2L, "127.0.0.1", 9050)));
+        TBrokerFileStatus file = new TBrokerFileStatus("s3://bucket/data.avro", false, 10, false);
+        NereidsFileGroupInfo info = new NereidsFileGroupInfo(1L, 2L, Mockito.mock(OlapTable.class),
+                broker, group, Lists.newArrayList(file), 1, false, 1);
+        info.getFileStatusAndCalcInstance(policy);
+        NereidsParamCreateContext context = new NereidsParamCreateContext();
+        context.fileGroup = group;
+        context.params = new TFileScanRangeParams();
+        List<TScanRangeLocations> locations = new ArrayList<>();
+        Assertions.assertThrows(AnalysisException.class, () -> info.createScanRangeLocations(context, policy, locations));
+        Mockito.verify(policy, Mockito.never()).getNextBe();
+        Mockito.when(policy.getBackends()).thenReturn(List.of(capable));
+        Mockito.when(policy.getNextBe()).thenReturn(capable);
+        Mockito.when(capable.getHost()).thenReturn("127.0.0.1");
+        info.createScanRangeLocations(context, policy, locations);
+        Assertions.assertEquals(1, locations.size());
+    }
+
     @Test
     void loadRangesCarryLiteralNullPathValueAsNull() throws Exception {
         // Splittable and unsplittable files build their ranges in different methods.
