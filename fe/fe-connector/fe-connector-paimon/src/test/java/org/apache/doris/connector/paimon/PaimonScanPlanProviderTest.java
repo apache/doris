@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
+import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
@@ -111,7 +112,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -626,21 +628,79 @@ public class PaimonScanPlanProviderTest {
         Assertions.assertFalse(PaimonScanPlanProvider.hasTimestampPrecisionNarrowing(before, after));
     }
 
+    @Test
+    public void nativeCastChecksReuseBranchProjectionAndHistory(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "history");
+            catalog.createTable(id, Schema.newBuilder().column("v", DataTypes.INT())
+                    .column("ts", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6))
+                    .option(org.apache.paimon.format.OrcOptions.ORC_TIMESTAMP_LTZ_LEGACY_TYPE.key(), "true")
+                    .build(), false);
+            catalog.alterTable(id, Collections.singletonList(
+                    SchemaChange.updateColumnType("v", DataTypes.STRING(), true)), false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            AtomicInteger projections = new AtomicInteger();
+            AtomicInteger lookups = new AtomicInteger();
+            FileStoreTable counted = (FileStoreTable) Proxy.newProxyInstance(
+                    FileStoreTable.class.getClassLoader(), new Class<?>[] {FileStoreTable.class},
+                    (proxy, method, args) -> {
+                        if (method.getName().equals("schemaManager")) {
+                            lookups.incrementAndGet();
+                        }
+                        return method.invoke(table, args);
+                    });
+            PaimonScanPlanProvider.NativeCastChecks checks = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps())
+                    .new NativeCastChecks(counted, new HashMap<>(), () -> {
+                        projections.incrementAndGet();
+                        return table.rowType();
+                    });
+            RawFile current = new RawFile("new.parquet", 0L, 100L, 1L, "parquet", table.schema().id(), 0L);
+            RawFile old = new RawFile("old.parquet", 0L, 100L, 1L, "parquet", 0L, 0L);
+            Assertions.assertFalse(checks.requiresSdkCast(List.of(current), true));
+            Assertions.assertEquals(0, projections.get());
+            Assertions.assertEquals(0, lookups.get());
+            for (int i = 0; i < 100; i++) {
+                Assertions.assertTrue(checks.requiresSdkCast(List.of(current, old), true));
+            }
+            Assertions.assertEquals(1, projections.get());
+            Assertions.assertEquals(1, lookups.get());
+            // Current-schema ORC still needs the independent legacy timestamp check.
+            RawFile orc = new RawFile("new.orc", 0L, 100L, 1L, "orc", table.schema().id(), 0L);
+            Assertions.assertTrue(checks.requiresSdkCast(List.of(current, orc), true));
+            Assertions.assertTrue(checks.requiresSdkCast(List.of(orc), true));
+            Assertions.assertEquals(1, projections.get());
+            Assertions.assertEquals(2, lookups.get());
+        }
+    }
+
+    private static List<Arguments> historicalStringCasts() {
+        BinaryString text = BinaryString.fromString("abcdef");
+        return Arrays.asList(
+                Arguments.of(DataTypes.VARCHAR(10), text, DataTypes.VARCHAR(3), "abc"),
+                Arguments.of(DataTypes.VARCHAR(10), text, DataTypes.CHAR(10), "abcdef    "),
+                Arguments.of(DataTypes.INT(), 12345, DataTypes.VARCHAR(3), "123"),
+                Arguments.of(DataTypes.INT(), 7, DataTypes.CHAR(3), "7  "),
+                Arguments.of(DataTypes.BOOLEAN(), true, DataTypes.STRING(), "true"));
+    }
+
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void historicalStringProjectionAndFilterUseSdkCast(boolean pad, @TempDir Path warehouse) throws Exception {
-        DataType target = pad ? DataTypes.CHAR(10) : DataTypes.VARCHAR(3);
+    @MethodSource("historicalStringCasts")
+    public void historicalStringProjectionAndFilterUseSdkCast(DataType source, Object value, DataType target,
+            String expected, @TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
             catalog.createDatabase("db", false);
             for (String format : Arrays.asList("parquet", "orc")) {
                 Identifier id = Identifier.create("db", "cast_" + format);
                 catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
-                        .column("v", DataTypes.VARCHAR(10)).column("pt", DataTypes.INT()).partitionKeys("pt")
+                        .column("v", source).column("pt", DataTypes.STRING()).partitionKeys("pt")
                         .option("file.format", format).option("write-only", "true").build(), false);
                 BatchWriteBuilder writer = catalog.getTable(id).newBatchWriteBuilder();
                 try (BatchTableWrite write = writer.newWrite(); BatchTableCommit commit = writer.newCommit()) {
-                    write.write(GenericRow.of(1, org.apache.paimon.data.BinaryString.fromString("abcdef"), 1));
+                    write.write(GenericRow.of(1, value, BinaryString.fromString("old")));
                     commit.commit(write.prepareCommit());
                 }
                 catalog.alterTable(id, Collections.singletonList(
@@ -658,7 +718,7 @@ public class PaimonScanPlanProviderTest {
                 List<ConnectorColumnHandle> values = Collections.singletonList(new PaimonColumnHandle("v", 1));
                 ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
                         new ConnectorColumnRef("v", ConnectorType.of("STRING")),
-                        ConnectorLiteral.ofString(pad ? "abcdef    " : "abc"));
+                        ConnectorLiteral.ofString(expected));
                 List<ConnectorScanRange> raw = provider.planScan(session,
                         ConnectorScanRequest.builder(handle, ids).build());
                 Assertions.assertEquals(1, raw.size());
@@ -675,11 +735,18 @@ public class PaimonScanPlanProviderTest {
                 List<Predicate> predicates = InstantiationUtil.deserializeObject(
                         Base64.getDecoder().decode(props.get("paimon.predicate")), getClass().getClassLoader());
                 Assertions.assertTrue(predicates.isEmpty(), "JNI must not filter historical bytes");
+                ConnectorExpression partition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                        new ConnectorColumnRef("pt", ConnectorType.of("STRING")), ConnectorLiteral.ofString("old"));
+                props = provider.getScanNodeProperties(session, handle, ids,
+                        Optional.of(new ConnectorAnd(Arrays.asList(filter, partition))));
+                predicates = InstantiationUtil.deserializeObject(
+                        Base64.getDecoder().decode(props.get("paimon.predicate")), getClass().getClassLoader());
+                Assertions.assertEquals(1, predicates.size(), "unaffected partition pruning must survive");
 
                 // A second partition written after ALTER must not inherit the first split's fallback.
                 BatchWriteBuilder current = table.newBatchWriteBuilder();
                 try (BatchTableWrite write = current.newWrite(); BatchTableCommit commit = current.newCommit()) {
-                    write.write(GenericRow.of(2, BinaryString.fromString(pad ? "abc       " : "abc"), 2));
+                    write.write(GenericRow.of(2, BinaryString.fromString(expected), BinaryString.fromString("new")));
                     commit.commit(write.prepareCommit());
                 }
                 for (boolean rust : new boolean[] {false, true}) {

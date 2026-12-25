@@ -89,7 +89,7 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 (3,struct(9,NULL,33),array(),map(),TIMESTAMP_NTZ '1970-01-01 00:00:00.000001'),
                 (4,struct(NULL,'z',44),array(4),map('k',NULL),TIMESTAMP_NTZ '2000-02-29 12:34:56.123456');
         """
-        // Paimon 2.1 bitmap and sketch encodings for {1,2}, {2,3} and their union.
+        // Paimon 2.1 bitmap and sketch inputs followed by their expected union bytes.
         // Preserve exact bytes because SQL equality and hash functions operate on VARBINARY.
         // Exercise a four-value run, mixed HLL precision and a compressed v4 Theta input.
         def unions = [

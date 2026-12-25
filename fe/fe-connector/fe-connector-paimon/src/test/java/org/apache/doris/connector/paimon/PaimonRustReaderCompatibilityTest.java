@@ -174,6 +174,8 @@ public class PaimonRustReaderCompatibilityTest {
 
     @Test
     public void testPersistedFormattedStrings() throws Exception {
+        assertPersistedEvolution(DataTypes.BOOLEAN(), DataTypes.STRING(), true, false,
+                row -> row.getString(1).toString(), "true");
         assertPersistedEvolution(DataTypes.FLOAT(), DataTypes.STRING(), 0.0001f, false,
                 row -> row.getString(1).toString(), "1.0E-4");
         assertPersistedEvolution(DataTypes.DOUBLE(), DataTypes.STRING(), 1.0e20, false,
@@ -186,6 +188,10 @@ public class PaimonRustReaderCompatibilityTest {
 
     @Test
     public void testPersistedStringBounds() throws Exception {
+        assertPersistedEvolution(DataTypes.INT(), DataTypes.CHAR(3), 7,
+                false, row -> row.getString(1).toString(), "7  ");
+        assertPersistedEvolution(DataTypes.INT(), DataTypes.VARCHAR(3), 12345,
+                false, row -> row.getString(1).toString(), "123");
         assertPersistedEvolution(DataTypes.VARCHAR(10), DataTypes.VARCHAR(3), BinaryString.fromString("abcdef"),
                 false, row -> row.getString(1).toString(), "abc");
         assertPersistedEvolution(DataTypes.CHAR(3), DataTypes.CHAR(10), BinaryString.fromString("x"),

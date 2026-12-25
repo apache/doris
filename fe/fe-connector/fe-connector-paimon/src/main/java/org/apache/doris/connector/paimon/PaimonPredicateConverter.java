@@ -45,6 +45,8 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -62,22 +64,22 @@ public class PaimonPredicateConverter {
     private final List<String> fieldNames;
     private final List<DataType> fieldTypes;
     private final boolean dropTimestampPredicates;
-    private final boolean dropBoundedStrings;
+    private final Set<String> residualStrings;
 
     public PaimonPredicateConverter(RowType rowType) {
         this(rowType, false);
     }
 
     public PaimonPredicateConverter(RowType rowType, boolean dropTimestampPredicates) {
-        this(rowType, dropTimestampPredicates, false);
+        this(rowType, dropTimestampPredicates, Set.of());
     }
 
-    PaimonPredicateConverter(RowType rowType, boolean dropTimestampPredicates, boolean dropBoundedStrings) {
-        this.dropBoundedStrings = dropBoundedStrings;
+    PaimonPredicateConverter(RowType rowType, boolean dropTimestampPredicates, Set<String> residualStrings) {
+        this.residualStrings = residualStrings;
         this.builder = new PredicateBuilder(rowType);
         this.dropTimestampPredicates = dropTimestampPredicates;
         this.fieldNames = rowType.getFields().stream()
-                .map(f -> f.name().toLowerCase())
+                .map(f -> f.name().toLowerCase(Locale.ROOT))
                 .collect(Collectors.toList());
         this.fieldTypes = rowType.getFields().stream()
                 .map(DataField::type)
@@ -164,7 +166,7 @@ public class PaimonPredicateConverter {
             return null;
         }
         ConnectorLiteral literal = (ConnectorLiteral) right;
-        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase());
+        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase(Locale.ROOT));
         if (idx < 0) {
             return null;
         }
@@ -213,7 +215,7 @@ public class PaimonPredicateConverter {
         if (requiresResidual(colRef)) {
             return null;
         }
-        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase());
+        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase(Locale.ROOT));
         if (idx < 0) {
             return null;
         }
@@ -241,7 +243,7 @@ public class PaimonPredicateConverter {
         if (requiresResidual(colRef)) {
             return null;
         }
-        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase());
+        int idx = fieldNames.indexOf(colRef.getColumnName().toLowerCase(Locale.ROOT));
         if (idx < 0) {
             return null;
         }
@@ -262,7 +264,7 @@ public class PaimonPredicateConverter {
             return null;
         }
         int idx = fieldNames.indexOf(
-                ((ConnectorColumnRef) valueExpr).getColumnName().toLowerCase());
+                ((ConnectorColumnRef) valueExpr).getColumnName().toLowerCase(Locale.ROOT));
         if (idx < 0) {
             return null;
         }
@@ -279,10 +281,10 @@ public class PaimonPredicateConverter {
     }
 
     private boolean requiresResidual(ConnectorColumnRef column) {
-        if (!dropTimestampPredicates && !dropBoundedStrings) {
+        if (!dropTimestampPredicates && residualStrings.isEmpty()) {
             return false;
         }
-        int idx = fieldNames.indexOf(column.getColumnName().toLowerCase());
+        int idx = fieldNames.indexOf(column.getColumnName().toLowerCase(Locale.ROOT));
         if (idx < 0) {
             return false;
         }
@@ -290,12 +292,11 @@ public class PaimonPredicateConverter {
         DataTypeRoot root = type.getTypeRoot();
         return (dropTimestampPredicates && (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
                 || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE))
-                || (dropBoundedStrings && isBoundedString(type));
+                || residualStrings.contains(fieldNames.get(idx));
     }
 
-    static boolean isBoundedString(DataType type) {
-        return type.getTypeRoot() == DataTypeRoot.CHAR || (type.getTypeRoot() == DataTypeRoot.VARCHAR
-                && org.apache.paimon.types.DataTypeChecks.getLength(type) < Integer.MAX_VALUE);
+    static boolean isStringType(DataType type) {
+        return type.getTypeRoot() == DataTypeRoot.CHAR || type.getTypeRoot() == DataTypeRoot.VARCHAR;
     }
 
     /**
