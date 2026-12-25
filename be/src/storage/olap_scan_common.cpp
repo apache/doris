@@ -24,16 +24,16 @@
 
 namespace doris {
 template <>
-const typename ColumnValueRange<TYPE_FLOAT>::CppType ColumnValueRange<TYPE_FLOAT>::TYPE_MIN =
+const typename ColumnValueRange<TYPE_FLOAT>::RangeValue ColumnValueRange<TYPE_FLOAT>::TYPE_MIN =
         -std::numeric_limits<float>::infinity();
 template <>
-const typename ColumnValueRange<TYPE_FLOAT>::CppType ColumnValueRange<TYPE_FLOAT>::TYPE_MAX =
+const typename ColumnValueRange<TYPE_FLOAT>::RangeValue ColumnValueRange<TYPE_FLOAT>::TYPE_MAX =
         std::numeric_limits<float>::quiet_NaN();
 template <>
-const typename ColumnValueRange<TYPE_DOUBLE>::CppType ColumnValueRange<TYPE_DOUBLE>::TYPE_MIN =
+const typename ColumnValueRange<TYPE_DOUBLE>::RangeValue ColumnValueRange<TYPE_DOUBLE>::TYPE_MIN =
         -std::numeric_limits<double>::infinity();
 template <>
-const typename ColumnValueRange<TYPE_DOUBLE>::CppType ColumnValueRange<TYPE_DOUBLE>::TYPE_MAX =
+const typename ColumnValueRange<TYPE_DOUBLE>::RangeValue ColumnValueRange<TYPE_DOUBLE>::TYPE_MAX =
         std::numeric_limits<double>::quiet_NaN();
 
 /// Convert the internal scan key pairs (_begin_scan_keys / _end_scan_keys)
@@ -59,7 +59,7 @@ Status OlapScanKeys::get_key_range(std::vector<std::unique_ptr<OlapScanRange>>* 
         range->begin_scan_range = _begin_scan_keys[i];
         range->end_scan_range = _end_scan_keys[i];
         range->has_lower_bound = true;
-        range->has_upper_bound = true;
+        range->has_upper_bound = _end_scan_keys[i].size() > 0;
         range->begin_include = _begin_include;
         range->end_include = _end_include;
         key_range->emplace_back(std::move(range));
