@@ -48,7 +48,7 @@ suite("test_alter_use_path_style", "nonConcurrent") {
         );
     """
 
-    expectExceptionLike({
+    test {
         sql """
             ALTER STORAGE VAULT ${s3VaultName}
             PROPERTIES (
@@ -56,27 +56,30 @@ suite("test_alter_use_path_style", "nonConcurrent") {
             "use_path_style" = ""
             );
         """
-    }, "use_path_style cannot be empty")
+        exception "use_path_style cannot be empty"
+    }
 
-    expectExceptionLike({
+    test {
         sql """
-            ALTER STORAGE VAULT ${suiteName}
+            ALTER STORAGE VAULT ${s3VaultName}
             PROPERTIES (
             "type"="S3",
             "use_path_style" = "abc"
             );
         """
-    }, "Invalid use_path_style value")
+        exception "Invalid use_path_style value"
+    }
 
-    expectExceptionLike({
+    test {
         sql """
-            ALTER STORAGE VAULT ${suiteName}
+            ALTER STORAGE VAULT ${s3VaultName}
             PROPERTIES (
             "type"="S3",
             "use_path_style" = "@#¥%*&-+=null."
             );
         """
-    }, "Invalid use_path_style value")
+        exception "Invalid use_path_style value"
+    }
 
     sql """
         CREATE TABLE IF NOT EXISTS ${s3VaultName}
@@ -121,7 +124,21 @@ suite("test_alter_use_path_style", "nonConcurrent") {
     assertTrue(found)
 
     if (StorageConfig.requiresVirtualHostedStyle(getS3Provider())) {
-        expectExceptionLike({ sql """insert into ${s3VaultName} values("2", "2");""" }, "failed to put object")
+        // ALTER refreshes the BE asynchronously. Allow one default 60s refresh cycle plus slack.
+        int key = 2
+        awaitUntil(90, 1) {
+            boolean rejected = false
+            test {
+                sql """INSERT INTO ${s3VaultName} VALUES (${key++}, 2)"""
+                check { rows, error, startTime, endTime ->
+                    if (error != null && !error.message?.contains("failed to put object")) {
+                        throw error
+                    }
+                    rejected = error != null
+                }
+            }
+            return rejected
+        }
     } else {
         sql """ insert into ${s3VaultName} values(2, 2); """
         sql """ sync;"""
