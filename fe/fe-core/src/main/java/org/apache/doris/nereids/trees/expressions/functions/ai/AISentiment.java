@@ -22,8 +22,8 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctionParams;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.StringType;
-import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -34,12 +34,12 @@ import java.util.List;
  * AI function 'AI_Sentiment'
  */
 public class AISentiment extends AIFunction {
-    public static final List<FunctionSignature> SIGNATURES = appendOptionSignatures(ImmutableList.of(
+    public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(StringType.INSTANCE)
                     .args(StringType.INSTANCE, StringType.INSTANCE),
             FunctionSignature.ret(StringType.INSTANCE)
-                    .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT)
-    ));
+                    .args(StringType.INSTANCE, StringType.INSTANCE, JsonType.INSTANCE)
+    );
 
     /**
      * constructor with 1 argument.
@@ -52,7 +52,7 @@ public class AISentiment extends AIFunction {
      * constructor with 2 argument.
      */
     public AISentiment(Expression arg0, Expression arg1) {
-        super("ai_sentiment", prependDefaultResourceForJsonOption(SIGNATURES, arg0, arg1));
+        super("ai_sentiment", arg0, arg1);
     }
 
     public AISentiment(Expression resource, Expression text, Expression option) {

@@ -26,8 +26,8 @@ import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSi
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.StringType;
-import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.base.Preconditions;
@@ -41,19 +41,19 @@ import java.util.List;
 public class AIAgg extends NullableAggregateFunction
         implements ExplicitlyCastableSignature, NotSupportAggState, NullIgnoringAggregateFunction {
 
-    public static final List<FunctionSignature> SIGNATURES = AIFunction.appendOptionSignatures(ImmutableList.of(
+    public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(StringType.INSTANCE)
                 .args(StringType.INSTANCE, StringType.INSTANCE, StringType.INSTANCE),
             FunctionSignature.ret(StringType.INSTANCE)
-                .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT)
-    ));
+                .args(StringType.INSTANCE, StringType.INSTANCE, StringType.INSTANCE, JsonType.INSTANCE)
+    );
 
     public AIAgg(Expression arg0, Expression arg1) {
         super("ai_agg", false, false, new StringLiteral(AIFunction.getResourceName()), arg0, arg1);
     }
 
     public AIAgg(Expression arg0, Expression arg1, Expression arg2) {
-        super("ai_agg", false, false, AIFunction.prependDefaultResourceForJsonOption(SIGNATURES, arg0, arg1, arg2));
+        super("ai_agg", false, false, arg0, arg1, arg2);
     }
 
     public AIAgg(Expression resource, Expression text, Expression task, Expression option) {

@@ -29,7 +29,6 @@ import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.StringType;
-import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -40,20 +39,20 @@ import java.util.List;
  * AI function 'Embed'
  */
 public class Embed extends AIFunction {
-    public static final List<FunctionSignature> SIGNATURES = appendOptionSignatures(ImmutableList.of(
+    public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
                     .args(StringType.INSTANCE, StringType.INSTANCE),
             FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
-                    .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT),
-            FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
                     .args(StringType.INSTANCE, JsonType.INSTANCE),
-            FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
-                    .args(VarcharType.SYSTEM_DEFAULT, JsonType.INSTANCE),
             FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
                     .args(StringType.INSTANCE, ArrayType.of(JsonType.INSTANCE)),
             FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
-                    .args(VarcharType.SYSTEM_DEFAULT, ArrayType.of(JsonType.INSTANCE))
-    ));
+                    .args(StringType.INSTANCE, StringType.INSTANCE, JsonType.INSTANCE),
+            FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
+                    .args(StringType.INSTANCE, JsonType.INSTANCE, JsonType.INSTANCE),
+            FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
+                    .args(StringType.INSTANCE, ArrayType.of(JsonType.INSTANCE), JsonType.INSTANCE)
+    );
 
     /**
      * constructor with 1 argument.
@@ -66,7 +65,7 @@ public class Embed extends AIFunction {
      * constructor with 2 argument.
      */
     public Embed(Expression arg0, Expression arg1) {
-        super("embed", prependDefaultResourceForJsonOption(SIGNATURES, arg0, arg1));
+        super("embed", arg0, arg1);
     }
 
     public Embed(Expression resource, Expression input, Expression option) {

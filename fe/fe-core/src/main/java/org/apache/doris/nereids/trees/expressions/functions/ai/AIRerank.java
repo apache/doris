@@ -31,7 +31,6 @@ import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
-import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -48,23 +47,24 @@ public class AIRerank extends AIFunction {
 
     static {
         ImmutableList.Builder<FunctionSignature> signatures = ImmutableList.builder();
-        List<DataType> types = ImmutableList.of(StringType.INSTANCE, VarcharType.SYSTEM_DEFAULT, JsonType.INSTANCE);
+        List<DataType> types = ImmutableList.of(StringType.INSTANCE, JsonType.INSTANCE);
         for (DataType query : types) {
             for (DataType item : types) {
                 ArrayType documents = ArrayType.of(item);
                 signatures.add(FunctionSignature.ret(RESULT).args(StringType.INSTANCE, query, documents));
+                signatures.add(FunctionSignature.ret(RESULT)
+                        .args(StringType.INSTANCE, query, documents, JsonType.INSTANCE));
             }
         }
-        SIGNATURES = appendOptionSignatures(signatures.build());
+        SIGNATURES = signatures.build();
     }
 
     public AIRerank(Expression query, Expression documents) {
         super("ai_rerank", new StringLiteral(getResourceName()), query, documents);
     }
 
-    /** The documents array distinguishes the two three-argument forms. */
     public AIRerank(Expression arg0, Expression arg1, Expression arg2) {
-        super("ai_rerank", resolveArrayArguments(arg0, arg1, arg2));
+        super("ai_rerank", arg0, arg1, arg2);
     }
 
     public AIRerank(Expression resource, Expression query, Expression documents, Expression option) {

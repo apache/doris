@@ -500,11 +500,13 @@ public class AIResourceTest {
             StringLiteral json = new StringLiteral("{}");
             Concat folded = new Concat(new StringLiteral("{"), new StringLiteral("}"));
             List<BoundFunction> functions = ImmutableList.of(
-                    new AIGenerate(text, option), new AIFilter(text, option), new AIFixGrammar(text, option),
-                    new AISentiment(text, option), new AISummarize(text, option), new AIClassify(text, labels, option),
-                    new AIExtract(text, labels, option), new AIMask(text, labels, option),
-                    new AISimilarity(text, text, option), new AITranslate(text, text, option),
-                    new AIRerank(text, labels, option), new Embed(name, text, option), new AIAgg(text, text, option));
+                    new AIGenerate(name, text, option), new AIFilter(name, text, option),
+                    new AIFixGrammar(name, text, option), new AISentiment(name, text, option),
+                    new AISummarize(name, text, option), new AIClassify(name, text, labels, option),
+                    new AIExtract(name, text, labels, option), new AIMask(name, text, labels, option),
+                    new AISimilarity(name, text, text, option), new AITranslate(name, text, text, option),
+                    new AIRerank(name, text, labels, option), new Embed(name, text, option),
+                    new AIAgg(name, text, text, option));
             List<BoundFunction> plain = ImmutableList.of(
                     new AIGenerate(name, text), new AIFilter(name, text), new AIFixGrammar(name, text),
                     new AISentiment(name, text), new AISummarize(name, text), new AIClassify(name, text, labels),
@@ -551,11 +553,13 @@ public class AIResourceTest {
             }
             Assertions.assertTrue(new AIMask(name, text, labels).getSignature().argumentsTypes.get(2).isArrayType());
             Assertions.assertFalse(new AIGenerate(name, json).hasOption());
+            Assertions.assertFalse(new AIGenerate(text, option).hasOption());
             Assertions.assertFalse(new AITranslate(name, text, json).hasOption());
             Assertions.assertEquals(3, new AIAgg(name, text, json).arity());
-            Assertions.assertTrue(new AIClassify(text, NullLiteral.INSTANCE, json).hasOption());
-            Assertions.assertTrue(new AIExtract(text, labels, json).hasOption());
-            Assertions.assertTrue(new AIMask(text, labels, json).hasOption());
+            Assertions.assertEquals(3, new AIAgg(text, text, option).arity());
+            Assertions.assertFalse(new AIClassify(text, NullLiteral.INSTANCE, json).hasOption());
+            Assertions.assertFalse(new AIExtract(text, labels, json).hasOption());
+            Assertions.assertFalse(new AIMask(text, labels, json).hasOption());
             Embed file = new Embed(name, option);
             Assertions.assertFalse(file.hasOption());
             Assertions.assertEquals(JsonType.INSTANCE, file.getSignature().argumentsTypes.get(1));
@@ -577,16 +581,17 @@ public class AIResourceTest {
             JsonLiteral option = new JsonLiteral("{}");
             Assertions.assertEquals(ImmutableList.of(name, query, docs), new AIRerank(query, docs).getArguments());
             Assertions.assertEquals(ImmutableList.of(name, query, docs, option),
-                    new AIRerank(query, docs, option).getArguments());
-            Assertions.assertEquals(4, new AIRerank(query, NullLiteral.INSTANCE, option).arity());
+                    new AIRerank(name, query, docs, option).getArguments());
+            Assertions.assertEquals(3, new AIRerank(query, NullLiteral.INSTANCE, option).arity());
+            Assertions.assertFalse(new AIRerank(query, docs, option).hasOption());
             StringLiteral topN = new StringLiteral("{\"top_n\":1}");
             Concat folded = new Concat(new StringLiteral("{"), new StringLiteral("}"));
             for (Expression value : ImmutableList.of(topN, new Cast(topN, JsonType.INSTANCE), folded)) {
-                AIRerank implicit = new AIRerank(query, NullLiteral.INSTANCE, value);
+                AIRerank explicit = new AIRerank(name, query, NullLiteral.INSTANCE, value);
                 Assertions.assertEquals(ImmutableList.of(name, query, NullLiteral.INSTANCE, value),
-                        implicit.getArguments());
-                implicit.checkLegalityBeforeTypeCoercion();
-                implicit.checkLegalityAfterRewrite();
+                        explicit.getArguments());
+                explicit.checkLegalityBeforeTypeCoercion();
+                explicit.checkLegalityAfterRewrite();
             }
             Assertions.assertEquals(ImmutableList.of(name, NullLiteral.INSTANCE, NullLiteral.INSTANCE),
                     new AIRerank(name, NullLiteral.INSTANCE, NullLiteral.INSTANCE).getArguments());
@@ -734,7 +739,7 @@ public class AIResourceTest {
             case "rerank":
                 return new AIRerank(resource, input, new ArrayLiteral(ImmutableList.of(input)));
             case "default_rerank":
-                return new AIRerank(input, new ArrayLiteral(ImmutableList.of(input)), new JsonLiteral("{}"));
+                return new AIRerank(input, new ArrayLiteral(ImmutableList.of(input)));
             case "aggregate":
                 return new AIAgg(resource, input, task);
             case "embed":

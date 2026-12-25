@@ -19,7 +19,6 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.AIResource;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -32,17 +31,11 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctio
 import org.apache.doris.nereids.trees.expressions.literal.JsonLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
-import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Strings;
-import com.google.common.collect.ImmutableList;
-
-import java.util.List;
 
 /**
  * Base class for AI related functions.
@@ -65,46 +58,13 @@ public abstract class AIFunction extends ScalarFunction
 
     public abstract int getCoreArgsNum();
 
-    /** Constructors insert the default resource before this check, so argument zero is always the resource. */
+    /** Option is only accepted when resource_name is explicitly specified, so argument zero is always the resource. */
     public boolean hasOption() {
         return arity() == getCoreArgsNum() + 2;
     }
 
     public Expression getOptionArgument() {
         return getArgument(arity() - 1);
-    }
-
-    /** Add a trailing JSON option to each base signature and retain both forms. */
-    public static List<FunctionSignature> appendOptionSignatures(List<FunctionSignature> baseSignatures) {
-        ImmutableList.Builder<FunctionSignature> signatures = ImmutableList.builder();
-        signatures.addAll(baseSignatures);
-        for (FunctionSignature base : baseSignatures) {
-            signatures.add(base.withArgumentTypes(false, ImmutableList.<DataType>builder()
-                    .addAll(base.argumentsTypes).add(JsonType.INSTANCE).build()));
-        }
-        return signatures.build();
-    }
-
-    /** Prefer a declared JSON input such as embed(resource, file) over an implicit resource. */
-    public static Expression[] prependDefaultResourceForJsonOption(
-            List<FunctionSignature> signatures, Expression... args) {
-        int last = args.length - 1;
-        if (!args[last].getDataType().isJsonType() || signatures.stream()
-                .anyMatch(s -> s.arity == args.length && s.getArgType(last).isJsonType())) {
-            return args;
-        }
-        Expression[] result = new Expression[args.length + 1];
-        result[0] = new StringLiteral(getResourceName());
-        System.arraycopy(args, 0, result, 1, args.length);
-        return result;
-    }
-
-    protected static Expression[] resolveArrayArguments(Expression arg0, Expression arg1, Expression arg2) {
-        DataType second = arg1.getDataType();
-        DataType last = arg2.getDataType();
-        return second.isArrayType() || (second.isNullType() && (last.isJsonType() || last.isStringLikeType()))
-                ? new Expression[] {new StringLiteral(getResourceName()), arg0, arg1, arg2}
-                : new Expression[] {arg0, arg1, arg2};
     }
 
     @Override

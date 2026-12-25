@@ -112,7 +112,7 @@ suite("test_ai_rerank", "p0") {
         sql "SET default_ai_resource = 'test_ai_rerank_resource'"
         qt_ai_rerank_1 """SELECT ai_rerank('q', ['a','b'])"""
         qt_ai_rerank_2 """SELECT ai_rerank('test_ai_rerank_resource', 'q', [NULL,'a',NULL,'b'])"""
-        qt_ai_rerank_3 """SELECT ai_rerank('q', ['a','b'], '{"top_n":2,"top_n":1}')"""
+        qt_ai_rerank_3 """SELECT ai_rerank('test_ai_rerank_resource', 'q', ['a','b'], '{"top_n":2,"top_n":1}')"""
         qt_ai_rerank_4 """SELECT ai_rerank(concat('test_ai_', 'rerank_vl'),
                 CAST('{"image":"https://example.com/query.jpg"}' AS JSON),
                 CAST(['{"text":"A train crossing a bridge"}', NULL,
@@ -121,7 +121,8 @@ suite("test_ai_rerank", "p0") {
                 CAST('{"top_n":2,"fps":1.0}' AS JSON))"""
         qt_ai_rerank_5 """SELECT ai_rerank('q', []), ai_rerank('q', [NULL,NULL]),
                 ai_rerank(NULL, 'q', ['a']), ai_rerank(NULL, ['a']), ai_rerank('q', NULL),
-                ai_rerank('q', ['a'], NULL), ai_rerank('q', NULL, CAST('{}' AS JSON))"""
+                ai_rerank('test_ai_rerank_resource', 'q', ['a'], NULL),
+                ai_rerank('test_ai_rerank_resource', 'q', NULL, CAST('{}' AS JSON))"""
 
         sql "DROP TABLE IF EXISTS test_ai_rerank_rows"
         sql """CREATE TABLE test_ai_rerank_rows (
@@ -130,12 +131,12 @@ suite("test_ai_rerank", "p0") {
         sql """INSERT INTO test_ai_rerank_rows VALUES
                 (1, 'q', ['a', NULL, 'b'], '{}'), (2, NULL, ['a'], '{}'), (3, 'q', NULL, '{}'),
                 (4, 'q', [], '{}'), (5, 'q', [NULL], '{}'), (6, 'q', [NULL, 'a', 'b'], '{}')"""
-        qt_ai_rerank_6 """SELECT id, ai_rerank(q, docs, CAST('{"top_n":1}' AS JSON))
+        qt_ai_rerank_6 """SELECT id, ai_rerank('test_ai_rerank_resource', q, docs, CAST('{"top_n":1}' AS JSON))
                            FROM test_ai_rerank_rows ORDER BY id"""
         qt_ai_rerank_7 """SELECT id, ai_rerank(q, ['a','b']) FROM test_ai_rerank_rows
                            WHERE id IN (1, 2) ORDER BY id"""
         test {
-            sql """SELECT ai_rerank('q', ['a'], opt) FROM test_ai_rerank_rows"""
+            sql """SELECT ai_rerank('test_ai_rerank_resource', 'q', ['a'], opt) FROM test_ai_rerank_rows"""
             exception "option must be constant"
         }
         test {
@@ -143,11 +144,11 @@ suite("test_ai_rerank", "p0") {
             exception "must accept literal for the resource name"
         }
         test {
-            sql """SELECT ai_rerank('q', ['a'], '[]')"""
+            sql """SELECT ai_rerank('test_ai_rerank_resource', 'q', ['a'], '[]')"""
             exception "option must be a JSON object"
         }
         test {
-            sql """SELECT ai_rerank('q', ['a'], '{"query":"custom"}')"""
+            sql """SELECT ai_rerank('test_ai_rerank_resource', 'q', ['a'], '{"query":"custom"}')"""
             exception "AI option conflicts with request field 'query'"
         }
         assertEquals(7, calls.get())
@@ -162,8 +163,8 @@ suite("test_ai_rerank", "p0") {
         qt_ai_rerank_9 """SELECT id, IF(id < 0, ai_rerank('test_ai_rerank_resource', q, ['a', 'b']), NULL)
                            FROM test_ai_rerank_rows ORDER BY id"""
         assertEquals(beforeBranch, calls.get())
-        qt_ai_rerank_10 """SELECT ai_rerank('q', NULL, '{"top_n":1}'),
-                                  ai_rerank('q', NULL, concat('{', '}')),
+        qt_ai_rerank_10 """SELECT ai_rerank('test_ai_rerank_resource', 'q', NULL, '{"top_n":1}'),
+                                  ai_rerank('test_ai_rerank_resource', 'q', NULL, concat('{', '}')),
                                   ai_rerank('test_ai_rerank_resource', NULL, NULL)"""
         assertEquals(beforeBranch, calls.get())
         qt_ai_rerank_11 """SELECT ai_rerank('test_ai_rerank_resource', 'q', ['a','b'], concat('{', '}'))"""

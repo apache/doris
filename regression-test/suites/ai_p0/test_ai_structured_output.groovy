@@ -89,22 +89,22 @@ suite("test_ai_structured_output", "p0") {
         def resource = "test_ai_structured_output_resource"
         def option = '{"temperature":0.1,"temperature":0.9,"seed":1,"stream":true,"response_format":{"type":"text"}}'
         qt_generate_option """SELECT ai_generate('${resource}', 'hello', '${option}'),
-                ai_generate('hello', CAST('${option}' AS JSON)),
+                ai_generate('${resource}', 'hello', CAST('${option}' AS JSON)),
                 ai_generate('${resource}', 'hello', concat('{', '}'))"""
         sql "SET debug_skip_fold_constant = true"
-        qt_generate_be_cast """SELECT ai_generate('hello', CAST('${option}' AS JSON))"""
+        qt_generate_be_cast """SELECT ai_generate('${resource}', 'hello', CAST('${option}' AS JSON))"""
         test {
             sql """SELECT ai_translate('${resource}', 'text', 'en', CAST('[]' AS JSON))"""
             exception "option must be a JSON object"
         }
         sql "SET debug_skip_fold_constant = ${original[1]}"
-        qt_classify_option """SELECT ai_classify('text', ['1', '2'], '${option}'),
+        qt_classify_option """SELECT ai_classify('${resource}', 'text', ['1', '2'], '${option}'),
                 ai_classify('${resource}', 'text', ['1', '2'], CAST('${option}' AS JSON))"""
-        qt_string_options """SELECT ai_translate('text', 'en', CAST('${option}' AS JSON)),
+        qt_string_options """SELECT ai_translate('${resource}', 'text', 'en', CAST('${option}' AS JSON)),
                 ai_filter('${resource}', 'text', '${option}'),
                 ai_similarity('${resource}', 'a', 'b', '${option}')"""
         qt_null_options """SELECT ai_generate('${resource}', 'text', NULL),
-                ai_classify('text', ['a'], NULL), embed('${resource}', 'text', NULL)"""
+                ai_classify('${resource}', 'text', ['a'], NULL), embed('${resource}', 'text', NULL)"""
         qt_null_agg_option """SELECT ai_agg('${resource}', 'text', 'summary', NULL)"""
         test {
             sql """SELECT ai_generate('${resource}', 'text', '{"model":"custom"}')"""

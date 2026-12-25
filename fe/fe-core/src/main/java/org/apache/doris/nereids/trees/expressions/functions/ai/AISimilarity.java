@@ -23,8 +23,8 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctio
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.FloatType;
+import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.StringType;
-import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -36,12 +36,12 @@ import java.util.List;
  */
 public class AISimilarity extends AIFunction {
 
-    public static final List<FunctionSignature> SIGNATURES = appendOptionSignatures(ImmutableList.of(
+    public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(FloatType.INSTANCE)
                     .args(StringType.INSTANCE, StringType.INSTANCE, StringType.INSTANCE),
             FunctionSignature.ret(FloatType.INSTANCE)
-                    .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT)
-    ));
+                    .args(StringType.INSTANCE, StringType.INSTANCE, StringType.INSTANCE, JsonType.INSTANCE)
+    );
 
     /**
      * constructor with 2 argument.
@@ -54,7 +54,7 @@ public class AISimilarity extends AIFunction {
      * constructor with 3 argument.
      */
     public AISimilarity(Expression arg0, Expression arg1, Expression arg2) {
-        super("ai_similarity", prependDefaultResourceForJsonOption(SIGNATURES, arg0, arg1, arg2));
+        super("ai_similarity", arg0, arg1, arg2);
     }
 
     public AISimilarity(Expression resource, Expression left, Expression right, Expression option) {
