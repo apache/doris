@@ -1107,7 +1107,7 @@ maybe_restore_baseline_to_volumes() {
     # Refresh always creates new volumes. Fast must never overwrite a partial
     # user stack, even if its NameNode VERSION file is absent.
     if [[ "$HIVE_MODE" == fast ]]; then
-        if docker_cli run --rm --network none "${mounts[@]}" alpine sh -ec '
+        if docker_run_ephemeral --network none "${mounts[@]}" alpine sh -ec '
             if [ -s /restore/namenode/current/VERSION ] && [ -s /restore/datanode/current/VERSION ] &&
                [ -s /restore/pgdata/PG_VERSION ]; then exit 0; fi
             for dir in /restore/*; do
@@ -1129,7 +1129,7 @@ maybe_restore_baseline_to_volumes() {
     fi
 
     start=$(date +%s)
-    if ! docker_cli run --rm --network none -v "${extracted_dir}:/baseline:ro" "${mounts[@]}" \
+    if ! docker_run_ephemeral --network none -v "${extracted_dir}:/baseline:ro" "${mounts[@]}" \
         alpine sh -ec 'set -o pipefail; cd /baseline; tar cf - namenode datanode pgdata state | tar xf - -C /restore'; then
         echo "[baseline] restore failed, discarding partially restored volumes" >&2
         reset_hive_volumes "$prefix" || return 1

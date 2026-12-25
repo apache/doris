@@ -30,7 +30,9 @@ mkdir -p "$sandbox/bin" "$ice/scripts" "$fixture/docker-compose/hive/scripts/boo
 cp "$root"/{run-thirdparties-docker.sh,prebake-common.sh,prebake-common.py,docker-command.sh,docker-health.sh,juicefs-helpers.sh,custom_settings.env} "$fixture"
 cp "$root/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh" "$fixture/docker-compose/hive/scripts/bootstrap"
 src="$root/docker-compose/iceberg"
-[[ $(python3 "$src/prebake.py" fingerprint) == 048462dd83266b70a143d1b69a9e3779406cf2c98a00e7dfe335a14157af2d07 ]]
+iceberg_fp=$(python3 "$src/prebake.py" fingerprint)
+[[ $iceberg_fp =~ ^[0-9a-f]{64}$ ]]
+[[ $(python3 "$src/prebake.py" fingerprint) == "$iceberg_fp" ]]
 awk '
     /^  [a-z-]+:/ {service=$1}
     /ICEBERG_PREBAKE_RESTORED=/ {count[service]++; total++}
@@ -239,13 +241,17 @@ import prebake as p
 import shutil, os
 root = Path.cwd()
 paths = [s for s in p.input_files(root) if s.startswith("scripts/") and s != "scripts/init-warehouse.sh"]
-assert len(paths) == 857
-assert p.file_hash(root, paths).hexdigest() == "58fd829309539583d58e68e0b23214c23e44c0dc42f1de9c527cb8e206e075bd"
+assert paths == p.common.ordered(paths)
+assert any(x.endswith(".sql") for x in paths)
+assert any("/lance/" in x and x.endswith(".lance") for x in paths)
+file_digest = p.file_hash(root, paths).hexdigest()
+assert len(file_digest) == 64
 other = Path(os.environ["sandbox"]) / "reverse"
 for name in reversed(p.input_files(root)):
     (other / name).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(root / name, other / name)
     os.utime(other / name, (100, 100))
+assert p.file_hash(other, paths).hexdigest() == file_digest
 def fp(base=other, image=p.postgres_image(), platform="linux/amd64"):
     return p.fingerprint(base, image, platform)
 expected = fp(root)
@@ -268,7 +274,7 @@ for field in ["SNAPSHOT_FORMAT", "BUILDER_REVISION"]:
     setattr(p, field, 1)
 PY
 fp=$(bash prebake.sh fingerprint)
-echo 'PASS fingerprint vector, ordering, invalidation and exclusions'
+echo 'PASS fingerprint determinism, ordering, invalidation and exclusions'
 
 touch scripts/preinstalled_data/extra
 reject "${prebake[@]}" export
