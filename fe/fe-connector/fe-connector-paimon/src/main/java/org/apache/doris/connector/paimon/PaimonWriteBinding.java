@@ -337,41 +337,45 @@ final class PaimonWriteBinding {
         CoreOptions.ChangelogProducer producer = core.changelogProducer();
         String logOverride = core.changelogFileFormat();
 
-        // Java resolves a log override before the level setting, then the table default.
-        // Translate only the option supplying the codec, preserving the inheritance chain.
+        // The generic spelling also determines every file name. A codec needed by one
+        // ORC level must not strip the compression suffix from another level's Parquet files.
+        if (!core.fileSuffixIncludeCompression()) {
+            options.computeIfPresent("file.compression", (key, codec) -> javaCodec(options, format, codec));
+        }
         Set<Integer> levels = new HashSet<>(formats.keySet());
         levels.addAll(codecs.keySet());
         levels.add(0);
-        // An inactive ORC level must not rewrite the suffix of a Parquet write. For
-        // compaction, one representative covers all levels without overrides.
-        int levelCount = core.writeOnly() ? 1 : core.numLevels();
-        levels.removeIf(level -> level < 0 || level >= levelCount);
-        if (levels.size() < levelCount) {
-            levels.add(-1);
-        }
+        int maxLevel = core.writeOnly() ? 0 : core.numLevels() - 1;
+        levels.add(maxLevel);
         Map<String, String> translated = new HashMap<>();
         codecs.forEach((level, codec) -> translated.put(level.toString(), codec));
         boolean changed = false;
         for (int level : levels) {
+            if (level < 0 || level > maxLevel) {
+                continue;
+            }
             String dataFormat = formats.getOrDefault(level, format);
-            String logFormat = logOverride == null ? dataFormat : logOverride;
-            boolean writesLog = producer == CoreOptions.ChangelogProducer.INPUT ? level == 0
-                    : producer != CoreOptions.ChangelogProducer.NONE;
             String codec = codecs.getOrDefault(level, options.get("file.compression"));
             String value = javaCodec(options, dataFormat, codec);
+            // INPUT logs accompany level-zero data. Other producers only emit logs
+            // during compaction and cannot affect a write-only table.
+            boolean writesLog = (producer == CoreOptions.ChangelogProducer.INPUT && level == 0)
+                    || (producer == CoreOptions.ChangelogProducer.LOOKUP && level > 0)
+                    || (producer == CoreOptions.ChangelogProducer.FULL_COMPACTION && !core.writeOnly()
+                            && level == maxLevel);
             if (writesLog) {
+                String logFormat = logOverride == null ? dataFormat : logOverride;
                 if (options.containsKey("changelog-file.compression")) {
                     options.computeIfPresent("changelog-file.compression",
                             (key, current) -> javaCodec(options, logFormat, current));
                 } else {
+                    // An explicit changelog codec would take precedence over every level.
                     value = javaCodec(options, logFormat, value);
                 }
             }
-            if (codecs.containsKey(level)) {
-                changed |= !codec.equals(value);
+            if (!Objects.equals(codec, value)) {
                 translated.put(Integer.toString(level), value);
-            } else if (value != null) {
-                options.put("file.compression", value);
+                changed = true;
             }
         }
         // Use the SDK to serialize both dotted and map-style level settings without stale aliases.
