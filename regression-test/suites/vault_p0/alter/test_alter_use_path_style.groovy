@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.StorageConfig
+
 suite("test_alter_use_path_style", "nonConcurrent") {
     def suiteName = name;
     if (!isCloudMode()) {
@@ -118,8 +120,7 @@ suite("test_alter_use_path_style", "nonConcurrent") {
     }
     assertTrue(found)
 
-    if ("OSS".equalsIgnoreCase(getS3Provider().trim())) {
-        // OSS public cloud not allow url path style
+    if (StorageConfig.requiresVirtualHostedStyle(getS3Provider())) {
         expectExceptionLike({ sql """insert into ${s3VaultName} values("2", "2");""" }, "failed to put object")
     } else {
         sql """ insert into ${s3VaultName} values(2, 2); """
