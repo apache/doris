@@ -140,8 +140,10 @@ public class AuditLogHelperTest {
     @ParameterizedTest
     @ValueSource(strings = {
             "CREATE ENCRYPTKEY audit_key AS '<credential>'",
-            "CREATE STAGE audit_stage PROPERTIES ('ak'='<credential>', 'sk'='<credential>')",
-            "CREATE STAGE audit_stage PROPERTIES (BINARY ' ak '=BINARY '<credential>', BINARY 'SK'='<credential>')",
+            "CREATE CATALOG audit_catalog PROPERTIES ('s3.access_key'='<credential>',"
+                    + " 's3.secret_key'='<credential>')",
+            "CREATE CATALOG audit_catalog PROPERTIES (BINARY ' s3.access_key '=BINARY '<credential>',"
+                    + " BINARY 'S3.SECRET_KEY'='<credential>')",
             "ADMIN SET ENCRYPTION ROOT KEY PROPERTIES ('ak'='<credential>', 'sk'='<credential>')",
             "ADMIN SET ENCRYPTION ROOT KEY PROPERTIES (BINARY 'sk'=BINARY '<credential>')",
             "ADMIN ROTATE TDE ROOT KEY PROPERTIES ('doris_tde_key_password'='<credential>')",
@@ -231,7 +233,7 @@ public class AuditLogHelperTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
-            "CREATE STAGE audit_stage PROPERTIES ('sk'='<credential>')",
+            "CREATE CATALOG audit_catalog PROPERTIES ('s3.secret_key'='<credential>')",
             "CREATE CATALOG audit_catalog PROPERTIES ('jdbc_url'=?)",
             "CREATE CATALOG audit_catalog PROPERTIES (?='public-value')"
     })
