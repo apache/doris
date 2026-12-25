@@ -62,6 +62,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -72,6 +73,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Stream;
 
 /**
  * The table {@link PaimonScanPlanProvider#getScanNodeProperties} serializes to the BE must carry no
@@ -168,6 +170,72 @@ public class PaimonBackendBoundTableTest {
             // Exercise physical writer creation, where Java resolves the compression enum.
             FileStoreTable writerTable = FileStoreTableFactory.create(LocalFileIO.create(),
                     new org.apache.paimon.fs.Path(warehouse.resolve("files-" + codec).toUri()), javaSchema);
+            try (BatchTableWrite write = writerTable.newBatchWriteBuilder().newWrite()) {
+                write.write(GenericRow.of(1));
+                Assertions.assertFalse(write.prepareCommit().isEmpty());
+            }
+        }
+    }
+
+    @Test
+    public void javaWriterPreservesCompressionSuffixWithExplicitOrcCodec(@TempDir Path warehouse) throws Exception {
+        for (String format : List.of("orc", "parquet")) {
+            Map<String, String> options = new HashMap<>(Map.of("bucket", "-1", "file.format", format,
+                    "file.compression", "uncompressed", "file.suffix.include.compression", "true"));
+            if (format.equals("orc")) {
+                options.put("orc.compress", "zlib");
+            }
+            FileStoreTable table = newTable(warehouse.resolve(format), CatalogEnvironment.empty(), options, C1);
+            PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
+                    writeHandle(false, Map.of(), Collections.emptySet()), false);
+            TableSchema schema = JsonSerdeUtil.fromJson(
+                    binding.getTableDescriptor(Map.of(), false).getSchemaJson(), TableSchema.class);
+            Assertions.assertEquals("uncompressed", schema.options().get("file.compression"));
+            FileStoreTable writerTable = FileStoreTableFactory.create(table.fileIO(), table.location(), schema);
+            try (BatchTableWrite write = writerTable.newBatchWriteBuilder().newWrite()) {
+                write.write(GenericRow.of(1));
+                Assertions.assertFalse(write.prepareCommit().isEmpty());
+                // File naming uses the generic option even when orc.compress selects the codec.
+                try (Stream<Path> files = Files.walk(warehouse.resolve(format))) {
+                    Assertions.assertTrue(files.anyMatch(path -> path.toString().endsWith(".uncompressed." + format)));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void javaWriterPreservesLevelAndChangelogInheritance(@TempDir Path warehouse) throws Exception {
+        for (Map<String, String> override : List.of(
+                Map.of("file.compression.per.level.0", "zstd", "changelog-file.format", "orc"),
+                Map.of("file.format.per.level.0", "orc"),
+                Map.of("file.format.per.level", "0:orc", "file.compression.per.level", "0:uncompressed"),
+                Map.of("file.compression.per.level.0", "gz"),
+                Map.of("file.format.per.level.1", "orc", "file.suffix.include.compression", "true"))) {
+            Map<String, String> options = new HashMap<>(override);
+            options.putAll(Map.of("bucket", "1", "write-only", "true", "changelog-producer", "input",
+                    "file.format", "parquet", "file.compression", "uncompressed"));
+            FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                    new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
+                            List.of(new DataField(0, "c1", DataTypes.INT().notNull())),
+                            0, List.of(), List.of("c1"), options, null));
+            PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
+                    writeHandle(false, Map.of(), Collections.emptySet()), false);
+            TableSchema schema = JsonSerdeUtil.fromJson(
+                    binding.getTableDescriptor(Map.of(), false).getSchemaJson(), TableSchema.class);
+            // Adding a log codec would override the level codec before the Java writer resolves it.
+            Assertions.assertFalse(schema.options().containsKey("changelog-file.compression"), override.toString());
+            CoreOptions effective = CoreOptions.fromMap(schema.options());
+            String expected = "none";
+            if (override.containsKey("file.format.per.level.1")) {
+                expected = "uncompressed";
+            } else if (override.containsKey("file.compression.per.level.0")) {
+                expected = override.containsValue("gz") ? "gzip" : "zstd";
+            }
+            Assertions.assertEquals(expected, effective.fileCompressionPerLevel()
+                    .getOrDefault(0, effective.fileCompression()), override.toString());
+            Assertions.assertTrue(table.schema().options().entrySet().containsAll(options.entrySet()));
+            FileStoreTable writerTable = FileStoreTableFactory.create(LocalFileIO.create(),
+                    new org.apache.paimon.fs.Path(warehouse.toUri()), schema);
             try (BatchTableWrite write = writerTable.newBatchWriteBuilder().newWrite()) {
                 write.write(GenericRow.of(1));
                 Assertions.assertFalse(write.prepareCommit().isEmpty());
