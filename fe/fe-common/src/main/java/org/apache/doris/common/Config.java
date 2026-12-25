@@ -2053,15 +2053,13 @@ public class Config extends ConfigBase {
 
     /*---------------------- JOB CONFIG END------------------------*/
     /**
-     * The number of async tasks that can be queued. @See TaskDisruptor
-     * if consumer is slow, the queue will be full, and the producer will be blocked.
+     * Maximum number of queued transient tasks, excluding running tasks. A full queue rejects new submissions.
      */
     @ConfField
     public static int async_task_queen_size = 1024;
 
     /**
-     * The number of threads used to consume async tasks. @See TaskDisruptor
-     * if we have a lot of async tasks, we need more threads to consume them. Sure, it's depends on the cpu cores.
+     * Number of workers that execute transient tasks.
      */
     @ConfField
     public static int async_task_consumer_thread_num = 64;

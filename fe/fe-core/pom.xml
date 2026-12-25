@@ -558,8 +558,7 @@ under the License.
                 </exclusion>
             </exclusions>
         </dependency>
-        <!-- Used directly by org.apache.doris.scheduler.disruptor.*; until the hudi-common removal
-             it only arrived transitively. Version from the parent's dependencyManagement. -->
+        <!-- Log4j AsyncRoot requires Disruptor for BRIEF and ASYNC logging modes. -->
         <dependency>
             <groupId>com.lmax</groupId>
             <artifactId>disruptor</artifactId>

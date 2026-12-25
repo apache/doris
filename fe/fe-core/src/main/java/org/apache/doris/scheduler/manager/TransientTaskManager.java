@@ -17,37 +17,38 @@
 
 package org.apache.doris.scheduler.manager;
 
-import org.apache.doris.scheduler.disruptor.TaskDisruptor;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.scheduler.exception.JobException;
 import org.apache.doris.scheduler.executor.TransientTaskExecutor;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.Closeable;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
-public class TransientTaskManager {
+public class TransientTaskManager implements Closeable {
     private static final Logger LOG = LogManager.getLogger(TransientTaskManager.class);
-    /**
-     * key: taskId
-     * value: memory task executor of this task
-     * it's used to star task
-     */
+
     private final ConcurrentHashMap<Long, TransientTaskExecutor> taskExecutorMap = new ConcurrentHashMap<>(128);
-
-    /**
-     * Producer and Consumer model
-     * disruptor is used to handle task
-     * disruptor will start a thread pool to handle task
-     */
-    private TaskDisruptor disruptor;
-
-    public TransientTaskManager() {
-        disruptor = new TaskDisruptor();
-    }
+    private volatile ThreadPoolExecutor taskPool;
 
     public void start() {
-        disruptor.start();
+        start(Config.async_task_consumer_thread_num, Config.async_task_queen_size);
+    }
+
+    void start(int workerCount, int queueSize) {
+        ThreadPoolExecutor pool = ThreadPoolManager.newDaemonThreadPool(
+                workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(queueSize), new ThreadPoolExecutor.AbortPolicy(),
+                "export-task-consumer", true);
+        pool.prestartAllCoreThreads();
+        taskPool = pool;
     }
 
     public TransientTaskExecutor getMemoryTaskExecutor(Long taskId) {
@@ -56,19 +57,36 @@ public class TransientTaskManager {
 
     public Long addMemoryTask(TransientTaskExecutor executor) throws JobException {
         Long taskId = executor.getId();
-        // Registration must precede publication so the handler can resolve the task, but publication is
-        // fallible (ring buffer saturated or disruptor closed). TaskHandler only removes the task it actually
-        // runs, so a task whose event was never published must be unregistered here or it stays reachable for
-        // the FE lifetime.
+        // Env creates the manager on every FE, but starts workers only on the master.
+        ThreadPoolExecutor pool = taskPool;
+        if (pool == null) {
+            throw new JobException("Cannot submit transient task " + taskId + ": executor has not started");
+        }
+        // Register before submission. Queue only the ID so cancellation can release a pending task immediately.
         taskExecutorMap.put(taskId, executor);
         try {
-            disruptor.tryPublishTask(taskId);
-        } catch (JobException e) {
-            taskExecutorMap.remove(taskId);
-            throw e;
+            pool.execute(() -> executeTask(taskId));
+        } catch (RejectedExecutionException e) {
+            taskExecutorMap.remove(taskId, executor);
+            String reason = pool.isShutdown() ? "executor is shut down" : "queue is full";
+            throw new JobException("Cannot submit transient task " + taskId + ": " + reason, e);
         }
         LOG.info("add memory task, taskId: {}", taskId);
         return taskId;
+    }
+
+    private void executeTask(Long taskId) {
+        TransientTaskExecutor executor = taskExecutorMap.get(taskId);
+        if (executor == null) {
+            return;
+        }
+        try {
+            executor.execute();
+        } catch (JobException e) {
+            LOG.warn("Memory task execute failed, taskId: {}", taskId, e);
+        } finally {
+            removeMemoryTask(taskId);
+        }
     }
 
     public void cancelMemoryTask(Long taskId) throws JobException {
@@ -81,5 +99,13 @@ public class TransientTaskManager {
     public void removeMemoryTask(Long taskId) {
         taskExecutorMap.remove(taskId);
         LOG.info("remove memory task, taskId: {}", taskId);
+    }
+
+    @Override
+    public void close() {
+        ThreadPoolExecutor pool = taskPool;
+        if (pool != null) {
+            pool.shutdown();
+        }
     }
 }

@@ -25,10 +25,9 @@ import org.apache.doris.job.base.AbstractJob;
 import org.apache.doris.job.base.JobExecuteType;
 import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.common.TaskType;
-import org.apache.doris.job.disruptor.TaskDisruptor;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.executor.TimerJobSchedulerTask;
-import org.apache.doris.job.manager.TaskDisruptorGroupManager;
+import org.apache.doris.job.manager.TaskProcessorGroupManager;
 import org.apache.doris.job.task.AbstractTask;
 
 import io.netty.util.HashedWheelTimer;
@@ -36,7 +35,6 @@ import lombok.extern.log4j.Log4j2;
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.io.Closeable;
-import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -49,9 +47,7 @@ public class JobScheduler<T extends AbstractJob<?, C>, C> implements Closeable {
      */
     private HashedWheelTimer timerTaskScheduler;
 
-    private TaskDisruptor timerJobDisruptor;
-
-    private TaskDisruptorGroupManager taskDisruptorGroupManager;
+    private TaskProcessorGroupManager taskProcessorGroupManager;
 
     private long latestBatchSchedulerTimerTaskTimeMs = 0L;
 
@@ -81,9 +77,7 @@ public class JobScheduler<T extends AbstractJob<?, C>, C> implements Closeable {
         timerTaskScheduler = new HashedWheelTimer(new CustomThreadFactory("timer-task-scheduler"), 1,
                 TimeUnit.SECONDS, HASHED_WHEEL_TIMER_TICKS_PER_WHEEL);
         timerTaskScheduler.start();
-        taskDisruptorGroupManager = new TaskDisruptorGroupManager();
-        taskDisruptorGroupManager.init();
-        this.timerJobDisruptor = taskDisruptorGroupManager.getDispatchDisruptor();
+        taskProcessorGroupManager = new TaskProcessorGroupManager();
         long currentTimeMs = TimeUtils.convertToSecondTimestamp(System.currentTimeMillis());
         latestBatchSchedulerTimerTaskTimeMs = currentTimeMs;
         batchSchedulerTimerJob();
@@ -155,8 +149,11 @@ public class JobScheduler<T extends AbstractJob<?, C>, C> implements Closeable {
     }
 
     @Override
-    public void close() throws IOException {
-        //todo implement this later
+    public void close() {
+        if (timerTaskScheduler != null) {
+            timerTaskScheduler.stop();
+            taskProcessorGroupManager.shutdown();
+        }
     }
 
 
@@ -172,8 +169,8 @@ public class JobScheduler<T extends AbstractJob<?, C>, C> implements Closeable {
         log.info("job {} scheduler timer job, delay seconds size is {}", job.getJobName(), delaySeconds.size());
         if (CollectionUtils.isNotEmpty(delaySeconds)) {
             delaySeconds.forEach(delaySecond -> {
-                TimerJobSchedulerTask<T> timerJobSchedulerTask = new TimerJobSchedulerTask<>(timerJobDisruptor, job);
-                timerTaskScheduler.newTimeout(timerJobSchedulerTask, delaySecond, TimeUnit.SECONDS);
+                timerTaskScheduler.newTimeout(new TimerJobSchedulerTask<>(taskProcessorGroupManager, job),
+                        delaySecond, TimeUnit.SECONDS);
             });
         }
     }
@@ -191,8 +188,7 @@ public class JobScheduler<T extends AbstractJob<?, C>, C> implements Closeable {
             return;
         }
         for (AbstractTask task : tasks) {
-            if (!taskDisruptorGroupManager.dispatchInstantTask(task, job.getJobType(),
-                    job.getJobConfig())) {
+            if (!taskProcessorGroupManager.dispatchTask(task, job.getJobType(), job.getJobConfig())) {
                 String errorMsg = job.formatMsgWhenExecuteQueueFull(task.getTaskId());
                 task.onFail(errorMsg);
                 throw new JobException(errorMsg);
