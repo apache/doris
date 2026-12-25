@@ -28,13 +28,6 @@ suite("test_uuid_parquet_native", "p0,external") {
     sql "SET enable_query_cache = false"
     String provider = getS3Provider()
     String endpoint = getS3Endpoint()
-    if (provider.equalsIgnoreCase("AZURE")) {
-        if (endpoint == "azure-endpoint") {
-            endpoint = "https://${getS3AK()}.blob.core.windows.net"
-        } else if (!endpoint.contains("://")) {
-            endpoint = "https://${endpoint}"
-        }
-    }
     String token = UUID.randomUUID().toString()
     for (String encoding : ['plain','dictionary']) {
         File fixture = new File(context.dataPath, "test_data/uuid_${encoding}.parquet")

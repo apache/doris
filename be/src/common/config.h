@@ -105,6 +105,9 @@ namespace config {
 // Dir of custom config file
 DECLARE_String(custom_config_dir);
 
+// Operations HTTP token for node-local http_token rotation endpoints.
+DECLARE_String(http_token);
+
 // Dir of jdbc drivers
 DECLARE_String(jdbc_drivers_dir);
 
@@ -937,14 +940,6 @@ DECLARE_mInt32(max_consumer_num_per_group);
 // this should be larger than FE config 'max_routine_load_task_num_per_be' (default 5)
 DECLARE_Int32(max_routine_load_thread_pool_size);
 
-// max external scan cache batch count, means cache max_memory_cache_batch_count * batch_size row
-// default is 20, batch_size's default value is 1024 means 20 * 1024 rows will be cached
-DECLARE_mInt32(max_memory_sink_batch_count);
-
-// This configuration is used for the context gc thread schedule period
-// note: unit is minute, default is 5min
-DECLARE_mInt32(scan_context_gc_interval_min);
-
 // es scroll keep-alive
 DECLARE_String(es_scroll_keepalive);
 
@@ -1302,7 +1297,8 @@ DECLARE_String(python_conda_root_path);
 DECLARE_String(python_venv_root_path);
 // python interpreter paths used by venv, e.g. /usr/bin/python3.7:/usr/bin/python3.6
 DECLARE_String(python_venv_interpreter_paths);
-// max python processes in global shared pool, each version can have up to this many processes
+// Maximum total number of Python UDF processes across all function pools on this BE.
+// Values <= 0 use the CPU core count as the default.
 DECLARE_mInt32(max_python_process_num);
 // Memory limit in bytes for all Python UDF processes; warning is logged when exceeded
 DECLARE_mInt64(python_udf_processes_memory_limit_bytes);
@@ -1763,6 +1759,10 @@ DECLARE_mInt32(group_commit_queue_mem_limit);
 // group_commit_wal_max_disk_limit=1024 or group_commit_wal_max_disk_limit=10% can be automatically identified.
 DECLARE_mString(group_commit_wal_max_disk_limit);
 DECLARE_Bool(group_commit_wait_replay_wal_finish);
+// Startup flag: at EOS, require async loads to wait for local WAL sync before ACK (default off).
+DECLARE_Bool(group_commit_wal_sync_before_ack);
+// Positive startup limit for WAL sync workers shared across all WALs on a BE (default 8).
+DECLARE_Int32(group_commit_wal_sync_max_threads);
 // Max WAL count for one table before rejecting async group commit loads. 0 means no limit.
 DECLARE_mInt32(group_commit_max_wal_num_per_table);
 // Max time(ms) to wait for creating group commit plan fragment. 0 means no timeout.
@@ -2315,6 +2315,17 @@ std::vector<std::vector<std::string>> get_config_info();
 Status set_fuzzy_configs();
 
 void update_config(const std::string& field, const std::string& value);
+
+void set_base_conf_path(const std::string& conf_path);
+std::string get_base_conf_path();
+void set_custom_conf_path(const std::string& conf_path);
+std::string get_custom_conf_path();
+
+// Read a single string config from the effective BE config files (be.conf overlaid by
+// be_custom.conf if present) without reloading unrelated in-memory configs.
+Status read_effective_string_config(const std::string& key, std::string* value, bool* found,
+                                    const std::string& base_conf_path = "",
+                                    const std::string& custom_conf_path = "");
 
 } // namespace config
 } // namespace doris

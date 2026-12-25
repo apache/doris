@@ -21,10 +21,8 @@ suite("test_pg_all_types_select", "p0,external") {
 
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/postgresql-42.5.0.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/postgresql-42.5.0.jar"
         String pg_port = context.config.otherConfigs.get("pg_14_port");
 
         sql """drop catalog if exists pg_all_type_test """

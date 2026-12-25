@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 
 namespace doris {
 class WalFileReader;
@@ -51,6 +51,7 @@ public:
     Status close() override;
 
 private:
+    FileBlockProjector::Plan _projection_plan;
     Status _ensure_schema_loaded() const;
     Status _validate_block_version(const PBlock& pblock) const;
     Status _init_schema_from_block(const PBlock* pblock) const;

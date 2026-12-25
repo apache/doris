@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "common/exception.h"
+#include "cpp/sync_point.h"
 #include "io/fs/file_reader.h"
 #include "io/io_common.h"
 #include "runtime/runtime_profile.h"
@@ -1310,6 +1311,7 @@ void AvroContainerReader::init(const ::avro::ValidSchema& schema, int64_t offset
     s.record_projections.clear();
     s.projection_charge = 0;
     s.build_projection(s.schema.root(), schema.root());
+    TEST_SYNC_POINT_CALLBACK("AvroContainerReader::projected_schema", s.projected_schema.root());
     s.file.seek(offset);
     size_t end;
     s.block_header(&end);

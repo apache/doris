@@ -68,10 +68,54 @@ public class PaimonWritePlanProviderTest {
         Assertions.assertEquals(Optional.of("rust_writer_disabled"), PaimonWritePlanProvider.rustWriterFallbackReason(
                 new PropertySession(Collections.singletonMap("enable_paimon_rust_writer", "false")),
                 table, columns, Collections.emptyMap(), TPaimonWriteMode.OVERWRITE));
+        table.options().put("changelog-producer", "input");
+        Assertions.assertEquals(Optional.of("automatic_compaction"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND));
+        table.options().put("write-only", "true");
+        for (TPaimonWriteMode mode : Arrays.asList(TPaimonWriteMode.APPEND, TPaimonWriteMode.OVERWRITE)) {
+            Assertions.assertTrue(PaimonWritePlanProvider.rustWriterFallbackReason(
+                    enabled, table, columns, Collections.emptyMap(), mode).isEmpty());
+        }
+        Assertions.assertEquals(Optional.of("changelog_write"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.CHANGELOG));
+        table.options().put("changelog-file.format", "orc");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"),
+                PaimonWritePlanProvider.rustWriterFallbackReason(
+                        enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND));
+        table.options().remove("changelog-file.format");
+        table.options().put("changelog-producer", "lookup");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"),
+                PaimonWritePlanProvider.rustWriterFallbackReason(
+                        enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND));
+        table.options().remove("changelog-producer");
         table.options().put("merge-engine", "first-row");
         Assertions.assertEquals(Optional.of("first_row_requires_compaction"),
                 PaimonWritePlanProvider.rustWriterFallbackReason(
                         enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND));
+    }
+
+    @Test
+    public void jindoImplementationIsSharedByOssAndOssHdfs() {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new Path("oss://bucket/warehouse/events"),
+                new TableSchema(0, Collections.singletonList(DataTypes.FIELD(0, "id", DataTypes.INT())),
+                        0, Collections.emptyList(), Collections.emptyList(),
+                        Collections.singletonMap("bucket", "-1"), ""));
+        PropertySession session = new PropertySession(Collections.emptyMap());
+        List<String> columns = Collections.singletonList("id");
+        Map<String, String> storage = new HashMap<>();
+        storage.put("fs.oss.accessKeyId", "example");
+        storage.put("fs.oss.accessKeySecret", "example");
+        storage.put("fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem");
+        storage.put("fs.oss.endpoint", "oss-cn-shanghai.aliyuncs.com");
+        for (TPaimonWriteMode mode : Arrays.asList(TPaimonWriteMode.APPEND, TPaimonWriteMode.OVERWRITE)) {
+            Assertions.assertEquals(Optional.empty(),
+                    PaimonWritePlanProvider.rustWriterFallbackReason(session, table, columns, storage, mode));
+        }
+        // A DLS endpoint identifies OSS-HDFS even without an explicit catalog flag.
+        storage.put("fs.oss.endpoint", "cn-shanghai.oss-dls.aliyuncs.com");
+        Assertions.assertEquals(Optional.of("oss_hdfs"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                session, table, columns, storage, TPaimonWriteMode.APPEND));
     }
 
     @Test

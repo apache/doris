@@ -859,6 +859,11 @@ public class IcebergSchemaUtilsTest {
         Types.StructType structType = (Types.StructType) table.schema().findField("a_struct").type();
 
         TField aStruct = topFields(dict(table, "a_struct")).get("a_struct");
+        Assertions.assertEquals(Collections.singletonList("keep"),
+                aStruct.getNestedField().getStructField().getFields().get(0).getFieldPtr().getNameMapping());
+        TField mixedChild = aStruct.getNestedField().getStructField().getFields().get(1).getFieldPtr();
+        Assertions.assertEquals(Collections.singletonList("DROP_AND_ADD"), mixedChild.getNameMapping());
+        Assertions.assertFalse(mixedChild.isSetNameMappingIsAuthoritative());
         Map<String, Integer> childIds = new LinkedHashMap<>();
         for (TFieldPtr ptr : aStruct.getNestedField().getStructField().getFields()) {
             childIds.put(ptr.getFieldPtr().getName(), ptr.getFieldPtr().getId());

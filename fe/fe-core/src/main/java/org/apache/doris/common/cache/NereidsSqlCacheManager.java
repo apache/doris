@@ -149,6 +149,36 @@ public class NereidsSqlCacheManager {
                 || context.getUsedViews().containsKey(invalidateTableName));
     }
 
+    /**
+     * Invalidate warmed entries and existing revision cells for a table without bumping the
+     * FE-wide {@code changes} counter. Callers must only use this when a per-table data version
+     * already fences late-binding queries on the affected table.
+     */
+    public void invalidateAboutTableWithoutGlobalFence(long tableId, FullTableName invalidateTableName) {
+        metadataVersions.invalidateExistingTable(tableId, invalidateTableName);
+        invalidateEntries(context -> context.getUsedTables().entrySet().stream()
+                .anyMatch(entry -> entry.getValue().id == tableId
+                        || entry.getKey().tableName.equals(invalidateTableName))
+                || context.getUsedViews().containsKey(invalidateTableName));
+    }
+
+    /** O(1) metadata-revision update safe to run under table write locks before batched eviction. */
+    public void invalidateMetadataVersionsAboutTable(long tableId, FullTableName invalidateTableName) {
+        metadataVersions.invalidateTable(tableId, invalidateTableName);
+    }
+
+    /** Single-pass eager eviction for a batch of tables whose revisions were already advanced. */
+    public void evictEntriesAboutTables(Set<Long> tableIds, Set<FullTableName> tableNames) {
+        if ((tableIds == null || tableIds.isEmpty()) && (tableNames == null || tableNames.isEmpty())) {
+            return;
+        }
+        invalidateEntries(context -> (context.getUsedTables().entrySet().stream()
+                .anyMatch(entry -> (tableIds != null && tableIds.contains(entry.getValue().id))
+                        || (tableNames != null && tableNames.contains(entry.getKey().tableName)))
+                || (tableNames != null && context.getUsedViews().keySet().stream().anyMatch(tableNames::contains)))
+                && !context.metadataVersionsMatch());
+    }
+
     public void invalidateAll() {
         metadataVersions.invalidateAll();
         sqlCaches.invalidateAll();

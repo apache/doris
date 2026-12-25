@@ -21,9 +21,16 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include <filesystem>
+#include <fstream>
+#include <utility>
+
 #include "common/metrics/metrics.h"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_util.h"
+#include "util/defer_op.h"
+#include "util/disk_info.h"
 
 namespace doris {
 
@@ -40,6 +47,114 @@ extern const char* k_ut_fd_path;
 extern const char* k_ut_net_snmp_path;
 extern const char* k_ut_load_avg_path;
 extern const char* k_ut_vmstat_path;
+
+extern thread_local std::filesystem::path disk_info_test_root;
+
+class DiskInfoTest : public testing::Test {
+protected:
+    test::ScopedTempDirectory tmp {"disk_info"};
+    std::filesystem::path root = std::filesystem::canonical(tmp.path());
+    void SetUp() override { disk_info_test_root = root; }
+    void TearDown() override { disk_info_test_root = "/"; }
+};
+
+TEST_F(DiskInfoTest, KernelDiskNames) {
+    const auto sys_class_block = root / "sys" / "class" / "block";
+    std::filesystem::create_directories(sys_class_block);
+    for (const std::string disk : {"nvme2n1", "sda", "dm-0"}) {
+        const auto target = root / "devices" / disk;
+        std::filesystem::create_directories(target);
+        std::filesystem::create_directory_symlink(target, sys_class_block / disk);
+        EXPECT_EQ(disk, DiskInfo::resolve_disk_name(disk));
+    }
+    // Only the sysfs parent can map test_partition to sda.
+    for (const auto& [disk, partition] :
+         {std::pair {"nvme2n1", "nvme2n1p2"}, std::pair {"sda", "sda12"},
+          std::pair {"sda", "test_partition"}}) {
+        const auto target = root / "devices" / disk / partition;
+        std::filesystem::create_directory(target);
+        std::ofstream(target / "partition") << "1";
+        std::filesystem::create_directory_symlink(target, sys_class_block / partition);
+        EXPECT_EQ(disk, DiskInfo::resolve_disk_name(partition));
+    }
+    // A non-symlink partition directory under /sys/class/block must not resolve to "block".
+    const auto flat_partition = sys_class_block / "sde1";
+    std::filesystem::create_directory(flat_partition);
+    std::ofstream(flat_partition / "partition") << "1";
+    EXPECT_EQ("sde", DiskInfo::resolve_disk_name("sde1"));
+
+    for (const std::string disk : {"nvme3n1", "dm-1", "md127"}) {
+        EXPECT_EQ(disk, DiskInfo::resolve_disk_name(disk));
+    }
+    for (const auto& [disk, partition] :
+         {std::pair {"sdp", "sdp1"}, std::pair {"mmcblk0", "mmcblk0p1"}, std::pair {"vda", "vda1"},
+          std::pair {"xvda", "xvda1"}, std::pair {"hda", "hda1"}}) {
+        EXPECT_EQ(disk, DiskInfo::resolve_disk_name(partition));
+    }
+}
+
+TEST_F(DiskInfoTest, MetricsWithMissingSysfs) {
+    std::filesystem::create_directory(root / "proc");
+    const auto mounts = root / "proc/mounts";
+    const auto diskstats = (root / "diskstats").string();
+
+    // The test runner initializes the process-wide disk inventory on startup.
+    auto disks = std::exchange(DiskInfo::_s_disks, {});
+    auto names = std::exchange(DiskInfo::_s_disk_name_to_disk_id, {});
+    auto ids = std::exchange(DiskInfo::_s_device_id_to_disk_id, {});
+    const auto* old_stat = std::exchange(k_ut_stat_path, "/dev/null");
+    const auto* old_diskstats = std::exchange(k_ut_diskstats_path, diskstats.c_str());
+    Defer restore([&] {
+        DiskInfo::_s_disks.swap(disks);
+        DiskInfo::_s_disk_name_to_disk_id.swap(names);
+        DiskInfo::_s_device_id_to_disk_id.swap(ids);
+        k_ut_stat_path = old_stat;
+        k_ut_diskstats_path = old_diskstats;
+    });
+
+    // Give test_partition sysfs metadata only during discovery, then remove it so mount lookup
+    // must rely on the cached raw-name alias instead of suffix inference.
+    const auto sys_class_block = root / "sys/class/block";
+    const auto alias_target = root / "devices/sda/test_partition";
+    std::filesystem::create_directories(sys_class_block);
+    std::filesystem::create_directories(alias_target);
+    std::ofstream(alias_target / "partition") << "1";
+    std::filesystem::create_directory_symlink(alias_target, sys_class_block / "test_partition");
+
+    // sdb1 is listed without its parent to exercise single-pass name resolution.
+    std::ofstream(root / "proc/partitions") << "major minor #blocks name\n"
+                                               "8 1 100 sda1\n8 2 100 sda2\n8 0 200 sda\n"
+                                               "8 3 100 test_partition\n"
+                                               "259 1 100 nvme2n1p2\n259 0 200 nvme2n1\n"
+                                               "8 17 100 sdb1\n";
+    DiskInfo::get_device_names();
+    std::filesystem::remove_all(root / "sys");
+
+    // Only the sibling sda2 is busy. A counter keyed on sda1 would stay at zero.
+    std::ofstream(diskstats) << "8 0 sda 0 0 0 0 0 0 0 0 0 1500 0\n"
+                                "8 1 sda1 0 0 0 0 0 0 0 0 0 0 0\n"
+                                "8 2 sda2 0 0 0 0 0 0 0 0 0 1500 0\n"
+                                "259 0 nvme2n1 0 0 0 0 0 0 0 0 0 1500 0\n"
+                                "8 16 sdb 0 0 0 0 0 0 0 0 0 1500 0\n"
+                                "8 17 sdb1 0 0 0 0 0 0 0 0 0 1500 0\n";
+    for (const auto& [source, expected] :
+         {std::pair {"sda1", "sda"}, std::pair {"test_partition", "sda"},
+          std::pair {"nvme2n1", "nvme2n1"}, std::pair {"nvme2n1p2", "nvme2n1"},
+          std::pair {"nvme2n1p3", "nvme2n1"}, std::pair {"sdb1", "sdb"}}) {
+        SCOPED_TRACE(source);
+        std::ofstream(mounts) << "/dev/" << source << " " << root.string() << " ext4 rw 0 0\n";
+        std::set<std::string> devices;
+        ASSERT_TRUE(DiskInfo::get_disk_devices({root.string()}, &devices).ok());
+        ASSERT_EQ((std::set<std::string> {expected}), devices);
+
+        MetricRegistry registry("test");
+        SystemMetrics metrics(&registry, devices, {});
+        std::map<std::string, int64_t> baseline;
+        metrics.get_disks_io_time(&baseline);
+        metrics._update_disk_metrics();
+        EXPECT_EQ(10, metrics.get_max_io_util(baseline, 15));
+    }
+}
 
 TEST_F(SystemMetricsTest, normal) {
     std::string dir_path = GetCurrentRunningDir();

@@ -114,7 +114,7 @@ suite("test_warm_up_cluster_batch", "nonConcurrent") {
                             // Load metadata only; querying the target table could mask a failed warmup.
                             httpTest {
                                 endpoint "${be.ip}:${be.httpPort}"
-                                uri "/api/meta/header/${id}"
+                                opsUri "/api/meta/header/${id}"
                                 op "get"
                                 check { code, body ->
                                     if ((code as int) == 200) {

@@ -557,7 +557,7 @@ FORWARD_CLOSURE_BUDGETS = {
     "exprs/function/function.h": 106,
     # Keep the scheduler independent of the much larger operator state closure.
     "exec/pipeline/dependency.h": 13,
-    "exec/pipeline/shared_state.h": 249,
+    "exec/pipeline/shared_state.h": 250,
     "pch/pch.h": 8,
 }
 

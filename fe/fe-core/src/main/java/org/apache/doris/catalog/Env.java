@@ -182,6 +182,7 @@ import org.apache.doris.nereids.trees.plans.commands.AdminSetReplicaStatusComman
 import org.apache.doris.nereids.trees.plans.commands.AdminSetReplicaVersionCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBindings;
 import org.apache.doris.nereids.trees.plans.commands.AlterViewCommand;
 import org.apache.doris.nereids.trees.plans.commands.AnalyzeCommand;
 import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
@@ -3670,17 +3671,6 @@ public class Env {
         }
     }
 
-    public boolean invalidCacheForCloud() {
-        if (Config.isCloudMode()) {
-            // the cloud mode will not update table version when use recover partition,
-            // so we should invalidate all cache to avoid bugs
-            invalidateCache("SQL", () -> getSqlCacheManager().invalidateAll());
-            invalidateCache("sorted partitions", () -> getSortedPartitionsCacheManager().invalidateAll());
-            return true;
-        }
-        return false;
-    }
-
     private void removeDroppedFrontends(ConcurrentLinkedQueue<String> removedFrontends) {
         if (removedFrontends.size() == 0) {
             return;
@@ -4063,8 +4053,8 @@ public class Env {
     private static void addMTMVPropertyInfo(MTMV mtmv, StringBuilder sb) {
         Map<String, String> mvProperties = mtmv.getMvProperties();
         for (Entry<String, String> entry : mvProperties.entrySet()) {
-            sb.append(",\n\"").append(entry.getKey()).append("\" = \"");
-            sb.append(entry.getValue()).append("\"");
+            sb.append(",\n\"").append(entry.getKey()).append("\" = ");
+            sb.append(SqlLiteralUtils.quoteStringLiteral(entry.getValue()));
         }
     }
 
@@ -5826,7 +5816,12 @@ public class Env {
     }
 
     public void alterTable(AlterTableCommand command) throws UserException {
-        this.alter.processAlterTable(command);
+        alterTable(command, null);
+    }
+
+    /** Executes an ALTER TABLE command with its authorized replacement operands, if present. */
+    public void alterTable(AlterTableCommand command, ReplaceTableBindings bindings) throws UserException {
+        this.alter.processAlterTable(command, bindings);
     }
 
     /**
@@ -7894,6 +7889,90 @@ public class Env {
         FullTableName name = db == null || db.getCatalog() == null ? null
                 : new FullTableName(db.getCatalog().getName(), db.getFullName(), originalName);
         onTableChanged(table.getId(), name, table instanceof OlapTable);
+    }
+
+    /**
+     * Invalidate caches after {@code RECOVER PARTITION} (and its replay) for {@code table}.
+     *
+     * <p>In Cloud mode, partition recovery does not advance the MetaService table version, so
+     * SQL, sorted-partition, and simple-aggregate caches are invalidated for {@code table} while
+     * leaving MTMV rewrite caches untouched (matching pre-change Cloud behavior so an MTMV cannot
+     * regenerate a plan against a recovered partition while its MetaService table version matches).
+     * In shared-nothing mode, the caller already bumped {@code table.visibleVersion} under lock,
+     * so advancing only existing SQL revision cells keeps unrelated late-binding statements
+     * eligible for SQL-cache publication.
+     */
+    public void onTableRecovered(OlapTable table) {
+        DatabaseIf<?> db = table.getDatabase();
+        FullTableName name = db == null || db.getCatalog() == null ? null
+                : new FullTableName(db.getCatalog().getName(), db.getFullName(), table.getName());
+        long tableId = table.getId();
+        if (Config.isCloudMode()) {
+            invalidateCache("SQL", () -> getSqlCacheManager().invalidateAboutTable(tableId, name));
+            invalidateCache("sorted partitions", () -> {
+                getSortedPartitionsCacheManager().invalidateTable(tableId);
+                if (name != null) {
+                    getSortedPartitionsCacheManager().invalidateTable(name.catalog, name.db, name.table);
+                }
+            });
+            invalidateCache("simple aggregates", () -> SimpleAggCacheMgr.internalInstance().invalidateTable(tableId));
+        } else {
+            invalidateCache("SQL", () -> getSqlCacheManager().invalidateAboutTableWithoutGlobalFence(tableId, name));
+            invalidateCache("sorted partitions", () -> {
+                getSortedPartitionsCacheManager().invalidateTable(tableId);
+                if (name != null) {
+                    getSortedPartitionsCacheManager().invalidateTable(name.catalog, name.db, name.table);
+                }
+            });
+            if (name != null) {
+                invalidateCache("MTMV rewrite", () -> getMtmvService().getRelationManager()
+                        .invalidateRewriteCaches(name.catalog, name.db, name.table));
+            }
+            invalidateCache("simple aggregates", () -> SimpleAggCacheMgr.internalInstance().invalidateTable(tableId));
+        }
+    }
+
+    /** O(1) SQL metadata-revision update safe to run under table write locks before batched eviction. */
+    public void invalidateSqlMetadataVersionsAboutTable(long tableId, FullTableName name) {
+        invalidateCache("SQL", () -> getSqlCacheManager().invalidateMetadataVersionsAboutTable(tableId, name));
+    }
+
+    /**
+     * O(1) per-table fences safe to run under {@code olapTable.writeLock()} as restored metadata
+     * becomes readable: advances SQL revisions, evicts the exact sorted-partition key, and fences
+     * simple-aggregate COUNT/MIN/MAX entries before releasing the lock.
+     */
+    public void invalidateTableMetadataForRestore(long tableId, FullTableName name) {
+        invalidateCache("SQL", () -> getSqlCacheManager().invalidateMetadataVersionsAboutTable(tableId, name));
+        if (name != null) {
+            invalidateCache("sorted partitions",
+                    () -> getSortedPartitionsCacheManager().invalidateTable(name.catalog, name.db, name.table));
+        }
+        if (tableId != -1L) {
+            invalidateCache("simple aggregates",
+                    () -> SimpleAggCacheMgr.internalInstance().invalidateTableRevision(tableId));
+        }
+    }
+
+    /** Single-pass SQL cache eviction for a batch of tables/views whose revisions were advanced under lock. */
+    public void evictSqlCacheAboutTables(Set<Long> tableIds, Set<FullTableName> tableNames) {
+        invalidateCache("SQL", () -> getSqlCacheManager().evictEntriesAboutTables(tableIds, tableNames));
+    }
+
+    /** Single-pass cache eviction for a batch of restored OLAP tables whose fences were updated under lock. */
+    public void onTablesChangedAfterRestoreRevisionUpdate(Set<Long> tableIds, Set<FullTableName> tableNames,
+            boolean invalidateMtmv) {
+        invalidateCache("SQL", () -> getSqlCacheManager().evictEntriesAboutTables(tableIds, tableNames));
+        invalidateCache("sorted partitions", () -> getSortedPartitionsCacheManager().invalidateTables(tableIds));
+        invalidateCache("simple aggregates", () -> SimpleAggCacheMgr.internalInstance().sweepTables(tableIds));
+        if (invalidateMtmv && tableNames != null) {
+            for (FullTableName name : tableNames) {
+                if (name != null && name.table != null) {
+                    invalidateCache("MTMV rewrite", () -> getMtmvService().getRelationManager()
+                            .invalidateRewriteCaches(name.catalog, name.db, name.table));
+                }
+            }
+        }
     }
 
     /** The table may have been removed by the operation whose journal is being replayed. */

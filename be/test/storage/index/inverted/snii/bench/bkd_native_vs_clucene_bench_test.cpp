@@ -130,6 +130,15 @@ struct EncodedPoint {
     uint32_t doc_id = 0;
 };
 
+// The row count of a segment whose last row holds the largest doc id.
+uint32_t bench_doc_id_end(const std::vector<EncodedPoint>& points) {
+    uint32_t doc_id_end = 0;
+    for (const EncodedPoint& p : points) {
+        doc_id_end = std::max(doc_id_end, p.doc_id + 1);
+    }
+    return doc_id_end;
+}
+
 // A skewed-but-not-degenerate key distribution: a wide numeric domain with
 // duplicates, which is what a real id / timestamp / metric column looks like.
 // A uniform permutation would make every leaf equally selective and hide the
@@ -392,7 +401,8 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_BuildAndQuery) {
 
     ConcatReader reader_source(&concatenated);
     std::unique_ptr<BkdReader> native;
-    DORIS_CHECK(BkdReader::open(&reader_source, sections, &native).ok());
+    // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces): DORIS_CHECK expands to an unbraced else.
+    DORIS_CHECK(BkdReader::open(&reader_source, sections, bench_doc_id_end(points), &native).ok());
 
     // range_wide spans many leaves (whole-leaf hits dominate); range_narrow
     // touches one or two (boundary leaves dominate). eq is the degenerate
@@ -498,7 +508,8 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_InListManyValues) {
     concatenated.insert(concatenated.end(), data.bytes().begin(), data.bytes().end());
     ConcatReader source(&concatenated);
     std::unique_ptr<BkdReader> reader;
-    DORIS_CHECK(BkdReader::open(&source, sections, &reader).ok());
+    // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces): DORIS_CHECK expands to an unbraced else.
+    DORIS_CHECK(BkdReader::open(&source, sections, bench_doc_id_end(points), &reader).ok());
 
     CluceneBkd clucene;
     clucene.build(points);
@@ -601,7 +612,8 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_ResultMaterializationFloor) {
     concatenated.insert(concatenated.end(), data.bytes().begin(), data.bytes().end());
     ConcatReader source(&concatenated);
     std::unique_ptr<BkdReader> reader;
-    DORIS_CHECK(BkdReader::open(&source, sections, &reader).ok());
+    // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces): DORIS_CHECK expands to an unbraced else.
+    DORIS_CHECK(BkdReader::open(&source, sections, bench_doc_id_end(points), &reader).ok());
 
     const std::string low = encode(-span / 2);
     const std::string high = encode(span / 2);
@@ -728,7 +740,8 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_PointsPerLeafSweep) {
 
         ConcatReader source(&concatenated);
         std::unique_ptr<BkdReader> reader;
-        DORIS_CHECK(BkdReader::open(&source, sections, &reader).ok());
+        // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces): DORIS_CHECK expands to an unbraced else.
+        DORIS_CHECK(BkdReader::open(&source, sections, bench_doc_id_end(points), &reader).ok());
 
         const auto time_case = [&](int64_t low, int64_t high) {
             const std::string l = encode(low);

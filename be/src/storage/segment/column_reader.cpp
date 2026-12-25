@@ -1039,7 +1039,10 @@ Status ColumnReader::_load_index(const std::shared_ptr<IndexFileReader>& index_f
                     index_meta, index_file_reader, reader_type, rows_of_segment,
                     _meta_type == FieldType::OLAP_FIELD_TYPE_ARRAY);
         } else if (field_is_numeric_type(type)) {
-            index_reader = SniiBkdIndexReader::create_shared(index_meta, index_file_reader);
+            // A column inside a nested array is indexed by element, so it can have more doc ids than
+            // the segment has rows.
+            index_reader = SniiBkdIndexReader::create_shared(
+                    index_meta, index_file_reader, std::max<uint64_t>(rows_of_segment, _num_rows));
         } else {
             return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                     "SNII inverted index storage format does not support index type {}", type);

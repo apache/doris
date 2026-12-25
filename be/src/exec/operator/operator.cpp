@@ -53,7 +53,6 @@
 #include "exec/operator/local_merge_sort_source_operator.h"
 #include "exec/operator/materialization_opertor.h"
 #include "exec/operator/maxcompute_table_sink_operator.h"
-#include "exec/operator/memory_scratch_sink_operator.h"
 #include "exec/operator/meta_scan_operator.h"
 #include "exec/operator/mock_operator.h"
 #include "exec/operator/mock_scan_operator.h"
@@ -279,6 +278,13 @@ Status OperatorXBase::prepare(RuntimeState* state) {
     if (VExpr::contains_blockable_function(_conjuncts) ||
         (has_projection() && VExpr::contains_blockable_function(_projection->projections))) {
         _blockable = true;
+    }
+    if (has_projection()) {
+        // CSE can put fl_get_binary(payload) in an intermediate layer while the final
+        // layer only computes length(b) and md5(b). These layers execute synchronously too.
+        for (const auto& projections : _projection->intermediate_projections) {
+            _blockable |= VExpr::contains_blockable_function(projections);
+        }
     }
 
     return Status::OK();
@@ -839,7 +845,6 @@ Status AsyncWriterSink<Writer, Parent>::close(RuntimeState* state, Status exec_s
 DECLARE_OPERATOR(HashJoinBuildSinkLocalState)
 DECLARE_OPERATOR(ResultSinkLocalState)
 DECLARE_OPERATOR(JdbcTableSinkLocalState)
-DECLARE_OPERATOR(MemoryScratchSinkLocalState)
 DECLARE_OPERATOR(ResultFileSinkLocalState)
 DECLARE_OPERATOR(OlapTableSinkLocalState)
 DECLARE_OPERATOR(OlapTableSinkV2LocalState)

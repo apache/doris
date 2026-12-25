@@ -606,7 +606,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         // Check password.
         List<UserIdentity> currentUserIdentity = Lists.newArrayList();
         AuthenticationProtocol protocol = AuthenticationProtocol.MYSQL;
-        if (ctx.getMysqlChannel().hasProxyProtocol()) {
+        if (ctx.getMysqlChannel().isProxiedConnection()) {
             protocol = AuthenticationProtocol.PROXIED_MYSQL;
         }
         try {

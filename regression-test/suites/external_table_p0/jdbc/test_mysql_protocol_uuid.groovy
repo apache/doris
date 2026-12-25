@@ -16,10 +16,8 @@
 // under the License.
 
 suite("test_mysql_protocol_uuid", "p0,external") {
-    String endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
     String driver = context.config.otherConfigs.get("mysqlUuidDriverUrl") ?:
-            "https://${bucket}.${endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+            "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     sql "CREATE DATABASE IF NOT EXISTS internal.uuid_jdbc_db"
     sql "DROP TABLE IF EXISTS internal.uuid_jdbc_db.uuid_source"
     sql """CREATE TABLE internal.uuid_jdbc_db.uuid_source

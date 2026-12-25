@@ -879,6 +879,9 @@ message PMultiGetResponseV2 {
     optional PStatus status = 1;
     repeated PMultiGetBlockV2 blocks = 2;
     optional PTopNLazyMaterializationFileCacheStats topn_lazy_materialization_file_cache_stats = 3;
+    // Elapsed time on the serving BE, once per RPC across all requested relations.
+    optional int64 rowid_fetch_queue_time_ns = 4;
+    optional int64 rowid_fetch_execution_time_ns = 5;
 };
 
 message PFetchColIdsRequest {

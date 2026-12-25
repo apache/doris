@@ -105,7 +105,7 @@ suite('test_peer_fetch_pool_isolation', 'docker') {
         def nextK1 = 100
 
         def updateBeConfig = { host, httpPort, key, value ->
-            def (code, out, err) = curl("POST", "http://${host}:${httpPort}/api/update_config?${key}=${value}")
+            def (code, out, err) = update_be_config(host, httpPort, key, value)
             assertTrue(out.contains("OK"),
                     "failed to set ${key}=${value} on ${host}:${httpPort}: code=${code}, out=${out}, err=${err}")
         }
@@ -138,7 +138,7 @@ suite('test_peer_fetch_pool_isolation', 'docker') {
         }
 
         def clearFileCacheOnBE = { backend ->
-            def (code, out, err) = curl("GET", "http://${backend.Host}:${backend.HttpPort}/api/file_cache?op=clear&sync=true")
+            def (code, out, err) = opsGet("http://${backend.Host}:${backend.HttpPort}/api/file_cache?op=clear&sync=true")
             assertTrue(code == 0 && (out.contains("OK") || out.contains("success") || err == null),
                     "failed to clear file cache on ${backend.Host}:${backend.HttpPort}: code=${code}, out=${out}, err=${err}")
         }

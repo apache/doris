@@ -515,6 +515,11 @@ Status HiveReader::annotate_file_schema(std::vector<format::ColumnDefinition>* f
                 "Hive ORC Hive1-style name mapping is missing positional column indexes");
     }
 
+    // Hive 1 placeholder names can also be real table names. Only the aliases assigned
+    // by position below may match, even when the placeholder's column is not projected.
+    for (auto& column : *file_schema) {
+        column.has_name_mapping = true;
+    }
     size_t next_file_column_idx = 0;
     for (const auto& table_column : _projected_columns) {
         if (!is_hive_data_column(table_column)) {

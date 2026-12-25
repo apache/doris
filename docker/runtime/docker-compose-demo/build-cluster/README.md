@@ -93,6 +93,8 @@ When a node gets a new IP, the other nodes have to look its name up again.
   refresh, up to about two minutes, and until then rejects loads to that BE. A
   failed lookup happens, for example, when the whole cluster restarts and the
   FEs start before the BEs.
+  In 4.1.6 and 4.2.0, the FE also needs this refresh to find a BE at its new
+  address. A BE container waits for that for about three minutes, then it stops.
 
 ## Settings from the environment
 

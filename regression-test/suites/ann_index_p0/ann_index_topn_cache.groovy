@@ -87,7 +87,7 @@ suite("ann_index_topn_cache", "nonConcurrent") {
                     backendIdToBackendHttpPort.get(backendId) + "/api/clear_cache/AnnIndexResultCache"
             httpTest {
                 endpoint ""
-                uri url
+                opsUri url
                 op "get"
                 body ""
                 check { respCode, body ->

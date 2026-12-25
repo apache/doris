@@ -21,8 +21,6 @@ suite("test_mysql_timestamp_utc_transport", "p0,external") {
     }
     String host = context.config.otherConfigs.get("externalEnvIp")
     String port = context.config.otherConfigs.get("mysql_57_port")
-    String bucket = getS3BucketName()
-    String s3_endpoint = getS3Endpoint()
     def originalZone = sql("SELECT @@time_zone")[0][0]
     def originalCastPushdown = sql("SHOW VARIABLES LIKE 'enable_jdbc_cast_predicate_push_down'")[0][1]
     try {
@@ -34,7 +32,7 @@ suite("test_mysql_timestamp_utc_transport", "p0,external") {
                 sql """CREATE CATALOG ${catalog} PROPERTIES (
                     "type"="jdbc", "user"="root", "password"="123456",
                     "jdbc_url"="jdbc:mysql://${host}:${port}/doris_test?useSSL=false&zeroDateTimeBehavior=convertToNull&useInformationSchema=true&useTimezone=true&serverTimezone=Asia/Shanghai&useServerPrepStmts=${prepared}",
-                    "driver_url"="https://${bucket}.${s3_endpoint}/regression/jdbc_driver/${driver[1]}",
+                    "driver_url"="${getS3Url('https')}/regression/jdbc_driver/${driver[1]}",
                     "driver_class"="${driver[2]}"
                 )"""
                 def executeRemote = { statement ->

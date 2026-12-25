@@ -68,7 +68,7 @@ suite("test_map_load_and_compaction", "p0") {
     }
 
     def checkCompactionStatus = {compactionStatus, assertRowSetNum->
-        def (code, out, err) = curl("GET", compactionStatus)
+        def (code, out, err) = opsGet(compactionStatus)
         logger.info("Check compaction status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def compactStatusJson = parseJson(out.trim())

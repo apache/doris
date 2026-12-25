@@ -425,6 +425,11 @@ public class AuditLogHelper {
                             statistics == null ? 0 : statistics.getScanBytesFromLocalStorage())
                     .setScanBytesFromRemoteStorage(
                             statistics == null ? 0 : statistics.getScanBytesFromRemoteStorage());
+        } else if (!ctx.getState().isInternal() && elapseMs > Config.sql_digest_generation_threshold_ms
+                && parsedStmt instanceof LogicalPlanAdapter adapter
+                && adapter.getLogicalPlan() instanceof InsertIntoTableCommand insert
+                && isInsertSuccessful(ctx)) {
+            insert.getSelectDigest().ifPresent(digest -> auditEventBuilder.setSqlDigest(DigestUtils.md5Hex(digest)));
         }
 
         boolean isSyntaxErr = ctx.getState().getStateType() == MysqlStateType.ERR
@@ -526,6 +531,20 @@ public class AuditLogHelper {
             LOG.warn("Failed to redact audit statement ({})", e.getClass().getSimpleName());
             return REDACTED_STATEMENT;
         }
+    }
+
+    private static boolean isInsertSuccessful(ConnectContext ctx) {
+        MysqlStateType state = ctx.getState().getStateType();
+        if (state != MysqlStateType.OK && state != MysqlStateType.EOF) {
+            return false;
+        }
+        // The local state can still be OK when the master rejected a forwarded INSERT.
+        StmtExecutor executor = ctx.getExecutor();
+        if (executor != null && executor.hasForwardedToMaster()) {
+            String status = executor.getProxyStatus();
+            return MysqlStateType.OK.name().equals(status) || MysqlStateType.EOF.name().equals(status);
+        }
+        return true;
     }
 
     static Set<Long> getAuditStatisticsBackendIds(StmtExecutor executor) {

@@ -122,6 +122,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
             'primary-key' = 'id',
             'merge-engine' = 'deduplicate',
             'deduplicate.ignore-delete' = 'true',
+            'bucket' = '1',
+            'write-only' = 'true',
+            'deletion-vectors.enabled' = 'false',
             'file.format' = 'parquet'
         );
         INSERT INTO paimon.${dbName}.t_dedup_ignore_del VALUES (1, 11), (2, 22);
@@ -134,6 +137,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
             'primary-key' = 'id',
             'merge-engine' = 'partial-update',
             'partial-update.remove-record-on-delete' = 'true',
+            'bucket' = '1',
+            'write-only' = 'true',
+            'deletion-vectors.enabled' = 'false',
             'file.format' = 'parquet'
         );
         INSERT INTO paimon.${dbName}.t_pu_remove_record_del VALUES (1, 11), (2, 22);
@@ -332,19 +338,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
                 """select id from t_nan where d > 1.0 order by id""",
                 """select id from t_nan where d < 2.0 order by id""",
                 """select id from t_nan where d = cast('NaN' as double) order by id""",
-                // deduplicate.ignore-delete=true: the DELETE of (1, 11) writes a
-                // retract record into a new, uncompacted file, and Java's
-                // DeduplicateMergeFunction skips it — the row must survive. The
-                // pinned rust deduplicate merge has no option channel and would
-                // pick the retract as the latest row, silently dropping the key,
-                // so the FE gate keeps this table on JNI (verified through the
-                // profile below).
+                // The deduplicate writer discards the delete, so both keys survive.
                 """select id, v from t_dedup_ignore_del order by id""",
-                // partial-update.remove-record-on-delete (non-DV): Java honors
-                // it — the delete removes the whole (1, 11) record — but the
-                // pinned rust PartialUpdateConfig read validation returns
-                // Unsupported for the key, so the FE gate keeps the table on
-                // JNI (verified through the profile below).
+                // Partial update persists the delete and removes the entire first row during the merge.
                 """select id, v from t_pu_remove_record_del order by id""",
                 // Nested schema evolution: ALTER ADD COLUMN s.c landed after
                 // rows 1-2 were written, so their files predate the child. The
@@ -420,19 +416,12 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
         def rustNullAwareJoinProfile = profileTextOf(testQueries[5])
         assertTrue(rustNullAwareJoinProfile.contains("PaimonRustReader"),
                 "rust null-safe join leg must use the rust reader (profile timer missing)")
-        // The deduplicate ignore-delete table rides the JNI fallback when
-        // rust is enabled (the FE gate): its profile must not carry the rust
-        // reader's timer, while the differential above still expects the JNI
-        // semantics — the retract of (1, 11) is skipped, so the row survives.
-        def rustDedupIgnoreDeleteProfile = profileTextOf(testQueries[9], false)
-        assertFalse(rustDedupIgnoreDeleteProfile.contains("PaimonRustReader"),
-                "deduplicate.ignore-delete table must fall back to JNI")
-        // The partial-update remove-record-on-delete table rides the JNI
-        // fallback for the same reason: the rust read validation rejects the
-        // option key outright.
-        def rustPuRemoveRecordProfile = profileTextOf(testQueries[10], false)
-        assertFalse(rustPuRemoveRecordProfile.contains("PaimonRustReader"),
-                "partial-update.remove-record-on-delete table must fall back to JNI")
+        // Ignore-delete is safe for Rust when every file reports zero persisted deletes.
+        assertTrue(profileTextOf(testQueries[9]).contains("PaimonRustReader"),
+                "deduplicate without persisted deletes must use Rust")
+        // Keep both partial-update files uncompacted to exercise Rust's delete handling.
+        assertTrue(profileTextOf(testQueries[10]).contains("PaimonRustReader"),
+                "partial-update.remove-record-on-delete must use Rust for this bounded merge")
         // Append-only inputs keep nested reconciliation independent of the multi-file
         // primary-key merge fallback; this leg must still exercise the Rust reader.
         def rustNestedEvoProfile = profileTextOf(testQueries[11])

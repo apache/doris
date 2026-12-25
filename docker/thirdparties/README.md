@@ -19,7 +19,11 @@ under the License.
 
 # Thirdparty Docker environments
 
-Run a component with Bash 4 or newer and Docker Compose v2:
+Run a component with Bash 4 or newer and Docker Compose v2. A cold Iceberg or
+Ranger start needs the published fixture bucket and endpoint. Set `ossBucket`
+and `ossEndpoint`, or explicitly supply `s3BucketName` and `s3Endpoint` for a
+separate fixture store. Use the actual bucket and its DNS hostname.
+
 
 ```bash
 bash run-thirdparties-docker.sh -c iceberg

@@ -217,6 +217,10 @@ TEST(AggOperatorBlockableTest, bucketed_agg_follows_blockable_aggregate) {
     auto source_op = std::make_shared<BucketedAggSourceOperatorX>(&source_ctx.pool, source_tnode, 0,
                                                                   source_descs);
     source_op->set_sink_operator(sink_op);
+    source_ctx.state.resize_op_id_to_local_state(-1);
+    source_ctx.state.emplace_local_state(
+            source_op->operator_id(),
+            BucketedAggLocalState::create_unique(&source_ctx.state, source_op.get()));
     // The sink of the source pipeline itself never blocks.
     auto downstream_sink_op =
             std::make_shared<BucketedAggSinkOperatorX>(&source_ctx.pool, 1, 1, TPlanNode {}, descs);

@@ -20,6 +20,8 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -682,8 +684,9 @@ public:
                                                        source_column->size() + 1,
                                                        (source_column->size() + 1) >> 1};
                 for (auto pos = check_start_pos.begin(); pos < check_start_pos.end(); ++pos) {
-                    if (*pos > source_column->size() || *cl > source_column->size()) {
-                        // insert_range_from now we have no any exception error data to handle, so here will meet crash
+                    if (*pos >= source_column->size() || *cl > source_column->size()) {
+                        // Skip out-of-bounds source row indices (including pos == size() and empty
+                        // columns) and repeat lengths larger than the test column size.
                         continue;
                     } else if (*pos + *cl > source_column->size()) {
                         if (is_column<ColumnArray>(
@@ -1530,23 +1533,30 @@ public:
         std::vector<size_t> check_length = {0, 1, 10, 100, 1000, 10000, 100000};
         for (auto cl = check_length.begin(); cl < check_length.end(); ++cl) {
             for (size_t i = 0; i < load_cols.size(); ++i) {
-                auto& source_column = load_cols[i];
-                LOG(INFO) << "now we are in resize column : " << load_cols[i]->get_name()
+                const auto& source_column = load_cols[i];
+                const size_t origin_size = source_column->size();
+                auto resized_column = source_column->clone_empty();
+                resized_column->insert_range_from(*source_column, 0, origin_size);
+                LOG(INFO) << "now we are in resize column : " << resized_column->get_name()
                           << " with check length: " << *cl
-                          << " for column size : " << source_column->size();
-                source_column->resize(*cl);
+                          << " for column size : " << resized_column->size();
+                resized_column->resize(*cl);
                 // check size
-                EXPECT_EQ(source_column->size(), *cl);
-                // check after resize with assert_res
+                EXPECT_EQ(resized_column->size(), *cl);
+                // Growing POD-backed columns (e.g. ColumnVector and ColumnNullable null maps) via
+                // resize() leaves newly expanded slots [origin_size, *cl) uninitialized by design,
+                // so only verify and serialize the initialized preserved prefix.
+                const size_t preserved_size = std::min(origin_size, *cl);
                 auto ser_col = ColumnString::create();
-                ser_col->reserve(source_column->size());
+                ser_col->reserve(preserved_size);
                 VectorBufferWriter buffer_writer(*ser_col.get());
                 std::vector<std::string> data;
-                data.push_back("column: " + source_column->get_name() +
+                data.push_back("column: " + resized_column->get_name() +
                                " with check size: " + std::to_string(*cl) +
-                               " with ptr: " + std::to_string(source_column->size()));
-                for (size_t j = 0; j < source_column->size(); ++j) {
-                    if (auto st = serders[i]->serialize_one_cell_to_json(*source_column, j,
+                               " with ptr: " + std::to_string(resized_column->size()));
+                for (size_t j = 0; j < preserved_size; ++j) {
+                    checkField(*source_column, *resized_column, j, j);
+                    if (auto st = serders[i]->serialize_one_cell_to_json(*resized_column, j,
                                                                          buffer_writer, option);
                         !st) {
                         LOG(ERROR) << "Failed to serialize column " << i << " at row " << j;
@@ -1581,8 +1591,9 @@ public:
                     EXPECT_ANY_THROW(load_cols[i]->replace_column_data(*load_cols[i], *cl));
                 }
                 auto& source_column = load_cols[i];
-                if (*cl > source_column->size()) {
-                    // if replace row is bigger than the source column size here meet pod coredump
+                if (*cl >= source_column->size()) {
+                    // Skip out-of-bounds source row indices (including *cl == size() and empty
+                    // columns).
                     continue;
                 }
                 LOG(INFO) << "now we are in replace_column_data column : "
@@ -1626,23 +1637,37 @@ public:
         // check replace_column_null_data with different null_map
         std::vector<std::vector<std::string>> res;
         auto option = DataTypeSerDe::FormatOptions();
-        const NullMap null_map = {1, 1, 0, 1};
+        constexpr std::array<UInt8, 4> null_pattern = {1, 1, 0, 1};
         for (size_t i = 0; i < load_cols.size(); ++i) {
             auto& source_column = load_cols[i];
+            const size_t rows = source_column->size();
+            auto origin_column = source_column->clone_empty();
+            origin_column->insert_range_from(*source_column, 0, rows);
+            auto default_column = source_column->clone_empty();
+            default_column->insert_default();
+            NullMap null_map(rows);
+            for (size_t j = 0; j < rows; ++j) {
+                null_map[j] = null_pattern[j % null_pattern.size()];
+            }
             LOG(INFO) << "now we are in replace_column_null_data column : "
-                      << load_cols[i]->get_name() << " for column size : " << source_column->size()
-                      << "with nullmap" << null_map.data();
+                      << load_cols[i]->get_name() << " for column size : " << rows
+                      << " with nullmap size: " << null_map.size();
             source_column->replace_column_null_data(null_map.data());
 
-            // check after replace_column_null_data: 1 in nullmap present the load cols data is null and data should be default value
+            // check after replace_column_null_data: 1 in nullmap means the row is null and its
+            // payload should be replaced with default value if supported.
             auto ser_col = ColumnString::create();
-            ser_col->reserve(source_column->size());
+            ser_col->reserve(rows);
             VectorBufferWriter buffer_writer(*ser_col.get());
             std::vector<std::string> data;
-            data.push_back("column: " + source_column->get_name() +
-                           " with nullmap: " + std::to_string(*null_map.data()) +
-                           " with ptr: " + std::to_string(source_column->size()));
-            for (size_t j = 0; j < source_column->size(); ++j) {
+            data.push_back("column: " + source_column->get_name() + " with nullmap size: " +
+                           std::to_string(null_map.size()) + " with ptr: " + std::to_string(rows));
+            for (size_t j = 0; j < rows; ++j) {
+                if (source_column->support_replace_column_null_data() && null_map[j] != 0) {
+                    checkField(*default_column, *source_column, 0, j);
+                } else {
+                    checkField(*origin_column, *source_column, j, j);
+                }
                 if (auto st = serders[i]->serialize_one_cell_to_json(*source_column, j,
                                                                      buffer_writer, option);
                     !st) {

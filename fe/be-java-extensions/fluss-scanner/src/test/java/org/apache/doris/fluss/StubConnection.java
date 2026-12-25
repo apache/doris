@@ -24,6 +24,8 @@ import org.apache.fluss.client.table.Table;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.TablePath;
 
+import java.lang.reflect.Proxy;
+
 /** A connection nobody uses for anything but lending it out and closing it. */
 final class StubConnection implements Connection {
 
@@ -32,9 +34,15 @@ final class StubConnection implements Connection {
     }
 
     private final CloseAction onClose;
+    private final CloseAction onAdminClose;
 
     StubConnection(CloseAction onClose) {
+        this(onClose, () -> { });
+    }
+
+    StubConnection(CloseAction onClose, CloseAction onAdminClose) {
         this.onClose = onClose;
+        this.onAdminClose = onAdminClose;
     }
 
     @Override
@@ -44,7 +52,14 @@ final class StubConnection implements Connection {
 
     @Override
     public Admin getAdmin() {
-        throw new UnsupportedOperationException();
+        return (Admin) Proxy.newProxyInstance(Admin.class.getClassLoader(), new Class<?>[] {Admin.class},
+                (proxy, method, args) -> {
+                    if (!method.getName().equals("close")) {
+                        throw new UnsupportedOperationException();
+                    }
+                    onAdminClose.run();
+                    return null;
+                });
     }
 
     @Override

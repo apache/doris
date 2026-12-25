@@ -86,6 +86,7 @@ suite("test_paimon_write_append_only", "p0,external,paimon") {
             's3.endpoint' = 'http://${externalEnvIp}:${minioPort}',
             's3.access_key' = 'admin',
             's3.secret_key' = 'password',
+            's3.region' = 'us-east-1',
             's3.path.style.access' = 'true'
         );
     """
@@ -166,11 +167,23 @@ suite("test_paimon_write_append_only", "p0,external,paimon") {
         order_qt_ao_default_value """SELECT id, name FROM t_append_default ORDER BY id"""
         assertTableEquals("t_append_default", "ORDER BY id")
 
-        // Explicit NULL remains an input value. Paimon checks the real NOT NULL
-        // schema before applying its writer-side default wrapper.
-        test {
-            sql """INSERT INTO t_append_default (name, id) VALUES (NULL, 2)"""
-            exception "Cannot write null to non-null column(name)"
+        // Both writers reject an explicit NULL before applying a NOT NULL column's default.
+        // The Rust backend exposes the InvalidInput code because SDK messages can contain storage options.
+        def originalWriter = sql("SELECT @@enable_paimon_rust_writer")[0][0]
+        def snapshots = sql("SELECT COUNT(*) FROM t_append_default\$snapshots")
+        try {
+            [false, true].each { rust ->
+                sql "SET enable_paimon_rust_writer=${rust}"
+                def expectedError = rust ? "Paimon Rust write failed, SDK error code=4" :
+                        "Cannot write null to non-null column(name)"
+                test {
+                    sql """INSERT INTO t_append_default (name, id) VALUES (NULL, 2)"""
+                    exception expectedError
+                }
+                assertEquals(snapshots, sql("SELECT COUNT(*) FROM t_append_default\$snapshots"))
+            }
+        } finally {
+            sql "SET enable_paimon_rust_writer=${originalWriter}"
         }
         order_qt_ao_default_after_explicit_null """
             SELECT id, name FROM t_append_default ORDER BY id
@@ -218,10 +231,16 @@ suite("test_paimon_write_append_only", "p0,external,paimon") {
             exception "Column 'ID' specified twice"
         }
 
-        // A Java short time-zone ID such as JST reaches the JNI writer as its canonical zone ID.
-        sql """set time_zone = 'JST'"""
-        sql """INSERT INTO t_append_time_zone VALUES (1, 'alice')"""
-        sql """set time_zone = default"""
+        // Pin JNI so enabling Rust for this table cannot bypass Java's short zone ID handling.
+        def originalZone = sql("SELECT @@time_zone")[0][0]
+        try {
+            sql "SET enable_paimon_rust_writer=false"
+            sql "SET time_zone='JST'"
+            sql "INSERT INTO t_append_time_zone VALUES (1, 'alice')"
+        } finally {
+            sql "SET time_zone='${originalZone}'"
+            sql "SET enable_paimon_rust_writer=${originalWriter}"
+        }
         assertTableEquals("t_append_time_zone", "ORDER BY id")
     } finally {
         sql """drop catalog if exists ${catalogName}"""

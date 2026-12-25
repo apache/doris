@@ -26,6 +26,7 @@
 #include <parquet/encryption/encryption.h>
 
 #include <algorithm>
+#include <any>
 #include <array>
 #include <avro/Compiler.hh>
 #include <avro/DataFile.hh>
@@ -41,6 +42,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -70,6 +72,7 @@
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/value/uuid_value.h"
+#include "cpp/sync_point.h"
 #include "exec/common/endian.h"
 #include "exec/scan/access_path_parser.h"
 #include "exprs/runtime_filter_expr.h"
@@ -847,12 +850,16 @@ void write_two_int_orc_file(const std::string& file_path, const std::string& fir
 }
 
 void write_single_int_orc_file(const std::string& file_path, const std::string& field_name,
-                               const std::vector<int64_t>& values,
-                               std::optional<int32_t> field_id) {
-    auto type = std::unique_ptr<::orc::Type>(
-            ::orc::Type::buildTypeFromString("struct<" + field_name + ":int>"));
+                               const std::vector<int64_t>& values, std::optional<int32_t> field_id,
+                               bool empty_first = false) {
+    auto type = ::orc::createStructType();
+    if (empty_first) {
+        type->addStructField("empty", ::orc::createStructType());
+    }
+    type->addStructField(field_name, ::orc::createPrimitiveType(::orc::INT));
     if (field_id.has_value()) {
-        type->getSubtype(0)->setAttribute("iceberg.id", std::to_string(*field_id));
+        type->getSubtype(empty_first ? 1 : 0)
+                ->setAttribute("iceberg.id", std::to_string(*field_id));
     }
 
     MemoryOutputStream memory_stream(1024 * 1024);
@@ -862,7 +869,11 @@ void write_single_int_orc_file(const std::string& file_path, const std::string& 
     auto writer = ::orc::createWriter(*type, &memory_stream, options);
     auto batch = writer->createRowBatch(values.size());
     auto& struct_batch = dynamic_cast<::orc::StructVectorBatch&>(*batch);
-    auto& value_batch = dynamic_cast<::orc::LongVectorBatch&>(*struct_batch.fields[0]);
+    if (empty_first) {
+        struct_batch.fields[0]->numElements = values.size();
+    }
+    auto& value_batch =
+            dynamic_cast<::orc::LongVectorBatch&>(*struct_batch.fields[empty_first ? 1 : 0]);
     for (size_t row = 0; row < values.size(); ++row) {
         value_batch.data[row] = values[row];
     }
@@ -1051,12 +1062,12 @@ void write_nested_equality_orc_file(const std::string& file_path, const std::vec
     auto& payload_batch =
             dynamic_cast<::orc::StructVectorBatch&>(*root_batch.fields[payload_index]);
     auto& value_batch = dynamic_cast<::orc::LongVectorBatch&>(*payload_batch.fields[0]);
-    payload_batch.hasNulls = true;
+    payload_batch.hasNulls = std::ranges::find(parent_nulls, true) != parent_nulls.end();
     payload_batch.notNull.resize(values.size());
     // The ORC writer stores a child's PRESENT bits only for rows whose parent is present, but its
     // values for every row the child batch marks present. A value left present under a NULL parent
     // therefore shifts the later ones: {10, 20, 30} under a NULL row 2 reads back as 10, NULL, 20.
-    value_batch.hasNulls = true;
+    value_batch.hasNulls = payload_batch.hasNulls;
     value_batch.notNull.resize(values.size());
     for (size_t row = 0; row < values.size(); ++row) {
         payload_batch.notNull[row] = !parent_nulls[row];
@@ -1805,17 +1816,22 @@ void init_iceberg_reader(doris::format::iceberg::IcebergTableReader* reader,
                          const std::vector<ColumnDefinition>& projected_columns,
                          TFileScanRangeParams* scan_params,
                          const std::shared_ptr<io::IOContext>& io_ctx, RuntimeState* state,
-                         RuntimeProfile* profile, FileFormat file_format = FileFormat::PARQUET) {
-    ASSERT_TRUE(reader->init({
-                                     .projected_columns = projected_columns,
-                                     .conjuncts = {},
-                                     .format = file_format,
-                                     .scan_params = scan_params,
-                                     .io_ctx = io_ctx,
-                                     .runtime_state = state,
-                                     .scanner_profile = profile,
-                             })
-                        .ok());
+                         RuntimeProfile* profile, FileFormat file_format = FileFormat::PARQUET,
+                         bool count_star_projection_only = false) {
+    const auto status = reader->init({
+            .projected_columns = projected_columns,
+            .conjuncts = {},
+            .format = file_format,
+            .scan_params = scan_params,
+            .io_ctx = io_ctx,
+            .runtime_state = state,
+            .scanner_profile = profile,
+            .push_down_count_columns = count_star_projection_only
+                                               ? std::make_optional<std::vector<GlobalIndex>>()
+                                               : std::nullopt,
+            .count_star_projection_only = count_star_projection_only,
+    });
+    ASSERT_TRUE(status.ok()) << status;
 }
 
 ColumnDefinition make_authoritatively_name_mapped_table_column(int32_t id, std::string name,
@@ -4993,14 +5009,8 @@ TEST(IcebergV2ReaderTest, IcebergMissingNestedEqualityKeyPreservesNullableParent
     }
 }
 
-// An older Parquet file holds a nullable payload {existing, ts}, `ts` an INT96 timestamptz as
-// Spark writes it, and the table later added payload.k with the default 7. An equality delete on k
-// reads the whole `payload` for its NULLs: rows under a non-NULL payload take the key 7, the row
-// under the NULL one keeps a NULL key. FE's marker turns `ts` into TIMESTAMPTZ in the annotated
-// file schema, so that ancestor read must carry the marker too, or Parquet still decodes `ts` as
-// DATETIMEV2 and the scan fails the reader's type check. A query projecting `payload` failed the
-// same way: reading the root as a predicate column replaced the projection its mapping had marked.
-// A plan without the marker keeps the file types and reads as before.
+// A missing key with default 7 needs only payload presence. If output also needs its
+// INT96 sibling, merging the two requests must retain the timestamp marker on that child.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): marker, projection, tombstone cases.
 TEST(IcebergV2ReaderTest, IcebergMissingNestedEqualityKeyAncestorKeepsInt96TimestampTzMarker) {
     TimezoneUtils::load_timezones_to_cache();
@@ -6322,6 +6332,267 @@ TEST(IcebergV2ReaderTest, IcebergEqualityDeleteMissingKeyDoesNotReadUnsupportedU
 
     ASSERT_TRUE(reader.close().ok());
     std::filesystem::remove_all(test_dir);
+}
+
+TEST(IcebergV2ReaderTest, IdlessOrcKeepsOriginalNestedSpelling) {
+    auto leaf = external_schema_field("ä", 17, {"Ä"});
+    auto root = external_struct_schema_field("payload", 9, {leaf}, true);
+    auto legacy = external_struct_schema_field(
+            "legacy", 10,
+            {external_schema_field("required", 18, {}, std::nullopt,
+                                   external_primitive_type(TPrimitiveType::INT), false, false)},
+            true);
+    auto params = make_local_scan_params(FileFormat::ORC);
+    params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(100, {root, legacy})});
+    ColumnDefinition parent;
+    parent.name = "payload";
+    parent.children.resize(2);
+    parent.children[0].name = "ä";
+    parent.children[1].name = "Ä";
+    ColumnDefinition old_parent;
+    old_parent.name = "legacy";
+    old_parent.children.resize(1);
+    old_parent.children[0].name = "required";
+    std::vector<ColumnDefinition> fields {parent, old_parent};
+    IcebergTableReaderAnnotateTestHelper reader;
+    ASSERT_TRUE(reader.annotate(&fields, &params, FileFormat::ORC).ok());
+    EXPECT_FALSE(fields[1].has_identifier_field_id());
+    EXPECT_FALSE(fields[1].children[0].has_identifier_field_id());
+    EXPECT_FALSE(fields[0].children[0].has_identifier_field_id());
+    ASSERT_TRUE(fields[0].children[1].has_identifier_field_id());
+    EXPECT_EQ(fields[0].children[1].get_identifier_field_id(), 17);
+}
+
+TEST(IcebergV2ReaderTest, HiddenDeleteKeyUsesExactFileNameAndCurrentId) {
+    for (bool explicit_mapping : {false, true}) {
+        for (bool embedded_ids : {false, true}) {
+            doris::test::ScopedTempDirectory dir("hidden_key_case");
+            const auto data = (dir.path() / "data.orc").string();
+            const auto deletes = (dir.path() / "keys.parquet").string();
+            ASSERT_NO_FATAL_FAILURE(write_two_int_orc_file(
+                    data, "id", {11, 12}, embedded_ids ? std::optional<int32_t>(1) : std::nullopt,
+                    "old", {31, 47}, embedded_ids ? std::optional<int32_t>(2) : std::nullopt));
+            ASSERT_NO_FATAL_FAILURE(
+                    write_iceberg_equality_delete_parquet_file(deletes, 2, 31, "old"));
+            auto id = external_schema_field("id", 1);
+            auto key = external_schema_field("renamed", 2, {}, std::nullopt,
+                                             external_primitive_type(TPrimitiveType::INT), false,
+                                             true);
+            auto visible = make_table_column(1, "id", std::make_shared<DataTypeInt32>());
+            if (explicit_mapping) {
+                id.field_ptr->__set_name_mapping({"id"});
+                id.field_ptr->__set_name_mapping_is_authoritative(true);
+                key.field_ptr->__set_name_mapping({"Old"});
+                key.field_ptr->__set_name_mapping_is_authoritative(true);
+                visible.has_name_mapping = true;
+                visible.name_mapping = {"id"};
+            }
+            const std::vector<ColumnDefinition> projected {visible};
+            auto params = make_local_scan_params(FileFormat::ORC);
+            params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+            params.__set_current_schema_id(100);
+            params.__set_history_schema_info({external_schema(100, {id, key})});
+            RuntimeState state {TQueryOptions(), TQueryGlobals()};
+            RuntimeProfile profile("hidden_key_case");
+            ShardedKVCache cache(1);
+            auto io_ctx = std::make_shared<io::IOContext>();
+            doris::format::iceberg::IcebergTableReader reader;
+            ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, projected, &params, io_ctx, &state,
+                                                        &profile, FileFormat::ORC));
+            auto split = build_split_options(data);
+            split.cache = &cache;
+            split.current_split_format = FileFormat::ORC;
+            split.current_range.__set_table_format_params(make_iceberg_table_format_desc(
+                    data, {make_iceberg_equality_delete_file(deletes, {2})}));
+            const auto status = reader.prepare_split(split);
+            ASSERT_TRUE(status.ok()) << status;
+            // Only an embedded ID proves that the old spelling belongs to the renamed key.
+            const std::vector<int32_t> expected =
+                    embedded_ids ? std::vector<int32_t> {12} : std::vector<int32_t> {11, 12};
+            EXPECT_EQ(read_iceberg_ids(&reader, projected), expected);
+            ASSERT_TRUE(reader.close().ok());
+        }
+    }
+}
+
+TEST(IcebergV2ReaderTest, IdlessFileUsesCurrentNamesUnlessExplicitlyMapped) {
+    doris::test::ScopedTempDirectory dir("idless_names");
+    const auto check = [&](FileFormat format, const std::string& path) {
+        auto params = make_local_scan_params(format);
+        if (format == FileFormat::AVRO) {
+            params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+        }
+        params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+        auto current = make_table_column(8, "Code", std::make_shared<DataTypeInt32>());
+        auto renamed = make_table_column(9, "renamed", std::make_shared<DataTypeInt32>());
+        auto wrong_case = make_table_column(10, "other", std::make_shared<DataTypeInt32>());
+        renamed.has_name_mapping = true;
+        renamed.name_mapping = {"Code"};
+        wrong_case.has_name_mapping = true;
+        wrong_case.name_mapping = {"code"};
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("idless_names");
+        ShardedKVCache cache(1);
+        auto io_ctx = std::make_shared<io::IOContext>();
+        for (bool explicit_mapping : {false, true}) {
+            current.has_name_mapping = explicit_mapping;
+            auto lower = make_table_column(11, "code", std::make_shared<DataTypeInt32>());
+            lower.has_name_mapping = explicit_mapping;
+            std::vector<ColumnDefinition> projected {current, lower};
+            if (explicit_mapping) {
+                projected.push_back(renamed);
+                projected.push_back(wrong_case);
+            }
+            doris::format::iceberg::IcebergTableReader reader;
+            ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, projected, &params, io_ctx, &state,
+                                                        &profile, format));
+            auto split = build_split_options(path);
+            split.cache = &cache;
+            split.current_split_format = format;
+            split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}));
+            auto status = reader.prepare_split(split);
+            ASSERT_TRUE(status.ok()) << status;
+            Block block = build_table_block(projected);
+            bool eos = false;
+            status = reader.get_block(&block, &eos);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(block.rows(), 2);
+            if (explicit_mapping) {
+                ASSERT_NO_FATAL_FAILURE(
+                        expect_nullable_int32_column_is_null(*block.get_by_position(0).column, 2));
+                ASSERT_NO_FATAL_FAILURE(
+                        expect_nullable_int32_column_is_null(*block.get_by_position(3).column, 2));
+            }
+            ASSERT_NO_FATAL_FAILURE(
+                    expect_nullable_int32_column_is_null(*block.get_by_position(1).column, 2));
+            ASSERT_NO_FATAL_FAILURE(expect_int32_column_values(
+                    *block.get_by_position(explicit_mapping ? 2 : 0).column, {31, 47}));
+            ASSERT_TRUE(reader.close().ok());
+        }
+    };
+    const auto orc_path = (dir.path() / "data.orc").string();
+    ASSERT_NO_FATAL_FAILURE(write_single_int_orc_file(orc_path, "Code", {31, 47}, std::nullopt));
+    ASSERT_NO_FATAL_FAILURE(check(FileFormat::ORC, orc_path));
+    const auto avro_path = (dir.path() / "data.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(
+            R"({"type":"record","name":"data","fields":[{"name":"Code","type":"int"}]})");
+    ::avro::DataFileWriter<::avro::GenericDatum> writer(avro_path.c_str(), schema);
+    ::avro::GenericDatum datum(schema);
+    for (int32_t value : {31, 47}) {
+        datum.value<::avro::GenericRecord>().fieldAt(0).value<int32_t>() = value;
+        writer.write(datum);
+    }
+    writer.close();
+    ASSERT_NO_FATAL_FAILURE(check(FileFormat::AVRO, avro_path));
+}
+
+TEST(IcebergV2ReaderTest, HiddenIdentityTimeKeyMatchesMicroseconds) {
+    for (const auto format : {FileFormat::ORC, FileFormat::PARQUET}) {
+        doris::test::ScopedTempDirectory dir("identity_time");
+        const auto data = (dir.path() / "data.parquet").string();
+        const auto deletes = (dir.path() / "keys").string();
+        ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(data, "id", {11}, 0));
+        ASSERT_NO_FATAL_FAILURE(
+                write_iceberg_time_file(deletes, format, {}, {TIME_01_00_00_000001_MICROS}));
+        const std::vector<ColumnDefinition> projected {
+                make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+        RuntimeProfile profile("identity_time");
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        auto params = make_local_parquet_scan_params();
+        params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+        params.__set_current_schema_id(100);
+        params.__set_history_schema_info({external_schema(
+                100, {external_schema_field("id", 0),
+                      external_schema_field("k", 1, {}, std::nullopt,
+                                            external_primitive_type(TPrimitiveType::STRING), false,
+                                            true)})});
+        auto io_ctx = std::make_shared<io::IOContext>();
+        ShardedKVCache cache(1);
+        iceberg::IcebergTableReader reader;
+        ASSERT_NO_FATAL_FAILURE(
+                init_iceberg_reader(&reader, projected, &params, io_ctx, &state, &profile));
+        auto split = build_split_options(data);
+        split.cache = &cache;
+        split.current_range.__set_columns_from_path_keys({"k"});
+        split.current_range.__set_columns_from_path({"01:00:00.000001"});
+        const auto delete_format = format == FileFormat::ORC ? TFileFormatType::FORMAT_ORC
+                                                             : TFileFormatType::FORMAT_PARQUET;
+        split.current_range.__set_table_format_params(make_iceberg_table_format_desc(
+                data, {make_iceberg_equality_delete_file(deletes, {1}, delete_format)}));
+        const auto status = reader.prepare_split(split);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_TRUE(read_iceberg_ids(&reader, projected).empty());
+        ASSERT_TRUE(reader.close().ok());
+    }
+}
+
+TEST(IcebergV2ReaderTest, HiddenIdentityPartitionEqualityKeyUsesSplitValue) {
+    const auto check = [](bool composite, bool null_key, bool null_partition, bool reused) {
+        doris::test::ScopedTempDirectory dir("identity_delete");
+        const auto data = (dir.path() / "data.parquet").string();
+        const auto deletes = (dir.path() / "keys.parquet").string();
+        ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(data, "id", {1, 2, 3}, 1));
+        if (composite) {
+            ASSERT_NO_FATAL_FAILURE(
+                    write_two_int_parquet_file(deletes, "id", {2}, 1, "old", {43}, 2));
+        } else if (null_key) {
+            ASSERT_NO_FATAL_FAILURE(
+                    write_iceberg_null_equality_delete_parquet_file(deletes, 2, "old"));
+        } else {
+            ASSERT_NO_FATAL_FAILURE(
+                    write_iceberg_equality_delete_parquet_file(deletes, 2, 43, "old"));
+        }
+        const std::vector<ColumnDefinition> projected {
+                make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+        RuntimeProfile profile("identity_delete");
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        auto params = make_local_parquet_scan_params();
+        params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+        params.__set_current_schema_id(100);
+        const auto key =
+                external_schema_field("part", 2, {}, std::nullopt,
+                                      external_primitive_type(TPrimitiveType::INT), false, true);
+        if (reused) {
+            params.__set_history_schema_info(
+                    {external_schema(100, {external_schema_field("id", 1),
+                                           external_schema_field("part", 3)}),
+                     external_schema(99, {key})});
+        } else {
+            params.__set_history_schema_info(
+                    {external_schema(100, {external_schema_field("id", 1), key})});
+        }
+        io::FileReaderStats stats;
+        io::FileCacheStatistics cache_stats;
+        auto io_ctx = make_io_context(&stats, &cache_stats);
+        ShardedKVCache cache(1);
+        doris::format::iceberg::IcebergTableReader reader;
+        ASSERT_NO_FATAL_FAILURE(
+                init_iceberg_reader(&reader, projected, &params, io_ctx, &state, &profile));
+        auto split = build_split_options(data);
+        split.cache = &cache;
+        split.current_range.__set_columns_from_path_keys({"part"});
+        split.current_range.__set_columns_from_path({null_partition ? "" : "43"});
+        split.current_range.__set_columns_from_path_is_null({null_partition});
+        const auto ids = composite ? std::vector<int32_t> {1, 2} : std::vector<int32_t> {2};
+        split.current_range.__set_table_format_params(make_iceberg_table_format_desc(
+                data, {make_iceberg_equality_delete_file(deletes, ids)}));
+        ASSERT_TRUE(reader.prepare_split(split).ok());
+        std::vector<int32_t> expected;
+        if (composite) {
+            expected = {1, 3};
+        } else if (reused || null_key != null_partition) {
+            expected = {1, 2, 3};
+        }
+        EXPECT_EQ(read_iceberg_ids(&reader, projected), expected);
+        ASSERT_TRUE(reader.close().ok());
+    };
+    ASSERT_NO_FATAL_FAILURE(check(false, false, false, false));
+    ASSERT_NO_FATAL_FAILURE(check(true, false, false, false));
+    ASSERT_NO_FATAL_FAILURE(check(false, true, false, false));
+    ASSERT_NO_FATAL_FAILURE(check(false, true, true, false));
+    ASSERT_NO_FATAL_FAILURE(check(false, false, false, true));
 }
 
 TEST(IcebergV2ReaderTest, IcebergEqualityDeleteMatchesInitialDefaultForMissingDataColumn) {
@@ -10028,6 +10299,295 @@ void verify_encrypted_delete_combination(const std::filesystem::path& directory,
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST(IcebergEncryptionTest, CountStarPropagatesParquetPageReadFailure) {
+    test::ScopedTempDirectory directory("iceberg-count");
+    const auto path = (directory.path() / "data.parquet").string();
+    const auto key = synthetic_delete_key('d');
+    ASSERT_NO_FATAL_FAILURE(
+            write_single_int_parquet_file(path, "id", {1, 2}, 1, delete_writer_encryption(key)));
+    auto split = build_split_options(path);
+    split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}, 3));
+    split.current_range.table_format_params.iceberg_params.__set_encryption_info(key);
+    auto params = make_local_parquet_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET_PME);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encrypted_parquet_count");
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+    iceberg::IcebergTableReader reader;
+    ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, columns, &params,
+                                                std::make_shared<io::IOContext>(), &state, &profile,
+                                                split.current_split_format,
+                                                /*count_star_projection_only=*/true));
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    bool eof = false;
+    const auto opened = reader.create_next_reader(&eof);
+    ASSERT_TRUE(opened.ok()) << opened;
+    ASSERT_FALSE(eof);
+    EXPECT_FALSE(reader._file_scan_request->is_count_star_placeholder(LocalColumnId(0)));
+    ASSERT_TRUE(
+            reader.refresh_conjuncts({}, std::nullopt, /*all_runtime_filters_applied=*/true).ok());
+    // Fail the page read only after the footer has opened successfully.
+    ScopedDebugPoint fail_read("LocalFileReader::read_at_impl.io_error");
+    auto block = build_table_block(columns);
+    const auto status = reader.get_block(&block, &eof);
+    EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+    ASSERT_TRUE(reader.close().ok());
+}
+
+void write_position_count_data(const std::string& path, bool parquet, bool fail, bool missing) {
+    if (parquet && missing) {
+        write_unsupported_time_first_int_parquet_file(path, {1, 2, 3, 4});
+    } else if (parquet) {
+        write_single_int_parquet_file(path, "id", {1, 2, 3, 4}, 1);
+    } else {
+        // An empty STRUCT cannot be materialized as a fallback, even though its size is bounded.
+        write_single_int_orc_file(path, "id", {1, 2, 3, 4}, 1, /*empty_first=*/missing && !fail);
+        if (fail) {
+            // The only data stream is a required INT. Make its RLEv2 short repeat
+            // require eight bytes, leaving the row index and both footers intact.
+            auto metadata = ::orc::createReader(::orc::readLocalFile(path), ::orc::ReaderOptions());
+            const auto stripe = metadata->getStripe(0);
+            ASSERT_GT(stripe->getDataLength(), 0);
+            ASSERT_LE(stripe->getDataLength(), 8);
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            file.seekp(stripe->getOffset() + stripe->getIndexLength());
+            file.put(0x38);
+            file.close();
+            ASSERT_TRUE(file.good());
+        }
+    }
+}
+
+void check_position_count_result(iceberg::IcebergTableReader& reader, Block& block, bool parquet,
+                                 bool fail) {
+    bool eof = false;
+    if (fail && parquet) {
+        ScopedDebugPoint fail_page("LocalFileReader::read_at_impl.io_error");
+        const auto status = reader.get_block(&block, &eof);
+        EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+    } else if (fail) {
+        const auto status = reader.get_block(&block, &eof);
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(status.to_string().find("RleDecoderV2"), std::string::npos) << status;
+    } else {
+        size_t rows = 0;
+        while (!eof) {
+            ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+            rows += block.rows();
+            block.clear_column_data();
+        }
+        EXPECT_EQ(rows, 3);
+    }
+}
+
+void check_encrypted_position_count(FileFormat format, bool fail, bool missing = false) {
+    // Use a fresh path so a successful first scan cannot prime the page cache.
+    test::ScopedTempDirectory directory("iceberg-count-position");
+    const bool parquet = format == FileFormat::PARQUET;
+    const auto path = (directory.path() / (parquet ? "data.parquet" : "data.orc")).string();
+    ASSERT_NO_FATAL_FAILURE(write_position_count_data(path, parquet, fail, missing));
+    const auto deletes = (directory.path() / "pos.parquet").string();
+    const auto key = synthetic_delete_key('p');
+    write_position_delete_parquet_file(deletes, {path}, {1}, delete_writer_encryption(key));
+    auto position = make_iceberg_position_delete_file(deletes);
+    position.__set_encryption_info(key);
+    ShardedKVCache cache(1);
+    auto split = build_split_options(path);
+    split.cache = &cache;
+    split.current_split_format = format;
+    split.current_range.__set_table_format_params(
+            make_iceberg_table_format_desc(path, {position}, 3));
+    auto params = make_local_scan_params(format);
+    params.__set_format_type(parquet ? TFileFormatType::FORMAT_PARQUET_PME
+                                     : TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("count_position");
+    const std::vector<ColumnDefinition> columns {
+            missing ? make_table_column(2, "opt", make_nullable(std::make_shared<DataTypeUInt8>()))
+                    : make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+    iceberg::IcebergTableReader reader;
+    ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(
+            &reader, columns, &params, std::make_shared<io::IOContext>(), &state, &profile, format,
+            /*count_star_projection_only=*/true));
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    bool eof = false;
+    ASSERT_TRUE(reader.create_next_reader(&eof).ok());
+    ASSERT_FALSE(eof);
+    ASSERT_TRUE(
+            reader.refresh_conjuncts({}, std::nullopt, /*all_runtime_filters_applied=*/true).ok());
+    auto block = build_table_block(columns);
+    check_position_count_result(reader, block, parquet, fail);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergEncryptionTest, PhysicalCountWhenProjectedColumnWasAddedLater) {
+    // COUNT can select a new, smaller column that is absent from historical files.
+    for (const auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
+        for (const bool fail : {false, true}) {
+            SCOPED_TRACE(testing::Message()
+                         << "format=" << static_cast<int>(format) << " fail=" << fail);
+            ASSERT_NO_FATAL_FAILURE(check_encrypted_position_count(format, fail, true));
+        }
+    }
+}
+
+void check_hidden_parquet_count(bool spatial, bool nested) {
+    test::ScopedTempDirectory directory("iceberg-count-hidden");
+    const auto path = (directory.path() / "data.parquet").string();
+    const auto deletes = (directory.path() / "pos.parquet").string();
+    if (spatial) {
+        const auto triangle = opaque_triangle_wkb();
+        ASSERT_NO_FATAL_FAILURE(write_iceberg_spatial_key_parquet_file(
+                path, DataTypeSpatial(TYPE_GEOMETRY), {triangle, triangle}, false, true, nested));
+    } else {
+        write_timestamp_int_parquet_file(path, {1000000, 2000000}, {1, 2}, true);
+    }
+    const auto key = synthetic_delete_key('p');
+    write_position_delete_parquet_file(deletes, {path}, {1}, delete_writer_encryption(key));
+    auto position = make_iceberg_position_delete_file(deletes);
+    position.__set_encryption_info(key);
+    auto params = make_local_parquet_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET_PME);
+    params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+    if (!spatial) {
+        params.__set_parquet_timestamp_semantics_version(1);
+        auto ts =
+                external_schema_field("event_time", 0, {}, std::nullopt,
+                                      external_primitive_type(TPrimitiveType::TIMESTAMPTZ, -1, 6));
+        ts.field_ptr->__set_timestamp_is_adjusted_to_utc(true);
+        params.__set_current_schema_id(100);
+        params.__set_history_schema_info({external_schema(
+                100, {ts, external_schema_field("id", 1), external_schema_field("opt", 3)})});
+    }
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(3, "opt", make_nullable(std::make_shared<DataTypeUInt8>()))};
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("count_hidden");
+    ShardedKVCache cache(1);
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, std::make_shared<io::IOContext>(), &state,
+                        &profile, FileFormat::PARQUET, true);
+    auto split = build_split_options(path);
+    split.cache = &cache;
+    split.current_range.__set_table_format_params(
+            make_iceberg_table_format_desc(path, {position}, 3));
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    auto block = build_table_block(columns);
+    bool eof = false;
+    const auto opened = reader.create_next_reader(&eof);
+    ASSERT_TRUE(opened.ok()) << opened;
+    ASSERT_TRUE(reader.refresh_conjuncts({}, std::nullopt, true).ok());
+    const auto status = reader.get_block(&block, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(1, block.rows());
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergEncryptionTest, PhysicalCountCarriesInt96TimestampSemantics) {
+    check_hidden_parquet_count(false, false);
+}
+
+TEST(IcebergEncryptionTest, PhysicalCountReadsOpaqueSpatialBytes) {
+    for (const bool nested : {false, true}) {
+        SCOPED_TRACE(nested);
+        ASSERT_NO_FATAL_FAILURE(check_hidden_parquet_count(true, nested));
+    }
+}
+
+TEST(IcebergEncryptionTest, HiddenCountBindingRebuildsSpatialMapKey) {
+    const auto key = std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY);
+    const auto value = std::make_shared<DataTypeInt32>();
+    auto field = make_file_column(0, "shapes", std::make_shared<DataTypeMap>(key, value));
+    field.children = {make_file_column(0, "key", key), make_file_column(1, "value", value)};
+    iceberg::IcebergTableReader reader;
+    reader._data_reader.file_schema.push_back(std::move(field));
+    FileScanRequest request;
+    ASSERT_TRUE(reader._ensure_physical_count_column(&request).ok());
+    const auto& root = reader._data_reader.file_schema.front();
+    const auto& map = assert_cast<const DataTypeMap&>(*remove_nullable(root.type));
+    EXPECT_EQ(TYPE_VARBINARY, remove_nullable(map.get_key_type())->get_primitive_type());
+    EXPECT_TRUE(map.get_key_type()->equals(*root.children[0].type));
+    ASSERT_EQ(1, request.output_bindings.size());
+    EXPECT_EQ(FileValueRepresentation::BINARY, request.output_bindings[0].representation);
+    EXPECT_EQ((std::vector<LocalColumnId> {LocalColumnId(0), LocalColumnId(0)}),
+              request.output_bindings[0].path);
+}
+
+void write_orc_without_presence_stream(const std::string& path) {
+    // A parent with no NULLs needs no PRESENT stream. Check the physical layout so
+    // writer changes cannot accidentally turn this into a test of a bitmap read.
+    ASSERT_NO_FATAL_FAILURE(
+            write_nested_equality_orc_file(path, {1, 2, 3}, {10, 20, 30}, {false, false, false}));
+    const auto metadata = ::orc::createReader(::orc::readLocalFile(path), ::orc::ReaderOptions());
+    ASSERT_EQ(1, metadata->getNumberOfStripes());
+    const auto stripe = metadata->getStripe(0);
+    for (uint64_t i = 0; i < stripe->getNumberOfStreams(); ++i) {
+        ASSERT_NE(::orc::StreamKind_PRESENT, stripe->getStreamInformation(i)->getKind());
+    }
+}
+
+TEST(IcebergEncryptionTest, PhysicalCountReadsValuesAlongsideOrcPresencePredicate) {
+    test::ScopedTempDirectory directory("iceberg-count-presence");
+    const auto path = (directory.path() / "data.orc").string();
+    const auto deletes = (directory.path() / "eq.parquet").string();
+    ASSERT_NO_FATAL_FAILURE(write_orc_without_presence_stream(path));
+    const auto key = synthetic_delete_key('e');
+    write_iceberg_equality_delete_parquet_file(deletes, 3, 8, "k", delete_writer_encryption(key));
+    auto equality = make_iceberg_equality_delete_file(deletes, {3});
+    equality.__set_encryption_info(key);
+    auto params = make_local_scan_params(FileFormat::ORC);
+    params.__set_format_type(TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES);
+    params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+    params.__set_current_schema_id(100);
+    auto payload = external_struct_schema_field(
+            "payload", 1,
+            {external_schema_field("existing", 2, {}, std::nullopt,
+                                   external_primitive_type(TPrimitiveType::INT)),
+             external_schema_field("k", 3, {}, "7", external_primitive_type(TPrimitiveType::INT),
+                                   false, true)},
+            true);
+    params.__set_history_schema_info({external_schema(
+            100, {external_schema_field("id", 0), payload, external_schema_field("opt", 4)})});
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(4, "opt", make_nullable(std::make_shared<DataTypeUInt8>()))};
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("count_presence");
+    ShardedKVCache cache(1);
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, std::make_shared<io::IOContext>(), &state,
+                        &profile, FileFormat::ORC, true);
+    auto split = build_split_options(path);
+    split.cache = &cache;
+    split.current_split_format = FileFormat::ORC;
+    split.current_range.__set_table_format_params(
+            make_iceberg_table_format_desc(path, {equality}, 3));
+    const auto prepared = reader.prepare_split(split);
+    ASSERT_TRUE(prepared.ok()) << prepared;
+    bool eof = false;
+    const auto opened = reader.create_next_reader(&eof);
+    ASSERT_TRUE(opened.ok()) << opened;
+    ASSERT_NE(nullptr, reader._file_scan_request);
+    const auto& request = *reader._file_scan_request;
+    ASSERT_EQ(1, request.predicate_columns.size());
+    EXPECT_TRUE(request.predicate_columns[0].is_null_only());
+    ASSERT_EQ(1, request.non_predicate_columns.size());
+    EXPECT_EQ(0, request.non_predicate_columns[0].local_id());
+    auto block = build_table_block(columns);
+    check_position_count_result(reader, block, false, false);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergEncryptionTest, PhysicalCountWithOnlyEncryptedPositionDelete) {
+    for (const auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
+        for (const bool fail : {false, true}) {
+            SCOPED_TRACE(testing::Message()
+                         << "format=" << static_cast<int>(format) << " fail=" << fail);
+            ASSERT_NO_FATAL_FAILURE(check_encrypted_position_count(format, fail));
+        }
+    }
+}
+
 TEST(IcebergEncryptionTest, DataPositionAndEqualityDeletesUseIndependentKeysAcrossSplits) {
     test::ScopedTempDirectory directory("iceberg-encrypted-deletes");
     for (bool data : {false, true}) {
@@ -11516,6 +12076,101 @@ TEST(IcebergAvroEncryptionTest, IndependentDataAndDeleteKeysPreserveHiddenEquali
             EXPECT_EQ(surviving, (std::vector<char> {'A', 'D'}));
         }
         ASSERT_TRUE(reader.close().ok());
+    }
+}
+
+void check_avro_count_projection(const ::avro::NodePtr& projection, int mode, bool filters_ready) {
+    ASSERT_NE(projection, nullptr);
+    if (mode == 3) {
+        ASSERT_EQ(projection->leaves(), 0U);
+    } else {
+        ASSERT_EQ(projection->leaves(), filters_ready ? 1U : 2U);
+        EXPECT_EQ(projection->nameAt(0), "id");
+        if (!filters_ready) {
+            EXPECT_EQ(projection->nameAt(1), "payload");
+        }
+    }
+}
+
+void check_avro_count_rows(iceberg::IcebergTableReader& reader,
+                           const std::vector<ColumnDefinition>& columns, bool filters_ready,
+                           bool fail) {
+    bool eof = false;
+    if (fail) {
+        ScopedDebugPoint fail_block("LocalFileReader::read_at_impl.io_error");
+        auto block = build_table_block(columns);
+        const auto status = reader.get_block(&block, &eof);
+        EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+    } else {
+        size_t rows = 0;
+        while (!eof) {
+            auto block = build_table_block(columns);
+            const auto status = reader.get_block(&block, &eof);
+            ASSERT_TRUE(status.ok()) << status;
+            rows += block.rows();
+            for (size_t i = 0; i < block.rows(); ++i) {
+                const auto& payload = block.get_by_position(0).column;
+                const auto size = payload->is_null_at(i) ? 0 : payload->get_data_at(i).size;
+                EXPECT_EQ(size, filters_ready ? 0 : 384 * 1024);
+            }
+        }
+        EXPECT_EQ(rows, 2);
+    }
+}
+
+void check_encrypted_avro_count(int mode, bool filters_ready, bool fail) {
+    ShardedKVCache cache(1);
+    auto split = encrypted_avro_split(mode, &cache);
+    if (mode == 3) {
+        split.current_range.table_format_params.iceberg_params.delete_files.resize(1);
+    }
+    split.all_runtime_filters_applied = filters_ready;
+    auto params = encrypted_avro_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO_ENCRYPTED);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encrypted_avro_count");
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(2, "payload", std::make_shared<DataTypeString>())};
+    iceberg::IcebergTableReader reader;
+    ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, columns, &params,
+                                                std::make_shared<io::IOContext>(), &state, &profile,
+                                                split.current_split_format,
+                                                /*count_star_projection_only=*/true));
+    const auto prepared = reader.prepare_split(split);
+    ASSERT_TRUE(prepared.ok()) << prepared;
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
+
+    // Deletes have already opened. Inspect the data decoder before output defaults can hide
+    // an unnecessary payload allocation.
+    ::avro::NodePtr projection;
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "AvroContainerReader::projected_schema",
+            [&](auto&& args) { projection = std::any_cast<::avro::NodePtr>(args.front()); },
+            &guard);
+    Defer restore([sync, enabled = sync->get_enable()] {
+        if (!enabled) {
+            sync->disable_processing();
+        }
+    });
+    sync->enable_processing();
+
+    bool eof = false;
+    ASSERT_TRUE(reader.create_next_reader(&eof).ok());
+    ASSERT_FALSE(eof);
+    check_avro_count_projection(projection, mode, filters_ready);
+    check_avro_count_rows(reader, columns, filters_ready, fail);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergAvroEncryptionTest, PhysicalCountSkipsUnusedPayloadAndAppliesEncryptedDeletes) {
+    // Mode 4 still needs the equality key. Mode 3 encrypts the data and position delete.
+    for (const auto& [mode, filters_ready, fail] :
+         {std::tuple {4, true, false}, {4, false, false}, {3, true, false}, {3, true, true}}) {
+        SCOPED_TRACE(testing::Message()
+                     << "mode=" << mode << " filters=" << filters_ready << " fail=" << fail);
+        ASSERT_NO_FATAL_FAILURE(check_encrypted_avro_count(mode, filters_ready, fail));
     }
 }
 
