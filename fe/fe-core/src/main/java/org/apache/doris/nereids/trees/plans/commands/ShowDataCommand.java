@@ -797,8 +797,9 @@ public class ShowDataCommand extends ShowCommand {
 
     @Override
     public RedirectStatus toRedirectStatus() {
-        // Only the two warehouse-level listings of cloud mode read the remote spill size, which the
-        // BEs report to the master FE alone; the other forms are served locally as before.
+        // In cloud mode the master FE keeps the remote spill size reported by BEs, and follower FEs
+        // may not have synced tablet row counts yet. Forward the listings that read them; the other
+        // forms are served locally as before.
         if (!Config.isCloudMode()) {
             return RedirectStatus.NO_FORWARD;
         }
@@ -806,7 +807,10 @@ public class ShowDataCommand extends ShowCommand {
             return properties.get(DB_LIST) == null ? RedirectStatus.FORWARD_NO_SYNC
                     : RedirectStatus.NO_FORWARD;
         }
-        return tableName == null && Strings.isNullOrEmpty(ConnectContext.get().getDatabase())
+        if (tableName != null) {
+            return RedirectStatus.FORWARD_NO_SYNC;
+        }
+        return Strings.isNullOrEmpty(ConnectContext.get().getDatabase())
                 ? RedirectStatus.FORWARD_NO_SYNC : RedirectStatus.NO_FORWARD;
     }
 }
