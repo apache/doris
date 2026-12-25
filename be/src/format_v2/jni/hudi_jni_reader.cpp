@@ -26,6 +26,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_uuid.h"
 #include "format_v2/column_mapper.h"
+#include "runtime/runtime_state.h"
 #include "util/string_util.h"
 #include "util/uid_util.h"
 
