@@ -104,7 +104,7 @@ public:
 
     Status update_late_arrival_runtime_filter(RuntimeState* state, int& arrived_rf_num);
 
-    Status clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjuncts);
+    Status clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjuncts, int& applied_rf_num);
 
 protected:
     friend class ScannerContext;
@@ -113,8 +113,8 @@ protected:
     virtual Status _init_profile() = 0;
 
     // Hook for subclasses to process only the runtime-filter conjuncts appended by the current
-    // update. Late-arrival updates call this while holding _conjuncts_lock because pruning may
-    // execute expression nodes shared with scanner clones.
+    // update. Late arrivals hold _conjuncts_lock until pruning finishes so a scanner
+    // cannot take a snapshot containing the new filters while pruning executes them.
     virtual Status _on_runtime_filter_update(const VExprContextSPtrs& new_conjuncts);
 
     Status _do_partition_pruning_by_rf(const VExprContextSPtrs& conjuncts);
@@ -136,6 +136,8 @@ protected:
     RuntimeProfile::Counter* _scan_cpu_timer = nullptr;
     // time of filter output block from scanner
     RuntimeProfile::Counter* _filter_timer = nullptr;
+    RuntimeProfile::Counter* _projection_init_timer = nullptr;
+    RuntimeProfile::Counter* _projection_init_scanner_count = nullptr;
     // rows read from the scanner (including those discarded by (pre)filters)
     RuntimeProfile::Counter* _rows_read_counter = nullptr;
 
