@@ -24,6 +24,7 @@
 #include <glog/logging.h>
 #include <string.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -43,6 +44,7 @@
 #include "core/data_type/data_type_fixed_length_object.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/primitive_type.h"
+#include "core/memcmp_small.h"
 #include "core/string_buffer.hpp"
 #include "core/string_ref.h"
 #include "core/type_limit.h"
@@ -60,6 +62,51 @@ class ColumnVector;
 
 namespace doris {
 
+template <bool is_min, typename Data>
+auto find_extreme_fixed_in_range(const IColumn& column, size_t begin, size_t end) {
+    using ColVecType = typename Data::ColVecType;
+    using ElementType = typename ColVecType::value_type;
+    const auto* __restrict data =
+            assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(column).get_data().data();
+
+    if constexpr (sizeof(ElementType) <= 8 &&
+                  (std::is_integral_v<ElementType> || IsDecimalNumber<ElementType>)) {
+        // <= 64-bit integer/decimal types: branchless std::min/max auto-vectorizes to SIMD.
+        ElementType best = data[begin];
+        for (size_t i = begin + 1; i <= end; ++i) {
+            best = is_min ? std::min(best, data[i]) : std::max(best, data[i]);
+        }
+        return best;
+    } else {
+        // Floats (Doris NaN > +Inf via Less<T>) and wider/struct types (avoid per-element copy).
+        auto it = is_min ? std::min_element(data + begin, data + end + 1, Less<ElementType> {})
+                         : std::max_element(data + begin, data + end + 1, Less<ElementType> {});
+        return *it;
+    }
+}
+
+template <bool is_min>
+size_t find_extreme_string_row_in_range(const IColumn& column, size_t begin, size_t end) {
+    const auto& col = assert_cast<const ColumnString&, TypeCheckOnRelease::DISABLE>(column);
+    const auto* __restrict chars = col.get_chars().data();
+    const auto& offsets = col.get_offsets();
+    size_t best_row = begin;
+    auto best_off = offsets[begin - 1];
+    size_t best_size = offsets[begin] - best_off;
+    for (size_t i = begin + 1; i <= end; ++i) {
+        auto cur_off = offsets[i - 1];
+        size_t cur_size = offsets[i] - cur_off;
+        int cmp = memcmp_small_allow_overflow15(chars + cur_off, cur_size, chars + best_off,
+                                                best_size);
+        if (is_min ? (cmp < 0) : (cmp > 0)) {
+            best_row = i;
+            best_off = cur_off;
+            best_size = cur_size;
+        }
+    }
+    return best_row;
+}
+
 template <typename Data>
 struct AggregateFunctionMaxData : public Data {
     using Self = AggregateFunctionMaxData;
@@ -73,6 +120,19 @@ struct AggregateFunctionMaxData : public Data {
     }
 
     void change_if_better(const Self& to, Arena& arena) { this->set_if_greater(to, arena); }
+
+    void change_if_better_batch(const IColumn& column, size_t begin, size_t end, Arena& arena) {
+        if constexpr (Data::UsesFixedLengthStateSerialization) {
+            this->set_if_greater(find_extreme_fixed_in_range<false, Data>(column, begin, end));
+        } else if constexpr (std::is_same_v<Data, SingleValueDataString>) {
+            this->change_if_better(
+                    column, find_extreme_string_row_in_range<false>(column, begin, end), arena);
+        } else {
+            for (size_t i = begin; i <= end; ++i) {
+                this->change_if_better(column, i, arena);
+            }
+        }
+    }
 
     void reset() {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
@@ -96,6 +156,19 @@ struct AggregateFunctionMinData : Data {
         this->set_if_smaller(column, row_num, arena);
     }
     void change_if_better(const Self& to, Arena& arena) { this->set_if_smaller(to, arena); }
+
+    void change_if_better_batch(const IColumn& column, size_t begin, size_t end, Arena& arena) {
+        if constexpr (Data::UsesFixedLengthStateSerialization) {
+            this->set_if_smaller(find_extreme_fixed_in_range<true, Data>(column, begin, end));
+        } else if constexpr (std::is_same_v<Data, SingleValueDataString>) {
+            this->change_if_better(
+                    column, find_extreme_string_row_in_range<true>(column, begin, end), arena);
+        } else {
+            for (size_t i = begin; i <= end; ++i) {
+                this->change_if_better(column, i, arena);
+            }
+        }
+    }
 
     void reset() {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
@@ -126,6 +199,12 @@ struct AggregateFunctionAnyData : Data {
     void change_if_better(const Self& to, Arena& arena) {
         if (UNLIKELY(!this->has() && to.has())) {
             this->set(to, arena);
+        }
+    }
+
+    void change_if_better_batch(const IColumn& column, size_t begin, size_t end, Arena& arena) {
+        if (begin <= end && UNLIKELY(!this->has())) {
+            this->set(column, begin, arena);
         }
     }
 };
@@ -176,6 +255,14 @@ public:
         } else {
             Base::add_batch_single_place(batch_size, place, columns, arena);
         }
+    }
+
+    void add_batch_range(size_t batch_begin, size_t batch_end, AggregateDataPtr place,
+                         const IColumn** columns, Arena& arena, bool /*has_null*/) override {
+        if (batch_begin > batch_end) {
+            return;
+        }
+        this->data(place).change_if_better_batch(*columns[0], batch_begin, batch_end, arena);
     }
 
     void reset(AggregateDataPtr place) const override { this->data(place).reset(); }
