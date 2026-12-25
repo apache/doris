@@ -56,10 +56,14 @@ public:
     void get_same_many_values(MutableColumnPtr& column, int length) override;
     int get_value(MutableColumnPtr& column, int max_step) override;
 
+#ifdef BE_TEST
+    size_t test_collection_offset() const { return _collection_offset; }
+#endif
+
 private:
     ColumnPtr _collection_column;
     ColumnMapExecutionData _map_detail;
-    size_t _collection_offset; // start offset of array[row_idx]
+    size_t _collection_offset = 0; // start offset of array[row_idx]
 };
 
 #include "common/compile_check_end.h"

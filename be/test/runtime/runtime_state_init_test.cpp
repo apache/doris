@@ -20,11 +20,8 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <cstring>
 #include <ios>
-#include <new>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "runtime/exec_env.h"
@@ -32,34 +29,10 @@
 #include "runtime/runtime_state.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/poisoned_storage.h"
 
 namespace doris {
 namespace runtime_state_init_test {
-
-// Constructs T in aligned raw storage pre-filled with a non-zero byte pattern so uninitialized
-// scalar or atomic members fail deterministically even without MemorySanitizer.
-template <typename T>
-class PoisonedStorage {
-public:
-    template <typename... Args>
-    explicit PoisonedStorage(uint8_t pattern, Args&&... args) {
-        std::memset(_storage, pattern, sizeof(_storage));
-        _ptr = ::new (static_cast<void*>(_storage)) T(std::forward<Args>(args)...);
-    }
-
-    ~PoisonedStorage() { _ptr->~T(); }
-
-    PoisonedStorage(const PoisonedStorage&) = delete;
-    PoisonedStorage& operator=(const PoisonedStorage&) = delete;
-
-    T* get() { return _ptr; }
-    T& operator*() { return *_ptr; }
-    T* operator->() { return _ptr; }
-
-private:
-    alignas(T) unsigned char _storage[sizeof(T)];
-    T* _ptr = nullptr;
-};
 
 void expect_default_scalar_members(RuntimeState& state, int32_t expected_fragment_id) {
     EXPECT_EQ(state._unreported_error_idx, 0);
@@ -115,7 +88,6 @@ void expect_default_scalar_and_counter_invariants(RuntimeState& state,
 
 TEST(RuntimeStateInitTest, AllConstructorsInitializeScalarAndLoadCounterMembers) {
     using runtime_state_init_test::expect_default_scalar_and_counter_invariants;
-    using runtime_state_init_test::PoisonedStorage;
 
     TUniqueId query_id;
     query_id.hi = 11;
