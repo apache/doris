@@ -51,33 +51,30 @@ namespace doris {
 
 static StorageEngine* engine_ref = nullptr;
 
-static void open_engine() {
+static Status open_engine() {
     std::vector<StorePath> paths;
     paths.emplace_back(config::storage_root_path, -1);
 
     EngineOptions options;
     options.store_paths = paths;
     auto engine = std::make_unique<StorageEngine>(options);
+    RETURN_IF_ERROR(engine->open());
     engine_ref = engine.get();
-    Status s = engine->open();
-    ASSERT_TRUE(s.ok()) << s;
     ExecEnv::GetInstance()->set_storage_engine(std::move(engine));
+    return Status::OK();
 }
 
-static void set_up() {
-    auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
-    ASSERT_TRUE(st.ok()) << st;
-    st = io::global_local_filesystem()->create_directory(config::storage_root_path);
-    ASSERT_TRUE(st.ok()) << st;
-    ExecEnv* exec_env = doris::ExecEnv::GetInstance();
-    exec_env->set_memtable_memory_limiter(new MemTableMemoryLimiter());
-    open_engine();
+static Status set_up() {
+    RETURN_IF_ERROR(io::global_local_filesystem()->delete_directory(config::storage_root_path));
+    RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(config::storage_root_path));
+    ExecEnv::GetInstance()->set_memtable_memory_limiter(new MemTableMemoryLimiter());
+    return open_engine();
 }
 
-static void restart_engine() {
+static Status restart_engine() {
     engine_ref = nullptr;
     ExecEnv::GetInstance()->set_storage_engine(nullptr);
-    open_engine();
+    return open_engine();
 }
 
 static void tear_down() {
@@ -92,7 +89,10 @@ static void tear_down() {
 
 class GroupRowsetBuilderTest : public ::testing::Test {
 public:
-    static void SetUpTestSuite() { set_up(); }
+    static void SetUpTestSuite() {
+        const auto status = set_up();
+        ASSERT_TRUE(status.ok()) << status;
+    }
     static void TearDownTestSuite() { tear_down(); }
 };
 
@@ -264,7 +264,8 @@ TEST_F(GroupRowsetBuilderTest, recoverMultipleChangelogPairsInOneTxn) {
         ASSERT_TRUE(builder.commit_txn().ok());
     }
 
-    restart_engine();
+    const auto restart_status = restart_engine();
+    ASSERT_TRUE(restart_status.ok()) << restart_status;
 
     std::map<TabletInfo, RowsetSharedPtr> rowsets;
     std::map<TabletInfo, std::shared_ptr<TabletTxnInfo>> txn_infos;

@@ -18,48 +18,11 @@
 suite("test_insert_with_aggregation_memtable", "nonConcurrent") {
     def backendId_to_backendIP = [:]
     def backendId_to_backendHttpPort = [:]
-    def backendId_to_params = [string:[:]]
+    def originalParams = [:]
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
 
-    def set_be_param = { paramName, paramValue ->
-        // for eache be node, set paramName=paramValue
-        for (String id in backendId_to_backendIP.keySet()) {
-		    def beIp = backendId_to_backendIP.get(id)
-		    def bePort = backendId_to_backendHttpPort.get(id)
-		    def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
-		    assertTrue(out.contains("OK"))
-	    }
-    }
 
-    def reset_be_param = { paramName ->
-        // for eache be node, reset paramName to default
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            def original_value = backendId_to_params.get(id).get(paramName)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, original_value))
-            assertTrue(out.contains("OK"))
-        }
-    }
 
-    def get_be_param = { paramName ->
-        // for eache be node, get param value by default
-        def paramValue = ""
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            // get the config value from be
-            def (code, out, err) = curl("GET", String.format("http://%s:%s/api/show_config?conf_item=%s", beIp, bePort, paramName))
-            assertTrue(code == 0)
-            assertTrue(out.contains(paramName))
-            // parsing
-            def resultList = parseJson(out)[0]
-            assertTrue(resultList.size() == 4)
-            // get original value
-            paramValue = resultList[2]
-            backendId_to_params.get(id, [:]).put(paramName, paramValue)
-        }
-    }
     
     def testTable = "test_memtable_enable_with_aggregate"
     sql """ DROP TABLE IF EXISTS ${testTable}"""
@@ -100,8 +63,8 @@ suite("test_insert_with_aggregation_memtable", "nonConcurrent") {
     qt_sql "select * from ${testTable} order by id asc"
     
     // store the original value
-    get_be_param("enable_shrink_memory")
-    get_be_param("write_buffer_size_for_agg")
+    originalParams["enable_shrink_memory"] = get_be_param("enable_shrink_memory")
+    originalParams["write_buffer_size_for_agg"] = get_be_param("write_buffer_size_for_agg")
 
     // the original value is false
     set_be_param("enable_shrink_memory", "true")
@@ -135,7 +98,7 @@ suite("test_insert_with_aggregation_memtable", "nonConcurrent") {
     // insert with no duplicate
     sql """INSERT INTO ${table_name} SELECT *, '{"k1":1, "k2": "hello world", "k3" : [1234], "k4" : 1.10000, "k5" : [[123]]}' FROM numbers("number" = "4096"); """
 
-    reset_be_param("enable_shrink_memory")
-    reset_be_param("write_buffer_size_for_agg")
+    set_original_be_param("enable_shrink_memory", originalParams["enable_shrink_memory"])
+    set_original_be_param("write_buffer_size_for_agg", originalParams["write_buffer_size_for_agg"])
 
 }

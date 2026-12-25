@@ -32,6 +32,7 @@
 
 #include "common/config.h"
 #include "core/column/column_array.h"
+#include "core/column/column_decimal.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -530,6 +531,19 @@ TEST(VariantPathBuilderTest, PromotesCompatibleDecimalScalesInEitherOrderAndInsi
     }
 }
 
+TEST(VariantPathBuilderTest, DecimalPrecisionIgnoresHiddenNullPayload) {
+    // CAST can leave arbitrary payloads in NULL slots. Make the regression deterministic
+    // even when the allocator happens to return zero-filled memory.
+    auto values = ColumnDecimal128V3::create(3, 4);
+    values->get_data()[0] = Decimal128V3(12300);
+    values->get_data()[1] = Decimal128V3(123456789);
+    values->get_data()[2] = Decimal128V3(-23400);
+    auto nulls = ColumnUInt8::create(3, 0);
+    nulls->get_data()[1] = 1;
+    auto column = ColumnNullable::create(std::move(values), std::move(nulls));
+    EXPECT_EQ(segment_v2::variant_decimal_precision(*column), 5);
+}
+
 TEST(VariantPathBuilderTest, EqualFullTypeDoesNotPromoteButDifferentDecimalScaleDoes) {
     VariantBatchBuilder value_builder;
     for (const uint8_t scale : {2, 2, 4}) {
@@ -659,9 +673,33 @@ TEST(VariantPathBuilderTest, StableScalarFastPathPreservesInferenceBoundaries) {
     };
     verify_out_of_range_falls_back(
             [](auto& row, bool invalid) { row.add_date(invalid ? 3'000'000 : 0); });
+    verify_out_of_range_falls_back(
+            [](auto& row, bool invalid) { row.add_date(invalid ? -719468 : 0); });
     verify_out_of_range_falls_back([](auto& row, bool invalid) {
         row.add_timestamp_micros(invalid ? 253'402'300'800'000'000LL : 0, true);
     });
+}
+
+TEST(VariantPathBuilderTest, YearZeroDatesKeepSameTypeAcrossSegments) {
+    VariantBatchBuilder source;
+    // A year-zero date must keep the same grouping key with or without the Gregorian leap day.
+    for (int32_t days : {-719470, -719468, -719469}) {
+        auto row = source.begin_row();
+        row.add_date(days);
+        row.finish();
+    }
+    auto values = source.finish_batch();
+    segment_v2::VariantPathBuilder builder(PathInData("d"));
+    ASSERT_TRUE(builder.append(values.value_at(0), 0).ok());
+    ASSERT_EQ(remove_nullable(builder.type())->get_primitive_type(), TYPE_JSONB);
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 0), R"("0000-02-28")");
+    ASSERT_TRUE(builder.append(values.value_at(1), 1).ok());
+    ASSERT_TRUE(builder.append(values.value_at(2), 2).ok());
+    ASSERT_EQ(remove_nullable(builder.type())->get_primitive_type(), TYPE_JSONB);
+    ASSERT_EQ(builder.column()->size(), 3);
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 0), R"("0000-02-28")");
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 1), R"("0000-03-01")");
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 2), R"("0000-02-29")");
 }
 
 TEST(VariantPathBuilderTest, StableScalarGuardRetainsDecimalAndAppendFailureFallbacks) {
@@ -1023,6 +1061,48 @@ TEST(VariantPathBuilderTest, SelectsMaterializedAndSparsePathsInStableOrder) {
                   (std::vector<std::string> {"a", "b.c", "typed"}));
         EXPECT_EQ(selected_paths(at.sparse), (std::vector<std::string> {"a.c", "z"}));
     }
+}
+
+TEST(VariantShredderTest, InfersPrecisionAfterRescalingMaterializedDecimals) {
+    const auto check = [](__int128 value, UInt32 precision, PrimitiveType primitive) {
+        VariantBatchBuilder batch;
+        for (int i = 0; i < 2; ++i) {
+            auto row = batch.begin_row();
+            auto object = row.start_object();
+            object.add_key(StringRef("price"));
+            row.add_decimal(i == 0 ? value : 1, i == 0 ? 2 : 4, 16);
+            object.finish();
+            row.finish();
+        }
+        auto values = ColumnVariantV2::create();
+        values->insert_encoded_batch(batch.finish_batch());
+        for (const auto layout : {segment_v2::VariantShredderPhysicalLayout::ORDINARY,
+                                  segment_v2::VariantShredderPhysicalLayout::DOC}) {
+            SCOPED_TRACE(static_cast<int>(layout));
+            segment_v2::VariantShredderOptions options;
+            options.physical_layout = layout;
+            options.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+            options.max_subcolumns_count = 8;
+            options.sparse_bucket_count = 1;
+            segment_v2::VariantShredder shredder(std::move(options));
+            ASSERT_TRUE(shredder.append(values->read_view(), 0, values->size()).ok());
+            segment_v2::VariantShreddedColumns result;
+            ASSERT_TRUE(shredder.finish(&result).ok());
+            ASSERT_EQ(result.materialized.size(), 1);
+            const auto& path = result.materialized.front();
+            const auto type = remove_nullable(path.type);
+            EXPECT_EQ(type->get_primitive_type(), primitive);
+            EXPECT_EQ(type->get_precision(), precision);
+            EXPECT_EQ(type->get_scale(), 4);
+            EXPECT_EQ(path.type->to_string(*path.column, 1), "0.0001");
+        }
+    };
+    check(0, 4, TYPE_DECIMAL32);
+    check(-9999999, 9, TYPE_DECIMAL32);
+    check(10000000, 10, TYPE_DECIMAL64);
+    check(9999999999999999LL, 18, TYPE_DECIMAL64);
+    check(-10000000000000000LL, 19, TYPE_DECIMAL128I);
+    check(-static_cast<__int128>(VARIANT_DECIMAL16_MAX / 100), 38, TYPE_DECIMAL128I);
 }
 
 TEST(VariantPathBuilderTest, ShredderReusesCanonicalPathsAcrossAppends) {
@@ -1653,9 +1733,7 @@ protected:
     RowsetSharedPtr create_variant_rowset(const std::vector<std::vector<std::string>>& batches,
                                           int64_t version, int64_t max_rows_per_segment = 200) {
         RowsetWriterContext ctx;
-        RowsetId rowset_id;
-        rowset_id.init(version + 1000);
-        ctx.rowset_id = rowset_id;
+        ctx.rowset_id = _engine_ref->next_rowset_id();
         ctx.rowset_type = BETA_ROWSET;
         ctx.data_dir = _data_dir.get();
         ctx.rowset_state = VISIBLE;
@@ -1745,13 +1823,13 @@ protected:
     }
 
     Status compact_escaped_rowsets(const std::vector<RowsetSharedPtr>& inputs, int group_width,
-                                   int64_t rowset_id, RowsetSharedPtr* output) {
+                                   RowsetSharedPtr* output) {
         auto schema = std::make_shared<TabletSchema>(*_tablet_schema);
         auto paths = std::make_shared<VariantCompactionPathsMap>();
         RETURN_IF_ERROR(variant_util::VariantCompactionUtil::get_extended_compaction_schema(
                 inputs, schema, *paths));
         RowsetWriterContext context;
-        context.rowset_id.init(rowset_id);
+        context.rowset_id = _engine_ref->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = _data_dir.get();
         context.rowset_state = VISIBLE;
@@ -2943,19 +3021,65 @@ static TabletColumn make_string_typed_path_template(std::string_view path) {
     return column;
 }
 
-static TabletColumn make_decimal256_typed_path_template(std::string_view path) {
+static TabletColumn make_decimal_typed_path_template(std::string_view path, const char* type,
+                                                     int precision, int scale) {
     ColumnPB column_pb;
     column_pb.set_unique_id(-1);
     column_pb.set_name(std::string(path));
-    column_pb.set_type("DECIMAL256");
+    column_pb.set_type(type);
     column_pb.set_is_nullable(true);
-    column_pb.set_precision(76);
-    column_pb.set_frac(2);
+    column_pb.set_precision(precision);
+    column_pb.set_frac(scale);
     column_pb.set_pattern_type(PatternTypePB::MATCH_NAME);
 
     TabletColumn column;
     column.init_from_pb(column_pb);
     return column;
+}
+
+TEST_F(VariantColumnWriterReaderTest, DynamicDecimalPreservesTemplatesAndNulls) {
+    init_variant_tablet(11423, 3);
+    auto fixed = make_decimal_typed_path_template("fixed", "DECIMAL128I", 28, 4);
+    _tablet_schema->mutable_column_by_uid(1).add_sub_column(fixed);
+
+    VariantBatchBuilder batch;
+    for (int i = 0; i < 3; ++i) {
+        auto row = batch.begin_row();
+        auto object = row.start_object();
+        if (i != 1) {
+            object.add_key(StringRef("fixed"));
+            row.add_decimal(123, 2, 4);
+            object.add_key(StringRef("price"));
+            row.add_decimal(i == 0 ? -123 : 1, i == 0 ? 2 : 4, 8);
+        }
+        object.add_key(StringRef("zero"));
+        row.add_decimal(0, 0, 4);
+        object.finish();
+        row.finish();
+    }
+    auto source = ColumnVariantV2::create();
+    source->insert_encoded_batch(batch.finish_batch());
+    SegmentFooterPB footer;
+    std::string file_path;
+    const auto type = std::make_shared<DataTypeVariantV2>(3, false);
+    ASSERT_TRUE(write_variant_segment(source->get_ptr(), type, "decimal_template", &footer,
+                                      &file_path, 1)
+                        .ok());
+    const auto check = [&](const char* name, FieldType field, int precision, int scale) {
+        const auto* meta = find_footer_column_meta_by_relative_path(footer, name);
+        ASSERT_NE(meta, nullptr) << name;
+        EXPECT_EQ(meta->type(), static_cast<int>(field)) << name;
+        EXPECT_EQ(meta->precision(), precision) << name;
+        EXPECT_EQ(meta->frac(), scale) << name;
+    };
+    check("fixed", FieldType::OLAP_FIELD_TYPE_DECIMAL128I, 28, 4);
+    check("price", FieldType::OLAP_FIELD_TYPE_DECIMAL32, 5, 4);
+    check("zero", FieldType::OLAP_FIELD_TYPE_DECIMAL32, 1, 0);
+    std::vector<std::optional<std::string>> actual;
+    ASSERT_TRUE(read_variant_root_rows(footer, file_path, &actual).ok());
+    EXPECT_EQ(actual, (std::vector<std::optional<std::string>> {
+                              R"({"fixed":1.23,"price":-1.23,"zero":0})", R"({"zero":0})",
+                              R"({"fixed":1.23,"price":0.0001,"zero":0})"}));
 }
 
 TEST_P(VariantWriterCompatibilityTest, typed_path_and_sparse_round_trip) {
@@ -3109,7 +3233,7 @@ TEST_F(VariantColumnWriterReaderTest,
                      /*is_nullable=*/true);
     _tablet_schema = std::make_shared<TabletSchema>();
     _tablet_schema->init_from_pb(schema_pb);
-    auto wide = make_decimal256_typed_path_template("wide");
+    auto wide = make_decimal_typed_path_template("wide", "DECIMAL256", 76, 2);
     _tablet_schema->mutable_column_by_uid(1).add_sub_column(wide);
     init_tablet_from_current_schema(11018);
 
@@ -9427,9 +9551,7 @@ TEST_F(VariantColumnWriterReaderTest, test_compaction_nokey_variant_uid0) {
     ASSERT_TRUE(st.ok()) << st.to_string();
 
     RowsetWriterContext ctx;
-    RowsetId rowset_id;
-    rowset_id.init(9999);
-    ctx.rowset_id = rowset_id;
+    ctx.rowset_id = _engine_ref->next_rowset_id();
     ctx.rowset_type = BETA_ROWSET;
     ctx.data_dir = _data_dir.get();
     ctx.rowset_state = VISIBLE;
@@ -9460,8 +9582,7 @@ TEST_F(VariantColumnWriterReaderTest, legacy_v1_segment_compaction_preserves_ful
 
     constexpr std::string_view FIXTURE =
             "./be/test/storage/test_data/variant/legacy_v1_compaction/segment_0.dat";
-    RowsetId legacy_rowset_id;
-    legacy_rowset_id.init(12002);
+    const auto legacy_rowset_id = _engine_ref->next_rowset_id();
     const std::string legacy_segment_path =
             local_segment_path(_tablet->tablet_path(), legacy_rowset_id.to_string(), 0);
     Status status =
@@ -9524,9 +9645,7 @@ TEST_F(VariantColumnWriterReaderTest, legacy_v1_segment_compaction_preserves_ful
     ASSERT_TRUE(status.ok()) << status;
 
     RowsetWriterContext context;
-    RowsetId output_rowset_id;
-    output_rowset_id.init(12004);
-    context.rowset_id = output_rowset_id;
+    context.rowset_id = _engine_ref->next_rowset_id();
     context.rowset_type = BETA_ROWSET;
     context.data_dir = _data_dir.get();
     context.rowset_state = VISIBLE;
@@ -9999,6 +10118,9 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
             auto array = row.start_array();
             const bool high_scale = (index == 1) != reverse;
             row.add_decimal(high_scale ? 12345 : 123, high_scale ? 4 : 2, 16);
+            if (!high_scale) {
+                row.add_null();
+            }
             array.finish();
             row.finish();
         }
@@ -10015,6 +10137,7 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
         std::vector<std::string> ref_rows;
         ASSERT_TRUE(read_extracted_variant_rows(ref_footer, ref_path, &ref_rows).ok());
         ASSERT_EQ(ref_footer.columns(0).children_columns(0).frac(), 4);
+        EXPECT_EQ(ref_footer.columns(0).children_columns(0).precision(), 5);
 
         struct ChunkGuard {
             ChunkGuard() { VariantSubcolumnWriter::set_chunk_values_for_test(1); }
@@ -10030,6 +10153,7 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
         ASSERT_TRUE(read_extracted_variant_rows(chunked_footer, chunked_path, &chunked_rows).ok());
         EXPECT_EQ(chunked_rows, ref_rows);
         EXPECT_EQ(chunked_footer.columns(0).children_columns(0).frac(), 4);
+        EXPECT_EQ(chunked_footer.columns(0).children_columns(0).precision(), 5);
     }
 }
 
@@ -10088,7 +10212,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysSurviveWholeValueAndDocCompacti
                                 .ok());
         }
         RowsetWriterContext context;
-        context.rowset_id.init(doc ? 12345 : 12344);
+        context.rowset_id = _engine_ref->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = _data_dir.get();
         context.rowset_state = VISIBLE;
@@ -10142,7 +10266,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysChangeLayoutAcrossTwoRealCompac
         const std::vector<std::string> percent(5, R"({"a%2Eb":302})");
         auto second = create_variant_rowset({percent}, 2);
         RowsetSharedPtr output;
-        auto status = compact_escaped_rowsets({first, second}, width, 22400, &output);
+        auto status = compact_escaped_rowsets({first, second}, width, &output);
         ASSERT_TRUE(status.ok()) << status;
         ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
         EXPECT_EQ(metas.columns(0).variant_path_encoding(), 1);
@@ -10158,7 +10282,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysChangeLayoutAcrossTwoRealCompac
         const std::vector<std::string> dot(8, R"({"a.b":103})");
         auto third = create_variant_rowset({dot}, 3);
         RowsetSharedPtr final_output;
-        status = compact_escaped_rowsets({output, third}, width, 22401, &final_output);
+        status = compact_escaped_rowsets({output, third}, width, &final_output);
         ASSERT_TRUE(status.ok()) << status;
         ASSERT_TRUE(read_rowset_metas(final_output, &metas).ok());
         EXPECT_EQ(metas.columns(0).variant_path_encoding(), 1);
@@ -10205,7 +10329,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedDocCompactionMixesHybridAndDocOnlyS
         EXPECT_EQ(stats.materialized_columns, 0);
     }
     RowsetSharedPtr output;
-    auto status = compact_escaped_rowsets({first, second}, 1, 22420, &output);
+    auto status = compact_escaped_rowsets({first, second}, 1, &output);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
     VariantStorageParseWriteResult stats;
@@ -10218,7 +10342,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedDocCompactionMixesHybridAndDocOnlyS
     EXPECT_EQ(actual, std::vector<std::string>(6, json));
     auto third = create_variant_rowset({{json}}, 3);
     RowsetSharedPtr final_output;
-    status = compact_escaped_rowsets({output, third}, 2, 22421, &final_output);
+    status = compact_escaped_rowsets({output, third}, 2, &final_output);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_TRUE(read_rowset_metas(final_output, &metas).ok());
     collect_variant_footer_stats(metas, 0, &stats);
@@ -10240,7 +10364,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedUnlimitedAndFiniteCapsUseVerticalGr
             auto first = create_variant_rowset({{jsons[0], jsons[1]}}, 1);
             auto second = create_variant_rowset({{jsons[2]}}, 2);
             RowsetSharedPtr output;
-            auto status = compact_escaped_rowsets({first, second}, width, 22430, &output);
+            auto status = compact_escaped_rowsets({first, second}, width, &output);
             ASSERT_TRUE(status.ok()) << status;
             SegmentFooterPB metas;
             ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
@@ -10469,7 +10593,7 @@ TEST_F(VariantColumnWriterReaderTest, CrossEncodingVariantSinkPreservesObjectsAn
                     _tablet_schema = target;
                     init_tablet_from_current_schema(12611, format);
                     RowsetWriterContext context;
-                    context.rowset_id.init(12612);
+                    context.rowset_id = _engine_ref->next_rowset_id();
                     context.rowset_type = BETA_ROWSET;
                     context.rowset_state = VISIBLE;
                     context.data_dir = _data_dir.get();

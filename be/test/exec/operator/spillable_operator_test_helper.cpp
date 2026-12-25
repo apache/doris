@@ -30,7 +30,6 @@
 
 #include "exec/operator/spill_counters.h"
 #include "exec/spill/local_spill_data_dir.h"
-#include "io/fs/local_file_system.h"
 #include "testutil/creators.h"
 
 namespace doris {
@@ -86,24 +85,25 @@ void SpillableOperatorTestHelper::SetUp() {
     EXPECT_TRUE(st.ok()) << "create descriptor table failed: " << st.to_string();
     runtime_state->set_desc_tbl(desc_tbl);
 
-    auto spill_data_dir =
-            std::make_unique<LocalSpillDataDir>("./ut_dir/spill_test", 1024L * 1024 * 4);
-    st = io::global_local_filesystem()->create_directory(spill_data_dir->path(), false);
-    EXPECT_TRUE(st.ok()) << "create directory: " << spill_data_dir->path()
-                         << " failed: " << st.to_string();
     std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> data_map;
-    data_map.emplace("test", std::move(spill_data_dir));
-
-    auto* spill_file_manager = new SpillFileManager(std::move(data_map));
-    ExecEnv::GetInstance()->_spill_file_mgr = spill_file_manager;
-    st = spill_file_manager->init();
+    data_map.emplace("test", std::make_unique<LocalSpillDataDir>(_spill_dir.path().string(),
+                                                                 1024L * 1024 * 4));
+    _spill_file_manager = std::make_unique<SpillFileManager>(std::move(data_map));
+    auto* env = ExecEnv::GetInstance();
+    _previous_spill_file_manager = env->_spill_file_mgr;
+    env->_spill_file_mgr = _spill_file_manager.get();
+    st = _spill_file_manager->init();
     EXPECT_TRUE(st.ok()) << "init spill file manager failed: " << st.to_string();
 }
 
 void SpillableOperatorTestHelper::TearDown() {
+    pipeline_task.reset();
     runtime_state.reset();
-    doris::ExecEnv::GetInstance()->spill_file_mgr()->stop();
-    SAFE_DELETE(ExecEnv::GetInstance()->_spill_file_mgr);
+    // QueryContext removes its spill directories through the installed manager.
+    query_ctx.reset();
+    _spill_file_manager->stop();
+    ExecEnv::GetInstance()->_spill_file_mgr = _previous_spill_file_manager;
+    _spill_file_manager.reset();
 }
 
 } // namespace doris

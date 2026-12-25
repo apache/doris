@@ -118,6 +118,19 @@ public class NereidsSortedPartitionsCacheManager {
         }
     }
 
+    /** Single-pass ID-based eviction for a batch of modified tables. */
+    public void invalidateTables(Set<Long> tableIds) {
+        if (tableIds == null || tableIds.isEmpty()) {
+            return;
+        }
+        partitionCaches.asMap().entrySet().removeIf(entry -> tableIds.contains(entry.getValue().tableId));
+    }
+
+    @VisibleForTesting
+    public boolean containsTable(String catalog, String db, String table) {
+        return partitionCaches.getIfPresent(new TableIdentifier(catalog, db, table)) != null;
+    }
+
     public void invalidateDatabase(String catalog, String db) {
         partitionCaches.asMap().keySet().removeIf(key -> key.catalog.equals(catalog) && key.db.equals(db));
     }

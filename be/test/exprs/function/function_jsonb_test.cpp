@@ -1140,6 +1140,43 @@ TEST(FunctionJsonbTEST, JsonContainsConstNullablePathMultiRows) {
               PaddedPODArray<UInt8>({0, 1, 0}));
 }
 
+TEST(FunctionJsonbTEST, JsonLengthAfterRecursiveWildcard) {
+    const STRING doc = R"({"qty":7,"order":{"qty":2},"items":[10,20,30]})";
+    const InputTypeSet types = {PrimitiveType::TYPE_JSONB, PrimitiveType::TYPE_VARCHAR};
+    const DataSet rows = {
+            {{doc, STRING("$.qty")}, INT(1)},
+            {{doc, STRING("$**.qty")}, INT(2)},
+            {{doc, STRING("$.qty")}, INT(1)},
+            {{doc, STRING("$.items")}, INT(3)},
+    };
+    ASSERT_TRUE((check_function<DataTypeInt32, true>("json_length", types, rows).ok()));
+}
+
+TEST(FunctionJsonbTEST, JsonContainsAfterRecursiveWildcard) {
+    const STRING doc = R"({"qty":7,"order":{"qty":2},"items":[10,20,30]})";
+    const InputTypeSet types = {PrimitiveType::TYPE_JSONB, PrimitiveType::TYPE_JSONB,
+                                PrimitiveType::TYPE_VARCHAR};
+    const DataSet rows = {
+            {{doc, STRING("2"), STRING("$.qty")}, BOOLEAN(false)},
+            {{doc, STRING("2"), STRING("$**.qty")}, BOOLEAN(true)},
+            {{doc, STRING("2"), STRING("$.qty")}, BOOLEAN(false)},
+            {{doc, STRING("2"), STRING("$.items")}, BOOLEAN(false)},
+    };
+    ASSERT_TRUE((check_function<DataTypeBool, true>("json_contains", types, rows).ok()));
+}
+
+TEST(FunctionJsonbTEST, JsonExtractAfterRecursiveWildcard) {
+    const STRING doc = R"({"qty":7,"order":{"qty":2},"items":[10,20,30]})";
+    const InputTypeSet types = {PrimitiveType::TYPE_JSONB, PrimitiveType::TYPE_VARCHAR};
+    const DataSet rows = {
+            {{doc, STRING("$.qty")}, STRING("7")},
+            {{doc, STRING("$**.qty")}, STRING("[7,2]")},
+            {{doc, STRING("$.qty")}, STRING("7")},
+            {{doc, STRING("$.items")}, STRING("[10,20,30]")},
+    };
+    ASSERT_TRUE((check_function<DataTypeJsonb, true>("json_extract", types, rows).ok()));
+}
+
 TEST(FunctionJsonbTEST, JsonbModifyMissingPathParent) {
     InputTypeSet input_types = {PrimitiveType::TYPE_JSONB, PrimitiveType::TYPE_VARCHAR,
                                 PrimitiveType::TYPE_JSONB};

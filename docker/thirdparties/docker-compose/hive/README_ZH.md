@@ -60,7 +60,18 @@ Hive 启动被拆分为三层互相独立的抽象：
 | `test` | `scripts/data/test/` | 轻量级冒烟测试数据 |
 | `preinstalled_hql` | `scripts/create_preinstalled_scripts/*.hql` | 约 77 个 HQL 文件，通过 `xargs -P` 并行执行 |
 | `view` | `scripts/create_view_scripts/create_view.hql` | View 定义 |
-| `paimon_hms` | `scripts/create_external_paimon_scripts/create_paimon_tables.hql` | 注册到 HMS 的 Paimon 表（`hdfs_db`、`ali_db` 等），仅在 `enablePaimonHms=true` 时纳入 |
+
+每个 Paimon HMS provider 对应独立的 P2 用例 `test_paimon_hms_catalog_<provider>`。
+External 回归通过 `PAIMON_HMS_PROVIDERS` 选择用例，默认选择 `hdfs,oss,obs,cos,s3,gcs`。
+加入 `kerberos` 后，对应的用例通过独立的 Kerberos HMS 和 HDFS 环境建表写入。
+在 Doris 节点上将 keytab 放在 `/keytabs`，也可以用回归配置 `kerberosPrimaryKeytabDir` 指定目录。
+普通 HDFS 和对象存储测试表由 Doris 在 `ci/paimon-hms/` 的本轮独立目录创建。
+使用 External 配置点跑时，传入 `-g p2 -xg p1 -s test_paimon_hms_catalog_<provider>`。
+`test_paimon_hms_catalog_semantics` 通过 Hive3 和本地 Iceberg MinIO 验证快照、刷新和读取路径。
+
+启用 Hive 和 Iceberg HMS 的 GCS 用例时，设置 `enableGCS=true`，把 `gcsBucket`、`gcsEndpoint`、`gcsAccessKey` 和 `gcsSecretKey` 同时传给 Hive3 和回归任务。Hive3 通过 Hadoop S3A 访问该桶的 GCS XML API，表位置继续使用 `gs://`。HMAC 模式要求使用兼容 DNS 的桶名。
+
+使用私有 fixture 存储时，CI 可先带鉴权下载到 `HIVE_FIXTURE_ARTIFACT_DIR`，文件保留对象键的目录结构。数据和 baseline 在 `regression/datalake/pipeline_data/` 下，辅助 JAR 在 `regression/docker/hive3/` 下。Hive 优先使用预取文件，缺失时从已配置的 endpoint 下载。
 
 ### Layer 3 — 按版本自动选文件
 
@@ -75,7 +86,7 @@ Hive 启动被拆分为三层互相独立的抽象：
 
 ## 状态存储：Docker 命名卷 + OSS Baseline
 
-Hive 运行态（HDFS 数据、Postgres Metastore、模块 SHA 记录）存放在**每个版本 4 个 Docker 命名卷**中，不再使用宿主机 bind mount。共享卷前缀固定为 `doris-shared`。
+Hive 运行态（HDFS 数据、Postgres Metastore、模块 SHA 记录）存放在**每个版本 4 个 Docker 命名卷**中，不再使用宿主机 bind mount。共享卷前缀默认为 `doris-shared`。隔离测试卷时设置 `HIVE_SHARED_ID`，并为容器指定独立的 `CONTAINER_UID`。
 
 | 卷 | 挂载位置 |
 |---|---|
@@ -98,11 +109,11 @@ Hive 运行态（HDFS 数据、Postgres Metastore、模块 SHA 记录）存放�
 
 恢复流程：
 
-1. 先在 `${HIVE_BASELINE_TARBALL_CACHE:-docker/thirdparties/docker-compose/hive/scripts/baseline}/<hive_version>-baseline-<version>.tar.gz` 查找本地缓存。
-2. 未命中缓存时，从 `https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/hive_baseline/<hive_version>-baseline-<version>.tar.gz` 下载。
-3. 再查找 `${HIVE_BASELINE_TARBALL_CACHE:-docker/thirdparties/docker-compose/hive/scripts/baseline}/<hive_version>-baseline-<version>/` 这个解压缓存目录；如果不存在，就把 tarball 解压到这里一次。
-4. 使用单个 `alpine tar` 容器把解压缓存目录恢复到 4 个卷中。
-5. bump `HIVE_BASELINE_VERSION` 后，本地缓存文件名和自动拼接的 OSS URL 会同时变化，因此 CI 主机会重新下载新发布的 baseline，而不是复用旧缓存。
+1. 先检查四卷目录结构与 `.extract.ready` 中的格式版本、baseline 版本和归档 SHA-256。匹配 `fixture-baselines.manifest` 时直接使用解压缓存。
+2. 缓存未命中时，校验本地归档或下载到临时文件，SHA-256 通过后再解压并发布缓存。
+3. 用一个 Alpine 容器恢复四卷。复制失败时先清空半恢复的卷，若清理失败则停止。没有可用 baseline 时，`refresh` 从零初始化数据，`fast` 报错。`--no-load-data` 始终跳过初始化和模块刷新。
+
+`prepare-hive-runtime.sh` 在宿主机准备只读 JAR 目录。启动器在其他组件启动期间运行一次 `prepare-hive-data.sh`，按所选版本准备数据。更新远端数据或 JAR 时，同步更新 `fixture-archives.manifest` 或 `fixture-jars.manifest` 中的相对路径和 SHA-256。测试镜像可通过 `HIVE_FIXTURE_URL_PREFIX` 指定桶根地址，默认使用 `https://${s3BucketName}.${s3Endpoint}`。
 
 相关环境变量：
 
@@ -124,7 +135,7 @@ bash docker/thirdparties/docker-compose/hive/scripts/snapshot-hive-baseline.sh \
 ```
 
 然后把得到的 tarball 上传到 `oss://<s3BucketName>/regression/datalake/pipeline_data/hive_baseline/hive3-baseline-<version>.tar.gz`（`hive2` 同理）。
-发布新 baseline 时，只需要在 `docker/thirdparties/custom_settings.env` 中更新一次 `HIVE_BASELINE_VERSION`，随后按相同版本号生成并上传对应 tarball。
+发布新 baseline 时，按新版本号生成并上传两份归档，然后一起更新 `custom_settings.env` 中的 `HIVE_BASELINE_VERSION` 和 `fixture-baselines.manifest` 中的路径与 SHA-256。
 
 ---
 
@@ -133,7 +144,8 @@ bash docker/thirdparties/docker-compose/hive/scripts/snapshot-hive-baseline.sh \
 ### 启动 / 停止
 
 ```bash
-# 启动 Hive3（默认为 refresh 模式）
+# Hive3 冷启动默认以 refresh 模式下载预置资源。
+export ossBucket="<预置资源桶>" ossEndpoint="<OSS endpoint 主机名>"
 ./docker/thirdparties/run-thirdparties-docker.sh -c hive3
 
 # 启动 Hive2
@@ -145,6 +157,39 @@ bash docker/thirdparties/docker-compose/hive/scripts/snapshot-hive-baseline.sh \
 # 停止 Hive3
 ./docker/thirdparties/run-thirdparties-docker.sh -c hive3 --stop
 ```
+
+### 启用 Hive 预制快照
+
+设置 `THIRD_PARTY_PREBAKE_ENABLED=1` 后，完整加载数据且 `--hive-modules all` 时，`rebuild` 和 `refresh` 都优先按精确指纹恢复。需要强制从零构建时，设置 `THIRD_PARTY_PREBAKE_ENABLED=0` 并使用 `--hive-mode rebuild`。下方启动模式表描述默认关闭预制快照时的行为。停止、`fast`、`--no-load-data` 和模块子集均不拉取快照。
+
+| 变量 | 用途 |
+|---|---|
+| `THIRD_PARTY_PREBAKE_REGISTRY` | 镜像仓库主机名，可带端口，不带 URL 协议头 |
+| `THIRD_PARTY_PREBAKE_NAMESPACE` | 统一命名空间，其下分别使用 `hive2`、`hive3` 和 `iceberg` 仓库 |
+| `HIVE2_PREBAKE_IMAGE_REPO`、`HIVE3_PREBAKE_IMAGE_REPO`、`ICEBERG_PREBAKE_IMAGE_REPO` | 组件级配置优先于命名空间。仅 Iceberg 兼容旧变量 `THIRD_PARTY_PREBAKE_IMAGE_REPO` 作为最后一级回退。 |
+| `THIRD_PARTY_PREBAKE_USER`、`THIRD_PARTY_PREBAKE_PASSWORD` | 可信任务可成对注入，显式登录使用临时 Docker 配置。消费端建议只授予拉取权限。 |
+| `THIRD_PARTY_PREBAKE_LOGIN_TIMEOUT`、`THIRD_PARTY_PREBAKE_PULL_TIMEOUT`、`THIRD_PARTY_PREBAKE_PUSH_TIMEOUT` | 超时秒数必须是正整数，默认分别为 60、900 和 3600 |
+
+制包端要求输入文件已提交、`CONTAINER_UID` 独立、使用 Linux amd64 rootless Docker，并在仓库开启标签不可覆盖。导出会重置所选版本的四个卷，从零构建并检查 HS2、HDFS 和模块摘要，审计 Metastore 持久化地址，确认 PostgreSQL 正常关闭。数据镜像仅包含 `manifest.json` 和 `snapshot.tar.gz`，没有服务入口。
+
+```bash
+fixture=docker/thirdparties/docker-compose/hive
+launcher=docker/thirdparties/run-thirdparties-docker.sh
+fp=$(bash "$fixture/prebake.sh" fingerprint hive3)
+bash "$fixture/prebake.sh" export hive3
+# 将导出结果中的完整 repository@sha256:... 赋给 CANDIDATE
+export THIRD_PARTY_PREBAKE_ENABLED=1
+HIVE3_PREBAKE_CANDIDATE="${CANDIDATE:?}" bash "$launcher" -c hive3 --hive-mode rebuild --hive-modules all
+grep -F 'PREBAKE_SUMMARY component=hive3 result=hit ' docker/thirdparties/logs/start_hive3.log
+bash "$fixture/prebake.sh" verify hive3 --mode restore
+# 先验证冷拉命中，再写入脏数据并重新恢复，确认已清理后才提升标签
+bash "$fixture/prebake.sh" promote hive3 "$CANDIDATE" "$fp"
+bash "$launcher" -c hive2,hive3 --hive-mode rebuild --hive-modules all
+```
+
+Hive2 使用 `hive2` 和 `HIVE2_PREBAKE_CANDIDATE`。直接消费正式指纹标签时，不设置两套候选变量。命中后优先通过 `type=image` 只读挂载数据镜像。旧版引擎自动使用 `docker cp`，需要为归档副本预留空间。消费端检查清单、摘要、四卷、PG 属主、HDFS 身份、模块状态及代表性查询，只准备运行时 JAR。快照模块摘要根据所选源文件和锁定的数据包摘要计算，消费端没有原始解压数据也可复核。
+
+两个版本独立回退，每个版本依次尝试已校验的 OSS baseline 和冷建。清理失败或恢复被中断时终止启动。在 `docker/thirdparties/logs/start_hive{2,3}.log` 中检查 `PREBAKE_SUMMARY`，回退后启动成功仍算未命中。离线用例入口为 `bash docker/thirdparties/test/hive-prebake-test.sh`。
 
 ### 启动模式（`--hive-mode`）
 
@@ -349,6 +394,7 @@ psql -h 127.0.0.1 -p 5732 -U postgres -d metastore \
 
 | 日志文件 | 内容 |
 |---|---|
+| `docker/thirdparties/logs/start_hive_prepare.log` | 两个版本共用的解压和下载日志 |
 | `docker/thirdparties/logs/start_hive3.log` | Hive3 完整启动日志 |
 | `docker/thirdparties/logs/start_hive2.log` | Hive2 完整启动日志 |
 

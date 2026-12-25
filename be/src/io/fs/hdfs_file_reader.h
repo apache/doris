@@ -53,7 +53,7 @@ public:
 
     const Path& path() const override { return _path; }
 
-    size_t size() const override { return _handle->file_size(); }
+    size_t size() const override { return _file_size; }
 
     bool closed() const override { return _closed.load(std::memory_order_acquire); }
 
@@ -67,11 +67,22 @@ protected:
                            const IOContext* io_ctx);
 
 private:
+    void _end_read();
+
+    // A failed read sets kReadFailed, and each read adds kOneRead while it runs. Both live in one
+    // atomic so that a read sees a failure in the same step that starts or ends it.
+    static constexpr uint32_t kReadFailed = 1;
+    static constexpr uint32_t kOneRead = 2;
+
     Path _path;
     std::string _fs_name;
     FileHandleCache::Accessor _accessor;
-    CachedHdfsFileHandle* _handle = nullptr; // owned by _cached_file_handle
+    CachedHdfsFileHandle* _handle = nullptr; // owned by _accessor
+    size_t _file_size = 0;
     std::atomic<bool> _closed = false;
+    std::atomic<uint32_t> _read_state = 0;
+    // Set by the read that destroys the broken handle, so that it is destroyed only once.
+    std::atomic<bool> _handle_destroyed = false;
     int64_t _mtime;
 };
 } // namespace doris::io

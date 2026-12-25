@@ -29,6 +29,7 @@ public class ColumnStatisticBuilder {
     private double ndv;
     private double avgSizeByte;
     private double numNulls;
+    private boolean nullCountUnknown;
     private double dataSize;
     private double minValue = Double.NEGATIVE_INFINITY;
     private double maxValue = Double.POSITIVE_INFINITY;
@@ -50,6 +51,7 @@ public class ColumnStatisticBuilder {
         this.ndv = columnStatistic.ndv;
         this.avgSizeByte = columnStatistic.avgSizeByte;
         this.numNulls = columnStatistic.numNulls;
+        this.nullCountUnknown = columnStatistic.nullCountUnknown;
         this.dataSize = columnStatistic.dataSize;
         this.minValue = columnStatistic.minValue;
         this.maxValue = columnStatistic.maxValue;
@@ -71,6 +73,7 @@ public class ColumnStatisticBuilder {
         this.ndv = columnStatistic.ndv;
         this.avgSizeByte = columnStatistic.avgSizeByte;
         this.numNulls = columnStatistic.numNulls;
+        this.nullCountUnknown = columnStatistic.nullCountUnknown;
         this.dataSize = columnStatistic.dataSize;
         this.minValue = columnStatistic.minValue;
         this.maxValue = columnStatistic.maxValue;
@@ -97,8 +100,27 @@ public class ColumnStatisticBuilder {
         return this;
     }
 
+    public boolean isNullCountUnknown() {
+        return nullCountUnknown;
+    }
+
+    /** A numeric placeholder from an NDV-only input cannot establish a measured zero. */
+    public ColumnStatisticBuilder setDerivedNullCount(double value, boolean unknown) {
+        // An unknown input does not erase the measured contribution of another input.
+        this.numNulls = value;
+        this.nullCountUnknown = unknown;
+        return this;
+    }
+
     public ColumnStatisticBuilder setNumNulls(double numNulls) {
         this.numNulls = numNulls;
+        this.nullCountUnknown = false;
+        return this;
+    }
+
+    public ColumnStatisticBuilder setNullCountUnknown() {
+        this.numNulls = 0;
+        this.nullCountUnknown = true;
         return this;
     }
 
@@ -195,11 +217,11 @@ public class ColumnStatisticBuilder {
         if (original == null && !isUnknown) {
             original = new ColumnStatistic(count, ndv, null, avgSizeByte, numNulls,
                     dataSize, minValue, maxValue, minExpr, maxExpr,
-                    isUnknown, updatedTime, hotValues);
+                    isUnknown, updatedTime, hotValues, nullCountUnknown);
         }
         ColumnStatistic colStats = new ColumnStatistic(count, ndv, original, avgSizeByte, numNulls,
                 dataSize, minValue, maxValue, minExpr, maxExpr,
-                isUnknown, updatedTime, hotValues);
+                isUnknown, updatedTime, hotValues, nullCountUnknown);
         return colStats;
     }
 

@@ -53,6 +53,7 @@ import org.mockito.Mockito;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -179,6 +180,17 @@ public class S3TableValuedFunctionTest {
                     .fetchTableStructureAsync(Mockito.any(), Mockito.any());
             Assertions.assertEquals(2, tvf.getFileStatuses().size());
         }
+    }
+
+    @Test
+    public void avroSchemaInferenceRejectsAnIncapablePinnedBackendBeforeRpc() throws Exception {
+        Map<String, String> properties = new HashMap<>(PROPERTIES);
+        properties.put("format", "avro");
+        S3TableValuedFunction tvf = Mockito.spy(new S3TableValuedFunction(properties,
+                Collections.singletonList(file("a.avro", 10))));
+        Mockito.doReturn(new Backend(1L, "127.0.0.1", 9050)).when(tvf).getBackend();
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, tvf::getTableColumns);
+        Assertions.assertTrue(error.getMessage().contains("native-avro-reader"));
     }
 
     private S3TableValuedFunction tvf() throws Exception {

@@ -217,6 +217,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         Table table = transaction.getTable();
         // Shared rewrite transactions can reuse beginWrite; every native sink still enforces this boundary.
         IcebergEncryptionRead.checkWrite(table);
+        IcebergEncryptionRead.checkRestWrite(table, catalogProps.getFlavor(), context);
         validateBoundWriteMetadata(table, handle);
         validateBoundWriteColumns(table, schemaContext, handle, writeContext.getWriteOperation());
 
@@ -934,13 +935,9 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         tSink.setFileFormat(toTFileFormatType(schemaContext.getFileFormat()));
         tSink.setCompressionType(toTFileCompressType(schemaContext.getFileCompression()));
 
-        // Hadoop config: BE-canonical static catalog creds (AWS_*/dfs) plus the REST per-table vended overlay
-        // (see buildHadoopConfig), mirroring legacy IcebergTableSink + the scan-side credential assembly.
-        tSink.setHadoopConfig(buildHadoopConfig(table));
-
-        // Output location: normalized for the BE writer, raw kept as the original; the BE file type comes
-        // from the engine (broker-aware). All vended-aware so a REST catalog's path still resolves.
+        // Normalize the output path and build the writer configuration from the same session.
         LocationFields location = resolveLocationFields(table, schemaContext.getDataLocation());
+        tSink.setHadoopConfig(location.hadoopConfig);
         tSink.setOutputPath(location.outputPath);
         tSink.setFileType(location.fileType);
         if (!location.brokerAddresses.isEmpty()) {
@@ -1012,9 +1009,8 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         tSink.setDeleteType(TFileContent.POSITION_DELETES);
         tSink.setFileFormat(toTFileFormatType(schemaContext.getFileFormat()));
         tSink.setCompressType(toTFileCompressType(schemaContext.getFileCompression()));
-        tSink.setHadoopConfig(buildHadoopConfig(table));
-
         LocationFields location = resolveLocationFields(table, schemaContext.getDataLocation());
+        tSink.setHadoopConfig(location.hadoopConfig);
         tSink.setOutputPath(location.outputPath);
         tSink.setTableLocation(location.rawLocation);
         tSink.setFileType(location.fileType);
@@ -1085,9 +1081,8 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
 
         tSink.setFileFormat(toTFileFormatType(schemaContext.getFileFormat()));
         tSink.setCompressionType(toTFileCompressType(schemaContext.getFileCompression()));
-        tSink.setHadoopConfig(buildHadoopConfig(table));
-
         LocationFields location = resolveLocationFields(table, schemaContext.getDataLocation());
+        tSink.setHadoopConfig(location.hadoopConfig);
         tSink.setOutputPath(location.outputPath);
         tSink.setOriginalOutputPath(location.rawLocation);
         tSink.setTableLocation(location.rawLocation);
@@ -1147,13 +1142,9 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
      * the raw data location, the normalized BE write path, and the BE file type — all vended-aware so a REST
      * catalog's object-store path still resolves. Used by all three sink dialects.
      */
-    private LocationFields resolveLocationFields(Table table) {
-        return resolveLocationFields(table, dataLocation(table));
-    }
-
     private LocationFields resolveLocationFields(Table table, String rawLocation) {
         Map<String, String> vendedToken = IcebergScanPlanProvider.extractVendedToken(
-                table, IcebergScanPlanProvider.restVendedCredentialsEnabled(properties));
+                table, IcebergScanPlanProvider.restVendedCredentialsEnabled(properties), rawLocation);
         if (context != null) {
             TFileType fileType = TFileType.valueOf(storage().getBackendFileType(rawLocation, vendedToken));
             // A broker backend (ofs://, gfs:// -> FILE_BROKER) must also carry the broker addresses, or BE
@@ -1163,9 +1154,11 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
             List<TNetworkAddress> brokerAddresses = fileType == TFileType.FILE_BROKER
                     ? resolveBrokerAddresses() : Collections.emptyList();
             return new LocationFields(rawLocation,
-                    storage().normalizeStorageUri(rawLocation, vendedToken), fileType, brokerAddresses);
+                    storage().normalizeStorageUri(rawLocation, vendedToken), fileType, brokerAddresses,
+                    buildHadoopConfig(vendedToken));
         }
-        return new LocationFields(rawLocation, rawLocation, TFileType.FILE_S3, Collections.emptyList());
+        return new LocationFields(rawLocation, rawLocation, TFileType.FILE_S3, Collections.emptyList(),
+                Collections.emptyMap());
     }
 
     /**
@@ -1194,9 +1187,11 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         private final String outputPath;
         private final TFileType fileType;
         private final List<TNetworkAddress> brokerAddresses;
+        private final Map<String, String> hadoopConfig;
 
         LocationFields(String rawLocation, String outputPath, TFileType fileType,
-                List<TNetworkAddress> brokerAddresses) {
+                List<TNetworkAddress> brokerAddresses, Map<String, String> hadoopConfig) {
+            this.hadoopConfig = hadoopConfig;
             this.rawLocation = rawLocation;
             this.outputPath = outputPath;
             this.fileType = fileType;
@@ -1204,7 +1199,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         }
     }
 
-    private Map<String, String> buildHadoopConfig(Table table) {
+    private Map<String, String> buildHadoopConfig(Map<String, String> vendedToken) {
         Map<String, String> merged = new HashMap<>();
         if (context != null) {
             // Static catalog credentials in BE-canonical form (AWS_* for object stores, dfs/hadoop for HDFS),
@@ -1221,9 +1216,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
             }
             // REST per-table vended overlay (colliding key takes the vended value — legacy/scan precedence): a
             // vending catalog's static storage map is empty by design, so the vended creds are the only ones.
-            merged.putAll(storage().vendStorageCredentials(
-                    IcebergScanPlanProvider.extractVendedToken(
-                            table, IcebergScanPlanProvider.restVendedCredentialsEnabled(properties))));
+            merged.putAll(storage().vendStorageCredentials(vendedToken));
         }
         return merged;
     }
@@ -1350,6 +1343,11 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
                     + tableProps.get(TableProperties.WRITE_LOCATION_PROVIDER_IMPL) + " as a location provider. "
                     + "Writing to Iceberg tables with custom location provider is not supported.");
         }
+        return storageLocation(table);
+    }
+
+    static String storageLocation(Table table) {
+        Map<String, String> tableProps = table.properties();
         String dataLocation = tableProps.get(TableProperties.WRITE_DATA_LOCATION);
         if (dataLocation == null) {
             dataLocation = Boolean.parseBoolean(tableProps.get(TableProperties.OBJECT_STORE_ENABLED))

@@ -48,6 +48,16 @@ if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-._][a-zA-Z0-9._-]+)?$ ]]; then
     exit 1
 fi
 
+DORIS_UID=${DORIS_UID-10001}
+DORIS_GID=${DORIS_GID-10001}
+for arg in DORIS_UID DORIS_GID; do
+    id=${!arg}
+    if [[ ! "${id}" =~ ^[1-9][0-9]{0,9}$ ]] || (( 10#${id} > 4294967294 )); then
+        echo "Invalid ${arg}: expected a decimal ID between 1 and 4294967294" >&2
+        exit 1
+    fi
+done
+
 runtime_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 work_dir=${DORIS_IMAGE_WORK_DIR:-"${runtime_dir}/../../output/runtime-images/${runtime_variant}"}
 mkdir -p "${work_dir}"
@@ -75,13 +85,18 @@ fi
 base_image=${DORIS_BASE_IMAGE:-"apache/doris:base-8.0-${runtime_variant}-jdk${java_version}"}
 package_name="apache-doris-${version}-bin-${url_arch}"
 archive_name="${package_name}.tar.gz"
-download_base=${DORIS_DOWNLOAD_BASE_URL:-https://apache-doris-releases.oss-accelerate.aliyuncs.com}
+download_base=${DORIS_DOWNLOAD_BASE_URL:-https://apache-doris-downloads.oss-accelerate.aliyuncs.com}
 expected_sha512=${DORIS_ARCHIVE_SHA512:-}
+
+# A stalled connection aborts after 60 seconds below 1 KiB/s instead of hanging.
+fetch() {
+    curl --fail --show-error --location --retry 3 --retry-delay 5 --speed-limit 1024 --speed-time 60 \
+        --proto '=https' --proto-redir '=https' --tlsv1.2 "$@"
+}
 
 # Read only the checksum, not paths or commands from the checksum document.
 if [[ -z "${expected_sha512}" ]]; then
-    curl --fail --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
-        --tlsv1.2 "${download_base}/${archive_name}.sha512" -o "${staging_dir}/archive.sha512"
+    fetch "${download_base}/${archive_name}.sha512" -o "${staging_dir}/archive.sha512"
     expected_sha512=$(awk '{
         for (i = 1; i <= NF; i++) {
             if (length($i) == 128 && $i !~ /[^0-9a-fA-F]/) {
@@ -97,8 +112,18 @@ if [[ ! "${expected_sha512}" =~ ^[a-fA-F0-9]{128}$ ]]; then
 fi
 archive=${DORIS_ARCHIVE:-"${work_dir}/${archive_name}"}
 if [[ -z "${DORIS_ARCHIVE:-}" ]]; then
-    curl --fail --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
-        --tlsv1.2 "${download_base}/${archive_name}" -o "${archive}.part"
+    # Later attempts, and later runs after an interruption, continue the
+    # partial file. The SHA512 check below covers the resumed content.
+    for attempt in 1 2 3 4 5; do
+        if fetch --continue-at - "${download_base}/${archive_name}" -o "${archive}.part"; then
+            break
+        fi
+        if (( attempt == 5 )); then
+            echo "Download of ${archive_name} failed; run the build again to continue ${archive}.part" >&2
+            exit 1
+        fi
+        echo "Download of ${archive_name} was interrupted; continuing (attempt $((attempt + 1)) of 5)" >&2
+    done
     mv "${archive}.part" "${archive}"
 fi
 if command -v sha512sum >/dev/null 2>&1; then
@@ -138,6 +163,10 @@ for role in fe be ms; do
     image="${DORIS_IMAGE_PREFIX:-doris}.${role}:${version}${DORIS_IMAGE_TAG_SUFFIX-${runtime_tag_suffix}}"
     docker build --no-cache --platform "linux/${arch}" \
         --build-arg "BASE_IMAGE=${base_image}" --build-arg "JAVA_VERSION=${java_version}" \
+        --build-arg "DORIS_UID=${DORIS_UID}" --build-arg "DORIS_GID=${DORIS_GID}" \
         --build-arg "DORIS_VERSION=${version}" -t "${image}" "${context}"
-    docker image inspect "${image}" > "${work_dir}/${role}-${version}-${arch}.image.json"
+    # Name the record after the image, so builds with another prefix or tag
+    # suffix in the same work directory keep their own metadata.
+    record="${image//\//_}"
+    docker image inspect "${image}" > "${work_dir}/${record/:/-}-${arch}.image.json"
 done

@@ -88,9 +88,9 @@ public:
     // (bkd_data / bkd_index / bkd_nulls) into extents through the CONTAINER's own
     // directory and hands back a reader bound to this IndexFileReader's file.
     // The caller must keep this IndexFileReader alive for the reader's lifetime,
-    // exactly as open_snii_index requires.
+    // exactly as open_snii_index requires. Every doc id in the index is below `doc_id_end`.
     Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> open_snii_bkd_index(
-            const TabletIndex* index_meta, const io::IOContext* io_ctx) const;
+            const TabletIndex* index_meta, const io::IOContext* io_ctx, uint32_t doc_id_end) const;
     Result<std::unique_ptr<doris::snii::reader::LogicalIndexReader>> open_snii_index(
             const TabletIndex* index_meta, const io::IOContext* io_ctx = nullptr,
             doris::snii::reader::LogicalIndexOpenMode open_mode =
@@ -118,6 +118,11 @@ public:
     // SNII only: the raw byte source backing this container, handed to
     // SniiCompoundWriter::inherit for the sequential prefix copy.
     doris::snii::io::FileReader* snii_io_reader() const { return _snii_file_reader.get(); }
+    // SNII only: the same byte source, for a reader that outlives this file reader, such as a
+    // cached logical index reader.
+    std::shared_ptr<doris::snii::io::FileReader> snii_io_reader_shared() const {
+        return _snii_file_reader;
+    }
     // SNII only: true when the opened container holds a blob logical index
     // (BKD / ANN). False when this reader opened no SNII container at all.
     bool snii_has_blob_index() const {

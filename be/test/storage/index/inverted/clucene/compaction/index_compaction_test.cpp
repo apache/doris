@@ -15,11 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <CLucene.h>
 #include <gmock/gmock.h>
 
+#include <filesystem>
+#include <initializer_list>
 #include <iterator>
 #include <set>
+#include <string_view>
 
+#include "common/cast_set.h"
 #include "storage/index/index_writer.h"
 #include "storage/index/inverted/clucene/compaction/util/index_compaction_utils.h"
 #include "storage/utils.h"
@@ -32,9 +37,45 @@ namespace doris {
 
 using namespace doris;
 
-constexpr static uint32_t MAX_PATH_LEN = 1024;
-constexpr static std::string_view dest_dir = "./ut_dir/inverted_index_test";
+constexpr static std::string_view dest_dir = "ut_dir/inverted_index_test";
 constexpr static std::string_view tmp_dir = "./ut_dir/tmp";
+
+TEST(IndexCompactionComparisonTest, DetectsOneTrailingTermOrPosting) {
+    auto write_index = [](lucene::store::RAMDirectory& directory,
+                          std::initializer_list<std::string_view> rows) {
+        lucene::analysis::SimpleAnalyzer<char> analyzer;
+        lucene::util::SStringReader<char> text;
+        lucene::document::Document doc;
+        const auto flags = static_cast<int32_t>(lucene::document::Field::STORE_NO) |
+                           static_cast<int32_t>(lucene::document::Field::INDEX_TOKENIZED);
+        auto* field = _CLNEW lucene::document::Field(_T("body"), flags);
+        field->setOmitTermFreqAndPositions(false);
+        doc.add(*field);
+        lucene::index::IndexWriter writer(&directory, &analyzer, true);
+        writer.setUseCompoundFile(false);
+        for (const auto row : rows) {
+            text.init(row.data(), cast_set<int32_t>(row.size()), false);
+            field->setValue(analyzer.tokenStream(field->name(), &text), true);
+            writer.addDocument(&doc);
+        }
+        writer.close();
+    };
+
+    lucene::store::RAMDirectory baseline;
+    lucene::store::RAMDirectory extra_term;
+    lucene::store::RAMDirectory extra_posting;
+    write_index(baseline, {"alpha", "beta"});
+    write_index(extra_term, {"alpha", "beta zulu"});
+    write_index(extra_posting, {"alpha", "alpha beta"});
+
+    EXPECT_TRUE(IndexCompactionUtils::check_idx_file_correctness(&baseline, &baseline).ok());
+    EXPECT_THAT(
+            IndexCompactionUtils::check_idx_file_correctness(&extra_term, &baseline).to_string(),
+            testing::HasSubstr("number of terms not equal"));
+    EXPECT_THAT(
+            IndexCompactionUtils::check_idx_file_correctness(&extra_posting, &baseline).to_string(),
+            testing::HasSubstr("number of docs not equal"));
+}
 
 class IndexCompactionTest : public ::testing::Test {
     // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
@@ -42,11 +83,9 @@ class IndexCompactionTest : public ::testing::Test {
 
 protected:
     void SetUp() override {
-        // absolute dir
-        char buffer[MAX_PATH_LEN];
-        EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        _current_dir = std::string(buffer);
-        _absolute_dir = _current_dir + std::string(dest_dir);
+        const auto cwd = std::filesystem::current_path();
+        _current_dir = cwd.string();
+        _absolute_dir = (cwd / dest_dir).string();
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
         EXPECT_TRUE(io::global_local_filesystem()->create_directory(_absolute_dir).ok());
 
@@ -684,65 +723,43 @@ protected:
         }
         EXPECT_TRUE(st.ok()) << st.to_string();
 
-        auto num_segments_idx = output_rowset_index->num_segments();
-        auto num_segments_normal = output_rowset_normal->num_segments();
-        for (int idx = 10000; idx < 10037; idx++) {
-            if (num_segments_idx == num_segments_normal == 1) {
-                // check index file terms for single segment
-                const auto& seg_path = output_rowset_index->segment_path(0);
-                EXPECT_TRUE(seg_path.has_value()) << seg_path.error();
-                auto inverted_index_file_reader_index =
-                        IndexCompactionUtils::init_index_file_reader(
-                                output_rowset_index, seg_path.value(),
-                                _tablet_schema->get_inverted_index_storage_format());
-
-                const auto& seg_path_normal = output_rowset_normal->segment_path(0);
-                EXPECT_TRUE(seg_path_normal.has_value()) << seg_path_normal.error();
-                auto inverted_index_file_reader_normal =
-                        IndexCompactionUtils::init_index_file_reader(
-                                output_rowset_normal, seg_path_normal.value(),
-                                _tablet_schema->get_inverted_index_storage_format());
-
-                auto dir_idx = inverted_index_file_reader_index->_open(idx, "");
-                EXPECT_TRUE(dir_idx.has_value()) << dir_idx.error();
-                auto dir_normal = inverted_index_file_reader_normal->_open(idx, "");
-                EXPECT_TRUE(dir_normal.has_value()) << dir_normal.error();
-                st = IndexCompactionUtils::check_idx_file_correctness(dir_idx->get(),
-                                                                      dir_normal->get());
-                EXPECT_TRUE(st.ok()) << st.to_string();
-            } else {
-                // check index file terms for multiple segments
-                std::vector<std::unique_ptr<DorisCompoundReader, DirectoryDeleter>> dirs_idx(
-                        num_segments_idx);
-                size_t idx_pos = 0;
-                for (auto seg : output_rowset_index->segments()) {
-                    const auto& seg_path = seg.path();
-                    EXPECT_TRUE(seg_path.has_value()) << seg_path.error();
-                    auto inverted_index_file_reader_index =
-                            IndexCompactionUtils::init_index_file_reader(
-                                    output_rowset_index, seg_path.value(),
-                                    _tablet_schema->get_inverted_index_storage_format());
-                    auto dir_idx = inverted_index_file_reader_index->_open(idx, "");
-                    EXPECT_TRUE(dir_idx.has_value()) << dir_idx.error();
-                    dirs_idx[idx_pos++] = std::move(dir_idx.value());
-                }
-                std::vector<std::unique_ptr<DorisCompoundReader, DirectoryDeleter>> dirs_normal(
-                        num_segments_normal);
-                size_t normal_pos = 0;
-                for (auto seg : output_rowset_normal->segments()) {
-                    const auto& seg_path = seg.path();
-                    EXPECT_TRUE(seg_path.has_value()) << seg_path.error();
-                    auto inverted_index_file_reader_normal =
-                            IndexCompactionUtils::init_index_file_reader(
-                                    output_rowset_normal, seg_path.value(),
-                                    _tablet_schema->get_inverted_index_storage_format());
-                    auto dir_normal = inverted_index_file_reader_normal->_open(idx, "");
-                    EXPECT_TRUE(dir_normal.has_value()) << dir_normal.error();
-                    dirs_normal[normal_pos++] = std::move(dir_normal.value());
-                }
-                st = IndexCompactionUtils::check_idx_file_correctness(dirs_idx, dirs_normal);
-                EXPECT_TRUE(st.ok()) << st.to_string();
+        using Readers = std::vector<std::shared_ptr<IndexFileReader>>;
+        auto init_readers = [&](const RowsetSharedPtr& rowset, Readers& readers) {
+            for (auto segment : rowset->segments()) {
+                const auto& path = segment.path();
+                ASSERT_TRUE(path.has_value()) << path.error();
+                readers.push_back(IndexCompactionUtils::init_index_file_reader(
+                        rowset, path.value(), _tablet_schema->get_inverted_index_storage_format()));
             }
+        };
+        // Each segment shares the same compound-file table of contents across all 37 indexes.
+        Readers native_readers;
+        Readers rebuild_readers;
+        ASSERT_NO_FATAL_FAILURE(init_readers(output_rowset_index, native_readers));
+        ASSERT_NO_FATAL_FAILURE(init_readers(output_rowset_normal, rebuild_readers));
+
+        using Directories = std::vector<std::unique_ptr<DorisCompoundReader, DirectoryDeleter>>;
+        auto open_index = [](const Readers& readers, int index_id, Directories& dirs) {
+            for (const auto& reader : readers) {
+                auto dir = reader->_open(index_id, "");
+                ASSERT_TRUE(dir.has_value()) << dir.error();
+                dirs.push_back(std::move(dir.value()));
+            }
+        };
+        for (int idx = 10000; idx < 10037; idx++) {
+            SCOPED_TRACE(idx);
+            Directories native_dirs;
+            Directories rebuild_dirs;
+            ASSERT_NO_FATAL_FAILURE(open_index(native_readers, idx, native_dirs));
+            ASSERT_NO_FATAL_FAILURE(open_index(rebuild_readers, idx, rebuild_dirs));
+            // MultiReader assigns document IDs across segment boundaries for the comparison.
+            if (native_dirs.size() == 1 && rebuild_dirs.size() == 1) {
+                st = IndexCompactionUtils::check_idx_file_correctness(native_dirs.front().get(),
+                                                                      rebuild_dirs.front().get());
+            } else {
+                st = IndexCompactionUtils::check_idx_file_correctness(native_dirs, rebuild_dirs);
+            }
+            EXPECT_TRUE(st.ok()) << st;
         }
     }
 

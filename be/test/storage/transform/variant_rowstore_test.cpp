@@ -325,8 +325,7 @@ TEST_F(VariantRowStoreTest, VariantAfterPartialUpdateFill) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k", "v"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(8002);
+    const auto new_rsid = fixture_rowset_id(8002);
     RowsetWriterContext rwc = direct_rwc(schema);
     rwc.tablet_id = kTabletId;
     rwc.tablet = tablet;
@@ -874,8 +873,7 @@ TEST_F(VariantRowStoreTest, RowStoreFillAfterPartialUpdate) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(8102);
+    const auto new_rsid = fixture_rowset_id(8102);
     RowsetWriterContext rwc = direct_rwc(schema);
     rwc.tablet_id = kTabletId;
     rwc.tablet = tablet;

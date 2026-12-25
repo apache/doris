@@ -19,7 +19,10 @@
 
 #include <stdint.h>
 
+#include <optional>
+
 #include "common/status.h"
+#include "core/custom_allocator.h"
 #include "exec/operator/operator.h"
 #include "exprs/table_function/table_function.h"
 
@@ -144,29 +147,24 @@ public:
 private:
     friend class TableFunctionLocalState;
 
-    Status _prepare_output_slot_ids(const TPlanNode& tnode);
+    // prepare() resolves slot IDs once. All expansion paths then use these zero-based
+    // block positions, including the path that emits unmatched left join rows.
+    struct ChildColumnMapping {
+        int input;
+        int output;
+    };
+    // In a compact plan, entry i is the source slot ID for expanded column i.
+    // An omitted list keeps the original positions of every child column.
+    std::optional<DorisVector<SlotId>> _child_slot_ids;
+    DorisVector<ChildColumnMapping> _child_columns;
+    // The first generator follows all child columns in the expanded block, including
+    // any legacy placeholders. Counting just the copied columns would miss those.
+    int _first_fn_column = 0;
+    // For the full layout, the bitmap is indexed by slot ID and the list below
+    // holds the output positions that need defaults instead of copied values.
+    std::vector<bool> _output_slot_ids;
+    DorisVector<int> _default_columns;
 
-    /*  Now the output tuples for table function node is base_table_tuple + tf1 + tf2 + ...
-        But not all slots are used, the real used slots are inside table_function_node.outputSlotIds.
-        For case like explode_bitmap:
-            SELECT a2,count(*) as a3 FROM A WHERE a1 IN
-                (SELECT c1 FROM B LATERAL VIEW explode_bitmap(b1) C as c1)
-            GROUP BY a2 ORDER BY a3;
-        Actually we only need to output column c1, no need to output columns in bitmap table B.
-        Copy large bitmap columns are very expensive and slow.
-
-    Here we check if the slot is really used, otherwise we avoid copy it and just insert a default value.
-
-                                              A better solution is:
-                                              1. FE: create a new output tuple based on the real output slots;
-    2. BE: refractor (V)TableFunctionNode output rows based no the new tuple;
-    */
-    [[nodiscard]] inline bool _slot_need_copy(SlotId slot_id) const {
-        auto id = _output_slots[slot_id]->id();
-        return (id < _output_slot_ids.size()) && (_output_slot_ids[id]);
-    }
-
-    std::vector<SlotDescriptor*> _child_slots;
     std::vector<SlotDescriptor*> _output_slots;
 
     VExprContextSPtrs _vfn_ctxs;
@@ -174,12 +172,6 @@ private:
 
     std::vector<TableFunction*> _fns;
     int _fn_num = 0;
-
-    std::vector<bool> _output_slot_ids;
-    std::vector<int> _output_slot_indexs;
-    std::vector<int> _useless_slot_indexs;
-
-    std::vector<int> _child_slot_sizes;
 };
 
 /// Instantiated once in operator.cpp; suppresses per-TU implicit instantiation.

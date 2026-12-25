@@ -287,6 +287,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 this.table = loaded;
                 try {
                     IcebergEncryptionRead.checkWrite(loaded);
+                    IcebergEncryptionRead.checkRestWrite(loaded, catalogFlavor, context);
                     validateBoundWriteGeneration(ctx, loaded);
                     IcebergWriterHelper.validateWriteFormat(loaded);
                     IcebergSchemaUtils.validateNoUnknownForWrite(loaded.schema());
@@ -296,6 +297,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                     applyBeginGuards(ctx, tableName);
                     Transaction opened = openTransaction(loaded, ctx.isOverwrite());
                     IcebergEncryptionRead.checkWrite(opened.table());
+                    IcebergEncryptionRead.checkRestWrite(opened.table(), catalogFlavor, context);
                     // BaseTable.newTransaction refreshes metadata. Fence that second load too, closing the
                     // drop/recreate race between the initial generation check and transaction construction.
                     validateBoundWriteGeneration(ctx, loaded);

@@ -63,7 +63,7 @@ class BoundedLogBatchScanner implements BatchScanner {
         List<ScanRecord> batch = records.poll(timeout);
         List<InternalRow> rows = new ArrayList<>(batch.size());
         for (ScanRecord record : batch) {
-            rows.add(record.getRow());
+            rows.add(records.row(record));
         }
         return CloseableIterator.wrap(rows.iterator());
     }

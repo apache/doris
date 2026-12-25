@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
 
+import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileScanTask;
@@ -52,6 +53,7 @@ import org.apache.iceberg.deletes.EqualityDeleteWriter;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptionUtil;
+import org.apache.iceberg.encryption.EncryptingFileIO;
 import org.apache.iceberg.encryption.NativeEncryptionKeyMetadata;
 import org.apache.iceberg.encryption.StandardEncryptionManager;
 import org.apache.iceberg.hive.HiveCatalog;
@@ -66,6 +68,109 @@ public final class NativeDeleteFixture {
     static final String DB = "iceberg_encryption_delete_db";
     private static final String WAREHOUSE = "s3://iceberg-encryption/native-deletes";
     private static final Schema SCHEMA = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+
+    public static void resetMixedLazyCounts(HiveCatalog catalog, S3FileIO cleanup, String wrappingKeyId)
+            throws Exception {
+        Namespace namespace = Namespace.of(DB);
+        if (!catalog.namespaceExists(namespace)) {
+            catalog.createNamespace(namespace, Map.of("location", "file:/tmp/" + DB));
+        }
+        for (int version : new int[] {3, 4}) {
+            for (boolean encryptedData : new boolean[] {true, false}) {
+                String name = "mixed_lazy_count_" + (encryptedData ? "data" : "delete") + "_v" + version;
+                TableIdentifier identifier = TableIdentifier.of(DB, name);
+                catalog.dropTable(identifier, false);
+                String location = WAREHOUSE + "/" + name;
+                cleanup.deletePrefix(location + "/");
+                Table table = catalog.buildTable(identifier, SCHEMA).withLocation(location)
+                        .withProperties(Map.of(TableProperties.FORMAT_VERSION, "2")).create();
+                DataFile late = writeData(table, encryptedData);
+                table.newFastAppend().appendFile(late).commit();
+                if (!encryptedData) {
+                    table.newRowDelta().addDeletes(writePosition(table, late, true)).commit();
+                }
+                // Preserve legacy descriptors when enabling encryption, as a mixed-history table does.
+                TableMetadata upgraded = ((HasTableOperations) table).operations().current()
+                        .upgradeToFormatVersion(version);
+                Map<String, String> properties = new HashMap<>(upgraded.properties());
+                properties.put(TableProperties.ENCRYPTION_TABLE_KEY, wrappingKeyId);
+                String seed = location + "/metadata/fixture-seed.metadata.json";
+                TableMetadataParser.write(upgraded.replaceProperties(properties), table.io().newOutputFile(seed));
+                catalog.dropTable(identifier, false);
+                table = catalog.registerTable(identifier, seed);
+                // The newest manifest is read first. Eight plain splits fill both bounded BE queues
+                // before a keyed range can be converted, so the first scanner cannot inherit its marker.
+                AppendFiles prefix = table.newFastAppend();
+                for (int index = 0; index < 8; index++) {
+                    prefix.appendFile(writeData(table, false));
+                }
+                prefix.commit();
+            }
+        }
+    }
+
+    public static String verifyMixedLazyCounts(HiveCatalog catalog) throws Exception {
+        List<String> results = new ArrayList<>();
+        for (int version : new int[] {3, 4}) {
+            for (boolean encryptedData : new boolean[] {true, false}) {
+                String name = "mixed_lazy_count_" + (encryptedData ? "data" : "delete") + "_v" + version;
+                Table table = catalog.loadTable(TableIdentifier.of(DB, name));
+                Set<String> prefix = new TreeSet<>();
+                int orderedFiles = 0;
+                // Native FE planning consumes manifest order; SDK planFiles may complete manifests out of order.
+                for (ManifestFile manifest : table.currentSnapshot().dataManifests(table.io())) {
+                    try (ManifestReader<DataFile> entries = ManifestFiles.read(manifest,
+                            EncryptingFileIO.combine(table.io(), table.encryption()), table.specs())) {
+                        for (DataFile file : entries) {
+                            if (orderedFiles < 8) {
+                                if (file.keyMetadata() != null) {
+                                    throw new IllegalStateException("Mixed lazy prefix must be plaintext");
+                                }
+                                prefix.add(file.location());
+                            } else if ((file.keyMetadata() != null) != encryptedData) {
+                                throw new IllegalStateException("Mixed lazy tail differs from fixture mode");
+                            }
+                            orderedFiles++;
+                        }
+                    }
+                }
+                if (orderedFiles != 9 || prefix.size() != 8) {
+                    throw new IllegalStateException("Mixed lazy fixture must have eight plaintext leading files");
+                }
+                int files = 0;
+                int rows = 0;
+                try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
+                    for (FileScanTask task : tasks) {
+                        boolean protectedRange = task.file().keyMetadata() != null
+                                || task.deletes().stream().anyMatch(delete -> delete.keyMetadata() != null);
+                        if (protectedRange == prefix.contains(task.file().location())) {
+                            throw new IllegalStateException("Mixed lazy prefix must not carry data or delete keys");
+                        }
+                        Set<Long> positions = new TreeSet<>();
+                        for (DeleteFile delete : task.deletes()) {
+                            for (Record row : records(table, delete.location(), DeleteSchemaUtil.pathPosSchema(),
+                                    true, 'p')) {
+                                if (!row.get(0, Object.class).toString().equals(task.file().location())) {
+                                    throw new IllegalStateException("Mixed lazy delete references another file");
+                                }
+                                positions.add(row.get(1, Long.class));
+                            }
+                        }
+                        List<Record> data = records(table, task.file().location(), table.schema(),
+                                task.file().keyMetadata() != null, 'd');
+                        rows += data.size() - positions.size();
+                        files++;
+                    }
+                }
+                int expected = encryptedData ? 72 : 70;
+                if (files != 9 || rows != expected || table.currentSnapshot().keyId() == null) {
+                    throw new IllegalStateException("Mixed lazy fixture reference differs");
+                }
+                results.add("{\"name\":\"" + name + "\",\"rows\":" + rows + "}");
+            }
+        }
+        return "{\"tables\":[" + String.join(",", results) + "],\"plaintextPrefix\":8}";
+    }
 
     public static void reset(HiveCatalog catalog, S3FileIO cleanup, String wrappingKeyId) throws Exception {
         Namespace namespace = Namespace.of(DB);
@@ -107,12 +212,12 @@ public final class NativeDeleteFixture {
         }
     }
 
-    private static void encryptRetainedDeleteManifests(Table table) throws Exception {
+    static void encryptRetainedDeleteManifests(Table table) throws Exception {
         RewriteManifests rewrite = table.rewriteManifests();
         for (ManifestFile manifest : table.currentSnapshot().deleteManifests(table.io())) {
             String output = table.location() + "/metadata/delete-rewrite-" + UUID.randomUUID() + ".avro";
-            ManifestWriter<DeleteFile> writer = ManifestFiles.writeDeleteManifest(3,
-                    table.specs().get(manifest.partitionSpecId()),
+            ManifestWriter<DeleteFile> writer = ManifestFiles.writeDeleteManifest(
+                    ((HasTableOperations) table).operations().current().formatVersion(), table.specs().get(manifest.partitionSpecId()),
                     table.encryption().encrypt(table.io().newOutputFile(output)), null);
             try (writer; ManifestReader<DeleteFile> reader = ManifestFiles.readDeleteManifest(
                     manifest, table.io(), table.specs())) {

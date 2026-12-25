@@ -64,6 +64,7 @@
 #include "testutil/mock/obj_storage_client_test_stub.h"
 #include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
+#include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 #include "util/threadpool.h"
@@ -511,6 +512,45 @@ TEST_F(S3FileWriterTest, offset_test) {
     }
 }
 
+TEST_F(S3FileWriterTest, UploadFailureIsVisibleBeforeCallbackCompletes) {
+    mock_client = std::make_shared<MockS3Client>();
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(obj_fs->create_file("upload_status_publication", &file_writer).ok());
+    auto* writer = static_cast<io::ObjStorageFileWriter*>(file_writer.get());
+    CountDownLatch published(1);
+    CountDownLatch release(1);
+    auto* sp = SyncPoint::get_instance();
+    sp->set_call_back("ObjStorageFileWriter::upload_failure_published", [&](auto&&) {
+        published.count_down();
+        release.wait();
+    });
+    writer->_countdown_event.add_count();
+    std::thread callback([&] {
+        EXPECT_TRUE(writer->_complete_part_task_callback(
+                Status::IOError<false>("first upload failure")));
+    });
+    Defer cleanup {[&] {
+        release.count_down();
+        callback.join();
+        sp->clear_call_back("ObjStorageFileWriter::upload_failure_published");
+    }};
+    ASSERT_TRUE(published.wait_for(std::chrono::seconds(5)));
+    Slice data("x", 1);
+    auto status = writer->appendv(&data, 1);
+    EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+    EXPECT_EQ(status.msg(), "first upload failure");
+    EXPECT_EQ(writer->bytes_appended(), 0);
+
+    // Another upload may fail while the first callback is still finishing.
+    release.count_down();
+    writer->_countdown_event.add_count();
+    EXPECT_TRUE(writer->_complete_part_task_callback(
+            Status::InternalError<false>("secondary upload failure")));
+    status = writer->appendv(&data, 1);
+    EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+    EXPECT_EQ(status.msg(), "first upload failure");
+}
+
 TEST_F(S3FileWriterTest, put_object_io_error) {
     mock_client = std::make_shared<MockS3Client>();
     doris::io::FileWriterOptions state;
@@ -524,13 +564,13 @@ TEST_F(S3FileWriterTest, put_object_io_error) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         io::ObjStorageFileWriter* writer = try_any_cast<io::ObjStorageFileWriter*>(outcome.at(0));
         auto* buf = try_any_cast<io::UploadFileBuffer*>(outcome.at(1));
-        writer->_st = Status::IOError(
+        auto status = Status::IOError(
                 "failed to put object (bucket={}, key={}, upload_id={}, exception=inject "
                 "error): "
                 "inject error",
                 writer->_obj_storage_path_opts.bucket, writer->_obj_storage_path_opts.path.native(),
                 writer->upload_id());
-        buf->set_status(writer->_st);
+        buf->set_status(status);
         bool* pred = try_any_cast<bool*>(outcome.back());
         *pred = true;
     });
@@ -967,13 +1007,13 @@ TEST_F(S3FileWriterTest, close_error) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         io::ObjStorageFileWriter* writer = try_any_cast<io::ObjStorageFileWriter*>(values.at(0));
         io::UploadFileBuffer* buf = try_any_cast<io::UploadFileBuffer*>(values.at(1));
-        writer->_st = Status::IOError(
+        auto status = Status::IOError(
                 "failed to put object (bucket={}, key={}, upload_id={}, exception=inject "
                 "error): "
                 "inject error",
                 writer->_obj_storage_path_opts.bucket, writer->_obj_storage_path_opts.path.native(),
                 writer->upload_id());
-        buf->set_status(writer->_st);
+        buf->set_status(status);
         bool* pred = try_any_cast<bool*>(values.back());
         *pred = true;
     });

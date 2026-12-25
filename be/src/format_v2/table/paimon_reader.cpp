@@ -20,6 +20,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <map>
 #include <ranges>
 #include <string>
 #include <utility>
@@ -41,9 +42,11 @@
 #include "format/table/paimon_deletion_vector.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/jni/paimon_jni_reader.h"
+#include "format_v2/paimon/paimon_blob_scan.h"
 #include "format_v2/table/paimon_rust_table_reader.h"
 #include "format_v2/table/schema_history_util.h"
 #include "gen_cpp/PlanNodes_types.h"
+#include "runtime/runtime_state.h"
 #include "util/string_util.h"
 
 namespace doris::format::paimon {
@@ -190,9 +193,35 @@ Status annotate_paimon_variants(const std::vector<ColumnDefinition>& table_schem
 
 } // namespace
 
+PaimonReader::PaimonReader() : _blob_scan(std::make_unique<PaimonBlobScan>()) {}
+
+PaimonReader::~PaimonReader() = default;
+
+Status PaimonReader::init(format::TableReadOptions&& options) {
+    RETURN_IF_ERROR(NativeTableReader::init(std::move(options)));
+    const std::map<std::string, std::string> empty_options;
+    return _blob_scan->init(_projected_columns,
+                            _scan_params && _scan_params->__isset.paimon_options
+                                    ? _scan_params->paimon_options
+                                    : empty_options,
+                            _scanner_profile);
+}
+
+Status PaimonReader::abort_split() {
+    auto status = NativeTableReader::abort_split();
+    _blob_scan->reset();
+    return status;
+}
+
+Status PaimonReader::close() {
+    auto status = NativeTableReader::close();
+    _blob_scan->reset();
+    return status;
+}
+
 Status PaimonReader::prepare_split(const format::SplitReadOptions& options) {
     {
-        // Derived schema selection is additive to, not nested around, the common base timers.
+        // Add derived preparation time without nesting the base class's counters.
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.prepare_split_timer);
         _split_schema_id = -1;
@@ -204,13 +233,11 @@ Status PaimonReader::prepare_split(const format::SplitReadOptions& options) {
         if (paimon_params.__isset.original_file_path) {
             _original_file_path = paimon_params.original_file_path;
         }
+        RETURN_IF_ERROR(_blob_scan->prepare_split(paimon_params));
     }
-    RETURN_IF_ERROR(format::TableReader::prepare_split(options));
+    RETURN_IF_ERROR(format::NativeTableReader::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
     // Paimon commits data-file changes by adding and logically deleting files in snapshots.
     // Compaction also writes replacement files and commits them in a new snapshot instead of
     // modifying an existing Parquet/ORC file in place. Native Paimon data files are therefore
@@ -252,7 +279,7 @@ Status PaimonReader::annotate_file_schema(std::vector<format::ColumnDefinition>*
 
 Status PaimonReader::customize_file_scan_request(format::FileScanRequest* file_request) {
     DORIS_CHECK(file_request != nullptr);
-    RETURN_IF_ERROR(format::TableReader::customize_file_scan_request(file_request));
+    RETURN_IF_ERROR(format::NativeTableReader::customize_file_scan_request(file_request));
     if (_need_metadata_columns()) {
         if (_original_file_path.empty()) {
             return Status::InvalidArgument(
@@ -262,10 +289,24 @@ Status PaimonReader::customize_file_scan_request(format::FileScanRequest* file_r
         RETURN_IF_ERROR(_append_row_position_output_column(file_request));
     }
     file_request->variant_schema_overrides = _variant_schema_overrides;
+    for (const auto row_position_column_id : _blob_scan->additional_row_position_columns()) {
+        _append_file_scan_column(file_request, row_position_column_id,
+                                 &file_request->non_predicate_columns);
+    }
+    if (_blob_scan->has_blob_columns()) {
+        RETURN_IF_ERROR(_blob_scan->prepare_file_inputs(_data_reader.column_mapper->mappings(),
+                                                        *file_request));
+    }
     return Status::OK();
 }
 
-Status PaimonReader::materialize_virtual_columns(Block* table_block) {
+void PaimonReader::configure_mapper_options(format::TableColumnMapperOptions* options) const {
+    options->enable_paimon_metadata_virtual_columns = true;
+    options->truncate_datetimev2_precision_for_paimon = true;
+    _blob_scan->configure_mapper_options(options);
+}
+
+Status PaimonReader::fill_virtual_columns(Block* table_block) {
     DORIS_CHECK(table_block != nullptr);
     for (size_t column_idx = 0; column_idx < _data_reader.column_mapper->mappings().size();
          ++column_idx) {
@@ -281,7 +322,21 @@ Status PaimonReader::materialize_virtual_columns(Block* table_block) {
             break;
         }
     }
-    return Status::OK();
+    if (table_block->rows() == 0 || !_blob_scan->has_blob_columns()) {
+        return Status::OK();
+    }
+    const PaimonBlobScan::ReadContext read_context {
+            .system_properties = *_system_properties,
+            .runtime_state = _runtime_state,
+            .io_ctx = _io_ctx.get(),
+            .profile = _scanner_profile,
+            .fs_name = _current_file_range_desc.fs_name,
+            .file_cache_admission = !_current_file_range_desc.__isset.file_cache_admission ||
+                                    _current_file_range_desc.file_cache_admission,
+            .blob_max_size = _runtime_state != nullptr
+                                     ? _runtime_state->query_options().paimon_blob_max_size
+                                     : TQueryOptions().paimon_blob_max_size};
+    return _blob_scan->read_columns(_data_reader.block_template, table_block, read_context);
 }
 
 const std::string& PaimonReader::_data_file_path() const {
@@ -378,7 +433,7 @@ Status PaimonReader::_parse_deletion_vector_file(const TTableFormatFileDesc& t_d
 }
 
 Status PaimonHybridReader::init(format::TableReadOptions&& options) {
-    return format::TableReader::init(std::move(options));
+    return format::TableReaderRuntime::init(std::move(options));
 }
 
 Status PaimonHybridReader::prepare_split(const format::SplitReadOptions& options) {
@@ -400,18 +455,16 @@ Status PaimonHybridReader::prepare_split(const format::SplitReadOptions& options
     return _current_split_reader->prepare_split(native_options);
 }
 
-Status PaimonHybridReader::build_physical_splits(const FileScanSplit& source_split,
-                                                 std::vector<FileScanSplit>* splits,
-                                                 bool* was_split) {
+Result<ScanSplitPlan> PaimonHybridReader::build_physical_splits(const FileScanSplit& source_split) {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->build_physical_splits(source_split, splits, was_split);
+    return _current_split_reader->build_physical_splits(source_split);
 }
 
 Status PaimonHybridReader::refresh_conjuncts(
         VExprContextSPtrs conjuncts, std::optional<uint64_t> condition_cache_digest,
         bool all_runtime_filters_applied,
         std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot) {
-    RETURN_IF_ERROR(format::TableReader::refresh_conjuncts(
+    RETURN_IF_ERROR(format::TableReaderRuntime::refresh_conjuncts(
             std::move(conjuncts), condition_cache_digest, all_runtime_filters_applied,
             predicate_snapshot));
     if (_current_split_reader == nullptr) {
@@ -431,14 +484,9 @@ Status PaimonHybridReader::get_block(Block* block, bool* eos) {
     return _current_split_reader->get_block(block, eos);
 }
 
-bool PaimonHybridReader::current_split_pruned() const {
+bool PaimonHybridReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_pruned();
-}
-
-bool PaimonHybridReader::current_split_uses_metadata_count() const {
-    DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_uses_metadata_count();
+    return _current_split_reader->current_split_uses_aggregate_pushdown();
 }
 
 Status PaimonHybridReader::abort_split() {
@@ -468,7 +516,7 @@ Status PaimonHybridReader::close() {
 }
 
 void PaimonHybridReader::set_batch_size(size_t batch_size) {
-    format::TableReader::set_batch_size(batch_size);
+    format::TableReaderRuntime::set_batch_size(batch_size);
     if (_native_reader != nullptr) {
         _native_reader->set_batch_size(_batch_size);
     }
@@ -545,7 +593,7 @@ Status PaimonHybridReader::_ensure_current_split_reader(const format::SplitReadO
     return Status::OK();
 }
 
-Status PaimonHybridReader::_init_child_reader(format::TableReader* reader,
+Status PaimonHybridReader::_init_child_reader(format::ITableReader* reader,
                                               format::FileFormat file_format) {
     DORIS_CHECK(reader != nullptr);
     VExprContextSPtrs conjuncts;
@@ -558,7 +606,7 @@ Status PaimonHybridReader::_init_child_reader(format::TableReader* reader,
             .io_ctx = _io_ctx,
             .runtime_state = _runtime_state,
             .scanner_profile = _scanner_profile,
-            .parquet_profile_cache = _parquet_profile_cache,
+            .file_reader_services = _file_reader_services,
             .push_down_agg_type = _push_down_agg_type,
             .push_down_count_columns = _push_down_count_columns,
             .condition_cache_digest = _condition_cache_digest,
@@ -599,7 +647,8 @@ bool PaimonHybridReader::_is_rust_split(const TFileRangeDesc& range) {
     }
     const auto& params = range.table_format_params.paimon_params;
     return params.__isset.paimon_split && params.__isset.reader_type &&
-           params.reader_type == TPaimonReaderType::PAIMON_RUST;
+           (params.reader_type == TPaimonReaderType::PAIMON_RUST ||
+            params.reader_type == TPaimonReaderType::PAIMON_RUST_AUDIT);
 }
 
 Status PaimonHybridReader::_to_file_format(const TFileRangeDesc& range,

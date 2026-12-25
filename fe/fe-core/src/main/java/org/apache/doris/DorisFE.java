@@ -34,7 +34,9 @@ import org.apache.doris.common.util.JdkUtils;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.scan.FileCacheAdmissionManager;
+import org.apache.doris.foundation.fs.ObjectStorageEndpoint;
 import org.apache.doris.httpv2.HttpServer;
+import org.apache.doris.httpv2.HttpTokenManager;
 import org.apache.doris.journal.bdbje.BDBDebugger;
 import org.apache.doris.journal.bdbje.BDBTool;
 import org.apache.doris.journal.bdbje.BDBToolOptions;
@@ -155,6 +157,7 @@ public class DorisFE {
             // Must init custom config after init config, separately.
             // Because the path of custom config file is defined in fe.conf
             config.initCustom(Config.custom_config_dir + "/fe_custom.conf");
+            HttpTokenManager.getInstance().init(Config.http_token);
             Config.validateWebSqlConfig();
             Config.validateMtmvCacheConfig();
             Config.validateStatisticsScannerConcurrency();
@@ -176,6 +179,7 @@ public class DorisFE {
             }
 
             overwriteConfigs();
+            System.setProperty(ObjectStorageEndpoint.DEFAULT_SCHEME_PROPERTY, Config.s3_client_http_scheme);
 
             // check it after Config is initialized, otherwise the config 'check_java_version' won't work.
             if (!JdkUtils.checkJavaVersion()) {
@@ -277,6 +281,7 @@ public class DorisFE {
             // init catalog and wait it be ready
             Env.getCurrentEnv().initialize(args);
             Env.getCurrentEnv().waitForReady();
+            Env.getCurrentEnv().logBootstrapAuthenticationState();
 
             if (Config.enable_file_cache_admission_control) {
                 FileCacheAdmissionManager.getInstance().loadOnStartup();

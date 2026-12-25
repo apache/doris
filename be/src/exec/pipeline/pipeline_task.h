@@ -17,9 +17,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -68,7 +70,8 @@ public:
     virtual std::weak_ptr<PipelineFragmentContext>& fragment_context() { return _fragment_context; }
 
     int get_thread_id(int num_threads) const {
-        return _thread_id == -1 ? _thread_id : _thread_id % num_threads;
+        const int thread_id = _thread_id.load();
+        return thread_id == -1 ? thread_id : thread_id % num_threads;
     }
 
     virtual PipelineTask& set_thread_id(int thread_id) {
@@ -89,11 +92,11 @@ public:
                        : nullptr;
     }
 
-    /**
-     * Pipeline task is blockable means it will be blocked in the next run. So we should put it into
-     * the blocking task scheduler.
-     */
+    // Reads operator state. Only the worker holding the execution right may call this.
     virtual bool is_blockable() const;
+
+    // Submitters use the cached decision without inspecting operators.
+    bool blockable_hint() const { return _blockable_hint.load(); }
 
     /**
      * `shared_state` is shared by different pipeline tasks. This function aims to establish
@@ -119,8 +122,6 @@ public:
         return _op_shared_states[id].get();
     }
 
-    void wake_up(Dependency* dep, std::unique_lock<std::mutex>& /* dep_lock */);
-
     DataSinkOperatorPtr sink() const { return _sink; }
 
     int task_id() const { return _index; };
@@ -131,29 +132,39 @@ public:
         _wake_by = wake_by;
     }
 
-    // Unblock all dependencies so this task can never be blocked again.
-    // This is called when the task is woken up early or the fragment is canceled.
+    // Unblock all dependencies for early completion or cancellation. A downstream close may
+    // leave the task running if it has finish work that is needed by another pipeline.
     //
     // NOTE: This does NOT call operator-level terminate() — operator terminate must run
     // inside execute() on the worker thread because operator state is not thread-safe.
-    void unblock_all_dependencies();
+    void unblock_all_dependencies(std::optional<PipelineId> downstream_pipeline = std::nullopt);
 
     // 1 used for update priority queue
     // note(wb) an ugly implementation, need refactor later
     // 1.1 pipeline task
-    void inc_runtime_ns(uint64_t delta_time) { this->_runtime += delta_time; }
-    uint64_t get_runtime_ns() const { return this->_runtime; }
+    void inc_runtime_ns(uint64_t delta_time) {
+        _runtime.fetch_add(delta_time, std::memory_order_relaxed);
+    }
+    uint64_t get_runtime_ns() const { return _runtime.load(std::memory_order_relaxed); }
 
     // 1.2 priority queue's queue level
-    void update_queue_level(int queue_level) { this->_queue_level = queue_level; }
-    int get_queue_level() const { return this->_queue_level; }
-
-    void put_in_runnable_queue() {
-        _schedule_time++;
-        _wait_worker_watcher.start();
+    void update_queue_level(int queue_level) {
+        _queue_level.store(queue_level, std::memory_order_relaxed);
     }
+    int get_queue_level() const { return _queue_level.load(std::memory_order_relaxed); }
 
-    void pop_out_runnable_queue() { _wait_worker_watcher.stop(); }
+    void put_in_runnable_queue() { _wait_worker_watcher.start(); }
+
+    void pop_out_runnable_queue() {
+        _wait_worker_watcher.stop();
+        // A late wake can overlap close(). Only the queue touches the stopwatch.
+        // RevokableTask has no profile of its own.
+        if (_task_profile) {
+            ++_schedule_time;
+            COUNTER_SET(_schedule_counts, _schedule_time);
+            COUNTER_SET(_wait_worker_timer, _wait_worker_watcher.elapsed_time());
+        }
+    }
 
     bool is_running() { return _running.load(); }
     virtual bool set_running(bool running) {
@@ -174,29 +185,32 @@ public:
         return fmt::format("task{}({})", _index, _pipeline->_name);
     }
 
-    [[nodiscard]] Status do_revoke_memory(const std::shared_ptr<SpillContext>& spill_context);
+    [[nodiscard]] Status do_revoke_memory();
 
     // TODO: Maybe we do not need this safe code anymore
     void stop_if_finished();
 
     virtual PipelineId pipeline_id() const { return _pipeline->id(); }
-    [[nodiscard]] size_t get_revocable_size() const;
+    // The memory controller can race with execution and finalize(). Only read the
+    // worker's snapshot here. The revocation worker rechecks each operator.
+    [[nodiscard]] size_t get_revocable_size() const { return _revocable_size.load(); }
     [[nodiscard]] Status revoke_memory(const std::shared_ptr<SpillContext>& spill_context);
-
-    Status blocked(Dependency* dependency, std::unique_lock<std::mutex>& /* dep_lock */) {
-        DCHECK_EQ(_blocked_dep, nullptr) << "task: " << debug_string();
-        _blocked_dep = dependency;
-        return _state_transition(PipelineTask::State::BLOCKED);
-    }
 
 protected:
     // Only used for RevokableTask
-    PipelineTask() : _index(0) {}
+    explicit PipelineTask(bool blockable_hint) : _index(0), _blockable_hint(blockable_hint) {}
 
 private:
-    friend class HybridTaskScheduler;
+    friend class TaskScheduler;
 
-    void _stop_accepting_submit();
+    bool _refresh_blockable_hint() {
+        const bool blockable = is_blockable();
+        _blockable_hint.store(blockable);
+        return blockable;
+    }
+
+    bool _is_blocked_by(Dependency* dep);
+    void wake_up();
 
     // Whether this task is blocked before execution (FE 2-phase commit trigger, runtime filters)
     bool _wait_to_start();
@@ -207,7 +221,6 @@ private:
 
     Status _extract_dependencies();
     void _init_profile();
-    void _fresh_profile_counter();
     Status _open();
     Status _prepare();
 
@@ -215,28 +228,23 @@ private:
     // otherwise return true.
     bool _try_to_reserve_memory(const size_t reserve_size, OperatorBase* op);
     bool _should_trigger_revoking(const size_t reserve_size) const;
-    size_t _get_revocable_size() const;
+    void _update_revocable_size();
+    size_t _compute_revocable_size() const;
 
     const TUniqueId _query_id;
     const uint32_t _index;
     PipelinePtr _pipeline;
     bool _opened;
     RuntimeState* _state = nullptr;
-    int _thread_id = -1;
-    uint32_t _schedule_time = 0;
+    // A dependency can enqueue the task while a revocation worker changes its affinity.
+    std::atomic<int> _thread_id {-1};
     std::unique_ptr<Block> _block;
 
     std::weak_ptr<PipelineFragmentContext> _fragment_context;
 
-    // used for priority queue
-    // it may be visited by different thread but there is no race condition
-    // so no need to add lock
-    uint64_t _runtime = 0;
-    // it's visited in one thread, so no need to thread synchronization
-    // 1 get task, (set _queue_level/_core_id)
-    // 2 exe task
-    // 3 update task statistics(update _queue_level/_core_id)
-    int _queue_level = 0;
+    // Enqueue/dequeue can overlap the previous worker's priority queue accounting.
+    std::atomic<uint64_t> _runtime {0};
+    std::atomic<int> _queue_level {0};
 
     RuntimeProfile* _parent_profile = nullptr;
     std::unique_ptr<RuntimeProfile> _task_profile;
@@ -249,6 +257,7 @@ private:
     RuntimeProfile::Counter* _sink_timer = nullptr;
     RuntimeProfile::Counter* _close_timer = nullptr;
     RuntimeProfile::Counter* _schedule_counts = nullptr;
+    int64_t _schedule_time = 0;
     MonotonicStopWatch _wait_worker_watcher;
     RuntimeProfile::Counter* _wait_worker_timer = nullptr;
     // TODO we should calculate the time between when really runnable and runnable
@@ -263,10 +272,10 @@ private:
     DataSinkOperatorPtr _sink;
 
     // `_read_dependencies` is stored as same order as `_operators`
-    std::vector<std::vector<Dependency*>> _read_dependencies;
-    std::vector<Dependency*> _write_dependencies;
-    std::vector<Dependency*> _finish_dependencies;
-    std::vector<Dependency*> _execution_dependencies;
+    std::vector<std::vector<DependencySPtr>> _read_dependencies;
+    std::vector<DependencySPtr> _write_dependencies;
+    std::vector<DependencySPtr> _finish_dependencies;
+    std::vector<DependencySPtr> _execution_dependencies;
 
     // All shared states of this pipeline task.
     std::map<int, std::shared_ptr<BasicSharedState>> _op_shared_states;
@@ -279,18 +288,22 @@ private:
     bool _dry_run = false;
     MOCK_REMOVE(const)
     unsigned long long _exec_time_slice = config::pipeline_task_exec_time_slice * NANOS_PER_MILLIS;
-    Dependency* _blocked_dep = nullptr;
 
-    Dependency* _memory_sufficient_dependency;
-    // Protects dependency containers and the raw Dependency pointers they contain. It also
-    // serializes forced dependency unblocking with close()/finalize(): set_ready() may synchronously
-    // call wake_up() and submit this task, so close()/finalize() must not clear operator/shared
-    // state until forced unblocking finishes. wake_up() must not take this lock.
+    // This raw pointer borrows from the dependency lists above or _memory_sufficient_dependency.
+    // Their shared_ptrs survive finalize() and keep the dependency alive until ~PipelineTask(),
+    // so each wait needs no extra reference. The pointer is atomic because debug_string()
+    // can read it concurrently with worker updates.
+    std::atomic<Dependency*> _blocked_dep {nullptr};
+    Dependency::Callback _wake_up_callback;
+
+    DependencySPtr _memory_sufficient_dependency;
+    // Protects dependency lists and serializes forced unblocking with close()/finalize().
+    // A notification may run synchronously inside unblock_all_dependencies().
+    // wake_up() must not take this lock.
     std::mutex _dependency_lifecycle_lock;
-    // Guards _accept_submit and keeps HybridTaskScheduler::submit() from reading _sink/_operators
-    // in is_blockable() while terminal close/finalize is closing the submit gate.
-    std::mutex _blockable_check_lock;
-    bool _accept_submit = true;
+    // Submitters can race with execution. Use the last worker's answer only for routing.
+    std::atomic<bool> _blockable_hint {false};
+    std::atomic<size_t> _revocable_size {0};
 
     std::atomic<bool> _running {false};
     std::atomic<bool> _eos {false};
@@ -298,21 +311,8 @@ private:
     // PipelineTask maybe hold by TaskQueue
     std::shared_ptr<MemTrackerLimiter> _query_mem_tracker;
 
-    /**
-         * Normal state machine:
-         *
-         * INITED -----> RUNNABLE -------------------------+----> FINISHED ---+---> FINALIZED
-         *                   ^                             |                  |
-         *                   |                             |                  |
-         *                   +----------- BLOCKED <--------+------------------+
-         *
-         * When _wake_up_early is set by make_all_runnable(), additional transitions are allowed:
-         *   BLOCKED    → FINISHED : task skips RUNNABLE, terminates directly
-         *   FINISHED   → RUNNABLE : delayed wake_up() arrives after task already finished,
-         *                           legal but no-op (state stays FINISHED)
-         *   FINALIZED  → RUNNABLE : same as above but task already finalized,
-         *                           legal but no-op (state stays FINALIZED)
-         */
+    // A worker normally resumes BLOCKED -> RUNNABLE before executing. Cancellation
+    // can bypass execute() and close a blocked task directly.
     enum class State : int {
         INITED,
         RUNNABLE,
@@ -323,18 +323,9 @@ private:
     const std::vector<std::set<State>> LEGAL_STATE_TRANSITION = {
             {},                                               // Target state is INITED
             {State::INITED, State::RUNNABLE, State::BLOCKED}, // Target state is RUNNABLE
-            {State::RUNNABLE, State::FINISHED},               // Target state is BLOCKED
-            {State::RUNNABLE},                                // Target state is FINISHED
+            {State::RUNNABLE},                                // Target state is BLOCKED
+            {State::RUNNABLE, State::BLOCKED},                // Target state is FINISHED
             {State::INITED, State::FINISHED}};                // Target state is FINALIZED
-
-    // Extended table used when _wake_up_early is true.
-    const std::vector<std::set<State>> WAKE_UP_EARLY_LEGAL_STATE_TRANSITION = {
-            {}, // INITED
-            {State::INITED, State::RUNNABLE, State::BLOCKED, State::FINISHED,
-             State::FINALIZED},                 // RUNNABLE (+ FINISHED, FINALIZED)
-            {State::RUNNABLE, State::FINISHED}, // BLOCKED
-            {State::RUNNABLE, State::BLOCKED},  // FINISHED (+ BLOCKED)
-            {State::INITED, State::FINISHED}};  // FINALIZED
 
     std::string _to_string(State state) const {
         switch (state) {

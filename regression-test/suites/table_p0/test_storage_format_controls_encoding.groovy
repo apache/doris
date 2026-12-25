@@ -36,7 +36,7 @@ suite('test_storage_format_controls_encoding') {
 
     def metaUrl = sql_return_maparray("show tablets from ${tableName};").get(0).MetaUrl
     logger.info("begin curl ${metaUrl}")
-    def jsonMeta = Http.GET(metaUrl, true, false)
+    def jsonMeta = Http.opsGet(metaUrl, true, false)
 
     assert jsonMeta.schema.storage_format == "TABLET_STORAGE_FORMAT_V3"
     // V3 tablets redundantly emit the three legacy V3-flavor flags so that an old BE
@@ -62,7 +62,7 @@ suite('test_storage_format_controls_encoding') {
 
     metaUrl = sql_return_maparray("show tablets from ${tableName};").get(0).MetaUrl
     logger.info("begin curl ${metaUrl}")
-    jsonMeta = Http.GET(metaUrl, true, false)
+    jsonMeta = Http.opsGet(metaUrl, true, false)
 
     assert jsonMeta.schema.storage_format == "TABLET_STORAGE_FORMAT_V2"
     // V2 tablets intentionally omit the three legacy V3-flavor flags; absent fields are

@@ -375,7 +375,7 @@ std::string MultiCastDataStreamer::debug_string() {
         LockGuard l(_mutex);
         blocks_count = _multi_cast_blocks.size();
         for (int32_t i = 0; i != _cast_sender_count; ++i) {
-            if (!_dependencies[i]->is_blocked_by()) {
+            if (_dependencies[i]->ready()) {
                 read_ready_count++;
             }
 

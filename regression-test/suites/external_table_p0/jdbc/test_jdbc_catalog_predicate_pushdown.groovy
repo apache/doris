@@ -23,10 +23,8 @@
 suite("test_jdbc_catalog_predicate_pushdown", "p0,external") {
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
         String mysql_port = context.config.otherConfigs.get("mysql_57_port");
         String catalog_name = "jdbc_pred_pushdown_test"
 
@@ -49,6 +47,31 @@ suite("test_jdbc_catalog_predicate_pushdown", "p0,external") {
         // ======================================================================
 
         sql "set enable_jdbc_cast_predicate_push_down = false;"
+
+        def remoteExecute = { String query ->
+            sql("CALL EXECUTE_STMT('${catalog_name}', '" + query.replace("'", "''") + "')")
+        }
+        remoteExecute("DROP TABLE IF EXISTS doris_test.jdbc_path_filter")
+        remoteExecute("CREATE TABLE doris_test.jdbc_path_filter (id INT PRIMARY KEY, path_text VARCHAR(32))")
+        // CHAR(92) keeps the fixture independent of the MySQL session's escape mode.
+        remoteExecute("INSERT INTO doris_test.jdbc_path_filter VALUES " +
+                "(1, 'first'), (2, CONCAT('dir', CHAR(92), 'notes')), (3, 'last')")
+        def checkPathFilter = { String tag, String value ->
+            String query = """SELECT id FROM jdbc_path_filter
+                              WHERE id > 0 AND path_text = ${value} LIMIT 1"""
+            explain {
+                sql(query)
+                check { String plan ->
+                    def remote = plan.readLines().find { it.contains("QUERY: SELECT") }
+                    assertNotNull(remote)
+                    assertTrue(remote.contains("`id` > 0"), remote)
+                    assertFalse(remote.contains("notes"), remote)
+                }
+            }
+            quickTest(tag, query, "SELECT CAST(2 AS INT)")
+        }
+        String pathLiteral = "'dir\\\\notes'"
+        checkPathFilter("jdbc_path_literal", pathLiteral)
 
         // Case 1: Non-pushable predicate only
         // date(datetime_c) is NOT pushed to remote QUERY
@@ -84,6 +107,10 @@ suite("test_jdbc_catalog_predicate_pushdown", "p0,external") {
         // Verify cast predicate push when enabled
         // ======================================================================
         sql "set enable_jdbc_cast_predicate_push_down = true;"
+
+        // Keep both arms row-dependent so this reaches the pre-rendered CASE path.
+        checkPathFilter("jdbc_path_case", "CASE WHEN id = 2 THEN ${pathLiteral} " +
+                "WHEN id = 3 THEN 'other' ELSE 'missing' END")
 
         // Case 5: With cast push enabled, date() IS pushed to remote
         explain {

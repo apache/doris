@@ -32,6 +32,7 @@ import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.resource.computegroup.ComputeGroupBindingUtil;
 
 import com.google.common.collect.Lists;
@@ -59,6 +60,7 @@ public class MTMVPropertyUtil {
             PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES,
             PropertyAnalyzer.ASYNC_MV_QUERY_REWRITE_CONSISTENCY_RELAXED_TABLES,
             PropertyAnalyzer.PROPERTIES_REFRESH_PARTITION_NUM,
+            PropertyAnalyzer.PROPERTIES_REFRESH_HINTS,
             PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP,
             PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP,
             PropertyAnalyzer.PROPERTIES_PARTITION_SYNC_LIMIT,
@@ -79,6 +81,9 @@ public class MTMVPropertyUtil {
                 break;
             case PropertyAnalyzer.PROPERTIES_REFRESH_PARTITION_NUM:
                 analyzeRefreshPartitionNum(value);
+                break;
+            case PropertyAnalyzer.PROPERTIES_REFRESH_HINTS:
+                analyzeRefreshHints(value);
                 break;
             case PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES:
                 analyzeExcludedTriggerTables(value);
@@ -159,6 +164,21 @@ public class MTMVPropertyUtil {
             ComputeGroupBindingUtil.validateDeclaredComputeGroup(ConnectContext.get(), value);
         } catch (UserException e) {
             throw new AnalysisException(e.getMessage(), e);
+        }
+    }
+
+    private static void analyzeRefreshHints(String value) {
+        if (StringUtils.isEmpty(value)) {
+            return;
+        }
+        Map<String, String> parsedHints = MTMVRefreshHints.parse(value).getSessionVariables();
+        ConnectContext callerCtx = ConnectContext.get();
+        if (callerCtx != null) {
+            MTMVPlanUtil.validateRefreshSessionVariables(callerCtx, parsedHints);
+        } else {
+            ConnectContext validationCtx = new ConnectContext();
+            validationCtx.setSessionVariable(VariableMgr.newSessionVariable());
+            MTMVPlanUtil.applyRefreshSessionVariables(validationCtx, null, parsedHints);
         }
     }
 

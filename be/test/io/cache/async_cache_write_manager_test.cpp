@@ -40,7 +40,9 @@
 #include "cpp/sync_point.h"
 #include "io/cache/async_cache_write_manager_metrics.h"
 #include "io/cache/block_file_cache_test_common.h"
+#include "io/cache/cache_context.h"
 #include "io/cache/inflight_write_buffer_index.h"
+#include "io/cache/remote_scan_cache_write_limiter.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/mem_info.h"
@@ -109,7 +111,8 @@ protected:
         _paths.emplace_back(path);
         auto cache = std::make_unique<BlockFileCache>(path.string(), async_write_cache_settings());
         EXPECT_TRUE(cache->initialize().ok());
-        wait_until_cache_ready(*cache);
+        const auto ready = wait_until_cache_ready(*cache);
+        CHECK(ready) << ready.message();
         EXPECT_TRUE(cache->async_write_manager()->start().ok());
         return cache;
     }
@@ -582,6 +585,64 @@ TEST_F(AsyncCacheWriteManagerTest, PerKeyRemoveDoesNotInvalidateUnrelatedWriteEp
     EXPECT_FALSE(manager->is_current_write_epoch(replacement_epoch));
     EXPECT_EQ(manager->_metrics->snapshot().cache_epoch_invalidate - baseline_cache_invalidations,
               1);
+}
+
+TEST_F(AsyncCacheWriteManagerTest, QueuedWritesShareQueryByteLimitAcrossCaches) {
+    auto first_cache = create_cache("async_write_byte_limit_first");
+    auto second_cache = create_cache("async_write_byte_limit_second");
+    auto* first_manager = first_cache->async_write_manager();
+    auto* second_manager = second_cache->async_write_manager();
+    TUniqueId query_id;
+    query_id.lo = 1;
+    auto first = make_async_write_task(first_manager, "query_byte_limit_first", 'a');
+    auto second = make_async_write_task(second_manager, "query_byte_limit_second", 'b');
+    const auto first_hash = first.cache_hash;
+    const auto second_hash = second.cache_hash;
+    std::weak_ptr<RemoteScanCacheWriteLimiter> limiter;
+    {
+        IOContext io_context;
+        io_context.query_id = &query_id;
+        io_context.reader_type = ReaderType::READER_QUERY;
+        io_context.remote_scan_cache_write_limiter =
+                std::make_shared<RemoteScanCacheWriteLimiter>(query_id, 4096);
+        limiter = io_context.remote_scan_cache_write_limiter;
+        CacheContext context(&io_context, 0);
+        first.admission_ctx = CacheAdmissionContext::from_cache_context(context, *first_cache);
+        second.admission_ctx = CacheAdmissionContext::from_cache_context(context, *second_cache);
+    }
+    ASSERT_FALSE(limiter.expired());
+    ASSERT_TRUE(first_manager->try_submit(std::move(first)));
+    first_manager->shutdown();
+    EXPECT_TRUE(is_cache_range_downloaded(first_cache.get(), first_hash));
+    ASSERT_TRUE(second_manager->try_submit(std::move(second)));
+    second_manager->shutdown();
+    EXPECT_FALSE(is_cache_range_downloaded(second_cache.get(), second_hash));
+    EXPECT_TRUE(limiter.expired());
+}
+
+TEST_F(AsyncCacheWriteManagerTest, WriteUsesPercentageContextAfterQueryUnregisters) {
+    test::set_config(config::enable_file_cache_query_limit, true);
+    auto cache = create_cache("async_write_query_percent");
+    auto* manager = cache->async_write_manager();
+    TUniqueId query_id;
+    query_id.lo = 2;
+    auto holder = cache->get_query_context_holder(query_id, 1);
+    ASSERT_NE(holder, nullptr);
+    const auto query_context = holder->context;
+    auto task = make_async_write_task(manager, "query_percent_limit", 'a');
+    const auto hash = task.cache_hash;
+    CacheContext context;
+    context.query_id = query_id;
+    task.admission_ctx = CacheAdmissionContext::from_cache_context(context, *cache);
+    holder.reset();
+    ASSERT_EQ(cache->capture_query_context(query_id), nullptr);
+
+    ASSERT_TRUE(manager->try_submit(std::move(task)));
+    manager->shutdown();
+    EXPECT_TRUE(is_cache_range_downloaded(cache.get(), hash));
+    std::lock_guard lock(cache->_mutex);
+    EXPECT_EQ(query_context->get_cache_size(lock), 4096);
+    EXPECT_EQ(query_context.use_count(), 1);
 }
 
 TEST_F(AsyncCacheWriteManagerTest, TaskWritesDownloadedBlockAndCleansInflightEntry) {
@@ -2414,7 +2475,7 @@ TEST_F(AsyncCacheWriteManagerTest, MutableConfigUpdatesManagersExplicitly) {
     ASSERT_TRUE(factory->create_file_cache(path1.string(), async_write_cache_settings()).ok());
     auto* cache1 = factory->get_by_path(path1.string());
     ASSERT_NE(cache1, nullptr);
-    wait_until_cache_ready(*cache1);
+    ASSERT_TRUE(wait_until_cache_ready(*cache1));
     size_t auto_total_max_pending_bytes = 0;
     ASSERT_TRUE(resolve_async_file_cache_write_max_pending_bytes(-1, MemInfo::mem_limit(),
                                                                  &auto_total_max_pending_bytes)
@@ -2425,7 +2486,7 @@ TEST_F(AsyncCacheWriteManagerTest, MutableConfigUpdatesManagersExplicitly) {
     ASSERT_TRUE(factory->create_file_cache(path2.string(), async_write_cache_settings()).ok());
     auto* cache2 = factory->get_by_path(path2.string());
     ASSERT_NE(cache2, nullptr);
-    wait_until_cache_ready(*cache2);
+    ASSERT_TRUE(wait_until_cache_ready(*cache2));
     const size_t auto_max_pending_bytes_per_instance = auto_total_max_pending_bytes / 2;
     for (auto* cache : {cache1, cache2}) {
         ASSERT_FALSE(cache->async_write_manager()->_started.load(std::memory_order_acquire));

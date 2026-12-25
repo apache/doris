@@ -276,7 +276,7 @@ Status WalTable::_handle_stream_load(int64_t wal_id, const std::string& wal,
         if (ctx->status.ok()) {
             st = _exec_env->stream_load_executor()->commit_txn(ctx.get());
         } else {
-            st = ctx->status;
+            st = ctx->status.status();
         }
     }
     if (!st.ok()) {

@@ -27,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <ostream>
+#include <span>
 #include <vector>
 
 #ifdef __AVX2__
@@ -147,6 +148,10 @@ public:
     uint64_t dictionary_generation() const override { return _dictionary_generation; }
 
     Status decode_dictionary_indices(size_t num_values, std::vector<uint32_t>* indices) override;
+    Status decode_dictionary_indices_into(std::span<uint32_t> indices, size_t row_offset);
+    Status decode_selected_dictionary_indices_into(const ParquetSelection& selection,
+                                                   std::span<uint32_t> indices,
+                                                   size_t row_offset = 0);
 
     Status decode_selected_dictionary_indices(const ParquetSelection& selection,
                                               std::vector<uint32_t>* indices) override;
@@ -160,7 +165,7 @@ public:
                                              ParquetDictionaryValueConsumer& consumer) override {
         const size_t num_dictionary_values = dictionary_size();
         if (_is_fragmented_selection(selection)) {
-            RETURN_IF_ERROR(_decode_fragmented_selection(selection, num_dictionary_values));
+            RETURN_IF_ERROR(_decode_fragmented_selection(selection, 0));
             return consumer.consume_indices(_skip_indices.data(), selection.selected_values);
         }
         size_t cursor = 0;
@@ -190,13 +195,20 @@ protected:
         constexpr size_t MIN_FRAGMENTED_RANGES = 8;
         constexpr size_t MAX_AVERAGE_RANGE_VALUES = 4;
         constexpr size_t MAX_DECODE_EXPANSION = 8;
+        // A selection such as one id in every 20 still requires decoding and validating the
+        // other 19. When ranges split 32-value unpack batches, compact the validated ids once.
+        // Limit the additional scratch for sparse inputs to 32 KiB per decoder.
+        constexpr size_t UNPACK_VALUES = 32;
+        constexpr size_t MAX_SPARSE_BATCH_VALUES = 8192;
+        const bool short_gaps = selection.total_values <= MAX_SPARSE_BATCH_VALUES &&
+                                selection.ranges.size() > selection.total_values / UNPACK_VALUES;
         return selection.ranges.size() >= MIN_FRAGMENTED_RANGES && selection.selected_values != 0 &&
-               selection.total_values / selection.selected_values <= MAX_DECODE_EXPANSION &&
+               (short_gaps ||
+                selection.total_values / selection.selected_values <= MAX_DECODE_EXPANSION) &&
                selection.selected_values <= selection.ranges.size() * MAX_AVERAGE_RANGE_VALUES;
     }
 
-    Status _decode_fragmented_selection(const ParquetSelection& selection,
-                                        size_t num_dictionary_values);
+    Status _decode_fragmented_selection(const ParquetSelection& selection, size_t row_offset);
 
     Status skip_values(size_t num_values) override {
         return _decode_and_validate_skipped(num_values, 0, dictionary_size());

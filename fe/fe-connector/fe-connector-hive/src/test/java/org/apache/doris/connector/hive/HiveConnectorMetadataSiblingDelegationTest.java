@@ -29,6 +29,7 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 import org.apache.doris.connector.spi.ddl.BranchChange;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
@@ -72,7 +73,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
-import java.util.function.Supplier;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -107,10 +108,10 @@ public class HiveConnectorMetadataSiblingDelegationTest {
      * The by-TYPE force-build supplier constructor arg. This suite exercises only per-handle (by-handle) sites —
      * which must ALL route via the peek resolver — and never calls getTableHandle (the only by-type site), so the
      * supplier must never be invoked here. It fails loud if it is, so a per-handle site that regressed from
-     * {@code siblingMetadata(session, handle)} (peek resolver) to {@code icebergSiblingMetadata(session)} (by-type
+     * {@code ownerOf(handle)} (peek resolver) to {@code siblingFor(HiveTableType.ICEBERG)} (by-type
      * force-build supplier) blows up instead of silently returning the same sibling.
      */
-    private static final Supplier<Connector> SUPPLIER_MUST_NOT_BE_USED = () -> {
+    private static final Function<HiveTableType, SiblingConnector> SUPPLIER_MUST_NOT_BE_USED = type -> {
         throw new AssertionError(
                 "a per-handle site must route via the peek resolver, not the by-type force-build supplier");
     };
@@ -124,8 +125,8 @@ public class HiveConnectorMetadataSiblingDelegationTest {
      */
     private HiveConnectorMetadata withSibling() {
         return new HiveConnectorMetadata(null, HiveTestProperties.minimal(), new FakeConnectorContext(),
-                SUPPLIER_MUST_NOT_BE_USED, SUPPLIER_MUST_NOT_BE_USED,
-                handle -> new SiblingOwner(siblingConnector, SiblingOwner.ICEBERG_LABEL));
+                SUPPLIER_MUST_NOT_BE_USED,
+                handle -> new SiblingConnector("iceberg", siblingConnector));
     }
 
     private HiveTableHandle hiveHandle() {
@@ -210,7 +211,7 @@ public class HiveConnectorMetadataSiblingDelegationTest {
             Pattern.compile("^    (?!@)(?!//)(?!\\*)[A-Za-z_].*?\\b(\\w+)\\s*\\(");
     /** Any of the sibling resolvers of HiveConnectorMetadata. */
     private static final Pattern SIBLING_RESOLVER = Pattern.compile(
-            "\\b(?:siblingMetadata|icebergSiblingMetadata|hudiSiblingMetadata|memoizedSiblingMetadata)\\s*\\(");
+            "\\b(?:ownerOf|siblingFor)\\s*\\(");
 
     /**
      * Sibling delegations this suite deliberately does not drive, and where each is covered instead.
@@ -220,10 +221,13 @@ public class HiveConnectorMetadataSiblingDelegationTest {
 
     static {
         Map<String, String> elsewhere = new LinkedHashMap<>();
-        elsewhere.put("siblingMetadata", "the by-handle resolver itself, driven by every case here");
-        elsewhere.put("icebergSiblingMetadata", "the iceberg by-type resolver, driven by HiveConnectorSiblingTest");
-        elsewhere.put("hudiSiblingMetadata", "the hudi by-type resolver, the other half of the same pair");
-        elsewhere.put("memoizedSiblingMetadata", "the per-session memo behind the two resolvers above");
+        elsewhere.put("ownerOf", "the by-handle resolver, driven by every case here");
+        elsewhere.put("siblingFor", "by-type routing, covered by HiveConnectorThreeWayRoutingTest");
+        elsewhere.put("createTable", "HivePaimonSiblingTest checks the explicitly requested engine");
+        elsewhere.put("withSearch", "HivePaimonSiblingTest checks search prepare and filter forwarding");
+        elsewhere.put("supportsCastPredicatePushdown", "HivePaimonSiblingTest checks both scan flags");
+        elsewhere.put("supportsColumnHandleSnapshotPin", "HivePaimonSiblingTest checks both scan flags");
+        elsewhere.put("usesStatementSnapshotForOptions", "HivePaimonSiblingTest checks option selectors");
         elsewhere.put("delegatedTableSchema",
                 "the body both getTableSchema overloads share, driven through each of them by the"
                         + " capability-reflection cases here");
@@ -233,6 +237,10 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         elsewhere.put("beginTransaction",
                 "the two write plans downcast to different concrete transaction types, so the selection is"
                         + " symmetric and needs both directions; covered by HiveConnectorTransactionTest");
+        elsewhere.put("withIcebergViewMetadata",
+                "routes an Iceberg view's getViewDefinition, getViewMetadata and dropView to the iceberg sibling by"
+                        + " relation kind, because a view has no scan handle to carry; covered by"
+                        + " HiveConnectorMetadataViewTest#icebergViewsUseTheSiblingWithOrWithoutMirrorText");
         DELEGATIONS_DRIVEN_ELSEWHERE = Collections.unmodifiableMap(elsewhere);
     }
 
@@ -275,6 +283,8 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         // merely the call: hive has no time travel, and answering for a hudi-on-HMS table would report the
         // gateway's snapshot-blindness and leave every FOR TIME AS OF query with partition=0/0.
         boolean pinsPartitions = md.listsPartitionsAtSnapshot(session, foreignHandle);
+        ConnectorMvccSnapshot restored = md.restorePartitionValuesSnapshot(
+                session, foreignHandle, 42L, 7L, "partition-fingerprint");
 
         // Every per-handle method reached the sibling (proves the divert covers the whole surface).
         Assertions.assertEquals(RecordingSiblingMetadata.EXPECTED_METHODS, siblingMetadata.calls,
@@ -300,6 +310,12 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                         + "real partition set for a time-travel query or an empty one");
         Assertions.assertEquals(RecordingSiblingMetadata.SENTINEL_FILE_SIZES, fileSizes,
                 "listFileSizes must return the sibling's file sizes, not hive's empty list");
+        Assertions.assertSame(session, siblingMetadata.lastRestoreSession);
+        Assertions.assertSame(foreignHandle, siblingMetadata.lastRestoreHandle);
+        Assertions.assertSame(siblingMetadata.restoredSnapshot, restored);
+        Assertions.assertEquals(42L, restored.getSnapshotId());
+        Assertions.assertEquals(7L, restored.getSchemaId());
+        Assertions.assertEquals(Optional.of("partition-fingerprint"), restored.getPartitionValuesFingerprint());
 
         // Handle-out methods must return the sibling's handle/result UNMODIFIED (a rewrap poisons a scan cast).
         Assertions.assertSame(siblingMetadata.filterResult, filter, "applyFilter must return the sibling result");
@@ -344,10 +360,21 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         Assertions.assertNotNull(pin);
         Assertions.assertEquals(-1L, pin.getSnapshotId(), "hive's pin is the empty (-1) last-modified pin");
         Assertions.assertTrue(pin.isLastModifiedFreshness(), "hive's pin flags last-modified freshness");
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> md.restorePartitionValuesSnapshot(session, hive, 42L, 7L, "partition-fingerprint"));
 
         Assertions.assertEquals(0, siblingConnector.getMetadataCount,
                 "a hive handle must never build/consult the iceberg sibling");
         Assertions.assertTrue(siblingMetadata.calls.isEmpty(), "the sibling must not be forwarded a hive handle");
+    }
+
+    @Test
+    public void pinnedColumnHandlesReachTheSiblingSnapshotOverload() {
+        HiveConnectorMetadata md = withSibling();
+        ConnectorMvccSnapshot snapshot = ConnectorMvccSnapshot.builder().snapshotId(7).schemaId(2).build();
+        md.getColumnHandles(session, foreignHandle, snapshot);
+        Assertions.assertEquals(Collections.singletonList("getColumnHandlesAtSnapshot"), siblingMetadata.calls);
+        Assertions.assertSame(snapshot, siblingMetadata.lastSchemaSnapshot);
     }
 
     @Test
@@ -501,8 +528,8 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         // sibling. The selection must be symmetric — hive and iceberg write plans downcast to different types.
         ConnectorTransaction hiveTxn = new NoOpConnectorTransaction(70099L, "HIVE");
         HiveConnectorMetadata md = new HiveConnectorMetadata(null, HiveTestProperties.minimal(), new FakeConnectorContext(),
-                SUPPLIER_MUST_NOT_BE_USED, SUPPLIER_MUST_NOT_BE_USED,
-                handle -> new SiblingOwner(siblingConnector, SiblingOwner.ICEBERG_LABEL)) {
+                SUPPLIER_MUST_NOT_BE_USED,
+                handle -> new SiblingConnector("iceberg", siblingConnector)) {
             @Override
             public ConnectorTransaction beginTransaction(ConnectorSession session) {
                 return hiveTxn;
@@ -551,9 +578,9 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                 ConnectorCapability.SUPPORTS_STORAGE_PREDICATE_PRUNING,
                 ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS);
         HiveConnectorMetadata md = new HiveConnectorMetadata(null, HiveTestProperties.minimal(), new FakeConnectorContext(),
-                SUPPLIER_MUST_NOT_BE_USED, SUPPLIER_MUST_NOT_BE_USED,
-                handle -> new SiblingOwner(new CapabilityDeclaringSiblingConnector(siblingCaps),
-                        SiblingOwner.ICEBERG_LABEL));
+                SUPPLIER_MUST_NOT_BE_USED,
+                handle -> new SiblingConnector("iceberg",
+                        new CapabilityDeclaringSiblingConnector(siblingCaps)));
 
         for (Map.Entry<String, ConnectorTableSchema> entry : schemasFromBothOverloads(md).entrySet()) {
             String overload = entry.getKey();
@@ -589,10 +616,10 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                 EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE));
         AtomicInteger resolutions = new AtomicInteger();
         HiveConnectorMetadata md = new HiveConnectorMetadata(null, HiveTestProperties.minimal(), new FakeConnectorContext(),
-                SUPPLIER_MUST_NOT_BE_USED, SUPPLIER_MUST_NOT_BE_USED,
+                SUPPLIER_MUST_NOT_BE_USED,
                 handle -> {
                     resolutions.incrementAndGet();
-                    return new SiblingOwner(sibling, SiblingOwner.ICEBERG_LABEL);
+                    return new SiblingConnector("iceberg", sibling);
                 });
 
         ConnectorTableSchema schema = md.getTableSchema(session, foreignHandle, PINNED_SNAPSHOT);
@@ -621,9 +648,9 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                 ConnectorCapability.SUPPORTS_SORT_ORDER,
                 ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE);
         HiveConnectorMetadata md = new HiveConnectorMetadata(null, HiveTestProperties.minimal(), new FakeConnectorContext(),
-                SUPPLIER_MUST_NOT_BE_USED, SUPPLIER_MUST_NOT_BE_USED,
-                handle -> new SiblingOwner(new CapabilityDeclaringSiblingConnector(siblingCaps),
-                        SiblingOwner.ICEBERG_LABEL));
+                SUPPLIER_MUST_NOT_BE_USED,
+                handle -> new SiblingConnector("iceberg",
+                        new CapabilityDeclaringSiblingConnector(siblingCaps)));
 
         schemasFromBothOverloads(md).forEach((overload, schema) -> Assertions.assertEquals(
                 EnumSet.of(ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE), schema.getTableCapabilities(),
@@ -631,10 +658,10 @@ public class HiveConnectorMetadataSiblingDelegationTest {
 
         // A NON-empty sibling declaring none of the subset must inherit nothing.
         HiveConnectorMetadata noneInheritable = new HiveConnectorMetadata(null, HiveTestProperties.minimal(),
-                new FakeConnectorContext(), SUPPLIER_MUST_NOT_BE_USED, SUPPLIER_MUST_NOT_BE_USED,
-                handle -> new SiblingOwner(new CapabilityDeclaringSiblingConnector(
-                        EnumSet.of(ConnectorCapability.SUPPORTS_VIEW, ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT)),
-                        SiblingOwner.ICEBERG_LABEL));
+                new FakeConnectorContext(), SUPPLIER_MUST_NOT_BE_USED,
+                handle -> new SiblingConnector("iceberg",
+                        new CapabilityDeclaringSiblingConnector(
+                        EnumSet.of(ConnectorCapability.SUPPORTS_VIEW, ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT))));
         schemasFromBothOverloads(noneInheritable).forEach((overload, schema) -> Assertions.assertTrue(
                 schema.getTableCapabilities().isEmpty(),
                 overload + ": a sibling declaring only catalog-wide capabilities must contribute no per-table "
@@ -642,16 +669,49 @@ public class HiveConnectorMetadataSiblingDelegationTest {
     }
 
     @Test
-    public void foreignHandleSchemaUnchangedWhenSiblingDeclaresNoInheritableCapability() {
-        // A sibling declaring an EMPTY capability set leaves the inherited subset empty -> the sibling schema is
-        // returned untouched -> no marker is stamped. The sibling-declares-only-catalog-wide-capabilities case
-        // takes the same branch and is pinned in
+    public void foreignHandleSchemaInheritsNoCapabilityWhenSiblingDeclaresNone() {
+        // A sibling declaring an EMPTY capability set contributes no capability: the gateway still rebuilds the
+        // schema to name its owner (foreignHandleSchemaCarriesTheOwnersSchemaCachePolicy below), but stamps no
+        // marker. The sibling-declares-only-catalog-wide-capabilities case is pinned in
         // foreignHandleSchemaReflectsOnlyThePerTableResolvedCapabilitySubset above.
-        // MUTATION: dropping the isEmpty() early-return and rebuilding the schema unconditionally -> red here.
         HiveConnectorMetadata md = withSibling(); // RecordingSiblingConnector declares no capabilities
         schemasFromBothOverloads(md).forEach((overload, schema) -> Assertions.assertTrue(
                 schema.getTableCapabilities().isEmpty(),
                 overload + ": nothing inherited when the sibling declares no capabilities"));
+    }
+
+    @Test
+    public void foreignHandleSchemaCarriesTheOwnersSchemaCachePolicy() {
+        // fe-core keeps a delegated table's schema by the policy on its Delegation, entry by entry: a policy <= 0
+        // is not retained, and a positive one is that entry's TTL unless the catalog sets one. An iceberg-on-HMS
+        // table thus follows meta.cache.iceberg.table.* as it does in an iceberg catalog, while the hive tables
+        // next to it keep the catalog's TTL. Iceberg cannot be created through this catalog, so naming it as the
+        // owner must still not render its full CREATE DDL.
+        // MUTATION: naming the owner only for DELEGATED_ENGINES (paimon) -> the iceberg schemas carry none -> red
+        // on both overloads; DESC then stays stale for the catalog's schema TTL after an external schema change.
+        for (OptionalLong ttl : Arrays.asList(OptionalLong.of(0L), OptionalLong.of(-1L), OptionalLong.of(60L),
+                OptionalLong.empty())) {
+            HiveConnectorMetadata md = new HiveConnectorMetadata(null, HiveTestProperties.minimal(),
+                    new FakeConnectorContext(), SUPPLIER_MUST_NOT_BE_USED,
+                    handle -> new SiblingConnector("iceberg", new CapabilityDeclaringSiblingConnector(
+                            EnumSet.of(ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL), ttl)));
+            schemasFromBothOverloads(md).forEach((overload, schema) -> {
+                Assertions.assertEquals(new ConnectorTableSchema.Delegation("iceberg", ttl), schema.getDelegation(),
+                        overload + ": the iceberg owner and its schema-cache TTL " + ttl + " must reach fe-core");
+                Assertions.assertTrue(schema.getTableCapabilities().isEmpty(),
+                        overload + ": an engine that cannot be created here must not render the full CREATE DDL");
+                Assertions.assertEquals("sibling-generation", schema.getWriteMetadataIdentity(),
+                        overload + ": naming the owner must not discard the sibling's write-generation fence");
+            });
+        }
+
+        // A sibling without a policy is named too, with none, so its tables keep the catalog's schema TTL.
+        HiveConnectorMetadata hudi = new HiveConnectorMetadata(null, HiveTestProperties.minimal(),
+                new FakeConnectorContext(), SUPPLIER_MUST_NOT_BE_USED,
+                handle -> new SiblingConnector("hudi", siblingConnector));
+        schemasFromBothOverloads(hudi).forEach((overload, schema) -> Assertions.assertEquals(
+                new ConnectorTableSchema.Delegation("hudi", OptionalLong.empty()), schema.getDelegation(),
+                overload + ": a sibling without a schema-cache policy leaves the catalog's TTL in charge"));
     }
 
     // ============== per-statement sibling-metadata funnel (HMS heterogeneous gateway) ==============
@@ -699,11 +759,11 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         // metadata instances. Wire the iceberg by-TYPE supplier to the SAME recording connector the resolver
         // returns, then drive both paths under one live scope. MUTATION: mismatched labels -> two builds -> red.
         HiveConnectorMetadata md = new HiveConnectorMetadata(null, HiveTestProperties.minimal(), new FakeConnectorContext(),
-                () -> siblingConnector, SUPPLIER_MUST_NOT_BE_USED,
-                handle -> new SiblingOwner(siblingConnector, SiblingOwner.ICEBERG_LABEL));
+                type -> new SiblingConnector(type.connectorType(), siblingConnector),
+                handle -> new SiblingConnector("iceberg", siblingConnector));
         ConnectorSession live = new ScopeSession(1L, "q1", new TestStatementScope());
 
-        md.icebergSiblingMetadata(live);            // by-TYPE (getTableHandle divert path)
+        md.siblingFor(HiveTableType.ICEBERG).forward(live, metadata -> null);
         md.getColumnHandles(live, foreignHandle);   // by-HANDLE (per-handle forward)
 
         Assertions.assertEquals(1, siblingConnector.getMetadataCount,
@@ -733,10 +793,10 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         RecordingSiblingConnector hudiConnector = new RecordingSiblingConnector(new RecordingSiblingMetadata());
         ForeignHandle hudiHandle = new ForeignHandle();
         HiveConnectorMetadata md = new HiveConnectorMetadata(null, HiveTestProperties.minimal(), new FakeConnectorContext(),
-                SUPPLIER_MUST_NOT_BE_USED, SUPPLIER_MUST_NOT_BE_USED,
+                SUPPLIER_MUST_NOT_BE_USED,
                 handle -> handle == hudiHandle
-                        ? new SiblingOwner(hudiConnector, SiblingOwner.HUDI_LABEL)
-                        : new SiblingOwner(siblingConnector, SiblingOwner.ICEBERG_LABEL));
+                        ? new SiblingConnector("hudi", hudiConnector)
+                        : new SiblingConnector("iceberg", siblingConnector));
         ConnectorSession live = new ScopeSession(1L, "q1", new TestStatementScope());
 
         md.getColumnHandles(live, foreignHandle);   // iceberg owner
@@ -771,18 +831,32 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         }
     }
 
-    /** A sibling {@link Connector} declaring a fixed capability set; its metadata returns a marker-less schema. */
+    /**
+     * A sibling {@link Connector} declaring a fixed capability set and schema-cache TTL override; its metadata
+     * returns a marker-less schema.
+     */
     private static final class CapabilityDeclaringSiblingConnector implements Connector {
         private final Set<ConnectorCapability> caps;
+        private final OptionalLong schemaCacheTtlSecond;
         private final RecordingSiblingMetadata metadata = new RecordingSiblingMetadata();
 
         CapabilityDeclaringSiblingConnector(Set<ConnectorCapability> caps) {
+            this(caps, OptionalLong.empty());
+        }
+
+        CapabilityDeclaringSiblingConnector(Set<ConnectorCapability> caps, OptionalLong schemaCacheTtlSecond) {
             this.caps = caps;
+            this.schemaCacheTtlSecond = schemaCacheTtlSecond;
         }
 
         @Override
         public Set<ConnectorCapability> getCapabilities() {
             return caps;
+        }
+
+        @Override
+        public OptionalLong schemaCacheTtlSecondOverride() {
+            return schemaCacheTtlSecond;
         }
 
         @Override
@@ -814,7 +888,7 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                 "getTableSchemaAtSnapshot", "getMvccPartitionView", "resolveTimeTravel",
                 "applySnapshot", "getSyntheticScanPredicates", "applyRewriteFileScope",
                 "applyTopnLazyMaterialization", "listSupportedSysTables", "getSysTableHandle",
-                "isPartitionValuesSysTable", "listsPartitionsAtSnapshot"));
+                "isPartitionValuesSysTable", "listsPartitionsAtSnapshot", "restorePartitionValuesSnapshot"));
 
         // The exact set + order of ALTER-DDL / validate methods the foreign-handle write test drives (Rule-9
         // completeness lock for §4.4 W1: dropping a guard, or adding one that should not forward, fails the test).
@@ -829,6 +903,9 @@ public class HiveConnectorMetadataSiblingDelegationTest {
 
         final List<String> calls = new ArrayList<>();
         ConnectorMvccSnapshot lastSchemaSnapshot;
+        ConnectorSession lastRestoreSession;
+        ConnectorTableHandle lastRestoreHandle;
+        ConnectorMvccSnapshot restoredSnapshot;
         ConnectorExpression lastDeletePredicate;
         String lastBoundWriteMetadataIdentity;
         BooleanSupplier lastCancellation;
@@ -855,6 +932,14 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session,
                 ConnectorTableHandle handle) {
             calls.add("getColumnHandles");
+            return Collections.emptyMap();
+        }
+
+        @Override
+        public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session,
+                ConnectorTableHandle handle, ConnectorMvccSnapshot snapshot) {
+            calls.add("getColumnHandlesAtSnapshot");
+            lastSchemaSnapshot = snapshot;
             return Collections.emptyMap();
         }
 
@@ -1018,6 +1103,17 @@ public class HiveConnectorMetadataSiblingDelegationTest {
             calls.add("listsPartitionsAtSnapshot");
             // Distinctive: hive answers a hard-coded false, having no time travel of its own.
             return true;
+        }
+
+        @Override
+        public ConnectorMvccSnapshot restorePartitionValuesSnapshot(ConnectorSession session,
+                ConnectorTableHandle handle, long snapshotId, long schemaId, String fingerprint) {
+            calls.add("restorePartitionValuesSnapshot");
+            lastRestoreSession = session;
+            lastRestoreHandle = handle;
+            restoredSnapshot = ConnectorMvccSnapshot.builder().snapshotId(snapshotId).schemaId(schemaId)
+                    .partitionValuesFingerprint(fingerprint).build();
+            return restoredSnapshot;
         }
 
         // ---- §4.4 W1: ALTER-DDL mutators + write validators (the write-delegation surface) ----

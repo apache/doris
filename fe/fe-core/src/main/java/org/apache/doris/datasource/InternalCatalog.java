@@ -478,6 +478,7 @@ public class InternalCatalog implements CatalogIf<Database> {
     public void dropDb(String dbName, boolean ifExists, boolean force) throws DdlException {
         LOG.info("begin drop database[{}], is force : {}", dbName, force);
 
+        List<Function> forceDroppedFunctions = Collections.emptyList();
         // 1. check if database exists
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
@@ -530,6 +531,9 @@ public class InternalCatalog implements CatalogIf<Database> {
                             }
                         }
                     }
+                    if (force) {
+                        forceDroppedFunctions = db.getFunctions();
+                    }
                     unprotectDropDb(db, force, false, 0);
                 } finally {
                     MetaLockUtils.writeUnlockTables(tableList);
@@ -554,6 +558,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             unlock();
         }
 
+        FunctionUtil.submitCleanUdfCacheTasks(forceDroppedFunctions);
         LOG.info("finish drop database[{}], is force : {}", dbName, force);
     }
 
@@ -3127,8 +3132,9 @@ public class InternalCatalog implements CatalogIf<Database> {
                 for (Column column : baseSchema) {
                     if (column.isAutoInc()) {
                         throw new AnalysisException("auto-inc column can't be created on table with changelog");
-                    } else if (column.getDataType().isVariantType()) {
-                        throw new AnalysisException("variant column can't be created on table with changelog");
+                    } else if (column.getType().isVariantType() && column.getVariantEnableNestedGroup()) {
+                        throw new AnalysisException(
+                                "variant column with nested group can't be created on table with changelog");
                     }
                 }
                 olapTable.setChangelogConfig(changelogConfig);
