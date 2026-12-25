@@ -234,6 +234,17 @@ suite("test_outfile_parquet_one_nested_type", "p0") {
                 "SELECT /*+ SET_VAR(enable_file_scanner_v2=true) */ user_id FROM ${nestedFile} WHERE ${predicate} ORDER BY user_id",
                 "SELECT user_id FROM ${export_table_name} WHERE ${predicate} ORDER BY user_id")
         }
+
+        // A safe lambda does not make its enclosing expression or another conjunct safe.
+        def matches = "array_contains(array_map(e -> e.i_info, ss_info), 2)"
+        ["element_at(array_map(e -> e.i_info, ss_info), 1) > random()",
+         "assert_true(${matches}, 'missing')",
+         "${matches} AND assert_true(user_id != 2, 'missing')"].each { predicate ->
+            test {
+                sql "SELECT /*+ SET_VAR(enable_file_scanner_v2=true) */ user_id FROM ${nestedFile} WHERE ${predicate}"
+                exception "Cannot clone expression"
+            }
+        }
     } finally {
     }
     // 6. test NOT NULL ARRAY_STRUCT

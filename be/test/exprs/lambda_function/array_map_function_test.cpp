@@ -46,6 +46,7 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/vlambda_function_call_expr.h"
 #include "exprs/vlambda_function_expr.h"
+#include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/descriptors.h"
 #include "runtime/memory/mem_tracker_limiter.h"
@@ -821,6 +822,27 @@ TEST(ArrayMapFunctionTest, FileRewriteRejectsMultipleArraysAndVolatileBodies) {
     random_map->add_child(random_lambda);
     random_map->add_child(VSlotRef::create_shared(0, 0, -1, array_type, "a"));
     EXPECT_TRUE(random_map->deep_clone(&cloned).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+}
+
+TEST(ArrayMapFunctionTest, FileRewriteRejectsDeterministicPartialBody) {
+    auto int_type = std::make_shared<DataTypeInt32>();
+    auto item_type = make_nullable(int_type);
+    auto array_type = std::make_shared<DataTypeArray>(item_type);
+    auto node = make_lambda_call_node(item_type, 2, "mod");
+    node.__set_node_type(TExprNodeType::FUNCTION_CALL);
+    auto body = VectorizedFnCall::create_shared(node);
+    body->add_child(VColumnRef::create_shared(make_column_ref_node(0, "x", item_type)));
+    body->add_child(VLiteral::create_shared(int_type, Field::create_field<TYPE_INT>(-1)));
+    ASSERT_TRUE(body->is_deterministic());
+    ASSERT_FALSE(body->is_safe_to_execute_on_selected_rows());
+    VExprSPtr cloned;
+    ASSERT_TRUE(body->deep_clone(&cloned).ok());
+    auto lambda = VLambdaFunctionExpr::create_shared(make_lambda_expr_node(item_type, {"x"}));
+    lambda->add_child(body);
+    auto root = VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(array_type, 2));
+    root->add_child(lambda);
+    root->add_child(VSlotRef::create_shared(0, 0, -1, array_type, "a"));
+    EXPECT_TRUE(root->deep_clone(&cloned).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
 }
 
 TEST(ArrayMapFunctionTest, IdentityLambdaSharesNestedInputColumn) {

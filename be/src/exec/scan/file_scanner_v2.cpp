@@ -151,6 +151,18 @@ bool is_data_file_slot(const TFileScanSlotInfo& slot_info, const std::string& co
     return slot_info.is_file_slot && !is_legacy_virtual_slot(column_name);
 }
 
+const VExpr* find_lambda_call(const VExpr& expr) {
+    if (expr.node_type() == TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR) {
+        return &expr;
+    }
+    for (const auto& child : expr.children()) {
+        if (const auto* call = find_lambda_call(*child)) {
+            return call;
+        }
+    }
+    return nullptr;
+}
+
 Status rewrite_slot_refs_to_global_index(
         VExprSPtr* expr,
         const std::unordered_map<int32_t, format::GlobalIndex>& slot_id_to_global_index) {
@@ -1038,6 +1050,24 @@ Status FileScannerV2::_build_table_conjuncts(VExprContextSPtrs* conjuncts) {
     conjuncts->clear();
     if (_is_load) {
         return Status::OK();
+    }
+    if (_predicate_snapshot_rf_num != _applied_rf_num) {
+        // A runtime filter can reopen the shared tree while a scanner copies the lambda
+        // body. A reader can also repeat a volatile predicate or hide a sibling's error.
+        // Only opt in to lambda cloning when the whole filter set is safe.
+        for (const auto& conjunct : _conjuncts) {
+            if (const auto* call = find_lambda_call(*conjunct->root())) {
+                if (_total_rf_num != 0 || !std::ranges::all_of(_conjuncts, [](const auto& ctx) {
+                        auto root = ctx->root();
+                        auto impl = root->get_impl();
+                        return (impl ? impl : root)->is_safe_to_execute_on_selected_rows();
+                    })) {
+                    return Status::NotSupported("Cannot clone expression {} for file-local rewrite",
+                                                call->expr_name());
+                }
+                break;
+            }
+        }
     }
     conjuncts->reserve(_conjuncts.size());
     for (const auto& conjunct : _conjuncts) {
