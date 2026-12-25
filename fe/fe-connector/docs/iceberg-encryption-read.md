@@ -383,14 +383,10 @@ counting a shared carrier once across its slices. Exceeding it reports
 `ENCRYPTION_PLAN_TOO_LARGE`; statement-cache eviction does not release keys still
 owned by the returned ranges. The existing per-task descriptor/key budget remains.
 
-The FE setting `external_scan_max_single_range_bytes` controls the binary size
-ceiling for one external scan range. Its default is 104792064 bytes (100 MiB
-minus 64 KiB), independently of the response target below 8 MiB and the 32 MiB
-queue target. Operators
-using a larger transport may raise this positive mutable value, up to
-2147418111 bytes. The private transport message limit must also fit the chosen
-payload and its RPC envelope; raising the planner limit does not configure the
-transport. This applies to plaintext and encrypted lazy ranges alike.
+For lazy scans, FE uses the serialized size of each range to limit batching
+and queueing. A single range larger than the batch or queue target can enter
+an empty queue and is returned on its own. Both plaintext and encrypted
+ranges still need to fit the RPC transport, including the message envelope.
 
 Partition aggregation has a separate 64 MiB retained-byte budget, checked before
 each distinct partition enters the map. `$partitions` fails with
