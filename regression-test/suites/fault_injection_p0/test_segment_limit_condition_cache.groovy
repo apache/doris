@@ -34,7 +34,9 @@ suite("test_segment_limit_condition_cache", "nonConcurrent") {
 
     try {
         GetDebugPoint().enableDebugPointForAllBEs("MemTable.need_flush")
-        // 4 blocks of 4096 rows -> 4 segments, each larger than one 2048-row cache granule.
+        // 4 blocks of 4096 rows -> 4 segments, or 2 of 8192 rows on the legacy sink (the only one in
+        // cloud mode), which sends at least 8192 rows at once. Each segment is larger than one
+        // 2048-row cache granule.
         // Every block has keys from the whole range, so the segments overlap.
         sql "SET batch_size = 4096"
         sql """
@@ -46,8 +48,9 @@ suite("test_segment_limit_condition_cache", "nonConcurrent") {
         GetDebugPoint().disableDebugPointForAllBEs("MemTable.need_flush")
     }
 
+    // In cloud mode the tablet header has no rowsets unless include_cloud_rowsets asks for them.
     def tablets = sql_return_maparray("SHOW TABLETS FROM ${tbl}")
-    def (code, out, err) = curl("GET", tablets[0].MetaUrl)
+    def (code, out, err) = curl("GET", tablets[0].MetaUrl + "?include_cloud_rowsets=true")
     assertEquals(0, code)
     def hasMergeLayout = parseJson(out.trim()).rs_metas.any { meta ->
         meta.segments_overlap_pb == "OVERLAPPING" && meta.num_segments > 1
