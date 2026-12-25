@@ -68,6 +68,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -206,33 +207,36 @@ public class HiveStreamingSplitTest {
     }
 
     @Test
-    void cancellingCountLookaheadInterruptsListingAndStartsNoRangeProducers() throws Exception {
+    void cancellingCountLookaheadStopsAtTheNextListingBoundaryAndStartsNoRangeProducers() throws Exception {
         try (Fixture f = new Fixture(100, 1)) {
             f.variables.parallelPipelineTaskNum = 32;
             f.node.setPushDownAggNoGrouping(TPushAggOp.COUNT);
             Assertions.assertTrue(f.node.isBatchMode());
             CountDownLatch entered = new CountDownLatch(1);
-            CountDownLatch interrupted = new CountDownLatch(1);
+            CountDownLatch reachedNextBoundary = new CountDownLatch(1);
             Mockito.doAnswer(call -> {
                 entered.countDown();
+                Assertions.assertTrue(f.release.await(5, TimeUnit.SECONDS));
+                Runnable checkCancelled = call.getArgument(5);
                 try {
-                    new CountDownLatch(1).await();
-                    throw new AssertionError("listing must be interrupted");
-                } catch (InterruptedException e) {
-                    interrupted.countDown();
+                    checkCancelled.run();
+                    throw new AssertionError("listing must stop before issuing the next request");
+                } catch (CancellationException e) {
+                    reachedNextBoundary.countDown();
                     throw e;
                 }
             }).when(f.cache).getFilesByPartitions(Mockito.anyList(), Mockito.anyBoolean(), Mockito.anyBoolean(),
-                    Mockito.isNull(), Mockito.eq(f.table));
+                    Mockito.isNull(), Mockito.eq(f.table), Mockito.any());
             f.node.startSplit(1);
             Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
             f.node.stop();
-            Assertions.assertTrue(interrupted.await(5, TimeUnit.SECONDS));
+            f.release.countDown();
+            Assertions.assertTrue(reachedNextBoundary.await(5, TimeUnit.SECONDS));
             f.executor.shutdown();
             Assertions.assertTrue(f.executor.awaitTermination(5, TimeUnit.SECONDS));
             Assertions.assertEquals(-1, f.listedAtFirstAssignment.get());
             Mockito.verify(f.cache, Mockito.atMost(2)).getFilesByPartitions(Mockito.anyList(),
-                    Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(f.table));
+                    Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(f.table), Mockito.any());
         }
     }
 
@@ -310,7 +314,7 @@ public class HiveStreamingSplitTest {
             Assertions.assertTrue(f.entered.await(10, TimeUnit.SECONDS));
             SplitAssignment assignment = (SplitAssignment) f.getAssignment();
             SplitSource source = new SplitSource(f.backend, assignment, 10000);
-            f.manager.registerSplitSource(source);
+            assignment.publishSource(source, f.manager);
             f.statement.close();
             Assertions.assertTrue(assignment.isStop());
             Assertions.assertNull(f.manager.getSplitSource(source.getUniqueId()));
@@ -331,7 +335,7 @@ public class HiveStreamingSplitTest {
             Assertions.assertTrue(f.entered.await(10, TimeUnit.SECONDS));
             SplitAssignment assignment = (SplitAssignment) f.getAssignment();
             SplitSource source = new SplitSource(f.backend, assignment, 10000);
-            f.manager.registerSplitSource(source);
+            assignment.publishSource(source, f.manager);
             // Deferral is decided after planning, before GetFlightInfo returns.
             Mockito.when(owner.isDeferredForArrowFlight()).thenReturn(true);
             f.statement.close();
@@ -589,6 +593,10 @@ public class HiveStreamingSplitTest {
                             active.decrementAndGet();
                         }
                     });
+            Mockito.when(cache.getFilesByPartitions(Mockito.anyList(), Mockito.anyBoolean(), Mockito.anyBoolean(),
+                    Mockito.isNull(), Mockito.eq(table), Mockito.any())).thenAnswer(call ->
+                            cache.getFilesByPartitions(call.getArgument(0), call.getArgument(1), call.getArgument(2),
+                                    call.getArgument(3), call.getArgument(4)));
         }
 
         HiveExternalMetaCache.HiveFileStatus file(int partition) {

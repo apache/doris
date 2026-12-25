@@ -47,6 +47,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -309,6 +310,36 @@ class SplitProducerTest {
     }
 
     @Test
+    void stopRemovesQueuedProducerAndKeepsLateFetchAtEof() throws Exception {
+        Fixture fixture = new Fixture(1, 1);
+        CountDownLatch blockerStarted = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ThreadPoolExecutor executor = (ThreadPoolExecutor) Executors.newFixedThreadPool(1);
+        try {
+            executor.execute(() -> {
+                blockerStarted.countDown();
+                Uninterruptibles.awaitUninterruptibly(release);
+            });
+            Assertions.assertTrue(blockerStarted.await(5, TimeUnit.SECONDS));
+
+            RecordingSource source = new RecordingSource(1, 0);
+            new SplitProducer(fixture.assignment, executor, source, error -> fixture.completed.countDown()).start();
+            Assertions.assertEquals(1, executor.getQueue().size());
+
+            fixture.assignment.stop();
+            fixture.assignment.setException(new UserException("late producer error"));
+            Assertions.assertTrue(fixture.completed.await(5, TimeUnit.SECONDS));
+            Assertions.assertTrue(executor.getQueue().isEmpty());
+            Assertions.assertEquals(1, source.closeCalls.get());
+            Assertions.assertTrue(fixture.source().getNextBatch(1).isEmpty());
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            Assertions.assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     void cancellationDoesNotCloseTheSourceDuringAnActiveRead() throws Exception {
         Fixture fixture = new Fixture(1, 1);
         CountDownLatch reading = new CountDownLatch(1);
@@ -563,7 +594,7 @@ class SplitProducerTest {
                 completions.incrementAndGet();
                 assignment.finishSchedule();
                 completed.countDown();
-            }).start();
+            }, Runnable::run).start();
         }
 
         SplitSource source() {

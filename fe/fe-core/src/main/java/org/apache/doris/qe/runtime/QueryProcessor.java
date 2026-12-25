@@ -130,6 +130,9 @@ public class QueryProcessor extends AbstractJobProcessor {
             } else if (resultBatch.isEos()) {
                 tryFinishSchedule();
             }
+            if (resultBatch.isEos()) {
+                coordinatorContext.stopSplitGeneration();
+            }
             return resultBatch;
         } catch (QueryTimeoutException e) {
             throw e;

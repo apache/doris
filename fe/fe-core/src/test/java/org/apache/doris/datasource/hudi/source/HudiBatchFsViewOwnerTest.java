@@ -73,7 +73,7 @@ class HudiBatchFsViewOwnerTest {
             f.node.startSplit(1);
             Assertions.assertEquals(1, f.submitted.size());
             SplitSource source = new SplitSource(new Backend(1, "localhost", 0), f.assignment, 1000);
-            f.manager.registerSplitSource(source);
+            f.assignment.publishSource(source, f.manager);
             // Deferral is selected after planning. Processor cleanup can also clear the context's executor.
             Mockito.when(f.executor.isDeferredForArrowFlight()).thenReturn(true);
             f.context.setExecutor(null);

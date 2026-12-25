@@ -42,14 +42,17 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * When file splits are supplied in batch mode, splits are generated lazily and assigned in each call of `getNextBatch`.
  * `SplitGenerator` provides the file splits, and `FederationBackendPolicy` assigns these splits to backends.
  */
 public class SplitAssignment {
+    public static final long DEFAULT_FIRST_SPLIT_WAIT_MS = 30000;
     private static final Logger LOG = LogManager.getLogger(SplitAssignment.class);
     private final Set<Long> sources = new HashSet<>();
+    private boolean sourcesClosed;
     private final Set<Long> stoppedBackends = ConcurrentHashMap.newKeySet();
     private final FederationBackendPolicy backendPolicy;
     private final SplitGenerator splitGenerator;
@@ -62,7 +65,13 @@ public class SplitAssignment {
     private final int splitBatchSize;
     private final int queueCapacity;
     private final Object assignLock = new Object();
-    private Split sampleSplit = null;
+
+    private final AtomicLong generatedSplits = new AtomicLong();
+    private final AtomicLong enumeratedFiles = new AtomicLong();
+    private final AtomicLong processedPartitions = new AtomicLong();
+    private final Set<SplitProducer> producers = ConcurrentHashMap.newKeySet();
+    private volatile long totalPartitions = -1;
+    private volatile Split sampleSplit;
     private final AtomicBoolean isStopped = new AtomicBoolean(false);
     private final AtomicBoolean scheduleFinished = new AtomicBoolean(false);
 
@@ -101,27 +110,51 @@ public class SplitAssignment {
     }
 
     public void init() throws UserException {
-        splitGenerator.startSplit(backendPolicy.numBackends());
-        synchronized (assignLock) {
-            final int waitIntervalTimeMillis = 100;
-            final int initTimeoutMillis = 30000; // 30s
-            int waitTotalTime = 0;
-            while (sampleSplit == null && needMoreSplit()) {
-                try {
-                    assignLock.wait(waitIntervalTimeMillis);
-                } catch (InterruptedException e) {
-                    throw new UserException(e.getMessage(), e);
-                }
-                waitTotalTime += waitIntervalTimeMillis;
-                if (waitTotalTime > initTimeoutMillis) {
-                    throw new UserException("Failed to get first split after waiting for "
-                            + (waitTotalTime / 1000) + " seconds.");
+        init(DEFAULT_FIRST_SPLIT_WAIT_MS);
+    }
+
+    public void init(long timeoutMillis) throws UserException {
+        Preconditions.checkArgument(timeoutMillis > 0, "First split wait must be positive");
+        long start = System.nanoTime();
+        long budget = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        try {
+            if (needMoreSplit()) {
+                splitGenerator.startSplit(backendPolicy.numBackends());
+            }
+            synchronized (assignLock) {
+                while (sampleSplit == null && needMoreSplit()) {
+                    long remaining = budget - (System.nanoTime() - start);
+                    if (remaining <= 0) {
+                        throw new UserException("Failed to get first split after waiting for " + timeoutMillis
+                                + " ms (processed/total partitions: " + processedPartitions.get() + "/"
+                                + (totalPartitions < 0 ? "unknown" : totalPartitions)
+                                + ", enumerated files: " + enumeratedFiles.get()
+                                + ", generated splits: " + generatedSplits.get()
+                                + ", active producers: " + producers.size() + ")");
+                    }
+                    TimeUnit.NANOSECONDS.timedWait(assignLock, remaining);
                 }
             }
+            if (exception != null) {
+                throw exception;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            stop();
+            throw new UserException("Interrupted while waiting for first split", e);
+        } catch (UserException | RuntimeException | Error e) {
+            stop();
+            throw e;
         }
-        if (exception != null) {
-            throw exception;
-        }
+    }
+
+    public void setTotalPartitions(long count) {
+        totalPartitions = count;
+    }
+
+    public void recordFileEnumeration(long partitions, long files) {
+        processedPartitions.addAndGet(partitions);
+        enumeratedFiles.addAndGet(files);
     }
 
     public boolean needMoreSplit() {
@@ -132,11 +165,18 @@ public class SplitAssignment {
         for (Backend backend : batch.keySet()) {
             Collection<TScanRangeLocations> locations = createScanRanges(backend, batch.get(backend));
             for (TScanRangeLocations location : locations) {
+                BlockingQueue<TScanRangeLocations> queue;
+                synchronized (queueSpaceListeners) {
+                    if (!needMoreSplit() || stoppedBackends.contains(backend.getId())) {
+                        break;
+                    }
+                    queue = getOrCreateAssignmentQueue(backend);
+                }
                 while (needMoreSplit() && !stoppedBackends.contains(backend.getId())) {
                     try {
-                        if (getOrCreateAssignmentQueue(backend).offer(location, 100, TimeUnit.MILLISECONDS)) {
-                            if (stoppedBackends.contains(backend.getId())) {
-                                getOrCreateAssignmentQueue(backend).clear();
+                        if (queue.offer(location, 100, TimeUnit.MILLISECONDS)) {
+                            if (isStop() || stoppedBackends.contains(backend.getId())) {
+                                queue.clear();
                             }
                             break;
                         }
@@ -151,6 +191,7 @@ public class SplitAssignment {
 
     Multimap<Backend, Split> assignBatch(List<Split> splits) throws UserException {
         Preconditions.checkArgument(splits.size() <= splitBatchSize, "Producer batch exceeds split batch size");
+        generatedSplits.addAndGet(splits.size());
         synchronized (assignLock) {
             return backendPolicy.computeScanRangeAssignment(splits);
         }
@@ -239,12 +280,21 @@ public class SplitAssignment {
         }
     }
 
-    public void registerSource(long uniqueId) {
-        sources.add(uniqueId);
+    public synchronized void publishSource(SplitSource source, SplitSourceManager manager) throws UserException {
+        if (exception != null) {
+            throw exception;
+        }
+        if (sourcesClosed) {
+            throw new UserException("Split source registration closed");
+        }
+        manager.registerSplitSource(source);
+        sources.add(source.getUniqueId());
     }
 
-    public Set<Long> getSources() {
-        return sources;
+    public synchronized void unregisterSources(SplitSourceManager manager) {
+        sourcesClosed = true;
+        sources.forEach(manager::removeSplitSource);
+        sources.clear();
     }
 
     public Split getSampleSplit() {
@@ -283,31 +333,27 @@ public class SplitAssignment {
         if (exception != null) {
             throw exception;
         }
-        BlockingQueue<TScanRangeLocations> splits = getOrCreateAssignmentQueue(backend);
-        if (scheduleFinished.get() && splits.isEmpty() || isStopped.get()
-                || stoppedBackends.contains(backend.getId())) {
-            return null;
+        synchronized (queueSpaceListeners) {
+            if (isStopped.get() || stoppedBackends.contains(backend.getId())) {
+                return null;
+            }
+            BlockingQueue<TScanRangeLocations> splits = getOrCreateAssignmentQueue(backend);
+            return scheduleFinished.get() && splits.isEmpty() ? null : splits;
         }
-        return splits;
     }
 
     public void setException(UserException e) {
-        addUserException(e);
-        notifyAssignment();
-        Set<Runnable> listeners = new HashSet<>();
-        synchronized (queueSpaceListeners) {
-            queueSpaceListeners.values().forEach(listeners::addAll);
-            queueSpaceListeners.clear();
+        synchronized (this) {
+            if (isStopped.get()) {
+                return;
+            }
+            if (exception == null) {
+                exception = e;
+            } else if (exception != e) {
+                exception.addSuppressed(e);
+            }
         }
-        listeners.forEach(Runnable::run);
-    }
-
-    private synchronized void addUserException(UserException e) {
-        if (exception != null) {
-            exception.addSuppressed(e);
-        } else {
-            exception = e;
-        }
+        stop();
     }
 
     public void finishSchedule() {
@@ -316,8 +362,16 @@ public class SplitAssignment {
     }
 
     public void stop() {
-        if (!isStopped.compareAndSet(false, true)) {
-            return;
+        synchronized (this) {
+            if (!isStopped.compareAndSet(false, true)) {
+                return;
+            }
+        }
+        notifyAssignment();
+        synchronized (queueSpaceListeners) {
+            queueSpaceListeners.clear();
+            assignment.values().forEach(BlockingQueue::clear);
+            assignment.clear();
         }
         List<Closeable> resources;
         synchronized (closeableResources) {
@@ -325,11 +379,26 @@ public class SplitAssignment {
             closeableResources.clear();
         }
         resources.forEach(this::closeResource);
-        notifyAssignment();
     }
 
     public boolean isStop() {
         return isStopped.get();
+    }
+
+    boolean addProducer(SplitProducer producer) {
+        synchronized (closeableResources) {
+            if (!needMoreSplit()) {
+                return false;
+            }
+            producers.add(producer);
+            closeableResources.add(producer);
+            return true;
+        }
+    }
+
+    void producerFinished(SplitProducer producer) {
+        removeCloseable(producer);
+        producers.remove(producer);
     }
 
     public void addCloseable(Closeable resource) {

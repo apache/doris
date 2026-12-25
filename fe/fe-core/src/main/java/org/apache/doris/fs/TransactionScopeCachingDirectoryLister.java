@@ -73,6 +73,19 @@ public class TransactionScopeCachingDirectoryLister implements DirectoryLister {
         return listInternal(fs, recursive, table, new TransactionDirectoryListingCacheKey(transactionId, location));
     }
 
+    @Override
+    public RemoteIterator<RemoteFile> listFiles(FileSystem fs, boolean recursive, TableIf table, String location,
+            Runnable checkCancelled) throws FileSystemIOException {
+        checkCancelled.run();
+        TransactionDirectoryListingCacheKey key = new TransactionDirectoryListingCacheKey(transactionId, location);
+        FetchingValueHolder value = cache.getIfPresent(key);
+        if (value != null && value.isFullyCached()) {
+            return new SimpleRemoteIterator(value.getCachedFiles());
+        }
+        // Only completed shared listings are safe to consume with a request-specific guard.
+        return delegate.listFiles(fs, recursive, table, location, checkCancelled);
+    }
+
     private RemoteIterator<RemoteFile> listInternal(FileSystem fs, boolean recursive, TableIf table,
                                                     TransactionDirectoryListingCacheKey cacheKey)
             throws FileSystemIOException {
@@ -156,13 +169,14 @@ public class TransactionScopeCachingDirectoryLister implements DirectoryLister {
         @GuardedBy("this")
         @Nullable
         private Exception exception;
+        private volatile boolean fullyCached;
 
         public FetchingValueHolder(RemoteIterator<RemoteFile> fileIterator) {
             this.fileIterator = Objects.requireNonNull(fileIterator, "fileIterator is null");
         }
 
-        public synchronized boolean isFullyCached() {
-            return fileIterator == null && exception == null;
+        public boolean isFullyCached() {
+            return fullyCached;
         }
 
         public long getCacheFileCount() {
@@ -203,6 +217,7 @@ public class TransactionScopeCachingDirectoryLister implements DirectoryLister {
                 if (fileIterator == null || !fileIterator.hasNext()) {
                     // no more files
                     fileIterator = null;
+                    fullyCached = true;
                     return Optional.empty();
                 }
 

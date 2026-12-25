@@ -1422,6 +1422,34 @@ public class MetaCacheEntryTest {
     }
 
     @Test
+    public void isolatedScanLoadDoesNotBlockSharedReadersOrOverwriteTheirValue() throws Exception {
+        boolean oldManualMissLoad = Config.enable_external_meta_cache_manual_miss_load;
+        Config.enable_external_meta_cache_manual_miss_load = true;
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        MetaCacheEntry<String, String> entry = new MetaCacheEntry<>("scan-files", key -> "shared",
+                CacheSpec.of(true, CacheSpec.CACHE_NO_TTL, 10L), workers, false);
+        try {
+            Future<String> isolated = workers.submit(() -> entry.getWithIsolatedLoad("partition", key -> {
+                loading.countDown();
+                awaitLatch(finish);
+                return "isolated";
+            }));
+            Assert.assertTrue(loading.await(3, TimeUnit.SECONDS));
+            Assert.assertEquals("shared", workers.submit(() -> entry.get("partition")).get(2, TimeUnit.SECONDS));
+            finish.countDown();
+            Assert.assertEquals("isolated", isolated.get(3, TimeUnit.SECONDS));
+            Assert.assertEquals("shared", entry.getIfPresent("partition"));
+        } finally {
+            finish.countDown();
+            entry.close();
+            workers.shutdownNow();
+            Config.enable_external_meta_cache_manual_miss_load = oldManualMissLoad;
+        }
+    }
+
+    @Test
     public void testManualMissLoadDoesNotWriteBackAcrossClose() throws Exception {
         boolean originalManualMissLoad = Config.enable_external_meta_cache_manual_miss_load;
         Config.enable_external_meta_cache_manual_miss_load = true;
