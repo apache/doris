@@ -36,13 +36,16 @@ suite("test_arrow_flight_forward_to_master", "docker") {
         // Every docker FE serves Arrow Flight SQL on the same fixed port, see
         // FE_ARROW_FLIGHT_SQL_PORT in docker/runtime/doris-compose/cluster.py.
         Class.forName("org.apache.arrow.driver.jdbc.ArrowFlightJdbcDriver")
-        def flightUrl = "jdbc:arrow-flight-sql://${follower.host}:8070/catalog=${context.dbName}" +
+        def flightUrl = "jdbc:arrow-flight-sql://${follower.host}:8070/" +
                 "?useServerPrepStmts=false&useSSL=false&useEncryption=false"
         logger.info("connect to follower over arrow flight sql: ${flightUrl}".toString())
 
         sql "DROP TABLE IF EXISTS test_arrow_flight_forward_to_master"
 
         connect('root', '', flightUrl) {
+            // Flight JDBC ignores the URL path, so each new session needs its own current database.
+            sql "USE `${context.dbName}`"
+
             // 1. A DDL is a Redirect command, so on a follower it is forwarded to the master.
             //    Before the CLIENT_DEPRECATE_EOF capability was read only for MySQL connections
             //    this failed with "getMysqlChannel not in mysql connection".
@@ -87,6 +90,7 @@ suite("test_arrow_flight_forward_to_master", "docker") {
         //    synthesized empty success. Use a fresh Flight session so force_forward_all_queries
         //    cannot leak into the assertions above.
         connect('root', '', flightUrl) {
+            sql "USE `${context.dbName}`"
             sql "SET force_forward_all_queries = true"
             test {
                 sql "SELECT k1 FROM test_arrow_flight_forward_to_master"
