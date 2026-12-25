@@ -42,6 +42,7 @@ import java.util.List;
  */
 public class RewriteDataGroupTest {
 
+    private static final long TARGET_FILE_SIZE_BYTES = 5L * 1024 * 1024 * 1024;
     private static final Schema SCHEMA = new Schema(
             Types.NestedField.required(1, "id", Types.IntegerType.get()));
 
@@ -74,10 +75,11 @@ public class RewriteDataGroupTest {
     public void aggregatesSizeAndDataFilesFromTasks() throws IOException {
         List<FileScanTask> tasks = planTwoFiles();
 
-        RewriteDataGroup group = new RewriteDataGroup(tasks);
+        RewriteDataGroup group = new RewriteDataGroup(tasks, TARGET_FILE_SIZE_BYTES);
 
         Assertions.assertEquals(2, group.getTaskCount());
         Assertions.assertEquals(350L, group.getTotalSize());
+        Assertions.assertEquals(TARGET_FILE_SIZE_BYTES, group.getTargetFileSizeBytes());
         Assertions.assertEquals(2, group.getDataFiles().size());
         // Data files with no merge-on-read deletes contribute zero to the delete-file count.
         Assertions.assertEquals(0, group.getDeleteFileCount());
@@ -88,12 +90,13 @@ public class RewriteDataGroupTest {
     public void emptyGroupAcceptsTasksViaAddTask() throws IOException {
         List<FileScanTask> tasks = planTwoFiles();
 
-        RewriteDataGroup group = new RewriteDataGroup();
+        RewriteDataGroup group = new RewriteDataGroup(TARGET_FILE_SIZE_BYTES);
         Assertions.assertTrue(group.isEmpty());
         group.addTask(tasks.get(0));
 
         Assertions.assertEquals(1, group.getTaskCount());
         Assertions.assertEquals(tasks.get(0).file().fileSizeInBytes(), group.getTotalSize());
+        Assertions.assertEquals(TARGET_FILE_SIZE_BYTES, group.getTargetFileSizeBytes());
         Assertions.assertFalse(group.isEmpty());
     }
 }
