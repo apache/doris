@@ -20,6 +20,7 @@ package org.apache.doris.datasource.hudi;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CacheException;
+import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.NameMapping;
@@ -42,6 +43,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
+import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
@@ -76,6 +78,7 @@ public class HudiExternalMetaCache extends AbstractExternalMetaCache {
     private static final Logger LOG = LogManager.getLogger(HudiExternalMetaCache.class);
 
     public static final String ENGINE = "hudi";
+    public static final String INCREMENTAL_SYNC = FileSystemViewStorageConfig.INCREMENTAL_TIMELINE_SYNC_ENABLE.key();
     public static final String ENTRY_PARTITION = "partition";
     public static final String ENTRY_FS_VIEW = "fs_view";
     public static final String ENTRY_META_CLIENT = "meta_client";
@@ -256,10 +259,21 @@ public class HudiExternalMetaCache extends AbstractExternalMetaCache {
     protected HudiFsViewCacheValue createFsView(HudiFsViewCacheKey key) {
         HoodieTableMetaClient tableMetaClient = metaClientEntry.get(key.getNameMapping().getCtlId())
                 .get(HudiMetaClientCacheKey.of(key.getNameMapping()));
+        CatalogIf<?> catalog = getCatalog(key.getNameMapping().getCtlId());
+        boolean incrementalSync = catalog != null
+                && Boolean.parseBoolean(catalog.getProperties().get(INCREMENTAL_SYNC));
+        return new HudiFsViewCacheValue(createFileSystemView(tableMetaClient, incrementalSync));
+    }
+
+    @VisibleForTesting
+    static HoodieTableFileSystemView createFileSystemView(HoodieTableMetaClient tableMetaClient,
+            boolean incrementalSync) {
         HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder().build();
         HoodieLocalEngineContext ctx = new HoodieLocalEngineContext(tableMetaClient.getStorageConf());
-        return new HudiFsViewCacheValue(
-                FileSystemViewManager.createInMemoryFileSystemView(ctx, tableMetaClient, metadataConfig));
+        if (!incrementalSync) {
+            return FileSystemViewManager.createInMemoryFileSystemView(ctx, tableMetaClient, metadataConfig);
+        }
+        return HudiIncrementalFileSystemView.create(ctx, tableMetaClient, metadataConfig);
     }
 
     private HoodieTableMetaClient createHoodieTableMetaClient(HudiMetaClientCacheKey key) {

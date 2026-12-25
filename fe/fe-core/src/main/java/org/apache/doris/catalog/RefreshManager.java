@@ -31,6 +31,7 @@ import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
+import org.apache.doris.datasource.hudi.HudiExternalMetaCache;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
 import org.apache.doris.datasource.lance.LanceExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
@@ -528,7 +529,7 @@ public class RefreshManager {
         }
     }
 
-    private void refreshPartitionsAfterFence(CatalogIf catalog, String dbName, String tableName,
+    private void refreshPartitionsAfterFence(CatalogIf<?> catalog, String dbName, String tableName,
             List<String> partitionNames, long updateTime, boolean ignoreIfNotExists) throws DdlException {
         DatabaseIf db = catalog.getDbNullable(dbName);
         if (db == null) {
@@ -551,7 +552,12 @@ public class RefreshManager {
         }
 
         ExternalTable externalTable = (ExternalTable) table;
-        HiveExternalMetaCache cache = Env.getCurrentEnv().getExtMetaCacheMgr().hive(externalTable.getCatalog().getId());
+        ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
+        // A partition event may change the listing without advancing Hudi's timeline.
+        if (Boolean.parseBoolean(catalog.getProperties().get(HudiExternalMetaCache.INCREMENTAL_SYNC))) {
+            cacheMgr.invalidateTableByEngine(catalog.getId(), HudiExternalMetaCache.ENGINE, dbName, tableName);
+        }
+        HiveExternalMetaCache cache = cacheMgr.hive(externalTable.getCatalog().getId());
         for (String partitionName : partitionNames) {
             cache.invalidatePartitionCache(externalTable, partitionName);
         }
