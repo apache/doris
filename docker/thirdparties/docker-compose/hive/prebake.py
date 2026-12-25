@@ -55,6 +55,20 @@ def lines(path):
             if line.strip() and not line.lstrip().startswith("#")]
 
 
+ARCHIVE_PREFIX = "regression/datalake/pipeline_data/"
+
+
+def archive_target(obj):
+    require(obj.startswith(ARCHIVE_PREFIX) and obj.endswith(".tar.gz"),
+            f"unexpected Hive archive path: {obj}")
+    rel = obj[len(ARCHIVE_PREFIX):-7]
+    for candidate in (rel, f"data/{rel}", f"data/tvf/{rel}",
+                      "data/tvf/test_tvf/tvf" if rel == "test_tvf/data" else None):
+        if candidate in OSS_TARGETS:
+            return candidate
+    raise ValueError(f"unknown Hive fixture archive target: {obj}")
+
+
 def inputs(version, *, exporting=False):
     # A packaged runner has no .git directory. Use the same closed set of
     # source paths there and check membership against the index on export.
@@ -87,13 +101,19 @@ def inputs(version, *, exporting=False):
         elif "prebake.py" in tracked:
             names.intersection_update(tracked)
     archives = []
+    seen_targets = set()
     for entry in lines(ARCHIVES):
         obj, digest = entry.split()
-        if obj.endswith(".tar.gz") and "data/" + obj.split("/pipeline_data/")[-1][:-7] in excluded:
+        target = archive_target(obj)
+        require(target not in seen_targets, f"duplicate Hive fixture archive: {target}")
+        seen_targets.add(target)
+        if target in excluded:
             continue
         require(re.fullmatch(common.HEX, digest), "invalid fixture archive digest")
         archives.append(entry)
-    require(len(archives) == (6 if version == "hive2" else 8), "unexpected Hive fixture archives")
+    expected_targets = OSS_TARGETS - excluded
+    require(expected_targets and (seen_targets - excluded) == expected_targets,
+            "unexpected Hive fixture archives")
     return common.ordered(names), common.ordered(archives)
 
 
