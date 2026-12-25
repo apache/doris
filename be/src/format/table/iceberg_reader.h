@@ -167,12 +167,17 @@ protected:
     static bool _find_schema_field_path_in_root(const schema::external::TStructField* root,
                                                 int32_t field_id,
                                                 std::vector<const schema::external::TField*>* path);
-    std::vector<const schema::external::TField*> _find_schema_field_path(int32_t field_id) const;
+    using SchemaFieldPath = std::vector<const schema::external::TField*>;
+    const SchemaFieldPath& _find_schema_field_path(int32_t field_id) const;
+    SchemaFieldPath _lookup_schema_field_path(int32_t field_id) const;
     Status _create_missing_equality_delete_value(int32_t field_id,
                                                  const DataTypePtr& delete_key_type,
                                                  size_t physical_path_size, ColumnPtr* value) const;
     Status _register_missing_equality_delete_column(int32_t field_id, const std::string& name,
                                                     const DataTypePtr& delete_key_type);
+    Status _resolve_equality_key_type(int32_t field_id, DataTypePtr data_type,
+                                      const DataTypePtr& delete_type,
+                                      DataTypePtr* comparison_type) const;
     std::string _get_or_register_equality_delete_carrier(int32_t field_id,
                                                          const std::string& source_name,
                                                          const DataTypePtr& delete_key_type);
@@ -219,7 +224,8 @@ protected:
     std::vector<std::string> _all_required_col_names;
 
     // extra equality delete name and type
-    std::vector<std::string> _expand_col_names;
+    mutable std::unordered_map<int32_t, SchemaFieldPath> _schema_paths;
+    std::unordered_map<int32_t, std::set<std::string>> _equality_key_names;
     std::vector<int32_t> _expand_col_field_ids;
     std::vector<ColumnWithTypeAndName> _expand_columns;
     std::unordered_map<std::string, DataTypePtr> _required_column_types;

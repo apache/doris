@@ -95,6 +95,8 @@ import org.apache.doris.thrift.TIcebergDeleteFileDesc;
 import org.apache.doris.thrift.TIcebergFileDesc;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TTableFormatFileDesc;
+import org.apache.doris.thrift.schema.external.TField;
+import org.apache.doris.thrift.schema.external.TNestedField;
 import org.apache.doris.thrift.schema.external.TSchema;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -133,11 +135,13 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.SplittableScanTask;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.InclusiveMetricsEvaluator;
+import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.expressions.ManifestEvaluator;
 import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.expressions.ResidualEvaluator;
@@ -176,6 +180,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executor;
@@ -247,6 +252,7 @@ public class IcebergScanNode extends FileQueryScanNode {
     // result to split dispatch instead of planning the same scan a second time.
     private List<FileScanTask> preplannedFileScanTasks;
     private Schema plannedScanSchema;
+    private EqualitySchemaHistory equalityHistory;
     private Optional<Map<Integer, List<String>>> plannedNameMapping = Optional.empty();
     private final Map<Set<Integer>, TSchema> equalityDeleteSchemaCache = new HashMap<>();
 
@@ -759,12 +765,43 @@ public class IcebergScanNode extends FileQueryScanNode {
         // An identity partition column can also be a physical field in files written by an older
         // partition spec, so preserving the complete query schema is required for partition
         // evolution.
-        ExternalUtil.initSchemaInfoForAllColumn(params, -1L, scanColumns,
+        params.setCurrentSchemaId(-1L);
+        params.addToHistorySchemaInfo(buildIcebergSchema(scanColumns, schemaFields, nameMapping));
+    }
+
+    private TSchema buildIcebergSchema(List<Column> columns, List<NestedField> fields,
+            Optional<Map<Integer, List<String>>> nameMapping) {
+        TSchema schema = ExternalUtil.createSchemaInfoForAllColumn(-1L, columns,
                 nameMapping.orElse(Collections.emptyMap()), nameMapping.isPresent(),
-                IcebergUtils.getSerializedInitialDefaults(
-                        schemaFields, getEnableMappingTimestampTz()),
-                IcebergUtils.getBinaryLikeFieldIds(schemaFields),
-                IcebergUtils.getRequiredFieldIds(schemaFields));
+                IcebergUtils.getSerializedInitialDefaults(fields, getEnableMappingTimestampTz()),
+                IcebergUtils.getBinaryLikeFieldIds(fields), IcebergUtils.getRequiredFieldIds(fields));
+        // Parquet INT96 has no UTC annotation. Use the Iceberg field type for both scan and
+        // split schemas so hidden equality keys and projected values represent the same instant.
+        Map<Integer, NestedField> byId = TypeUtil.indexById(Types.StructType.of(fields));
+        if (schema.getRootField().isSetFields()) {
+            schema.getRootField().getFields().forEach(ptr -> markTimestampInstants(ptr.getFieldPtr(), byId));
+        }
+        return schema;
+    }
+
+    private static void markTimestampInstants(TField field, Map<Integer, NestedField> byId) {
+        NestedField sourceField = byId.get(field.getId());
+        if (sourceField != null && sourceField.type().typeId() == Type.TypeID.TIMESTAMP
+                && ((Types.TimestampType) sourceField.type()).shouldAdjustToUTC()) {
+            field.setTimestampIsAdjustedToUtc(true);
+        }
+        if (!field.isSetNestedField()) {
+            return;
+        }
+        TNestedField nested = field.getNestedField();
+        if (nested.isSetStructField() && nested.getStructField().isSetFields()) {
+            nested.getStructField().getFields().forEach(ptr -> markTimestampInstants(ptr.getFieldPtr(), byId));
+        } else if (nested.isSetArrayField()) {
+            markTimestampInstants(nested.getArrayField().getItemField().getFieldPtr(), byId);
+        } else if (nested.isSetMapField()) {
+            markTimestampInstants(nested.getMapField().getKeyField().getFieldPtr(), byId);
+            markTimestampInstants(nested.getMapField().getValueField().getFieldPtr(), byId);
+        }
     }
 
     @VisibleForTesting
@@ -813,32 +850,24 @@ public class IcebergScanNode extends FileQueryScanNode {
             return fields;
         }
 
-        List<Schema> schemaHistory = getMetadataSchemaHistory();
-        // Schema IDs may be reused when evolution returns to an earlier schema, while the metadata
-        // list may also contain schemas committed after a time-travel or branch target. Follow the
-        // actual scan snapshot's parent chain first so the field definition active on that lineage
-        // wins. Then use the complete metadata list as a fallback for schema-only changes and
-        // expired ancestors. A fallback definition may come from a later rename, so BE resolves an
-        // ID-less equality key through the target mapping first and the delete file's original key
-        // name second. Initial-default and field identity remain bound to the stable field ID.
-        Snapshot snapshot = createTableScan().snapshot();
-        while (snapshot != null) {
-            Integer schemaId = snapshot.schemaId();
-            if (schemaId != null) {
-                Schema historicalSchema = icebergTable.schemas().get(schemaId);
-                Preconditions.checkState(historicalSchema != null,
-                        "Iceberg snapshot schema %s is absent from table metadata", schemaId);
-                addHistoricalEqualityFields(fields, missingFieldIds, historicalSchema);
+        EqualitySchemaHistory history = equalitySchemaHistory(scanSchema);
+        history.indexKeys(missingFieldIds);
+        Map<Integer, Set<Integer>> selectedBySchema = new TreeMap<>();
+        for (int fieldId : missingFieldIds) {
+            Integer index = history.nearest.get(fieldId);
+            Preconditions.checkState(index != null,
+                    "Iceberg equality-delete fields are absent from schema history: %s", fieldId);
+            selectedBySchema.computeIfAbsent(index, ignored -> new HashSet<>()).add(fieldId);
+        }
+        for (Map.Entry<Integer, Set<Integer>> selection : selectedBySchema.entrySet()) {
+            Schema schema = history.candidates.get(selection.getKey());
+            for (int fieldId : selection.getValue()) {
+                Preconditions.checkState(schema.findField(fieldId).type().isPrimitiveType(),
+                        "Iceberg equality-delete field %s must be primitive", fieldId);
             }
-            Long parentId = snapshot.parentId();
-            snapshot = parentId == null ? null : icebergTable.snapshot(parentId);
+            Schema selected = TypeUtil.select(schema, selection.getValue());
+            mergeHistoricalEqualityFields(fields, withRetainedRelaxations(selected.columns(), history));
         }
-        for (int index = schemaHistory.size() - 1; index >= 0; index--) {
-            addHistoricalEqualityFields(fields, missingFieldIds, schemaHistory.get(index));
-        }
-        Preconditions.checkState(missingFieldIds.isEmpty(),
-                "Iceberg equality-delete fields are absent from schema history: %s",
-                missingFieldIds);
         return fields;
     }
 
@@ -868,21 +897,110 @@ public class IcebergScanNode extends FileQueryScanNode {
             selectedColumns.add(IcebergUtils.parseField(
                     field, getEnableMappingVarbinary(), getEnableMappingTimestampTz()));
         }
-        TSchema schema = ExternalUtil.createSchemaInfoForAllColumn(
-                -1L, selectedColumns, plannedNameMapping.orElse(Collections.emptyMap()),
-                plannedNameMapping.isPresent(),
-                IcebergUtils.getSerializedInitialDefaults(
-                        selectedFields, getEnableMappingTimestampTz()),
-                IcebergUtils.getBinaryLikeFieldIds(selectedFields),
-                IcebergUtils.getRequiredFieldIds(selectedFields));
+        TSchema schema = buildIcebergSchema(selectedColumns, selectedFields, plannedNameMapping);
         equalityDeleteSchemaCache.put(cacheKey, schema);
         return schema;
     }
 
-    private List<Schema> getMetadataSchemaHistory() {
-        Preconditions.checkState(icebergTable instanceof HasTableOperations,
-                "Iceberg table does not expose metadata schema history: %s", icebergTable.name());
-        return ((HasTableOperations) icebergTable).operations().current().schemas();
+    // One scan pins one table generation. Split-specific key sets share its history, but
+    // field names and defaults must come from the nearest definition on the selected branch.
+    private static final class EqualitySchemaHistory {
+        private final List<Schema> candidates = new ArrayList<>();
+        private final Map<Integer, Integer> nearest = new HashMap<>();
+        private final Map<Integer, List<NestedField>> lineage = new HashMap<>();
+        private final Map<Integer, List<NestedField>> intermediate = new HashMap<>();
+        private final Map<Integer, List<NestedField>> other = new HashMap<>();
+        private final int lineageEnd;
+        private final int intermediateEnd;
+        private final boolean complete;
+
+        private EqualitySchemaHistory(TableMetadata metadata, Schema scanSchema,
+                List<Schema> ancestors, boolean complete) {
+            this.complete = complete;
+            List<Schema> retained = metadata.schemas();
+            Set<Integer> seen = new HashSet<>();
+            for (Schema schema : ancestors) {
+                if (seen.add(schema.schemaId())) {
+                    candidates.add(schema);
+                }
+            }
+            lineageEnd = candidates.size();
+            // QueryScopedTable.snapshots() copies every snapshot via JSON. Only the schema
+            // IDs are needed here, so read them directly from the pinned metadata once.
+            Set<Integer> referenced = new HashSet<>();
+            for (Snapshot snapshot : metadata.snapshots()) {
+                referenced.add(snapshot.schemaId());
+            }
+            for (Schema schema : retained) {
+                if (schema.schemaId() < scanSchema.schemaId() && !referenced.contains(schema.schemaId())
+                        && seen.add(schema.schemaId())) {
+                    candidates.add(schema);
+                }
+            }
+            intermediateEnd = candidates.size();
+            // A reused schema ID or an expired parent can leave the only definition outside
+            // the lineage. Look there last so a later rename cannot override a known name.
+            for (int i = retained.size() - 1; i >= 0; i--) {
+                Schema schema = retained.get(i);
+                if (seen.add(schema.schemaId())) {
+                    candidates.add(schema);
+                }
+            }
+        }
+
+        private boolean mayHaveRequiredKey(int id) {
+            if (complete || lineage.containsKey(id)) {
+                return false;
+            }
+            // After expiration an unused optional schema can precede the actual required
+            // definition. Neither an unreferenced schema nor a retained tag proves ancestry.
+            return intermediate.getOrDefault(id, Collections.emptyList()).stream().anyMatch(NestedField::isRequired)
+                    || other.getOrDefault(id, Collections.emptyList()).stream().anyMatch(NestedField::isRequired);
+        }
+
+        // Split planning can discover new keys. Project just those paths so a single dropped
+        // leaf does not retain every sibling in every schema version for the life of the scan.
+        private void indexKeys(Set<Integer> ids) {
+            Set<Integer> pending = new HashSet<>(ids);
+            pending.removeAll(nearest.keySet());
+            if (pending.isEmpty()) {
+                return;
+            }
+            Map<Integer, Integer> found = new HashMap<>();
+            for (int i = 0; i < candidates.size(); i++) {
+                Map<Integer, List<NestedField>> definitions = i < lineageEnd ? lineage
+                        : (i < intermediateEnd ? intermediate : other);
+                Types.StructType selected = TypeUtil.select(candidates.get(i).asStruct(), pending);
+                for (NestedField field : TypeUtil.indexById(selected).values()) {
+                    int id = field.fieldId();
+                    if (!nearest.containsKey(id)) {
+                        found.putIfAbsent(id, i);
+                        definitions.computeIfAbsent(id, ignored -> new ArrayList<>()).add(field);
+                    }
+                }
+            }
+            nearest.putAll(found);
+        }
+    }
+
+    private EqualitySchemaHistory equalitySchemaHistory(Schema scanSchema) throws UserException {
+        if (equalityHistory == null) {
+            Preconditions.checkState(icebergTable instanceof HasTableOperations,
+                    "Iceberg table does not expose metadata schema history: %s", icebergTable.name());
+            List<Schema> lineage = new ArrayList<>();
+            // A cherry-picked append contributes only its added files. Its source ancestors
+            // cannot promote a dropped key on this branch. The BE widens actual file pairs.
+            boolean complete = collectFieldSchemaHistory(scanSchema, lineage, false);
+            TableMetadata metadata = ((HasTableOperations) icebergTable).operations().current();
+            equalityHistory = new EqualitySchemaHistory(metadata, scanSchema, lineage, complete);
+        }
+        return equalityHistory;
+    }
+
+    private static Map<String, String> snapshotSummary(Snapshot snapshot) {
+        // Iceberg v1 allowed snapshots without a summary, including ancestors of upgraded tables.
+        Map<String, String> summary = snapshot.summary();
+        return summary == null ? Collections.emptyMap() : summary;
     }
 
     /**
@@ -898,6 +1016,11 @@ public class IcebergScanNode extends FileQueryScanNode {
     @VisibleForTesting
     Optional<List<Schema>> getRequiredFieldSchemaHistory(Schema scanSchema) throws UserException {
         List<Schema> schemas = new ArrayList<>();
+        return collectFieldSchemaHistory(scanSchema, schemas, true) ? Optional.of(schemas) : Optional.empty();
+    }
+
+    private boolean collectFieldSchemaHistory(Schema scanSchema, List<Schema> schemas,
+            boolean includeCherryPickedSources) throws UserException {
         Set<Integer> schemaIds = new HashSet<>();
         schemas.add(scanSchema);
         schemaIds.add(scanSchema.schemaId());
@@ -907,6 +1030,7 @@ public class IcebergScanNode extends FileQueryScanNode {
         if (selectedSnapshot != null) {
             snapshots.add(selectedSnapshot);
         }
+        boolean complete = true;
         Set<Long> visitedSnapshotIds = new HashSet<>();
         while (!snapshots.isEmpty()) {
             Snapshot snapshot = snapshots.removeFirst();
@@ -924,44 +1048,130 @@ public class IcebergScanNode extends FileQueryScanNode {
             if (parentId != null) {
                 Snapshot parent = icebergTable.snapshot(parentId);
                 if (parent == null) {
-                    return Optional.empty();
+                    complete = false;
+                } else {
+                    // Visit the direct parent chain before any cherry-picked source branches.
+                    snapshots.addFirst(parent);
                 }
-                snapshots.addLast(parent);
+            }
+            if (!includeCherryPickedSources) {
+                continue;
             }
             String sourceSnapshotId =
-                    snapshot.summary().get(SnapshotSummary.SOURCE_SNAPSHOT_ID_PROP);
+                    snapshotSummary(snapshot).get(SnapshotSummary.SOURCE_SNAPSHOT_ID_PROP);
             if (sourceSnapshotId != null) {
                 Snapshot sourceSnapshot =
                         icebergTable.snapshot(Long.parseLong(sourceSnapshotId));
                 if (sourceSnapshot == null) {
-                    return Optional.empty();
+                    complete = false;
+                } else {
+                    snapshots.addLast(sourceSnapshot);
                 }
-                snapshots.addLast(sourceSnapshot);
             }
         }
-        return Optional.of(schemas);
+        return complete;
     }
 
-    private static void addHistoricalEqualityFields(List<NestedField> fields,
-            Set<Integer> missingFieldIds, Schema historicalSchema) {
-        Map<Integer, NestedField> historicalFields =
-                TypeUtil.indexById(historicalSchema.asStruct());
-        Set<Integer> selectedFieldIds = new HashSet<>();
-        for (Integer fieldId : missingFieldIds) {
-            NestedField field = historicalFields.get(fieldId);
-            if (field != null) {
-                Preconditions.checkState(field.type().isPrimitiveType(),
-                        "Iceberg equality-delete field %s must be primitive", fieldId);
-                selectedFieldIds.add(fieldId);
+    // A schema-only promotion or nullability change has no snapshot of its own.
+    // Keep the lineage name and initial default when widening a dropped equality key.
+    private static List<NestedField> withRetainedRelaxations(List<NestedField> fields, EqualitySchemaHistory history) {
+        List<NestedField> relaxed = new ArrayList<>(fields.size());
+        for (NestedField field : fields) {
+            Type type = field.type();
+            boolean optional = field.isOptional();
+            List<Type.PrimitiveType> promotions = new ArrayList<>();
+            // A direct ancestor may have only removed files under a temporary nanos schema.
+            // Preserve a known DATE and its default. The BE widens the physical pair if needed.
+            boolean allowPromotion = type.typeId() != Type.TypeID.DATE;
+            optional |= collectRelaxations(field, history.lineage, promotions, allowPromotion);
+            boolean unknownFallback = type.typeId() == Type.TypeID.UNKNOWN && promotions.isEmpty();
+            optional |= collectRelaxations(field, history.intermediate, promotions,
+                    allowPromotion && (type.typeId() != Type.TypeID.UNKNOWN || unknownFallback));
+            boolean truncated = !history.complete && (unknownFallback
+                    || !history.lineage.containsKey(field.fieldId()));
+            if (truncated && type.isPrimitiveType()) {
+                // A schema without a snapshot may be an unused promotion from UNKNOWN. A
+                // conflicting tag must not impose instant semantics on wall-clock files.
+                if (type.typeId() == Type.TypeID.UNKNOWN) {
+                    optional |= collectRelaxations(field, history.other, promotions, true);
+                } else {
+                    collectConflictingTypes(field, history.intermediate, promotions);
+                    collectConflictingTypes(field, history.other, promotions);
+                }
+            }
+            // An old identity partition can be the only copy of a dropped required key.
+            // Relaxing it without a default would silently turn a missing value into NULL.
+            if (field.initialDefaultLiteral() == null
+                    && (field.isRequired() || history.mayHaveRequiredKey(field.fieldId()))) {
+                optional = false;
+            }
+            if (type.isPrimitiveType()) {
+                type = widestPromotion(field, promotions, truncated);
+            }
+            if (type.isStructType()) {
+                type = Types.StructType.of(withRetainedRelaxations(type.asStructType().fields(), history));
+            }
+            relaxed.add(type.equals(field.type()) && optional == field.isOptional()
+                    ? field : Types.NestedField.from(field).ofType(type).isOptional(optional)
+                            .withInitialDefault(field.initialDefaultLiteral())
+                            .withWriteDefault((Literal<?>) null)
+                            .build());
+        }
+        return relaxed;
+    }
+
+    private static void collectConflictingTypes(NestedField field, Map<Integer, List<NestedField>> definitions,
+            List<Type.PrimitiveType> promotions) {
+        Type.PrimitiveType key = field.type().asPrimitiveType();
+        for (NestedField retained : definitions.getOrDefault(field.fieldId(), Collections.emptyList())) {
+            if (retained.type().isPrimitiveType()) {
+                Type.PrimitiveType candidate = retained.type().asPrimitiveType();
+                if (!isWideningPromotion(candidate, key) && !isWideningPromotion(key, candidate)) {
+                    promotions.add(candidate);
+                }
             }
         }
-        if (selectedFieldIds.isEmpty()) {
-            return;
-        }
+    }
 
-        Schema selectedSchema = TypeUtil.select(historicalSchema, selectedFieldIds);
-        mergeHistoricalEqualityFields(fields, selectedSchema.columns());
-        missingFieldIds.removeAll(selectedFieldIds);
+    private static boolean collectRelaxations(NestedField field, Map<Integer, List<NestedField>> definitions,
+            List<Type.PrimitiveType> promotions, boolean allowPromotion) {
+        boolean optional = false;
+        for (NestedField retained : definitions.getOrDefault(field.fieldId(), Collections.emptyList())) {
+            optional |= retained.isOptional();
+            if (allowPromotion && field.type().isPrimitiveType() && retained.type().isPrimitiveType()
+                    && !field.type().equals(retained.type())
+                    && isWideningPromotion(field.type().asPrimitiveType(), retained.type().asPrimitiveType())) {
+                promotions.add(retained.type().asPrimitiveType());
+            }
+        }
+        return optional;
+    }
+
+    private static Type.PrimitiveType widestPromotion(NestedField field, List<Type.PrimitiveType> promotions,
+            boolean truncated) {
+        Type.PrimitiveType widest = field.type().asPrimitiveType();
+        for (Type.PrimitiveType promotion : promotions) {
+            if (isWideningPromotion(widest, promotion)) {
+                widest = promotion;
+            }
+        }
+        for (Type.PrimitiveType promotion : promotions) {
+            if (!isWideningPromotion(promotion, widest)) {
+                // Incompatible tags cannot identify the expired parent. STRING carries only
+                // identity so the BE compares the physical pair without a guessed UTC marker.
+                if (truncated && field.isOptional() && field.initialDefaultLiteral() == null) {
+                    return Types.StringType.get();
+                }
+                throw new IllegalStateException("Iceberg equality-delete field " + field.fieldId() + " ("
+                        + field.name() + ") was promoted to both " + widest + " and " + promotion
+                        + " in schema history");
+            }
+        }
+        return widest;
+    }
+
+    private static boolean isWideningPromotion(Type.PrimitiveType from, Type.PrimitiveType to) {
+        return from.typeId() == Type.TypeID.UNKNOWN || TypeUtil.isPromotionAllowed(from, to);
     }
 
     private static void mergeHistoricalEqualityFields(
@@ -1496,7 +1706,7 @@ public class IcebergScanNode extends FileQueryScanNode {
     static boolean hasApplicableEqualityDeletes(TableScan scan) {
         Snapshot snapshot = scan.snapshot();
         if (snapshot == null
-                || "0".equals(snapshot.summary().get(IcebergUtils.TOTAL_EQUALITY_DELETES))) {
+                || "0".equals(snapshotSummary(snapshot).get(IcebergUtils.TOTAL_EQUALITY_DELETES))) {
             return false;
         }
         // Inspect the exact filtered whole-file tasks lazily. This avoids retaining byte-split
@@ -3557,7 +3767,7 @@ public class IcebergScanNode extends FileQueryScanNode {
             return 0;
         }
 
-        return IcebergUtils.getCountFromSummary(snapshot.summary(), sessionVariable.ignoreIcebergDanglingDelete);
+        return IcebergUtils.getCountFromSummary(snapshotSummary(snapshot), sessionVariable.ignoreIcebergDanglingDelete);
     }
 
     @Override

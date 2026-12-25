@@ -513,15 +513,6 @@ void apply_timestamp_tz_mapping_in_variants(ParquetColumnSchema* column_schema) 
     }
 }
 
-const format::LocalColumnIndex* find_semantic_child(const format::LocalColumnIndex& projection,
-                                                    int32_t local_id) {
-    const auto it = std::ranges::find_if(projection.children,
-                                         [local_id](const format::LocalColumnIndex& child) {
-                                             return child.local_id() == local_id;
-                                         });
-    return it == projection.children.end() ? nullptr : &*it;
-}
-
 DataTypePtr apply_projection_timestamp_semantics(ParquetColumnSchema* column_schema,
                                                  const format::LocalColumnIndex& projection) {
     DORIS_CHECK(column_schema != nullptr);
@@ -549,12 +540,13 @@ DataTypePtr apply_projection_timestamp_semantics(ParquetColumnSchema* column_sch
 
     std::vector<DataTypePtr> child_types;
     child_types.reserve(column_schema->children.size());
+    const auto positions = projection.child_positions();
     for (auto& child : column_schema->children) {
-        const auto* child_projection = find_semantic_child(projection, child->local_id);
-        child_types.push_back(
-                child_projection == nullptr
-                        ? child->type
-                        : apply_projection_timestamp_semantics(child.get(), *child_projection));
+        const auto it = positions.find(child->local_id);
+        child_types.push_back(it == positions.end()
+                                      ? child->type
+                                      : apply_projection_timestamp_semantics(
+                                                child.get(), projection.children[it->second]));
     }
     if (column_schema->kind == ParquetColumnSchemaKind::LIST) {
         DORIS_CHECK(child_types.size() == 1);
@@ -702,6 +694,10 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
             column_schema.type != nullptr
                     ? std::optional<bool>(parquet_decoding_can_yield_null(column_schema))
                     : std::nullopt;
+    const auto unit = column_schema.type_descriptor.time_unit;
+    field->is_exact_timestamp_tz =
+            should_map_to_timestamp_tz(column_schema) &&
+            (unit == ParquetTimeUnit::MILLIS || unit == ParquetTimeUnit::MICROS);
     field->type = column_schema.type != nullptr && !column_schema.type->is_nullable()
                           ? make_nullable(column_schema.type)
                           : column_schema.type;

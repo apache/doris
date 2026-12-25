@@ -23,6 +23,7 @@
 #include <memory>
 #include <ostream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -251,6 +252,9 @@ struct ColumnDefinition {
     // Distinguishes no table-level mapping from an explicit empty field mapping. The latter must
     // not fall back to the current name when matching fields in legacy files.
     bool has_name_mapping = false;
+    // File-local guarantee: the source stores instants with at most microsecond precision.
+    // A decoded TIMESTAMPTZ(6) alone cannot distinguish micros from truncated nanos.
+    bool is_exact_timestamp_tz = false;
     DataTypePtr type;
     // Whether decoding can yield NULL (from the file or a failed conversion), independently
     // of the Nullable wrapper the reader uses to transport the decoded column.
@@ -386,6 +390,21 @@ struct LocalColumnIndex {
 
     LocalColumnId column_id() const { return LocalColumnId(index); }
     int32_t local_id() const { return index; }
+
+    // Child ids can be sparse and out of order. Positions remain valid across appends
+    // while attaching timestamp markers or merging another projection of a wide struct.
+    std::unordered_map<int32_t, size_t> child_positions() const {
+        std::unordered_map<int32_t, size_t> positions;
+        if (children.empty()) {
+            return positions;
+        }
+        positions.reserve(children.size());
+        for (size_t i = 0; i < children.size(); ++i) {
+            positions.emplace(children[i].local_id(), i);
+        }
+        return positions;
+    }
+
     std::string debug_string() const;
 };
 
@@ -443,15 +462,31 @@ inline Status merge_local_column_index(LocalColumnIndex* target, const LocalColu
     // Full projection controls physical selection only; discarding child metadata here can make a
     // nested TIMESTAMP_LTZ column materialize as DATETIMEV2 and crash its timestamp SerDe.
     target->project_all_children = target->project_all_children || source.project_all_children;
-    for (const auto& source_child : source.children) {
-        auto target_child_it = std::find_if(
+    if (source.children.empty()) {
+        return Status::OK();
+    }
+    // Shredded Variant paths arrive one leaf at a time. Rebuilding the sibling map
+    // for each leaf would allocate a node for every previously merged path.
+    if (source.children.size() == 1) {
+        const auto& child = source.children.front();
+        auto it = std::find_if(
                 target->children.begin(), target->children.end(),
-                [&](const LocalColumnIndex& child) { return child.index == source_child.index; });
-        if (target_child_it == target->children.end()) {
-            target->children.push_back(source_child);
-            continue;
+                [&](const auto& existing) { return existing.local_id() == child.local_id(); });
+        if (it != target->children.end()) {
+            return merge_local_column_index(&*it, child);
         }
-        RETURN_IF_ERROR(merge_local_column_index(&*target_child_it, source_child));
+        target->children.push_back(child);
+        return Status::OK();
+    }
+    auto positions = target->child_positions();
+    for (const auto& source_child : source.children) {
+        auto [it, inserted] =
+                positions.try_emplace(source_child.local_id(), target->children.size());
+        if (inserted) {
+            target->children.push_back(source_child);
+        } else {
+            RETURN_IF_ERROR(merge_local_column_index(&target->children[it->second], source_child));
+        }
     }
     return Status::OK();
 }

@@ -1989,32 +1989,29 @@ static Status build_complex_projection(const ColumnMapping& mapping, LocalColumn
     return Status::OK();
 }
 
-static bool has_timestamp_semantics(const ColumnDefinition& column) {
-    return column.timestamp_is_adjusted_to_utc.has_value() ||
-           std::ranges::any_of(column.children, has_timestamp_semantics);
-}
-
-static void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted_to_utc,
-                                       const std::vector<ColumnDefinition>& file_children,
-                                       LocalColumnIndex* projection) {
+void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted_to_utc,
+                                const std::vector<ColumnDefinition>& file_children,
+                                LocalColumnIndex* projection) {
     DORIS_CHECK(projection != nullptr);
     projection->timestamp_is_adjusted_to_utc = timestamp_is_adjusted_to_utc;
+    if (file_children.empty()) {
+        return;
+    }
+    const auto positions = projection->child_positions();
     for (const auto& file_child : file_children) {
-        auto child_it =
-                std::ranges::find_if(projection->children, [&](const LocalColumnIndex& child) {
-                    return child.local_id() == file_child.local_id;
-                });
-        if (child_it == projection->children.end()) {
-            // Full/hidden mappings can omit child_mappings when their types already match.
-            // Recover overrides from the annotated file schema without widening partial reads.
-            if (!projection->project_all_children || !has_timestamp_semantics(file_child)) {
-                continue;
+        const auto it = positions.find(file_child.local_id);
+        if (it != positions.end()) {
+            attach_timestamp_semantics(file_child.timestamp_is_adjusted_to_utc, file_child.children,
+                                       &projection->children[it->second]);
+        } else if (projection->project_all_children) {
+            // Discover marked descendants in one pass without widening partial projections.
+            auto child = LocalColumnIndex::local(file_child.local_id);
+            attach_timestamp_semantics(file_child.timestamp_is_adjusted_to_utc, file_child.children,
+                                       &child);
+            if (child.timestamp_is_adjusted_to_utc.has_value() || !child.children.empty()) {
+                projection->children.push_back(std::move(child));
             }
-            projection->children.push_back(LocalColumnIndex::local(file_child.local_id));
-            child_it = std::prev(projection->children.end());
         }
-        attach_timestamp_semantics(file_child.timestamp_is_adjusted_to_utc, file_child.children,
-                                   &*child_it);
     }
 }
 
@@ -2644,26 +2641,31 @@ Status TableColumnMapper::create_scan_request(
 Status TableColumnMapper::reconcile_scan_request_after_customization(
         FileScanRequest* file_request) {
     DORIS_CHECK(file_request != nullptr);
-    bool output_shape_changed = false;
-    for (auto& mapping : _mappings) {
-        if (!mapping.file_local_id.has_value() ||
-            !file_request->local_positions.contains(LocalColumnId(*mapping.file_local_id))) {
-            continue;
+    bool shape_changed = false;
+    for (auto* mappings : {&_mappings, &_predicate_mappings, &_hidden_mappings}) {
+        const bool is_output = mappings == &_mappings;
+        for (auto& mapping : *mappings) {
+            if (!mapping.file_local_id.has_value() ||
+                !file_request->local_positions.contains(LocalColumnId(*mapping.file_local_id))) {
+                continue;
+            }
+            const auto previous_file_type = mapping.file_type;
+            const auto previous_file_children = mapping.projected_file_children;
+            RETURN_IF_ERROR(apply_scan_projection_to_mapping_file_type(
+                    *file_request, &mapping, /*predicate_mapping=*/!is_output));
+            shape_changed |= previous_file_type == nullptr || mapping.file_type == nullptr ||
+                             !previous_file_type->equals(*mapping.file_type) ||
+                             !same_projected_file_shape(previous_file_children,
+                                                        mapping.projected_file_children);
+            if (is_output) {
+                rebuild_projection(&mapping, file_request->non_predicate_position(
+                                                     LocalColumnId(*mapping.file_local_id)));
+            }
         }
-        const auto previous_file_type = mapping.file_type;
-        const auto previous_file_children = mapping.projected_file_children;
-        RETURN_IF_ERROR(apply_scan_projection_to_mapping_file_type(*file_request, &mapping));
-        output_shape_changed |=
-                previous_file_type == nullptr || mapping.file_type == nullptr ||
-                !previous_file_type->equals(*mapping.file_type) ||
-                !same_projected_file_shape(previous_file_children, mapping.projected_file_children);
-        rebuild_projection(&mapping, file_request->non_predicate_position(
-                                             LocalColumnId(*mapping.file_local_id)));
     }
-    if (output_shape_changed) {
-        // Localized conjuncts embed nested child ordinals from the pre-hook projection. Scanner
-        // still evaluates the original table conjuncts, so discard stale file-local copies rather
-        // than allowing a late equality-delete dependency to reinterpret another child.
+    if (shape_changed) {
+        // An equality key can widen only the eager subtree. Local selectors still bind its
+        // old child types and ordinals, so rely on the scanner's original table conjuncts.
         file_request->conjuncts.clear();
         file_request->metadata_pruning_safe_conjunct_count = 0;
     }

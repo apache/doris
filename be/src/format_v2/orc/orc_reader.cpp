@@ -3179,6 +3179,31 @@ Status OrcReader::_execute_delete_conjuncts(Block* file_block, size_t rows,
     DORIS_CHECK(keep_filter != nullptr);
     for (const auto& delete_conjunct : _request->delete_conjuncts) {
         DORIS_CHECK(delete_conjunct != nullptr);
+        // A computed key can contain a strict cast that overflows on rejected rows.
+        // Direct slots (including position deletes) need no cast or selector support.
+        const auto& root = delete_conjunct->root();
+        if (std::ranges::any_of(root->children(),
+                                [](const auto& child) { return !child->is_slot_ref(); }) &&
+            std::find(keep_filter->begin(), keep_filter->end(), 0) != keep_filter->end()) {
+            Selector selected;
+            selected.reserve(rows);
+            for (size_t row = 0; row < rows; ++row) {
+                if ((*keep_filter)[row]) {
+                    selected.push_back(cast_set<IColumn::ColumnIndex>(row));
+                }
+            }
+            if (selected.empty()) {
+                return Status::OK();
+            }
+            ColumnPtr result;
+            RETURN_IF_ERROR(root->execute_column(delete_conjunct.get(), file_block, &selected,
+                                                 selected.size(), result));
+            const auto& deleted = assert_cast<const ColumnUInt8&>(*result).get_data();
+            for (size_t i = 0; i < selected.size(); ++i) {
+                (*keep_filter)[selected[i]] = !deleted[i];
+            }
+            continue;
+        }
         int result_column_id = -1;
         RETURN_IF_ERROR(delete_conjunct->root()->execute(delete_conjunct.get(), file_block,
                                                          &result_column_id));

@@ -88,6 +88,7 @@ import org.apache.doris.thrift.TIcebergCommitData;
 import org.apache.doris.thrift.TIcebergDeleteFileDesc;
 import org.apache.doris.thrift.TIcebergFileDesc;
 import org.apache.doris.thrift.TMetaAccessPath;
+import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.schema.external.TField;
 import org.apache.doris.thrift.schema.external.TSchema;
@@ -441,8 +442,13 @@ public class IcebergScanNodeTest {
         }
 
         TFileScanRangeParams initializeAndGetIcebergSchemaInfo(Schema scanSchema) throws UserException {
+            return initializeAndGetIcebergSchemaInfo(scanSchema, Collections.emptySet());
+        }
+
+        TFileScanRangeParams initializeAndGetIcebergSchemaInfo(Schema scanSchema, Set<Integer> keys)
+                throws UserException {
             params = new TFileScanRangeParams();
-            initializeIcebergSchemaInfo(Optional.empty(), scanSchema, Collections.emptySet());
+            initializeIcebergSchemaInfo(Optional.empty(), scanSchema, keys);
             return params;
         }
     }
@@ -481,6 +487,33 @@ public class IcebergScanNodeTest {
 
         Assert.assertEquals(IcebergScanNode.ICEBERG_SCAN_SEMANTICS_VERSION,
                 node.enableAndGetIcebergScanSemanticsVersion());
+    }
+
+    @Test
+    public void testIcebergInstantMarkersSurviveBothTimestampMappings() throws Exception {
+        Schema scan = new Schema(
+                Types.NestedField.optional(1, "instant", Types.TimestampType.withZone()),
+                Types.NestedField.optional(2, "wall", Types.TimestampType.withoutZone()),
+                Types.NestedField.optional(3, "nested", Types.MapType.ofOptional(4, 5,
+                        Types.TimestampType.withoutZone(), Types.ListType.ofOptional(6,
+                                Types.TimestampType.withZone()))));
+        Table table = Mockito.mock(Table.class);
+        Mockito.when(table.properties()).thenReturn(Collections.emptyMap());
+        for (boolean mapped : new boolean[] {false, true}) {
+            TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable(), false, mapped, false);
+            setIcebergTable(node, table);
+            TSchema schema = node.initializeAndGetIcebergSchemaInfo(scan).getHistorySchemaInfo().get(0);
+            TField instant = schema.getRootField().getFields().get(0).getFieldPtr();
+            TField wall = schema.getRootField().getFields().get(1).getFieldPtr();
+            TField map = schema.getRootField().getFields().get(2).getFieldPtr();
+            TField key = map.getNestedField().getMapField().getKeyField().getFieldPtr();
+            TField list = map.getNestedField().getMapField().getValueField().getFieldPtr();
+            TField item = list.getNestedField().getArrayField().getItemField().getFieldPtr();
+            Assert.assertTrue(instant.isTimestampIsAdjustedToUtc());
+            Assert.assertFalse(wall.isSetTimestampIsAdjustedToUtc());
+            Assert.assertFalse(key.isSetTimestampIsAdjustedToUtc());
+            Assert.assertTrue(item.isTimestampIsAdjustedToUtc());
+        }
     }
 
     @Test
@@ -2064,7 +2097,10 @@ public class IcebergScanNodeTest {
                 .ofType(Types.IntegerType.get())
                 .withInitialDefault(7)
                 .build();
-        Schema historicalSchema = new Schema(1, ImmutableList.of(id, equalityKey));
+        Schema historicalSchema = new Schema(1, ImmutableList.of(id, equalityKey,
+                Types.NestedField.optional(8, "instant", Types.TimestampType.withZone()),
+                Types.NestedField.optional(9, "wall", Types.TimestampType.withoutZone()),
+                Types.NestedField.optional(10, "clock", Types.TimeType.get())));
         Schema currentSchema = new Schema(2, ImmutableList.of(id));
         Snapshot historicalSnapshot = mockSnapshot(1000L, historicalSchema, null);
         Snapshot currentSnapshot = mockSnapshot(1001L, currentSchema, 1000L);
@@ -2093,6 +2129,7 @@ public class IcebergScanNodeTest {
         setPrivateField(node, "orderedPartitionMetadataKeys", Collections.emptyList());
 
         DeleteFile droppedKeyDelete = equalityDeleteFile(7, "file:///tmp/delete.parquet");
+        Mockito.when(droppedKeyDelete.equalityFieldIds()).thenReturn(ImmutableList.of(7, 8, 9, 10));
         FileScanTask droppedKeyTask = fileScanTask(
                 "file:///tmp/data.parquet", droppedKeyDelete);
         IcebergSplit droppedKeySplit = createIcebergSplit(node, droppedKeyTask);
@@ -2109,7 +2146,11 @@ public class IcebergScanNodeTest {
                 .isSetEqualityDeleteSchema());
         TSchema splitSchema = restored.getTableFormatParams().getIcebergParams()
                 .getEqualityDeleteSchema();
-        Assert.assertEquals(1, splitSchema.getRootField().getFieldsSize());
+        Assert.assertEquals(4, splitSchema.getRootField().getFieldsSize());
+        Assert.assertTrue(splitSchema.getRootField().getFields().get(1).getFieldPtr().isTimestampIsAdjustedToUtc());
+        Assert.assertFalse(splitSchema.getRootField().getFields().get(2).getFieldPtr().isSetTimestampIsAdjustedToUtc());
+        Assert.assertEquals(TPrimitiveType.UNSUPPORTED,
+                splitSchema.getRootField().getFields().get(3).getFieldPtr().getType().getType());
         TField field = splitSchema.getRootField().getFields().get(0).getFieldPtr();
         Assert.assertEquals(7, field.getId());
         Assert.assertEquals("7", field.getInitialDefaultValue());
@@ -2742,6 +2783,257 @@ public class IcebergScanNodeTest {
                 currentSchema, applicableFieldIds);
         Assert.assertEquals(1, fields.size());
         Assert.assertEquals(1, node.getScanColumns(new Schema(fields)).size());
+    }
+
+    private TestIcebergScanNode droppedKeyScan(List<Schema> schemas, List<Snapshot> snapshots) throws Exception {
+        TableMetadata metadata = Mockito.mock(TableMetadata.class);
+        Mockito.when(metadata.schemas()).thenReturn(schemas);
+        Mockito.when(metadata.schemasById()).thenReturn(schemas.stream()
+                .collect(Collectors.toMap(Schema::schemaId, schema -> schema)));
+        Mockito.when(metadata.snapshots()).thenReturn(snapshots);
+        for (Snapshot snapshot : snapshots) {
+            Mockito.when(metadata.snapshot(snapshot.snapshotId())).thenReturn(snapshot);
+        }
+        TableOperations operations = Mockito.mock(TableOperations.class);
+        Mockito.when(operations.current()).thenReturn(metadata);
+        TableScan scan = Mockito.mock(TableScan.class);
+        Mockito.when(scan.snapshot()).thenReturn(snapshots.get(snapshots.size() - 1));
+        TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable(), false, false, true);
+        setIcebergTable(node, new BaseTable(operations, "test"));
+        node.setTableScan(scan);
+        setPrivateField(node, "plannedScanSchema", schemas.get(schemas.size() - 1));
+        setPrivateField(node, "storagePropertiesMap", Collections.emptyMap());
+        setPrivateField(node, "formatVersion", 3);
+        setPrivateField(node, "orderedPathPartitionKeys", Collections.emptyList());
+        setPrivateField(node, "orderedPartitionMetadataKeys", Collections.emptyList());
+        return node;
+    }
+
+    @Test
+    public void deletionOnlyAncestorCannotPromoteRestoredDateKey() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Schema dates = new Schema(1, ImmutableList.of(id, Types.NestedField.optional(2, "payload",
+                Types.StructType.of(Types.NestedField.optional(7, "k", Types.DateType.get())))));
+        Schema nanos = new Schema(2, ImmutableList.of(id, Types.NestedField.optional(2, "payload",
+                Types.StructType.of(Types.NestedField.optional(7, "k", Types.TimestampNanoType.withoutZone())))));
+        Schema target = new Schema(3, ImmutableList.of(id));
+        Snapshot deletion = mockSnapshot(101L, nanos, 100L);
+        Mockito.when(deletion.operation()).thenReturn("delete");
+        TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(dates, nanos, target),
+                ImmutableList.of(mockSnapshot(100L, dates, null), deletion, mockSnapshot(102L, dates, 101L),
+                        mockSnapshot(103L, target, 102L)));
+        TSchema query = node.initializeAndGetIcebergSchemaInfo(target, ImmutableSet.of(7)).getHistorySchemaInfo().get(0);
+        IcebergSplit split = createIcebergSplit(node, fileScanTask("file:///data.parquet",
+                equalityDeleteFile(7, "file:///delete.parquet")));
+        for (TSchema schema : ImmutableList.of(query, split.getEqualityDeleteSchema())) {
+            TField payload = schema.getRootField().getFields().stream().map(ptr -> ptr.getFieldPtr())
+                    .filter(field -> field.getId() == 2).findFirst().get();
+            TField key = payload.getNestedField().getStructField().getFields().get(0).getFieldPtr();
+            Assert.assertEquals(TPrimitiveType.DATEV2, key.getType().getType());
+        }
+    }
+
+    private List<TField> droppedKeyCarriers(TestIcebergScanNode node, Schema target) throws Exception {
+        TSchema query = node.initializeAndGetIcebergSchemaInfo(target, ImmutableSet.of(7)).getHistorySchemaInfo().get(0);
+        FileScanTask task = fileScanTask("file:///data.orc", equalityDeleteFile(7, "file:///delete.parquet"));
+        Mockito.when(task.file().format()).thenReturn(FileFormat.ORC);
+        IcebergSplit split = createIcebergSplit(node, task);
+        List<TField> keys = new ArrayList<>();
+        for (TSchema schema : ImmutableList.of(query, split.getEqualityDeleteSchema())) {
+            keys.add(schema.getRootField().getFields().stream().map(ptr -> ptr.getFieldPtr())
+                    .filter(field -> field.getId() == 7).findFirst().get());
+        }
+        return keys;
+    }
+
+    @Test
+    public void conflictingTagsDoNotTypeAnExpiredNullableKey() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Schema unknown = new Schema(1, ImmutableList.of(id, Types.NestedField.optional(7, "k", Types.UnknownType.get())));
+        Schema ints = new Schema(3, ImmutableList.of(id, Types.NestedField.optional(7, "k", Types.IntegerType.get())));
+        Schema target = new Schema(4, ImmutableList.of(id));
+        for (org.apache.iceberg.types.Type type : ImmutableList.of(Types.StringType.get(),
+                Types.TimestampType.withZone(), Types.TimestampType.withoutZone())) {
+            Schema tag = new Schema(2, ImmutableList.of(id, Types.NestedField.optional(7, "k", type)));
+            for (boolean reverse : ImmutableList.of(false, true)) {
+                Schema first = reverse ? new Schema(2, ints.columns()) : tag;
+                Schema second = reverse ? new Schema(3, tag.columns()) : ints;
+                TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(unknown, first, second, target),
+                        ImmutableList.of(mockSnapshot(100L, first, null), mockSnapshot(101L, second, null),
+                                mockSnapshot(103L, target, 102L)));
+                for (TField key : droppedKeyCarriers(node, target)) {
+                    Assert.assertTrue(key.isIsOptional());
+                    Assert.assertFalse(key.isSetInitialDefaultValue());
+                    Assert.assertEquals(TPrimitiveType.STRING, key.getType().getType());
+                    Assert.assertFalse(key.isTimestampIsAdjustedToUtc());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void unusedInstantCannotOverrideWallClockFilesAfterExpiration() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Schema unknown = new Schema(1, ImmutableList.of(id, Types.NestedField.optional(7, "k", Types.UnknownType.get())));
+        Schema instant = new Schema(2, ImmutableList.of(id,
+                Types.NestedField.optional(7, "k", Types.TimestampType.withZone())));
+        Schema wall = new Schema(3, ImmutableList.of(id,
+                Types.NestedField.optional(7, "k", Types.TimestampType.withoutZone())));
+        Schema target = new Schema(4, ImmutableList.of(id));
+        TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(unknown, instant, wall, target),
+                ImmutableList.of(mockSnapshot(100L, unknown, null), mockSnapshot(101L, wall, 100L),
+                        mockSnapshot(103L, target, 102L)));
+        for (TField key : droppedKeyCarriers(node, target)) {
+            Assert.assertFalse(key.isTimestampIsAdjustedToUtc());
+        }
+    }
+
+    @Test
+    public void unusedOptionalSchemaCannotNullOutRequiredPartitionKey() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Schema required = new Schema(1, ImmutableList.of(id, Types.NestedField.required(7, "k", Types.IntegerType.get())));
+        Schema optional = new Schema(2, ImmutableList.of(id, required.findField(7).asOptional()));
+        Schema target = new Schema(3, ImmutableList.of(id));
+        TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(required, optional, target),
+                ImmutableList.of(mockSnapshot(100L, required, null), mockSnapshot(101L, target, 100L)));
+        for (TField key : droppedKeyCarriers(node, target)) {
+            Assert.assertFalse(key.isIsOptional());
+            Assert.assertFalse(key.isSetInitialDefaultValue());
+        }
+    }
+
+    @Test
+    public void expiredParentCannotHideRequiredPartitionKey() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Types.NestedField key = Types.NestedField.required(7, "k", Types.IntegerType.get());
+        Schema required = new Schema(1, ImmutableList.of(id, key));
+        Schema unused = new Schema(2, ImmutableList.of(id, key.asOptional()));
+        Schema restored = new Schema(3, ImmutableList.of(id, key,
+                Types.NestedField.optional(8, "extra", Types.IntegerType.get())));
+        Schema target = new Schema(4, ImmutableList.of(id));
+        TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(required, unused, restored, target),
+                ImmutableList.of(mockSnapshot(100L, required, null), mockSnapshot(103L, target, 102L)));
+        for (TField field : droppedKeyCarriers(node, target)) {
+            Assert.assertFalse(field.isIsOptional());
+            Assert.assertFalse(field.isSetInitialDefaultValue());
+        }
+    }
+
+    @Test
+    public void denseHistoryRetainsOnlyRequestedKeysAndAncestors() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        List<Types.NestedField> children = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            children.add(Types.NestedField.optional(7 + i, "k" + i, Types.IntegerType.get()));
+        }
+        List<Schema> versions = new ArrayList<>();
+        for (int i = 1; i <= 100; i++) {
+            versions.add(new Schema(i, ImmutableList.of(id,
+                    Types.NestedField.optional(2, "s" + i, Types.StructType.of(children)))));
+        }
+        Schema target = new Schema(101, ImmutableList.of(id));
+        versions.add(target);
+        TestIcebergScanNode node = droppedKeyScan(versions,
+                ImmutableList.of(mockSnapshot(100L, versions.get(99), null), mockSnapshot(101L, target, 100L)));
+        Field history = IcebergScanNode.class.getDeclaredField("equalityHistory");
+        history.setAccessible(true);
+        Field intermediate = history.getType().getDeclaredField("intermediate");
+        intermediate.setAccessible(true);
+        for (int key : ImmutableList.of(7, 8)) {
+            node.getSchemaFieldsForScan(target, ImmutableSet.of(key));
+            Map<?, ?> index = (Map<?, ?>) intermediate.get(history.get(node));
+            Assert.assertEquals(key == 7 ? ImmutableSet.of(2, 7) : ImmutableSet.of(2, 7, 8), index.keySet());
+        }
+    }
+
+    @Test
+    public void futureTimestampPromotionsDoNotChangeDroppedDateKey() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Schema original = new Schema(1, ImmutableList.of(id, Types.NestedField.optional(7, "k", Types.DateType.get())));
+        Schema target = new Schema(2, ImmutableList.of(id));
+        Schema micros = new Schema(3, ImmutableList.of(id,
+                Types.NestedField.optional(7, "k", Types.TimestampType.withoutZone())));
+        Schema nanos = new Schema(4, ImmutableList.of(id,
+                Types.NestedField.optional(7, "k", Types.TimestampNanoType.withoutZone())));
+        TableMetadata metadata = Mockito.mock(TableMetadata.class);
+        Mockito.when(metadata.schemas()).thenReturn(ImmutableList.of(original, target, micros, nanos));
+        Mockito.when(metadata.schemasById()).thenReturn(ImmutableMap.of(1, original, 2, target, 3, micros, 4, nanos));
+        Snapshot parent = mockSnapshot(1000L, original, null);
+        Mockito.when(metadata.snapshot(1000L)).thenReturn(parent);
+        TableOperations operations = Mockito.mock(TableOperations.class);
+        Mockito.when(operations.current()).thenReturn(metadata);
+        TableScan tableScan = Mockito.mock(TableScan.class);
+        Snapshot selected = mockSnapshot(1001L, target, 1000L);
+        Mockito.when(tableScan.snapshot()).thenReturn(selected);
+        TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable());
+        setIcebergTable(node, new BaseTable(operations, "test"));
+        node.setTableScan(tableScan);
+        Assert.assertEquals(Types.DateType.get(), node.getSchemaFieldsForScan(target, ImmutableSet.of(7))
+                .get(1).type());
+    }
+
+    @Test
+    public void cherryPickedAppendDoesNotPromoteDroppedKeyFromSourceParent() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Schema original = new Schema(1, ImmutableList.of(id, Types.NestedField.optional(7, "k", Types.DateType.get())));
+        Schema nanos = new Schema(2, ImmutableList.of(id,
+                Types.NestedField.optional(7, "k", Types.TimestampNanoType.withoutZone())));
+        Schema target = new Schema(3, ImmutableList.of(id));
+        Snapshot common = mockSnapshot(100L, original, null);
+        Snapshot delete = mockSnapshot(101L, original, 100L);
+        Snapshot side = mockSnapshot(102L, nanos, 100L);
+        Snapshot append = mockSnapshot(103L, target, 102L);
+        Snapshot selected = mockSnapshot(104L, target, 101L);
+        Mockito.when(selected.summary()).thenReturn(ImmutableMap.of(SnapshotSummary.SOURCE_SNAPSHOT_ID_PROP, "103"));
+        TableMetadata metadata = Mockito.mock(TableMetadata.class);
+        Mockito.when(metadata.schemas()).thenReturn(ImmutableList.of(original, nanos, target));
+        Mockito.when(metadata.schemasById()).thenReturn(ImmutableMap.of(1, original, 2, nanos, 3, target));
+        List<Snapshot> snapshots = ImmutableList.of(common, delete, side, append, selected);
+        Mockito.when(metadata.snapshots()).thenReturn(snapshots);
+        for (Snapshot snapshot : snapshots) {
+            Mockito.when(metadata.snapshot(snapshot.snapshotId())).thenReturn(snapshot);
+        }
+        TableOperations operations = Mockito.mock(TableOperations.class);
+        Mockito.when(operations.current()).thenReturn(metadata);
+        TableScan scan = Mockito.mock(TableScan.class);
+        Mockito.when(scan.snapshot()).thenReturn(selected);
+        TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable());
+        setIcebergTable(node, new BaseTable(operations, "test"));
+        node.setTableScan(scan);
+
+        Assert.assertTrue(node.getRequiredFieldSchemaHistory(target).get().contains(nanos));
+        Assert.assertEquals(Types.DateType.get(), node.getSchemaFieldsForScan(target, ImmutableSet.of(7))
+                .get(1).type());
+    }
+
+    @Test
+    public void testDroppedEqualityKeyKeepsLineageNameAndSchemaOnlyPromotion() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Schema scan = new Schema(100, ImmutableList.of(id));
+        Schema previous = new Schema(1, ImmutableList.of(id, Types.NestedField.required("k")
+                .withId(7).ofType(Types.IntegerType.get()).withInitialDefault(7).build()));
+        Schema promoted = new Schema(2, ImmutableList.of(id, Types.NestedField.optional(7, "renamed",
+                Types.LongType.get())));
+        TableMetadata metadata = Mockito.mock(TableMetadata.class);
+        Mockito.when(metadata.schemas()).thenReturn(ImmutableList.of(scan, previous, promoted));
+        Mockito.when(metadata.schemasById()).thenReturn(ImmutableMap.of(
+                100, scan, 1, previous, 2, promoted));
+        Snapshot parent = mockSnapshot(1001L, previous, null);
+        Mockito.when(metadata.snapshot(1001L)).thenReturn(parent);
+        TableOperations operations = Mockito.mock(TableOperations.class);
+        Mockito.when(operations.current()).thenReturn(metadata);
+        TableScan tableScan = Mockito.mock(TableScan.class);
+        Snapshot target = mockSnapshot(1002L, scan, 1001L);
+        Mockito.when(tableScan.snapshot()).thenReturn(target);
+        TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable());
+        setIcebergTable(node, new BaseTable(operations, "test"));
+        node.setTableScan(tableScan);
+
+        Types.NestedField key = node.getSchemaFieldsForScan(scan, ImmutableSet.of(7)).get(1);
+        Assert.assertEquals("k", key.name());
+        Assert.assertEquals(Types.LongType.get(), key.type());
+        Assert.assertTrue(key.isOptional());
+        Assert.assertEquals(7L, key.initialDefault());
     }
 
     @Test

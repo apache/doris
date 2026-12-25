@@ -46,8 +46,10 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_timestamptz.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
@@ -58,6 +60,7 @@
 #include "format/parquet/schema_desc.h"
 #include "format/parquet/vparquet_column_chunk_reader.h"
 #include "format/table/deletion_vector_reader.h"
+#include "format/table/iceberg/iceberg_equality_key.h"
 #include "format/table/iceberg/iceberg_orc_nested_column_utils.h"
 #include "format/table/iceberg/iceberg_parquet_nested_column_utils.h"
 #include "format/table/iceberg_default_value.h"
@@ -65,7 +68,7 @@
 #include "format/table/iceberg_scan_semantics.h"
 #include "format/table/nested_column_access_helper.h"
 #include "format/table/table_format_reader.h"
-#include "format_v2/expr/cast.h"
+#include "format_v2/expr/evolution_cast.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "util/coding.h"
@@ -402,8 +405,8 @@ bool find_parquet_equality_field_prefix_by_id_path(
     return true;
 }
 
-std::vector<std::string> equality_field_name_candidates(const schema::external::TField& table_field,
-                                                        const std::string* leaf_fallback) {
+std::vector<std::string> equality_field_name_candidates(
+        const schema::external::TField& table_field, const std::set<std::string>* leaf_fallback) {
     std::vector<std::string> candidates;
     if (table_field.__isset.name_mapping) {
         candidates.insert(candidates.end(), table_field.name_mapping.begin(),
@@ -417,15 +420,15 @@ std::vector<std::string> equality_field_name_candidates(const schema::external::
         candidates.push_back(table_field.name);
     }
     if (leaf_fallback != nullptr) {
-        candidates.push_back(*leaf_fallback);
+        candidates.insert(candidates.end(), leaf_fallback->begin(), leaf_fallback->end());
     }
     return candidates;
 }
 
-bool find_parquet_equality_field_prefix_by_name_path(
+Status find_parquet_equality_field_prefix_by_name_path(
         const FieldDescriptor* descriptor,
         const std::vector<const schema::external::TField*>& table_path,
-        const std::string& leaf_fallback, ParquetEqualityFieldPath* result) {
+        const std::set<std::string>& leaf_fallback, ParquetEqualityFieldPath* result) {
     DORIS_CHECK(descriptor != nullptr);
     DORIS_CHECK(result != nullptr);
     DORIS_CHECK(!table_path.empty());
@@ -439,23 +442,25 @@ bool find_parquet_equality_field_prefix_by_name_path(
         size_t match_index = 0;
         const size_t child_count =
                 children == nullptr ? cast_set<size_t>(descriptor->size()) : children->size();
-        for (const auto& name : names) {
-            for (size_t child_index = 0; child_index < child_count; ++child_index) {
-                const auto* child = children == nullptr
-                                            ? descriptor->get_column(cast_set<int>(child_index))
-                                            : &(*children)[child_index];
-                if (child != nullptr && iequal(child->name, name)) {
-                    match = child;
-                    match_index = child_index;
-                    break;
+        for (size_t child_index = 0; child_index < child_count; ++child_index) {
+            const auto* child = children == nullptr
+                                        ? descriptor->get_column(cast_set<int>(child_index))
+                                        : &(*children)[child_index];
+            if (child != nullptr && std::ranges::any_of(names, [&](const auto& name) {
+                    return iequal(child->name, name);
+                })) {
+                // Alias order cannot identify a field after a historical name was reused.
+                if (match != nullptr) {
+                    return Status::InvalidArgument(
+                            "Ambiguous Iceberg equality key names for field id {}",
+                            table_field->id);
                 }
-            }
-            if (match != nullptr) {
-                break;
+                match = child;
+                match_index = child_index;
             }
         }
         if (match == nullptr) {
-            return false;
+            return Status::OK();
         }
         if (!result->fields.empty()) {
             result->child_indexes.push_back(match_index);
@@ -463,7 +468,7 @@ bool find_parquet_equality_field_prefix_by_name_path(
         result->fields.push_back(match);
         children = &match->children;
     }
-    return true;
+    return Status::OK();
 }
 
 struct OrcEqualityFieldPath {
@@ -549,9 +554,9 @@ bool find_orc_equality_field_prefix_by_id_path(
     return true;
 }
 
-bool find_orc_equality_field_prefix_by_name_path(
+Status find_orc_equality_field_prefix_by_name_path(
         const orc::Type* root, const std::vector<const schema::external::TField*>& table_path,
-        const std::string& leaf_fallback, OrcEqualityFieldPath* result) {
+        const std::set<std::string>& leaf_fallback, OrcEqualityFieldPath* result) {
     DORIS_CHECK(root != nullptr);
     DORIS_CHECK(result != nullptr);
     DORIS_CHECK(!table_path.empty());
@@ -563,20 +568,22 @@ bool find_orc_equality_field_prefix_by_name_path(
                 *table_field, path_index + 1 == table_path.size() ? &leaf_fallback : nullptr);
         const orc::Type* match = nullptr;
         size_t match_index = 0;
-        for (const auto& name : names) {
-            for (size_t child_index = 0; child_index < parent->getSubtypeCount(); ++child_index) {
-                if (iequal(parent->getFieldName(child_index), name)) {
-                    match = parent->getSubtype(child_index);
-                    match_index = child_index;
-                    break;
+        for (size_t child_index = 0; child_index < parent->getSubtypeCount(); ++child_index) {
+            if (std::ranges::any_of(names, [&](const auto& name) {
+                    return iequal(parent->getFieldName(child_index), name);
+                })) {
+                // Alias order cannot identify a field after a historical name was reused.
+                if (match != nullptr) {
+                    return Status::InvalidArgument(
+                            "Ambiguous Iceberg equality key names for field id {}",
+                            table_field->id);
                 }
-            }
-            if (match != nullptr) {
-                break;
+                match = parent->getSubtype(child_index);
+                match_index = child_index;
             }
         }
         if (match == nullptr) {
-            return false;
+            return Status::OK();
         }
         if (!result->fields.empty()) {
             result->child_indexes.push_back(match_index);
@@ -585,7 +592,7 @@ bool find_orc_equality_field_prefix_by_name_path(
         result->names.push_back(parent->getFieldName(match_index));
         parent = match;
     }
-    return true;
+    return Status::OK();
 }
 
 } // namespace
@@ -804,7 +811,17 @@ bool IcebergTableReader::_find_schema_field_path_in_root(
     return false;
 }
 
-std::vector<const schema::external::TField*> IcebergTableReader::_find_schema_field_path(
+const IcebergTableReader::SchemaFieldPath& IcebergTableReader::_find_schema_field_path(
+        int32_t field_id) const {
+    // The table and split schemas are fixed for this reader. Cache misses as well as hits.
+    auto [it, inserted] = _schema_paths.try_emplace(field_id);
+    if (inserted) {
+        it->second = _lookup_schema_field_path(field_id);
+    }
+    return it->second;
+}
+
+IcebergTableReader::SchemaFieldPath IcebergTableReader::_lookup_schema_field_path(
         int32_t field_id) const {
     std::vector<const schema::external::TField*> path;
     if (_find_schema_field_path_in_root(_current_schema_root(), field_id, &path)) {
@@ -954,7 +971,7 @@ Status IcebergTableReader::_create_missing_equality_delete_value(int32_t field_i
                                                                  ColumnPtr* value) const {
     DORIS_CHECK(delete_key_type != nullptr);
     DORIS_CHECK(value != nullptr);
-    const auto table_path = _find_schema_field_path(field_id);
+    const auto& table_path = _find_schema_field_path(field_id);
     if (table_path.empty()) {
         return Status::InternalError(
                 "Missing Iceberg schema metadata for equality-delete field id {}", field_id);
@@ -1040,9 +1057,67 @@ Status IcebergTableReader::_register_missing_equality_delete_column(
     return Status::OK();
 }
 
+Status IcebergTableReader::_resolve_equality_key_type(int32_t field_id, DataTypePtr data_type,
+                                                      const DataTypePtr& delete_type,
+                                                      DataTypePtr* comparison_type) const {
+    // A projected key may have been promoted already. A missing key's initial default
+    // also belongs to the table type, even when the tombstone uses an older schema.
+    const auto& path = _find_schema_field_path(field_id);
+    if (!path.empty() && _id_to_block_column_name.contains(path.front()->id)) {
+        std::vector<size_t> indexes;
+        DataTypePtr projected_type;
+        bool projected = false;
+        RETURN_IF_ERROR(_get_projected_schema_equality_delete_path(field_id, &indexes,
+                                                                   &projected_type, &projected));
+        if (projected) {
+            data_type = projected_type;
+        }
+    }
+    // Older plans use UNSUPPORTED for a hidden TIME key. A missing NULL must keep
+    // the tombstone's physical type and must never reach the generic enum decoder.
+    if (!data_type && !path.empty() && path.back()->__isset.type &&
+        path.back()->type.type != TPrimitiveType::UNSUPPORTED) {
+        const auto& type = path.back()->type;
+        const auto primitive = thrift_to_type(type.type);
+        if (primitive != TYPE_STRING && primitive != TYPE_VARIANT && !is_complex_type(primitive)) {
+            data_type = DataTypeFactory::instance().create_data_type(
+                    primitive, true, type.__isset.precision ? type.precision : 0,
+                    type.__isset.scale ? type.scale : 0, type.__isset.len ? type.len : -1);
+        }
+    }
+    if (!data_type) {
+        *comparison_type = make_nullable(delete_type);
+        return Status::OK();
+    }
+    if (auto common = wider_equality_delete_type(delete_type, data_type)) {
+        *comparison_type = make_nullable(common);
+        return Status::OK();
+    }
+    // INT96 has no zone annotation. Only the logical instant type permits the
+    // same session-zone conversion as the legacy projection.
+    if (!path.empty() && path.back()->__isset.type &&
+        path.back()->type.type == TPrimitiveType::TIMESTAMPTZ) {
+        const auto data = remove_nullable(data_type);
+        const auto tombstone = remove_nullable(delete_type);
+        if ((data->get_primitive_type() == TYPE_DATETIMEV2 &&
+             tombstone->get_primitive_type() == TYPE_TIMESTAMPTZ) ||
+            (data->get_primitive_type() == TYPE_TIMESTAMPTZ &&
+             tombstone->get_primitive_type() == TYPE_DATETIMEV2)) {
+            *comparison_type = make_nullable(std::make_shared<DataTypeTimeStampTz>(
+                    std::max(data->get_scale(), tombstone->get_scale())));
+            return Status::OK();
+        }
+    }
+    return Status::NotSupported("Incompatible Iceberg equality key {}: {} and {}", field_id,
+                                data_type->get_name(), delete_type->get_name());
+}
+
 std::string IcebergTableReader::_get_or_register_equality_delete_carrier(
         int32_t field_id, const std::string& source_name, const DataTypePtr& delete_key_type) {
     DORIS_CHECK(delete_key_type != nullptr);
+    // Promotion can coalesce differently named delete columns into one carrier. An ID-less
+    // data file may still use any of those names, independent of delete file order.
+    _equality_key_names[field_id].insert(source_name);
     const auto key = std::make_pair(field_id, delete_key_type->get_name());
     const auto existing = _equality_delete_carriers.find(key);
     if (existing != _equality_delete_carriers.end()) {
@@ -1051,7 +1126,6 @@ std::string IcebergTableReader::_get_or_register_equality_delete_carrier(
 
     const std::string carrier_name = "__equality_delete_column__" + std::to_string(field_id) + "_" +
                                      std::to_string(_equality_delete_carriers.size());
-    _expand_col_names.push_back(source_name);
     _expand_col_field_ids.push_back(field_id);
     _expand_columns.emplace_back(delete_key_type->create_column(), delete_key_type, carrier_name);
     _equality_delete_carriers.emplace(key, carrier_name);
@@ -1091,7 +1165,22 @@ Status IcebergTableReader::_prepare_nested_equality_delete_column(
     }
 
     auto slot_ref = VSlotRef::create_shared(0, 0, -1, source_type, nested_field->block_name);
-    auto cast_expr = format::Cast::create_shared(target_type);
+    const auto common = wider_equality_delete_type(source_type, target_type);
+    if (!common || !common->equals(*target_type)) {
+        // A name-mapped physical leaf may only become known after the carrier was chosen.
+        const auto& path = _find_schema_field_path(nested_field->field_id);
+        const auto data = remove_nullable(source_type);
+        const auto target = remove_nullable(target_type);
+        if (path.empty() || !path.back()->__isset.type ||
+            path.back()->type.type != TPrimitiveType::TIMESTAMPTZ ||
+            data->get_primitive_type() != TYPE_DATETIMEV2 ||
+            target->get_primitive_type() != TYPE_TIMESTAMPTZ ||
+            data->get_scale() > target->get_scale()) {
+            return Status::NotSupported("Unsafe Iceberg equality key conversion from {} to {}",
+                                        source_type->get_name(), target_type->get_name());
+        }
+    }
+    auto cast_expr = format::EvolutionCast::create_shared(target_type, true);
     cast_expr->add_child(std::move(slot_ref));
     nested_field->cast_context = VExprContext::create_shared(std::move(cast_expr));
     RowDescriptor row_desc;
@@ -1215,7 +1304,7 @@ Status IcebergTableReader::_get_projected_schema_equality_delete_path(
     DORIS_CHECK(path_is_projected != nullptr);
     child_indexes->clear();
     *path_is_projected = false;
-    const auto path = _find_schema_field_path(field_id);
+    const auto& path = _find_schema_field_path(field_id);
     if (path.empty()) {
         return Status::InternalError("Missing Iceberg schema path for equality-delete field id {}",
                                      field_id);
@@ -1392,7 +1481,8 @@ Status IcebergTableReader::_expand_block_if_need(Block* block) {
 
 Status IcebergTableReader::_shrink_block_if_need(Block* block) {
     std::set<size_t> positions_to_erase;
-    for (const std::string& expand_col : _expand_col_names) {
+    for (const auto& column : _expand_columns) {
+        const auto& expand_col = column.name;
         if (!_col_name_to_block_idx->contains(expand_col)) {
             return Status::InternalError("Wrong erase column '{}', block: {}", expand_col,
                                          block->dump_names());
@@ -1400,7 +1490,8 @@ Status IcebergTableReader::_shrink_block_if_need(Block* block) {
         positions_to_erase.emplace((*_col_name_to_block_idx)[expand_col]);
     }
     block->erase(positions_to_erase);
-    for (const std::string& expand_col : _expand_col_names) {
+    for (const auto& column : _expand_columns) {
+        const auto& expand_col = column.name;
         _col_name_to_block_idx->erase(expand_col);
     }
     return Status::OK();
@@ -1610,11 +1701,8 @@ Status IcebergParquetReader::init_reader(
                                        ? any_file_column_has_field_id
                                        : all_file_columns_have_field_ids;
     std::unordered_map<std::string, std::string> physical_root_sources;
-    std::vector<std::string> new_expand_col_names;
-    DORIS_CHECK(_expand_col_names.size() == _expand_col_field_ids.size());
-    DORIS_CHECK(_expand_col_names.size() == _expand_columns.size());
-    for (size_t index = 0; index < _expand_col_names.size(); ++index) {
-        const std::string old_name = _expand_col_names[index];
+    DORIS_CHECK(_expand_columns.size() == _expand_col_field_ids.size());
+    for (size_t index = 0; index < _expand_columns.size(); ++index) {
         const int32_t field_id = _expand_col_field_ids[index];
         const FieldSchema* file_column = nullptr;
         ParquetEqualityFieldPath file_path;
@@ -1623,7 +1711,7 @@ Status IcebergParquetReader::init_reader(
             complete_file_path = find_parquet_equality_field_path_by_id(_data_file_field_desc,
                                                                         field_id, &file_path);
             if (!complete_file_path && supports_iceberg_scan_semantics_v2(&_params)) {
-                const auto table_path = _find_schema_field_path(field_id);
+                const auto& table_path = _find_schema_field_path(field_id);
                 if (!table_path.empty()) {
                     complete_file_path = find_parquet_equality_field_prefix_by_id_path(
                             _data_file_field_desc, table_path, &file_path);
@@ -1633,10 +1721,12 @@ Status IcebergParquetReader::init_reader(
                 file_column = file_path.fields.front();
             }
         } else {
-            const auto table_path = _find_schema_field_path(field_id);
+            const auto& table_path = _find_schema_field_path(field_id);
             if (!table_path.empty()) {
-                complete_file_path = find_parquet_equality_field_prefix_by_name_path(
-                        _data_file_field_desc, table_path, old_name, &file_path);
+                RETURN_IF_ERROR(find_parquet_equality_field_prefix_by_name_path(
+                        _data_file_field_desc, table_path, _equality_key_names.at(field_id),
+                        &file_path));
+                complete_file_path = file_path.fields.size() == table_path.size();
                 if (!file_path.fields.empty()) {
                     file_column = file_path.fields.front();
                 }
@@ -1645,7 +1735,6 @@ Status IcebergParquetReader::init_reader(
 
         const std::string block_name = _expand_columns[index].name;
         const DataTypePtr target_leaf_type = _expand_columns[index].type;
-        new_expand_col_names.push_back(block_name);
         if (file_column == nullptr) {
             RETURN_IF_ERROR(_register_missing_equality_delete_column(field_id, block_name,
                                                                      target_leaf_type));
@@ -1657,7 +1746,7 @@ Status IcebergParquetReader::init_reader(
         DataTypePtr source_leaf_type;
         ColumnPtr missing_value;
         bool reads_physical_root = false;
-        const auto table_path = _find_schema_field_path(field_id);
+        const auto& table_path = _find_schema_field_path(field_id);
         bool uses_projected_root = false;
         if (!table_path.empty() && table_path.front()->__isset.id &&
             _id_to_block_column_name.contains(table_path.front()->id)) {
@@ -1712,7 +1801,6 @@ Status IcebergParquetReader::init_reader(
         }
         _all_required_col_names.push_back(block_name);
     }
-    _expand_col_names = std::move(new_expand_col_names);
     parquet_reader->set_duplicate_file_column_aliases(_physical_equality_delete_root_columns);
 
     return parquet_reader->init_reader(
@@ -1861,11 +1949,8 @@ Status IcebergOrcReader::init_reader(
                     ? orc_subtree_has_iceberg_id(_data_file_type_desc, ICEBERG_ORC_ATTRIBUTE)
                     : all_file_columns_have_field_ids;
     std::unordered_map<std::string, std::string> physical_root_sources;
-    std::vector<std::string> new_expand_col_names;
-    DORIS_CHECK(_expand_col_names.size() == _expand_col_field_ids.size());
-    DORIS_CHECK(_expand_col_names.size() == _expand_columns.size());
-    for (size_t index = 0; index < _expand_col_names.size(); ++index) {
-        const std::string old_name = _expand_col_names[index];
+    DORIS_CHECK(_expand_columns.size() == _expand_col_field_ids.size());
+    for (size_t index = 0; index < _expand_columns.size(); ++index) {
         const int32_t field_id = _expand_col_field_ids[index];
         const orc::Type* file_column = nullptr;
         OrcEqualityFieldPath file_path;
@@ -1874,7 +1959,7 @@ Status IcebergOrcReader::init_reader(
             complete_file_path =
                     find_orc_equality_field_path_by_id(_data_file_type_desc, field_id, &file_path);
             if (!complete_file_path && supports_iceberg_scan_semantics_v2(&_params)) {
-                const auto table_path = _find_schema_field_path(field_id);
+                const auto& table_path = _find_schema_field_path(field_id);
                 if (!table_path.empty()) {
                     complete_file_path = find_orc_equality_field_prefix_by_id_path(
                             _data_file_type_desc, table_path, &file_path);
@@ -1884,10 +1969,12 @@ Status IcebergOrcReader::init_reader(
                 file_column = file_path.fields.front();
             }
         } else {
-            const auto table_path = _find_schema_field_path(field_id);
+            const auto& table_path = _find_schema_field_path(field_id);
             if (!table_path.empty()) {
-                complete_file_path = find_orc_equality_field_prefix_by_name_path(
-                        _data_file_type_desc, table_path, old_name, &file_path);
+                RETURN_IF_ERROR(find_orc_equality_field_prefix_by_name_path(
+                        _data_file_type_desc, table_path, _equality_key_names.at(field_id),
+                        &file_path));
+                complete_file_path = file_path.fields.size() == table_path.size();
                 if (!file_path.fields.empty()) {
                     file_column = file_path.fields.front();
                 }
@@ -1896,7 +1983,6 @@ Status IcebergOrcReader::init_reader(
 
         const std::string block_name = _expand_columns[index].name;
         const DataTypePtr target_leaf_type = _expand_columns[index].type;
-        new_expand_col_names.push_back(block_name);
         if (file_column == nullptr) {
             RETURN_IF_ERROR(_register_missing_equality_delete_column(field_id, block_name,
                                                                      target_leaf_type));
@@ -1908,7 +1994,7 @@ Status IcebergOrcReader::init_reader(
         DataTypePtr source_leaf_type;
         ColumnPtr missing_value;
         bool reads_physical_root = false;
-        const auto table_path = _find_schema_field_path(field_id);
+        const auto& table_path = _find_schema_field_path(field_id);
         bool uses_projected_root = false;
         if (!table_path.empty() && table_path.front()->__isset.id &&
             _id_to_block_column_name.contains(table_path.front()->id)) {
@@ -1965,7 +2051,6 @@ Status IcebergOrcReader::init_reader(
         }
         _all_required_col_names.push_back(block_name);
     }
-    _expand_col_names = std::move(new_expand_col_names);
 
     return orc_reader->init_reader(&_all_required_col_names, _col_name_to_block_idx, conjuncts,
                                    false, tuple_descriptor, row_descriptor,
@@ -2158,6 +2243,8 @@ Status IcebergParquetReader::_process_equality_delete(
             partition_columns;
     std::unordered_map<std::string, VExprContextSPtr> missing_columns;
 
+    // Only the tombstone type varies across delete files for the same data field.
+    std::unordered_map<int32_t, DataTypePtr> data_types;
     for (const auto& delete_file : delete_files) {
         if (!delete_file.__isset.field_ids) [[unlikely]] {
             return Status::InternalError(
@@ -2205,13 +2292,24 @@ Status IcebergParquetReader::_process_equality_delete(
             }
             const std::string leaf_name = to_lower(leaf->name);
             const std::string root_name = to_lower(root->name);
-            const auto leaf_type = make_nullable(leaf->data_type);
+            const auto source_type = make_nullable(leaf->data_type);
+            auto [data_it, inserted] = data_types.try_emplace(field_id);
+            if (inserted && _data_file_field_desc != nullptr) {
+                ParquetEqualityFieldPath data_path;
+                if (find_parquet_equality_field_path_by_id(_data_file_field_desc, field_id,
+                                                           &data_path)) {
+                    data_it->second = data_path.fields.back()->data_type;
+                }
+            }
+            DataTypePtr leaf_type;
+            RETURN_IF_ERROR(
+                    _resolve_equality_key_type(field_id, data_it->second, source_type, &leaf_type));
             read_specs.push_back({
                     {
                             .field_id = field_id,
                             .block_name = leaf_name,
                             .source_block_name = {},
-                            .source_leaf_type = leaf_type,
+                            .source_leaf_type = source_type,
                             .leaf_type = leaf_type,
                             .child_indexes = path.child_indexes,
                             .missing_value = nullptr,
@@ -2220,6 +2318,8 @@ Status IcebergParquetReader::_process_equality_delete(
                     root_name,
                     make_nullable(root->data_type),
             });
+            RETURN_IF_ERROR(
+                    _prepare_nested_equality_delete_column(&read_specs.back().nested_field));
             delete_col_ids.push_back(field_id);
             delete_col_names.push_back(leaf_name);
             delete_col_types.push_back(leaf_type);
@@ -2306,6 +2406,8 @@ Status IcebergOrcReader::_process_equality_delete(
             partition_columns;
     std::unordered_map<std::string, VExprContextSPtr> missing_columns;
 
+    // Only the tombstone type varies across delete files for the same data field.
+    std::unordered_map<int32_t, DataTypePtr> data_types;
     for (const auto& delete_file : delete_files) {
         if (!delete_file.__isset.field_ids) [[unlikely]] {
             return Status::InternalError(
@@ -2353,14 +2455,25 @@ Status IcebergOrcReader::_process_equality_delete(
             }
             const std::string leaf_name = to_lower(path.names.back());
             const std::string root_name = to_lower(path.names.front());
-            const auto leaf_type = make_nullable(delete_reader->convert_to_doris_type(leaf));
+            const auto source_type = make_nullable(delete_reader->convert_to_doris_type(leaf));
             const auto root_type = make_nullable(delete_reader->convert_to_doris_type(root));
+            auto [data_it, inserted] = data_types.try_emplace(field_id);
+            if (inserted && _data_file_type_desc != nullptr) {
+                OrcEqualityFieldPath data_path;
+                if (find_orc_equality_field_path_by_id(_data_file_type_desc, field_id,
+                                                       &data_path)) {
+                    data_it->second = delete_reader->convert_to_doris_type(data_path.fields.back());
+                }
+            }
+            DataTypePtr leaf_type;
+            RETURN_IF_ERROR(
+                    _resolve_equality_key_type(field_id, data_it->second, source_type, &leaf_type));
             read_specs.push_back({
                     {
                             .field_id = field_id,
                             .block_name = leaf_name,
                             .source_block_name = {},
-                            .source_leaf_type = leaf_type,
+                            .source_leaf_type = source_type,
                             .leaf_type = leaf_type,
                             .child_indexes = path.child_indexes,
                             .missing_value = nullptr,
@@ -2369,6 +2482,8 @@ Status IcebergOrcReader::_process_equality_delete(
                     root_name,
                     root_type,
             });
+            RETURN_IF_ERROR(
+                    _prepare_nested_equality_delete_column(&read_specs.back().nested_field));
             delete_col_ids.push_back(field_id);
             delete_col_names.push_back(leaf_name);
             delete_col_types.push_back(leaf_type);
