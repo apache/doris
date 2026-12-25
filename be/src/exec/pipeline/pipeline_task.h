@@ -298,7 +298,7 @@ private:
     Dependency::Callback _wake_up_callback;
 
     DependencySPtr _memory_sufficient_dependency;
-    // Protects dependency lists and serializes forced unblocking with close()/finalize().
+    // Serializes forced unblocking with close()/finalize() and protects _sink during teardown.
     // A notification may run synchronously inside unblock_all_dependencies().
     // wake_up() must not take this lock.
     std::mutex _dependency_lifecycle_lock;
