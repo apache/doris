@@ -75,7 +75,6 @@ public class FileSystemPluginSurfaceTest {
             ObjFileSystem.class,
             org.apache.doris.filesystem.FileIterator.class,
             ObjStorage.class,
-            DeterministicHeadCapability.class,
             S3CompatibleFileSystem.class,
             S3CompatibleFileSystem.DeterministicHeadOptions.class,
             org.apache.doris.extension.spi.Plugin.class,

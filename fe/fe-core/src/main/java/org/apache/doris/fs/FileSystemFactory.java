@@ -27,8 +27,8 @@ import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.storage.StorageTypeId;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
-import org.apache.doris.filesystem.spi.DeterministicHeadCapability;
 import org.apache.doris.filesystem.spi.FileSystemProvider;
+import org.apache.doris.filesystem.spi.S3CompatibleFileSystem;
 import org.apache.doris.filesystem.spi.S3CompatibleFileSystem.DeterministicHeadOptions;
 import org.apache.doris.service.FrontendOptions;
 
@@ -205,9 +205,10 @@ public final class FileSystemFactory {
 
     private static org.apache.doris.filesystem.FileSystem withDeterministicHeadOptions(
             org.apache.doris.filesystem.FileSystem fileSystem) {
-        fileSystem.capability(DeterministicHeadCapability.class)
-                .ifPresent(capability -> capability.setDeterministicHeadOptionsSupplier(
-                        DETERMINISTIC_HEAD_OPTIONS_SUPPLIER));
+        if (fileSystem instanceof S3CompatibleFileSystem) {
+            ((S3CompatibleFileSystem) fileSystem)
+                    .setDeterministicHeadOptionsSupplier(DETERMINISTIC_HEAD_OPTIONS_SUPPLIER);
+        }
         return fileSystem;
     }
 

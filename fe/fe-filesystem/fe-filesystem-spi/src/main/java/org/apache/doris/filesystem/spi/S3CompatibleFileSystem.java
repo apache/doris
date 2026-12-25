@@ -24,7 +24,6 @@ import org.apache.doris.filesystem.FileEntry;
 import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.GlobListing;
 import org.apache.doris.filesystem.Location;
-import org.apache.doris.filesystem.capability.Capability;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -37,7 +36,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -54,7 +52,7 @@ import java.util.regex.Pattern;
  *
  * <p>Does not depend on fe-core, fe-common, or fe-catalog.
  */
-public abstract class S3CompatibleFileSystem extends ObjFileSystem implements DeterministicHeadCapability {
+public abstract class S3CompatibleFileSystem extends ObjFileSystem {
 
     private static final System.Logger LOG = System.getLogger(S3CompatibleFileSystem.class.getName());
 
@@ -83,21 +81,11 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem implements De
         this.supportedSchemes = supportedSchemes;
     }
 
-    @Override
-    public <T extends Capability> Optional<T> capability(Class<T> capabilityType) {
-        Objects.requireNonNull(capabilityType, "capabilityType must not be null");
-        if (capabilityType == DeterministicHeadCapability.class) {
-            return Optional.of(capabilityType.cast(this));
-        }
-        return super.capability(capabilityType);
-    }
-
     /**
      * Supplies mutable host HEAD-lookup settings without rebuilding cached storage clients or
      * rebinding provider properties. The supplier must be thread-safe and perform no I/O; each
      * glob call snapshots it once so its entire call uses the same options.
      */
-    @Override
     public void setDeterministicHeadOptionsSupplier(Supplier<DeterministicHeadOptions> supplier) {
         deterministicHeadOptionsSupplier = Objects.requireNonNull(supplier, "supplier");
     }

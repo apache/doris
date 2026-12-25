@@ -18,14 +18,9 @@
 package org.apache.doris.fs;
 
 import org.apache.doris.common.Config;
-import org.apache.doris.filesystem.DorisInputFile;
-import org.apache.doris.filesystem.DorisOutputFile;
-import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.FileSystemType;
-import org.apache.doris.filesystem.GlobListing;
 import org.apache.doris.filesystem.Location;
-import org.apache.doris.filesystem.capability.Capability;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.filesystem.properties.StorageKind;
@@ -49,7 +44,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -108,30 +102,6 @@ public class FileSystemFactoryBindAllTest {
                 : FileSystemFactory.getFileSystem(Map.of())) {
             Assertions.assertSame(expected, fs);
             assertRuntimeHeadOptionsThreshold(fs, storage, twoKeys);
-            Assertions.assertEquals(1, creates.get());
-            Mockito.verify(storage, Mockito.never()).close();
-        } finally {
-            Config.s3_skip_list_for_deterministic_path = oldSkipList;
-            Config.s3_head_request_max_paths = oldMaxPaths;
-        }
-        Mockito.verify(storage).close();
-    }
-
-    @Test
-    public void forwardingProviderPropagatesRuntimeHeadOptionsViaCapability() throws Exception {
-        S3CompatibleFileSystemProperties bound = Mockito.mock(S3CompatibleFileSystemProperties.class);
-        Mockito.when(bound.providerName()).thenReturn("CUSTOM_S3");
-        ObjStorage<?> storage = mockTwoKeyStorage();
-        S3CompatibleFileSystem inner = new S3CompatibleFileSystem(storage, false, Set.of("s3")) {};
-        FileSystem wrapper = new ForwardingFileSystem(inner);
-        AtomicInteger creates = new AtomicInteger();
-        registerSingleProvider(customS3Provider(bound, wrapper, true, creates), true);
-
-        boolean oldSkipList = Config.s3_skip_list_for_deterministic_path;
-        int oldMaxPaths = Config.s3_head_request_max_paths;
-        try (FileSystem fs = FileSystemFactory.getFileSystem(bound)) {
-            Assertions.assertSame(wrapper, fs);
-            assertRuntimeHeadOptionsThreshold(fs, storage, Location.of("s3://bucket/{a,b}.csv"));
             Assertions.assertEquals(1, creates.get());
             Mockito.verify(storage, Mockito.never()).close();
         } finally {
@@ -227,65 +197,6 @@ public class FileSystemFactoryBindAllTest {
         Assertions.assertEquals(2, fs.globListWithLimit(twoKeys, null, 0, 0).getFiles().size());
         Mockito.verify(storage, Mockito.times(2)).headObject("s3://bucket/a.csv");
         Mockito.verify(storage, Mockito.times(2)).headObject("s3://bucket/b.csv");
-    }
-
-    private static final class ForwardingFileSystem implements FileSystem {
-        private final FileSystem delegate;
-
-        private ForwardingFileSystem(FileSystem delegate) {
-            this.delegate = delegate;
-        }
-
-        @Override
-        public <T extends Capability> Optional<T> capability(Class<T> capabilityType) {
-            return delegate.capability(capabilityType);
-        }
-
-        @Override
-        public boolean exists(Location location) throws IOException {
-            return delegate.exists(location);
-        }
-
-        @Override
-        public void mkdirs(Location location) throws IOException {
-            delegate.mkdirs(location);
-        }
-
-        @Override
-        public void delete(Location location, boolean recursive) throws IOException {
-            delegate.delete(location, recursive);
-        }
-
-        @Override
-        public void rename(Location src, Location dst) throws IOException {
-            delegate.rename(src, dst);
-        }
-
-        @Override
-        public FileIterator list(Location location) throws IOException {
-            return delegate.list(location);
-        }
-
-        @Override
-        public DorisInputFile newInputFile(Location location) throws IOException {
-            return delegate.newInputFile(location);
-        }
-
-        @Override
-        public DorisOutputFile newOutputFile(Location location) throws IOException {
-            return delegate.newOutputFile(location);
-        }
-
-        @Override
-        public GlobListing globListWithLimit(Location path, String startAfter, long maxBytes, long maxFiles)
-                throws IOException {
-            return delegate.globListWithLimit(path, startAfter, maxBytes, maxFiles);
-        }
-
-        @Override
-        public void close() throws IOException {
-            delegate.close();
-        }
     }
 
     private static FileSystemProvider<FileSystemProperties> supportingProvider(FileSystemProperties bound) {

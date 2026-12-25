@@ -36,7 +36,6 @@ org.apache.doris.filesystem.auth.ObjectStorageAuthentication#hmac(java.lang.Stri
 org.apache.doris.filesystem.auth.ObjectStorageAuthentication#isAnonymous():boolean
 org.apache.doris.filesystem.auth.ObjectStorageAuthentication#isNative():boolean
 org.apache.doris.filesystem.auth.ObjectStorageAuthentication#nativeAuthentication(org.apache.doris.filesystem.auth.NativeObjectStorageCredential,org.apache.doris.filesystem.auth.NativeObjectStorageCredential):org.apache.doris.filesystem.auth.ObjectStorageAuthentication
-org.apache.doris.filesystem.spi.DeterministicHeadCapability#setDeterministicHeadOptionsSupplier(java.util.function.Supplier):void
 org.apache.doris.filesystem.spi.FileSystemProvider#bind(java.util.Map):org.apache.doris.filesystem.properties.FileSystemProperties
 org.apache.doris.filesystem.spi.FileSystemProvider#capabilities(org.apache.doris.filesystem.properties.FileSystemProperties):java.util.Set
 org.apache.doris.filesystem.spi.FileSystemProvider#clearablePropertyKeys():java.util.Set
