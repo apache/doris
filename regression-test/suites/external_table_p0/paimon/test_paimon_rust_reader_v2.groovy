@@ -38,6 +38,7 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
     // a def inside the try body is out of scope in finally, and interpolating
     // it there would throw and mask the original failure (the sibling suites
     // declare the captures outside the try for the same reason).
+    def originalRust = sql("select @@enable_paimon_rust_reader")[0][0]
     def originalForceJni = sql("select @@force_jni_scanner")[0][0]
     def originalV2 = sql("select @@enable_file_scanner_v2")[0][0]
     def originalEnableProfile = sql("select @@enable_profile")[0][0]
@@ -48,7 +49,7 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
         def profileTextOf = { String query ->
             sql(query)
             def queryId = sql("select last_query_id()")[0][0]
-            profileAction.getProfile(queryId.toString(), ["FileScannerV2"])
+            profileAction.getProfile(queryId.toString(), ["FileScannerV2", "Profile Completion State: COMPLETE"])
         }
 
         sql """drop catalog if exists ${catalogName}"""
@@ -62,8 +63,7 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
         sql "DROP DATABASE IF EXISTS ${fixtureDatabase} FORCE"
         sql "CREATE DATABASE ${fixtureDatabase}"
         fixtureCreated = true
-        // Old preinstalled schemas omit the format version and deliberately fall back to JNI.
-        // Create a current schema so the positive profile assertion still proves Rust executes.
+        // Exercise a current Parquet schema alongside the preinstalled schema without a version.
         sql """CREATE TABLE ${fixtureDatabase}.rust_scan (id INT, v INT) ENGINE=paimon
             PROPERTIES ('bucket'='-1', 'file.format'='parquet')"""
         sql "INSERT INTO ${fixtureDatabase}.rust_scan VALUES (1,11), (2,22), (3,NULL)"
@@ -71,11 +71,12 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
         // FileScannerV2 is the default; make the intent of this suite explicit.
         sql """set enable_file_scanner_v2=true"""
 
+        def legacyQuery = "select c1 from complex_all order by c1"
         def testQueries = [
                 "select id,v from ${fixtureDatabase}.rust_scan order by id",
                 // This current schema exercises actual Rust predicate pushdown under V2.
                 "select id,v from ${fixtureDatabase}.rust_scan where id >= 2 order by id",
-                """select c1 from complex_all order by c1""",
+                legacyQuery,
                 """select c1 from complex_all where c1 >= 2 order by c1""",
                 """select * from all_table order by c1""",
                 """select * from all_table_with_parquet where c13 like '13%' order by c1""",
@@ -106,6 +107,7 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
         sql """set enable_paimon_rust_reader=false"""
         def jniResults = testQueries.collect { query -> sql(query) }
         assertFalse(profileTextOf(testQueries[0]).contains("PaimonRustReader"))
+        assertFalse(profileTextOf(legacyQuery).contains("PaimonRustReader"))
 
         // Rust is preferred over the native raw-file reader only when explicitly enabled.
         sql """set force_jni_scanner=false"""
@@ -115,8 +117,9 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
         assertTrue(profileTextOf(testQueries[0]).contains("PaimonRustReader"),
                 "enabled leg must reach the FileScannerV2 Rust reader")
 
-        assertFalse(profileTextOf("select c1 from complex_all order by c1").contains("PaimonRustReader"),
-                "legacy schemas without a format version must use JNI")
+        // The SDK restores historical defaults when the schema omits its version.
+        assertTrue(profileTextOf(legacyQuery).contains("PaimonRustReader"),
+                "the legacy schema must exercise the Rust reader")
         assertEquals([[1,11], [2,22], [3,null]].toString(), rustResults[0].toString())
         for (int i = 0; i < testQueries.size(); i++) {
             assertEquals(jniResults[i].toString(), rustResults[i].toString())
@@ -133,7 +136,7 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
                 "the deprecated scanner option must not disable Rust reads")
     } finally {
         sql "set enable_profile=${originalEnableProfile}"
-        sql """set enable_paimon_rust_reader=false"""
+        sql """set enable_paimon_rust_reader=${originalRust}"""
         sql """set force_jni_scanner=${originalForceJni}"""
         sql """set enable_file_scanner_v2=${originalV2}"""
         if (fixtureCreated) {

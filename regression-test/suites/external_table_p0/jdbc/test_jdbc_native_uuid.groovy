@@ -21,9 +21,7 @@ suite("test_jdbc_native_uuid", "p0,external") {
     }
     String host = context.config.otherConfigs.get("externalEnvIp")
     String port = context.config.otherConfigs.get("pg_14_port")
-    String bucket = getS3BucketName()
-    String s3_endpoint = getS3Endpoint()
-    String driver = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/postgresql-42.5.0.jar"
+    String driver = "${getS3Url('https')}/regression/jdbc_driver/postgresql-42.5.0.jar"
     sql "DROP CATALOG IF EXISTS jdbc_native_uuid"
     sql """CREATE CATALOG jdbc_native_uuid PROPERTIES (
         "type"="jdbc", "user"="postgres", "password"="123456",

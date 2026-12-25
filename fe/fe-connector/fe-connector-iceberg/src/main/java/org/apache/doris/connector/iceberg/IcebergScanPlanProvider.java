@@ -109,6 +109,7 @@ import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.NestedField;
 import org.apache.iceberg.util.DateTimeUtil;
+import org.apache.iceberg.util.JsonUtil;
 import org.apache.iceberg.util.ScanTaskUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -2653,6 +2654,12 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     IcebergPartitionUtils.getIdentityPartitionColumns(table, scanSchema);
             if (!partitionKeys.isEmpty()) {
                 props.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, String.join(",", partitionKeys));
+                // A plugin can be upgraded on its own. Keep the legacy property for old engines
+                // and let updated engines classify comma-containing names without splitting them.
+                if (partitionKeys.stream().anyMatch(key -> key.contains(","))) {
+                    props.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS + ".json",
+                            JsonUtil.mapper().valueToTree(partitionKeys).toString());
+                }
             }
         }
         // Static storage credentials (T09, all flavors): the catalog's bound fe-filesystem StorageProperties,

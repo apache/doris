@@ -51,15 +51,7 @@ struct LoadProjection {
     size_t index = 0;
     DataTypePtr type;
     std::vector<LoadProjection> children;
-
-    bool reorders_fields() const {
-        for (size_t i = 0; i < children.size(); ++i) {
-            if (children[i].index != i || children[i].reorders_fields()) {
-                return true;
-            }
-        }
-        return false;
-    }
+    bool normalize_map = false;
 
     ColumnPtr apply(const ColumnPtr& input) const {
         if (!type) {
@@ -87,7 +79,9 @@ struct LoadProjection {
             auto projected =
                     ColumnMap::create(map.get_keys_ptr(), children[0].apply(map.get_values_ptr()),
                                       map.get_offsets_ptr());
-            THROW_IF_ERROR(projected->deduplicate_keys());
+            if (normalize_map) {
+                THROW_IF_ERROR(projected->deduplicate_keys());
+            }
             return projected;
         }
         default: {
@@ -151,11 +145,15 @@ bool plan_load_shape(const DataTypePtr& from, const DataTypePtr& to, LoadProject
             !plan_load_shape(a.get_value_type(), b.get_value_type(), value)) {
             return false;
         }
-        // A permutation elsewhere in this record also bypasses the recursive text cast.
-        // Retain paths to unchanged maps so the projected view can normalize their keys.
-        plan.type =
+        // A non-identity MAP cast already deduplicates keys. Only normalize here when
+        // the projected type bypasses that cast, including after field reordering.
+        auto projected =
                 value.type ? std::make_shared<DataTypeMap>(a.get_key_type(), value.type) : source;
-        plan.children.push_back(std::move(value));
+        plan.normalize_map = projected->equals(*target);
+        if (plan.normalize_map || value.type) {
+            plan.type = std::move(projected);
+            plan.children.push_back(std::move(value));
+        }
         break;
     }
     case TYPE_STRUCT:
@@ -512,7 +510,7 @@ struct LoadTableReader::AvroLoadState {
                 source.typed = true;
                 Binding binding {
                         .view = View::TYPED, .source = position, .argument_depth = node + 1};
-                if (plan.type && plan.reorders_fields()) {
+                if (plan.type) {
                     plan.index = position;
                     binding.projection = projections.size();
                     projections.push_back(std::move(plan));

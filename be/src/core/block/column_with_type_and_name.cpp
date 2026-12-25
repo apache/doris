@@ -145,7 +145,12 @@ ColumnWithTypeAndName ColumnWithTypeAndName::unnest_nullable(
 
     auto nested_type = assert_cast<const DataTypeNullable*, TypeCheckOnRelease::DISABLE>(type.get())
                                ->get_nested_type();
-    if (replace_null_data_to_default && info.has_null) {
+    // Skip the virtual checks for functions such as length(s) and for batches without NULLs.
+    // Do not clone shared strings or other columns whose replacement would be a no-op.
+    // ColumnVariantV2 implements replacement without opting into the CRC32C default-on-NULL path.
+    if (replace_null_data_to_default && info.has_null &&
+        (nullable_column.get_nested_column().support_replace_column_null_data() ||
+         nested_type->get_primitive_type() == TYPE_VARIANT)) {
         if (column->try_replace_null_payload_with_default_without_cow()) {
             return {get_nested_column(), nested_type, ""};
         }

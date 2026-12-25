@@ -1151,6 +1151,12 @@ Status TableReaderRuntime::init(TableReadOptions&& options) {
 }
 
 Status NativeTableReader::init(TableReadOptions&& options) {
+    // Ordinary scans may also carry an empty argument list. Require explicit COUNT intent
+    // and keep metadata eligibility governed solely by the aggregate opcode.
+    _count_star_projection = (options.push_down_agg_type == TPushAggOp::COUNT ||
+                              options.count_star_projection_only) &&
+                             options.push_down_count_columns.has_value() &&
+                             options.push_down_count_columns->empty();
     RETURN_IF_ERROR(TableReaderRuntime::init(std::move(options)));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.init_timer);
@@ -1309,12 +1315,6 @@ Status NativeTableReader::refresh_conjuncts(
     refreshed_request->output_bindings = _data_reader.output_bindings;
     refreshed_request->row_ids = _row_ids;
     refreshed_request->predicate_snapshot = _predicate_snapshot;
-    // A refresh does not prove that every future runtime filter has arrived. Keep carrier values
-    // available whenever the split started with pending filters.
-    if (_push_down_agg_type == TPushAggOp::type::COUNT && _push_down_count_columns.has_value() &&
-        _push_down_count_columns->empty() && _all_runtime_filters_applied_for_split) {
-        refreshed_request->mark_count_star_placeholders();
-    }
     RETURN_IF_ERROR(customize_file_scan_request(refreshed_request.get()));
     RETURN_IF_ERROR(
             refreshed_mapper->reconcile_scan_request_after_customization(refreshed_request.get()));
@@ -2424,18 +2424,6 @@ Status NativeTableReader::_build_file_scan_request(FileScanRequest* file_request
         RETURN_IF_ERROR(close_current_reader());
         return Status::OK();
     }
-    // COUNT(*) has no semantic column argument, but Nereids retains a minimum-width scan slot
-    // so the scan node still has an output tuple. Record only the current non-predicate file
-    // columns before table-format hooks add row-position or equality-delete dependencies. This
-    // marker is independent of aggregate eligibility: with position deletes, for example,
-    // metadata COUNT must fall back to reading rows, but an arbitrary unsupported TIME_MILLIS
-    // placeholder still must not be validated or decoded merely to carry the surviving count.
-    // Pending runtime filters may later target this retained slot, so placeholder values are
-    // safe only after every filter for the split has arrived.
-    if (_push_down_agg_type == TPushAggOp::type::COUNT && _push_down_count_columns.has_value() &&
-        _push_down_count_columns->empty() && _all_runtime_filters_applied_for_split) {
-        file_request->mark_count_star_placeholders();
-    }
     RETURN_IF_ERROR(customize_file_scan_request(file_request));
     RETURN_IF_ERROR(
             _data_reader.column_mapper->reconcile_scan_request_after_customization(file_request));
@@ -2444,7 +2432,7 @@ Status NativeTableReader::_build_file_scan_request(FileScanRequest* file_request
     return Status::OK();
 }
 
-static bool contains_empty_struct(const DataTypePtr& type) {
+bool NativeTableReader::contains_empty_struct(const DataTypePtr& type) {
     const auto nested = remove_nullable(type);
     switch (nested->get_primitive_type()) {
     case TYPE_STRUCT: {
@@ -2645,6 +2633,12 @@ bool NativeTableReader::_filter_result_filters_all(const ColumnPtr& filter_colum
 }
 
 Status NativeTableReader::customize_file_scan_request(FileScanRequest* file_request) {
+    // A protected split can have only an encrypted delete. Parquet and ORC can then count
+    // virtual positions without opening data pages. Avro still reads blocks with no fields.
+    if (_count_star_projection && _all_runtime_filters_applied_for_split &&
+        (_push_down_agg_type == TPushAggOp::COUNT || _format == FileFormat::AVRO)) {
+        file_request->mark_count_star_placeholders();
+    }
     return _append_delete_predicate(file_request);
 }
 

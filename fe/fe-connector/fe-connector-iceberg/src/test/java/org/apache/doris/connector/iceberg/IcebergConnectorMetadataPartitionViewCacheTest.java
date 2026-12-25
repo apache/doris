@@ -64,6 +64,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -370,6 +371,15 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
 
     @Test
     public void refsOnlyPartitionScanReusesTheManifestListAfterLoadingHistory() {
+        assertRefsOnlyPartitionScanReusesManifestList(false);
+    }
+
+    @Test
+    public void refsOnlyPartitionScanReusesTheManifestListWhenHistoryLoadsBeforeManifestPlanning() {
+        assertRefsOnlyPartitionScanReusesManifestList(true);
+    }
+
+    private static void assertRefsOnlyPartitionScanReusesManifestList(boolean loadHistoryBeforeManifestPlanning) {
         TwoSnap f = twoSnapshotTable();
         TableMetadata published = ((HasTableOperations) f.table).operations().current();
         String metadataJson = TableMetadataParser.toJson(published);
@@ -381,7 +391,8 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
                         .suppressHistoricalSnapshots().build())
                 .withMetadataLocation(published.metadataFileLocation())
                 .setSnapshotsSupplier(() -> {
-                    Assertions.assertEquals(1, opens.get(), "the current list has already been opened by PARTITIONS");
+                    Assertions.assertEquals(loadHistoryBeforeManifestPlanning ? 0 : 1, opens.get(),
+                            "manifest list opens at the point when history is loaded");
                     historyLoads.incrementAndGet();
                     return allSnapshots;
                 })
@@ -393,14 +404,34 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
             opens.incrementAndGet();
             return stream;
         });
-        Table table = new BaseTable(new StaticTableOperations(refsOnly, io), f.table.name());
+        Snapshot selected = loadHistoryBeforeManifestPlanning
+                ? loadHistoryAtScanStart(beforePlanning, () -> refsOnly.snapshot(f.s1)) : beforePlanning;
+        Table table = new BaseTable(new StaticTableOperations(refsOnly, io), f.table.name()) {
+            @Override
+            public Snapshot snapshot(long snapshotId) {
+                Snapshot snapshot = super.snapshot(snapshotId);
+                return snapshot == beforePlanning ? selected : snapshot;
+            }
+        };
         ConnectorMvccPartitionView view = IcebergPartitionUtils.buildMvccPartitionView(table, f.s2);
 
-        Assertions.assertEquals(1, historyLoads.get(), "live S1 files must trigger history loading");
-        Assertions.assertNotSame(beforePlanning, table.snapshot(f.s2), "history loading replaces the snapshot object");
+        Assertions.assertEquals(1, historyLoads.get(), "resolve the unreferenced S1 snapshot once");
+        Assertions.assertNotSame(beforePlanning, refsOnly.snapshot(f.s2), "history loading replaces S2");
         Assertions.assertEquals(1, opens.get(), "use the list already read by PARTITIONS");
         Assertions.assertEquals(List.of(1L, 1L),
                 view.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList());
+    }
+
+    private static Snapshot loadHistoryAtScanStart(Snapshot snapshot, Runnable loadHistory) {
+        // SnapshotScan.planFiles reads the timestamp after the caller captures the snapshot and before
+        // PARTITIONS looks up the snapshot for manifest enumeration. Load history in that window.
+        return Snapshot.class.cast(Proxy.newProxyInstance(Snapshot.class.getClassLoader(),
+                new Class<?>[] {Snapshot.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("timestampMillis")) {
+                        loadHistory.run();
+                    }
+                    return method.invoke(snapshot, args);
+                }));
     }
 
     @Test

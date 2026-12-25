@@ -190,6 +190,19 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                             check_sqls_result_equal "SELECT payload FROM ${avroTable} ORDER BY payload",
                                     "SELECT 'row-1' UNION ALL SELECT 'row-3' UNION ALL SELECT 'row-4' UNION ALL SELECT 'row-6' UNION ALL SELECT 'row-8'"
                             check_sqls_result_equal "SELECT COUNT(*) FROM ${avroTable}", "SELECT 5"
+                            if (avroMode == 3 && avroVersion == 3) {
+                                // COUNT must evaluate retained assertions on the surviving payloads.
+                                String hint = "/*+ SET_VAR(enable_push_down_no_group_agg=${pushdown}) */"
+                                check_sqls_result_equal """SELECT ${hint} COUNT(*) FROM (
+                                    SELECT assert_true(length(payload) > 0, 'empty payload') AS checked
+                                    FROM ${avroTable}) checked_rows""", "SELECT 5"
+                                test {
+                                    sql """SELECT ${hint} COUNT(*) FROM (
+                                        SELECT assert_true(payload <> 'row-3', 'unexpected row 3') AS checked
+                                        FROM ${avroTable}) checked_rows"""
+                                    exception "unexpected row 3"
+                                }
+                            }
                             check_sqls_result_equal "SELECT id FROM ${avroTable} ORDER BY id LIMIT 3",
                                     "SELECT 1 UNION ALL SELECT 3 UNION ALL SELECT 4"
                             check_sqls_result_equal "SELECT pos FROM ${avroTable}\$position_deletes ORDER BY pos",

@@ -34,10 +34,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.io.StringReader;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 final class HiveAvroSchemaPolicy {
@@ -61,7 +61,8 @@ final class HiveAvroSchemaPolicy {
         if (format != HiveFileFormat.AVRO) {
             return false;
         }
-        Set<String> requiredColumns = new HashSet<>();
+        // Hive resolves names case-insensitively across HMS, reader literals and scan slots.
+        Set<String> requiredColumns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (ConnectorColumnHandle column : columns) {
             HiveColumnHandle hiveColumn = (HiveColumnHandle) column;
             if (!hiveColumn.isPartitionKey()) {
@@ -70,7 +71,7 @@ final class HiveAvroSchemaPolicy {
         }
         // Tuple slots include filter inputs. Unread columns and partition values require no
         // Avro string materialization, even when their original HMS type carries a length.
-        boolean required = !Collections.disjoint(handle.getAvroStringCoercionColumns(), requiredColumns);
+        boolean required = handle.getAvroStringCoercionColumns().stream().anyMatch(requiredColumns::contains);
         String literal = property(handle, LITERAL);
         if (literal == null || "none".equals(literal)) {
             String url = property(handle, URL);

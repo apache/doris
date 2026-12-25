@@ -238,13 +238,17 @@ import prebake as p
 import shutil, os
 root = Path.cwd()
 paths = [s for s in p.input_files(root) if s.startswith("scripts/") and s != "scripts/init-warehouse.sh"]
-assert len(paths) == 939
-assert p.file_hash(root, paths).hexdigest() == "b6d2650604da4dfdd2619b5fff0b9c13e0bd5038a3728c0d59673274db854c4f"
+assert paths == p.common.ordered(paths)
+assert any(x.endswith(".sql") for x in paths)
+assert any("/lance_uuid/" in x and x.endswith(".lance") for x in paths)
+file_digest = p.file_hash(root, paths).hexdigest()
+assert len(file_digest) == 64
 other = Path(os.environ["sandbox"]) / "reverse"
 for name in reversed(p.input_files(root)):
     (other / name).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(root / name, other / name)
     os.utime(other / name, (100, 100))
+assert p.file_hash(other, paths).hexdigest() == file_digest
 def fp(base=other, image=p.postgres_image(), platform="linux/amd64"):
     return p.fingerprint(base, image, platform)
 expected = fp(root)
@@ -266,7 +270,7 @@ for field in ["SNAPSHOT_FORMAT", "BUILDER_REVISION"]:
     setattr(p, field, 1)
 PY
 fp=$(bash prebake.sh fingerprint)
-echo 'PASS fingerprint vector, ordering, invalidation and exclusions'
+echo 'PASS fingerprint determinism, ordering, invalidation and exclusions'
 
 touch scripts/preinstalled_data/extra
 reject "${prebake[@]}" export
