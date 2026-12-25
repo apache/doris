@@ -28,9 +28,11 @@ import org.apache.doris.analysis.IsNullPredicate;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.TableName;
+import org.apache.doris.analysis.TryCastExpr;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.trinoconnector.TrinoConnectorExternalCatalog;
 import org.apache.doris.datasource.trinoconnector.TrinoConnectorExternalTable;
 
 import com.google.common.collect.ImmutableList;
@@ -43,9 +45,7 @@ import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorTableHandle;
-import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.Constraint;
-import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.DateType;
@@ -58,7 +58,13 @@ import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
+import java.util.List;
+
 public class TrinoConnectorScanNodeTest {
+    public interface HiveHandle extends ConnectorTableHandle {
+        List<ColumnHandle> getPartitionColumns();
+    }
+
 
     @Test
     public void testLimitPushdownRequiresUnfilteredScan() {
@@ -71,7 +77,8 @@ public class TrinoConnectorScanNodeTest {
     private final TrinoConnectorScanNode node = Mockito.mock(TrinoConnectorScanNode.class, Mockito.CALLS_REAL_METHODS);
     private final TrinoConnectorSource source = Mockito.mock(TrinoConnectorSource.class);
     private final ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
-    private final ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
+    private final HiveHandle handle = Mockito.mock(HiveHandle.class);
+    private final TrinoConnectorExternalCatalog catalog = Mockito.mock(TrinoConnectorExternalCatalog.class);
     private final ColumnHandle dateKey = Mockito.mock(ColumnHandle.class);
     private final ColumnHandle k = Mockito.mock(ColumnHandle.class);
     private final ColumnHandle partition = Mockito.mock(ColumnHandle.class);
@@ -111,7 +118,8 @@ public class TrinoConnectorScanNodeTest {
         node.convertPredicate();
         Assert.assertSame(stop, Assert.assertThrows(UnsupportedOperationException.class, () -> node.getSplits(1)));
         ArgumentCaptor<Constraint> filter = ArgumentCaptor.forClass(Constraint.class);
-        Mockito.verify(metadata).applyFilter(Mockito.any(), Mockito.eq(handle), filter.capture());
+        ConnectorTableHandle current = source.getTrinoConnectorTableHandle();
+        Mockito.verify(metadata).applyFilter(Mockito.any(), Mockito.eq(current), filter.capture());
         Mockito.verify(metadata).beginQuery(Mockito.any());
         Mockito.verify(metadata).cleanupQuery(Mockito.any());
         if (expressions.length > 0) {
@@ -140,18 +148,48 @@ public class TrinoConnectorScanNodeTest {
         Mockito.verifyNoInteractions(metadata);
     }
 
-    private void hivePartitionedBy(String name) {
+    private void hivePartitionedBy(ColumnHandle... keys) {
         Mockito.when(source.getConnectorName()).thenReturn(new ConnectorName("hive"));
-        ConnectorTableMetadata hive = new ConnectorTableMetadata(new SchemaTableName("db", "t"),
-                ImmutableList.of(new ColumnMetadata("k", IntegerType.INTEGER),
-                        new ColumnMetadata("p", VarcharType.VARCHAR), new ColumnMetadata("d", DateType.DATE)),
-                ImmutableMap.of("partitioned_by", ImmutableList.of(name)));
-        Mockito.when(metadata.getTableMetadata(Mockito.any(), Mockito.eq(handle))).thenReturn(hive);
+        Mockito.when(source.getCatalog()).thenReturn(catalog);
+        Mockito.when(handle.getPartitionColumns()).thenReturn(ImmutableList.copyOf(keys));
+        // Full table metadata may fail to parse unrelated SerDe properties, even on a Parquet table.
+        Mockito.when(metadata.getTableMetadata(Mockito.any(), Mockito.eq(handle)))
+                .thenThrow(new IllegalArgumentException("invalid quoteChar"));
+    }
+
+    @Test
+    public void testHiveTryCastAndUnknownHandle() throws Exception {
+        hivePartitionedBy(k);
+        Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, slot, new IntLiteral(7, Type.INT));
+        Expr residual = new IsNullPredicate(new TryCastExpr(Type.INT, p, null), false);
+        Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(k,
+                Domain.singleValue(IntegerType.INTEGER, 7L))), scan(key, residual).getSummary());
+        Mockito.when(source.getTrinoConnectorTableHandle()).thenReturn(Mockito.mock(ConnectorTableHandle.class));
+        Assert.assertTrue(scan(key, residual).getSummary().isAll());
+        Mockito.verify(metadata, Mockito.never()).getTableMetadata(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testHiveGlueKeepsUnrepresentableValuesLocal() throws Exception {
+        hivePartitionedBy(partition, k);
+        Expr quoted = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("O'Brien"));
+        Expr other = new BinaryPredicate(BinaryPredicate.Operator.EQ, slot, new IntLiteral(7, Type.INT));
+        Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(partition,
+                Domain.singleValue(VarcharType.VARCHAR, Slices.utf8Slice("O'Brien")))),
+                scan(quoted, local).getSummary());
+        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime())
+                .thenReturn(ImmutableMap.of("hive.metastore", "glue"));
+        Assert.assertTrue(scan(quoted, local).getSummary().isAll());
+        Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(k,
+                Domain.singleValue(IntegerType.INTEGER, 7L))), scan(quoted, other, local).getSummary());
+        Expr simple = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("x"));
+        Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(partition,
+                Domain.singleValue(VarcharType.VARCHAR, Slices.utf8Slice("x")))), scan(simple, local).getSummary());
     }
 
     @Test
     public void testHiveDatePartitionUsesTrinoEpochDays() throws Exception {
-        hivePartitionedBy("d");
+        hivePartitionedBy(dateKey);
         // Trino uses the proleptic Gregorian calendar, including the leap day in year zero.
         assertDatePartition("0000-01-01", -719528L);
         assertDatePartition("0000-02-28", -719470L);
@@ -170,7 +208,7 @@ public class TrinoConnectorScanNodeTest {
 
     @Test
     public void testHiveIntegerPartitionWithLocalFunction() throws Exception {
-        hivePartitionedBy("k");
+        hivePartitionedBy(k);
         Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, slot, new IntLiteral(100000, Type.INT));
         Expr length = new FunctionCallExpr("length", ImmutableList.of(p));
         Expr filter = new BinaryPredicate(BinaryPredicate.Operator.EQ, length, new IntLiteral(1, Type.INT));
@@ -179,28 +217,25 @@ public class TrinoConnectorScanNodeTest {
     }
 
     @Test
-    public void testHiveContradictoryPartitionEqualitiesCleanUp() throws Exception {
-        hivePartitionedBy("p");
+    public void testHiveContradictoryPartitionEqualitiesSkipQuery() throws Exception {
+        hivePartitionedBy(partition);
         Expr x = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("x"));
         Expr y = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("y"));
         Deencapsulation.setField(node, "conjuncts", ImmutableList.of(local, x, y));
         node.convertPredicate();
         Assert.assertTrue(node.getSplits(1).isEmpty());
-        Mockito.verify(metadata).beginQuery(Mockito.any());
-        Mockito.verify(metadata).cleanupQuery(Mockito.any());
-        Mockito.verify(metadata, Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
-        Mockito.verify(metadata, Mockito.never()).applyLimit(Mockito.any(), Mockito.any(), Mockito.anyLong());
+        Mockito.verifyNoInteractions(metadata);
     }
 
     @Test
     public void testHiveRetainsOnlyIndependentPartitionEqualities() throws Exception {
-        hivePartitionedBy("p");
+        hivePartitionedBy(partition);
         Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("x"));
         Expr other = new BinaryPredicate(BinaryPredicate.Operator.EQ, slot, new IntLiteral(1, Type.INT));
         TupleDomain<ColumnHandle> expected = TupleDomain.withColumnDomains(ImmutableMap.of(partition,
                 Domain.singleValue(VarcharType.VARCHAR, Slices.utf8Slice("x"))));
         Assert.assertEquals(expected, scan(key, other, local).getSummary());
-        hivePartitionedBy("P");
+        Mockito.verify(metadata, Mockito.never()).getTableMetadata(Mockito.any(), Mockito.any());
         Assert.assertEquals(expected, scan(key, local).getSummary());
         Assert.assertEquals(expected, scan(new CompoundPredicate(CompoundPredicate.Operator.AND, local, key))
                 .getSummary());
