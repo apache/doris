@@ -30,7 +30,9 @@ suite("test_bm25_score_replica_statistics", "p0") {
 
     def createTable = { String name, String keys, int replicas ->
         sql "DROP TABLE IF EXISTS ${name}"
-        def mergeOnWrite = keys.startsWith("UNIQUE") ? '"enable_unique_key_merge_on_write" = "true",' : ""
+        // The post-DELETE scores require deleted rows to be excluded from BM25 statistics.
+        def mergeOnWrite = keys.startsWith("UNIQUE")
+                ? '"enable_unique_key_merge_on_write" = "true", "enable_mow_light_delete" = "false",' : ""
         sql """
             CREATE TABLE ${name} (
                 id BIGINT,
