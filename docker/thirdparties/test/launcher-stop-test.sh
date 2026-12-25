@@ -134,16 +134,28 @@ if grep -q '/iceberg-rest/docker-compose.yaml .*down' "${STOP_TEST_DOCKER_LOG}";
 fi
 echo "Iceberg REST HDFS failure cleanup targets just the HDFS services"
 
-enableGCS=TRUE gcsBucket=gcs-fixtures gcsEndpoint=gcs.example.test \
-    gcsAccessKey=synthetic-access gcsSecretKey=synthetic-secret \
-    awsBucket=aws-fixtures ossBucket=oss-fixtures obsBucket=obs-fixtures cosBucket=cos-fixtures \
-    bash "${fixture}/run-thirdparties-docker.sh" -c iceberg-rest \
-    >"${test_dir}/iceberg-rest-gcs-start.log" 2>&1
+start_gcs() {
+    enableGCS=TRUE gcsBucket=gcs-fixtures gcsEndpoint=gcs.example.test \
+        gcsAccessKey=synthetic-access gcsSecretKey=synthetic-secret \
+        awsBucket=aws-fixtures ossBucket=oss-fixtures obsBucket=obs-fixtures cosBucket=cos-fixtures \
+        bash "${fixture}/run-thirdparties-docker.sh" -c iceberg-rest
+}
+start_gcs >"${test_dir}/iceberg-rest-gcs-start.log" 2>&1
 grep -q '/iceberg-rest/docker-compose.yaml --profile gcs up -d --remove-orphans --wait$' "${STOP_TEST_DOCKER_LOG}"
 echo "Iceberg REST starts the GCS profile with enableGCS=TRUE"
 
+: >"${STOP_TEST_DOCKER_LOG}"
+if STOP_TEST_UP_EXIT=33 START_CLEANUP_ON_FAILURE=1 start_gcs >"${test_dir}/iceberg-rest-gcs-failure.log" 2>&1; then
+    echo "Full stack launch did not propagate the Compose failure" >&2
+    exit 1
+fi
+# The first down is the normal pre-start teardown. Require another one after the failed up.
+sed -n '/--profile gcs up /,$p' "${STOP_TEST_DOCKER_LOG}" |
+    grep -q '/iceberg-rest/docker-compose.yaml --profile gcs down --remove-orphans$'
+echo "Iceberg REST failure cleanup includes the GCS profile"
 
 (
+    unset cosEndpoint
     export awsEndpoint=https://s3.example.test
     export ossEndpoint=oss.example.test:443
     export obsEndpoint=http://obs.example.test
@@ -152,5 +164,8 @@ echo "Iceberg REST starts the GCS profile with enableGCS=TRUE"
     [[ "${ossEndpoint}" == https://oss.example.test:443 ]]
     [[ "${obsEndpoint}" == http://obs.example.test ]]
     [[ -z "${cosEndpoint}" ]]
+    export cosEndpoint=cos.example.test
+    . "${fixture}/docker-compose/iceberg-rest/iceberg-rest_settings.env"
+    [[ "${cosEndpoint}" == https://cos.example.test ]]
 )
 echo "Iceberg REST storage endpoints preserve explicit schemes and default to HTTPS"

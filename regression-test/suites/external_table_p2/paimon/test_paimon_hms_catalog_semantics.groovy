@@ -39,18 +39,22 @@ suite("test_paimon_hms_catalog_semantics", "p2,external") {
         's3.path.style.access' = 'true'
     """
 
-    try {
+    withPaimonFixtures { onCleanup ->
         sql """CREATE CATALOG ${writer} PROPERTIES (${properties})"""
+        onCleanup "DROP CATALOG ${writer}"
         sql """
             CREATE CATALOG ${reader} PROPERTIES (
                 ${properties}, 'meta.cache.paimon.table.ttl-second' = '3600'
             )
         """
+        onCleanup "DROP CATALOG ${reader}"
         sql """CREATE DATABASE ${writer}.${dbName}"""
+        onCleanup "DROP DATABASE IF EXISTS ${writer}.${dbName}"
         sql """
             CREATE TABLE ${writer}.${dbName}.snapshot_rows (id INT, label STRING) ENGINE=paimon
             PROPERTIES ("bucket" = "-1", "file.format" = "parquet")
         """
+        onCleanup "DROP TABLE IF EXISTS ${writer}.${dbName}.snapshot_rows"
         sql """INSERT INTO ${writer}.${dbName}.snapshot_rows VALUES (1, 'first')"""
         order_qt_warm_cache """SELECT id, label FROM ${reader}.${dbName}.snapshot_rows"""
 
@@ -75,12 +79,10 @@ suite("test_paimon_hms_catalog_semantics", "p2,external") {
         assertTrue(nativePlan.flatten().any { it.toString().contains("SplitStat [type=NATIVE") })
         order_qt_native_rows """SELECT id, label FROM ${reader}.${dbName}.snapshot_rows"""
 
+        onCleanup "SET force_jni_scanner=false"
         sql """SET force_jni_scanner=true"""
         def jniPlan = sql """EXPLAIN VERBOSE SELECT id, label FROM ${reader}.${dbName}.snapshot_rows"""
         assertTrue(jniPlan.flatten().any { it.toString().contains("SplitStat [type=JNI") })
         order_qt_jni_rows """SELECT id, label FROM ${reader}.${dbName}.snapshot_rows"""
-    } finally {
-        sql """DROP CATALOG IF EXISTS ${reader}"""
-        sql """DROP CATALOG IF EXISTS ${writer}"""
     }
 }

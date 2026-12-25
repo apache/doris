@@ -696,8 +696,14 @@ cleanup_started_stacks() {
         component="${START_ORDER[$i]}"
         read_stack_metadata "$component" || continue
         echo "Cleaning component '$component' after startup failure" >&2
-        if [[ "$component" == iceberg-rest && "$RUN_ICEBERG_REST" == 0 ]]; then
-            stop_iceberg_rest_hdfs "$compose_file" || true
+        if [[ "$component" == iceberg-rest ]]; then
+            if [[ "$RUN_ICEBERG_REST" == 0 ]]; then
+                stop_iceberg_rest_hdfs "$compose_file" || true
+            else
+                # A disabled profile is not an orphan. Include GCS just as in a normal stop.
+                compose_for_project "$compose_file" "$env_file" "$project_name" \
+                    --profile gcs down --remove-orphans >/dev/null 2>&1 || true
+            fi
             continue
         fi
         if [[ "$component" == mongodb && -x "$ROOT/docker-compose/mongodb/.ci-venv/bin/python" ]]; then

@@ -54,30 +54,42 @@ private static void checkHiveRegistration(Suite suite, String catalog, String db
     }
 }
 
+// Register each run-owned resource only after creation. Readers finish before the writer's
+// tables are removed. Run every cleanup even if a drop fails and preserve the original error.
+Suite.metaClass.withPaimonFixtures = { Closure body ->
+    Suite suite = delegate as Suite
+    List<Executable> cleanup = []
+    Closure onCleanup = { String statement ->
+        cleanup.add({ suite.sql(statement) } as Executable)
+    }
+    try (Closeable resources = { Assertions.assertAll(cleanup.reverse()) } as Closeable) {
+        body(onCleanup)
+    }
+}
+
 Suite.metaClass.checkPaimonHmsFixture = { String writer, String writerProperties, String dbName,
                                         String runId, int count, String label, Map<String, String> readers ->
     Suite suite = delegate as Suite
-    List<Executable> cleanup = []
     Map<String, List> warmRows = [:]
     String writerTable = "${writer}.${dbName}.external_test_table"
 
-    try {
+    suite.withPaimonFixtures { onCleanup ->
         createCatalog(suite, writer, writerProperties)
-        cleanup.add({ suite.sql "DROP CATALOG ${writer}" } as Executable)
+        onCleanup "DROP CATALOG ${writer}"
         suite.sql "CREATE DATABASE ${writer}.${dbName}"
-        cleanup.add({ suite.sql "DROP DATABASE IF EXISTS ${writer}.${dbName}" } as Executable)
+        onCleanup "DROP DATABASE IF EXISTS ${writer}.${dbName}"
         suite.sql """
             CREATE TABLE ${writerTable} (a INT, b STRING) ENGINE=paimon
             PROPERTIES ("bucket" = "-1")
         """
-        cleanup.add({ suite.sql "DROP TABLE IF EXISTS ${writerTable}" } as Executable)
+        onCleanup "DROP TABLE IF EXISTS ${writerTable}"
         String rows = Collections.nCopies(count, "(11111111, '${label}')".toString()).join(", ")
         suite.sql "INSERT INTO ${writerTable} VALUES ${rows}"
 
         readers.each { String tag, String properties ->
             String catalog = "ph_${tag}_${runId}"
             createCatalog(suite, catalog, properties + ", 'meta.cache.paimon.table.ttl-second' = '3600'")
-            cleanup.add({ suite.sql "DROP CATALOG ${catalog}" } as Executable)
+            onCleanup "DROP CATALOG ${catalog}"
             String selectRows = "SELECT a, b FROM ${catalog}.${dbName}.external_test_table"
             suite.sql "SET force_jni_scanner=false"
             suite."order_qt_${tag}"(selectRows)
@@ -113,12 +125,10 @@ Suite.metaClass.checkPaimonHmsFixture = { String writer, String writerProperties
             // Compare the snapshots with the rows already checked on this reader against its golden output.
             suite.assertEquals(original, originalVersion)
             suite.assertEquals(original.size() + 1, latest.size())
+            suite.assertEquals([[22222222, 'appended']], delta)
             suite.assertEquals(original + delta, latest)
             suite.assertEquals([[1L, (long) original.size()], [2L, (long) latest.size()]], snapshots)
         }
-    } finally {
-        // Unwind only resources created by this run, even if an earlier drop fails.
-        Assertions.assertAll(cleanup.reverse())
     }
 }
 
