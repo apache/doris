@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.Http
 import org.apache.doris.regression.suite.ClusterOptions
 
 suite("test_cloud_edit_log_roll_checkpoint", "docker") {
@@ -39,8 +40,8 @@ suite("test_cloud_edit_log_roll_checkpoint", "docker") {
 
         def getCheckpointVersion = {
             def masterFe = cluster.getMasterFe()
-            def response = parseJson(new URL(
-                    "http://${masterFe.host}:${masterFe.httpPort}/api/show_meta_info?action=SHOW_HA").text)
+            def response = Http.opsGet(
+                    "http://${masterFe.host}:${masterFe.httpPort}/api/show_meta_info?action=SHOW_HA", true, false, '')
             assertEquals(0, response.code)
             return response.data.last_checkpoint_version as long
         }

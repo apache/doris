@@ -252,6 +252,9 @@ class InsertIntoTableCommandTest {
 
     @Test
     void testRunInternalSkipsExecutionWhenCancelled() throws Exception {
+        LogicalPlan source = Mockito.mock(LogicalPlan.class);
+        Mockito.when(logicalPlan.child(0)).thenReturn(source);
+        Mockito.when(source.toDigest()).thenReturn("SELECT a FROM src");
         InsertIntoTableCommand command = new InsertIntoTableCommand(
                 PlanType.INSERT_INTO_TABLE_COMMAND,
                 logicalPlan,
@@ -261,12 +264,14 @@ class InsertIntoTableCommandTest {
                 true,
                 Optional.empty()
         );
+        Assertions.assertTrue(command.getSelectDigest().isPresent());
         command.cancel();
         // runInternal() checks isCancelled at its entry and returns without touching initPlan;
         // a cancelled command must not attempt to build an executor or begin a transaction.
         // initPlan is reached only if the check passes, so with cancel set the command must
         // return without throwing (no plan/table mocks are set up here).
         Deencapsulation.invoke(command, "runInternal", Mockito.mock(ConnectContext.class), stmtExecutor);
+        Assertions.assertTrue(command.getSelectDigest().isEmpty());
     }
 
     @Test

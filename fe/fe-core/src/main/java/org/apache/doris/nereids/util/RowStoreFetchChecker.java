@@ -32,7 +32,7 @@ public final class RowStoreFetchChecker {
     }
 
     /**
-     * Check if we can use row-store lazy fetch for the given lazy slots. The check is based on the following criteria:
+     * Only distinct, visible, whole columns can be fetched from the row store.
      */
     public static boolean canUseRowStoreForLazySlots(List<Slot> lazySlots) {
         Set<Integer> originalColumnUniqueIds = new HashSet<>();
@@ -41,8 +41,9 @@ public final class RowStoreFetchChecker {
                 return false;
             }
             SlotReference slotReference = (SlotReference) lazySlot;
-            // BE row-store fetch maps values only by col_unique_id and does not carry sub-column paths.
-            if (slotReference.hasSubColPath()) {
+            // Row-store values are keyed by column UID without sub-column paths. Hidden columns
+            // such as __DORIS_VERSION_COL__ may still contain pre-publish placeholders.
+            if (slotReference.hasSubColPath() || !slotReference.isVisible()) {
                 return false;
             }
             Optional<Column> originalColumn = slotReference.getOriginalColumn();

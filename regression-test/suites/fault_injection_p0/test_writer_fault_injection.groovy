@@ -15,11 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.codehaus.groovy.runtime.IOGroovyMethods
-import org.apache.doris.regression.util.Http
+import java.sql.SQLException
 
 suite("test_writer_fault_injection", "nonConcurrent") {
-    sql """ set enable_memtable_on_sink_node=false """
+    def originalMemtableOnSink = sql("show variables like 'enable_memtable_on_sink_node'")[0][1]
+    sql "set enable_memtable_on_sink_node=false"
     try {
         sql """
             CREATE TABLE IF NOT EXISTS `test_writer_fault_injection_source` (
@@ -68,35 +68,41 @@ suite("test_writer_fault_injection", "nonConcurrent") {
             file "baseall.txt"
         }
 
-        def load_with_injection = { injection, error_msg="", success=false->
+        def loadWithInjection = { injection, expectedMessages = [] ->
             try {
                 GetDebugPoint().enableDebugPointForAllBEs(injection)
-                sql "insert into test_writer_fault_injection_dest select * from test_writer_fault_injection_source where k1 <= 3"
-                assertTrue(success, String.format("expected Exception '%s', actual success", error_msg))
-            } catch(Exception e) {
-                logger.info(e.getMessage())
-                assertTrue(e.getMessage().contains(error_msg),
-                        String.format("expected '%s', actual '%s'", error_msg, e.getMessage()))
+                test {
+                    sql """insert into test_writer_fault_injection_dest
+                           select * from test_writer_fault_injection_source where k1 <= 3"""
+                    check { result, exception, startTime, endTime ->
+                        assertTrue(exception instanceof SQLException,
+                                "${injection}: expected INSERT to fail with a SQL error, got ${exception}")
+                        logger.info("${injection}: ${exception.message}")
+                        expectedMessages.each { expected ->
+                            assertTrue(exception.message.contains(expected),
+                                    "${injection}: expected '${expected}', got ${exception.message}")
+                        }
+                    }
+                }
             } finally {
                 sleep 1000 // wait some time for instance finish before disable injection
                 GetDebugPoint().disableDebugPointForAllBEs(injection)
             }
         }
 
-        // VTabletWriter close logic injection tests
-        // Test VNodeChannel close_wait with full gc injection
-        load_with_injection("VNodeChannel.close_wait_full_gc")
-        // Test VNodeChannel try_send_and_fetch_status with full gc injection
-        load_with_injection("VNodeChannel.try_send_and_fetch_status_full_gc")
+        // Both GC paths must propagate the injected cancellation reason to the client.
+        def gcError = ["MEM_LIMIT_EXCEEDED", "injection_full_gc_fn"]
+        loadWithInjection("VNodeChannel.close_wait_full_gc", gcError)
+        loadWithInjection("VNodeChannel.try_send_and_fetch_status_full_gc", gcError)
         // Test VNodeChannel close_wait when cancelled
-        load_with_injection("VNodeChannel.close_wait.cancelled")
+        loadWithInjection("VNodeChannel.close_wait.cancelled")
         // Test IndexChannel close_wait with timeout
-        load_with_injection("IndexChannel.close_wait.timeout")
+        loadWithInjection("IndexChannel.close_wait.timeout")
         // Test VTabletWriter close with _close_status not ok
-        load_with_injection("VTabletWriter.close.close_status_not_ok")
+        loadWithInjection("VTabletWriter.close.close_status_not_ok")
         // Test IndexChannel check_each_node_channel_close with close_status not ok
-        load_with_injection("IndexChannel.check_each_node_channel_close.close_status_not_ok")
+        loadWithInjection("IndexChannel.check_each_node_channel_close.close_status_not_ok")
     } finally {
-        sql """ set enable_memtable_on_sink_node=true """
+        sql "set enable_memtable_on_sink_node=${originalMemtableOnSink}"
     }
 }

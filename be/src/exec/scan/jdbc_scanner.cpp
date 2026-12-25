@@ -80,9 +80,8 @@ std::map<std::string, std::string> JdbcScanner::_build_jdbc_params(
     return params;
 }
 
-Status JdbcScanner::init(RuntimeState* state, const VExprContextSPtrs& conjuncts) {
+Status JdbcScanner::init(RuntimeState* state) {
     VLOG_CRITICAL << "JdbcScanner::init";
-    RETURN_IF_ERROR(Scanner::init(state, conjuncts));
 
     if (state == nullptr) {
         return Status::InternalError("input pointer is NULL of JdbcScanner::init.");

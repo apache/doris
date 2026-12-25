@@ -39,28 +39,40 @@ public final class SqlCacheMetadataVersions {
     }
 
     public void invalidateTable(long tableId, FullTableName name) {
-        long revision = changes.incrementAndGet();
+        changes.incrementAndGet();
+        invalidateExistingTable(tableId, name);
+    }
+
+    /**
+     * Advance only existing revision cells for {@code tableId} / {@code name} without bumping the
+     * FE-wide {@code changes} counter. Used when the caller already updates a per-table data
+     * version under lock (e.g. shared-nothing {@code RECOVER PARTITION}), so late-binding queries
+     * on the affected table are fenced by data version while unrelated late-binding queries stay
+     * eligible for SQL-cache publication.
+     */
+    public void invalidateExistingTable(long tableId, FullTableName name) {
         if (tableId != -1L) {
-            advance(tableIds.getIfPresent(tableId), revision);
+            advance(tableIds.getIfPresent(tableId));
         }
         if (name != null) {
-            advance(names.getIfPresent(name), revision);
+            advance(names.getIfPresent(name));
         }
     }
 
     public void invalidateNamespace(String catalog, String database) {
-        long revision = changes.incrementAndGet();
-        advance(names.getIfPresent(new FullTableName(catalog, database, null)), revision);
+        changes.incrementAndGet();
+        advance(names.getIfPresent(new FullTableName(catalog, database, null)));
     }
 
     public void invalidateAll() {
-        all.accumulateAndGet(changes.incrementAndGet(), Math::max);
+        changes.incrementAndGet();
+        all.incrementAndGet();
     }
 
-    private static void advance(AtomicLong version, long revision) {
+    private static void advance(AtomicLong version) {
         // Name-only/cold logs need not create revision cells when no query depends on that scope.
         if (version != null) {
-            version.accumulateAndGet(revision, Math::max);
+            version.incrementAndGet();
         }
     }
 

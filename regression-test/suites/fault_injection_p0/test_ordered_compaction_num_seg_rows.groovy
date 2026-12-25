@@ -62,7 +62,7 @@ suite("test_ordered_compaction_num_seg_rows","nonConcurrent") {
 
         def check_rs_metas = { tbl, check_func -> 
             def compactionUrl = sql_return_maparray("show tablets from ${tbl};").get(0).MetaUrl
-            def (code, out, err) = curl("GET", compactionUrl)
+            def (code, out, err) = opsGet(compactionUrl)
             assert code == 0
             def jsonMeta = parseJson(out.trim())
             logger.info("==== tablet_meta.rs_metas: ${jsonMeta.rs_metas}")

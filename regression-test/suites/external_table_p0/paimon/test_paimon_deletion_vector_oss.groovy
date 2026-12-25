@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_paimon_deletion_vector_oss", "p0,external") {
+suite("test_paimon_deletion_vector_oss", "p2,external") {
 
     logger.info("start paimon test")
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
@@ -26,19 +26,21 @@ suite("test_paimon_deletion_vector_oss", "p0,external") {
 
     try {
         String catalog_name = "test_paimon_deletion_vector_oss"
-        String aliYunAk = context.config.otherConfigs.get("aliYunAk")
-        String aliYunSk = context.config.otherConfigs.get("aliYunSk")
-        String aliYunEndpoint = context.config.otherConfigs.get("aliYunEndpoint")
-        String bucket = context.config.otherConfigs.get("aliYunBucket")
+        String ossAccessKey = requireConf("ossAccessKey")
+        String ossSecretKey = requireConf("ossSecretKey")
+        String ossEndpoint = requireConf("ossEndpoint")
+        String ossRegion = requireConf("ossRegion").replaceFirst(/^oss-/, "")
+        String bucket = requireConf("ossBucket")
 
         sql """drop catalog if exists ${catalog_name}"""
         sql """create catalog if not exists ${catalog_name} properties (
             "type" = "paimon",
             "paimon.catalog.type"="filesystem",
             "warehouse" = "oss://${bucket}/regression/paimon1",
-            "oss.access_key"="${aliYunAk}",
-            "oss.secret_key"="${aliYunSk}",
-            "oss.endpoint"="${aliYunEndpoint}"
+            "oss.access_key"="${ossAccessKey}",
+            "oss.secret_key"="${ossSecretKey}",
+            "oss.endpoint"="${ossEndpoint}",
+            "oss.region"="${ossRegion}"
         );"""
 
         sql """use `${catalog_name}`.`db1`"""

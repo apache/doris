@@ -32,9 +32,10 @@ class SniiBkdIndexReader final : public InvertedIndexReader {
     ENABLE_FACTORY_CREATOR(SniiBkdIndexReader);
 
 public:
+    // Every doc id in the index is below `num_rows`.
     SniiBkdIndexReader(const TabletIndex* index_meta,
-                       const std::shared_ptr<IndexFileReader>& index_file_reader)
-            : InvertedIndexReader(index_meta, index_file_reader) {}
+                       const std::shared_ptr<IndexFileReader>& index_file_reader, uint64_t num_rows)
+            : InvertedIndexReader(index_meta, index_file_reader, num_rows) {}
     ~SniiBkdIndexReader() override = default;
 
     Status new_iterator(std::unique_ptr<IndexIterator>* iterator) override;

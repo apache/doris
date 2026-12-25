@@ -82,6 +82,7 @@
 #include "format_v2/expr/delete_predicate.h"
 #include "format_v2/file_reader.h"
 #include "format_v2/native_table_reader.h"
+#include "format_v2/orc/orc_search_argument.h"
 #include "format_v2/parquet/parquet_profile.h"
 #include "format_v2/schema_projection.h"
 #include "format_v2/schema_reader.h"
@@ -10141,6 +10142,55 @@ TEST_F(NewOrcReaderTest, SargShortToFloatCastConjunctPrunesStripes) {
     EXPECT_EQ(reader->reader_statistics().filtered_row_groups, 1);
     EXPECT_EQ(reader->reader_statistics().filtered_row_groups_by_min_max, 1);
     EXPECT_EQ(reader->reader_statistics().filtered_group_rows, 200);
+}
+
+TEST(NewOrcSearchArgumentTest, NullStructAncestorsAreInvisibleToChildStatistics) {
+    auto type = ::orc::Type::buildTypeFromString("struct<s:struct<a:int>,v:int>");
+    format::FileScanRequest request;
+    request.local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+    request.local_positions.emplace(format::LocalColumnId(1), format::LocalIndex(1));
+    auto pushed = [&](const VExprSPtr& expr) {
+        auto builder = ::orc::SearchArgumentFactory::newBuilder();
+        return format::orc::build_orc_search_argument(request, *type, cctz::utc_time_zone(), {},
+                                                      expr, builder);
+    };
+    const auto boolean = std::make_shared<DataTypeUInt8>();
+    const auto number = make_nullable(std::make_shared<DataTypeInt32>());
+    const auto name = std::make_shared<DataTypeString>();
+    const auto parent =
+            make_nullable(std::make_shared<DataTypeStruct>(DataTypes {number}, Strings {"a"}));
+    auto child = function_expr("struct_element", number, {parent, name});
+    child->add_child(TableSlotRef::create_shared(0, 0, -1, parent, "s"));
+    child->add_child(
+            TableLiteral::create_shared(name, Field::create_field<TYPE_STRING>(std::string("a"))));
+    auto cast = format::Cast::create_shared(make_nullable(std::make_shared<DataTypeInt64>()));
+    cast->add_child(child);
+    auto check_null = [&](const VExprSPtr& source, const std::string& fn) {
+        auto pred = function_expr(fn, boolean, {source->data_type()});
+        pred->add_child(source);
+        return pred;
+    };
+    EXPECT_TRUE(
+            pushed(check_null(TableSlotRef::create_shared(1, 1, -1, number, "v"), "is_null_pred")));
+    for (const auto& source : VExprSPtrs {child, cast}) {
+        EXPECT_FALSE(pushed(check_null(source, "is_null_pred")));
+        auto not_null = check_null(source, "is_not_null_pred");
+        EXPECT_TRUE(pushed(not_null));
+        auto negated = function_expr("not", boolean, {boolean}, TExprNodeType::COMPOUND_PRED,
+                                     TExprOpcode::COMPOUND_NOT);
+        negated->add_child(not_null);
+        EXPECT_FALSE(pushed(negated));
+        for (bool reversed : {false, true}) {
+            const auto& data_type = source->data_type();
+            auto eq =
+                    function_expr("eq_for_null", boolean, {data_type, data_type},
+                                  TExprNodeType::NULL_AWARE_BINARY_PRED, TExprOpcode::EQ_FOR_NULL);
+            VExprSPtr null_value = TableLiteral::create_shared(data_type, Field());
+            eq->add_child(reversed ? null_value : source);
+            eq->add_child(reversed ? source : null_value);
+            EXPECT_FALSE(pushed(eq));
+        }
+    }
 }
 
 TEST_F(NewOrcReaderTest, SargConjunctStructChildPrunesStripes) {

@@ -22,15 +22,28 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
+import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 public class PluginDrivenScanNodePathPartitionKeysTest {
+    @Test
+    public void partitionNamesPreserveBoundariesAndSupportLegacyProviders() throws Exception {
+        PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
+        Deencapsulation.setField(node, "connector", Mockito.mock(Connector.class));
+        String key = ScanNodePropertyKeys.PATH_PARTITION_KEYS;
+        Deencapsulation.setField(node, "scanNodeProperties", Map.of(key, "x,a,b", key + ".json", "[\"x\",\"a,b\"]"));
+        Assertions.assertEquals(List.of("x", "a,b"), node.getPathPartitionKeys());
+        Deencapsulation.setField(node, "scanNodeProperties", Map.of(key, "x,a"));
+        Assertions.assertEquals(List.of("x", "a"), node.getPathPartitionKeys());
+    }
+
     @Test
     public void namedKeysAvoidBuildingScanPropertiesBeforeTheFilterIsAttached() throws Exception {
         ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);

@@ -88,9 +88,9 @@ public:
     // (bkd_data / bkd_index / bkd_nulls) into extents through the CONTAINER's own
     // directory and hands back a reader bound to this IndexFileReader's file.
     // The caller must keep this IndexFileReader alive for the reader's lifetime,
-    // exactly as open_snii_index requires.
+    // exactly as open_snii_index requires. Every doc id in the index is below `doc_id_end`.
     Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> open_snii_bkd_index(
-            const TabletIndex* index_meta, const io::IOContext* io_ctx) const;
+            const TabletIndex* index_meta, const io::IOContext* io_ctx, uint32_t doc_id_end) const;
     Result<std::unique_ptr<doris::snii::reader::LogicalIndexReader>> open_snii_index(
             const TabletIndex* index_meta, const io::IOContext* io_ctx = nullptr,
             doris::snii::reader::LogicalIndexOpenMode open_mode =

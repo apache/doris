@@ -29,7 +29,8 @@ suite("test_remote_doris_private_rpc_tls", "p0,nonConcurrent") {
         logger.info("Private RPC TLS fixture requires Linux; skipping on this host")
         return
     }
-    def logRoot = new File(System.getProperty("DORIS_HOME"), "regression-test/log").toPath()
+    String dorisHome = System.getProperty("DORIS_HOME")
+    def logRoot = new File(dorisHome, "regression-test/log").toPath()
     Files.createDirectories(logRoot)
     def logs = Files.createTempDirectory(logRoot, "private-rpc-tls-").toFile()
     def helper = new File(context.file.parentFile, "private_rpc_tls_fixture.py")
@@ -44,7 +45,7 @@ suite("test_remote_doris_private_rpc_tls", "p0,nonConcurrent") {
         fixtureTests.destroyForcibly()
     }
     def process = new ProcessBuilder("python3", helper.absolutePath,
-            "--package-home", getConf("privateRpcTlsPackageHome", System.getProperty("DORIS_HOME")),
+            "--package-home", (getConf("privateRpcTlsPackageHome") ?: dorisHome),
             "--log-dir", logs.absolutePath).redirectError(new File(logs, "fixture.log")).start()
     def reader = process.inputStream.newReader("UTF-8")
     try {

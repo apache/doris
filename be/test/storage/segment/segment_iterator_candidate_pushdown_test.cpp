@@ -37,11 +37,11 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "core/data_type/data_type_number.h"
+#include "exprs/score_runtime.h"
 #include "exprs/vcompound_pred.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/virtual_slot_ref.h"
-#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/index_iterator.h"
 #include "storage/index/index_query_context.h"
@@ -52,6 +52,7 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/condition_cache.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/scoped_condition_cache.h"
 #include "testutil/test_config.h"
 
 #if defined(__clang__)
@@ -229,23 +230,6 @@ public:
 private:
     RowRanges _row_ranges;
     int* _zone_map_reads;
-};
-
-class ScopedConditionCache {
-public:
-    ScopedConditionCache()
-            : _previous(ExecEnv::GetInstance()->get_condition_cache()),
-              _cache(ConditionCache::create_global_cache(1024 * 1024, 4)) {
-        ExecEnv::GetInstance()->_condition_cache = _cache.get();
-    }
-
-    ~ScopedConditionCache() { ExecEnv::GetInstance()->_condition_cache = _previous; }
-
-    ConditionCache* get() const { return _cache.get(); }
-
-private:
-    ConditionCache* _previous;
-    std::unique_ptr<ConditionCache> _cache;
 };
 
 TabletSchemaSPtr make_tablet_schema() {
@@ -485,8 +469,22 @@ TEST_F(SegmentIteratorCandidatePushdownTest, versioned_deletes_do_not_publish_co
     EXPECT_FALSE(older_reader->_find_condition_cache);
     EXPECT_EQ(older_reader->_row_bitmap.cardinality(), 100);
     EXPECT_EQ(_iter->_opts.condition_cache_digest, 0);
-    EXPECT_EQ(_stats.condition_cache_lookup_count, 0);
+    EXPECT_FALSE(_iter->_find_condition_cache);
+    EXPECT_EQ(_stats.condition_cache_lookup_count, 1);
     EXPECT_EQ(older_stats.condition_cache_lookup_count, 1);
+}
+
+TEST_F(SegmentIteratorCandidatePushdownTest, ranked_search_with_deletes_bypasses_condition_cache) {
+    ScopedConditionCache cache;
+    _iter->_opts.condition_cache_digest = 12345;
+    _iter->_score_runtime =
+            ScoreRuntime::create_shared(_iter->_common_expr_ctxs_push_down.front(), false, 5);
+    auto deleted = std::make_shared<roaring::Roaring>();
+    deleted->add(0);
+    _iter->_opts.delete_bitmap.emplace(_iter->segment_id(), std::move(deleted));
+    _iter->_init_row_bitmap_by_condition_cache();
+    EXPECT_EQ(_iter->_opts.condition_cache_digest, 0);
+    EXPECT_EQ(_stats.condition_cache_lookup_count, 0);
 }
 
 TEST_F(SegmentIteratorCandidatePushdownTest,

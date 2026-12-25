@@ -24,9 +24,7 @@ suite("test_jdbc_array_literal_predicate", "p0,external") {
     String jdbcPassword = context.config.jdbcPassword
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_prefix = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver"
+    String driver_prefix = "${getS3Url('https')}/regression/jdbc_driver"
 
     // The source is this Doris itself, whose ARRAY columns the catalog reads back as ARRAY.
     sql """drop table if exists array_literal_source"""

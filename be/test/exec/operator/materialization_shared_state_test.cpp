@@ -121,6 +121,8 @@ protected:
                               google::protobuf::Closure* done) override {
             ++calls;
             response->mutable_topn_lazy_materialization_file_cache_stats()->set_local_io_count(1);
+            response->set_rowid_fetch_queue_time_ns(11);
+            response->set_rowid_fetch_execution_time_ns(37);
             for (const auto& desc : request->request_block_descs()) {
                 auto* block = response->add_blocks();
                 if (desc.row_id_size() > 0) {
@@ -211,6 +213,13 @@ TEST_F(MaterializationFetchTest, FetchOnlyFromBackendsWithRowsInCurrentBatch) {
                                 ._materialization_state._topn_lazy_materialization_backend_stats;
     EXPECT_EQ(2, stats.at(1).local_io_count);
     EXPECT_EQ(2, stats.at(2).local_io_count);
+    auto* profile = op->get_local_state(&state).operator_profile();
+    auto* queue_time = profile->get_counter("RowIdFetchQueueTime");
+    auto* execution_time = profile->get_counter("RowIdFetchExecutionTime");
+    ASSERT_NE(nullptr, queue_time);
+    ASSERT_NE(nullptr, execution_time);
+    EXPECT_EQ(4 * 11, queue_time->value());
+    EXPECT_EQ(4 * 37, execution_time->value());
 }
 
 TEST_F(MaterializationFetchTest, EmptyEosDoesNotFetch) {

@@ -81,7 +81,7 @@ suite("test_check_file_cache_consistency", "docker") {
         // Test 1: list_base_paths operation
         httpTest {
             endpoint ""
-            uri "${socket}/api/file_cache?op=list_base_paths"
+            opsUri "${socket}/api/file_cache?op=list_base_paths"
             op "post"
             body ""
             check {respCode, body ->
@@ -105,7 +105,7 @@ suite("test_check_file_cache_consistency", "docker") {
         // Test 2: check_consistency operation
         httpTest {
             endpoint ""
-            uri "${socket}/api/file_cache?op=check_consistency&base_path=/data/doris_cloud/file_cache"
+            opsUri "${socket}/api/file_cache?op=check_consistency&base_path=/data/doris_cloud/file_cache"
             op "post"
             body ""
             check {respCode, body ->

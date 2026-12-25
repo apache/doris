@@ -22,13 +22,16 @@ import org.apache.doris.cdcclient.source.deserialize.SourceRecordDeserializer;
 import org.apache.doris.cdcclient.utils.SchemaChangeManager;
 import org.apache.doris.job.cdc.request.JobBaseConfig;
 import org.apache.doris.job.cdc.request.JobBaseRecordRequest;
+import org.apache.doris.job.cdc.request.WriteRecordRequest;
 
 import org.apache.flink.cdc.connectors.base.utils.SerializerUtils;
 import org.apache.flink.cdc.debezium.history.FlinkJsonTableChangeSerializer;
 import org.apache.kafka.connect.source.SourceRecord;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
@@ -73,6 +76,7 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
     @Setter(AccessLevel.NONE)
     private volatile boolean released;
 
+    private final Map<String, Set<String>> targetKeyCache = new HashMap<>();
     private final Map<String, Class<?>> splitKeyClassCache = new ConcurrentHashMap<>();
 
     /** Keep the reader and deserializer on the same schema baseline. */
@@ -247,6 +251,20 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
         }
     }
 
+    private Function<String, Set<String>> targetKeyProvider(JobBaseRecordRequest request) {
+        if (!(request instanceof WriteRecordRequest write)) {
+            return null;
+        }
+        // A filtered after image must not leave a committed delete behind.
+        Map<String, String> props = write.getStreamLoadProps();
+        if (props != null && Double.parseDouble(props.getOrDefault("max_filter_ratio", "0")) > 0) {
+            return null;
+        }
+        Function<String, Set<String>> fetchKeys =
+                table -> SchemaChangeManager.fetchTargetKeys(write, table);
+        return table -> targetKeyCache.computeIfAbsent(table, fetchKeys);
+    }
+
     /**
      * Load FE-persisted tableSchemas into memory from the incoming request.
      *
@@ -263,6 +281,7 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
      * <p>Call this at the start of preparing a binlog/stream split.
      */
     protected void tryLoadTableSchemasFromRequest(JobBaseRecordRequest baseReq) throws IOException {
+        serializer.setTargetKeyProvider(targetKeyProvider(baseReq));
         loadTableSchemasFromJson(baseReq.getTableSchemas());
         // Reset per request: a retry must use the FE baseline, not a previous task's discovery.
         schemaReportRequired = baseReq.getTableSchemas() == null;
