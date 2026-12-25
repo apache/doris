@@ -245,6 +245,61 @@ public class PaimonBackendBoundTableTest {
     }
 
     @Test
+    public void postponedBucketsWriteLevelZeroWithoutCompaction(@TempDir Path warehouse) throws Exception {
+        Map<String, String> options = Map.of("bucket", "-2", "write-only", "false", "num-levels", "4097",
+                "file.format", "parquet", "file.compression", "GZ", "file.suffix.include.compression", "true",
+                "file.compression.per.level.1", "zstd");
+        PaimonWriteBinding binding = primaryKeyBinding(warehouse, options);
+        TableSchema schema = JsonSerdeUtil.fromJson(
+                binding.getTableDescriptor(Map.of(), false).getSchemaJson(), TableSchema.class);
+        // POSTPONE writes only L0 even with write-only=false. No implicit upper levels are needed.
+        Assertions.assertEquals(Map.of(0, "gzip", 1, "zstd"),
+                CoreOptions.fromMap(schema.options()).fileCompressionPerLevel());
+        FileStoreTable writerTable = FileStoreTableFactory.create(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()), schema);
+        try (BatchTableWrite write = writerTable.newBatchWriteBuilder().newWrite()) {
+            write.write(GenericRow.of(1));
+            Assertions.assertFalse(write.prepareCommit().isEmpty());
+        }
+    }
+
+    @Test
+    public void postponedBucketsHonorFileFormatAndCodecOverrides(@TempDir Path warehouse) throws Exception {
+        for (Map<String, String> override : List.of(Map.of("file.compression", "SNAPPY"),
+                Map.of("file.compression", "lz4_raw", "file.format.per.level.1", "orc"),
+                Map.of("file.format", "orc", "file.compression", "uncompressed"),
+                Map.of("parquet.compression#id", "zstd"), Map.of("parquet.compression", "snappy"),
+                Map.of("file.compression", "gzip", "avro.codec", "snappy"),
+                Map.of("file.compression", "deflate", "parquet.compression#id", "zstd"),
+                Map.of("file.format.per.level.0", "avro", "parquet.compression", "snappy"),
+                Map.of("file.compression", "zstd"))) {
+            Path directory = Files.createTempDirectory(warehouse, "postpone");
+            Map<String, String> options = new HashMap<>(Map.of("bucket", "-2", "file.format", "parquet"));
+            options.putAll(override);
+            PaimonWriteBinding binding = primaryKeyBinding(directory, options);
+            TableSchema schema = JsonSerdeUtil.fromJson(
+                    binding.getTableDescriptor(Map.of(), false).getSchemaJson(), TableSchema.class);
+            boolean avro = override.containsKey("avro.codec") || override.containsKey("file.format.per.level.0")
+                    || "zstd".equals(override.get("file.compression"))
+                    || "deflate".equals(override.get("file.compression"));
+            String suffix = avro ? ".avro" : "." + options.get("file.format");
+            if (override.containsKey("file.format.per.level.1")) {
+                Assertions.assertEquals("orc", CoreOptions.fromMap(schema.options()).fileFormatPerLevel().get(1));
+            }
+            FileStoreTable writerTable = FileStoreTableFactory.create(LocalFileIO.create(),
+                    new org.apache.paimon.fs.Path(directory.toUri()), schema);
+            try (BatchTableWrite write = writerTable.newBatchWriteBuilder().newWrite()) {
+                write.write(GenericRow.of(1));
+                Assertions.assertFalse(write.prepareCommit().isEmpty());
+                try (Stream<Path> files = Files.walk(directory)) {
+                    Assertions.assertTrue(files.anyMatch(path -> path.toString().endsWith(suffix)),
+                            override.toString());
+                }
+            }
+        }
+    }
+
+    @Test
     public void javaWriterPreservesExplicitCodecsWithUppercaseSuffix(@TempDir Path warehouse) {
         for (Map<String, String> override : List.of(Map.of("file.compression.per.level.2", "zstd"),
                 Map.of("parquet.compression", "snappy"))) {
