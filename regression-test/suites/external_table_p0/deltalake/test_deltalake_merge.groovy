@@ -108,29 +108,36 @@ suite("test_deltalake_merge", "p0,external,deltalake,external_docker") {
             }
             "qt_${mode}_mixed_cdf"(cdf)
 
-            // The ON match, including one where no WHEN is selected, competes across source rows.
+            // ANSI SQL / Doris MERGE semantics: reject duplicate active actions targeting the same row,
+            // while matches that do not satisfy any WHEN predicate are ignored.
             String matched = "when matched and s.n>0 then update set n=s.n"
-            for (def pair in [[1,0],[0,1],[0,0],[1,1]]) {
-                test {
-                    sql """merge into ${target} t using
-                            (select 1 id, ${pair[0]} n union all select 1, ${pair[1]}) s
-                            on t.id=s.id ${matched}"""
-                    exception "Multiple source rows matched the same Delta target row"
-                }
+            test {
+                sql """merge into ${target} t using
+                        (select 1 id, 1 n union all select 1, 2) s
+                        on t.id=s.id ${matched}"""
+                exception "Multiple source rows matched the same Delta target row"
             }
             test {
                 sql """merge into ${target} t using (select 1 id union all select 1) s on t.id=s.id
                         when matched and s.id=1 then delete"""
                 exception "Multiple source rows matched the same Delta target row"
             }
-            "qt_${mode}_unselected"("""merge into ${target} t using (select 1 id,0 n) s on t.id=s.id ${matched}""")
+            test {
+                sql """merge into ${target} t using (select 1 id union all select 1) s on t.id=s.id
+                        when matched then delete"""
+                exception "Multiple source rows matched the same Delta target row"
+            }
+            "qt_${mode}_unselected"("""merge into ${target} t using
+                    (select 1 id, 0 n union all select 1, 0) s on t.id=s.id ${matched}""")
             "qt_${mode}_unchanged"("select max(version) from `${target}\$history`")
             assertEquals(after, identity())
-            "qt_${mode}_delete_once"("""merge into ${target} t using
-                    (select 1 id union all select 1 union all select 8) s on t.id=s.id
+            "qt_${mode}_single_active"("""merge into ${target} t using
+                    (select 1 id, 11 n union all select 1, 0) s on t.id=s.id ${matched}""")
+            "qt_${mode}_delete_and_insert"("""merge into ${target} t using
+                    (select 1 id union all select 8) s on t.id=s.id
                     when matched then delete when not matched then insert (id,n) values (s.id,80)""")
-            "qt_${mode}_dedup_cdf"("""select ${cols} from table_changes('table'='delta_merges.m5_merge.${target}',
-                    'start_version'='${base+2}','end_version'='${base+2}') ${order}""")
+            "qt_${mode}_post_cdf"("""select ${cols} from table_changes('table'='delta_merges.m5_merge.${target}',
+                    'start_version'='${base+2}','end_version'='${base+3}') order by _commit_version,id,_change_type""")
             "qt_${mode}_self"("""merge into ${target} a using ${target} b on a.id=2 and b.id=4
                     when matched then update set n=a.n+b.n""")
             reference("update delta.`${path}` set n=n+1 where id=2")
@@ -234,7 +241,7 @@ suite("test_deltalake_merge", "p0,external,deltalake,external_docker") {
             when matched then update set n=s.n ${insert}"""
     qt_insert_rows "select * from insert_only order by id,n"
     qt_insert_history 'select version,operation,readVersion from `insert_only$history` order by version'
-    String deleteMany = """merge into insert_only t using (select 2 id union all select 2) s
+    String deleteMany = """merge into insert_only t using (select 2 id) s
             on t.id=s.id when matched then delete"""
     // Match scan slots by their exact name. The sink keeps its typed output aliases.
     explain {

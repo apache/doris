@@ -89,7 +89,7 @@ public class ConnectorPluginSurfaceTest {
             version.load(in);
         }
         // Majors through 54 on master describe different interfaces. This branch adds
-        // position routing, MERGE and checked assignment policies to the M4 surface.
+        // required row-level write distribution to the M4 surface.
         Assertions.assertEquals("55.0", version.getProperty("api.version"));
     }
 

@@ -50,8 +50,6 @@ private:
     struct Positions {
         DeletionVector hits;
         DeletionVector preimages;
-        // Allocate only for conditional MERGE matches without an action.
-        std::unique_ptr<DeletionVector> matched_only;
         int64_t updates = 0;
     };
     DorisMap<std::string, Positions, std::less<>> _positions;

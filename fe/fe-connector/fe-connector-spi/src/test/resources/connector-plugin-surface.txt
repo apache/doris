@@ -354,7 +354,6 @@ org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#getWriteSortColu
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#planWrite(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorWriteHandle):org.apache.doris.connector.spi.write.ConnectorSinkPlan
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#requiresFullSchemaWriteOrder():boolean
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#requiresMaterializeStaticPartitionValues():boolean
-org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#requiresMergeMatchTracking():boolean
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#requiresParallelWrite():boolean
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#requiresPartitionHashWrite():boolean
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#requiresPartitionLocalSort():boolean

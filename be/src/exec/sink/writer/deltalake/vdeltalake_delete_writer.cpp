@@ -321,13 +321,13 @@ Status VDeltaLakeDeleteWriter::_write_changes(Block& block) {
     for (size_t i = 0; i < rows; ++i) {
         const int8_t op = ops->get_element(i);
         const bool insert = op == kInsertOperation;
-        if ((!is_insert_op(op) && !routes_by_row_id(op)) ||
+        if ((!is_insert_op(op) && !is_delete_op(op)) ||
             insert != (missing && missing->is_null_at(i))) {
             return Status::InvalidArgument("Invalid Delta merge operation {} or row ID", op);
         }
         // An UPDATE is either one row or two halves produced by MergePartitioner.
         // Only the delete half owns the old position. Never count the insert half twice.
-        if (routes_by_row_id(op)) {
+        if (is_delete_op(op)) {
             retire[i] = 1;
             ++old_rows;
         }
@@ -415,19 +415,7 @@ Status VDeltaLakeDeleteWriter::_record_positions(const Block& block) {
             last_path = path;
         }
         const auto row = static_cast<uint64_t>(position);
-        // A match with no selected WHEN still competes with actions in other blocks.
-        // Keep those positions out of the deletion vector and all affected row counts.
-        bool duplicate;
-        if (op == kMatchOnlyOperation) {
-            if (!bitmap->matched_only) {
-                bitmap->matched_only = std::make_unique<DeletionVector>();
-            }
-            duplicate = bitmap->hits.contains(row) || !bitmap->matched_only->addChecked(row);
-        } else {
-            duplicate = (bitmap->matched_only && bitmap->matched_only->contains(row)) ||
-                        (!bitmap->hits.addChecked(row) && _images && op != kDeleteOnceOperation);
-        }
-        if (duplicate) {
+        if (!bitmap->hits.addChecked(row) && _images) {
             return Status::InvalidArgument(
                     "Multiple source rows matched the same Delta target row at {}:{}", path,
                     position);
@@ -485,13 +473,6 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         const auto& path = current.key();
         auto& positions = current.mapped();
         auto& hits = positions.hits;
-        if (positions.matched_only) {
-            COUNTER_UPDATE(_bitmap_bytes, positions.matched_only->getSizeInBytes());
-            positions.matched_only.reset();
-            if (hits.isEmpty()) {
-                continue;
-            }
-        }
         const auto& source = _sink->delete_target_files.at(path);
         int64_t count = source.num_records;
         if (!source.__isset.num_records) {

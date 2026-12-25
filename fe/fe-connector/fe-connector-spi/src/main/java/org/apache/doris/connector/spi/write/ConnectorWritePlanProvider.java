@@ -231,15 +231,6 @@ public interface ConnectorWritePlanProvider {
     }
 
     /**
-     * Whether a position-based MERGE counts ON matches before selecting a WHEN clause.
-     * Such a sink consumes matches without an action for cardinality checking and coalesces
-     * duplicate hits for a single unconditional matched DELETE. Other sinks only receive actions.
-     */
-    default boolean requiresMergeMatchTracking() {
-        return false;
-    }
-
-    /**
      * Returns the connector-owned operation-column encoding for {@link ConnectorRowChangeStyle#CHANGELOG}.
      * A provider declaring another row-change style keeps the empty default.
      */

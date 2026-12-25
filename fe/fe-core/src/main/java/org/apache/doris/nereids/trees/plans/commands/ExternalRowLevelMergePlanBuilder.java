@@ -128,13 +128,10 @@ public class ExternalRowLevelMergePlanBuilder {
         return MergeUtils.buildMergeJoin(targetPlan, source, onClause, !notMatchedClauses.isEmpty());
     }
 
-    private NamedExpression generateBranchLabel(Expression rowIdExpr, boolean retainUnselectedMatches) {
-        // A non-null fallback survives the action filter, but only on the matched side.
-        Expression matchedLabel = retainUnselectedMatches
-                ? new IntegerLiteral(matchedClauses.size() + notMatchedClauses.size())
-                : new NullLiteral(IntegerType.INSTANCE);
-        matchedLabel = chooseAction(matchedClauses, MergeMatchedClause::getCasePredicate,
-                "Only the last matched clause could without case predicate.", 0, matchedLabel);
+    private NamedExpression generateBranchLabel(Expression rowIdExpr) {
+        Expression matchedLabel = chooseAction(matchedClauses, MergeMatchedClause::getCasePredicate,
+                "Only the last matched clause could without case predicate.", 0,
+                new NullLiteral(IntegerType.INSTANCE));
         Expression inserted = chooseAction(notMatchedClauses, MergeNotMatchedClause::getCasePredicate,
                 "Only the last not matched clause could without case predicate.",
                 matchedClauses.size(), new NullLiteral(IntegerType.INSTANCE));
@@ -156,10 +153,9 @@ public class ExternalRowLevelMergePlanBuilder {
         return label;
     }
 
-    private List<Expression> buildPositionProjection(Expression rowIdExpr, List<Column> columns,
-            byte operation) {
+    private List<Expression> buildDeleteProjection(Expression rowIdExpr, List<Column> columns) {
         List<Expression> projection = new ArrayList<>();
-        projection.add(new TinyIntLiteral(operation));
+        projection.add(new TinyIntLiteral(MergeOperation.DELETE_OPERATION_NUMBER));
         projection.add(rowIdExpr);
         for (Column column : columns) {
             if (!column.isVisible() && !column.isReservedPassthrough()) {
@@ -167,8 +163,7 @@ public class ExternalRowLevelMergePlanBuilder {
             }
             // A delete-only position sink consumes the locator. Keep its output layout without
             // pulling payload columns through the scan and join. ON and WHEN bind their own inputs.
-            boolean omitPayload = (!writesDataFiles && !column.isReservedPassthrough())
-                    || operation == MergeOperation.MATCH_ONLY_OPERATION_NUMBER;
+            boolean omitPayload = !writesDataFiles && !column.isReservedPassthrough();
             projection.add(omitPayload
                     ? new NullLiteral(DataType.fromCatalogType(column.getType())) : targetSlot(column.getName()));
         }
@@ -318,12 +313,6 @@ public class ExternalRowLevelMergePlanBuilder {
         // A self-merge has two relations with the same table id. Only the target locator
         // distinguishes matched rows from right-outer inserts.
         NamedExpression rowIdExpr = targetSlot(Column.ICEBERG_ROWID_COL);
-        boolean trackMatches = table.requiresMergeMatchTracking();
-        // Only a conditional final MATCHED clause can leave a competing ON match without an action.
-        boolean retainUnselectedMatches = trackMatches && !matchedClauses.isEmpty()
-                && matchedClauses.get(matchedClauses.size() - 1).getCasePredicate().isPresent();
-        boolean deleteOnce = trackMatches && matchedClauses.size() == 1 && matchedClauses.get(0).isDelete()
-                && !matchedClauses.get(0).getCasePredicate().isPresent();
         List<NamedExpression> hidden = new ArrayList<>();
         if (!Util.showHiddenColumns()) {
             hidden.add(rowIdExpr);
@@ -339,8 +328,7 @@ public class ExternalRowLevelMergePlanBuilder {
         List<List<Expression>> finalProjections = new ArrayList<>();
         for (MergeMatchedClause clause : matchedClauses) {
             if (clause.isDelete()) {
-                finalProjections.add(buildPositionProjection(rowIdExpr, columns, deleteOnce
-                        ? MergeOperation.DELETE_ONCE_OPERATION_NUMBER : MergeOperation.DELETE_OPERATION_NUMBER));
+                finalProjections.add(buildDeleteProjection(rowIdExpr, columns));
             } else {
                 finalProjections.add(buildUpdateProjection(clause, rowIdExpr, columns, ctx, table));
             }
@@ -351,12 +339,8 @@ public class ExternalRowLevelMergePlanBuilder {
         for (MergeNotMatchedClause clause : notMatchedClauses) {
             finalProjections.add(buildInsertProjection(clause, columns, ctx, table, rowIdType));
         }
-        if (retainUnselectedMatches) {
-            finalProjections.add(buildPositionProjection(rowIdExpr, columns,
-                    MergeOperation.MATCH_ONLY_OPERATION_NUMBER));
-        }
 
-        NamedExpression label = generateBranchLabel(rowIdExpr, retainUnselectedMatches);
+        NamedExpression label = generateBranchLabel(rowIdExpr);
         LogicalPlan plan = generateBasePlan();
         plan = injectRowIdColumn(plan, table);
         List<NamedExpression> outputProjections = new ArrayList<>();

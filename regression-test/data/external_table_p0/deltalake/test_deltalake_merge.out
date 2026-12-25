@@ -30,12 +30,17 @@
 -- !dv_unchanged --
 3
 
--- !dv_delete_once --
+-- !dv_single_active --
+1
+
+-- !dv_delete_and_insert --
 2
 
--- !dv_dedup_cdf --
-1	10	a	delete	4
-8	80	\N	insert	4
+-- !dv_post_cdf --
+1	11	a	update_postimage	4
+1	10	a	update_preimage	4
+1	11	a	delete	5
+8	80	\N	insert	5
 
 -- !dv_self --
 1
@@ -77,12 +82,17 @@
 -- !cow_unchanged --
 4
 
--- !cow_delete_once --
+-- !cow_single_active --
+1
+
+-- !cow_delete_and_insert --
 2
 
--- !cow_dedup_cdf --
-1	10	a	delete	5
-8	80	\N	insert	5
+-- !cow_post_cdf --
+1	11	a	update_postimage	5
+1	10	a	update_preimage	5
+1	11	a	delete	6
+8	80	\N	insert	6
 
 -- !cow_self --
 1

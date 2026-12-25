@@ -1279,23 +1279,10 @@ TEST_F(VDeltaLakeMergeWriterTest, SplitUpdateHalvesCanBeOwnedByDifferentWorkers)
     EXPECT_EQ(1, all[1].affected_rows);
 }
 
-TEST_F(VDeltaLakeMergeWriterTest, CountMatchesWithoutWritingUnselectedRows) {
-    prepare(false, true, true);
-    VDeltaLakeDeleteWriter writer(sink, exprs);
-    ASSERT_TRUE(writer.open(&state, &profile).ok());
-    auto batch = changes({{kMatchOnlyOperation, 1, 1, "old"}, {kMatchOnlyOperation, 8, 8, "old"}});
-    ASSERT_TRUE(writer.write_prepared_block(batch).ok());
-    ASSERT_TRUE(writer.close(Status::OK()).ok());
-    EXPECT_EQ(0, profile.get_counter("DeletedRows")->value());
-    EXPECT_EQ(0, profile.get_counter("UpdatedRows")->value());
-    EXPECT_EQ(0, profile.get_counter("InsertedRows")->value());
-    expect_no_output();
-}
-
-TEST_F(VDeltaLakeMergeWriterTest, RejectsUnselectedAndSelectedMatchesInEitherOrder) {
+TEST_F(VDeltaLakeMergeWriterTest, RejectsDuplicateMatchesInEitherOrder) {
     prepare(true, true, true);
-    for (int8_t first : {kMatchOnlyOperation, kDeleteOperation, kUpdateOperation}) {
-        for (int8_t second : {kMatchOnlyOperation, kDeleteOperation, kUpdateOperation}) {
+    for (int8_t first : {kDeleteOperation, kUpdateOperation}) {
+        for (int8_t second : {kDeleteOperation, kUpdateOperation}) {
             RuntimeProfile local("matches");
             VDeltaLakeDeleteWriter writer(sink, exprs);
             ASSERT_TRUE(writer.open(&state, &local).ok());
@@ -1308,23 +1295,6 @@ TEST_F(VDeltaLakeMergeWriterTest, RejectsUnselectedAndSelectedMatchesInEitherOrd
             expect_no_output();
         }
     }
-}
-
-TEST_F(VDeltaLakeMergeWriterTest, UnconditionalDeleteCountsOneRowAcrossBatches) {
-    prepare(true, false, false);
-    VDeltaLakeDeleteWriter writer(sink, exprs);
-    ASSERT_TRUE(writer.open(&state, &profile).ok());
-    for (int i = 0; i < 3; ++i) {
-        auto batch = changes({{kDeleteOnceOperation, 7, 7, "old"}});
-        ASSERT_TRUE(writer.write_prepared_block(batch).ok());
-    }
-    ASSERT_TRUE(writer.close(Status::OK()).ok());
-    auto all = reports();
-    ASSERT_EQ(1, all.size());
-    verify(all[0], {0, 7});
-    EXPECT_EQ(1, all[0].affected_rows);
-    EXPECT_EQ(0, all[0].updated_rows);
-    EXPECT_EQ(1, profile.get_counter("DeletedRows")->value());
 }
 
 TEST_F(VDeltaLakeMergeWriterTest, RejectsDuplicatePositionsAcrossBatchesAndCleansRolledFiles) {
