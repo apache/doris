@@ -60,6 +60,8 @@ final class PaimonWriteBinding {
      */
     static final String DORIS_WRITE_CHAR_PADDING = "doris.write.char-padding";
 
+    private static final int MAX_GENERATED_LEVEL_CODECS = 4096;
+
     private final String tableName;
     private final String databaseName;
     private final String simpleTableName;
@@ -324,29 +326,36 @@ final class PaimonWriteBinding {
         CoreOptions core = CoreOptions.fromMap(options);
         String format = core.formatType();
         // Append writers have no merge-tree levels or separate changelog files.
-        if (backendTable.primaryKeys().isEmpty()) {
-            options.computeIfPresent("file.compression", (key, codec) -> javaCodec(options, format, codec));
+        boolean append = backendTable.primaryKeys().isEmpty();
+        Map<Integer, String> codecs = append ? Collections.emptyMap() : core.fileCompressionPerLevel();
+        boolean separateCodecs = !append && (!codecs.isEmpty() || options.containsKey("changelog-file.compression"));
+        String generic = options.get("file.compression");
+        if (!separateCodecs && generic == null) {
             return options;
         }
-        Map<Integer, String> codecs = core.fileCompressionPerLevel();
-        if (codecs.isEmpty() && !options.containsKey("file.compression")
-                && !options.containsKey("changelog-file.compression")) {
+        String normalized = javaCodec(options, format, generic);
+        if (!Objects.equals(generic, normalized)) {
+            // The global codec also names every file. Hadoop maps gzip to .gz, but
+            // replacing GZ or uncompressed would change the literal suffix.
+            if (!core.fileSuffixIncludeCompression() || "gz".equals(generic)) {
+                options.put("file.compression", normalized);
+            } else if (!separateCodecs) {
+                // A format override covers implicit levels too, but would shadow level or log codecs.
+                options.put("none".equals(normalized) ? "orc.compress" : "parquet.compression", normalized);
+            }
+        }
+        if (append) {
             return options;
         }
         Map<Integer, String> formats = core.fileFormatPerLevel();
         CoreOptions.ChangelogProducer producer = core.changelogProducer();
         String logOverride = core.changelogFileFormat();
-
-        // The generic spelling also determines every file name. A codec needed by one
-        // ORC level must not strip the compression suffix from another level's Parquet files.
-        if (!core.fileSuffixIncludeCompression()) {
-            options.computeIfPresent("file.compression", (key, codec) -> javaCodec(options, format, codec));
-        }
         Set<Integer> levels = new HashSet<>(formats.keySet());
         levels.addAll(codecs.keySet());
         levels.add(0);
         int maxLevel = core.writeOnly() ? 0 : core.numLevels() - 1;
         levels.add(maxLevel);
+        addImplicitCodecLevels(levels, maxLevel, options, core);
         Map<String, String> translated = new HashMap<>();
         codecs.forEach((level, codec) -> translated.put(level.toString(), codec));
         boolean changed = false;
@@ -381,6 +390,30 @@ final class PaimonWriteBinding {
         // Use the SDK to serialize both dotted and map-style level settings without stale aliases.
         return changed ? Options.fromMap(options).set(CoreOptions.FILE_COMPRESSION_PER_LEVEL, translated).toMap()
                 : options;
+    }
+
+    private static void addImplicitCodecLevels(Set<Integer> levels, int maxLevel, Map<String, String> options,
+            CoreOptions core) {
+        // Compaction can target any intermediate level. Only expand the sparse map
+        // when an inherited codec actually needs a distinct Java spelling there.
+        String inherited = options.get("file.compression");
+        String intermediate = javaCodec(options, core.formatType(), inherited);
+        String logOverride = core.changelogFileFormat();
+        if (core.changelogProducer() == CoreOptions.ChangelogProducer.LOOKUP && logOverride != null
+                && !options.containsKey("changelog-file.compression")) {
+            intermediate = javaCodec(options, logOverride, intermediate);
+        }
+        if (!Objects.equals(inherited, intermediate)) {
+            // num-levels can be Integer.MAX_VALUE. Bound generated metadata on the FE.
+            int configured = levels.size();
+            for (int level = 1; level < maxLevel; level++) {
+                levels.add(level);
+                if (levels.size() - configured > MAX_GENERATED_LEVEL_CODECS) {
+                    throw new DorisConnectorException("Too many inherited Paimon compression aliases. "
+                            + "Use file.compression=" + intermediate + " for Java compaction");
+                }
+            }
+        }
     }
 
     private static String javaCodec(Map<String, String> options, String format, String codec) {

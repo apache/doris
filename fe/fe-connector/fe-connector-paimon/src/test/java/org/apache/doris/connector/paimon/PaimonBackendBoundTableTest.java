@@ -28,6 +28,7 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.catalog.TableQueryAuthResult;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -49,6 +50,8 @@ import org.apache.paimon.table.TableSnapshot;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.system.ReadOptimizedTable;
 import org.apache.paimon.table.system.SystemTableLoader;
@@ -178,27 +181,105 @@ public class PaimonBackendBoundTableTest {
     }
 
     @Test
-    public void javaWriterPreservesCompressionSuffixWithExplicitOrcCodec(@TempDir Path warehouse) throws Exception {
-        for (String format : List.of("orc", "parquet")) {
-            Map<String, String> options = new HashMap<>(Map.of("bucket", "-1", "file.format", format,
-                    "file.compression", "uncompressed", "file.suffix.include.compression", "true"));
-            if (format.equals("orc")) {
-                options.put("orc.compress", "zlib");
-            }
-            FileStoreTable table = newTable(warehouse.resolve(format), CatalogEnvironment.empty(), options, C1);
+    public void javaWriterPreservesCompressionSuffix(@TempDir Path warehouse) throws Exception {
+        for (Map<String, String> setting : List.of(
+                Map.of("file.format", "orc", "file.compression", "uncompressed", "orc.compress", "zlib"),
+                Map.of("file.format", "orc", "file.compression", "uncompressed"),
+                Map.of("file.format", "parquet", "file.compression", "uncompressed"),
+                Map.of("file.format", "parquet", "file.compression", "GZ"))) {
+            String format = setting.get("file.format");
+            String codec = setting.get("file.compression");
+            Path directory = Files.createTempDirectory(warehouse, format);
+            Map<String, String> options = new HashMap<>(setting);
+            options.put("bucket", "-1");
+            options.put("file.suffix.include.compression", "true");
+            FileStoreTable table = newTable(directory, CatalogEnvironment.empty(), options, C1);
             PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
                     writeHandle(false, Map.of(), Collections.emptySet()), false);
             TableSchema schema = JsonSerdeUtil.fromJson(
                     binding.getTableDescriptor(Map.of(), false).getSchemaJson(), TableSchema.class);
-            Assertions.assertEquals("uncompressed", schema.options().get("file.compression"));
+            Assertions.assertTrue(schema.options().entrySet().containsAll(setting.entrySet()));
             FileStoreTable writerTable = FileStoreTableFactory.create(table.fileIO(), table.location(), schema);
             try (BatchTableWrite write = writerTable.newBatchWriteBuilder().newWrite()) {
                 write.write(GenericRow.of(1));
                 Assertions.assertFalse(write.prepareCommit().isEmpty());
-                // File naming uses the generic option even when orc.compress selects the codec.
-                try (Stream<Path> files = Files.walk(warehouse.resolve(format))) {
-                    Assertions.assertTrue(files.anyMatch(path -> path.toString().endsWith(".uncompressed." + format)));
+                // File naming uses the generic spelling even with a format-specific codec.
+                try (Stream<Path> files = Files.walk(directory)) {
+                    String suffix = "." + codec + "." + format;
+                    Assertions.assertTrue(files.anyMatch(path -> path.toString().endsWith(suffix)), suffix);
                 }
+            }
+        }
+    }
+
+    @Test
+    public void javaWriterBoundsGeneratedLevelCodecs(@TempDir Path warehouse) {
+        for (Map<String, String> override : List.of(Map.of("file.compression.per.level.2", "zstd"),
+                Map.of("num-levels", "2147483647"), Map.of("parquet.compression", "snappy"),
+                Map.of("num-levels", "2147483647", "file.compression.per.level.2", "zstd"))) {
+            Map<String, String> options = new HashMap<>(Map.of("bucket", "1", "write-only", "false",
+                    "num-levels", "3", "file.format", "parquet", "file.compression", "GZ",
+                    "file.suffix.include.compression", "true"));
+            options.putAll(override);
+            FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                    new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
+                            List.of(new DataField(0, "id", DataTypes.INT().notNull())),
+                            0, List.of(), List.of("id"), options, null));
+            PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
+                    writeHandle(false, Map.of(), Collections.emptySet()), false);
+            if (override.containsKey("num-levels") && override.containsKey("file.compression.per.level.2")) {
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> binding.getTableDescriptor(Map.of(), false));
+                Assertions.assertTrue(error.getMessage().contains("compression aliases"));
+                continue;
+            }
+            TableSchema schema = JsonSerdeUtil.fromJson(
+                    binding.getTableDescriptor(Map.of(), false).getSchemaJson(), TableSchema.class);
+            Assertions.assertEquals("GZ", schema.options().get("file.compression"));
+            Map<Integer, String> levels = CoreOptions.fromMap(schema.options()).fileCompressionPerLevel();
+            if (override.containsKey("file.compression.per.level.2")) {
+                Assertions.assertEquals(Map.of(0, "gzip", 1, "gzip", 2, "zstd"), levels);
+                Assertions.assertFalse(schema.options().containsKey("parquet.compression"));
+            } else {
+                Assertions.assertTrue(levels.isEmpty());
+                Assertions.assertEquals(override.getOrDefault("parquet.compression", "gzip"),
+                        schema.options().get("parquet.compression"));
+            }
+        }
+    }
+
+    @Test
+    public void javaWriterCompactsToImplicitIntermediateLevel(@TempDir Path warehouse) throws Exception {
+        Map<String, String> options = Map.of("bucket", "1", "write-only", "false", "num-levels", "3",
+                "file.format", "parquet", "file.compression", "gz", "file.suffix.include.compression", "true");
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, location).createTable(new Schema(
+                List.of(new DataField(0, "id", DataTypes.INT().notNull())), List.of(), List.of("id"), options, ""));
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
+                writeHandle(false, Map.of(), Collections.emptySet()), false);
+        TableSchema schema = JsonSerdeUtil.fromJson(
+                binding.getTableDescriptor(Map.of(), false).getSchemaJson(), TableSchema.class);
+        FileStoreTable writerTable = FileStoreTableFactory.create(io, location, schema);
+        // A large L2 run keeps compaction of the four overlapping L0 runs at L1.
+        for (int batch = 0; batch <= 4; batch++) {
+            BatchWriteBuilder builder = writerTable.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                int rows = batch == 0 ? 20_000 : 2;
+                for (int id = 0; id < rows; id++) {
+                    write.write(GenericRow.of(id));
+                }
+                if (batch == 0) {
+                    write.compact(BinaryRow.EMPTY_ROW, 0, true);
+                }
+                List<CommitMessage> messages = write.prepareCommit();
+                if (batch == 4) {
+                    Assertions.assertTrue(messages.stream().map(message -> (CommitMessageImpl) message)
+                            .flatMap(message -> message.compactIncrement().compactAfter().stream())
+                            .anyMatch(file -> file.level() == 1 && file.fileName().endsWith(".gz.parquet")));
+                }
+                commit.commit(messages);
             }
         }
     }
