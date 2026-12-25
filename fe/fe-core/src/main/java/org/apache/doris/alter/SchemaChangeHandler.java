@@ -206,9 +206,12 @@ public class SchemaChangeHandler extends AlterHandler {
         }
 
         Set<String> newColNameSet = Sets.newHashSet(column.getName());
+        LinkedList<Column> baseSchema = indexSchemaMap.get(baseIndexId);
+        int baseSchemaSizeBefore = baseSchema.size();
 
         boolean lightSchemaChange = addColumnInternal(olapTable, column, columnPos, targetIndexId, baseIndexId,
                 indexSchemaMap, newColNameSet, false, colUniqueIdSupplierMap);
+        boolean baseColumnAdded = baseSchema.size() > baseSchemaSizeBefore;
 
         // add column to changelog schema
         long changelogIndexId = olapTable.getBaseIndexMeta().getChangelogIndexId();
@@ -217,15 +220,19 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException("table with changelog only support light schema change," + "add column: "
                         + column);
             }
-            Preconditions.checkState(indexSchemaMap.containsKey(changelogIndexId));
+            // Only update changelog schema when the base table actually added the column;
+            // duplicate rollup clauses (including case-insensitive column names) reuse the base column.
+            if (baseColumnAdded) {
+                Preconditions.checkState(indexSchemaMap.containsKey(changelogIndexId));
 
-            LinkedList<Column> changelogSchema = indexSchemaMap.get(changelogIndexId);
-            boolean needHistoricalValue = olapTable.getChangelogConfig().getNeedHistoricalValue();
-            if (needHistoricalValue && !column.isKey()) {
-                newColNameSet.add(Column.generateBeforeColName(column.getName()));
+                LinkedList<Column> changelogSchema = indexSchemaMap.get(changelogIndexId);
+                boolean needHistoricalValue = olapTable.getChangelogConfig().getNeedHistoricalValue();
+                if (needHistoricalValue && !column.isKey()) {
+                    newColNameSet.add(Column.generateBeforeColName(column.getName()));
+                }
+                addColumnToChangelog(changelogSchema, column, columnPos, newColNameSet, needHistoricalValue,
+                        colUniqueIdSupplierMap.get(changelogIndexId));
             }
-            addColumnToChangelog(changelogSchema, column, columnPos, newColNameSet, needHistoricalValue,
-                    colUniqueIdSupplierMap.get(changelogIndexId));
         }
 
         return lightSchemaChange;
@@ -293,10 +300,13 @@ public class SchemaChangeHandler extends AlterHandler {
             targetIndexId = olapTable.getIndexIdByName(targetIndexName);
         }
 
+        LinkedList<Column> baseSchema = indexSchemaMap.get(baseIndexId);
         boolean lightSchemaChange = true;
         for (Column column : columns) {
+            int baseSchemaSizeBefore = baseSchema.size();
             boolean result = addColumnInternal(olapTable, column, null, targetIndexId, baseIndexId, indexSchemaMap,
                     newColNameSet, ignoreSameColumn, colUniqueIdSupplierMap);
+            boolean baseColumnAdded = baseSchema.size() > baseSchemaSizeBefore;
             if (!result) {
                 lightSchemaChange = false;
             }
@@ -307,11 +317,13 @@ public class SchemaChangeHandler extends AlterHandler {
                     throw new DdlException("table with changelog only support light schema change," + "add column: "
                             + column);
                 }
-                Preconditions.checkState(indexSchemaMap.containsKey(changelogIndexId));
+                if (baseColumnAdded) {
+                    Preconditions.checkState(indexSchemaMap.containsKey(changelogIndexId));
 
-                LinkedList<Column> changelogSchema = indexSchemaMap.get(changelogIndexId);
-                addColumnToChangelog(changelogSchema, column, null, newColNameSet, needHistoricalValue,
-                        colUniqueIdSupplierMap.get(changelogIndexId));
+                    LinkedList<Column> changelogSchema = indexSchemaMap.get(changelogIndexId);
+                    addColumnToChangelog(changelogSchema, column, null, newColNameSet, needHistoricalValue,
+                            colUniqueIdSupplierMap.get(changelogIndexId));
+                }
             }
         }
         return lightSchemaChange;
@@ -707,18 +719,19 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
 
-        Iterator<Index> it = indexes.iterator();
-        while (it.hasNext()) {
-            Index index = it.next();
-            for (String indexCol : index.getColumns()) {
-                if (dropColName.equalsIgnoreCase(indexCol)) {
-                    it.remove();
-                    break;
+        if (targetIndexName == null) {
+            // Only remove table-level secondary indexes referencing dropColName when dropping from base table.
+            Iterator<Index> it = indexes.iterator();
+            while (it.hasNext()) {
+                Index index = it.next();
+                for (String indexCol : index.getColumns()) {
+                    if (dropColName.equalsIgnoreCase(indexCol)) {
+                        it.remove();
+                        break;
+                    }
                 }
             }
-        }
 
-        if (targetIndexName == null) {
             // if not specify rollup index, column should be dropped from both base and rollup indexes.
             List<Long> indexIds = new ArrayList<Long>();
             indexIds.add(baseIndexId);
@@ -801,17 +814,20 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
 
-        // drop column to changelog schema
+        // Drop column from changelog schema only when dropping from base table;
+        // dropping a column from a specific rollup leaves the base table column intact.
         long changelogIndexId = olapTable.getBaseIndexMeta().getChangelogIndexId();
         if (changelogIndexId > 0) {
             if (!lightSchemaChange) {
                 throw new DdlException("table with changelog only support light schema change,"
                         + "drop column: " + dropColName);
             }
-            Preconditions.checkState(indexSchemaMap.containsKey(changelogIndexId));
+            if (targetIndexName == null) {
+                Preconditions.checkState(indexSchemaMap.containsKey(changelogIndexId));
 
-            LinkedList<Column> changelogSchema = indexSchemaMap.get(changelogIndexId);
-            dropColumnFromChangelog(changelogSchema, dropColumnOp);
+                LinkedList<Column> changelogSchema = indexSchemaMap.get(changelogIndexId);
+                dropColumnFromChangelog(changelogSchema, dropColumnOp);
+            }
         }
         return lightSchemaChange;
     }
@@ -1640,9 +1656,19 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     private void checkIndexExists(OlapTable olapTable, String targetIndexName) throws DdlException {
-        if (targetIndexName != null && !olapTable.hasMaterializedIndex(targetIndexName)) {
+        if (targetIndexName == null) {
+            return;
+        }
+        Long targetIndexId = olapTable.getIndexIdByName(targetIndexName);
+        if (targetIndexId == null) {
             throw new DdlException(
                     "Index[" + targetIndexName + "] does not exist in table[" + olapTable.getName() + "]");
+        }
+        MaterializedIndexMeta targetIndexMeta = olapTable.getIndexMetaByIndexId(targetIndexId);
+        if (targetIndexMeta != null && targetIndexMeta.isChangelogIndex()) {
+            throw new DdlException(
+                    "Cannot alter internal changelog index[" + targetIndexName
+                            + "] directly in table[" + olapTable.getName() + "]");
         }
     }
 
@@ -3872,8 +3898,9 @@ public class SchemaChangeHandler extends AlterHandler {
             indexIds.add(changelogIndexId);
         }
         for (int i = 0; i < indexIds.size(); i++) {
-            List<Column> indexSchema = indexSchemaMap.get(indexIds.get(i));
-            MaterializedIndexMeta currentIndexMeta = olapTable.getIndexMetaByIndexId(indexIds.get(i));
+            long indexId = indexIds.get(i);
+            List<Column> indexSchema = indexSchemaMap.get(indexId);
+            MaterializedIndexMeta currentIndexMeta = olapTable.getIndexMetaByIndexId(indexId);
             currentIndexMeta.setSchema(indexSchema);
 
             int currentSchemaVersion = currentIndexMeta.getSchemaVersion();
@@ -3888,11 +3915,16 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
             }
             currentIndexMeta.setMaxColUniqueId(maxColUniqueId);
-            currentIndexMeta.setIndexes(indexes);
+            currentIndexMeta.setIndexes(getIndexesForIndexMeta(indexId, baseIndexId, indexes));
         }
         olapTable.setIndexes(indexes);
         olapTable.rebuildFullSchema();
         olapTable.rebuildDistributionInfo();
+    }
+
+    static List<Index> getIndexesForIndexMeta(long indexId, long baseIndexId, List<Index> indexes) {
+        // Secondary indexes are built only for base tablets, not rollup or changelog tablets.
+        return indexId == baseIndexId ? indexes : Lists.newArrayList();
     }
 
     public void replayModifyTableAddOrDropInvertedIndices(TableAddOrDropInvertedIndicesInfo info)
