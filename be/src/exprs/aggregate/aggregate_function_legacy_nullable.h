@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "core/column/column_nullable.h"
 #include "exprs/aggregate/aggregate_function.h"
@@ -190,14 +191,30 @@ private:
     std::shared_ptr<Function> _function;
 };
 
-// COMBINE and UNION write into a mutable result column. The nullable codec
-// fills the SQL null map itself. Native encodings only accept the nested
-// column and always emit a state for a group with input.
+// The nullable codec fills its own SQL null map. Native serializers only write the
+// nested column, even when every input pair was skipped (e.g. REGR_AVGX(NULL, 1)).
 inline IColumn& get_agg_state_result_column(const IAggregateFunction& function, IColumn& result,
-                                            size_t rows) {
+                                            ConstAggregateDataPtr place) {
     if (auto* nullable = check_and_get_column<ColumnNullable>(result);
         nullable && !function.has_legacy_nullable_state_format()) {
-        nullable->push_false_to_nullmap(rows);
+        nullable->get_null_map_data().push_back(function.is_empty_state(place));
+        return nullable->get_nested_column();
+    }
+    return result;
+}
+
+inline IColumn& get_agg_state_result_column(const IAggregateFunction& function, IColumn& result,
+                                            const std::vector<AggregateDataPtr>& places,
+                                            size_t offset, size_t rows) {
+    // One batch can contain both empty groups and groups with valid zero-valued samples.
+    if (auto* nullable = check_and_get_column<ColumnNullable>(result);
+        nullable && !function.has_legacy_nullable_state_format()) {
+        auto& nulls = nullable->get_null_map_data();
+        const size_t start = nulls.size();
+        nulls.resize(start + rows);
+        for (size_t i = 0; i < rows; ++i) {
+            nulls[start + i] = function.is_empty_state(places[i] + offset);
+        }
         return nullable->get_nested_column();
     }
     return result;

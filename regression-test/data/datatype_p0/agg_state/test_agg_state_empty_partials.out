@@ -5,9 +5,29 @@
 -- !empty_1 --
 \N	\N	\N	\N	\N	\N	\N	\N	\N
 
+-- !empty_statistics_1 --
+true	true	true	true	false
+
+-- !grouped_statistics_1 --
+0	true	true	\N	true	true	true	true	0
+1	false	false	0	false	false	false	false	1
+
+-- !single_point_1 --
+3	0	2	2
+
 -- !group_2 --
 1	\N	\N	\N	\N	\N	\N	\N	0
 
 -- !empty_2 --
 \N	\N	\N	\N	\N	\N	\N	\N	\N
+
+-- !empty_statistics_2 --
+true	true	true	true	false
+
+-- !grouped_statistics_2 --
+0	true	true	\N	true	true	true	true	0
+1	false	false	0	false	false	false	false	1
+
+-- !single_point_2 --
+3	0	2	2
 

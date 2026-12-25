@@ -100,8 +100,8 @@ public:
     }
 
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
-        _function->serialize_without_key_to_column(place,
-                                                   get_agg_state_result_column(*_function, to, 1));
+        _function->serialize_without_key_to_column(
+                place, get_agg_state_result_column(*_function, to, place));
     }
 
     void destroy(AggregateDataPtr __restrict place) const noexcept override {

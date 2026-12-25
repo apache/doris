@@ -495,6 +495,10 @@ public:
         return make_nullable(std::make_shared<DataTypeFloat64>());
     }
 
+    bool is_empty_state(ConstAggregateDataPtr place) const override {
+        return this->data(place).n() == 0;
+    }
+
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
         auto& nullable_column = assert_cast<ColumnNullable&, TypeCheckOnRelease::DISABLE>(to);
         auto& nested_column = assert_cast<ResultDataType&, TypeCheckOnRelease::DISABLE>(

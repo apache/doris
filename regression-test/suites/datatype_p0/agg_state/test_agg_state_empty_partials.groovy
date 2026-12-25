@@ -41,5 +41,35 @@ suite("test_agg_state_empty_partials") {
                    group_concat_finalize(group_concat_combine(cast(number as string)))
             from numbers("number"="3") where number * number = 5
         """)
+        // These aggregates skip NULL inputs themselves. Inspect the state before FINALIZE.
+        "order_qt_empty_statistics_${phase}"("""
+            select ${hint} regr_avgx_combine(number, number) is null,
+                   regr_avgx_union(regr_avgx_state(number, number)) is null,
+                   skew_union(skew_state(number)) is null, kurt_union(kurt_state(number)) is null,
+                   regr_count_union(regr_count_state(number, number)) is null
+            from numbers("number"="3") where number * number = 5
+        """)
+        // The first group has no valid sample. The second has one valid zero.
+        "order_qt_grouped_statistics_${phase}"("""
+            select ${hint} k, regr_avgx_combine(number, v) is null,
+                   regr_avgx_union(regr_avgx_state(number, v)) is null,
+                   regr_avgx_finalize(regr_avgx_combine(number, v)),
+                   skew_combine(v) is null, skew_union(skew_state(v)) is null,
+                   kurt_combine(v) is null, kurt_union(kurt_state(v)) is null,
+                   regr_count_finalize(regr_count_combine(number, v))
+            from (
+                select number, number div 2 k, if(number < 3, null, number - 3) v
+                from numbers("number"="4")
+            ) t group by k
+        """)
+        // A single point has no slope, but merging the three points must recover y = 2x.
+        "order_qt_single_point_${phase}"("""
+            select ${hint} count(s), count(regr_slope_finalize(s)), regr_slope_merge(s),
+                   regr_slope_finalize(regr_slope_union(s))
+            from (
+                select regr_slope_combine(number * 2, number) s
+                from numbers("number"="3") group by number
+            ) t
+        """)
     }
 }

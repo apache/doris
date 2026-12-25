@@ -179,7 +179,7 @@ public:
 
     void insert_result_into(ConstAggregateDataPtr __restrict place,
                             IColumn& result) const override {
-        auto& to = get_agg_state_result_column(*_function, result, 1);
+        auto& to = get_agg_state_result_column(*_function, result, place);
         if (to.empty()) {
             _function->serialize_without_key_to_column(place, to);
             DORIS_CHECK_EQ(to.size(), 1);
@@ -194,7 +194,7 @@ public:
 
     void insert_result_into_vec(const std::vector<AggregateDataPtr>& places, const size_t offset,
                                 IColumn& result, const size_t num_rows) const override {
-        auto& to = get_agg_state_result_column(*_function, result, num_rows);
+        auto& to = get_agg_state_result_column(*_function, result, places, offset, num_rows);
         if (to.empty()) {
             auto mutable_to = to.assert_mutable();
             _function->serialize_to_column(places, offset, mutable_to, num_rows);

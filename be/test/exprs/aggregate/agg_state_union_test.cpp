@@ -273,6 +273,57 @@ TEST_F(AggregateStateUnionTest, NullableResultDistinguishesEmptyPayloadFromZero)
     EXPECT_TRUE(result->is_null_at(3));
 }
 
+TEST_F(AggregateStateUnionTest, RegrStateRequiresACompletePair) {
+    auto type = std::make_shared<DataTypeFloat64>();
+    DataTypes args {make_nullable(type), make_nullable(type)};
+    auto state = std::make_shared<DataTypeAggState>(
+            args, true, "regr_slope", BeExecVersionManager::get_newest_version(), type);
+    auto nested = state->get_nested_function();
+    auto result_type = make_nullable(state);
+    auto combine = AggregateStateCombine::create(nested, args, result_type);
+    auto y = ColumnHelper::create_nullable_column<DataTypeFloat64>({0, 0, 0}, {1, 0, 0});
+    auto x = ColumnHelper::create_nullable_column<DataTypeFloat64>({0, 0, 0}, {0, 0, 1});
+    const IColumn* columns[] = {y.get(), x.get()};
+    Arena arena;
+    const size_t offset = 2 * combine->align_of_data();
+    auto places = create_places(combine, arena, offset);
+    DEFER({
+        for (auto* place : places) {
+            combine->destroy(place + offset);
+        }
+    });
+    combine->add_batch(GROUPS, places.data(), offset, columns, arena, false);
+    auto result = result_type->create_column();
+    // A single (0, 0) cannot yield a slope yet, but must survive the next merge.
+    combine->insert_result_into(places[1] + offset, *result);
+    combine->insert_result_into_vec({places.begin(), places.end()}, offset, *result, GROUPS);
+    ASSERT_EQ(result->size(), 4);
+    EXPECT_FALSE(result->is_null_at(0));
+    EXPECT_TRUE(result->is_null_at(1));
+    EXPECT_FALSE(result->is_null_at(2));
+    EXPECT_TRUE(result->is_null_at(3));
+    EXPECT_EQ(result->get_data_at(0), result->get_data_at(2));
+
+    auto states = state->create_column();
+    nested->streaming_agg_serialize_to_column(columns, states, GROUPS, arena);
+    const IColumn* state_columns[] = {states.get()};
+    auto fn = AggregateStateUnion::create(nested, {state}, result_type);
+    auto* place = arena.aligned_alloc(fn->size_of_data(), fn->align_of_data());
+    fn->create(place);
+    DEFER(fn->destroy(place));
+    auto united = result_type->create_column();
+    fn->insert_result_into(place, *united);
+    fn->add(place, state_columns, 0, arena);
+    fn->insert_result_into(place, *united);
+    fn->add(place, state_columns, 1, arena);
+    fn->insert_result_into(place, *united);
+    ASSERT_EQ(united->size(), 3);
+    EXPECT_TRUE(united->is_null_at(0));
+    EXPECT_TRUE(united->is_null_at(1));
+    EXPECT_FALSE(united->is_null_at(2));
+    EXPECT_EQ(united->get_data_at(2), result->get_data_at(2));
+}
+
 TEST_F(AggregateStateUnionTest, DecimalSum) {
     auto type = std::make_shared<DataTypeDecimal128>(27, 9);
     auto input = type->create_column();
