@@ -876,7 +876,10 @@ Status Segment::get_default_value_field(const TabletColumn& tablet_column, Field
     }
 
     const auto& default_value = tablet_column.default_value();
-    if (default_value == "NULL") {
+    // A present default on an ordinary string column is literal data. Generated VARIANT paths
+    // and non-string types retain the storage-level NULL sentinel.
+    if (default_value == "NULL" &&
+        (tablet_column.is_extracted_column() || !is_string_type(tablet_column.type()))) {
         *field = Field::create_field<TYPE_NULL>(Null {});
         return Status::OK();
     }
