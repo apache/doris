@@ -575,8 +575,14 @@ Status BetaRowsetWriter::_load_noncompacted_segment(segment_v2::SegmentSharedPtr
 Status BetaRowsetWriter::_find_longest_consecutive_small_segment(
         SegCompactionCandidatesSharedPtr& segments) {
     segments = std::make_shared<SegCompactionCandidates>();
-    // skip last (maybe active) segment
-    int32_t last_segment = _num_segment - 1;
+    // Snapshot the range before waiting. A concurrent flush can publish another segment
+    // after the wait returns. Its bitmap is not part of this batch.
+    const int32_t last_segment = _num_segment - 1; // Skip the possibly active last segment.
+    // A lower-sequence row may still be marked deleted in its original segment. Merging
+    // or renaming that segment first would miss the mark when converting row IDs.
+    if (_calc_delete_bitmap_token != nullptr) {
+        RETURN_IF_ERROR(_calc_delete_bitmap_token->wait());
+    }
     size_t task_bytes = 0;
     uint32_t task_rows = 0;
     int32_t segid;
@@ -1380,16 +1386,18 @@ Status BaseBetaRowsetWriter::add_segment(uint32_t segment_id, const SegmentStati
                << " row_num:" << segstat.row_num << " data_size:" << segstat.data_size
                << " index_size:" << segstat.index_size;
 
+    // Submit before publishing the contiguous segment count. Otherwise a concurrent flush
+    // can start segment compaction and wait on a token that does not yet include this segment.
+    if (_context.mow_context != nullptr) {
+        RETURN_IF_ERROR(_generate_delete_bitmap(segment_id));
+    }
+
     {
         std::lock_guard<std::mutex> lock(_segment_set_mutex);
         _segment_set.add(segid_offset);
         while (_segment_set.contains(_num_segment)) {
             _num_segment++;
         }
-    }
-
-    if (_context.mow_context != nullptr) {
-        RETURN_IF_ERROR(_generate_delete_bitmap(segment_id));
     }
     return Status::OK();
 }

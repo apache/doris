@@ -19,6 +19,7 @@
 #include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -26,10 +27,12 @@
 #include <vector>
 
 #include "common/config.h"
+#include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker.h"
 #include "storage/data_dir.h"
+#include "storage/delete/calc_delete_bitmap_executor.h"
 #include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset_reader.h"
 #include "storage/rowset/beta_rowset_writer.h"
@@ -44,6 +47,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
 #include "testutil/test_config.h"
+#include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -263,7 +267,10 @@ protected:
                 std::vector<bool> row_is_same;
                 BlockWithSameBit block_with_same_bit {.block = output_block.get(),
                                                       .same_bit = row_is_same};
-                s = rowset_reader->next_batch(&block_with_same_bit);
+                // Only the merge iterator produces same-key bits.
+                s = rowset_reader->is_merge_iterator()
+                            ? rowset_reader->next_batch(&block_with_same_bit)
+                            : rowset_reader->next_batch(output_block.get());
                 if (s != Status::OK()) {
                     eof = true;
                 }
@@ -921,6 +928,107 @@ TEST_F(SegCompactionMoWTest, SegCompactionNotTrigger) {
     EXPECT_TRUE(check_data_read_with_delete_bitmap(tablet_schema, delete_bitmap, rowset,
                                                    num_segments * rows_per_segment,
                                                    rows_mark_deleted));
+}
+
+TEST_F(SegCompactionMoWTest, WaitForSequenceDeleteBeforeSegmentCompaction) {
+    test::set_config(config::segcompaction_batch_size, 3);
+    auto schema = std::make_shared<TabletSchema>();
+    create_tablet_schema(schema);
+    auto append = [&](RowsetWriter* writer, int32_t key, int32_t sequence) {
+        auto block = schema->create_storage_block();
+        auto columns = std::move(block).mutate_columns();
+        const int32_t value = 0;
+        columns[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+        columns[1]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+        columns[2]->insert_data(reinterpret_cast<const char*>(&value), sizeof(value));
+        columns[3]->insert_data(reinterpret_cast<const char*>(&sequence), sizeof(sequence));
+        RETURN_IF_ERROR(add_block_with_columns(writer, &block, &columns));
+        return writer->flush();
+    };
+
+    RowsetWriterContext history;
+    create_rowset_writer_context(schema, &history);
+    history.enable_unique_key_merge_on_write = true;
+    history.enable_segcompaction = false;
+    history.version = {2, 2};
+    auto previous = RowsetFactory::create_rowset_writer(*s_engine, history, false);
+    ASSERT_TRUE(previous.has_value()) << previous.error();
+    ASSERT_EQ(Status::OK(), append(previous.value().get(), 1, 2));
+    RowsetSharedPtr old;
+    ASSERT_EQ(Status::OK(), previous.value()->build(old));
+    ASSERT_EQ(Status::OK(), std::static_pointer_cast<Tablet>(history.tablet)->add_rowset(old));
+
+    RowsetWriterContext ctx;
+    create_rowset_writer_context(schema, &ctx);
+    ctx.tablet = history.tablet;
+    ctx.enable_unique_key_merge_on_write = true;
+    auto ids = std::make_shared<RowsetIdUnorderedSet>();
+    ids->insert(old->rowset_id());
+    auto bitmap = std::make_shared<DeleteBitmap>(TABLET_ID);
+    ctx.mow_context =
+            std::make_shared<MowContext>(2, 1, ids, std::vector<RowsetSharedPtr> {old}, bitmap);
+    auto result = RowsetFactory::create_rowset_writer(*s_engine, ctx, false);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    auto* writer = static_cast<BetaRowsetWriter*>(result.value().get());
+
+    // Hold the lower-sequence row just before it is marked deleted. If the first wait
+    // is in build(), segments 0 and 1 have already merged without the mark.
+    CountDownLatch found(1);
+    CountDownLatch release(1);
+    auto* sp = SyncPoint::get_instance();
+    const bool was_enabled = sp->get_enable();
+    SyncPoint::CallbackGuard lookup_guard, wait_guard, submit_guard;
+    Defer cleanup {[&] {
+        release.count_down();
+        EXPECT_EQ(Status::OK(), writer->_calc_delete_bitmap_token->wait());
+        if (!was_enabled) {
+            sp->disable_processing();
+        }
+    }};
+    sp->set_call_back(
+            "BaseTablet::lookup_row_key:found",
+            [&](auto&& args) {
+                if (try_any_cast<Rowset*>(args[1]) == old.get()) {
+                    found.count_down();
+                    EXPECT_TRUE(release.wait_for(std::chrono::seconds(10)));
+                }
+            },
+            &lookup_guard);
+    sp->set_call_back(
+            "CalcDeleteBitmapToken::wait",
+            [&](auto&& args) {
+                if (try_any_cast<CalcDeleteBitmapToken*>(args[0]) ==
+                    writer->_calc_delete_bitmap_token.get()) {
+                    release.count_down();
+                }
+            },
+            &wait_guard);
+    int submitted = 0;
+    sp->set_call_back(
+            "CalcDeleteBitmapToken::submit_func:before_submit",
+            [&](auto&& args) {
+                if (try_any_cast<CalcDeleteBitmapToken*>(args[0]) ==
+                    writer->_calc_delete_bitmap_token.get()) {
+                    EXPECT_EQ(submitted, writer->_num_segment.load());
+                    ++submitted;
+                }
+            },
+            &submit_guard);
+    sp->enable_processing();
+
+    ASSERT_EQ(Status::OK(), append(writer, 2, 1));
+    ASSERT_EQ(Status::OK(), append(writer, 1, 1));
+    ASSERT_TRUE(found.wait_for(std::chrono::seconds(10)));
+    ASSERT_EQ(Status::OK(), append(writer, 3, 1));
+    ASSERT_EQ(Status::OK(), writer->_wait_flying_segcompaction());
+    RowsetSharedPtr rowset;
+    ASSERT_EQ(Status::OK(), writer->build(rowset));
+    ASSERT_EQ(3, submitted);
+    ASSERT_EQ(2, rowset->num_segments());
+    // Key 1 moved from segment 1 to the first row of the merged segment.
+    EXPECT_TRUE(bitmap->contains({ctx.rowset_id, 0, DeleteBitmap::TEMP_VERSION_COMMON}, 0));
+    EXPECT_TRUE(check_data_read_with_delete_bitmap(schema, bitmap, old, 1, 0, true));
+    EXPECT_TRUE(check_data_read_with_delete_bitmap(schema, bitmap, rowset, 3, 1, true));
 }
 
 // Control the race by completing T1's segment compaction, then publishing T2's live key,
