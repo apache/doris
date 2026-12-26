@@ -392,9 +392,17 @@ Status CluceneTextIndexReader::_open_index(const IndexQueryContextPtr& context,
 index_query::IndexSourcePtr CluceneTextIndexReader::_bind_source(
         const IndexQueryContextPtr& context, const std::wstring& field, OpenedIndex& index) {
     const auto& searcher = static_cast<CluceneOpenedIndex&>(index).searcher;
-    return clucene_index_source(
-            std::shared_ptr<lucene::index::IndexReader>(searcher, searcher->getReader()), field,
-            context->io_ctx);
+    auto reader = std::shared_ptr<lucene::index::IndexReader>(searcher, searcher->getReader());
+    // SEARCH keeps the logical binding for score lookups. Only the source reads postings
+    // under the root that was current when this segment was written.
+    if (!context->renamed_variant_fields.empty()) {
+        auto name = inverted_index::StringHelper::to_string(field);
+        return clucene_index_source(
+                std::move(reader),
+                inverted_index::StringHelper::to_wstring(context->physical_field(name)),
+                context->io_ctx);
+    }
+    return clucene_index_source(std::move(reader), field, context->io_ctx);
 }
 
 Status CluceneTextIndexReader::_term_document_frequency(const std::string& column_name,
@@ -431,6 +439,10 @@ Status CluceneTextIndexReader::_run_leaf(const IndexQueryContextPtr& context,
     auto result = std::make_shared<roaring::Roaring>();
     auto field = StringUtil::string_to_wstring(column_name);
     auto statistics_field = _statistics_field(field);
+    // MATCH includes its analyzer index id in the statistics key, even for a renamed leaf.
+    if (!context->renamed_variant_fields.empty()) {
+        field = StringUtil::string_to_wstring(context->physical_field(column_name));
+    }
     RETURN_IF_ERROR(run_clucene_leaf(context, std::move(field), statistics_field, leaf, candidates,
                                      scoring, static_cast<CluceneOpenedIndex&>(index).searcher,
                                      result));
@@ -493,7 +505,8 @@ Status StringTypeInvertedIndexReader::query(const IndexQueryContextPtr& context,
             return Status::OK();
         }
 
-        std::wstring column_name_ws = StringUtil::string_to_wstring(column_name);
+        std::wstring column_name_ws =
+                StringUtil::string_to_wstring(context->physical_field(column_name));
 
         // A range query reads no candidate rows, so a flag left by an earlier search is cleared.
         context->candidate_rows_consumed = false;

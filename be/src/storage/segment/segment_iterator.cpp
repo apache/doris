@@ -2258,6 +2258,22 @@ Status SegmentIterator::_init_index_iterators() {
                 }
                 inverted_indexs_holder = variant_reader->find_subcolumn_tablet_indexes(
                         column, data_type, _opts.stats);
+                // The index suffix is already resolved by parent uid. CLucene additionally
+                // looks up a field within that index, e.g. 1.v.s before v became payload.
+                const auto& schema = *_segment->tablet_schema();
+                const auto& root = schema.column_by_uid(column.parent_unique_id());
+                const auto format = schema.get_inverted_index_storage_format();
+                if (!inverted_indexs_holder.empty() &&
+                    root.variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V2 &&
+                    (format == InvertedIndexStorageFormatPB::V2 ||
+                     format == InvertedIndexStorageFormatPB::V3) &&
+                    column.path_info_ptr()->get_parts().front().key != root.name_lower_case()) {
+                    _index_query_context->renamed_variant_fields.emplace(
+                            _storage_name_and_type[cid].first,
+                            std::to_string(column.parent_unique_id()) + "." +
+                                    root.name_lower_case() + "." +
+                                    column.path_info_ptr()->copy_pop_front().get_path());
+                }
                 // Extract raw pointers from shared_ptr for iteration
                 for (const auto& index_ptr : inverted_indexs_holder) {
                     inverted_indexs.push_back(index_ptr.get());
