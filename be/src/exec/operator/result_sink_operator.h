@@ -20,6 +20,8 @@
 #include <gen_cpp/PlanNodes_types.h>
 #include <stdint.h>
 
+#include <optional>
+
 #include "exec/operator/operator.h"
 #include "exec/sink/writer/result_writer.h"
 #include "runtime/result_block_buffer.h"
@@ -60,6 +62,8 @@ struct ResultFileOptions {
     // Zero-pad the per-file index in the output file name to this many digits.
     // 0 means no padding, preserving the historical name format.
     int file_name_padding = 0;
+    std::optional<bool> return_single_file_url;
+    int32_t export_result_max_message_size = 0;
 
     ResultFileOptions(const TResultFileSinkOptions& t_opt) {
         file_path = t_opt.file_path;
@@ -71,6 +75,12 @@ struct ResultFileOptions {
         // Deprecated compatibility path. New FE should already have cleared this flag.
         delete_existing_files =
                 t_opt.__isset.delete_existing_files ? t_opt.delete_existing_files : false;
+        if (t_opt.__isset.return_single_file_url) {
+            return_single_file_url = t_opt.return_single_file_url;
+        }
+        if (t_opt.__isset.export_result_max_message_size) {
+            export_result_max_message_size = t_opt.export_result_max_message_size;
+        }
         file_suffix = t_opt.file_suffix;
         with_bom = t_opt.with_bom;
         if (t_opt.__isset.file_name_padding) {

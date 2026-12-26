@@ -407,6 +407,16 @@ class ExportTestHelper {
         return "s3://${bucket}/${prefix}"
     }
 
+    String pathStyleUri(String prefix) {
+        String base = endpoint.contains("://") ? endpoint : "https://${endpoint}"
+        URI service = URI.create(base)
+        return "${service.scheme}://${service.rawAuthority}/${bucket}/${prefix}"
+    }
+
+    boolean usesPathStyle() {
+        return pathStyle
+    }
+
     List<String> keys(String prefix) {
         if (azure != null) {
             return azure.listBlobs(new ListBlobsOptions().setPrefix(prefix), Duration.ofMinutes(1)).collect { it.name }

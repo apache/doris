@@ -192,6 +192,7 @@ public class ExportTaskExecutor implements TransientTaskExecutor {
 
     private AutoCloseConnectContext buildConnectContext() {
         ConnectContext connectContext = new ConnectContext();
+        connectContext.setExportTask(true);
         exportJob.getSessionVariables().setQueryTimeoutS(exportJob.getTimeoutSecond());
         connectContext.setSessionVariable(VariableMgr.cloneSessionVariable(exportJob.getSessionVariables()));
         // The rollback to the old optimizer is prohibited
@@ -213,7 +214,8 @@ public class ExportTaskExecutor implements TransientTaskExecutor {
             outfileInfoOneRow.setFileNumber(row.get(OutFileClause.FILE_NUMBER));
             outfileInfoOneRow.setTotalRows(row.get(OutFileClause.TOTAL_ROWS));
             outfileInfoOneRow.setFileSize(row.get(OutFileClause.FILE_SIZE));
-            outfileInfoOneRow.setUrl(row.get(OutFileClause.URL));
+            // Older BEs only provide the wildcard URL.
+            outfileInfoOneRow.setUrl(row.getOrDefault(OutFileClause.SINGLE_FILE_URL, row.get(OutFileClause.URL)));
             outfileInfoOneRow.setWriteTime(row.get(OutFileClause.WRITE_TIME_SEC));
             outfileInfoOneRow.setWriteSpeed(row.get(OutFileClause.WRITE_SPEED_KB));
             outfileInfo.add(outfileInfoOneRow);
