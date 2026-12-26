@@ -248,7 +248,7 @@ public:
                                     ColumnReaderCache* column_reader_cache);
 
     // Create a ColumnReader for a sub-column identified by `relative_path`.
-    // This method will first try inline footer.columns via footer_ordinal and then
+    // This method will first try the column ordinal in the loaded metadata tree and then
     // fall back to external meta if available. Callers do not need to care about
     // the underlying layout (inline vs external).
     Status create_path_reader(const PathInData& relative_path, const ColumnReaderOptions& opts,

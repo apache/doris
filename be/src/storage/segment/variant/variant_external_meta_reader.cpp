@@ -181,8 +181,11 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
                                                             meta.none_null_size());
             }
             auto file_type = DataTypeFactory::instance().create_data_type(meta);
+            // The ordinal already identifies this external column. A full VARIANT read can
+            // reopen the promoted leaf directly, without seeking the path index a second time.
             out_meta_tree->add(relative_path,
-                               SubcolumnMeta {.file_column_type = file_type, .footer_ordinal = -1});
+                               SubcolumnMeta {.file_column_type = file_type,
+                                              .footer_ordinal = static_cast<int32_t>(col_id)});
         }
         built += n;
     }

@@ -251,11 +251,13 @@ TEST(ExternalColMetaUtilTest, PointersAndUidMapValidation) {
 //  - init_from_footer()/lookup_meta_by_path(): reading back subcolumn ColumnMetaPB by path
 //  - legacy unsuffixed keys: "variant_meta_keys" / "variant_meta_values"
 TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibility) {
+    const std::string leaf_key = "key0__DORIS_VARIANT_SPARSE__backup";
+    const std::string leaf_path = "v1." + leaf_key;
     // 1. Prepare a simple footer with:
     //    - one non‑variant column (kept as is)
     //    - one variant root (kept, path "v1")
-    //    - one non‑sparse subcolumn "v1.key0" (externalized)
-    //    - one sparse subcolumn "__DORIS_VARIANT_SPARSE__.key_sparse" (embedded into root)
+    //    - one logical leaf containing the sparse marker (externalized)
+    //    - one physical sparse MAP "__DORIS_VARIANT_SPARSE__" (embedded into root)
     SegmentFooterPB footer;
     // non‑variant top level column
     {
@@ -276,12 +278,12 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
                                    /*parent_col_unique_id=*/root_uid);
     }
 
-    // non‑sparse subcolumn: v1.key0
+    // The marker is part of a user key.
     ColumnMetaPB* non_sparse = footer.add_columns();
     non_sparse->set_unique_id(2);
     non_sparse->set_type(int(FieldType::OLAP_FIELD_TYPE_INT));
     {
-        PathInData full_path("v1.key0");
+        PathInData full_path(leaf_path);
         full_path.to_protobuf(non_sparse->mutable_column_path_info(),
                               /*parent_col_unique_id=*/root_uid);
         non_sparse->set_none_null_size(123);
@@ -290,10 +292,9 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     // sparse subcolumn: v1.__DORIS_VARIANT_SPARSE__
     ColumnMetaPB* sparse = footer.add_columns();
     sparse->set_unique_id(3);
-    sparse->set_type(int(FieldType::OLAP_FIELD_TYPE_VARIANT));
+    sparse->set_type(int(FieldType::OLAP_FIELD_TYPE_MAP));
     {
-        // For sparse column, the relative path (after pop_front) should contain
-        // "__DORIS_VARIANT_SPARSE__" so that VariantExtMetaWriter treats it as sparse.
+        // Single sparse MAP columns use the exact reserved relative path.
         PathInData full_path("v1.__DORIS_VARIANT_SPARSE__");
         full_path.to_protobuf(sparse->mutable_column_path_info(),
                               /*parent_col_unique_id=*/root_uid);
@@ -333,7 +334,7 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
         entry->set_length(meta_bytes.size());
     }
 
-    //  - "v1.key0" should be removed from footer.columns() and only exist in external meta.
+    // The logical leaf follows its root in the external metadata region.
     ASSERT_EQ(out_metas.size(), 3);
     const ColumnMetaPB& kept0 = out_metas[0];
     const ColumnMetaPB& kept1 = out_metas[1];
@@ -385,13 +386,12 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
 
     // 6. Lookup meta by relative path and verify content.
     ColumnMetaPB loaded_meta;
-    st = reader_new.lookup_meta_by_path("key0", &loaded_meta);
+    st = reader_new.lookup_meta_by_path(leaf_key, &loaded_meta);
     ASSERT_TRUE(st.ok()) << st.to_json();
     ASSERT_TRUE(loaded_meta.has_column_path_info());
     PathInData loaded_path;
     loaded_path.from_protobuf(loaded_meta.column_path_info());
-    // full path should still contain root prefix "v1.key0"
-    EXPECT_EQ(loaded_path.get_path(), "v1.key0");
+    EXPECT_EQ(loaded_path.get_path(), leaf_path);
     EXPECT_EQ(loaded_meta.none_null_size(), 123);
     EXPECT_EQ(loaded_meta.column_path_info().parrent_column_unique_id(), root_uid);
 
@@ -414,11 +414,11 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     ASSERT_TRUE(reader_legacy.available());
 
     ColumnMetaPB loaded_meta_legacy;
-    st = reader_legacy.lookup_meta_by_path("key0", &loaded_meta_legacy);
+    st = reader_legacy.lookup_meta_by_path(leaf_key, &loaded_meta_legacy);
     ASSERT_TRUE(st.ok()) << st.to_json();
     PathInData loaded_path_legacy;
     loaded_path_legacy.from_protobuf(loaded_meta_legacy.column_path_info());
-    EXPECT_EQ(loaded_path_legacy.get_path(), "v1.key0");
+    EXPECT_EQ(loaded_path_legacy.get_path(), leaf_path);
     EXPECT_EQ(loaded_meta_legacy.none_null_size(), 123);
     EXPECT_EQ(loaded_meta_legacy.column_path_info().parrent_column_unique_id(), root_uid);
 
@@ -427,10 +427,11 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     VariantStatistics stats;
     st = reader_new.load_all(&meta_tree, &stats);
     ASSERT_TRUE(st.ok()) << st.to_json();
-    EXPECT_FALSE(meta_tree.empty());
-    // Non-sparse subcolumn v1.key0 should be recorded as relative path "key0".
+    const auto* loaded_leaf = meta_tree.find_leaf(PathInData(leaf_key));
+    ASSERT_NE(loaded_leaf, nullptr);
+    EXPECT_EQ(loaded_leaf->data.footer_ordinal, 2);
     ASSERT_EQ(stats.subcolumns_non_null_size.size(), 1);
-    EXPECT_EQ(stats.subcolumns_non_null_size.at("key0"), 123);
+    EXPECT_EQ(stats.subcolumns_non_null_size.at(leaf_key), 123);
 
     // 9. has_prefix should detect existing keys and non-existing prefixes.
     bool has = false;

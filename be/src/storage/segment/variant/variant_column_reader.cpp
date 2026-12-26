@@ -1475,10 +1475,10 @@ Status VariantColumnReader::create_path_reader(
         const io::FileReaderSPtr& file_reader, uint64_t num_rows,
         std::shared_ptr<ColumnReader>* out, OlapReaderStatistics* stats,
         const io::IOContext* source_io_ctx) {
-    // 1) Try inline subcolumn meta if available (footer_ordinal >= 0)
+    // 1) Reuse the known ordinal for inline metadata or V3 metadata loaded into the tree.
     const auto* node = get_subcolumn_meta_by_path(relative_path);
     if (node != nullptr && node->data.footer_ordinal >= 0) {
-        // leaf node, get the column meta by footer ordinal
+        // The accessor reads the ordinal from the segment's own metadata layout.
         const int32_t column_ordinal = node->data.footer_ordinal;
         ColumnMetaPB meta;
         RETURN_IF_ERROR(accessor->get_column_meta_by_column_ordinal_id(
