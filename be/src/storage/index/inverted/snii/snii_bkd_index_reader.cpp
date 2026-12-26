@@ -113,6 +113,11 @@ Status SniiBkdIndexReader::_encode_query_value(const ::doris::snii::bkd::BkdSear
     return encode_bkd_field_ascending(type, query_value, get_key_coder(type), out);
 }
 
+Status SniiBkdIndexReader::_name_index_file(Status status) const {
+    return status.prepend(fmt::format("SNII BKD index {} in {}: ", _index_meta.index_id(),
+                                      _index_file_reader->get_index_file_path(&_index_meta)));
+}
+
 Status SniiBkdIndexReader::query(const IndexQueryContextPtr& context,
                                  const std::string& column_name, const Field& query_value,
                                  InvertedIndexQueryType query_type,
@@ -144,13 +149,10 @@ Status SniiBkdIndexReader::query(const IndexQueryContextPtr& context,
         return Status::OK();
     }
 
-    // The segment iterator only logs this status before it evaluates the predicate row by row, so
-    // the status names the file to rebuild.
     if (Status status = searcher->reader->range(bounds.lower, bounds.lower_inclusive, bounds.upper,
                                                 bounds.upper_inclusive, bit_map.get());
         !status.ok()) {
-        return status.prepend(fmt::format("SNII BKD index {} in {}: ", _index_meta.index_id(),
-                                          _index_file_reader->get_index_file_path(&_index_meta)));
+        return _name_index_file(std::move(status));
     }
     bit_map->runOptimize();
     // insert_query_cache, not cache->insert: it is the one that honours
@@ -211,11 +213,16 @@ Status SniiBkdIndexReader::read_null_bitmap(const IndexQueryContextPtr& context,
         // different axes, so a surviving searcher paired with a reloaded segment
         // is ordinary under memory pressure, and it produced
         // INVERTED_INDEX_FILE_NOT_FOUND for a file that is open right there.
-        RETURN_IF_ERROR(searcher->reader->reader()->read_at(searcher->null_bitmap_offset,
-                                                            searcher->null_bitmap_length, &bytes));
+        Status status = searcher->reader->reader()->read_at(searcher->null_bitmap_offset,
+                                                            searcher->null_bitmap_length, &bytes);
         ::doris::snii::format::NullBitmapReader reader;
-        RETURN_IF_ERROR(::doris::snii::format::NullBitmapReader::open(::doris::snii::Slice(bytes),
-                                                                      &reader));
+        if (status.ok()) {
+            status = ::doris::snii::format::NullBitmapReader::open(::doris::snii::Slice(bytes),
+                                                                   &reader);
+        }
+        if (!status.ok()) {
+            return _name_index_file(std::move(status));
+        }
         reader.copy_to(null_bitmap.get());
         null_bitmap->runOptimize();
     }

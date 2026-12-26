@@ -51,8 +51,9 @@ public:
     // Appends a KeyCoder-encoded value and its ascending doc ID; NULL rows use the separate bitmap. Counts distinct consecutive doc IDs and returns MEM_LIMIT_EXCEEDED if memory growth is refused.
     Status add(uint32_t doc_id, Slice sortable_value);
 
-    // Orders the points, cuts leaves, APPENDS the leaf blocks to `data_out` and the
-    // framed bkd_index section to `index_out`, and reports what was written.
+    // Orders the points, cuts leaves, APPENDS the leaf blocks to `data_out`, the framed bkd_index
+    // section to `index_out` and the framed bkd_leaf_crc section to `leaf_crc_out`, and reports what
+    // was written.
     //
     // Leaf offsets are relative to the START of this build's bkd_data, i.e. to
     // data_out->bytes_written() on entry, so the writer may already carry other
@@ -61,8 +62,9 @@ public:
     //
     // Consumes the builder: it releases its point buffer here and calling add() or
     // finish() again is a caller bug (DORIS_CHECK). No Directory, no IndexOutput --
-    // a FileWriter and a ByteSink are the whole output surface (D2).
-    Status finish(io::FileWriter* data_out, ByteSink* index_out, BkdStats* stats);
+    // a FileWriter and two ByteSinks are the whole output surface (D2).
+    Status finish(io::FileWriter* data_out, ByteSink* index_out, ByteSink* leaf_crc_out,
+                  BkdStats* stats);
 
 private:
     explicit BkdBuilder(const BkdBuilderOptions& options);
@@ -100,7 +102,7 @@ private:
 
     // Writes leaves from either a resident or merged ordered point stream.
     Status write_index(PointSource* source, io::FileWriter* data_out, ByteSink* index_out,
-                       BkdStats* stats);
+                       ByteSink* leaf_crc_out, BkdStats* stats);
 
     // Drops the point buffer and its memory charge. Called once the points have been
     // consumed, so a builder awaiting destruction holds nothing.

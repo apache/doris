@@ -33,6 +33,7 @@
 #include "storage/index/inverted/snii/bkd/leaf_codec.h"
 #include "storage/index/inverted/snii/common/slice.h"
 #include "storage/index/inverted/snii/encoding/byte_sink.h"
+#include "storage/index/inverted/snii/encoding/crc32c.h"
 #include "storage/index/inverted/snii/io/file_writer.h"
 #include "storage/index/inverted/snii/writer/memory_reporter.h"
 #include "storage/index/inverted/snii/writer/temp_dir.h"
@@ -103,9 +104,10 @@ BkdBuilderOptions default_options(uint32_t points_per_leaf = kDefaultPointsPerLe
     return options;
 }
 
-// One completed build: the two sub-files plus what finish() reported.
+// One completed build: the sub-files plus what finish() reported.
 struct BuiltIndex {
     std::vector<uint8_t> index_bytes;
+    std::vector<uint8_t> leaf_crc_bytes;
     std::vector<uint8_t> data_bytes;
     BkdStats stats;
 };
@@ -118,8 +120,10 @@ Status build(const std::vector<Point>& points, const BkdBuilderOptions& options,
     }
     MemoryFileWriter data;
     ByteSink index;
-    RETURN_IF_ERROR(builder->finish(&data, &index, &out->stats));
+    ByteSink leaf_crcs;
+    RETURN_IF_ERROR(builder->finish(&data, &index, &leaf_crcs, &out->stats));
     out->index_bytes = index.take();
+    out->leaf_crc_bytes = leaf_crcs.take();
     out->data_bytes = data.bytes();
     return Status::OK();
 }
@@ -259,6 +263,40 @@ TEST(BkdBuilderTest, RoundTripRebuildsEveryPointInOrder) {
     EXPECT_TRUE(splits_match_leaf_heads(reader, expected));
 }
 
+TEST(BkdBuilderTest, EveryLeafCarriesTheChecksumOfItsBlock) {
+    std::vector<Point> points;
+    for (uint32_t i = 0; i < 100; ++i) {
+        points.push_back(Point {static_cast<int64_t>(i), i});
+    }
+    BuiltIndex built;
+    ASSERT_TRUE(build(points, default_options(16), &built).ok());
+
+    BkdIndexBlockReader reader;
+    ASSERT_TRUE(
+            BkdIndexBlockReader::open(Slice(built.index_bytes), built.data_bytes.size(), &reader)
+                    .ok());
+    EXPECT_FALSE(reader.has_leaf_crcs());
+    ASSERT_TRUE(reader.read_leaf_crcs(Slice(built.leaf_crc_bytes)).ok());
+    EXPECT_TRUE(reader.has_leaf_crcs());
+    ASSERT_EQ(reader.leaf_count(), 7U);
+    for (uint32_t i = 0; i < reader.leaf_count(); ++i) {
+        const LeafRef leaf = reader.leaf(i);
+        const uint64_t end =
+                i + 1 < reader.leaf_count() ? reader.leaf(i + 1).offset : built.data_bytes.size();
+        EXPECT_EQ(leaf.crc32c,
+                  crc32c(Slice(built.data_bytes.data() + leaf.offset, end - leaf.offset)))
+                << "leaf " << i;
+    }
+
+    // A failed open keeps the opened index, and a successful one drops its checksums.
+    EXPECT_FALSE(BkdIndexBlockReader::open(Slice(), built.data_bytes.size(), &reader).ok());
+    EXPECT_TRUE(reader.has_leaf_crcs());
+    ASSERT_TRUE(
+            BkdIndexBlockReader::open(Slice(built.index_bytes), built.data_bytes.size(), &reader)
+                    .ok());
+    EXPECT_FALSE(reader.has_leaf_crcs());
+}
+
 // Building with only required options must use the default leaf capacity.
 TEST(BkdBuilderTest, UntouchedOptionsUseTheDocumentedLeafCapacity) {
     BkdBuilderOptions options;
@@ -320,6 +358,7 @@ TEST(BkdBuilderTest, SpillingProducesByteIdenticalOutput) {
 
         EXPECT_EQ(spilled.index_bytes, unbounded.index_bytes);
         EXPECT_EQ(spilled.data_bytes, unbounded.data_bytes);
+        EXPECT_EQ(spilled.leaf_crc_bytes, unbounded.leaf_crc_bytes);
         EXPECT_EQ(spilled.stats.point_count, unbounded.stats.point_count);
         EXPECT_EQ(spilled.stats.doc_count, unbounded.stats.doc_count);
         EXPECT_EQ(spilled.stats.leaf_count, unbounded.stats.leaf_count);
@@ -368,8 +407,9 @@ TEST(BkdBuilderTest, ResidentChargeStaysUnderTheCeilingAcrossManySpills) {
 
     MemoryFileWriter data;
     ByteSink index;
+    ByteSink leaf_crcs;
     BkdStats stats;
-    ASSERT_TRUE(builder->finish(&data, &index, &stats).ok());
+    ASSERT_TRUE(builder->finish(&data, &index, &leaf_crcs, &stats).ok());
     EXPECT_TRUE(stats.built_with_spill);
     EXPECT_EQ(stats.point_count, 5000U);
     EXPECT_EQ(reporter.current_bytes(), 0);
@@ -581,8 +621,9 @@ TEST(BkdBuilderTest, HonoursTheFieldTypeWidthInsteadOfAssumingEightBytes) {
     }
     MemoryFileWriter data;
     ByteSink index;
+    ByteSink leaf_crcs;
     BkdStats stats;
-    ASSERT_TRUE(builder->finish(&data, &index, &stats).ok());
+    ASSERT_TRUE(builder->finish(&data, &index, &leaf_crcs, &stats).ok());
 
     BkdIndexBlockReader reader;
     ASSERT_TRUE(
@@ -669,8 +710,9 @@ TEST(BkdBuilderTest, CrossingTheResidentCeilingSpillsInsteadOfRefusing) {
 
     MemoryFileWriter data;
     ByteSink index;
+    ByteSink leaf_crcs;
     BkdStats stats;
-    ASSERT_TRUE(builder->finish(&data, &index, &stats).ok());
+    ASSERT_TRUE(builder->finish(&data, &index, &leaf_crcs, &stats).ok());
     EXPECT_EQ(stats.point_count, 105U);
     // doc_count must survive the spills: every spill empties the resident buffer,
     // and counting "first point" by that buffer being empty would recount a
@@ -694,8 +736,9 @@ TEST(BkdBuilderTest, MemoryReporterChargesTheRecordBufferAndReleasesItAtFinish) 
 
     MemoryFileWriter data;
     ByteSink index;
+    ByteSink leaf_crcs;
     BkdStats stats;
-    ASSERT_TRUE(builder->finish(&data, &index, &stats).ok());
+    ASSERT_TRUE(builder->finish(&data, &index, &leaf_crcs, &stats).ok());
     // finish() consumes the points, so a builder waiting to be destroyed holds no
     // build RAM at all.
     EXPECT_EQ(reporter.current_bytes(), 0);
@@ -738,8 +781,9 @@ TEST(BkdBuilderTest, AppendsToOutputsThatAlreadyCarryBytes) {
     for (const Point& point : points) {
         ASSERT_TRUE(builder->add(point.doc_id, Slice(sortable_bigint(point.value))).ok());
     }
+    ByteSink leaf_crcs;
     BkdStats stats;
-    ASSERT_TRUE(builder->finish(&data, &index, &stats).ok());
+    ASSERT_TRUE(builder->finish(&data, &index, &leaf_crcs, &stats).ok());
 
     // The prefixes survive, and the reported sizes cover only what this build added.
     EXPECT_EQ(stats.data_bytes, data.bytes().size() - data_prefix.size());

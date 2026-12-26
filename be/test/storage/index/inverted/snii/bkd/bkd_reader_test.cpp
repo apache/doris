@@ -153,8 +153,9 @@ Status build_container(const std::vector<Point>& points, uint32_t points_per_lea
     }
     MemoryFileWriter data;
     ByteSink index;
+    ByteSink leaf_crcs;
     BkdStats stats;
-    RETURN_IF_ERROR(builder->finish(&data, &index, &stats));
+    RETURN_IF_ERROR(builder->finish(&data, &index, &leaf_crcs, &stats));
 
     const std::vector<uint8_t> index_bytes = index.take();
     out->image.assign(kLeadingPad, 0xA5);
@@ -163,6 +164,11 @@ Status build_container(const std::vector<Point>& points, uint32_t points_per_lea
     out->image.insert(out->image.end(), kMiddlePad, 0x5A);
     out->index_begin = out->image.size();
     out->image.insert(out->image.end(), index_bytes.begin(), index_bytes.end());
+    // Right after bkd_index, as the writer places it.
+    out->sections.has_leaf_crcs = true;
+    out->sections.leaf_crc_offset = out->image.size();
+    out->sections.leaf_crc_length = leaf_crcs.size();
+    out->image.insert(out->image.end(), leaf_crcs.buffer().begin(), leaf_crcs.buffer().end());
     out->image.insert(out->image.end(), kTrailingPad, 0xC3);
     out->index_size = index_bytes.size();
 
@@ -322,7 +328,7 @@ TEST(BkdReaderTest, OpenReportsTheHeaderAndTheGlobalBounds) {
     // five leaves plus four split values cannot be free.
     EXPECT_GT(reader.memory_usage(), sizeof(BkdReader));
 
-    // Opening reads bkd_index once.
+    // One read takes bkd_index and the bkd_leaf_crc behind it.
     EXPECT_EQ(opened.file->reads(), 1U);
 }
 
@@ -344,6 +350,12 @@ TEST(BkdReaderTest, OpenRejectsSectionsThatRunPastTheEndOfTheFile) {
     data_beyond.data_length = 4;
     const Status data_status = BkdReader::open(&file, data_beyond, 2, &reader);
     EXPECT_TRUE(data_status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << data_status;
+
+    BkdSections leaf_crc_beyond = container.sections;
+    leaf_crc_beyond.leaf_crc_length = container.image.size();
+    const Status leaf_crc_status = BkdReader::open(&file, leaf_crc_beyond, 2, &reader);
+    EXPECT_TRUE(leaf_crc_status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << leaf_crc_status;
+    EXPECT_EQ(file.reads(), 0U);
 }
 
 TEST(BkdReaderTest, OpenRejectsATruncatedIndexSection) {
@@ -719,7 +731,8 @@ TEST(BkdReaderTest, WideRangesBuildBothKindsOfContainer) {
     EXPECT_EQ(hits.cardinality(), points.size());
 }
 
-// A damaged leaf in the middle of one read is found like any other.
+// A damaged leaf in the middle of one read is found like any other, by its checksum or, in an index
+// without checksums, by the decoder.
 TEST(BkdReaderTest, DamagedWholeLeafHitIsReportedFromInsideARead) {
     std::vector<Point> points;
     for (uint32_t i = 0; i < 400; ++i) {
@@ -736,14 +749,17 @@ TEST(BkdReaderTest, DamagedWholeLeafHitIsReportedFromInsideARead) {
     Container damaged = opened.container;
     damaged.image[leaf_offset + leaf_length - 1] = 0xFF;
     CountingFileReader file(damaged.image);
-    std::unique_ptr<BkdReader> reader;
-    ASSERT_TRUE(BkdReader::open(&file, damaged.sections, 400, &reader).ok());
-
     const std::vector<uint8_t> lower = sortable_bigint(0);
     const std::vector<uint8_t> upper = sortable_bigint(399);
-    roaring::Roaring hits;
-    const Status status = reader->range(Slice(lower), true, Slice(upper), true, &hits);
-    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << status;
+    for (const bool has_leaf_crcs : {true, false}) {
+        SCOPED_TRACE(has_leaf_crcs ? "with checksums" : "without checksums");
+        damaged.sections.has_leaf_crcs = has_leaf_crcs;
+        std::unique_ptr<BkdReader> reader;
+        ASSERT_TRUE(BkdReader::open(&file, damaged.sections, 400, &reader).ok());
+        roaring::Roaring hits;
+        const Status status = reader->range(Slice(lower), true, Slice(upper), true, &hits);
+        EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << status;
+    }
 }
 
 // ---------------------------------------------------------------------------

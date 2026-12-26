@@ -53,6 +53,8 @@ struct LeafRef {
     // Points in this leaf; <= points_per_leaf, and only the last leaf may be
     // short.
     uint32_t count = 0;
+    // crc32c of the leaf block. Read back only from an index that has a bkd_leaf_crc.
+    uint32_t crc32c = 0;
 };
 
 // Decoded bkd_index header; leaf_count == 0 represents an empty index.
@@ -121,6 +123,10 @@ struct BkdSections {
     uint64_t index_length = 0;
     uint64_t data_offset = 0;
     uint64_t data_length = 0;
+    // False for an index written without a bkd_leaf_crc, whose leaves are read unchecked.
+    bool has_leaf_crcs = false;
+    uint64_t leaf_crc_offset = 0;
+    uint64_t leaf_crc_length = 0;
 };
 
 } // namespace doris::snii::bkd
