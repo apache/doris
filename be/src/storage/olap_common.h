@@ -257,6 +257,9 @@ struct OlapReaderStatistics {
 
     int64_t rows_vec_cond_filtered = 0;
     int64_t rows_short_circuit_cond_filtered = 0;
+    int64_t plain_string_values_checked = 0;
+    int64_t plain_string_values_rejected = 0;
+    int64_t plain_string_bytes_skipped = 0;
     int64_t rows_expr_cond_filtered = 0;
     int64_t vec_cond_input_rows = 0;
     int64_t short_circuit_cond_input_rows = 0;

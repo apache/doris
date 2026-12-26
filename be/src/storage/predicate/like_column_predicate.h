@@ -79,6 +79,13 @@ public:
     }
     bool is_opposite() const { return _opposite; }
 
+    const StringSearch* plain_page_substring_searcher() const {
+        if (_opposite || !_state->is_constant_substring || _like_state.search_string_sv.empty()) {
+            return nullptr;
+        }
+        return &_like_state.substring_pattern;
+    }
+
     void set_page_ng_bf(std::unique_ptr<segment_v2::BloomFilter> src) override {
         _page_ng_bf = std::move(src);
     }
