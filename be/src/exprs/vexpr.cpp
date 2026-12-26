@@ -958,11 +958,57 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
     children_exprs.reserve(estimated_size);
 
     auto index_context = context->get_index_context();
+    // Old FEs still send multi_match for both VARIANT and STRING. Check their read slots too.
+    const bool variant_multi_match =
+            _fn.name.function_name == "multi_match_variant" ||
+            (_fn.name.function_name == "multi_match" &&
+             std::ranges::any_of(children(), [&](const VExprSPtr& child) {
+                 // A materialized VARIANT path can be wrapped in a STRING cast.
+                 const auto slot = expr_without_cast(child);
+                 if (!slot->is_slot_ref()) {
+                     return false;
+                 }
+                 const auto id = assert_cast<const VSlotRef*>(slot.get())->column_id();
+                 const auto& column = *index_context->read_schema()->column(id);
+                 return column.is_variant_type() || column.is_extracted_column();
+             }));
 
     // if child is cast expr, we need to ensure target data type is the same with storage data type.
     // or they are all string type
     // and if data type is array, we need to get the nested data type to ensure that.
-    for (const auto& child : children()) {
+    for (size_t i = 0; i < estimated_size; ++i) {
+        const auto& child = _children[i];
+        // A constant such as regexp_replace('xalpha', '^x', '') can reach the BE unfolded.
+        // Use only the two trailing arguments cached at open, never a search column.
+        if (variant_multi_match && i + 2 >= estimated_size) {
+            const auto* value =
+                    context->fn_context(_fn_context_index)->get_constant_col(static_cast<int>(i));
+            if (!value) {
+                return Status::InvalidArgument("multi_match requires a constant mode and query");
+            }
+            arguments.emplace_back(value->column_ptr(), child->data_type(), child->expr_name());
+            continue;
+        }
+        if (variant_multi_match) {
+            const auto slot = expr_without_cast(child);
+            if (!slot->is_slot_ref()) {
+                return Status::InvalidArgument("multi_match requires indexed search columns");
+            }
+            const auto id = assert_cast<const VSlotRef*>(slot.get())->column_id();
+            const auto& column = *index_context->read_schema()->column(id);
+            // A segment with only y has no hits for x. A stored sparse x is not absent.
+            // Check before rejecting a DEFAULT_FILL reader's VARIANT placeholder cast.
+            if (column.is_extracted_column() && !index_context->get_inverted_index_iterator(id) &&
+                index_context->segment()) {
+                bool absent = false;
+                RETURN_IF_ERROR(index_context->is_variant_path_absent(
+                        id, column.path_info_ptr()->copy_pop_front(), &absent));
+                if (absent) {
+                    column_ids.emplace_back(id);
+                    continue;
+                }
+            }
+        }
         if (child->node_type() == TExprNodeType::CAST_EXPR) {
             auto* cast_expr = assert_cast<VCastExpr*>(child.get());
             DCHECK_EQ(cast_expr->get_num_children(), 1);
@@ -976,8 +1022,7 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
                 auto origin_primitive_type = storage_type->get_primitive_type();
                 auto target_primitive_type = target_type->get_primitive_type();
                 // Skipping a VARIANT cast would let multi_match return only the other columns' hits.
-                if (origin_primitive_type == TYPE_VARIANT &&
-                    function->get_name() == "multi_match") {
+                if (origin_primitive_type == TYPE_VARIANT && variant_multi_match) {
                     if (index_context->read_schema()->column(column_id)->is_extracted_column()) {
                         return Status::InvalidArgument(
                                 "multi_match requires a materialized string path with an inverted "
@@ -1015,7 +1060,8 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
         }
     }
 
-    if (children_exprs.empty()) {
+    // With every path absent, multi_match must still publish an exact empty bitmap.
+    if (children_exprs.empty() && !variant_multi_match) {
         return Status::OK(); // Early exit if no children to process
     }
 
@@ -1052,27 +1098,15 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
         }
     }
 
-    // A partial union silently loses rows. Check every search column, including the
-    // STRING side of a mixed query, before passing the two literals to multi_match.
-    if (function->get_name() == "multi_match" &&
-        (iterators.size() + 2 != estimated_size || arguments.size() != 2) &&
-        std::ranges::any_of(children(), [&](const VExprSPtr& child) {
-            // A materialized VARIANT path can be wrapped in a STRING cast.
-            const auto slot = expr_without_cast(child);
-            if (!slot->is_slot_ref()) {
-                return false;
-            }
-            const auto id = assert_cast<const VSlotRef*>(slot.get())->column_id();
-            const auto& column = *index_context->read_schema()->column(id);
-            return column.is_variant_type() || column.is_extracted_column();
-        })) {
+    // Only indexed columns and proven absences can contribute to the union.
+    if (variant_multi_match && column_ids.size() + 2 != estimated_size) {
         return Status::InvalidArgument(
                 "multi_match with VARIANT requires an inverted index on every search column");
     }
 
     // is null or is not null has no arguments
-    if (iterators.empty() || (arguments.empty() && !(function->get_name() == "is_not_null_pred" ||
-                                                     function->get_name() == "is_null_pred"))) {
+    if (column_ids.empty() || (arguments.empty() && !(function->get_name() == "is_not_null_pred" ||
+                                                      function->get_name() == "is_null_pred"))) {
         return Status::OK(); // Nothing to evaluate or no literals to compare against
     }
 

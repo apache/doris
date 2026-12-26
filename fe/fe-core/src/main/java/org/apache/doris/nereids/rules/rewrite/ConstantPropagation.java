@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MultiMatch;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -583,7 +584,9 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
 
         // "https://doris.apache.org/docs/sql-manual/basic-element/operators/conditional-operators
         // /full-text-search-operators", the match function require left is a slot, not a literal.
-        if (expression instanceof Match) {
+        // Replacing s in s = 'alpha' AND multi_match(v, s, ...) would discard its index slot.
+        if (expression instanceof Match
+                || (expression instanceof MultiMatch && ((MultiMatch) expression).hasVariantSearchColumn())) {
             return false;
         }
 
