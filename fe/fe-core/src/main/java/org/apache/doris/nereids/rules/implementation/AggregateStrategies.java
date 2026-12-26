@@ -520,7 +520,8 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             }
             Column column = optionalColumn.get();
             PrimitiveType colType = column.getType().getPrimitiveType();
-            if (colType.isComplexType() || colType.isHllType() || colType.isBitmapType()) {
+            if (colType.isComplexType() || colType.isHllType() || colType.isBitmapType()
+                    || colType.isVariantType()) {
                 return false;
             }
         }
@@ -740,13 +741,17 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             }
             if (mergeOp == PushDownAggOp.MIN_MAX || mergeOp == PushDownAggOp.MIX) {
                 PrimitiveType colType = column.getType().getPrimitiveType();
-                if (colType.isComplexType() || colType.isHllType() || colType.isBitmapType()) {
+                if (colType.isComplexType() || colType.isHllType() || colType.isBitmapType()
+                        || colType.isVariantType()) {
                     return canNotPush;
                 }
             }
             if (mergeOp == PushDownAggOp.COUNT || mergeOp == PushDownAggOp.MIX) {
+                // Extracted subcolumn slots (e.g. variant['b']) are nullable even when the root
+                // column is NOT NULL.
+                boolean isNullable = column.isAllowNull() || slot.nullable();
                 if (logicalScan instanceof LogicalFileScan && mergeOp == PushDownAggOp.COUNT
-                        && containsCountStar && column.isAllowNull() && checkNullSlots.contains(slot)) {
+                        && containsCountStar && isNullable && checkNullSlots.contains(slot)) {
                     // One metadata cardinality cannot represent both COUNT(*) and the smaller
                     // COUNT(nullable_col); synthetic rows would make one upper aggregate wrong.
                     return canNotPush;
@@ -757,8 +762,9 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                 boolean supportsNullableFileCount = logicalScan instanceof LogicalFileScan
                         && mergeOp == PushDownAggOp.COUNT
                         && cascadesContext.getConnectContext() != null
-                        && cascadesContext.getConnectContext().getSessionVariable().enableFileScannerV2;
-                if (column.isAllowNull() && checkNullSlots.contains(slot)
+                        && cascadesContext.getConnectContext().getSessionVariable().enableFileScannerV2
+                        && !slot.hasSubColPath();
+                if (isNullable && checkNullSlots.contains(slot)
                         && !supportsNullableFileCount) {
                     return canNotPush;
                 }
