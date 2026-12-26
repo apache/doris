@@ -38,8 +38,17 @@ suite("sparse_ancestor_promotion_extended", "p0,nonConcurrent") {
         def after = statusOf(tablet)
         // Query equality alone also passes when compaction fails and leaves inputs intact.
         qt_compaction_status "SELECT '${after['last full status'].toString().replace("'", "''")}'"
-        assert after.rowsets.size() == 1 : after
-        assert after.rowsets.intersect(before.rowsets).isEmpty() : after
+        def cloudMode = isCloudMode()
+        // Cloud mode keeps the empty [0-1] rowset when a full compaction succeeds, while
+        // non-cloud mode consumes it. Every other input rowset must be replaced in both modes.
+        assert after.rowsets.size() == (cloudMode ? 2 : 1) : after
+        def keptRowsets = after.rowsets.intersect(before.rowsets)
+        if (cloudMode) {
+            assert keptRowsets.size() == 1 : after
+            assert keptRowsets[0].startsWith('[0-1] 0 ') : after
+        } else {
+            assert keptRowsets.isEmpty() : after
+        }
         qt_output_rows """SELECT count(*), sum(NUM_SEGMENTS), sum(ROWSET_NUM_ROWS)
             FROM information_schema.rowsets
             WHERE TABLET_ID=${tablet.TabletId} AND BACKEND_ID=${tablet.BackendId} AND NUM_SEGMENTS>0"""
