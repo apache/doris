@@ -31,6 +31,49 @@ import org.junit.jupiter.api.Test;
 import java.util.Arrays;
 
 public class PaimonReadTypeProjectionTest {
+    @Test
+    public void vectorProjectedAsArrayKeepsItsFixedDimension() {
+        DataType vector = DataTypes.VECTOR(2, DataTypes.FLOAT());
+        Assertions.assertSame(vector, PaimonReadTypeProjection.project(
+                vector, ColumnType.parseType("embedding", "array<float>")));
+
+        // Pruning a sibling rebuilds the parent, but the reader must still use getVector for this field.
+        RowType row = DataTypes.ROW(new DataField(1, "id", DataTypes.INT()), new DataField(2, "embedding", vector));
+        RowType projected = (RowType) PaimonReadTypeProjection.project(
+                row, ColumnType.parseType("root", "struct<embedding:array<float>>"));
+        Assertions.assertEquals(1, projected.getFieldCount());
+        Assertions.assertSame(vector, projected.getTypeAt(0));
+    }
+
+    @Test
+    public void detectsBlobInCollectionOnlyAndNestedProjections() {
+        DataType[] blobTypes = {DataTypes.BLOB(), DataTypes.ARRAY(DataTypes.BLOB()),
+                DataTypes.MAP(DataTypes.STRING(), DataTypes.BLOB()),
+                DataTypes.ROW(new DataField(7, "payload", DataTypes.BLOB())),
+                DataTypes.ARRAY(DataTypes.ROW(new DataField(8, "payload", DataTypes.BLOB()))),
+                DataTypes.MAP(DataTypes.STRING(), DataTypes.ARRAY(DataTypes.BLOB()))};
+        for (DataType type : blobTypes) {
+            Assertions.assertTrue(PaimonTypeUtils.containsBlob(type), type.toString());
+        }
+        DataType[] ordinaryTypes = {DataTypes.BYTES(), DataTypes.STRING(),
+                DataTypes.ARRAY(DataTypes.BYTES()), DataTypes.MAP(DataTypes.STRING(), DataTypes.BYTES()),
+                DataTypes.ROW(new DataField(7, "payload", DataTypes.BYTES()))};
+        for (DataType type : ordinaryTypes) {
+            Assertions.assertFalse(PaimonTypeUtils.containsBlob(type), type.toString());
+        }
+    }
+
+    @Test
+    public void fileProjectionRetainsLogicalBlobInsideCollections() {
+        DataType[] sources = {DataTypes.BLOB(), DataTypes.ARRAY(DataTypes.BLOB()),
+                DataTypes.MAP(DataTypes.STRING(), DataTypes.BLOB()),
+                DataTypes.ROW(new DataField(7, "payload", DataTypes.BLOB()))};
+        String[] types = {"file", "array<file>", "map<string,file>", "struct<payload:file>"};
+        for (int i = 0; i < sources.length; i++) {
+            Assertions.assertEquals(sources[i], PaimonReadTypeProjection.project(
+                    sources[i], ColumnType.parseType("payload", types[i])));
+        }
+    }
 
     @Test
     public void projectNestedRowArrayAndMapKeepingPaimonIdentity() {

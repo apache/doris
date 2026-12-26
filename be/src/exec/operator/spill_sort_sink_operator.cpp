@@ -175,7 +175,7 @@ Status SpillSortSinkOperatorX::sink_impl(doris::RuntimeState* state, Block* in_b
                             false));
         }
         local_state._eos = eos;
-        local_state._dependency->set_ready_to_read();
+        local_state._shared_state->set_ready_to_read();
     }
     return Status::OK();
 }

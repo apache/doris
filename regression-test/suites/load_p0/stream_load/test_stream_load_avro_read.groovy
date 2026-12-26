@@ -100,12 +100,40 @@ suite("test_stream_load_avro_read", "p0") {
         }
     }
 
+    File scalarFixture = new File(context.config.dataPath, "load_p0/stream_load/avro/scalar_views.avro")
     File reviewFixture = new File(context.config.dataPath, "load_p0/stream_load/avro/review_views.avro")
     for (boolean strict : [false, true]) {
         for (boolean chunked : [false, true]) {
+            sql "DROP TABLE IF EXISTS avro_load_scalars"
+            sql """CREATE TABLE avro_load_scalars (id BIGINT, raw_bytes VARIANT, raw_flag VARIANT)
+                DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')"""
+            streamLoad {
+                table 'avro_load_scalars'
+                set 'format', 'avro'
+                set 'strict_mode', strict.toString()
+                if (chunked) {
+                    inputStream new ByteArrayInputStream(scalarFixture.bytes)
+                } else {
+                    file scalarFixture.absolutePath
+                }
+                check { result, exception, startTime, endTime ->
+                    if (exception != null) { throw exception }
+                    def response = new JsonSlurper().parseText(result)
+                    assertEquals('Success', response.Status)
+                    assertEquals(3, response.NumberLoadedRows)
+                    assertEquals(0, response.NumberFilteredRows)
+                }
+            }
+            // VARIANT booleans can stringify as 1/0. Check the value and stored type independently.
+            check_sqls_result_equal """SELECT id, CAST(raw_bytes AS STRING), CAST(raw_flag AS BOOLEAN),
+                    VARIANT_TYPE(raw_flag) FROM avro_load_scalars ORDER BY id""",
+                """SELECT 1, '0xAB00', TRUE, VARIANT_TYPE(PARSE_TO_VARIANT('true'))
+                   UNION ALL SELECT 2, '0x', FALSE, VARIANT_TYPE(PARSE_TO_VARIANT('false'))
+                   UNION ALL SELECT 3, NULL, FALSE, VARIANT_TYPE(PARSE_TO_VARIANT('false')) ORDER BY 1"""
+
             sql "DROP TABLE IF EXISTS avro_load_same_names"
             sql """CREATE TABLE avro_load_same_names (id BIGINT, items VARIANT, raw_bool VARIANT,
-                raw_float VARIANT, raw_double VARIANT, raw_record STRUCT<blob:STRING,n:BIGINT>, missing_items VARIANT)
+                raw_float VARIANT, raw_double VARIANT, raw_record STRUCT<n:BIGINT,blob:STRING>, missing_items VARIANT)
                 DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')"""
             streamLoad {
                 table 'avro_load_same_names'

@@ -22,8 +22,10 @@ import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.thrift.TPaimonTableDesc;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.rest.RESTTokenFileIO;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.CharType;
 import org.apache.paimon.types.DataType;
@@ -40,10 +42,13 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Predicate;
 
@@ -56,6 +61,8 @@ final class PaimonWriteBinding {
      * .DORIS_WRITE_CHAR_PADDING in be-java-extensions/paimon-scanner.
      */
     static final String DORIS_WRITE_CHAR_PADDING = "doris.write.char-padding";
+
+    private static final int MAX_JAVA_COMPACTION_LEVELS = 4096;
 
     private final String tableName;
     private final String databaseName;
@@ -298,6 +305,8 @@ final class PaimonWriteBinding {
                 long writeBufferSize = Math.min(CoreOptions.fromMap(options).writeBufferSize(), 8L * 1024 * 1024);
                 options.put(CoreOptions.WRITE_BUFFER_SIZE.key(), writeBufferSize + " b");
             }
+        } else {
+            options = javaWriterOptions(options);
         }
         boolean restDataToken = PaimonTableDescriptor.usesRestDataToken(table);
         TPaimonTableDesc descriptor = PaimonTableDescriptor.describe(restDataToken ? table : backendTable,
@@ -313,6 +322,149 @@ final class PaimonWriteBinding {
                     backendTable.catalogEnvironment().supportsVersionManagement());
         }
         return descriptor;
+    }
+
+    private Map<String, String> javaWriterOptions(Map<String, String> options) {
+        CoreOptions core = CoreOptions.fromMap(options);
+        String format = core.formatType();
+        // Append writers have no merge-tree levels or separate changelog files.
+        boolean append = backendTable.primaryKeys().isEmpty();
+        // Paimon allocates one SortedRun per level per bucket before writing the first
+        // row. Bound the effective count, including defaults derived from the run trigger.
+        // POSTPONE writes directly to L0 without constructing a merge tree.
+        boolean postpone = !append && core.bucket() == BucketMode.POSTPONE_BUCKET;
+        boolean compact = !append && !core.writeOnly() && !postpone;
+        int levelCount = compact ? core.numLevels() : 1;
+        if (levelCount > MAX_JAVA_COMPACTION_LEVELS) {
+            throw new DorisConnectorException("Paimon Java compaction requires num-levels <= "
+                    + MAX_JAVA_COMPACTION_LEVELS + ", actual " + levelCount);
+        }
+        Map<Integer, String> codecs = append ? Collections.emptyMap() : core.fileCompressionPerLevel();
+        boolean separateCodecs = !append && (!codecs.isEmpty() || options.containsKey("changelog-file.compression"));
+        String generic = options.get("file.compression");
+        if (postpone && !core.fileFormatPerLevel().containsKey(0)
+                && needsPostponeFormat(options, format, codecs.getOrDefault(0, generic))) {
+            // Paimon can switch POSTPONE files to Avro even when the selected
+            // codec is Parquet/ORC-specific. An explicit L0 format wins over that default.
+            Map<String, String> formats = new HashMap<>();
+            core.fileFormatPerLevel().forEach((level, value) -> formats.put(level.toString(), value));
+            formats.put("0", format);
+            options = Options.fromMap(options).set(CoreOptions.FILE_FORMAT_PER_LEVEL, formats).toMap();
+        }
+        if (!separateCodecs && generic == null) {
+            return options;
+        }
+        String normalized = javaCodec(options, format, generic);
+        if (!Objects.equals(generic, normalized)) {
+            // The global codec also names every file. Hadoop maps gzip to .gz, but
+            // replacing GZ or uncompressed would change the literal suffix.
+            if (!core.fileSuffixIncludeCompression() || "gz".equals(generic)) {
+                options.put("file.compression", normalized);
+            } else if (!separateCodecs) {
+                // A format override covers implicit levels too, but would shadow level or log codecs.
+                options.put("none".equals(normalized) ? "orc.compress" : "parquet.compression", normalized);
+            }
+        }
+        if (append) {
+            return options;
+        }
+        Map<Integer, String> formats = core.fileFormatPerLevel();
+        CoreOptions.ChangelogProducer producer = core.changelogProducer();
+        String logOverride = core.changelogFileFormat();
+        Set<Integer> levels = new HashSet<>(formats.keySet());
+        levels.addAll(codecs.keySet());
+        levels.add(0);
+        int maxLevel = levelCount - 1;
+        levels.add(maxLevel);
+        if (compact) {
+            addImplicitCodecLevels(levels, options, core);
+        }
+        Map<String, String> translated = new HashMap<>();
+        codecs.forEach((level, codec) -> translated.put(level.toString(), codec));
+        boolean changed = false;
+        for (int level : levels) {
+            if (level < 0 || (level > 0 && !compact)) {
+                continue;
+            }
+            String dataFormat = formats.getOrDefault(level, format);
+            String codec = codecs.getOrDefault(level, options.get("file.compression"));
+            String value = javaCodec(options, dataFormat, codec);
+            // INPUT logs accompany level-zero data. Other producers only emit logs
+            // during compaction and cannot affect a direct L0 write.
+            boolean writesLog = (producer == CoreOptions.ChangelogProducer.INPUT && level == 0 && !postpone)
+                    || (producer == CoreOptions.ChangelogProducer.LOOKUP && level > 0)
+                    || (producer == CoreOptions.ChangelogProducer.FULL_COMPACTION && compact
+                            && level == maxLevel);
+            if (writesLog) {
+                String logFormat = logOverride == null ? dataFormat : logOverride;
+                if (options.containsKey("changelog-file.compression")) {
+                    String logCodec = options.get("changelog-file.compression");
+                    options.put("changelog-file.compression", javaCodec(options, logFormat, logCodec));
+                } else {
+                    // An explicit changelog codec would take precedence over every level.
+                    value = javaCodec(options, logFormat, value);
+                }
+            }
+            if (!Objects.equals(codec, value)) {
+                translated.put(Integer.toString(level), value);
+                changed = true;
+            }
+        }
+        // Use the SDK to serialize both dotted and map-style level settings without stale aliases.
+        return changed ? Options.fromMap(options).set(CoreOptions.FILE_COMPRESSION_PER_LEVEL, translated).toMap()
+                : options;
+    }
+
+    private static void addImplicitCodecLevels(Set<Integer> levels, Map<String, String> options, CoreOptions core) {
+        // Compaction can target any intermediate level. Only expand the sparse map
+        // when an inherited codec actually needs a distinct Java spelling there.
+        String inherited = options.get("file.compression");
+        String intermediate = javaCodec(options, core.formatType(), inherited);
+        String logOverride = core.changelogFileFormat();
+        if (core.changelogProducer() == CoreOptions.ChangelogProducer.LOOKUP && logOverride != null
+                && !options.containsKey("changelog-file.compression")) {
+            intermediate = javaCodec(options, logOverride, intermediate);
+        }
+        if (!Objects.equals(inherited, intermediate)) {
+            // Reducing num-levels keeps higher runs from earlier snapshots. Their
+            // adjacent levels remain compaction targets even above today's maximum.
+            for (int level = 1; level < MAX_JAVA_COMPACTION_LEVELS; level++) {
+                levels.add(level);
+            }
+        }
+    }
+
+    private static boolean needsPostponeFormat(Map<String, String> options, String format, String codec) {
+        // Leave explicit Avro choices in force even if there are Parquet column options.
+        if (options.containsKey("avro.codec")
+                || (codec != null && Set.of("deflate", "bzip2", "xz", "null", "zstandard").contains(codec))) {
+            return false;
+        }
+        // Avro accepts only the exact lowercase spelling of snappy.
+        boolean snappyAlias = "snappy".equalsIgnoreCase(codec) && !"snappy".equals(codec);
+        String name = codec == null ? "" : codec.toLowerCase(Locale.ROOT);
+        if ("parquet".equalsIgnoreCase(format)) {
+            return snappyAlias || Set.of("gz", "gzip", "lz4", "lz4_raw", "uncompressed", "none").contains(name)
+                    || options.containsKey("parquet.compression")
+                    || options.keySet().stream().anyMatch(key -> key.startsWith("parquet.compression#"));
+        }
+        return "orc".equalsIgnoreCase(format)
+                && (snappyAlias || "".equals(codec) || Set.of("uncompressed", "none", "zlib", "lz4").contains(name)
+                        || options.containsKey("orc.compress"));
+    }
+
+    private static String javaCodec(Map<String, String> options, String format, String codec) {
+        // Format-specific overrides bypass the codec enum. Keep the original spelling
+        // in that case because the generic codec also determines the file suffix.
+        if ("orc".equalsIgnoreCase(format) && !options.containsKey("orc.compress")
+                && ("uncompressed".equalsIgnoreCase(codec) || "".equals(codec))) {
+            return "none";
+        }
+        if ("parquet".equalsIgnoreCase(format) && !options.containsKey("parquet.compression")
+                && "gz".equalsIgnoreCase(codec)) {
+            return "gzip";
+        }
+        return codec;
     }
 
     Map<String, String> getHadoopConfig() {

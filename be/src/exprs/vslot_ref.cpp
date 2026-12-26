@@ -39,11 +39,11 @@ VSlotRef::VSlotRef(const doris::TExprNode& node)
           _column_label(node.label) {}
 
 VSlotRef::VSlotRef(const SlotDescriptor* desc)
-        : VExpr(desc->type(), true), _slot_id(desc->id()), _column_id(-1), _column_name(nullptr) {}
+        : VExpr(desc->type(), TExprNodeType::SLOT_REF), _slot_id(desc->id()), _column_id(-1) {}
 
 VSlotRef::VSlotRef(int slot_id, int column_id, int column_uniq_id, const DataTypePtr& type,
                    std::string column_name)
-        : VExpr(type, true),
+        : VExpr(type, TExprNodeType::SLOT_REF),
           _slot_id(slot_id),
           _column_id(column_id),
           _column_uniq_id(column_uniq_id),
@@ -89,9 +89,7 @@ Status VSlotRef::prepare(doris::RuntimeState* state, const doris::RowDescriptor&
 Status VSlotRef::open(RuntimeState* state, VExprContext* context,
                       FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
-    RETURN_IF_ERROR(VExpr::open(state, context, scope));
-    _open_finished = true;
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 Status VSlotRef::execute(VExprContext* context, Block* block, int* result_column_id) const {

@@ -62,9 +62,7 @@ Status VBloomPredicate::prepare(RuntimeState* state, const RowDescriptor& desc,
 Status VBloomPredicate::open(RuntimeState* state, VExprContext* context,
                              FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
-    RETURN_IF_ERROR(VExpr::open(state, context, scope));
-    _open_finished = true;
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 void VBloomPredicate::close(VExprContext* context, FunctionContext::FunctionStateScope scope) {

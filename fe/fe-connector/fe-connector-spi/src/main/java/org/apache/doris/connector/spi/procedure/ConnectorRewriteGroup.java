@@ -19,6 +19,7 @@ package org.apache.doris.connector.spi.procedure;
 
 import java.util.Collections;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -31,7 +32,7 @@ import java.util.Set;
  * rewrite writes. This is the planning analogue of {@link ConnectorProcedureResult}: the connector owns which
  * files to touch and how to group them (size ranges, delete ratios, minimum inputs, per-partition grouping —
  * all of it connector-defined); the engine only orchestrates the distributed reads/writes. No live SDK object
- * crosses the seam — only neutral {@code String} paths and primitive counts.</p>
+ * crosses the seam — only neutral paths, counts and the resolved output file size target.</p>
  */
 public class ConnectorRewriteGroup {
 
@@ -39,6 +40,7 @@ public class ConnectorRewriteGroup {
     private final int dataFileCount;
     private final long totalSizeBytes;
     private final int deleteFileCount;
+    private final OptionalLong targetFileSizeBytes;
 
     /**
      * @param dataFilePaths  the RAW file paths of this group's data files (what the connector scan matches a
@@ -50,11 +52,21 @@ public class ConnectorRewriteGroup {
      */
     public ConnectorRewriteGroup(Set<String> dataFilePaths, int dataFileCount, long totalSizeBytes,
             int deleteFileCount) {
+        this(dataFilePaths, dataFileCount, totalSizeBytes, deleteFileCount, OptionalLong.empty());
+    }
+
+    /**
+     * Creates a group with the connector-resolved target size in bytes for its output files, if specified
+     * by the connector. The value includes any default resolved by the procedure.
+     */
+    public ConnectorRewriteGroup(Set<String> dataFilePaths, int dataFileCount, long totalSizeBytes,
+            int deleteFileCount, OptionalLong targetFileSizeBytes) {
         this.dataFilePaths = Collections.unmodifiableSet(
                 Objects.requireNonNull(dataFilePaths, "dataFilePaths is null"));
         this.dataFileCount = dataFileCount;
         this.totalSizeBytes = totalSizeBytes;
         this.deleteFileCount = deleteFileCount;
+        this.targetFileSizeBytes = Objects.requireNonNull(targetFileSizeBytes, "targetFileSizeBytes is null");
     }
 
     /** The raw data-file paths in this group, used to scope the per-group rewrite scan. */
@@ -75,6 +87,11 @@ public class ConnectorRewriteGroup {
     /** The number of delete files attached to this group. */
     public int getDeleteFileCount() {
         return deleteFileCount;
+    }
+
+    /** Output file size target to carry into this group's write plan. */
+    public OptionalLong getTargetFileSizeBytes() {
+        return targetFileSizeBytes;
     }
 
     @Override

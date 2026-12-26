@@ -36,36 +36,23 @@ import java.util.regex.Pattern
 // rather than having been silently dropped or left unreadable. The profile proves the second
 // half -- RowsGramIndexFiltered > 0 is only possible if the index was read and used.
 suite("test_gram_schema_change", "p0") {
-    def waitAnalyzerInstalled = { String name ->
-        def deadline = System.currentTimeMillis() + 180_000
-        Exception lastNotFound = null
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                sql """SELECT TOKENIZE('probe', '"analyzer"="${name}"')"""
-                return
-            } catch (Exception e) {
-                if (!e.message.contains("Policy not found")) {
-                    throw e
-                }
-                lastNotFound = e
-                sleep(1000)
-            }
-        }
-        throw new IllegalStateException("analyzer ${name} was not installed on BE", lastNotFound)
-    }
-
     def tableName = "test_gram_schema_change"
 
-    // The table goes first: a policy still referenced by a table left behind by an earlier run
-    // cannot be dropped.
-    sql "DROP TABLE IF EXISTS ${tableName}"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_sc_ana"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_sc_tok"
-    sql """CREATE INVERTED INDEX TOKENIZER gram_sc_tok PROPERTIES (
+    def runId = UUID.randomUUID().toString().replace("-", "")
+    def tokenizer = "gram_sc_tok_${runId}"
+    def analyzer = "gram_sc_ana_${runId}"
+    def cleanup = {
+        sql "DROP TABLE IF EXISTS ${tableName}"
+        sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${analyzer}"
+        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${tokenizer}"
+    }
+    onFail { cleanup() }
+
+    sql """CREATE INVERTED INDEX TOKENIZER ${tokenizer} PROPERTIES (
         "type"="ngram", "mode"="sparse", "min_gram"="3", "max_gram"="8", "density"="0.5")"""
-    sql """CREATE INVERTED INDEX ANALYZER gram_sc_ana
-        PROPERTIES ("tokenizer"="gram_sc_tok")"""
-    waitAnalyzerInstalled("gram_sc_ana")
+    sql """CREATE INVERTED INDEX ANALYZER ${analyzer}
+        PROPERTIES ("tokenizer"="${tokenizer}")"""
+    waitAnalyzerReady(analyzer)
 
     // Two key columns, so that a key can be widened without touching the distribution column
     // (FE refuses to modify that one); a value column to widen; and the indexed column as a
@@ -78,7 +65,7 @@ suite("test_gram_schema_change", "p0") {
         `v` int NULL,
         `msg` varchar(256) NULL,
         INDEX idx_msg (`msg`) USING INVERTED
-            PROPERTIES('analyzer'='gram_sc_ana', 'support_phrase'='false')
+            PROPERTIES('analyzer'='${analyzer}', 'support_phrase'='false')
     ) ENGINE=OLAP DUPLICATE KEY(`id`, `k2`)
     DISTRIBUTED BY HASH(`id`) BUCKETS 1
     PROPERTIES('replication_num'='1', 'inverted_index_storage_format'='SNII',
@@ -264,7 +251,5 @@ suite("test_gram_schema_change", "p0") {
     assertTrue(bytesAfter > 0, "the gram index must still occupy bytes after the schema changes")
 
     sql "SET enable_inverted_index_query=true"
-    sql "DROP TABLE IF EXISTS ${tableName}"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_sc_ana"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_sc_tok"
+    cleanup()
 }

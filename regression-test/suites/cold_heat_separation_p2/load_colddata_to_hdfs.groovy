@@ -30,7 +30,7 @@ suite("load_colddata_to_hdfs") {
         endPoint = endPoint.substring(i + 1)
         httpTest {
             endpoint endPoint
-            uri metaUri
+            opsUri metaUri
             op "get"
             check check_func
         }

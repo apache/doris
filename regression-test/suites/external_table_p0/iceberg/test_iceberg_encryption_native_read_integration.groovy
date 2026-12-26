@@ -16,6 +16,7 @@
 // under the License.
 
 import groovy.json.JsonSlurper
+import java.util.concurrent.Callable
 
 suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurrent") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergEncryptionNativeRead"))) {
@@ -100,12 +101,16 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                      "enable_count_push_down_for_external_table", "enable_parquet_file_page_cache",
                      "enable_parquet_filter_by_min_max", "enable_parquet_filter_by_bloom_filter", "enable_profile",
                      "ignore_iceberg_dangling_delete", "enable_sql_cache", "enable_hive_sql_cache"]
-    def previous = sql "SELECT ${variables.collect { '@@' + it }.join(', ')}"
+    def sessionSettings = { (sql "SELECT ${variables.collect { '@@' + it }.join(', ')}")[0] }
+    def applySettings = { values ->
+        for (int index = 0; index < variables.size(); index++) {
+            sql "SET ${variables[index]}=${values[index]}"
+        }
+    }
+    def previous = sessionSettings()
     def catalogs = []
     withIcebergEncryptionCleanup(fixture, {
-        for (int index = 0; index < variables.size(); index++) {
-            sql "SET ${variables[index]}=${previous[0][index]}"
-        }
+        applySettings(previous)
         catalogs.each { sql "DROP CATALOG IF EXISTS ${it}" }
     }) {
         sql "SET enable_file_scanner_v2=true"
@@ -171,9 +176,10 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                     }
                 }
             }
-            for (String batch : ["false", "true"]) {
-                sql "SET enable_external_table_batch_mode=${batch}"
-                for (String pushdown : ["false", "true"]) {
+            def modes = [[false, false], [false, true], [true, false], [true, true]]
+            def reads = modes.collect { batch, pushdown ->
+                return {
+                    sql "SET enable_external_table_batch_mode=${batch}"
                     sql "SET enable_count_push_down_for_external_table=${pushdown}"
                     for (int avroVersion : [3, 4]) {
                         for (int avroMode = 0; avroMode < 8; avroMode++) {
@@ -184,6 +190,19 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                             check_sqls_result_equal "SELECT payload FROM ${avroTable} ORDER BY payload",
                                     "SELECT 'row-1' UNION ALL SELECT 'row-3' UNION ALL SELECT 'row-4' UNION ALL SELECT 'row-6' UNION ALL SELECT 'row-8'"
                             check_sqls_result_equal "SELECT COUNT(*) FROM ${avroTable}", "SELECT 5"
+                            if (avroMode == 3 && avroVersion == 3) {
+                                // COUNT must evaluate retained assertions on the surviving payloads.
+                                String hint = "/*+ SET_VAR(enable_push_down_no_group_agg=${pushdown}) */"
+                                check_sqls_result_equal """SELECT ${hint} COUNT(*) FROM (
+                                    SELECT assert_true(length(payload) > 0, 'empty payload') AS checked
+                                    FROM ${avroTable}) checked_rows""", "SELECT 5"
+                                test {
+                                    sql """SELECT ${hint} COUNT(*) FROM (
+                                        SELECT assert_true(payload <> 'row-3', 'unexpected row 3') AS checked
+                                        FROM ${avroTable}) checked_rows"""
+                                    exception "unexpected row 3"
+                                }
+                            }
                             check_sqls_result_equal "SELECT id FROM ${avroTable} ORDER BY id LIMIT 3",
                                     "SELECT 1 UNION ALL SELECT 3 UNION ALL SELECT 4"
                             check_sqls_result_equal "SELECT pos FROM ${avroTable}\$position_deletes ORDER BY pos",
@@ -196,6 +215,8 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                         for (int mode = 0; mode < 8; mode++) {
                             String table = "${catalog}.iceberg_encryption_delete_db.native_deletes_${mode}_v3"
                             assertEquals(deletes.rows, (sql "SELECT id FROM ${table} ORDER BY id").collect { it[0] as Integer })
+                            assertEquals([8, 6], (sql "SELECT id FROM ${table} ORDER BY id DESC LIMIT 2")
+                                    .collect { it[0] as Integer })
                             assertEquals([4, 6, 8], (sql "SELECT id FROM ${table} WHERE id >= 4 ORDER BY id")
                                     .collect { it[0] as Integer })
                             def aggregate = sql "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM ${table}"
@@ -265,6 +286,25 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                     }
                 }
             }
+            // Seed every matrix tag on the suite thread so workers only compare results and never write golden output.
+            if (catalog == catalogs.first()) {
+                reads.remove(0).call()
+            }
+            def settings = sessionSettings()
+            def tasks = reads.collect { read ->
+                return {
+                    withIcebergEncryptionConnection("root", "", fixtureJdbcUrl) {
+                        applySettings(settings)
+                        read.call()
+                    }
+                } as Callable
+            }
+            // Drain all readers before changing KMS state, even if one of the checks failed.
+            context.actionExecutors.invokeAll(tasks).each { it.get() }
+
+            // Keep the final matrix mode for the history and metadata checks on the suite connection.
+            sql "SET enable_external_table_batch_mode=true"
+            sql "SET enable_count_push_down_for_external_table=true"
             for (def vector : vectors.tables) {
                 String table = "${catalog}.iceberg_encryption_dv_db.${vector.name}"
                 for (def snapshot : vector.history) {
@@ -354,9 +394,13 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                     withIcebergEncryptionConnection(reader, password, readerUrl) {
                         quickTest("rest_reader_cache_${cached}", "SELECT id FROM ${encrypted} ORDER BY id")
                         // Successful catalog/KMS access cannot substitute for the querying user's table grant.
-                        test {
-                            sql "SELECT id FROM ${catalog}.iceberg_encryption_delete_db.native_deletes_7_v3"
-                            exception "denied"
+                        String denied = "${catalog}.iceberg_encryption_delete_db.native_deletes_7_v3"
+                        ["SELECT id FROM ${denied}", "SELECT file_path FROM ${denied}\$files",
+                         "SELECT pos FROM ${denied}\$position_deletes"].each { query ->
+                            test {
+                                sql query
+                                exception "denied"
+                            }
                         }
                     }
                 } finally {
@@ -370,6 +414,15 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
             long beforeDeniedNotModified = fixture("/rest/access", "GET").encryptedNotModifiedResponses as Long
             try {
                 fixture("/kms/access/deny", "POST")
+                // A cached count or TopN must not bypass key checks on data with independent delete keys.
+                String protectedRows = "${catalog}.iceberg_encryption_delete_db.native_deletes_7_v3"
+                ["SELECT COUNT(*) FROM ${protectedRows}",
+                 "SELECT id FROM ${protectedRows} ORDER BY id DESC LIMIT 2"].each { query ->
+                    test {
+                        sql query
+                        exception "Fixture decrypt permission revoked (Service: Kms, Status Code: 403"
+                    }
+                }
                 // SQL exposes the KMS service message/status rather than its Java exception type.
                 for (int attempt = 0; attempt < 2; attempt++) {
                     test {

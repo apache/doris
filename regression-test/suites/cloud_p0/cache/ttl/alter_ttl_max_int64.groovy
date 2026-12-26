@@ -41,7 +41,7 @@ suite("test_ttl_max_int64") {
     def clearFileCache = { check_func ->
         httpTest {
             endpoint ""
-            uri url
+            opsUri url
             op "get"
             body ""
             check check_func

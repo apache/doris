@@ -156,7 +156,8 @@ public class MTMVJobManager implements MTMVHookService {
     public void refreshMTMV(RefreshMTMVInfo info) throws DdlException, MetaNotFoundException, JobException {
         MTMVJob job = getJobByTableNameInfo(info.getMvName());
         MTMVTaskContext mtmvTaskContext = MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, info.getPartitions(),
-                info.getRefreshMode(), info.allowFallback(), MTMVPlanUtil.getSessionComputeGroup());
+                info.getRefreshMode(), info.allowFallback(), MTMVPlanUtil.getSessionComputeGroup(),
+                info.getSessionVariables());
         Env.getCurrentEnv().getJobManager().triggerJob(job.getJobId(), mtmvTaskContext);
     }
 

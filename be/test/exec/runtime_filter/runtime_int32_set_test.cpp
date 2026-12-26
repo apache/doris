@@ -19,9 +19,11 @@
 
 #include <array>
 #include <barrier>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <thread>
@@ -37,12 +39,12 @@
 namespace doris {
 namespace {
 
-template <size_t Rows>
-std::array<uint8_t, Rows> probe(const HybridSetBase& set, const std::array<int32_t, Rows>& values,
+template <typename Key, size_t Rows>
+std::array<uint8_t, Rows> probe(const HybridSetBase& set, const std::array<Key, Rows>& values,
                                 std::array<uint8_t, Rows> matches) {
-    std::array<uint8_t, Rows * sizeof(int32_t) + 1> unaligned {};
-    std::memcpy(unaligned.data() + 1, values.data(), Rows * sizeof(int32_t));
-    set.find_batch_raw_fixed(unaligned.data() + 1, Rows, sizeof(int32_t), matches.data());
+    std::array<uint8_t, Rows * sizeof(Key) + 1> unaligned {};
+    std::memcpy(unaligned.data() + 1, values.data(), Rows * sizeof(Key));
+    set.find_batch_raw_fixed(unaligned.data() + 1, Rows, sizeof(Key), matches.data());
     return matches;
 }
 
@@ -65,6 +67,194 @@ TEST(RuntimeInt32SetTest, ExactSignedMembershipAndExistingMask) {
     const std::array<uint8_t, 9> expected {0, 0, 1, 0, 1, 0, 1, 0, 0};
     EXPECT_EQ(probe(set, values, input), expected);
     EXPECT_TRUE(set.contain_null());
+}
+
+template <PrimitiveType Type>
+void check_typed_probes() {
+    using Key = typename PrimitiveTypeTraits<Type>::CppType;
+    using Column = typename PrimitiveTypeTraits<Type>::ColumnType;
+    RuntimeIntegerSet<Type> set(true);
+    HybridSet<Type> reference(true);
+    HybridSetBase& runtime = set;
+    auto values = Column::create();
+    NullMap nulls;
+    IColumn::Filter active;
+    for (int i = -128; i < 128; ++i) {
+        const Key value = i;
+        if (i % 2 == 0) {
+            set.insert(&value);
+            reference.insert(&value);
+        }
+        values->insert_value(value);
+        nulls.push_back(i % 3 == 0);
+        active.push_back(i % 5 == 0 ? 0 : 0xff);
+    }
+    set.insert(static_cast<const void*>(nullptr));
+    reference.insert(static_cast<const void*>(nullptr));
+    auto check = [&](bool nullable, const uint8_t* mask) {
+        const size_t rows = values->size();
+        ColumnUInt8::Container actual(rows, 9);
+        ColumnUInt8::Container expected(rows, 9);
+        if (nullable) {
+            runtime.find_batch_nullable(*values, rows, nulls, actual, mask);
+            reference.find_batch_nullable(*values, rows, nulls, expected, mask);
+        } else {
+            runtime.find_batch(*values, rows, actual, mask);
+            reference.find_batch(*values, rows, expected, mask);
+        }
+        for (size_t i = 0; i < rows; ++i) {
+            ASSERT_EQ(actual[i], expected[i]) << i;
+        }
+    };
+    const auto prime = [&] { probe(set, std::array<Key, 256> {}, std::array<uint8_t, 256> {}); };
+    check(true, active.data());
+    ASSERT_FALSE(set._bitmap_ready.load());
+    prime();
+    ASSERT_TRUE(set._bitmap.words);
+    check(true, active.data());
+    check(false, active.data());
+    check(true, nullptr);
+    check(false, nullptr);
+    Key odd = -63;
+    set.insert(&odd);
+    reference.insert(&odd);
+    ASSERT_FALSE(set._bitmap_ready.load());
+    check(false, nullptr);
+    ASSERT_FALSE(set._bitmap_ready.load());
+    prime();
+    ASSERT_TRUE(set._bitmap.words);
+    Key extreme = std::numeric_limits<Key>::max();
+    set.insert(&extreme);
+    reference.insert(&extreme);
+    check(true, active.data());
+    ASSERT_FALSE(set._bitmap.words);
+    check(false, active.data());
+}
+
+TEST(RuntimeInt32SetTest, TypedMembershipPreservesNullAndInactiveRows) {
+    check_typed_probes<TYPE_INT>();
+    check_typed_probes<TYPE_BIGINT>();
+}
+
+TEST(RuntimeInt32SetTest, DigestMatchesSortedSetAcrossSeedsMergeNullAndReuse) {
+    RuntimeInt32Set set(true);
+    HybridSet<TYPE_INT> expected(true);
+    auto compare = [&] {
+        for (uint64_t seed : {11, 23, 11, 31, 23}) {
+            EXPECT_EQ(set.get_digest(seed), expected.get_digest(seed));
+        }
+    };
+    for (int round = 0; round < 2; ++round) {
+        for (int i = round; i < 130; ++i) {
+            set.insert(&i);
+            expected.insert(&i);
+        }
+        compare();
+        auto appended = ColumnInt32::create();
+        appended->insert_value(201 + round);
+        ColumnPtr batch = std::move(appended);
+        set.insert_fixed_len(batch, 0);
+        expected.insert_fixed_len(batch, 0);
+        compare();
+        int extra = -100;
+        set.insert(&extra);
+        expected.insert(&extra);
+        compare();
+        RuntimeInt32Set only_null(true);
+        only_null.insert(static_cast<const void*>(nullptr));
+        const auto size_before = set.size();
+        const auto digest_before = set.get_digest(11);
+        HybridSetBase& base = set;
+        base.insert(&only_null);
+        expected.insert(static_cast<const void*>(nullptr));
+        EXPECT_EQ(set.size(), size_before);
+        EXPECT_TRUE(set.contain_null());
+        if (round == 0) {
+            EXPECT_NE(set.get_digest(11), digest_before);
+        }
+        compare();
+        set.clear();
+        expected.clear();
+    }
+}
+
+TEST(RuntimeInt32SetTest, DigestHitUsesCachedValue) {
+    RuntimeInt32Set set(false);
+    for (int i = 0; i < 128; ++i) {
+        set.insert(&i);
+    }
+    const auto first = set.get_digest(11);
+    const auto second = set.get_digest(22);
+    ASSERT_EQ(2, set._digest_count);
+    // A third seed must leave both hot seeds cached. Sentinels expose a silent re-sort.
+    set._digests[0].value = ~first;
+    set._digests[1].value = ~second;
+    EXPECT_EQ(set.HybridSet<TYPE_INT>::get_digest(33), set.get_digest(33));
+    EXPECT_EQ(2, set._digest_count);
+    EXPECT_EQ(~first, set.get_digest(11));
+    EXPECT_EQ(~second, set.get_digest(22));
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Check both paths under one reservation.
+TEST(RuntimeInt32SetTest, TypedProbesLeaveMemoryAndRawAdmissionUntouched) {
+    // A final batch need not amortize building a million-key bitmap. Even a small
+    // dense set can compete with later string compaction on the same scanner.
+    for (auto [keys, stride] : {std::pair {1000000, 1}, std::pair {4096, 512}}) {
+        RuntimeInt32Set set(false);
+        for (int i = 0; i < keys; ++i) {
+            const int key = i * stride;
+            set.insert(&key);
+        }
+        auto values = ColumnInt32::create();
+        values->get_data().resize_fill(4096);
+        IColumn::Filter out(4096, 9);
+        IColumn::Filter active(4096, 0);
+        active.front() = 0xff;
+        constexpr int64_t scan = 240 * 1024;
+        auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                      "typed-scan-budget", scan + 440 * 1024);
+        owner->set_enable_check_limit(true);
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        ASSERT_TRUE(memory.try_reserve(scan).ok());
+        Defer release([&] { memory.shrink_reserved(); });
+        set.find_batch(*values, 4096, out, active.data());
+        EXPECT_EQ(1, out[0]);
+        EXPECT_EQ(9, out[1]);
+        set.find_batch(*values, 4096, out);
+        EXPECT_EQ(4096, std::count(out.begin(), out.end(), 1));
+        EXPECT_FALSE(set._bitmap_ready.load());
+        EXPECT_EQ(0, set._short_probe_rows.load());
+        EXPECT_EQ(scan, memory.reserved_mem());
+        EXPECT_EQ(scan, owner->consumption());
+        EXPECT_TRUE(memory.try_reserve(256 * 1024).ok());
+    }
+}
+
+TEST(RuntimeInt32SetTest, TypedProbeDoesNotWaitForBitmapBuilder) {
+    RuntimeInt32Set set(false);
+    auto values = ColumnInt32::create();
+    for (int i = 0; i < 128; ++i) {
+        set.insert(&i);
+        values->insert_value(i * 2);
+    }
+    IColumn::Filter result(128, 0);
+    std::unique_lock builder(set._bitmap_mutex);
+    auto worker = std::async(std::launch::async, [&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        ASSERT_TRUE(memory.try_reserve(64 * 1024).ok());
+        Defer release([&] { memory.shrink_reserved(); });
+        set.find_batch(*values, values->size(), result);
+    });
+    const auto status = worker.wait_for(std::chrono::seconds(5));
+    builder.unlock();
+    worker.get();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_FALSE(set._bitmap_ready.load());
+    for (size_t i = 0; i < result.size(); ++i) {
+        ASSERT_EQ(result[i], i < 64);
+    }
 }
 
 TEST(RuntimeInt32SetTest, WideAndSmallSetsUseExactFallback) {
@@ -128,6 +318,69 @@ TEST(RuntimeInt32SetTest, CachesDensityRejectionWithinSpanCap) {
     EXPECT_TRUE(set._bitmap_ready.load());
     EXPECT_EQ(set._bitmap.span, 0U);
     EXPECT_EQ(probe(set, values, input), expected);
+}
+
+TEST(RuntimeInt32SetTest, UsesBoundedBitmapForSparseInt32Keys) {
+    RuntimeInt32Set set(false);
+    constexpr int32_t first = -600000;
+    constexpr int32_t stride = 1200;
+    constexpr int32_t key_count = 1001;
+    for (int32_t i = 0; i < key_count; ++i) {
+        const int32_t key = first + i * stride;
+        set.insert(&key);
+    }
+    std::array<int32_t, 4096> values;
+    std::array<uint8_t, 4096> input;
+    std::array<uint8_t, 4096> expected;
+    for (size_t row = 0; row < values.size(); ++row) {
+        values[row] = first + static_cast<int32_t>(row % key_count) * stride +
+                      static_cast<int32_t>(row % 2);
+        input[row] = row % 7 == 0 ? 0 : 0xFF;
+        expected[row] = (input[row] & 1) && row % 2 == 0;
+    }
+    EXPECT_EQ(probe(set, values, input), expected);
+    ASSERT_TRUE(set._bitmap.words);
+    EXPECT_EQ(set._bitmap.span, 1200001U);
+    EXPECT_EQ(probe(set, std::array<int32_t, 4> {-600001, -600000, 600000, 600001}, {1, 1, 1, 1}),
+              (std::array<uint8_t, 4> {0, 1, 1, 0}));
+}
+
+TEST(RuntimeInt32SetTest, FullProbeBatchCanIndexMoreKeysThanRows) {
+    RuntimeInt32Set set(false);
+    for (int32_t key = 0; key < 32000; ++key) {
+        const int32_t value = key * 25;
+        set.insert(&value);
+    }
+    EXPECT_EQ(probe(set, std::array<int32_t, 1> {25}, {1}), (std::array<uint8_t, 1> {1}));
+    EXPECT_FALSE(set._bitmap_ready.load());
+
+    std::array<int32_t, 4096> values;
+    std::array<uint8_t, 4096> input;
+    std::array<uint8_t, 4096> expected;
+    for (size_t row = 0; row < values.size(); ++row) {
+        values[row] = static_cast<int32_t>(row);
+        input[row] = 1;
+        expected[row] = row % 25 == 0;
+    }
+    EXPECT_EQ(probe(set, values, input), expected);
+    EXPECT_TRUE(set._bitmap.words);
+}
+
+TEST(RuntimeInt32SetTest, RepeatedShortProbeSpansCanBuildBitmap) {
+    RuntimeInt32Set set(false);
+    for (int32_t key = 0; key < 8000; ++key) {
+        const int32_t value = key * 3;
+        set.insert(&value);
+    }
+    const std::array<int32_t, 4> values {0, 1, 3, 4};
+    const std::array<uint8_t, 4> input {1, 1, 1, 1};
+    const std::array<uint8_t, 4> expected {1, 0, 1, 0};
+    for (size_t i = 0; i < 1023; ++i) {
+        ASSERT_EQ(probe(set, values, input), expected);
+    }
+    EXPECT_FALSE(set._bitmap_ready.load());
+    EXPECT_EQ(probe(set, values, input), expected);
+    EXPECT_TRUE(set._bitmap.words);
 }
 
 TEST(RuntimeInt32SetTest, BitmapChargeFollowsAllocationTrackerAcrossThreads) {
@@ -344,6 +597,60 @@ TEST(RuntimeInt32SetTest, ProbeAfterInsertMergeAndClear) {
         set.insert(&i);
     }
     EXPECT_EQ(probe(set, values, input), (std::array<uint8_t, 4> {}));
+}
+
+TEST(RuntimeInt64SetTest, DenseSignedBoundaryAndFullRangeFallback) {
+    RuntimeInt64Set set(false);
+    constexpr int64_t low = std::numeric_limits<int64_t>::min();
+    constexpr int64_t high = std::numeric_limits<int64_t>::max();
+    for (int64_t key = low; key < low + 256; key += 2) {
+        set.insert(&key);
+    }
+    const std::array<int64_t, 132> large_probe {};
+    const std::array<uint8_t, 132> mask {};
+    probe(set, large_probe, mask);
+    EXPECT_TRUE(set._bitmap.words);
+    const std::array<int64_t, 6> values {low, low + 1, low + 254, low + 256, 0, high};
+    const std::array<uint8_t, 6> input {1, 1, 1, 1, 0, 1};
+    EXPECT_EQ(probe(set, values, input), (std::array<uint8_t, 6> {1, 0, 1, 0, 0, 0}));
+
+    set.insert(&high);
+    probe(set, large_probe, mask);
+    EXPECT_FALSE(set._bitmap.words);
+    EXPECT_EQ(probe(set, values, input), (std::array<uint8_t, 6> {1, 0, 1, 0, 0, 1}));
+}
+
+TEST(RuntimeInt64SetTest, WrapperAccumulatesShortProbesAcrossZeroAndResetsOnClear) {
+    const RuntimeFilterParams params {.filter_type = RuntimeFilterType::IN_FILTER,
+                                      .column_return_type = TYPE_BIGINT,
+                                      .max_in_num = 64};
+    RuntimeFilterWrapper wrapper(&params);
+    auto keys = ColumnInt64::create();
+    for (int64_t key = -64; key < 64; key += 2) {
+        keys->insert_value(key);
+    }
+    ASSERT_TRUE(wrapper.insert(std::move(keys), 0).ok());
+    auto set = std::dynamic_pointer_cast<RuntimeInt64Set>(wrapper.hybrid_set());
+    ASSERT_NE(set, nullptr);
+    // The last key has the same low 32 bits as a member. Truncation would produce a false hit.
+    const std::array<int64_t, 8> values {-65, -64, -2, 0, 1, 62, 64, int64_t {1} << 32};
+    const std::array<uint8_t, 8> input {1, 1, 0, 0xff, 1, 1, 1, 1};
+    const std::array<uint8_t, 8> expected {0, 1, 0, 1, 0, 1, 0, 0};
+    for (int i = 0; i < 7; ++i) {
+        ASSERT_EQ(probe(*set, values, input), expected);
+    }
+    EXPECT_FALSE(set->_bitmap_ready.load());
+    set->clear();
+    for (int64_t key = -64; key < 64; key += 2) {
+        set->insert(&key);
+    }
+    for (int i = 0; i < 7; ++i) {
+        ASSERT_EQ(probe(*set, values, input), expected);
+    }
+    EXPECT_FALSE(set->_bitmap_ready.load());
+    EXPECT_EQ(probe(*set, values, input), expected);
+    ASSERT_TRUE(set->_bitmap.words);
+    EXPECT_EQ(probe(*set, values, input), expected);
 }
 
 TEST(RuntimeInt32SetTest, ConcurrentFirstProbe) {

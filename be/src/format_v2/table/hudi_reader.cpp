@@ -17,10 +17,8 @@
 
 #include "format_v2/table/hudi_reader.h"
 
-#include <algorithm>
 #include <utility>
 
-#include "core/data_type/data_type_nullable.h"
 #include "exprs/vexpr_context.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/jni/hudi_jni_reader.h"
@@ -28,16 +26,6 @@
 #include "gen_cpp/PlanNodes_types.h"
 
 namespace doris::format::hudi {
-namespace {
-
-bool contains_uuid_leaf(const format::ColumnDefinition& column) {
-    if (remove_nullable(column.type)->get_primitive_type() == TYPE_UUID) {
-        return true;
-    }
-    return std::ranges::any_of(column.children, contains_uuid_leaf);
-}
-
-} // namespace
 
 Status HudiReader::prepare_split(const format::SplitReadOptions& options) {
     const auto& hudi = options.current_range.table_format_params.hudi_params;
@@ -60,9 +48,6 @@ Status HudiReader::prepare_split(const format::SplitReadOptions& options) {
     RETURN_IF_ERROR(format::NativeTableReader::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
     // This native reader only receives Hudi base-file splits that do not require merging delta
     // logs. Hudi creates a new versioned base file for updates and compaction instead of modifying
     // an existing Parquet/ORC base file in place, so missing mtime does not make its page-cache key
@@ -102,65 +87,7 @@ Status HudiReader::annotate_file_schema(std::vector<format::ColumnDefinition>* f
         RETURN_IF_ERROR(format::annotate_file_schema_from_history(_scan_params, _split_schema_id,
                                                                   file_schema));
     }
-    for (const auto& table_column : _projected_columns) {
-        // Ordinary Hudi columns need no second file-schema lookup before the mapper runs.
-        if (!contains_uuid_leaf(table_column)) {
-            continue;
-        }
-        const auto* matched =
-                mode == format::TableColumnMappingMode::BY_FIELD_ID
-                        ? format::find_column_by_field_id(table_column, *file_schema, false)
-                        : format::find_column_by_name(table_column, *file_schema);
-        if (matched == nullptr) {
-            continue;
-        }
-        auto* file_column = &(*file_schema)[matched - file_schema->data()];
-        if (annotate_uuid_leaves(table_column, file_column, mode)) {
-            RETURN_IF_ERROR(_data_reader.reader->apply_uuid_types(file_column));
-        }
-    }
     return Status::OK();
-}
-
-bool HudiReader::annotate_uuid_leaves(const format::ColumnDefinition& table_column,
-                                      format::ColumnDefinition* file_column,
-                                      format::TableColumnMappingMode mode) {
-    const auto type = remove_nullable(table_column.type)->get_primitive_type();
-    if (type == TYPE_UUID) {
-        // The file reader validates the physical carrier; STRING UUIDs must remain text casts.
-        file_column->type = make_nullable(table_column.type);
-        return true;
-    }
-    const auto file_type = remove_nullable(file_column->type)->get_primitive_type();
-    if (type != file_type) {
-        return false;
-    }
-    if (type == TYPE_ARRAY || type == TYPE_MAP) {
-        DORIS_CHECK(table_column.children.size() == file_column->children.size());
-        bool changed = false;
-        for (size_t i = 0; i < table_column.children.size(); ++i) {
-            changed |=
-                    annotate_uuid_leaves(table_column.children[i], &file_column->children[i], mode);
-        }
-        return changed;
-    }
-    if (type == TYPE_STRUCT) {
-        bool changed = false;
-        for (const auto& table_child : table_column.children) {
-            const auto* matched =
-                    mode == format::TableColumnMappingMode::BY_FIELD_ID
-                            ? format::find_column_by_field_id(table_child, file_column->children,
-                                                              false)
-                            : format::find_column_by_name(table_child, file_column->children);
-            if (matched != nullptr) {
-                changed |= annotate_uuid_leaves(
-                        table_child, &file_column->children[matched - file_column->children.data()],
-                        mode);
-            }
-        }
-        return changed;
-    }
-    return false;
 }
 
 Status HudiHybridReader::init(format::TableReadOptions&& options) {
@@ -175,11 +102,9 @@ Status HudiHybridReader::prepare_split(const format::SplitReadOptions& options) 
     return _current_split_reader->prepare_split(options);
 }
 
-Status HudiHybridReader::build_physical_splits(const FileScanSplit& source_split,
-                                               std::vector<FileScanSplit>* splits,
-                                               bool* was_split) {
+Result<ScanSplitPlan> HudiHybridReader::build_physical_splits(const FileScanSplit& source_split) {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->build_physical_splits(source_split, splits, was_split);
+    return _current_split_reader->build_physical_splits(source_split);
 }
 
 Status HudiHybridReader::refresh_conjuncts(
@@ -204,11 +129,6 @@ Status HudiHybridReader::refresh_conjuncts(
 Status HudiHybridReader::get_block(Block* block, bool* eos) {
     DORIS_CHECK(_current_split_reader != nullptr);
     return _current_split_reader->get_block(block, eos);
-}
-
-bool HudiHybridReader::current_split_pruned() const {
-    DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_pruned();
 }
 
 bool HudiHybridReader::current_split_uses_aggregate_pushdown() const {

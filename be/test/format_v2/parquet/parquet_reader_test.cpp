@@ -71,7 +71,6 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
-#include "format_v2/column_mapper.h"
 #include "format_v2/expr/delete_predicate.h"
 #include "format_v2/file_reader.h"
 #include "format_v2/file_scan_context.h"
@@ -126,12 +125,16 @@ void annotate_variant_schema(const std::string& file_path) {
             deserialize_thrift_msg(file_bytes.data() + footer_offset, &thrift_size, true, &metadata)
                     .ok());
     input.close();
-    const auto schema_it = std::ranges::find_if(
-            metadata.schema, [](const auto& element) { return element.name == "v"; });
-    DORIS_CHECK(schema_it != metadata.schema.end());
-    schema_it->__set_logicalType(tparquet::LogicalType());
-    schema_it->logicalType.__set_VARIANT(tparquet::VariantType());
-    schema_it->logicalType.VARIANT.__set_specification_version(1);
+    bool annotated = false;
+    for (auto& element : metadata.schema) {
+        if (element.name == "v") {
+            element.__set_logicalType(tparquet::LogicalType());
+            element.logicalType.__set_VARIANT(tparquet::VariantType());
+            element.logicalType.VARIANT.__set_specification_version(1);
+            annotated = true;
+        }
+    }
+    DORIS_CHECK(annotated);
 
     file_bytes.resize(footer_offset);
     std::vector<uint8_t> footer;
@@ -263,7 +266,7 @@ const ColumnType& nullable_nested_column(const Block& block, size_t position) {
 class Int32GreaterThanExpr final : public VExpr {
 public:
     Int32GreaterThanExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
         _fn.name.function_name = "gt";
@@ -319,9 +322,7 @@ class VariantPathMetadataExpr : public VExpr {
 public:
     VariantPathMetadataExpr(std::string name, DataTypePtr type,
                             TExprNodeType::type node_type = TExprNodeType::FUNCTION_CALL)
-            : VExpr(std::move(type), false), _name(std::move(name)) {
-        set_node_type(node_type);
-    }
+            : VExpr(std::move(type), node_type), _name(std::move(name)) {}
 
     const std::string& expr_name() const override { return _name; }
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
@@ -403,7 +404,7 @@ VExprContextSPtr create_variant_int32_path_greater_than_conjunct(int column_id,
 class StructInt32ChildGreaterThanExpr final : public VExpr {
 public:
     StructInt32ChildGreaterThanExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _value(value) {}
 
@@ -449,7 +450,7 @@ VExprContextSPtr create_struct_int32_child_greater_than_conjunct(int column_id, 
 class Int32DictionaryEqualsExpr final : public VExpr {
 public:
     Int32DictionaryEqualsExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _value(value) {}
 
@@ -497,7 +498,8 @@ private:
 class DictionaryAcceptAllExpr final : public VExpr {
 public:
     explicit DictionaryAcceptAllExpr(int column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {}
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
+              _column_id(column_id) {}
 
     Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
                                size_t count, ColumnPtr& result_column) const override {
@@ -529,7 +531,7 @@ private:
 class Int32SumGreaterThanExpr final : public VExpr {
 public:
     Int32SumGreaterThanExpr(int left_column_id, int right_column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _left_column_id(left_column_id),
               _right_column_id(right_column_id),
               _value(value) {}
@@ -567,7 +569,7 @@ private:
 class NonDeterministicCountingInt32Expr final : public VExpr {
 public:
     NonDeterministicCountingInt32Expr(int column_id, std::vector<size_t>* executed_rows)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _executed_rows(executed_rows) {}
 
@@ -600,7 +602,7 @@ private:
 class SelectedRowsUnsafeCountingInt32Expr final : public VExpr {
 public:
     SelectedRowsUnsafeCountingInt32Expr(int column_id, std::vector<size_t>* executed_rows)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _executed_rows(executed_rows) {}
 
@@ -633,7 +635,7 @@ private:
 class StringInExpr final : public VExpr {
 public:
     StringInExpr(int column_id, std::vector<std::string> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _values(std::move(values)) {}
 
@@ -686,7 +688,7 @@ private:
 class StringEqualsExpr final : public VExpr {
 public:
     StringEqualsExpr(int column_id, std::string row_value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _row_value(std::move(row_value)) {}
 
@@ -719,7 +721,7 @@ private:
 class StringEqualsOrLengthEqualsExpr final : public VExpr {
 public:
     StringEqualsOrLengthEqualsExpr(int column_id, std::string row_value, size_t length)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _row_value(std::move(row_value)),
               _length(length) {}
@@ -2042,6 +2044,7 @@ TEST(FileReaderTest, CloseReleasesSharedIOContext) {
 class NewParquetReaderTest : public testing::Test {
 protected:
     doris::test::ScopedTempDirectory scoped_temp_dir_ {"parquet_reader_test"};
+    void read_variant_presence(const format::LocalColumnIndex& projection, Block* block);
     void check_variant_date_case(bool annotated, bool projected,
                                  const std::vector<std::optional<int32_t>>& days,
                                  const std::vector<std::string>& json);
@@ -2532,10 +2535,9 @@ TEST_F(NewParquetReaderTest, PhysicalSplitPlanningReturnsFormatLocalDescriptors)
             create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> splits;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&splits, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& splits = *plan;
     ASSERT_EQ(splits.size(), 3);
     for (size_t index = 0; index < splits.size(); ++index) {
         EXPECT_EQ(splits[index].format_split_id, cast_set<int64_t>(index));
@@ -2553,10 +2555,9 @@ TEST_F(NewParquetReaderTest, RowGroupSplitsShareOnlyParentFooterContext) {
                                 TEST_MTIME);
     ASSERT_TRUE(parent->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(parent->build_physical_splits(&children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(parent->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     ASSERT_EQ(children.size(), 3);
     ASSERT_NE(children[0].file_context, nullptr);
     for (size_t index = 0; index < children.size(); ++index) {
@@ -2570,9 +2571,9 @@ TEST_F(NewParquetReaderTest, RowGroupSplitsShareOnlyParentFooterContext) {
     auto sibling = create_reader(0, -1, &sibling_profile, false, nullptr, std::nullopt, false, {},
                                  TEST_MTIME);
     ASSERT_TRUE(sibling->init(&state).ok());
-    std::vector<format::PhysicalFileSplit> sibling_children;
-    ASSERT_TRUE(sibling->build_physical_splits(&sibling_children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto sibling_plan = TEST_TRY(sibling->build_physical_splits());
+    ASSERT_TRUE(sibling_plan.has_value());
+    const auto& sibling_children = *sibling_plan;
     ASSERT_EQ(sibling_children.size(), children.size());
     EXPECT_NE(sibling_children[0].file_context, children[0].file_context);
     EXPECT_EQ(sibling_profile.get_counter("FileFooterReadCalls")->value(), 1);
@@ -2630,10 +2631,9 @@ TEST_F(NewParquetReaderTest, PhysicalSplitsApplyOpenedRequestFooterPruning) {
     request->conjuncts.push_back(create_int32_greater_than_conjunct(0, 3));
     ASSERT_TRUE(reader->open(request).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     ASSERT_EQ(children.size(), 2);
     EXPECT_EQ(children[0].format_split_id, 3);
     EXPECT_EQ(children[1].format_split_id, 4);
@@ -2644,11 +2644,10 @@ TEST_F(NewParquetReaderTest, PhysicalSplitsApplyOpenedRequestFooterPruning) {
     auto all_pruned_request = std::make_shared<format::FileScanRequest>(*request);
     all_pruned_request->conjuncts = {create_int32_greater_than_conjunct(0, 10)};
     ASSERT_TRUE(all_pruned->open(all_pruned_request).ok());
-    children.clear();
-    was_split = false;
-    ASSERT_TRUE(all_pruned->build_physical_splits(&children, &was_split).ok());
-    EXPECT_TRUE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto pruned_plan = TEST_TRY(all_pruned->build_physical_splits());
+    ASSERT_TRUE(pruned_plan.has_value());
+    const auto& pruned_children = *pruned_plan;
+    EXPECT_TRUE(pruned_children.empty());
 }
 
 TEST_F(NewParquetReaderTest, PhysicalSplitsDeclineWhenUnusedChunkHasInvalidEnvelope) {
@@ -2669,11 +2668,8 @@ TEST_F(NewParquetReaderTest, PhysicalSplitsDeclineWhenUnusedChunkHasInvalidEnvel
             create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    EXPECT_FALSE(plan.has_value());
 
     auto request = std::make_shared<format::FileScanRequest>();
     request->non_predicate_columns.push_back(field_projection(0));
@@ -2700,10 +2696,9 @@ TEST_F(NewParquetReaderTest, PhysicalSplitsSkipEmptyRowGroupsBeforeAndBetweenDat
             create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     ASSERT_EQ(children.size(), 2);
     EXPECT_EQ(children[0].format_split_id, 1);
     EXPECT_EQ(children[1].format_split_id, 3);
@@ -2717,10 +2712,9 @@ TEST_F(NewParquetReaderTest, PhysicalSplitsCompleteAnAllEmptyFileWithoutChildren
             create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    EXPECT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     EXPECT_TRUE(children.empty());
 }
 
@@ -2733,11 +2727,8 @@ TEST_F(NewParquetReaderTest, PositiveRowRootOnlyFileKeepsInitializedReaderForCou
             create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    EXPECT_FALSE(plan.has_value());
 
     auto request = std::make_shared<format::FileScanRequest>();
     ASSERT_TRUE(reader->open(request).ok());
@@ -2877,15 +2868,10 @@ TEST_F(NewParquetReaderTest, RawByteArraysUseVarbinaryWithoutScanOption) {
     EXPECT_EQ(binary_profile.get_counter("RowGroupsFilteredByDictionary")->value(), 0);
 }
 
-// Scenario: Parquet is columnar and supports predicate/non-predicate split, nested projection and
-// file-layer pruning hints. The reader declares those scan-request capabilities by choosing
-// ParquetColumnMapper itself.
-TEST_F(NewParquetReaderTest, CreatesParquetColumnMapper) {
-    auto reader = create_reader();
-    auto mapper =
-            reader->create_column_mapper({.mode = format::TableColumnMappingMode::BY_FIELD_ID});
-
-    ASSERT_NE(dynamic_cast<format::ParquetColumnMapper*>(mapper.get()), nullptr);
+TEST_F(NewParquetReaderTest, AdvertisesIndependentPredicateAndVariantLeafProjections) {
+    const auto capabilities = create_reader()->projection_capabilities();
+    EXPECT_TRUE(capabilities.independent_predicate_projection);
+    EXPECT_TRUE(capabilities.variant_leaf_projection);
 }
 
 TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection) {
@@ -2933,7 +2919,7 @@ TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &row_group_projection, &residual_projections),
               1);
-    EXPECT_FALSE(row_group_projection.project_all_children);
+    EXPECT_FALSE(row_group_projection.is_full());
     EXPECT_EQ(residual_projections, 0);
 
     // A partially shredded object's ancestor residual contains unrelated keys. The requested field
@@ -2944,7 +2930,7 @@ TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &row_group_projection, &residual_projections),
               1);
-    EXPECT_FALSE(row_group_projection.project_all_children);
+    EXPECT_FALSE(row_group_projection.is_full());
     EXPECT_EQ(residual_projections, 0);
     row_group.columns[1].meta_data.statistics.__set_null_count(10);
 
@@ -2958,7 +2944,7 @@ TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection
                       row_group, *root, &row_group_projection, &residual_projections,
                       &full_projections),
               0);
-    EXPECT_TRUE(row_group_projection.project_all_children);
+    EXPECT_TRUE(row_group_projection.is_full());
     EXPECT_EQ(residual_projections, 0);
     EXPECT_EQ(full_projections, 1);
     row_group.columns[2].meta_data.__set_num_values(9);
@@ -2970,7 +2956,7 @@ TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection
                       row_group, *root, &row_group_projection, &residual_projections,
                       &full_projections),
               0);
-    EXPECT_TRUE(row_group_projection.project_all_children);
+    EXPECT_TRUE(row_group_projection.is_full());
     EXPECT_EQ(full_projections, 1);
     row_group.columns[2].meta_data.__set_num_values(10);
     row_group.columns[2].meta_data.__isset.statistics = false;
@@ -2981,7 +2967,7 @@ TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection
                       row_group, *root, &row_group_projection, &residual_projections,
                       &full_projections),
               0);
-    EXPECT_TRUE(row_group_projection.project_all_children);
+    EXPECT_TRUE(row_group_projection.is_full());
     EXPECT_EQ(full_projections, 1);
 }
 
@@ -3053,7 +3039,7 @@ TEST(ParquetVariantProjectionTest, PrunesResidualColumnsOnlyWhenStatisticsProveT
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &retained, &residual_projections),
               1);
-    EXPECT_FALSE(retained.project_all_children);
+    EXPECT_FALSE(retained.is_full());
     EXPECT_EQ(residual_projections, 1);
     ASSERT_EQ(retained.children.size(), 2);
     EXPECT_EQ(retained.children[0].local_id(), 0);
@@ -3114,7 +3100,7 @@ TEST(ParquetVariantProjectionTest, RepeatedVariantKeepsTheCompleteWrapper) {
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &finalized, &residual_projections, &full_projections),
               0);
-    EXPECT_TRUE(finalized.project_all_children);
+    EXPECT_TRUE(finalized.is_full());
     EXPECT_EQ(residual_projections, 0);
     EXPECT_EQ(full_projections, 1);
 }
@@ -3345,7 +3331,7 @@ TEST(ParquetVariantProjectionTest, FinalizesNestedVariantProjectionPerRowGroup) 
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &projection),
               1);
-    EXPECT_FALSE(projection.children[0].project_all_children);
+    EXPECT_FALSE(projection.children[0].is_full());
 
     // This projection does not read the residual, so a residual that carries values restores the
     // complete Variant.
@@ -3354,7 +3340,7 @@ TEST(ParquetVariantProjectionTest, FinalizesNestedVariantProjectionPerRowGroup) 
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &fallback),
               0);
-    EXPECT_TRUE(fallback.children[0].project_all_children);
+    EXPECT_TRUE(fallback.children[0].is_full());
 
     // Row-group null counts are per value, not per row, so a repeated Variant can never prove its
     // residual is empty either.
@@ -3363,7 +3349,7 @@ TEST(ParquetVariantProjectionTest, FinalizesNestedVariantProjectionPerRowGroup) 
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &repeated),
               0);
-    EXPECT_TRUE(repeated.children[0].project_all_children);
+    EXPECT_TRUE(repeated.children[0].is_full());
 }
 
 TEST_F(NewParquetReaderTest, ReadsAnnotatedVariantFallbackArrayLayouts) {
@@ -4141,7 +4127,7 @@ TEST_F(NewParquetReaderTest, WholeStructInt96HonoursPerChildTimestampSemantics) 
     projection.children.push_back(format::LocalColumnIndex::local(schema[0].children[1].local_id));
     projection.children.back().timestamp_is_adjusted_to_utc = true;
     // The children carry semantics only; the projection still selects the whole struct.
-    ASSERT_TRUE(projection.project_all_children);
+    ASSERT_TRUE(projection.is_full());
 
     auto request = std::make_shared<format::FileScanRequest>();
     request->non_predicate_columns.push_back(projection);
@@ -4196,6 +4182,61 @@ TEST_F(NewParquetReaderTest, CountComplexColumnUsesShapeOnlyPath) {
     EXPECT_GT(profile.get_counter("ParsePageHeaderNum")->value(), 0);
 }
 
+TEST_F(NewParquetReaderTest, ValueOnlyProjectionPreservesMapKeyStream) {
+    write_nullable_map_parquet_file(_file_path);
+    auto reader = create_reader();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    auto projection = format::LocalColumnIndex::partial_local(0);
+    projection.children.push_back(format::LocalColumnIndex::local(1));
+    ASSERT_TRUE(format::FileScanRequestBuilder(request.get())
+                        .add_non_predicate_column(projection)
+                        .ok());
+    ASSERT_TRUE(reader->open(request).ok());
+    Block block;
+    block.insert({schema[0].type, schema[0].name});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 5);
+    EXPECT_TRUE(block.get_by_position(0).column->is_null_at(1));
+    const auto& map = assert_cast<const ColumnMap&>(
+            block.get_by_position(0).get_nullable_column().get_nested_column());
+    ASSERT_EQ(map.get_keys().size(), 3);
+    const auto& keys = assert_cast<const ColumnNullable&>(map.get_keys()).get_nested_column();
+    EXPECT_EQ(keys.get_int(2), 30);
+    EXPECT_TRUE(map.get_values().is_null_at(2));
+    EXPECT_EQ(map.get_offsets()[2], 1);
+}
+
+TEST_F(NewParquetReaderTest, ChildlessPartialReadsWholeArray) {
+    write_nullable_string_list_parquet_file(_file_path);
+    auto reader = create_reader();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {format::LocalColumnIndex::partial_local(0)};
+    request->local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+    ASSERT_TRUE(reader->open(request).ok());
+    Block block;
+    block.insert({schema[0].type, schema[0].name});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 5);
+    EXPECT_TRUE(block.check_type_and_column().ok());
+    EXPECT_TRUE(block.get_by_position(0).column->is_null_at(1));
+    const auto& array = assert_cast<const ColumnArray&>(
+            block.get_by_position(0).get_nullable_column().get_nested_column());
+    EXPECT_EQ(array.get_offsets()[2], array.get_offsets()[0]);
+    EXPECT_GT(array.get_offsets()[4], array.get_offsets()[3]);
+}
+
 TEST_F(NewParquetReaderTest, CountArrayColumnUsesLevelsOnlyPath) {
     write_nullable_string_list_parquet_file(_file_path);
     RuntimeProfile profile("count_array_levels_only_path");
@@ -4216,6 +4257,114 @@ TEST_F(NewParquetReaderTest, CountArrayColumnUsesLevelsOnlyPath) {
     EXPECT_EQ(result.count, 4);
     ASSERT_NE(profile.get_counter("MaterializationTime"), nullptr);
     EXPECT_EQ(profile.get_counter("MaterializationTime")->value(), 0);
+}
+
+void write_struct_with_variant_file(const std::string& file_path) {
+    auto metadata = std::make_shared<arrow::BinaryBuilder>();
+    auto residual = std::make_shared<arrow::BinaryBuilder>();
+    auto typed = std::make_shared<arrow::Date32Builder>();
+    const auto type = arrow::struct_({arrow::field("metadata", arrow::binary(), false),
+                                      arrow::field("value", arrow::binary()),
+                                      arrow::field("typed_value", arrow::date32())});
+    arrow::StructBuilder physical(type, arrow::default_memory_pool(), {metadata, residual, typed});
+    for (int day : {7, 8, 9}) {
+        ASSERT_NO_FATAL_FAILURE(
+                append_variant_date(physical, metadata, residual, typed, day, true));
+    }
+    auto variant = physical.Finish().ValueOrDie();
+    auto field = arrow::field("v", type, false);
+    // The second row has a NULL inner STRUCT and the third has a NULL outer STRUCT.
+    auto inner = arrow::StructArray::Make({variant}, {field}, arrow::Buffer::FromString("\x01"))
+                         .ValueOrDie();
+    auto outer = arrow::StructArray::Make({inner, variant},
+                                          {arrow::field("inner", inner->type()), field},
+                                          arrow::Buffer::FromString("\x03"))
+                         .ValueOrDie();
+    auto table =
+            arrow::Table::Make(arrow::schema({arrow::field("payload", outer->type())}), {outer});
+    auto output = arrow::io::FileOutputStream::Open(file_path).ValueOrDie();
+    ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 3).ok());
+    ASSERT_TRUE(output->Close().ok());
+    annotate_variant_schema(file_path);
+}
+
+void NewParquetReaderTest::read_variant_presence(const format::LocalColumnIndex& projection,
+                                                 Block* block) {
+    ASSERT_NO_FATAL_FAILURE(write_struct_with_variant_file(_file_path));
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto reader = create_reader();
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 1);
+    auto request = std::make_shared<format::FileScanRequest>();
+    ASSERT_TRUE(format::FileScanRequestBuilder(request.get())
+                        .add_non_predicate_column(projection)
+                        .ok());
+    ASSERT_TRUE(reader->open(request).ok());
+    format::ColumnDefinition projected;
+    ASSERT_TRUE(format::project_column_definition(schema[0], projection, &projected).ok());
+    *block = build_file_block({projected});
+    size_t rows = 0;
+    bool eof = false;
+    auto status = reader->get_block(block, &rows, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows, 3);
+    EXPECT_EQ(block->get_by_position(0).get_nullable_column().get_null_map_data(),
+              NullMap({0, 0, 1}));
+}
+
+TEST_F(NewParquetReaderTest, StructPresenceSkipsHistoricalVariant) {
+    Block block;
+    ASSERT_NO_FATAL_FAILURE(
+            read_variant_presence(format::LocalColumnIndex::nullability_only(0), &block));
+    EXPECT_NE(check_and_get_column<ColumnUInt8>(
+                      block.get_by_position(0).get_nullable_column().get_nested_column()),
+              nullptr);
+}
+
+TEST_F(NewParquetReaderTest, NestedStructPresenceKeepsSelectedVariantSibling) {
+    auto projection = format::LocalColumnIndex::partial_local(0);
+    projection.children = {format::LocalColumnIndex::nullability_only(0),
+                           format::LocalColumnIndex::local(1)};
+    Block block;
+    ASSERT_NO_FATAL_FAILURE(read_variant_presence(projection, &block));
+    const auto& tuple = assert_cast<const ColumnStruct&>(
+            block.get_by_position(0).get_nullable_column().get_nested_column());
+    EXPECT_FALSE(tuple.get_column(0).is_null_at(0));
+    EXPECT_TRUE(tuple.get_column(0).is_null_at(1));
+    const auto& values =
+            assert_cast<const ColumnVariantV2&>(*remove_nullable(tuple.get_column_ptr(1)));
+    EXPECT_EQ(values.get_value_ref(0).get_date(), 7);
+    EXPECT_EQ(values.get_value_ref(1).get_date(), 8);
+}
+
+TEST_F(NewParquetReaderTest, ReadStructPresenceWithScalarAndRepeatedFirstLeaf) {
+    ASSERT_NO_FATAL_FAILURE(write_nullable_struct_with_list_parquet_file(_file_path));
+    RuntimeProfile profile("struct_presence");
+    auto reader = create_reader(0, -1, &profile);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    Block block;
+    for (int32_t i : {0, 1}) {
+        request->non_predicate_columns.push_back(format::LocalColumnIndex::nullability_only(i));
+        request->local_positions.emplace(format::LocalColumnId(i), format::LocalIndex(i));
+        block.insert({make_nullable(std::make_shared<DataTypeUInt8>()), std::to_string(i)});
+    }
+    ASSERT_TRUE(reader->open(request).ok());
+    size_t rows = 0;
+    bool eof = false;
+    auto status = reader->get_block(&block, &rows, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows, 5);
+    for (size_t i : {0, 1}) {
+        const auto& carrier = block.get_by_position(i).column;
+        ASSERT_EQ(carrier->size(), rows);
+        for (size_t row = 0; row < rows; ++row) {
+            EXPECT_EQ(carrier->is_null_at(row), row == 1);
+        }
+    }
 }
 
 TEST_F(NewParquetReaderTest, CountStructColumnUsesLevelsOnlyPath) {
@@ -4969,6 +5118,150 @@ TEST_F(NewParquetReaderTest, RespectsConfiguredBatchSize) {
     EXPECT_EQ(rows, 0);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Compare cache fill and hit with the same row oracle.
+TEST_F(NewParquetReaderTest, ConditionCacheFineRoundTrip) {
+    write_condition_cache_parquet_file(_file_path);
+    for (int batch : {257, 512, 4096}) {
+        for (int threshold : {-1, 256, 3590, 4070}) {
+            auto bits = std::make_shared<std::vector<bool>>(2, false);
+            auto tracker =
+                    MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-test");
+            auto fine = FineFilter::create(0, 2, tracker);
+            ASSERT_TRUE(fine);
+            for (bool hit : {false, true}) {
+                auto io_ctx = std::make_shared<io::IOContext>();
+                RuntimeProfile profile("scan");
+                auto reader = create_reader(0, -1, &profile, false, io_ctx);
+                reader->set_batch_size(batch);
+                RuntimeState state {TQueryOptions(), TQueryGlobals()};
+                ASSERT_TRUE(reader->init(&state).ok());
+                std::vector<format::ColumnDefinition> schema;
+                ASSERT_TRUE(reader->get_schema(&schema).ok());
+                auto request = std::make_shared<format::FileScanRequest>();
+                request->predicate_columns = {field_projection(0)};
+                request->conjuncts.push_back(create_int32_greater_than_conjunct(0, threshold));
+                use_schema_order_positions(request.get(), schema);
+                ASSERT_TRUE(reader->open(request).ok());
+                auto ctx = std::make_shared<ConditionCacheContext>();
+                ctx->is_hit = hit;
+                ctx->fine = fine;
+                ctx->filter_result = bits;
+                reader->set_condition_cache_context(ctx);
+                bool eof = false;
+                int32_t expected = threshold + 1;
+                while (!eof) {
+                    Block block = build_file_block(schema);
+                    size_t rows = 0;
+                    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+                    if (rows) {
+                        const auto& c = nullable_nested_column<ColumnInt32>(block, 0);
+                        for (size_t i = 0; i < rows; ++i) {
+                            ASSERT_EQ(c.get_element(i), expected++);
+                        }
+                    }
+                }
+                ASSERT_EQ(expected, 4096);
+                EXPECT_EQ(io_ctx->condition_cache_filtered_rows,
+                          hit && threshold >= 2048 ? 2048 : 0);
+                ASSERT_EQ(bits->size(), 2);
+                EXPECT_EQ((*bits)[0], threshold < 2047);
+                ASSERT_TRUE((*bits)[1]);
+                auto* counter = profile.get_counter("ConditionCacheFineFilteredRows");
+                ASSERT_NE(counter, nullptr);
+                if (batch == 257 && threshold == 256) {
+                    // [256,384) straddles the batch boundary. Rows 257..383 must survive.
+                    EXPECT_EQ(fine->keep[2], 0xff);
+                    EXPECT_EQ(counter->value(), hit ? 256 : 0);
+                }
+                if (hit && threshold == 4070) {
+                    EXPECT_GT(counter->value(), 0);
+                }
+                if (threshold == -1 || (batch == 4096 && threshold == 3590)) {
+                    EXPECT_EQ(counter->value(), 0);
+                    for (size_t j = 0; j < fine->bytes; ++j) {
+                        EXPECT_EQ(fine->keep[j], 0xff);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Check both children on fill and hit with one shared bitmap.
+TEST_F(NewParquetReaderTest, ConditionCacheFineAcrossUnalignedChildren) {
+    // Skip the first group. The children [2048,5120) and [5120,8192) share granule 2.
+    std::vector<int32_t> left(3072, -1);
+    std::vector<int32_t> right(3072, -1);
+    left[13] = 2061;
+    left[2048] = 4096;
+    right[0] = 5120;
+    right[3071] = 8191;
+    write_parquet_file_with_explicit_row_groups(_file_path,
+                                                {std::vector<int32_t>(2048, 1), left, right});
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    // The parent and both children must identify the same version to share the footer.
+    constexpr int64_t TEST_MTIME = 767676;
+    auto parent =
+            create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
+    ASSERT_TRUE(parent->init(&state).ok());
+    const auto plan = TEST_TRY(parent->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    ASSERT_EQ(plan->size(), 3);
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-split");
+    auto fine = FineFilter::create(1, 3, tracker);
+    ASSERT_TRUE(fine);
+    auto merged = std::make_shared<std::vector<bool>>(3, false);
+    for (bool hit : {false, true}) {
+        std::vector<int64_t> ids;
+        for (size_t index : {1, 2}) {
+            const auto& child = (*plan)[index];
+            RuntimeProfile profile("child");
+            auto reader = create_reader(child.start_offset, child.size, &profile, false, nullptr,
+                                        std::nullopt, false, {}, TEST_MTIME, std::nullopt, false,
+                                        child.file_context, child.format_split_id);
+            reader->set_batch_size(512);
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<format::ColumnDefinition> schema;
+            ASSERT_TRUE(reader->get_schema(&schema).ok());
+            auto request = std::make_shared<format::FileScanRequest>();
+            request->predicate_columns = {field_projection(0)};
+            request->conjuncts.push_back(create_int32_greater_than_conjunct(0, 0));
+            use_schema_order_positions(request.get(), schema);
+            ASSERT_TRUE(reader->open(request).ok());
+            auto ctx = std::make_shared<ConditionCacheContext>();
+            ctx->fine = fine;
+            ctx->is_hit = hit;
+            ctx->base_granule = 1;
+            ctx->filter_result = hit ? merged : std::make_shared<std::vector<bool>>(2, false);
+            reader->set_condition_cache_context(ctx);
+            bool eof = false;
+            while (!eof) {
+                Block block = build_file_block(schema);
+                size_t rows = 0;
+                ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+                const auto column = remove_nullable(block.get_by_position(0).column);
+                for (size_t i = 0; i < rows; ++i) {
+                    ids.push_back(column->get_int(i));
+                }
+            }
+            if (!hit) {
+                ASSERT_EQ(ctx->base_granule, index);
+                ASSERT_EQ(*ctx->filter_result, std::vector<bool>({true, true}));
+                (*merged)[index - 1] = true;
+                (*merged)[index] = true;
+            }
+            auto* counter = profile.get_counter("ConditionCacheFineFilteredRows");
+            ASSERT_NE(counter, nullptr);
+            // Each child can prune all but one 16-row group in its complete granule.
+            EXPECT_EQ(counter->value(), hit ? 2048 - 16 : 0);
+        }
+        EXPECT_EQ(ids, std::vector<int64_t>({2061, 4096, 5120, 8191}));
+        for (size_t byte = 16; byte < 32; ++byte) {
+            EXPECT_EQ(fine->keep[byte], 0xff);
+        }
+    }
+}
+
 TEST_F(NewParquetReaderTest, ConditionCacheMissMarksSurvivingGranules) {
     write_condition_cache_parquet_file(_file_path);
     auto reader = create_reader();
@@ -5227,11 +5520,8 @@ TEST_F(NewParquetReaderTest, MutableUnknownVersionDeclinesPhysicalSplitRefinemen
     auto reader = create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, 0);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    EXPECT_FALSE(plan.has_value());
 }
 
 TEST_F(NewParquetReaderTest, NativeFooterSizeIsBoundedBeforeMetadataAllocation) {
@@ -6880,7 +7170,8 @@ TEST_F(NewParquetReaderTest, RowPositionReaderUsesFileLocalPositionsForScanRange
 class YearZeroDatePredicate final : public VExpr {
 public:
     explicit YearZeroDatePredicate(bool is_null)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _is_null(is_null) {}
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
+              _is_null(is_null) {}
     const std::string& expr_name() const override { return _name; }
     void collect_slot_column_ids(std::set<int>& ids) const override { ids.insert(0); }
     bool can_evaluate_zonemap_filter() const override { return true; }

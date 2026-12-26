@@ -46,6 +46,14 @@ suite("test_stream_load_compress_type", "load_p0") {
         }
     }
 
+    def decodedRows = {
+        sql """select k00, k17, cast(k18 as string) from ${tableName}
+               order by k00, k17, cast(k18 as string)"""
+    }
+    sql "sync"
+    def reference = decodedRows()
+    assertEquals(20, reference.size())
+
     streamLoad {
         table "${tableName}"
         set 'column_separator', '|'
@@ -195,6 +203,10 @@ suite("test_stream_load_compress_type", "load_p0") {
                 assertTrue(json.LoadBytes > 0)
         }
     }
+
+    // All eight loads, including the two LZO aliases, must preserve the same values.
+    sql "sync"
+    assertEquals(reference.collectMany { row -> [row] * 8 }, decodedRows())
 
     streamLoad {
         table "${tableName}"

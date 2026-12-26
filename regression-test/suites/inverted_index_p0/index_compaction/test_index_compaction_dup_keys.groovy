@@ -37,7 +37,7 @@ suite("test_index_compaction_dup_keys", "nonConcurrent") {
     def get_rowset_count = { tablets ->
         int rowsetCount = 0
         for (def tablet in tablets) {
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())

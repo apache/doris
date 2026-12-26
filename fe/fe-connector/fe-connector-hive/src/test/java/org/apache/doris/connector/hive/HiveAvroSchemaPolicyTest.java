@@ -68,9 +68,38 @@ public class HiveAvroSchemaPolicyTest {
     @Test
     public void everyPlanningEntryRejectsUnsupportedReaderResolution() {
         HiveTableHandle table = handle(Map.of(LITERAL, DEFAULT_SEVEN), Map.of());
-        ConnectorScanRequest request = ConnectorScanRequest.builder(table, Collections.emptyList()).build();
+        ConnectorScanRequest request = ConnectorScanRequest.builder(table, Collections.emptyList())
+                .backendCapabilities(Collections.singleton("native-avro-reader")).build();
         Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(session, request));
         Assertions.assertThrows(DorisConnectorException.class, () -> provider.streamSplits(session, request));
+    }
+
+    @Test
+    public void requiresNativeReaderBeforePlanningOrOpeningSplitSources() {
+        ConnectorScanRequest request = ConnectorScanRequest.builder(handle(Map.of(), Map.of()), Collections.emptyList())
+                .requiredPartitions(List.of("p=one")).build();
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.planScan(session, request)).getMessage().contains("native-avro-reader"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> provider.streamSplits(session, request));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.streamPartitionSources(session, request, 1, 1));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.planScanForPartitionBatch(session, request, List.of("p=one")));
+    }
+
+    @Test
+    public void matchesCharColumnsIgnoringCaseInReaderSchemaAndMetastore() {
+        String type = "{\"type\":\"string\",\"logicalType\":\"varchar\",\"maxLength\":3}";
+        String literal = GENERATED.replace("\"int\"", type).replace("\"v\"", "\"V\"");
+        HiveTableHandle schema = handle(Map.of(LITERAL, literal), Map.of());
+        HiveTableHandle hms = handle(Map.of(), Map.of()).toBuilder()
+                .avroStringCoercionColumns(Collections.singleton("V")).build();
+        for (HiveTableHandle table : List.of(schema, hms)) {
+            Assertions.assertThrows(DorisConnectorException.class, () -> HiveAvroSchemaPolicy.validate(
+                    table, HiveFileFormat.AVRO, List.of(new HiveColumnHandle("v", "VARCHAR", false))));
+            Assertions.assertDoesNotThrow(() -> HiveAvroSchemaPolicy.validate(table, HiveFileFormat.AVRO,
+                    List.of(new HiveColumnHandle("v", "VARCHAR", true), new HiveColumnHandle("id", "INT", false))));
+        }
     }
 
     @Test

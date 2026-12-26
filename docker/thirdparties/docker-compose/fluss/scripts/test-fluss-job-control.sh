@@ -78,6 +78,8 @@ INIT_DEADLINE_EPOCH=$(($(date +%s) + 60))
 TIERING_CANCEL_WAIT_SECONDS=1
 
 bounded_command_timeout() {
+    # Neither list nor cancel may use the 3000-second initialization deadline.
+    (( $1 <= $(date +%s) + TIERING_CANCEL_WAIT_SECONDS )) || return 1
     printf '5\n'
 }
 
@@ -135,5 +137,16 @@ export FAKE_FLINK_MODE=accepted-timeout
 run_fixture_gate "${accepted_marker}" >"${TEST_DIR}/accepted-timeout.log" 2>&1
 test -f "${accepted_marker}"
 test -f "${FAKE_FLINK_STATE}/cancelled"
+
+for prefix in LAKEROWS READABLE; do
+    marker="$prefix:lake_log=4"
+    printf '| %s0 |\n' "$marker" >"$TEST_DIR/count"
+    if has_count_marker "$marker" "$TEST_DIR/count"; then
+        echo "expected an exact count, accepted 40 as 4" >&2
+        exit 1
+    fi
+    printf '|   %s  |\n' "$marker" >>"$TEST_DIR/count"
+    has_count_marker "$marker" "$TEST_DIR/count"
+done
 
 echo "fluss job-control tests passed"
