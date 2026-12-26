@@ -1318,10 +1318,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      * attached to the statement that produced the layout: CREATE MATERIALIZED VIEW, or a refresh
      * re-normalizing the same query SQL.
      *
-     * <p>Targets whose visible column the analyzer stores under a generated name (an unnamed aggregate
-     * such as {@code SUM(v1)} is stored as {@code __sum_1}) are skipped: their state column name cannot
-     * be mapped from the plan at all, so their incremental refresh was never maintainable and the check
-     * has nothing to compare against. Their hidden state columns are still checked.
+     * <p>At CREATE, the result sink can already name an unnamed aggregate {@code __sum_1} while the
+     * aggregate still names it {@code SUM(v1)}. Incremental refresh binds the persisted names before
+     * normalization in {@link IvmIncrRefreshManager}.
      */
     private void validateAggStateColumnsPersisted(Plan normalizedPlan) {
         IvmAggMeta aggMeta = rewriteResult.getAggMeta();
@@ -1342,9 +1341,6 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                 .collect(Collectors.toSet());
         List<Slot> requiredStateSlots = new ArrayList<>();
         requiredStateSlots.add(aggMeta.getGroupCountSlot());
-        // A visible column the analyzer stores under a generated name (an unnamed aggregate such as
-        // COUNT(v1), or a hidden state column the pool shared with it) cannot be checked by name: the MV
-        // renames it after normalize, so its incremental refresh was never maintainable.
         Set<String> generatedColumnNames = aggMeta.getAggTargets().stream()
                 .filter(IvmAggTarget::visibleColumnNameIsGenerated)
                 .map(target -> target.getVisibleSlot().getName())
