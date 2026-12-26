@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 package org.apache.doris.regression.util
-import org.apache.doris.regression.util.Http
+import org.apache.doris.regression.Config
 import org.codehaus.groovy.runtime.IOGroovyMethods
 import org.apache.doris.regression.suite.Suite
 import org.slf4j.Logger
@@ -43,6 +43,13 @@ class DebugPoint {
         return "${scheme}://${host}:${httpPort}${path}"
     }
 
+    private static void postDebugPoint(String url, NodeType type, Config config) {
+        // Direct static callers without a suite keep the legacy HTTP defaults.
+        def result = config == null ? Http.POST(url, null, true)
+                : Http.POST(url, null, true, config.feHttpUser, config.feHttpPassword)
+        Http.checkHttpResult(result, type)
+    }
+
     /* Enable debug point in regression
      * Note: set BE config::enable_debug_points = true to take effect
      * Parameters:
@@ -52,13 +59,13 @@ class DebugPoint {
      *    name:        debug point name
      *    params:      timeout, execute, or other customized input params
      */
-    static def enableDebugPoint(String host, int httpPort, NodeType type, String name, Map<String, String> params = null) {
+    static def enableDebugPoint(String host, int httpPort, NodeType type, String name,
+                                 Map<String, String> params = null, Config config = null) {
         def url = buildDebugPointUrl(host, httpPort, '/api/debug_point/add/' + name)
         if (params != null && params.size() > 0) {
             url += '?' + params.collect((k, v) -> k + '=' + v).join('&')
         }
-        def result = Http.POST(url, null, true)
-        Http.checkHttpResult(result, type)
+        postDebugPoint(url, type, config)
     }
 
     /* Disable debug point in regression
@@ -68,10 +75,9 @@ class DebugPoint {
      *    type:        NodeType.BE or NodeType.FE
      *    name:        debug point name
      */
-    static def disableDebugPoint(String host, int httpPort, NodeType type, String name) {
+    static def disableDebugPoint(String host, int httpPort, NodeType type, String name, Config config = null) {
         def url = buildDebugPointUrl(host, httpPort, '/api/debug_point/remove/' + name)
-        def result = Http.POST(url, null, true)
-        Http.checkHttpResult(result, type)
+        postDebugPoint(url, type, config)
     }
 
     /* Disable all debug points in regression
@@ -80,10 +86,9 @@ class DebugPoint {
      *    httpPort:    http port of target node
      *    type:        NodeType.BE or NodeType.FE
      */
-    static def clearDebugPoints(String host, int httpPort, NodeType type) {
+    static def clearDebugPoints(String host, int httpPort, NodeType type, Config config = null) {
         def url = buildDebugPointUrl(host, httpPort, '/api/debug_point/clear')
-        def result = Http.POST(url, null, true)
-        Http.checkHttpResult(result, type)
+        postDebugPoint(url, type, config)
     }
 
     def operateDebugPointForAllFEs(Closure closure) {
@@ -112,7 +117,7 @@ class DebugPoint {
                 logger.info("skip for BE $host:$port")
                 return
             }
-            enableDebugPoint(host, port, NodeType.BE, name, params)
+            enableDebugPoint(host, port, NodeType.BE, name, params, suite.context.config)
         })
     }
 
@@ -130,7 +135,7 @@ class DebugPoint {
                 logger.info("skip for BE $host:$port")
                 return
             }
-            enableDebugPoint(host, port, NodeType.BE, name, params)
+            enableDebugPoint(host, port, NodeType.BE, name, params, suite.context.config)
         })
     }
 
@@ -142,7 +147,7 @@ class DebugPoint {
                 logger.info("skip for BE $host:$port")
                 return
             }
-            disableDebugPoint(host, port, NodeType.BE, name)
+            disableDebugPoint(host, port, NodeType.BE, name, suite.context.config)
         }
     }
 
@@ -154,7 +159,7 @@ class DebugPoint {
                 logger.info("skip for BE $host:$port")
                 return
             }
-            clearDebugPoints(host, port, NodeType.BE)
+            clearDebugPoints(host, port, NodeType.BE, suite.context.config)
         }
     }
 
@@ -176,7 +181,7 @@ class DebugPoint {
                 logger.info("skip for FE $host:$port")
                 return
             }
-            enableDebugPoint(host, port, NodeType.FE, name, params)
+            enableDebugPoint(host, port, NodeType.FE, name, params, suite.context.config)
         })
     }
 
@@ -187,7 +192,7 @@ class DebugPoint {
                 logger.info("skip for FE $host:$port")
                 return
             }
-            disableDebugPoint(host, port, NodeType.FE, name)
+            disableDebugPoint(host, port, NodeType.FE, name, suite.context.config)
         }
     }
 
@@ -198,7 +203,7 @@ class DebugPoint {
                 logger.info("skip for FE $host:$port")
                 return
             }
-            clearDebugPoints(host, port, NodeType.FE)
+            clearDebugPoints(host, port, NodeType.FE, suite.context.config)
         }
     }
 }
