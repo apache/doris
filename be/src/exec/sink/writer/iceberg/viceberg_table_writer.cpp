@@ -34,6 +34,7 @@
 #include "core/data_type_serde/data_type_serde.h"
 #include "exec/sink/writer/external_file_writer_compatibility.h"
 #include "exec/sink/writer/iceberg/iceberg_partition_path.h"
+#include "exec/sink/writer/iceberg/iceberg_partition_route.h"
 #include "exec/sink/writer/iceberg/iceberg_write_validator.h"
 #include "exec/sink/writer/iceberg/partition_transformers.h"
 #include "exec/sink/writer/iceberg/viceberg_partition_writer.h"
@@ -575,31 +576,31 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                                                                                      0));
             }
         }
+        iceberg::PartitionRouteCache routes(transformed_block, _iceberg_partition_columns);
         for (int i = 0; i < output_block.rows(); ++i) {
-            std::optional<IcebergPartitionData> partition_data;
-            try {
-                partition_data = _get_partition_data(&transformed_block, i);
-            } catch (doris::Exception& e) {
-                return e.to_status();
+            auto* slot = routes.probe(i);
+            if (slot && slot->positions) {
+                slot->positions->push_back(i);
+                continue;
             }
+
             std::string partition_name;
             try {
-                partition_name = _partition_to_writer_key(partition_data.value());
-            } catch (doris::Exception& e) {
+                partition_name =
+                        _partition_to_writer_key(_get_partition_data(&transformed_block, i));
+            } catch (const doris::Exception& e) {
                 return e.to_status();
             }
             auto create_and_open_writer =
-                    [&](const std::string& partition_name, int position,
-                        const std::string* file_name, int file_name_index,
-                        std::shared_ptr<IPartitionWriterBase>& writer_ptr) -> Status {
+                    [&](const std::string* file_name, int file_name_index,
+                        std::shared_ptr<IPartitionWriterBase>& writer) -> Status {
                 try {
-                    auto writer = _create_partition_writer(&transformed_block, position, file_name,
-                                                           file_name_index);
+                    writer = _create_partition_writer(&transformed_block, i, file_name,
+                                                      file_name_index);
                     RETURN_IF_ERROR(writer->open(_state, _operator_profile, _row_desc));
-                    _partitions_to_writers.insert({partition_name, writer});
+                    _partitions_to_writers.emplace(partition_name, writer);
                     _publish_active_writers();
-                    writer_ptr = writer;
-                } catch (doris::Exception& e) {
+                } catch (const doris::Exception& e) {
                     return e.to_status();
                 }
                 return Status::OK();
@@ -620,7 +621,7 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                             _partitions_to_writers.size(), _partitions_to_writers.size() + 1,
                             config::table_sink_partition_write_max_partition_nums_per_writer);
                 }
-                RETURN_IF_ERROR(create_and_open_writer(partition_name, i, nullptr, 0, writer));
+                RETURN_IF_ERROR(create_and_open_writer(nullptr, 0, writer));
             } else {
                 // Keep writers with pending rows open until the write loop below, even if
                 // the file header alone exceeds the target during dispatch.
@@ -634,18 +635,20 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                     }
                     _partitions_to_writers.erase(writer_iter);
                     _publish_active_writers();
-                    RETURN_IF_ERROR(create_and_open_writer(partition_name, i, &file_name,
-                                                           file_name_index + 1, writer));
+                    RETURN_IF_ERROR(
+                            create_and_open_writer(&file_name, file_name_index + 1, writer));
                 } else {
                     writer = writer_iter->second;
                 }
             }
-            auto writer_pos_iter = writer_positions.find(writer);
-            if (writer_pos_iter == writer_positions.end()) {
-                IColumn::Permutation rows {static_cast<size_t>(i)};
-                writer_positions.insert({writer, std::move(rows)});
-            } else {
-                writer_pos_iter->second.push_back(static_cast<size_t>(i));
+            // Misses and uncached rows can resolve to a writer with pending rows
+            // (including different NaN encodings). Append each row exactly once.
+            auto [it, inserted] = writer_positions.try_emplace(writer, 1, static_cast<size_t>(i));
+            if (!inserted) {
+                it->second.push_back(i);
+            }
+            if (slot) {
+                slot->positions = &it->second;
             }
         }
     }

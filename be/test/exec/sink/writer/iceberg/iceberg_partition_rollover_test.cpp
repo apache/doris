@@ -20,6 +20,7 @@
 
 #include <filesystem>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <string>
@@ -27,6 +28,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/config.h"
+#include "common/exception.h"
 #include "core/block/block.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -37,8 +40,12 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
+#include "util/defer_op.h"
 
 namespace doris {
 namespace {
@@ -181,6 +188,53 @@ TEST_F(IcebergBlockRolloverTest, DoesNotRollAtExactTarget) {
     state.append_iceberg_commit_datas(&files);
     ASSERT_EQ(1, files.size());
     EXPECT_EQ(6, files.front().row_count);
+}
+
+DORIS_TEST_CONFIG(IcebergBlockRolloverTest, RowListOomAfterRolloverCleansBothFiles) {
+    config::mem_tracker_consume_min_size_bytes = 1 << 20;
+}
+
+TEST_F(IcebergBlockRolloverTest, RowListOomAfterRolloverCleansBothFiles) {
+    ASSERT_NO_FATAL_FAILURE(init_writer(1));
+    ASSERT_TRUE(write_dates().ok());
+
+    // Prepare the input outside the limit. The INT month column fits in 12 KiB,
+    // but growing the pending row list to hold 1800 size_t entries cannot.
+    DateV2Value<DateV2ValueType> date;
+    date.unchecked_set_time(1970, 1, 1, 0, 0, 0);
+    Block block({{ColumnDateV2::create(1800, date.to_date_int_val()), type, "d"}});
+    Status status;
+    {
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                        "iceberg-rollover", 12 * 1024);
+        tracker->set_enable_check_limit(true);
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        const bool wait_gc = memory.wait_gc();
+        Defer restore([&] {
+            if (wait_gc) {
+                memory.enable_wait_gc();
+            } else {
+                memory.disable_wait_gc();
+            }
+        });
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = writer->write_prepared_block(block), status);
+    }
+    ASSERT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, status.code()) << status;
+    ASSERT_EQ(1, writer->active_writers()->size());
+    EXPECT_EQ(1, writer->active_writers()->front()->file_name_index());
+    const auto path = dir.path() / "p=1970-01";
+    using Iterator = std::filesystem::directory_iterator;
+    EXPECT_EQ(2, std::distance(Iterator(path), Iterator()));
+
+    ASSERT_TRUE(writer->close(status).ok());
+    EXPECT_TRUE(writer->active_writers()->empty());
+    EXPECT_TRUE(std::filesystem::is_empty(path));
+    std::vector<TIcebergCommitData> files;
+    state.append_iceberg_commit_datas(&files);
+    ASSERT_EQ(1, files.size());
+    EXPECT_EQ(3, files.front().row_count);
+    EXPECT_FALSE(std::filesystem::exists(files.front().file_path));
 }
 
 TEST_F(IcebergBlockRolloverTest, FailedCloseDoesNotOpenReplacement) {
