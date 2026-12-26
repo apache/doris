@@ -106,6 +106,8 @@ private:
 
     CountDownLatch _stop_background_threads_latch;
     std::shared_ptr<Thread> _clean_thread;
+    // Only stop() uses this slot. An interrupted drain can resume with the same sender.
+    std::shared_ptr<ResultBlockBufferBase> _draining_flight_buffer;
 };
 
 } // namespace doris

@@ -29,6 +29,8 @@
 
 namespace doris {
 
+class Block;
+class MutableBlock;
 class TDigest;
 
 const static int QUANTILE_STATE_EXPLICIT_MAX_NUM = 2048;
@@ -52,6 +54,16 @@ public:
     QuantileState(const QuantileState& other) = default;
     QuantileState& operator=(QuantileState&& other) noexcept = default;
     QuantileState(QuantileState&& other) noexcept = default;
+
+    // Only native TDIGEST cells have shared vector storage. Serialized AGG_STATE
+    // columns and the inline forms of QUANTILE_STATE need no special handling.
+    static bool has_digest(const Block& block);
+    static Status prepare_for_serialization(const Block& block);
+
+    // The source must remain alive until this finishes. The destination owns
+    // its columns and can share copies within the newly appended batch.
+    // Flight can discard physical values hidden by SQL NULLs in its own result.
+    static void detach_digests(MutableBlock& block, size_t first_row, bool clear_nulls = false);
 
     // A compact, independent value for retained window results.
     QuantileState copy_for_result() const;

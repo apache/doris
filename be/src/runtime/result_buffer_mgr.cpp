@@ -59,6 +59,34 @@ void ResultBufferMgr::stop() {
     if (_clean_thread) {
         _clean_thread->join();
     }
+
+    const auto reason = Status::Cancelled("Result buffer manager stopped");
+    for (;;) {
+        // Callbacks may look up another sender. Keep ownership until cancel()
+        // releases the unread batches under their tracker, even if it throws.
+        if (_draining_flight_buffer) {
+            _draining_flight_buffer->cancel(reason);
+            _draining_flight_buffer.reset();
+        }
+
+        std::unique_lock lock(_buffer_map_lock);
+        if (_arrow_flight_query_buffers.empty()) {
+            break;
+        }
+        // Remove one sender from both indexes without allocating a staging vector.
+        auto query = _arrow_flight_query_buffers.begin();
+        auto& ids = query->second;
+        if (!ids.empty()) {
+            auto sender = _buffer_map.find(*ids.begin());
+            DORIS_CHECK(sender != _buffer_map.end());
+            _draining_flight_buffer = std::move(sender->second);
+            _buffer_map.erase(sender);
+            ids.erase(ids.begin());
+        }
+        if (ids.empty()) {
+            _arrow_flight_query_buffers.erase(query);
+        }
+    }
 }
 
 Status ResultBufferMgr::init() {
@@ -93,7 +121,16 @@ Status ResultBufferMgr::create_sender(const TUniqueId& unique_id, int buffer_siz
 
     {
         std::unique_lock<std::shared_mutex> wlock(_buffer_map_lock);
-        _buffer_map.insert(std::make_pair(unique_id, control_block));
+        // A sender published after the final drain would never be cancelled.
+        if (arrow_flight && _stop_background_threads_latch.count() == 0) {
+            return Status::Cancelled("Result buffer manager stopped");
+        }
+        // Another instance may have registered the same id during construction.
+        // Do not hand out an unregistered buffer that can outlive the manager.
+        if (!_buffer_map.emplace(unique_id, control_block).second) {
+            return Status::InternalError("ResultBlockBuffer already exist, id={}",
+                                         print_id(unique_id));
+        }
         if (arrow_flight) {
             _arrow_flight_query_buffers[state->query_id()].insert(unique_id);
         }

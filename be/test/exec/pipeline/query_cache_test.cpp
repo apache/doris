@@ -34,13 +34,16 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_file.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "json2pb/json_to_pb.h"
@@ -285,6 +288,32 @@ TEST_F(QueryCacheTest, build_cache_key_multiple_tablets) {
         EXPECT_FALSE(st.ok());
         EXPECT_TRUE(st.msg().find("empty") != std::string::npos);
     }
+}
+
+TEST_F(QueryCacheTest, BypassesEntireEntryOnlyForNativeDigests) {
+    std::unique_ptr<QueryCache> cache {QueryCache::create_global_cache(1024 * 1024)};
+    auto make_block = [](int count) {
+        auto column = ColumnQuantileState::create();
+        QuantileState state;
+        for (int i = 0; i < count; ++i) {
+            state.add_value(i);
+        }
+        column->insert_value(state);
+        auto block = std::make_unique<Block>();
+        block->insert({make_nullable(std::move(column)),
+                       make_nullable(std::make_shared<DataTypeQuantileState>()), "q"});
+        return block;
+    };
+    CacheResult result;
+    result.push_back(make_block(1));
+    result.push_back(make_block(8));
+    ASSERT_TRUE(cache->insert("small", 1, result, {0}, 1).ok());
+    QueryCacheHandle hit;
+    ASSERT_TRUE(cache->lookup("small", 1, &hit));
+    result.push_back(make_block(4096));
+    ASSERT_TRUE(cache->insert("mixed", 1, result, {0}, 1).ok());
+    QueryCacheHandle miss;
+    EXPECT_FALSE(cache->lookup("mixed", 1, &miss));
 }
 
 TEST_F(QueryCacheTest, insert_and_lookup) {

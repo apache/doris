@@ -120,6 +120,7 @@ private:
 private:
     static constexpr int64_t CLOSE_WAIT_EVENT_FALLBACK_MS = 1000;
 
+    void _return_free_block(std::unique_ptr<Block> block) override;
     Status _init_row_distribution();
 
     Status _init(RuntimeState* state, RuntimeProfile* profile);

@@ -25,7 +25,12 @@
 #include <random>
 #include <vector>
 
+#include "common/config.h"
+#include "common/exception.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
+#include "testutil/test_config.h"
 #include "testutil/test_util.h"
 
 namespace doris {
@@ -343,12 +348,64 @@ TEST_F(TDigestTest, Montonicity) {
     }
 }
 
-TEST_F(TDigestTest, DefaultConstructorDoesNotPrepareCompressionSizedBuffers) {
-    const auto allocated_bytes = [](const TDigest& digest) {
-        return (digest._processed.capacity() + digest._unprocessed.capacity()) * sizeof(Centroid) +
-               digest._cumulative.capacity() * sizeof(Weight);
-    };
+TEST_F(TDigestTest, TracksAllBuffersThroughGrowthCopyAndRelease) {
+    ScopedInitThreadContext context;
+    auto limiter = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "tdigest");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(limiter);
+    auto consumer = std::make_shared<MemTracker>("tdigest");
+    SCOPED_CONSUME_MEM_TRACKER(consumer);
+    {
+        TDigest digest(2048);
+        for (int i = 0; i < 4096; ++i) {
+            digest.add(i);
+        }
+        EXPECT_GT(digest.allocated_bytes(), 0);
+        EXPECT_EQ(digest.allocated_bytes(), consumer->consumption());
+        digest.compress();
+        EXPECT_EQ(digest.allocated_bytes(), consumer->consumption());
+        TDigest copy(digest);
+        EXPECT_EQ(digest.allocated_bytes() + copy.allocated_bytes(), consumer->consumption());
+    }
+    EXPECT_EQ(0, consumer->consumption());
+}
 
+TEST_F(TDigestTest, RetryPreservesOrderOfEqualMeansAfterMergingRuns) {
+    ScopedInitThreadContext context;
+    auto limiter =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "tdigest retry");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(limiter);
+    TDigest digest(2048);
+    for (int i = 0; i < 3000; ++i) {
+        digest.add(i * 2 + 1);
+    }
+    digest.compress();
+    for (int i = 0; i < 4096; ++i) {
+        digest.add(i * 2);
+    }
+    TDigest expected(digest);
+    expected.compress();
+
+    // Fail after the sorted runs have been merged, while rebuilding the index.
+    digest._unprocessed.reserve(digest.total_size());
+    digest._processed.reserve(digest.total_size());
+    DorisVector<Weight>().swap(digest._cumulative);
+    Status st;
+    const auto original = config::mem_alloc_fault_probability;
+    test::set_config(config::mem_alloc_fault_probability, 1.0);
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(digest.compress(), st);
+    test::set_config(config::mem_alloc_fault_probability, original);
+    ASSERT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, st.code());
+
+    digest.compress();
+    ASSERT_EQ(expected.processed().size(), digest.processed().size());
+    EXPECT_FLOAT_EQ(expected.quantile(0.5F), digest.quantile(0.5F));
+    for (size_t i = 0; i < expected.processed().size(); ++i) {
+        EXPECT_EQ(expected.processed()[i].mean(), digest.processed()[i].mean());
+        EXPECT_EQ(expected.processed()[i].weight(), digest.processed()[i].weight());
+    }
+}
+
+TEST_F(TDigestTest, DefaultConstructorDoesNotPrepareCompressionSizedBuffers) {
     TDigest digest(10000);
     // The compression thresholds keep their historical semantics.
     EXPECT_EQ(20000, digest.max_processed());
@@ -356,11 +413,11 @@ TEST_F(TDigestTest, DefaultConstructorDoesNotPrepareCompressionSizedBuffers) {
     // A fresh digest must not preallocate O(compression) buffers.
     EXPECT_EQ(0, digest.processed().capacity());
     EXPECT_EQ(0, digest.unprocessed().capacity());
-    EXPECT_LT(allocated_bytes(digest), 4 * 1024);
+    EXPECT_LT(digest.allocated_bytes(), 4 * 1024);
 
     digest.add(42.0f);
     EXPECT_EQ(1, digest.unprocessed().size());
-    EXPECT_LT(allocated_bytes(digest), 4 * 1024);
+    EXPECT_LT(digest.allocated_bytes(), 4 * 1024);
     EXPECT_FLOAT_EQ(42.0f, digest.quantile(0.5f));
 }
 
@@ -375,9 +432,7 @@ TEST_F(TDigestTest, SingletonGroupsKeepMemoryProportionalToData) {
     for (size_t i = 0; i < kGroups; ++i) {
         auto digest = TDigest::create_unique(10000.0f);
         digest->add(static_cast<float>(i));
-        allocated_bytes += (digest->processed().capacity() + digest->unprocessed().capacity()) *
-                                   sizeof(Centroid) +
-                           digest->_cumulative.capacity() * sizeof(Weight);
+        allocated_bytes += digest->allocated_bytes();
         digests.push_back(std::move(digest));
     }
     EXPECT_LT(allocated_bytes, kGroups * 1024);
