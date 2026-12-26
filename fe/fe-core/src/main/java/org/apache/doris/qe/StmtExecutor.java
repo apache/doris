@@ -714,16 +714,19 @@ public class StmtExecutor {
         }
     }
 
+    private int getMaxQueryAttempts() {
+        // OUTFILE, including an EXPORT task, can write files before any result reaches the client.
+        if (parsedStmt instanceof Queriable && ((Queriable) parsedStmt).hasOutFileClause()) {
+            return 1;
+        }
+        int retries = Config.max_query_retry_time;
+        return retries <= 0 ? 1 : retries + 1;
+    }
+
     private void executeWithReplanRetries(TUniqueId queryId) throws Exception {
         TUniqueId firstQueryId = queryId;
-        int retryTime = Config.max_query_retry_time;
-        retryTime = retryTime <= 0 ? 1 : retryTime + 1;
+        int retryTime = getMaxQueryAttempts();
         boolean disableCloudVersionCacheOnRetry = false;
-        // If the query is an `outfile` statement,
-        // we execute it only once to avoid exporting redundant data.
-        if (parsedStmt instanceof Queriable) {
-            retryTime = ((Queriable) parsedStmt).hasOutFileClause() ? 1 : retryTime;
-        }
         for (int i = 1; i <= retryTime; i++) {
             profile.getSummaryProfile().startQueryAttempt(queryId, TimeUtils.getStartTimeMs());
             try {
@@ -1341,8 +1344,7 @@ public class StmtExecutor {
 
     private void handleQueryWithRetry(TUniqueId queryId) throws Exception {
         // queue query here
-        int retryTime = Config.max_query_retry_time;
-        retryTime = retryTime <= 0 ? 1 : retryTime + 1;
+        int retryTime = getMaxQueryAttempts();
         for (int i = 0; i < retryTime; i++) {
             boolean willRetry = false;
             boolean letQueryRetryFinishProfile = false;
