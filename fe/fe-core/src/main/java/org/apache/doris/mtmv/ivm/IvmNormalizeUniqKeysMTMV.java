@@ -352,7 +352,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      *
      * <p>Both halves are premises, not guarantees: an append-only changelog can still carry a
      * DELETE (a DUP table with changelog accepts one), which is why the extreme-only mode falls
-     * back when the delete side sees a non-NULL value. The scan half is answered by
+     * back unless it can rule out deleting the stored extreme. The scan half is answered by
      * {@link SupportChangelog#isChangelogAppendOnly()}, the same contract the append-only detail
      * model uses in {@link org.apache.doris.nereids.rules.analysis.IvmNormalizeMTMV#judgeKeysType},
      * so external connectors answer for themselves.

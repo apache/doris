@@ -22,6 +22,7 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
+import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CountAtMax;
@@ -124,7 +125,8 @@ class IvmAggMaxProcessorTest extends IvmAggProcessorTestBase {
         // The extreme-only state is a one-element array built from the better pair.
         Assertions.assertTrue(state.anyMatch(node -> node instanceof Array));
         Assertions.assertTrue(state.anyMatch(node -> node instanceof CreateNamedStruct));
-        Assertions.assertTrue(state.anyMatch(node -> node instanceof AssertTrue));
+        Assertions.assertTrue(state.anyMatch(node -> node instanceof AssertTrue
+                && node.child(0).anyMatch(predicate -> predicate instanceof LessThan)));
         Assertions.assertFalse(state.anyMatch(node -> node instanceof ArraySortedMerge),
                 "K = 0 does not merge lists");
         Assertions.assertNotNull(finalByName.get(
