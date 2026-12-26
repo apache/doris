@@ -20,7 +20,6 @@ package org.apache.doris.httpv2.rest;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Version;
-import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 
 import com.google.common.base.Strings;
@@ -63,7 +62,7 @@ public class BootstrapFinishAction extends RestBaseController {
         String clusterIdStr = request.getParameter(CLUSTER_ID);
         String token = request.getParameter(TOKEN);
         // A caller that presents the cluster id and token is an FE joining or probing this cluster;
-        // that pair is its credential, so do not also demand a user password from it. Callers that
+        // that pair is its credential, so do not demand a second credential. Callers that
         // present neither are anonymous and must authenticate.
         //
         // Note the asymmetry, which is deliberate: the pair is only *verified* on the ready path
@@ -74,9 +73,8 @@ public class BootstrapFinishAction extends RestBaseController {
         // they are not yet meaningful, and would turn "not ready" into "invalid cluster id" for a
         // legitimately joining FE. Keep the check where the values it compares against exist.
         boolean presentsToken = !Strings.isNullOrEmpty(clusterIdStr) && !Strings.isNullOrEmpty(token);
-        if (Config.enable_all_http_auth && !presentsToken) {
-            ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-            checkAdminAuth(authInfo.userIdentity);
+        if (!presentsToken) {
+            checkOpsAdmin(request, response);
         }
 
         boolean isReady = Env.getCurrentEnv().isReady();
@@ -98,7 +96,7 @@ public class BootstrapFinishAction extends RestBaseController {
                 }
 
                 if (!token.equals(Env.getCurrentEnv().getToken())) {
-                    return ResponseEntityBuilder.okWithCommonError("invalid token: " + token);
+                    return ResponseEntityBuilder.okWithCommonError("invalid token");
                 }
 
                 // cluster id and token are valid, return replayed journal id

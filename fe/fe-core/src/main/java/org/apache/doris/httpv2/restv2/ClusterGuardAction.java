@@ -67,7 +67,9 @@ public class ClusterGuardAction extends RestBaseController {
      */
     @RequestMapping(path = "/api/cluster_guard/status", method = {RequestMethod.GET})
     public Object getGuardStatus(HttpServletRequest request, HttpServletResponse response) {
-        checkWithCookie(request, response, false);
+        if (!checkOpsToken(request)) {
+            checkWithCookie(request, response, false);
+        }
 
         ClusterGuard guard = ClusterGuardFactory.getGuard();
         Map<String, Object> info = GSON.fromJson(guard.getGuardInfo(), MAP_TYPE);
@@ -84,9 +86,12 @@ public class ClusterGuardAction extends RestBaseController {
     public Object reloadGuard(HttpServletRequest request, HttpServletResponse response,
             @RequestParam(value = IS_ALL_NODE_PARA, required = false, defaultValue = "true")
                     boolean isAllNode) {
-        executeCheckPassword(request, response);
+        boolean localToken = checkOpsAdmin(request, response);
+        if (localToken && isAllNode && request.getParameter(IS_ALL_NODE_PARA) != null) {
+            return ResponseEntityBuilder.badRequest("Use is_all_node=false with a node-local http_token");
+        }
 
-        if (isAllNode) {
+        if (isAllNode && !localToken) {
             return reloadOnAllFe(request);
         }
         return reloadOnLocal();

@@ -22,6 +22,8 @@
 
 #include "runtime/cluster_info.h"
 #include "service/http/http_channel.h"
+#include "service/http/http_handler_with_http_token.h"
+#include "service/http/http_headers.h"
 #include "service/http/utils.h"
 #include "util/client_cache.h"
 #include "util/thrift_rpc_helper.h"
@@ -36,19 +38,27 @@ HttpHandlerWithAuth::HttpHandlerWithAuth(ExecEnv* exec_env, TPrivilegeHier::type
                                          TPrivilegeType::type type)
         : _exec_env(exec_env), _hier(hier), _type(type) {}
 
+int OpsHttpHandler::on_header(HttpRequest* req) {
+    // An explicit token takes precedence. Do not pass credentials to config updates.
+    if (!req->params()->contains("token") && req->header("token").empty()) {
+        const bool internal = !req->header(HttpHeaders::AUTH_TOKEN).empty();
+        if (internal ? accepts_fe_token() : config::enable_ops_http_basic_auth) {
+            return check_auth(req);
+        }
+    }
+    int result = HttpHandlerWithHttpToken::check_http_token(req);
+    req->params()->erase("token");
+    return result;
+}
+
 int HttpHandlerWithAuth::on_header(HttpRequest* req) {
-    //if u return value isn't 0,u should `send_reply`,Avoid requesting links that never return.
+    return config::enable_all_http_auth ? check_auth(req) : 0;
+}
+
+int HttpHandlerWithAuth::check_auth(HttpRequest* req) {
     TCheckAuthRequest auth_request;
     TCheckAuthResult auth_result;
     AuthInfo auth_info;
-
-    if (!config::enable_all_http_auth) {
-        return 0;
-    }
-
-    // When enable_all_http_auth is true, even NONE type APIs require authentication
-    // (enable_all_http_auth means "enable authentication for ALL HTTP APIs")
-    // Note: This overrides the default behavior where NONE type APIs bypass auth
 
     if (!parse_basic_auth(*req, &auth_info)) {
         LOG(WARNING) << "parse basic authorization failed"
@@ -59,8 +69,7 @@ int HttpHandlerWithAuth::on_header(HttpRequest* req) {
         return -1;
     }
 
-    // check auth by token
-    if (auth_info.token != "") {
+    if (!auth_info.token.empty()) {
 #ifdef BE_TEST
         if (auth_info.token == "valid_token") {
             return 0;
@@ -75,7 +84,6 @@ int HttpHandlerWithAuth::on_header(HttpRequest* req) {
         }
     }
 
-    // check auth by user/password
     auth_request.user = auth_info.user;
     auth_request.passwd = auth_info.passwd;
     auth_request.__set_cluster(auth_info.cluster);

@@ -17,6 +17,7 @@
 
 package org.apache.doris.http;
 
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 
 import okhttp3.MediaType;
@@ -26,10 +27,25 @@ import okhttp3.Response;
 import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
 import org.json.simple.JSONValue;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 public class ForwardToMasterTest extends DorisHttpTestCase {
+    private boolean oldOpsBasicAuth;
+
+    @BeforeEach
+    void enableLegacyOpsAuth() {
+        oldOpsBasicAuth = Config.enable_ops_http_basic_auth;
+        Config.enable_ops_http_basic_auth = true;
+    }
+
+    @AfterEach
+    void restoreLegacyOpsAuth() {
+        Config.enable_ops_http_basic_auth = oldOpsBasicAuth;
+    }
+
     @Test
     public void testAddBeDropBe() throws Exception {
         FeConstants.runningUnitTest = true;

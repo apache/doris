@@ -37,6 +37,7 @@ class HttpAuthenticationTest {
         def serverThreads = Executors.newCachedThreadPool()
         def callers = Executors.newFixedThreadPool(6)
         boolean originalTls = Http.enableTls
+        String originalToken = Http.opsHttpToken
         server.executor = serverThreads
         server.createContext('/') { exchange ->
             def response = [authorization: exchange.requestHeaders.getFirst('Authorization'),
@@ -51,6 +52,7 @@ class HttpAuthenticationTest {
         }
         try {
             Http.enableTls = false
+            Http.opsHttpToken = ''
             server.start()
             String url = "http://127.0.0.1:${server.address.port}/"
             def passwords = ['', null, 'test-password', '密碼 \\" :#; $()`\\\\\n']
@@ -79,7 +81,17 @@ class HttpAuthenticationTest {
             assertNull(anonymous.authorization)
             assertNull(anonymous.query)
             assertNull(Http.GET(url + 'api/show_config', true, false).query)
+
+            Http.opsHttpToken = 'a+b&c='
+            def ops = Http.opsGet(url + 'api/profile?query_id=a%2Bb', true, false, 'reader', 'pass')
+            assertEquals('query_id=a%2Bb&token=a%2Bb%26c%3D', ops.query)
+            assertNull(ops.authorization)
+            assertEquals('/dump?token=a%2Bb%26c%3D', Http.opsRequest('/dump').url)
+            assertEquals('/dump?token=explicit', Http.opsRequest('/dump?token=explicit').url)
+            assertEquals('/dump?token=******', Http.redactOpsToken(Http.opsRequest('/dump').url))
+            assertNull(Http.GET(url + 'api/show_config', true, false).query)
         } finally {
+            Http.opsHttpToken = originalToken
             Http.enableTls = originalTls
             server.stop(0)
             callers.shutdownNow()

@@ -253,10 +253,10 @@ void CmdlineAction::handle(HttpRequest* req) {
     HttpChannel::send_reply(req, str);
 }
 
-class SymbolAction : public HttpHandlerWithAuth {
+class SymbolAction : public OpsHttpHandler {
 public:
     SymbolAction(BfdParser* parser, ExecEnv* exec_env)
-            : HttpHandlerWithAuth(exec_env), _parser(parser) {}
+            : OpsHttpHandler(exec_env), _parser(parser) {}
     virtual ~SymbolAction() {}
 
     virtual void handle(HttpRequest* req) override;

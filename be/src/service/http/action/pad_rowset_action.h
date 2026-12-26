@@ -28,11 +28,11 @@ class ExecEnv;
 class Tablet;
 class StorageEngine;
 
-class PadRowsetAction : public HttpHandlerWithAuth {
+class PadRowsetAction : public OpsHttpHandler {
 public:
     PadRowsetAction(ExecEnv* exec_env, StorageEngine& engine, TPrivilegeHier::type hier,
                     TPrivilegeType::type type)
-            : HttpHandlerWithAuth(exec_env, hier, type), _engine(engine) {}
+            : OpsHttpHandler(exec_env, hier, type), _engine(engine) {}
 
     ~PadRowsetAction() override = default;
 

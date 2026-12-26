@@ -18,6 +18,7 @@
 package org.apache.doris.httpv2.rest.manager;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
 import org.apache.doris.httpv2.HttpAuthManager.SessionValue;
 import org.apache.doris.httpv2.exception.UnauthorizedException;
@@ -26,7 +27,9 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
@@ -34,6 +37,19 @@ import java.util.List;
 import java.util.Map;
 
 class NodeActionTest {
+    private boolean oldOpsBasicAuth;
+
+    @BeforeEach
+    void enableLegacyOpsAuth() {
+        oldOpsBasicAuth = Config.enable_ops_http_basic_auth;
+        Config.enable_ops_http_basic_auth = true;
+    }
+
+    @AfterEach
+    void restoreLegacyOpsAuth() {
+        Config.enable_ops_http_basic_auth = oldOpsBasicAuth;
+    }
+
     @Test
     void retainsOnlyRequestedClusterMembers() {
         List<Pair<String, Integer>> requested = List.of(
@@ -56,8 +72,7 @@ class NodeActionTest {
     }
 
     /**
-     * The configuration write surface stays password-authenticated. A caller with no Authorization
-     * header must be rejected before any node is contacted, whatever cookie or token they present.
+     * Cookie-only configuration writes must still be rejected in compatibility mode.
      */
     @Test
     void setConfigRejectsCallersWithoutBasicCredentials() {

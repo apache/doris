@@ -25,13 +25,14 @@ class ExecEnv;
 
 // HTTP action for /api/warmup_event_driven_stats
 // Returns per-job_id windowed warmup metrics as JSON.
-class WarmUpStatsAction final : public HttpHandlerWithAuth {
+class WarmUpStatsAction final : public OpsHttpHandler {
 public:
-    explicit WarmUpStatsAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    explicit WarmUpStatsAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
 
     ~WarmUpStatsAction() override = default;
 
     void handle(HttpRequest* req) override;
+    bool accepts_fe_token() const override { return true; }
 };
 
 } // namespace doris

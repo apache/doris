@@ -49,7 +49,7 @@ const std::string PARAM_COMPACTION_FULL = "full";
 
 /// This action is used for viewing the compaction status.
 /// See compaction-action.md for details.
-class CloudCompactionAction : public HttpHandlerWithAuth {
+class CloudCompactionAction : public OpsHttpHandler {
 public:
     CloudCompactionAction(CompactionActionType ctype, ExecEnv* exec_env, CloudStorageEngine& engine,
                           TPrivilegeHier::type hier, TPrivilegeType::type ptype);

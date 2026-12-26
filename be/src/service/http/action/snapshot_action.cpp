@@ -37,7 +37,7 @@ namespace doris {
 
 SnapshotAction::SnapshotAction(ExecEnv* exec_env, StorageEngine& engine, TPrivilegeHier::type hier,
                                TPrivilegeType::type type)
-        : HttpHandlerWithAuth(exec_env, hier, type), _engine(engine) {}
+        : OpsHttpHandler(exec_env, hier, type), _engine(engine) {}
 
 void SnapshotAction::handle(HttpRequest* req) {
     if (!config::enable_snapshot_action) {

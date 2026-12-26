@@ -22,7 +22,6 @@ import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.NetUtils;
-import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.rest.RestBaseController;
 import org.apache.doris.system.Frontend;
@@ -60,8 +59,7 @@ public class ClusterAction extends RestBaseController {
     // }
     @RequestMapping(path = {"/cluster_info/conn_info", "/compute_group_info/conn_info"}, method = RequestMethod.GET)
     public Object clusterInfo(HttpServletRequest request, HttpServletResponse response) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
 
         Map<String, List<String>> result = Maps.newHashMap();
         List<String> frontends = Env.getCurrentEnv().getFrontends(null)
@@ -106,14 +104,12 @@ public class ClusterAction extends RestBaseController {
     @RequestMapping(path = {"/cluster_info/cloud_cluster_status", "/compute_group_info/compute_group_status"},
             method = RequestMethod.GET)
     public Object cloudClusterInfo(HttpServletRequest request, HttpServletResponse response) {
+        checkOpsAdmin(request, response);
         ResponseEntity ret = null;
         try {
             if (!Env.getCurrentEnv().isMaster()) {
                 ret = ResponseEntityBuilder.badRequest("this api just use in cloud master fe");
             } else {
-                ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-                checkAdminAuth(authInfo.userIdentity);
-
                 // Key: cluster_name Value: be status
                 Map<String, List<BeClusterInfo>> result = Maps.newHashMap();
 

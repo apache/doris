@@ -18,7 +18,6 @@
 package org.apache.doris.httpv2.rest;
 
 import org.apache.doris.common.profile.ProfileManager;
-import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 
 import com.google.common.base.Strings;
@@ -43,8 +42,7 @@ public class ProfileAction extends RestBaseController {
 
     @RequestMapping(path = "/api/profile", method = RequestMethod.GET)
     protected Object profile(HttpServletRequest request, HttpServletResponse response) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
 
         String queryId = request.getParameter("query_id");
         if (Strings.isNullOrEmpty(queryId)) {
@@ -63,8 +61,7 @@ public class ProfileAction extends RestBaseController {
 
     @RequestMapping(path = "/api/profile/text", method = RequestMethod.GET)
     protected Object profileText(HttpServletRequest request, HttpServletResponse response) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
 
         String queryId = request.getParameter("query_id");
         if (Strings.isNullOrEmpty(queryId)) {

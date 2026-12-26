@@ -46,7 +46,7 @@ const std::string PARAM_COMPACTION_FORCE = "force";
 
 /// This action is used for viewing the compaction status.
 /// See compaction-action.md for details.
-class CompactionAction : public HttpHandlerWithAuth {
+class CompactionAction : public OpsHttpHandler {
 public:
     CompactionAction(CompactionActionType ctype, ExecEnv* exec_env, StorageEngine& engine,
                      TPrivilegeHier::type hier, TPrivilegeType::type ptype);

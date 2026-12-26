@@ -75,10 +75,7 @@ public class ShowAction extends RestBaseController {
 
     @RequestMapping(path = "/api/show_meta_info", method = RequestMethod.GET)
     public Object show_meta_info(HttpServletRequest request, HttpServletResponse response) {
-        if (Config.enable_all_http_auth) {
-            executeCheckPassword(request, response);
-            checkGlobalAuth(ConnectContext.get().getCurrentUserIdentity(), PrivPredicate.ADMIN);
-        }
+        checkOpsAdmin(request, response);
 
         String action = request.getParameter("action");
         if (Strings.isNullOrEmpty(action)) {
@@ -102,12 +99,10 @@ public class ShowAction extends RestBaseController {
     //http://username:password@192.168.1.1:8030/api/show_proc?path=/
     @RequestMapping(path = "/api/show_proc", method = RequestMethod.GET)
     public Object show_proc(HttpServletRequest request, HttpServletResponse response) {
+        checkOpsAdmin(request, response);
         if (needRedirect(request.getScheme())) {
             return redirectToHttps(request);
         }
-        executeCheckPassword(request, response);
-        // check authority
-        checkGlobalAuth(ConnectContext.get().getCurrentUserIdentity(), PrivPredicate.ADMIN);
 
         String path = request.getParameter("path");
         String forward = request.getParameter("forward");
@@ -149,10 +144,7 @@ public class ShowAction extends RestBaseController {
 
     @RequestMapping(path = "/api/show_runtime_info", method = RequestMethod.GET)
     public Object show_runtime_info(HttpServletRequest request, HttpServletResponse response) {
-        if (Config.enable_all_http_auth) {
-            executeCheckPassword(request, response);
-            checkGlobalAuth(ConnectContext.get().getCurrentUserIdentity(), PrivPredicate.ADMIN);
-        }
+        checkOpsAdmin(request, response);
 
         HashMap<String, String> feInfo = new HashMap<String, String>();
 
@@ -175,10 +167,7 @@ public class ShowAction extends RestBaseController {
 
     @RequestMapping(path = "/api/show_data", method = RequestMethod.GET)
     public Object show_data(HttpServletRequest request, HttpServletResponse response) {
-        if (Config.enable_all_http_auth) {
-            executeCheckPassword(request, response);
-            checkGlobalAuth(ConnectContext.get().getCurrentUserIdentity(), PrivPredicate.ADMIN);
-        }
+        checkOpsAdmin(request, response);
 
         Map<String, Long> oneEntry = Maps.newHashMap();
 

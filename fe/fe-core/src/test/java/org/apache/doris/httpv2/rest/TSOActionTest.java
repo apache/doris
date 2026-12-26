@@ -18,13 +18,16 @@
 package org.apache.doris.httpv2.rest;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.Config;
 import org.apache.doris.httpv2.entity.ResponseBody;
 import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -33,6 +36,19 @@ import org.springframework.http.ResponseEntity;
 import java.util.Map;
 
 public class TSOActionTest {
+    private boolean oldOpsBasicAuth;
+
+    @BeforeEach
+    void enableLegacyOpsAuth() {
+        oldOpsBasicAuth = Config.enable_ops_http_basic_auth;
+        Config.enable_ops_http_basic_auth = true;
+    }
+
+    @AfterEach
+    void restoreLegacyOpsAuth() {
+        Config.enable_ops_http_basic_auth = oldOpsBasicAuth;
+    }
+
     @Test
     public void testDefaultRequestForwardsToMaster() {
         HttpServletRequest request = Mockito.mock(HttpServletRequest.class);

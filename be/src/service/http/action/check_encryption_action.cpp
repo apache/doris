@@ -56,7 +56,7 @@ constexpr size_t MAX_ENCRYPTION_INFO_SIZE =
 
 CheckEncryptionAction::CheckEncryptionAction(ExecEnv* exec_env, TPrivilegeHier::type hier,
                                              TPrivilegeType::type type)
-        : HttpHandlerWithAuth(exec_env, hier, type) {}
+        : OpsHttpHandler(exec_env, hier, type) {}
 
 Result<bool> is_tablet_encrypted(const BaseTabletSPtr& tablet) {
     auto tablet_meta = tablet->tablet_meta();

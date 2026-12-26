@@ -24,12 +24,10 @@ import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.common.util.TokenMasker;
 import org.apache.doris.ha.FrontendNodeType;
-import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.exception.UnauthorizedException;
 import org.apache.doris.httpv2.rest.RestBaseController;
 import org.apache.doris.master.MetaHelper;
-import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.persist.StorageInfo;
@@ -278,11 +276,7 @@ public class MetaService extends RestBaseController {
 
     @RequestMapping(value = "/dump", method = RequestMethod.GET)
     public Object dump(HttpServletRequest request, HttpServletResponse response) throws DdlException {
-        // /dump triggers a full metadata image dump (takes catalog/db/table locks and writes an
-        // image file), so it must be ADMIN-gated. executeCheckPassword only authenticates the
-        // caller; enforce the ADMIN privilege explicitly, matching other metadata/debug operations.
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkGlobalAuth(authInfo.userIdentity, PrivPredicate.ADMIN);
+        checkOpsAdmin(request, response);
 
         /*
          * Before dump, we acquired the catalog read lock and all databases' read lock and all

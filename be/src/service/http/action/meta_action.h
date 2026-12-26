@@ -27,7 +27,7 @@ namespace doris {
 class HttpRequest;
 
 // Get Meta Info
-class MetaAction : public HttpHandlerWithAuth {
+class MetaAction : public OpsHttpHandler {
 public:
     MetaAction(ExecEnv* exec_env, TPrivilegeHier::type hier, TPrivilegeType::type type);
 

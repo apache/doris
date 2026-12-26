@@ -24,8 +24,6 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.rest.RestBaseController;
-import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Preconditions;
 import com.google.gson.Gson;
@@ -82,15 +80,9 @@ public class ColocateMetaService extends RestBaseController {
         return groupId;
     }
 
-    public Object executeWithoutPassword(HttpServletRequest request, HttpServletResponse response)
-            throws Exception {
-        executeCheckPassword(request, response);
-        checkGlobalAuth(ConnectContext.get().getCurrentUserIdentity(), PrivPredicate.ADMIN);
-        return null;
-    }
-
     @RequestMapping(path = "/api/colocate", method = RequestMethod.GET)
     public Object colocate(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        checkOpsAdmin(request, response);
         if (needRedirect(request.getScheme())) {
             return redirectToHttps(request);
         }
@@ -98,13 +90,13 @@ public class ColocateMetaService extends RestBaseController {
         if (checkForwardToMaster(request)) {
             return forwardToMaster(request);
         }
-        executeWithoutPassword(request, response);
         return ResponseEntityBuilder.ok(Env.getCurrentColocateIndex());
     }
 
     @RequestMapping(path = "/api/colocate/group_stable", method = {RequestMethod.POST, RequestMethod.DELETE})
     public Object group_stable(HttpServletRequest request, HttpServletResponse response)
             throws Exception {
+        checkOpsAdmin(request, response);
         if (needRedirect(request.getScheme())) {
             return redirectToHttps(request);
         }
@@ -113,7 +105,6 @@ public class ColocateMetaService extends RestBaseController {
             return forwardToMaster(request);
         }
 
-        executeWithoutPassword(request, response);
         GroupId groupId = checkAndGetGroupId(request);
 
         String method = request.getMethod();
@@ -128,11 +119,11 @@ public class ColocateMetaService extends RestBaseController {
     @RequestMapping(path = "/api/colocate/bucketseq", method = RequestMethod.POST)
     public Object bucketseq(HttpServletRequest request, HttpServletResponse response, @RequestBody String meta)
             throws Exception {
+        checkOpsAdmin(request, response);
         if (needRedirect(request.getScheme())) {
             return redirectToHttps(request);
         }
 
-        executeWithoutPassword(request, response);
         GroupId groupId = checkAndGetGroupId(request);
 
         Type type = new TypeToken<List<List<Long>>>() {

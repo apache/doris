@@ -30,14 +30,15 @@ enum ConfigActionType {
 };
 
 // Update BE config.
-class ConfigAction : public HttpHandlerWithAuth {
+class ConfigAction : public OpsHttpHandler {
 public:
     ConfigAction(ConfigActionType config_type, ExecEnv* exec_env)
-            : HttpHandlerWithAuth(exec_env), _config_type(config_type) {}
+            : OpsHttpHandler(exec_env), _config_type(config_type) {}
 
     virtual ~ConfigAction() {}
 
     void handle(HttpRequest* req) override;
+    bool accepts_fe_token() const override { return true; }
 
 private:
     ConfigActionType _config_type;

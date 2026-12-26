@@ -29,9 +29,9 @@ class HttpRequest;
 class ExecEnv;
 
 // Get BE load stream info from http API.
-class LoadStreamAction final : public HttpHandlerWithAuth {
+class LoadStreamAction final : public OpsHttpHandler {
 public:
-    LoadStreamAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    LoadStreamAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
 
     ~LoadStreamAction() override = default;
 

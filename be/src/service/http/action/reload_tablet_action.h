@@ -27,7 +27,7 @@ class ExecEnv;
 class StorageEngine;
 class HttpRequest;
 
-class ReloadTabletAction : public HttpHandlerWithAuth {
+class ReloadTabletAction : public OpsHttpHandler {
 public:
     ReloadTabletAction(ExecEnv* exec_env, StorageEngine& engine, TPrivilegeHier::type hier,
                        TPrivilegeType::type type);

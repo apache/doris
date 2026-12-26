@@ -41,7 +41,6 @@ import org.apache.doris.httpv2.security.CsrfTokenUtils;
 import org.apache.doris.httpv2.ui.UiApiException;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.persist.gson.GsonUtils;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.Frontend;
@@ -135,11 +134,17 @@ public class NodeAction extends RestBaseController {
                 "message", exception.getMessage()));
     }
 
+    private void checkNodeReadAccess(HttpServletRequest request, HttpServletResponse response) {
+        if (!checkOpsToken(request)) {
+            ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
+            checkDbAuth(authInfo.userIdentity, InfoSchemaDb.DATABASE_NAME, PrivPredicate.SELECT);
+        }
+    }
+
     // Returns all fe information, similar to 'show frontends'.
     @RequestMapping(path = "/frontends", method = RequestMethod.GET)
     public Object frontends_info(HttpServletRequest request, HttpServletResponse response) throws Exception {
-        executeCheckPassword(request, response);
-        checkDbAuth(ConnectContext.get().getCurrentUserIdentity(), InfoSchemaDb.DATABASE_NAME, PrivPredicate.SELECT);
+        checkNodeReadAccess(request, response);
 
         return fetchNodeInfo(request, response, "/frontends");
     }
@@ -147,8 +152,7 @@ public class NodeAction extends RestBaseController {
     // Returns all be information, similar to 'show backends'.
     @RequestMapping(path = "/backends", method = RequestMethod.GET)
     public Object backends_info(HttpServletRequest request, HttpServletResponse response) throws Exception {
-        executeCheckPassword(request, response);
-        checkDbAuth(ConnectContext.get().getCurrentUserIdentity(), InfoSchemaDb.DATABASE_NAME, PrivPredicate.SELECT);
+        checkNodeReadAccess(request, response);
 
         return fetchNodeInfo(request, response, "/backends");
     }
@@ -156,8 +160,7 @@ public class NodeAction extends RestBaseController {
     // Returns all broker information, similar to 'show broker'.
     @RequestMapping(path = "/brokers", method = RequestMethod.GET)
     public Object brokers_info(HttpServletRequest request, HttpServletResponse response) throws Exception {
-        executeCheckPassword(request, response);
-        checkDbAuth(ConnectContext.get().getCurrentUserIdentity(), InfoSchemaDb.DATABASE_NAME, PrivPredicate.SELECT);
+        checkNodeReadAccess(request, response);
 
         return fetchNodeInfo(request, response, "/brokers");
     }
@@ -215,8 +218,7 @@ public class NodeAction extends RestBaseController {
     // }
     @RequestMapping(path = "/configuration_name", method = RequestMethod.GET)
     public Object configurationName(HttpServletRequest request, HttpServletResponse response) {
-        executeCheckPassword(request, response);
-        checkDbAuth(ConnectContext.get().getCurrentUserIdentity(), InfoSchemaDb.DATABASE_NAME, PrivPredicate.SELECT);
+        checkNodeReadAccess(request, response);
 
         Map<String, List<String>> result = Maps.newHashMap();
         try {
@@ -228,7 +230,7 @@ public class NodeAction extends RestBaseController {
                 Backend be = Env.getCurrentSystemInfo().getBackend(beIds.get(0));
                 String url = "http://" + NetUtils.getHostPortInAccessibleFormat(be.getHost(), be.getHttpPort())
                         + "/api/show_config";
-                String questResult = HttpUtils.doGet(url, null);
+                String questResult = HttpUtils.doGet(url, ImmutableMap.of(AUTH_TOKEN_HEADER, backendAuthToken()));
                 List<List<String>> configs = GsonUtils.GSON.fromJson(questResult, new TypeToken<List<List<String>>>() {
                 }.getType());
                 for (List<String> config : configs) {
@@ -254,8 +256,7 @@ public class NodeAction extends RestBaseController {
     // }
     @RequestMapping(path = "/node_list", method = RequestMethod.GET)
     public Object nodeList(HttpServletRequest request, HttpServletResponse response) {
-        executeCheckPassword(request, response);
-        checkDbAuth(ConnectContext.get().getCurrentUserIdentity(), InfoSchemaDb.DATABASE_NAME, PrivPredicate.SELECT);
+        checkNodeReadAccess(request, response);
 
         Map<String, List<String>> result = Maps.newHashMap();
         result.put("frontend", getFeList());
@@ -282,14 +283,7 @@ public class NodeAction extends RestBaseController {
      */
     @RequestMapping(path = "/config", method = RequestMethod.GET)
     public Object config(HttpServletRequest request, HttpServletResponse response) {
-        // This endpoint lists all FE config, matching the SQL "SHOW FRONTEND CONFIG", which
-        // requires ADMIN. Use an unconditional ADMIN check: checkAdminAuth only enforces the
-        // privilege when enable_all_http_auth is true, which an operator can turn off.
-        // Sensitive config values (e.g. fe_meta_auth_token) are additionally masked by ConfigBase,
-        // so they are never returned in plaintext even to an admin.
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkGlobalAuth(authInfo.userIdentity, PrivPredicate.ADMIN);
-
+        checkOpsAdmin(request, response);
         return localConfigRows();
     }
 
@@ -356,8 +350,6 @@ public class NodeAction extends RestBaseController {
     public Object configurationInfo(HttpServletRequest request, HttpServletResponse response,
             @RequestParam(value = "type") String type,
             @RequestBody(required = false) ConfigInfoRequestBody requestBody) {
-        // Reads FE/BE config via fan-out to the per-node config endpoints, so it must be
-        // ADMIN-gated too. Unconditional check (see config() above for why checkAdminAuth is not).
         String authorization = authenticateConfigurationRequest(request, response);
 
         initHttpExecutor();
@@ -370,20 +362,12 @@ public class NodeAction extends RestBaseController {
                     new NodeInfo(FE_CONFIG_TITLE_NAMES, feConfigurationInfo(authorization, requestBody)));
         } else if (type.equalsIgnoreCase("be")) {
             Map<String, String> headers;
-            if (Strings.isNullOrEmpty(authorization)) {
-                // A cookie caller has no Basic credential to forward. Every BE already accepts the
-                // cluster auth token on its authenticated HTTP handlers, so presenting it here adds
-                // nothing to the BE's surface -- unlike having an FE accept it, which this class
-                // deliberately does not do.
-                try {
-                    headers = ImmutableMap.of(AUTH_TOKEN_HEADER, backendAuthToken());
-                } catch (UserException exception) {
-                    LOG.warn("Failed to acquire the cluster token for the BE configuration fan-out", exception);
-                    return ResponseEntityBuilder.serviceUnavailable(
-                            "Cannot read backend configuration: the master FE is unreachable.");
-                }
-            } else {
-                headers = ImmutableMap.of(AUTHORIZATION, authorization);
+            try {
+                headers = ImmutableMap.of(AUTH_TOKEN_HEADER, backendAuthToken());
+            } catch (UserException exception) {
+                LOG.warn("Failed to acquire the cluster token for the BE configuration fan-out", exception);
+                return ResponseEntityBuilder.serviceUnavailable(
+                        "Cannot read backend configuration: the master FE is unreachable.");
             }
 
             List<Pair<String, Integer>> hostPorts = requestedClusterNodes(requestBody, getBeList(), "BE");
@@ -467,9 +451,12 @@ public class NodeAction extends RestBaseController {
 
     /**
      * Authenticates a configuration read. Returns the caller's Authorization header when they
-     * used HTTP Basic, or null when they authenticated with the UI session cookie.
+     * used HTTP Basic, or null for a local operations token or UI session.
      */
     private String authenticateConfigurationRequest(HttpServletRequest request, HttpServletResponse response) {
+        if (checkOpsToken(request)) {
+            return null;
+        }
         String authorization = request.getHeader(AUTHORIZATION);
         if (!Strings.isNullOrEmpty(authorization)) {
             ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
@@ -649,20 +636,36 @@ public class NodeAction extends RestBaseController {
     @RequestMapping(path = "/set_config/fe", method = RequestMethod.POST)
     public Object setConfigFe(HttpServletRequest request, HttpServletResponse response,
             @RequestBody Map<String, SetConfigRequestBody> requestBody) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        boolean localToken = checkOpsAdmin(request, response);
 
         List<Map<String, String>> failedTotal = Lists.newArrayList();
         List<NodeConfigs> nodeConfigList = parseSetConfigNodes(requestBody, failedTotal);
         List<Pair<String, Integer>> aliveFe = Env.getCurrentEnv().getFrontends(null).stream().filter(Frontend::isAlive)
                 .map(fe -> Pair.of(fe.getHost(),
                         HttpURLUtil.getHttpPort())).collect(Collectors.toList());
+        if (localToken) {
+            // Apply only this FE's entries; the caller must contact other FEs separately.
+            Pair<String, Integer> self = Pair.of(Env.getCurrentEnv().getSelfNode().getHost(),
+                    HttpURLUtil.getHttpPort());
+            aliveFe.retainAll(List.of(self));
+        }
         checkNodeIsAlive(nodeConfigList, aliveFe, failedTotal);
 
         Map<String, String> header = Maps.newHashMap();
         header.put(AUTHORIZATION, request.getHeader(AUTHORIZATION));
 
         for (NodeConfigs nodeConfigs : nodeConfigList) {
+            if (localToken) {
+                for (boolean persist : List.of(true, false)) {
+                    Map<String, String[]> configs = Maps.newHashMap();
+                    nodeConfigs.getConfigs(persist).forEach((key, value) -> configs.put(key, new String[] {value}));
+                    if (!configs.isEmpty()) {
+                        collectFeConfigErrors(SetConfigAction.applyConfigs(configs, persist, true),
+                                nodeConfigs.getHostPort(), failedTotal);
+                    }
+                }
+                continue;
+            }
             if (!nodeConfigs.getConfigs(true).isEmpty()) {
                 String url = concatFeSetConfigUrl(nodeConfigs, true);
                 try {
@@ -708,6 +711,11 @@ public class NodeAction extends RestBaseController {
         }
         SetConfigAction.SetConfigEntity setConfigEntity = GsonUtils.GSON.fromJson(
                 jsonObject.get("data").getAsJsonObject(), SetConfigAction.SetConfigEntity.class);
+        collectFeConfigErrors(setConfigEntity, hostPort, failedTotal);
+    }
+
+    private void collectFeConfigErrors(SetConfigAction.SetConfigEntity setConfigEntity,
+            Pair<String, Integer> hostPort, List<Map<String, String>> failedTotal) {
         for (SetConfigAction.ErrConfig errConfig : setConfigEntity.getErrConfigs()) {
             Map<String, String> failed = Maps.newHashMap();
             addFailedConfig(errConfig.getConfigName(), errConfig.getConfigValue(),
@@ -761,8 +769,7 @@ public class NodeAction extends RestBaseController {
     @RequestMapping(path = "/set_config/be", method = RequestMethod.POST)
     public Object setConfigBe(HttpServletRequest request, HttpServletResponse response,
             @RequestBody Map<String, SetConfigRequestBody> requestBody) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
 
         List<Map<String, String>> failedTotal = Lists.newArrayList();
         List<NodeConfigs> nodeConfigList = parseSetConfigNodes(requestBody, failedTotal);
@@ -772,7 +779,11 @@ public class NodeAction extends RestBaseController {
         }).collect(Collectors.toList());
         checkNodeIsAlive(nodeConfigList, aliveBe, failedTotal);
 
-        handleBeSetConfig(nodeConfigList, request.getHeader(AUTHORIZATION), failedTotal);
+        try {
+            handleBeSetConfig(nodeConfigList, backendAuthToken(), failedTotal);
+        } catch (UserException exception) {
+            return ResponseEntityBuilder.serviceUnavailable("Cannot acquire backend authentication token");
+        }
         failedTotal = failedTotal.stream().filter(e -> !e.isEmpty()).collect(Collectors.toList());
 
         Map<String, List<Map<String, String>>> data = Maps.newHashMap();
@@ -783,8 +794,7 @@ public class NodeAction extends RestBaseController {
     @PostMapping("/{action}/be")
     public Object operateBackend(HttpServletRequest request, HttpServletResponse response,
             @PathVariable("action") String action, @RequestBody BackendReqInfo reqInfo) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
         try {
             if (needRedirect(request.getScheme())) {
                 return redirectToHttps(request);
@@ -832,8 +842,7 @@ public class NodeAction extends RestBaseController {
     @PostMapping("/{action}/fe")
     public Object operateFrontends(HttpServletRequest request, HttpServletResponse response,
             @PathVariable("action") String action, @RequestBody FrontendReqInfo reqInfo) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
         try {
             if (needRedirect(request.getScheme())) {
                 return redirectToHttps(request);
@@ -866,8 +875,7 @@ public class NodeAction extends RestBaseController {
     @PostMapping("/{action}/broker")
     public Object operateBroker(HttpServletRequest request, HttpServletResponse response,
                                 @PathVariable("action") String action, @RequestBody BrokerReqInfo reqInfo) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
         try {
             if (!Env.getCurrentEnv().isMaster()) {
                 return redirectToMasterOrException(request, response);
@@ -987,7 +995,7 @@ public class NodeAction extends RestBaseController {
         }
     }
 
-    private List<Map<String, String>> handleBeSetConfig(List<NodeConfigs> nodeConfigList, String authorization,
+    private List<Map<String, String>> handleBeSetConfig(List<NodeConfigs> nodeConfigList, String clusterToken,
             List<Map<String, String>> failedTotal) {
         initHttpExecutor();
 
@@ -995,8 +1003,8 @@ public class NodeAction extends RestBaseController {
                 .sum();
         MarkedCountDownLatch<String, Integer> beSetConfigCountDownSignal = new MarkedCountDownLatch<>(configNum);
         for (NodeConfigs nodeConfigs : nodeConfigList) {
-            submitBeSetConfigTask(nodeConfigs, true, authorization, beSetConfigCountDownSignal, failedTotal);
-            submitBeSetConfigTask(nodeConfigs, false, authorization, beSetConfigCountDownSignal, failedTotal);
+            submitBeSetConfigTask(nodeConfigs, true, clusterToken, beSetConfigCountDownSignal, failedTotal);
+            submitBeSetConfigTask(nodeConfigs, false, clusterToken, beSetConfigCountDownSignal, failedTotal);
         }
         try {
             beSetConfigCountDownSignal.await(HTTP_WAIT_TIME_SECONDS, TimeUnit.SECONDS);
@@ -1015,7 +1023,7 @@ public class NodeAction extends RestBaseController {
         return failedTotal;
     }
 
-    private void submitBeSetConfigTask(NodeConfigs nodeConfigs, boolean isPersist, String authorization,
+    private void submitBeSetConfigTask(NodeConfigs nodeConfigs, boolean isPersist, String clusterToken,
             MarkedCountDownLatch<String, Integer> beSetConfigCountDownSignal, List<Map<String, String>> failedTotal) {
         if (!nodeConfigs.getConfigs(isPersist).isEmpty()) {
             for (Map.Entry<String, String> entry : nodeConfigs.getConfigs(isPersist).entrySet()) {
@@ -1027,7 +1035,7 @@ public class NodeAction extends RestBaseController {
                 String url = concatBeSetConfigUrl(hostPort.first, hostPort.second, entry.getKey(), entry.getValue(),
                         isPersist);
                 httpExecutor.submit(
-                        new HttpSetConfigTask(url, hostPort, authorization, entry.getKey(), entry.getValue(),
+                        new HttpSetConfigTask(url, hostPort, clusterToken, entry.getKey(), entry.getValue(),
                                 beSetConfigCountDownSignal, failedTotal.get(failedTotal.size() - 1)));
             }
         }
@@ -1061,18 +1069,18 @@ public class NodeAction extends RestBaseController {
     private class HttpSetConfigTask implements Runnable {
         private String url;
         private Pair<String, Integer> hostPort;
-        private String authorization;
+        private String clusterToken;
         private String configName;
         private String configValue;
         private MarkedCountDownLatch<String, Integer> beSetConfigDoneSignal;
         private Map<String, String> failed;
 
-        public HttpSetConfigTask(String url, Pair<String, Integer> hostPort, String authorization, String configName,
+        public HttpSetConfigTask(String url, Pair<String, Integer> hostPort, String clusterToken, String configName,
                 String configValue, MarkedCountDownLatch<String, Integer> beSetConfigDoneSignal,
                 Map<String, String> failed) {
             this.url = url;
             this.hostPort = hostPort;
-            this.authorization = authorization;
+            this.clusterToken = clusterToken;
             this.configName = configName;
             this.configValue = configValue;
             this.beSetConfigDoneSignal = beSetConfigDoneSignal;
@@ -1083,7 +1091,7 @@ public class NodeAction extends RestBaseController {
         public void run() {
             try {
                 String response = HttpUtils.doPost(url,
-                        ImmutableMap.<String, String>builder().put(AUTHORIZATION, authorization).build(), null);
+                        ImmutableMap.of(AUTH_TOKEN_HEADER, clusterToken), null);
                 JsonObject jsonObject = JsonParser.parseString(response).getAsJsonObject();
                 String status = jsonObject.get("status").getAsString();
                 if (!status.equals("OK")) {
