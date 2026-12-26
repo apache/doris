@@ -20,6 +20,7 @@ package org.apache.doris.nereids.types;
 import org.apache.doris.catalog.BuiltinAggregateFunctions;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
@@ -30,7 +31,11 @@ import org.apache.doris.nereids.util.TypeCoercionUtils;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterators;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -44,6 +49,7 @@ import java.util.stream.Collectors;
 public class AggStateType extends DataType {
 
     public static final int WIDTH = 16;
+    private static final int MAX_AGG_STATE_OCCURRENCES = 100;
 
     private static final Map<String, String> aliasToName = ImmutableMap.<String, String>builder()
             .put("substr", "substring")
@@ -75,6 +81,8 @@ public class AggStateType extends DataType {
     private final DataType resultType;
     // Legacy columns omit the result type in their catalog and wire representations.
     private final boolean resultTypeInferredFromLegacy;
+    // A shared state counts once for each occurrence in the serialized arguments and result.
+    private final int expandedAggStateCount;
 
     /**
      * Constructor for AggStateType
@@ -85,7 +93,7 @@ public class AggStateType extends DataType {
      */
     public AggStateType(String functionName, List<DataType> subTypes,
             List<Boolean> subTypeNullables, boolean returnNullable) {
-        this(functionName, subTypes, subTypeNullables, returnNullable, null);
+        this(functionName, subTypes, subTypeNullables, returnNullable, null, false);
     }
 
     /** Constructor retaining the producer's result signature. */
@@ -109,6 +117,39 @@ public class AggStateType extends DataType {
         Preconditions.checkState(subTypes.size() == subTypeNullables.size(),
                 "AggStateType' subTypes.size()!=subTypeNullables.size()");
         this.returnNullable = returnNullable;
+        this.expandedAggStateCount = countExpandedAggStates();
+        if (expandedAggStateCount > MAX_AGG_STATE_OCCURRENCES) {
+            throw new AnalysisException("AGG_STATE signature for " + this.functionName + " exceeds the limit of "
+                    + MAX_AGG_STATE_OCCURRENCES + " AGG_STATE occurrences");
+        }
+    }
+
+    private int countExpandedAggStates() {
+        int count = 1; // Include this state.
+        Deque<Iterator<DataType>> pending = new ArrayDeque<>();
+        pending.push(subTypes.iterator());
+        if (resultType != null && !resultTypeInferredFromLegacy) {
+            pending.push(Iterators.singletonIterator(resultType));
+        }
+        while (!pending.isEmpty() && count <= MAX_AGG_STATE_OCCURRENCES) {
+            Iterator<DataType> children = pending.peek();
+            if (!children.hasNext()) {
+                pending.pop();
+                continue;
+            }
+            DataType type = children.next();
+            if (type instanceof AggStateType) {
+                count += ((AggStateType) type).expandedAggStateCount;
+            } else if (type instanceof ArrayType) {
+                pending.push(Iterators.singletonIterator(((ArrayType) type).getItemType()));
+            } else if (type instanceof MapType) {
+                MapType map = (MapType) type;
+                pending.push(Iterators.forArray(map.getKeyType(), map.getValueType()));
+            } else if (type instanceof StructType) {
+                pending.push(Iterators.transform(((StructType) type).getFields().iterator(), StructField::getDataType));
+            }
+        }
+        return count;
     }
 
     /** Record a declaration without binding functions or consulting the session in the parser. */
