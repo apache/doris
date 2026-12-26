@@ -566,9 +566,19 @@ Status SegmentIterator::init_iterators() {
     if (collect_hint) {
         const auto rows = _segment->num_rows();
         const double hint = rows > 0 ? total_raw_bytes / static_cast<double>(rows) : 0.0;
+        // Extracted VARIANT paths have no size of their own, and the size of a VARIANT root may
+        // leave them out. The hint is then too low to size the first batch.
+        bool sizes_recorded = total_raw_bytes > 0;
+        for (ColumnId cid = 0; cid < _schema->num_block_columns(); ++cid) {
+            const auto* column = _schema->column(cid);
+            sizes_recorded =
+                    sizes_recorded && column->unique_id() >= 0 && !column->is_variant_type();
+        }
         _block_size_predictor = std::make_unique<AdaptiveBlockSizePredictor>(
                 _opts.preferred_block_size_bytes, hint,
-                AdaptiveBlockSizePredictor::kDefaultProbeRows, _initial_block_row_max);
+                sizes_recorded ? AdaptiveBlockSizePredictor::kDefaultProbeRows
+                               : _opts.adaptive_probe_rows,
+                _initial_block_row_max);
     }
     return Status::OK();
 }

@@ -22,6 +22,7 @@
 #include <set>
 
 #include "common/status.h"
+#include "core/block/adaptive_block_size_predictor.h"
 #include "core/block/block.h"
 #include "exprs/score_runtime.h"
 #include "exprs/vexpr.h"
@@ -127,7 +128,9 @@ public:
     bool skip_index_iterators = false;
     uint32_t block_row_max = 4096 - 32; // see https://github.com/apache/doris/pull/11816
     // Effective adaptive batch size byte budget.
-    size_t preferred_block_size_bytes = 8388608UL;
+    size_t preferred_block_size_bytes = AdaptiveBlockSizePredictor::kDefaultBlockSizeBytes;
+    // Row cap of the first batch when the segment does not record the size of every column read.
+    size_t adaptive_probe_rows = AdaptiveBlockSizePredictor::kDefaultProbeRows;
 
     // Whether the tablet schema this read targets materializes variant subcolumns as extracted
     // columns. A compaction read then takes them as flat leaves.

@@ -385,6 +385,30 @@ TEST_F(SegmentAdaptiveMetaReadTest, MissingHintsDefaultsAndDeleteSuffix) {
     EXPECT_EQ(iter->_block_size_predictor->predict_next_rows(), 64);
 }
 
+// The probe replaces the first prediction only when the segment cannot tell the row width.
+TEST_F(SegmentAdaptiveMetaReadTest, ProbeRowsCapFirstPredictionWithoutFullSize) {
+    auto variant = int_meta(3, 8ULL * kRows);
+    variant.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_VARIANT));
+    // Column 0 has no size, column 1 is narrow, column 2 has 1 KB per row.
+    ASSERT_NO_FATAL_FAILURE(synthetic_segment(
+            {int_meta(0), int_meta(1, 8ULL * kRows), int_meta(2, 1024ULL * kRows), variant}));
+    const std::vector<std::pair<ReadSchemaSPtr, size_t>> cases {
+            {projection({0}), 32}, {projection({1}), 4096},  {projection({2}), 64},
+            {projection({3}), 32}, {projection({1, 3}), 32},
+    };
+    for (size_t i = 0; i < cases.size(); ++i) {
+        SCOPED_TRACE(i);
+        OlapReaderStatistics stats;
+        StorageReadOptions opts(stats);
+        opts.block_row_max = kRows;
+        opts.preferred_block_size_bytes = 65536;
+        opts.adaptive_probe_rows = 32;
+        auto iter = init_scan(cases[i].first, opts);
+        ASSERT_NE(iter->_block_size_predictor, nullptr);
+        EXPECT_EQ(iter->_block_size_predictor->predict_next_rows(), cases[i].second);
+    }
+}
+
 TEST_F(SegmentAdaptiveMetaReadTest, DisabledAndEmptySegments) {
     ASSERT_NO_FATAL_FAILURE(synthetic_segment({int_meta(0, 1024ULL * kRows)}));
     for (bool enabled : {false, true}) {
