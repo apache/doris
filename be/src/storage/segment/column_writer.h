@@ -163,8 +163,13 @@ public:
     // Write rows [row_pos, row_pos + num_rows) of `column`.
     virtual Status append(const IColumn& column, size_t row_pos, size_t num_rows) = 0;
 
-    // Write num_rows NULL rows without any data. The variant writers use this to
-    // pad a sub-column over rows where its path is absent.
+    // Write the requested slice of a sparse scalar column. Strictly increasing
+    // rowids[i] locates values[i] in the full column, including for a nonzero
+    // row_pos. The caller validates the slice against the logical row count.
+    Status append_sparse_scalar(const IColumn& values, std::span<const uint32_t> rowids,
+                                size_t row_pos, size_t num_rows);
+
+    // Write num_rows NULL rows without any data, including gaps in sparse scalars.
     virtual Status append_nulls(size_t num_rows) = 0;
 
     virtual Status finish_current_page() = 0;
