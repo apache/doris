@@ -37,10 +37,13 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalGenerate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.types.BigIntType;
@@ -56,6 +59,7 @@ import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PlanFragment;
+import org.apache.doris.planner.TableFunctionNode;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ArrayListMultimap;
@@ -225,6 +229,18 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 + "unique key(k) distributed by hash(k) buckets 1 "
                 + "properties ('replication_num'='1', 'enable_unique_key_merge_on_write'='true', "
                 + "'function_column.sequence_col'='seq')");
+
+        createTable("create table unnest_struct_tbl(\n"
+                + "  id int,\n"
+                + "  a array<struct<v: int, w: int, z: int>>,\n"
+                + "  b array<struct<v: int, w: int, z: int>>,\n"
+                + "  arr_int array<int>,\n"
+                + "  arr_int2 array<int>,\n"
+                + "  nested_arr array<array<int>>,\n"
+                + "  s struct<f1: int, f2: int, f3: int>,\n"
+                + "  n struct<skip: int, payload: struct<discard: int, v: int>>,\n"
+                + "  m map<int, struct<v: int, w: int, z: int>>\n"
+                + ") properties ('replication_num'='1')");
 
         connectContext.getSessionVariable().setDisableNereidsRules(RuleType.PRUNE_EMPTY_PARTITION.name());
         connectContext.getSessionVariable().enableNereidsTimeout = false;
@@ -1236,6 +1252,349 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
     }
 
     @Test
+    public void testJoinUnnestPreservesPredicatesWhenElementPruned() throws Exception {
+        String childPredicateSql = "select x.v from unnest_struct_tbl join unnest(a) u(x) on id = 2";
+        assertColumn(childPredicateSql,
+                "array<struct<v:int>>",
+                ImmutableList.of(path("a", "*", "v")),
+                ImmutableList.of());
+        PhysicalGenerate<?> childPredicateGenerate = assertGenerateConjunctsPreserved(childPredicateSql, 1);
+        Assertions.assertTrue(
+                childPredicateGenerate.getConjuncts().get(0).getInputSlots().stream()
+                        .anyMatch(slot -> slot.getName().equalsIgnoreCase("id")),
+                "conjuncts=" + childPredicateGenerate.getConjuncts());
+
+        String projectedGeneratedFieldSql = "select x.v from unnest_struct_tbl join unnest(a) u(x) on x.v = 8";
+        assertColumn(projectedGeneratedFieldSql,
+                "array<struct<v:int>>",
+                ImmutableList.of(path("a", "*", "v")),
+                ImmutableList.of());
+        PhysicalGenerate<?> projectedFieldGenerate = assertGenerateConjunctsPreserved(projectedGeneratedFieldSql, 1);
+        Assertions.assertEquals("STRUCT<v:INT>",
+                projectedFieldGenerate.getConjuncts().get(0).getInputSlots().iterator().next().getDataType().toSql());
+    }
+
+    @Test
+    public void testJoinUnnestCollectsPredicateOnlyGeneratedFields() throws Exception {
+        String predicateOnlyFieldSql = "select x.v from unnest_struct_tbl join unnest(a) u(x) on x.w = 2";
+        assertColumn(predicateOnlyFieldSql,
+                "array<struct<v:int,w:int>>",
+                ImmutableList.of(path("a", "*", "v"), path("a", "*", "w")),
+                ImmutableList.of());
+        PhysicalGenerate<?> predicateOnlyGenerate = assertGenerateConjunctsPreserved(predicateOnlyFieldSql, 1);
+        Assertions.assertEquals("STRUCT<v:INT,w:INT>",
+                predicateOnlyGenerate.getConjuncts().get(0).getInputSlots().iterator().next().getDataType().toSql());
+
+        String leftJoinUnnestSql = "select x.v from unnest_struct_tbl left join unnest(a) u(x) on x.w = 2";
+        assertColumn(leftJoinUnnestSql,
+                "array<struct<v:int,w:int>>",
+                ImmutableList.of(path("a", "*", "v"), path("a", "*", "w")),
+                ImmutableList.of());
+        PhysicalGenerate<?> leftJoinGenerate = assertGenerateConjunctsPreserved(leftJoinUnnestSql, 1);
+        Assertions.assertEquals("STRUCT<v:INT,w:INT>",
+                leftJoinGenerate.getConjuncts().get(0).getInputSlots().iterator().next().getDataType().toSql());
+
+        String dropLeadingFieldInnerSql = "select id, x.w from unnest_struct_tbl join unnest(a) u(x) on x.z = 2";
+        assertColumn(dropLeadingFieldInnerSql,
+                "array<struct<w:int,z:int>>",
+                ImmutableList.of(path("a", "*", "w"), path("a", "*", "z")),
+                ImmutableList.of());
+        PhysicalGenerate<?> dropLeadingInnerGenerate = assertGenerateConjunctsPreserved(dropLeadingFieldInnerSql, 1);
+        Assertions.assertEquals("STRUCT<w:INT,z:INT>",
+                dropLeadingInnerGenerate.getConjuncts().get(0).getInputSlots().iterator().next()
+                        .getDataType().toSql());
+
+        String dropLeadingFieldLeftSql = "select id, x.w from unnest_struct_tbl left join unnest(a) u(x) on x.z = 2";
+        assertColumn(dropLeadingFieldLeftSql,
+                "array<struct<w:int,z:int>>",
+                ImmutableList.of(path("a", "*", "w"), path("a", "*", "z")),
+                ImmutableList.of());
+        PhysicalGenerate<?> dropLeadingLeftGenerate = assertGenerateConjunctsPreserved(dropLeadingFieldLeftSql, 1);
+        Assertions.assertEquals("STRUCT<w:INT,z:INT>",
+                dropLeadingLeftGenerate.getConjuncts().get(0).getInputSlots().iterator().next()
+                        .getDataType().toSql());
+
+        String mapUnnestSql = "select v.v from unnest_struct_tbl join unnest(m) u(k, v) on k = 1 and v.w = 2";
+        assertColumn(mapUnnestSql,
+                "map<int,struct<v:int,w:int>>",
+                ImmutableList.of(path("m", "KEYS"), path("m", "VALUES", "v"), path("m", "VALUES", "w")),
+                ImmutableList.of());
+        assertGenerateConjunctsPreserved(mapUnnestSql, 2);
+    }
+
+    @Test
+    public void testJoinUnnestRewritesChildNestedSlotInConjunct() throws Exception {
+        String childStructPredicateOnlySql =
+                "select s.f1, x from unnest_struct_tbl join unnest(arr_int) u(x) on s.f2 = 2";
+        assertColumns(childStructPredicateOnlySql,
+                ImmutableList.of(
+                        Triple.of("array<int>", ImmutableList.of(path("arr_int", "*")), ImmutableList.of()),
+                        Triple.of("struct<f1:int,f2:int>",
+                                ImmutableList.of(path("s", "f1"), path("s", "f2")),
+                                ImmutableList.of())));
+        PhysicalGenerate<?> childStructGenerate = assertGenerateConjunctsPreserved(childStructPredicateOnlySql, 1);
+        Assertions.assertEquals("STRUCT<f1:INT,f2:INT>",
+                childStructGenerate.getConjuncts().get(0).getInputSlots().iterator().next().getDataType().toSql());
+    }
+
+    @Test
+    public void testMultiArgumentUnnestPreservesUncoveredArrayLength() throws Exception {
+        String innerMultiArraySql =
+                "select x from unnest_struct_tbl join unnest(arr_int, arr_int2) u(x, y) on arr_int2 is not null";
+        assertColumns(innerMultiArraySql,
+                ImmutableList.of(
+                        Triple.of("array<int>", ImmutableList.of(path("arr_int", "*")), ImmutableList.of()),
+                        Triple.of("array<int>", ImmutableList.of(path("arr_int2")), ImmutableList.of())));
+        assertGenerateConjunctsPreserved(innerMultiArraySql, 1);
+
+        String leftMultiArraySql =
+                "select x from unnest_struct_tbl left join unnest(arr_int, arr_int2) u(x, y) on arr_int2 is not null";
+        assertColumns(leftMultiArraySql,
+                ImmutableList.of(
+                        Triple.of("array<int>", ImmutableList.of(path("arr_int", "*")), ImmutableList.of()),
+                        Triple.of("array<int>", ImmutableList.of(path("arr_int2")), ImmutableList.of())));
+        assertGenerateConjunctsPreserved(leftMultiArraySql, 1);
+
+        String prunedFirstUncoveredSecondSql =
+                "select x.v from unnest_struct_tbl join unnest(a, arr_int) u(x, y) on arr_int is not null";
+        assertColumns(prunedFirstUncoveredSecondSql,
+                ImmutableList.of(
+                        Triple.of("array<struct<v:int>>", ImmutableList.of(path("a", "*", "v")), ImmutableList.of()),
+                        Triple.of("array<int>", ImmutableList.of(path("arr_int")), ImmutableList.of())));
+        assertGenerateConjunctsPreserved(prunedFirstUncoveredSecondSql, 1);
+
+        String secondArrayInnerOffsetSql =
+                "select id, x from unnest_struct_tbl left join unnest(arr_int, nested_arr) u(x, y) "
+                        + "on cardinality(y) > 0";
+        assertColumns(secondArrayInnerOffsetSql,
+                ImmutableList.of(
+                        Triple.of("array<int>", ImmutableList.of(path("arr_int", "*")), ImmutableList.of()),
+                        Triple.of("array<array<int>>",
+                                ImmutableList.of(metaPath("nested_arr", "*", "OFFSET")),
+                                ImmutableList.of())));
+        assertGenerateConjunctsPreserved(secondArrayInnerOffsetSql, 1);
+
+        String multiArrayNullCheckOnOutputStructSql =
+                "select id from unnest_struct_tbl lateral view explode(a, b) t as g where g is not null";
+        assertColumns(multiArrayNullCheckOnOutputStructSql,
+                ImmutableList.of(
+                        Triple.of("array<struct<v:int,w:int,z:int>>",
+                                ImmutableList.of(path("a")),
+                                ImmutableList.of()),
+                        Triple.of("array<struct<v:int,w:int,z:int>>",
+                                ImmutableList.of(path("b")),
+                                ImmutableList.of())));
+    }
+
+    @Test
+    public void testArraySortComparatorInGenerateConjunctKeepsValues() throws Exception {
+        boolean oldShortCircuit = connectContext.getSessionVariable().shortCircuitEvaluation;
+        connectContext.getSessionVariable().shortCircuitEvaluation = false;
+        try {
+            String comparatorOnSql = "select id from unnest_struct_tbl join unnest(arr_int) u(x) "
+                    + "on element_at(array_sort("
+                    + "(l, r) -> if(l is null, "
+                    + "if(r is null, 0, element_at(r, 1)), "
+                    + "if(r is null, element_at(l, 2), 0)), nested_arr), 1) is null";
+            assertAllAccessPathsContain(comparatorOnSql,
+                    ImmutableList.of(path("nested_arr", "*", "*"), metaPath("nested_arr", "*", "NULL")),
+                    ImmutableList.of(metaPath("nested_arr", "*", "*", "NULL")));
+            assertGenerateConjunctsPreserved(comparatorOnSql, 1);
+
+            String comparatorProjectSql = "select element_at(array_sort("
+                    + "(l, r) -> if(l is null, "
+                    + "if(r is null, 0, element_at(r, 1)), "
+                    + "if(r is null, element_at(l, 2), 0)), nested_arr), 1) is null "
+                    + "from unnest_struct_tbl";
+            assertAllAccessPathsContain(comparatorProjectSql,
+                    ImmutableList.of(path("nested_arr", "*", "*"), metaPath("nested_arr", "*", "NULL")),
+                    ImmutableList.of(metaPath("nested_arr", "*", "*", "NULL")));
+
+            String rootContainerMetaOnMapValuesSql = "select cardinality(array_sort("
+                    + "(l, r) -> if(cardinality(l) < cardinality(r), -1, 1), map_values(map_arr_col))) "
+                    + "from map_array_tbl";
+            assertAllAccessPathsContain(rootContainerMetaOnMapValuesSql,
+                    ImmutableList.of(metaPath("map_arr_col", "OFFSET")),
+                    ImmutableList.of());
+        } finally {
+            connectContext.getSessionVariable().shortCircuitEvaluation = oldShortCircuit;
+        }
+    }
+
+    @Test
+    public void testMapContainsUnderIsNullKeepsSearchArgumentFields() throws Exception {
+        connectContext.getSessionVariable().setDisableNereidsExpressionRules("NORMALIZE_ELEMENT_AT");
+        try {
+            String onOrdinalKeySql = "select id from unnest_struct_tbl "
+                    + "left join unnest(a, arr_int) u(x, y) "
+                    + "on x.z = 2 and map_contains_key(m, element_at(x, 2)) is null";
+            assertAllAccessPathsContain(onOrdinalKeySql,
+                    ImmutableList.of(
+                            path("a", "*", "w"),
+                            path("a", "*", "z"),
+                            path("arr_int"),
+                            metaPath("m", "NULL")),
+                    ImmutableList.of(path("a", "*", "v")));
+            PhysicalGenerate<?> generate = assertGenerateConjunctsPreserved(onOrdinalKeySql, 2);
+            List<String> selectors = collectStructElementAtSelectors(generate.getConjuncts());
+            Assertions.assertTrue(selectors.contains("w"), "expected 'w' selector, found " + selectors);
+            Assertions.assertTrue(selectors.contains("z"), "expected 'z' selector, found " + selectors);
+
+            String onNamedKeySql = "select id from unnest_struct_tbl "
+                    + "left join unnest(a, arr_int) u(x, y) "
+                    + "on x.z = 2 and map_contains_key(m, x.w) is null";
+            assertAllAccessPathsContain(onNamedKeySql,
+                    ImmutableList.of(
+                            path("a", "*", "w"),
+                            path("a", "*", "z"),
+                            path("arr_int"),
+                            metaPath("m", "NULL")),
+                    ImmutableList.of(path("a", "*", "v")));
+            assertGenerateConjunctsPreserved(onNamedKeySql, 2);
+
+            String mapContainsValueComplexSql = "select id from unnest_struct_tbl "
+                    + "where m[1].z = 2 and map_contains_value(m, named_struct('v', 1, 'w', 2, 'z', 3)) is null";
+            assertColumn(mapContainsValueComplexSql,
+                    "map<int,struct<v:int,w:int,z:int>>",
+                    ImmutableList.of(path("m", "*", "z"), path("m", "VALUES")),
+                    ImmutableList.of(path("m", "*", "z"), path("m", "VALUES")));
+        } finally {
+            connectContext.getSessionVariable().setDisableNereidsExpressionRules("");
+        }
+    }
+
+    @Test
+    public void testStrictCompositeCastInGenerateConjunctRetainsPotentiallyFailingFields() throws Exception {
+        boolean oldStrictCast = connectContext.getSessionVariable().enableStrictCast;
+        connectContext.getSessionVariable().setDisableNereidsExpressionRules("NORMALIZE_ELEMENT_AT");
+        try {
+            String strictOnCastSql = "select id from unnest_struct_tbl join unnest(a) u(x) "
+                    + "on element_at(cast(x as struct<v:tinyint, w:int, z:int>), 2) > 0";
+
+            connectContext.getSessionVariable().enableStrictCast = true;
+            assertColumn(strictOnCastSql,
+                    "array<struct<v:int,w:int,z:int>>",
+                    ImmutableList.of(path("a", "*")),
+                    ImmutableList.of());
+            PhysicalGenerate<?> strictGenerate = assertGenerateConjunctsPreserved(strictOnCastSql, 1);
+            List<String> strictCastTypes = new ArrayList<>();
+            for (Expression conjunct : strictGenerate.getConjuncts()) {
+                conjunct.foreach(e -> {
+                    if (e instanceof Cast) {
+                        strictCastTypes.add(((Cast) e).getDataType().toSql());
+                    }
+                });
+            }
+            Assertions.assertTrue(strictCastTypes.contains("STRUCT<v:TINYINT,w:INT,z:INT>"),
+                    "expected full strict cast target type, found " + strictCastTypes);
+
+            String strictRenameCastSql =
+                    "select element_at(element_at(cast(n as struct<a:int, b:struct<c:int, d:int>>), 2), 2) "
+                            + "from unnest_struct_tbl";
+            assertColumn(strictRenameCastSql,
+                    "struct<payload:struct<v:int>>",
+                    ImmutableList.of(path("n", "payload", "v")),
+                    ImmutableList.of());
+            assertPlanStructElementAtSelectors(strictRenameCastSql, ImmutableList.of("b", "d"));
+
+            connectContext.getSessionVariable().enableStrictCast = false;
+            assertColumn(strictOnCastSql,
+                    "array<struct<w:int>>",
+                    ImmutableList.of(path("a", "*", "w")),
+                    ImmutableList.of());
+            PhysicalGenerate<?> looseGenerate = assertGenerateConjunctsPreserved(strictOnCastSql, 1);
+            List<String> looseSelectors = collectStructElementAtSelectors(looseGenerate.getConjuncts());
+            Assertions.assertTrue(looseSelectors.contains("w"), "expected 'w' selector, found " + looseSelectors);
+        } finally {
+            connectContext.getSessionVariable().enableStrictCast = oldStrictCast;
+            connectContext.getSessionVariable().setDisableNereidsExpressionRules("");
+        }
+    }
+
+    @Test
+    public void testIfCompositeBranchesUnderIsNullKeepCompatibleLayouts() throws Exception {
+        boolean oldShortCircuit = connectContext.getSessionVariable().shortCircuitEvaluation;
+        try {
+            String ifOnSql = "select id from unnest_struct_tbl left join unnest(a, b) u(x, y) "
+                    + "on x.z = 2 and if(id = 1, x, y) is null";
+
+            connectContext.getSessionVariable().shortCircuitEvaluation = false;
+            assertColumns(ifOnSql,
+                    ImmutableList.of(
+                            Triple.of("array<struct<v:int,w:int,z:int>>",
+                                    ImmutableList.of(path("a", "*"), path("a", "*", "z")),
+                                    ImmutableList.of()),
+                            Triple.of("array<struct<v:int,w:int,z:int>>",
+                                    ImmutableList.of(path("b", "*")),
+                                    ImmutableList.of())));
+            assertGenerateConjunctsPreserved(ifOnSql, 2);
+
+            connectContext.getSessionVariable().shortCircuitEvaluation = true;
+            assertColumns(ifOnSql,
+                    ImmutableList.of(
+                            Triple.of("array<struct<v:int,w:int,z:int>>",
+                                    ImmutableList.of(path("a", "*"), path("a", "*", "z")),
+                                    ImmutableList.of()),
+                            Triple.of("array<struct<v:int,w:int,z:int>>",
+                                    ImmutableList.of(path("b", "*")),
+                                    ImmutableList.of())));
+            assertGenerateConjunctsPreserved(ifOnSql, 2);
+        } finally {
+            connectContext.getSessionVariable().shortCircuitEvaluation = oldShortCircuit;
+        }
+    }
+
+    @Test
+    public void testNumericStructSelectorRewrittenToFieldNameWhenNormalizeDisabled() throws Exception {
+        connectContext.getSessionVariable().setDisableNereidsExpressionRules("NORMALIZE_ELEMENT_AT");
+        try {
+            String onOrdinalSql =
+                    "select id from unnest_struct_tbl join unnest(a) u(x) on element_at(x, 2) = 7 and x.z > 0";
+            assertColumn(onOrdinalSql,
+                    "array<struct<w:int,z:int>>",
+                    ImmutableList.of(path("a", "*", "w"), path("a", "*", "z")),
+                    ImmutableList.of());
+            PhysicalGenerate<?> generate = assertGenerateConjunctsPreserved(onOrdinalSql, 2);
+            List<String> onSelectors = collectStructElementAtSelectors(generate.getConjuncts());
+            Assertions.assertTrue(onSelectors.contains("w"), "expected 'w' selector, found " + onSelectors);
+            Assertions.assertTrue(onSelectors.contains("z"), "expected 'z' selector, found " + onSelectors);
+
+            String projectOrdinalSql = "select element_at(s, 2), s.f3 from unnest_struct_tbl";
+            assertColumn(projectOrdinalSql,
+                    "struct<f2:int,f3:int>",
+                    ImmutableList.of(path("s", "f2"), path("s", "f3")),
+                    ImmutableList.of());
+            assertPlanStructElementAtSelectors(projectOrdinalSql, ImmutableList.of("f2", "f3"));
+
+            String whereOrdinalSql =
+                    "select id from unnest_struct_tbl where element_at(s, 2) = 7 and s.f3 > 0";
+            assertColumn(whereOrdinalSql,
+                    "struct<f2:int,f3:int>",
+                    ImmutableList.of(path("s", "f2"), path("s", "f3")),
+                    ImmutableList.of(path("s", "f2"), path("s", "f3")));
+            assertPlanStructElementAtSelectors(whereOrdinalSql, ImmutableList.of("f2", "f3"));
+
+            String trailingOrdinalSql = "select element_at(s, 3) from unnest_struct_tbl";
+            assertColumn(trailingOrdinalSql,
+                    "struct<f3:int>",
+                    ImmutableList.of(path("s", "f3")),
+                    ImmutableList.of());
+            assertPlanStructElementAtSelectors(trailingOrdinalSql, ImmutableList.of("f3"));
+
+            String nestedCastOrdinalSql =
+                    "select element_at(element_at(cast(n as struct<a:int, b:struct<c:int, d:int>>), 2), 2) "
+                            + "from unnest_struct_tbl";
+            assertColumn(nestedCastOrdinalSql,
+                    "struct<payload:struct<v:int>>",
+                    ImmutableList.of(path("n", "payload", "v")),
+                    ImmutableList.of());
+            assertPlanStructElementAtSelectors(nestedCastOrdinalSql, ImmutableList.of("b", "d"));
+        } finally {
+            connectContext.getSessionVariable().setDisableNereidsExpressionRules("");
+        }
+    }
+
+    @Test
     public void testExplodeMap() throws Exception {
         assertColumn("select 100 from tbl lateral view explode_map(s.data[1]) t as item",
                 "struct<data:array<map<int,struct<a:int,b:double>>>>",
@@ -1857,6 +2216,61 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 "expected TRY_CAST -> " + expectTargetType + " in the physical plan, but found " + casts);
         Assertions.assertFalse(casts.contains("Cast -> " + expectTargetType),
                 "TRY_CAST was downgraded to a plain CAST: " + casts);
+    }
+
+    private PhysicalGenerate<?> assertGenerateConjunctsPreserved(String sql, int expectedConjunctCount)
+            throws Exception {
+        NereidsPlanner planner = (NereidsPlanner) executeNereidsSql(sql).planner();
+        PhysicalPlan physicalPlan = planner.getPhysicalPlan();
+        List<PhysicalGenerate<?>> generates = new ArrayList<>();
+        physicalPlan.foreachUp(plan -> {
+            if (plan instanceof PhysicalGenerate) {
+                generates.add((PhysicalGenerate<?>) plan);
+            }
+        });
+        Assertions.assertEquals(1, generates.size(), "expected one PhysicalGenerate in plan for: " + sql);
+        PhysicalGenerate<?> generate = generates.get(0);
+        Assertions.assertEquals(expectedConjunctCount, generate.getConjuncts().size(),
+                "unexpected PhysicalGenerate conjuncts: " + generate.getConjuncts());
+
+        List<TableFunctionNode> tableFunctionNodes = new ArrayList<>();
+        for (PlanFragment fragment : planner.getFragments()) {
+            tableFunctionNodes.addAll(
+                    fragment.getPlanRoot().collectInCurrentFragment(TableFunctionNode.class::isInstance));
+        }
+        Assertions.assertEquals(1, tableFunctionNodes.size(),
+                "expected one TableFunctionNode in fragments for: " + sql);
+        Assertions.assertEquals(expectedConjunctCount, tableFunctionNodes.get(0).getExpandConjuncts().size(),
+                "unexpected TableFunctionNode expand conjuncts: " + tableFunctionNodes.get(0).getExpandConjuncts());
+        return generate;
+    }
+
+    private List<String> collectStructElementAtSelectors(Collection<? extends Expression> expressions) {
+        List<String> selectors = new ArrayList<>();
+        for (Expression expression : expressions) {
+            expression.foreach(e -> {
+                if (e instanceof ElementAt && ((ElementAt) e).child(0).getDataType() instanceof StructType) {
+                    Expression index = ((ElementAt) e).child(1);
+                    Assertions.assertFalse(index instanceof IntegerLikeLiteral,
+                            "numeric struct selector survived pruning: " + e);
+                    Assertions.assertTrue(index instanceof StringLiteral,
+                            "expected StringLiteral selector, found: " + e);
+                    selectors.add(((StringLiteral) index).getStringValue());
+                }
+            });
+        }
+        return selectors;
+    }
+
+    private void assertPlanStructElementAtSelectors(String sql, List<String> expectedSelectors) throws Exception {
+        PhysicalPlan physicalPlan = collectComplexSlots(sql).first;
+        List<String> selectors = new ArrayList<>();
+        physicalPlan.foreachUp(plan -> selectors.addAll(
+                collectStructElementAtSelectors(((PhysicalPlan) plan).getExpressions())));
+        for (String expected : expectedSelectors) {
+            Assertions.assertTrue(selectors.contains(expected),
+                    "expected selector '" + expected + "' in " + selectors + " for: " + sql);
+        }
     }
 
     private void assertAllAccessPathsContain(String sql, List<ColumnAccessPath> expectContainAllAccessPaths,

@@ -29,7 +29,8 @@
 //      pruned ([wrapper.payload]), so the derived element_at is rebuilt and the TRY_CAST must
 //      survive that rebuild. Without the fix the rebuilt expression becomes a plain CAST and
 //      raises "parse number fail" under enable_strict_cast instead of returning NULL;
-//   3. plain CAST over a nested type: still pruned field by field ([s.a]), unchanged.
+//   3. plain CAST over a nested type: keeps the whole struct under enable_strict_cast=true when
+//      a field conversion may fail, and is pruned field by field ([s.a]) under enable_strict_cast=false.
 
 suite("try_cast_nested_pruning") {
     sql "set enable_prune_nested_column = true"
@@ -87,11 +88,19 @@ suite("try_cast_nested_pruning") {
         FROM try_cast_pruning_tbl ORDER BY id
     """
 
-    // ── 3. Plain CAST over a nested type is still pruned field by field ─────────
+    // ── 3. Plain CAST over a nested type ────────────────────────────────────────
+    // Under enable_strict_cast=true, b: VARCHAR -> INT can fail on row 2 ('bad'), so keep [s].
+    explain {
+        sql "select element_at(cast(s as struct<a:int,b:int>), 'a') from try_cast_pruning_tbl"
+        contains "all access paths: [s]"
+    }
+    // Under enable_strict_cast=false, plain CAST is still pruned field by field ([s.a]).
+    sql "set enable_strict_cast = false"
     explain {
         sql "select element_at(cast(s as struct<a:int,b:int>), 'a') from try_cast_pruning_tbl"
         contains "all access paths: [s.a]"
     }
+    sql "set enable_strict_cast = true"
 
     // ── 4. Toggling pruning must not change any result ──────────────────────────
     sql "set enable_prune_nested_column = false"
