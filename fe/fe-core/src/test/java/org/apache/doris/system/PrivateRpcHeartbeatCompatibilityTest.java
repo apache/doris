@@ -18,6 +18,7 @@
 package org.apache.doris.system;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.TokenManager;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
@@ -110,8 +111,10 @@ class PrivateRpcHeartbeatCompatibilityTest {
         config.setMaxIdlePerKey(1);
         ClientPool.backendHeartbeatPool = new GenericPool<>("HeartbeatService", config, 3000);
         Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(env.getEpoch()).thenReturn(1L);
         Mockito.when(env.getDnsCache().get(Mockito.anyString())).thenAnswer(invocation -> resolved.get());
-        Mockito.when(env.getTokenManager().acquireToken()).thenReturn("fixture-token");
+        Mockito.when(env.getTokenManager().getSnapshot()).thenReturn(new TokenManager.Snapshot(
+                List.of(new TokenManager.TokenEntry("T1", "fixture-token")), "T1"));
         mockedEnv = Mockito.mockStatic(Env.class);
         mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
         Field masterField = HeartbeatMgr.class.getDeclaredField("masterInfo");
