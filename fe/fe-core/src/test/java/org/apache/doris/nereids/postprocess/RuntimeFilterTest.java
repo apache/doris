@@ -107,6 +107,8 @@ public class RuntimeFilterTest extends SSBTestBase {
         connectContext.getSessionVariable().setEnableRuntimeFilterPrune(false);
         connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = false;
         connectContext.getSessionVariable().setDisableJoinReorder(true);
+        createTable("CREATE TABLE drf_nullable (id INT NOT NULL, k INT NULL) DUPLICATE KEY(id) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
         createTable("CREATE TABLE variant_rf_a (k INT, v VARIANT) DUPLICATE KEY(k) "
                 + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
         createTable("CREATE TABLE variant_rf_b (k INT, v VARIANT) DUPLICATE KEY(k) "
@@ -1412,6 +1414,29 @@ public class RuntimeFilterTest extends SSBTestBase {
                 "Standard RFs should still be present alongside non-blocking decoupled RF");
 
         connectContext.getSessionVariable().enableDecoupledRuntimeFilter = false;
+    }
+
+    @Test
+    public void testSkipDecoupledRuntimeFilterForNullSafeEqual() {
+        boolean oldDecoupled = connectContext.getSessionVariable().enableDecoupledRuntimeFilter;
+        long oldMinRows = connectContext.getSessionVariable().minDecoupledRfTargetRows;
+        try {
+            connectContext.getSessionVariable().enableDecoupledRuntimeFilter = true;
+            connectContext.getSessionVariable().minDecoupledRfTargetRows = 0;
+            // The filter on b makes its build side eligible even without column statistics.
+            RuntimeFilterContext context = getRuntimeFilterContext(
+                    "select * from drf_nullable a join drf_nullable b on a.id = b.id "
+                            + "join drf_nullable c on b.k <=> c.k and b.id = c.id where b.id > 0");
+            Assertions.assertTrue(context.getLegacyFilters().stream().anyMatch(rf -> rf.toThrift().isNullAware()));
+            List<String> decoupledTargets = context.getNereidsRuntimeFilter().stream()
+                    .filter(rf -> rf.getExprOrder() == -1)
+                    .map(rf -> rf.getTargetSlot().getName())
+                    .collect(Collectors.toList());
+            Assertions.assertEquals(ImmutableList.of("id"), decoupledTargets);
+        } finally {
+            connectContext.getSessionVariable().enableDecoupledRuntimeFilter = oldDecoupled;
+            connectContext.getSessionVariable().minDecoupledRfTargetRows = oldMinRows;
+        }
     }
 
     @Test
