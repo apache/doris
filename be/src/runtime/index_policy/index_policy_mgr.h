@@ -51,7 +51,8 @@ public:
     AnalyzerProviderPtr get_analyzer_provider_by_name(
             const std::string& name,
             const std::map<std::string, std::string>& outer_char_filter_map = {},
-            std::string* resolved_name = nullptr, std::string* legacy_name = nullptr);
+            std::string* resolved_name = nullptr, std::string* legacy_name = nullptr,
+            int64_t* resolved_policy_id = nullptr);
 
 private:
     segment_v2::inverted_index::CustomAnalyzerConfigPtr build_analyzer_config_from_policy(
