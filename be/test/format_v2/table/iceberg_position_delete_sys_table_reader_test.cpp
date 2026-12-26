@@ -40,6 +40,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_varbinary.h"
+#include "format/format_common.h"
 #include "format/orc/orc_memory_stream_test.h"
 #include "format/table/iceberg_scan_semantics.h"
 #include "format_v2/avro/avro_encryption_test_util.h"
@@ -345,11 +346,13 @@ void run_mixed_id_position_delete_test(
                         .ok());
     auto range =
             native_position_delete_range(path, thrift_format, descriptor, encryption != nullptr);
+    ShardedKVCache cache(1);
     format::SplitReadOptions split_options;
+    split_options.cache = &cache;
     split_options.current_range = std::move(range);
     split_options.current_split_format = file_format;
-    auto status = reader.prepare_split(split_options);
     if (expect_failure) {
+        auto status = reader.prepare_split(split_options);
         if (status.ok()) {
             Block block = make_output_block(slots);
             bool eos = false;
@@ -360,14 +363,37 @@ void run_mixed_id_position_delete_test(
         ASSERT_TRUE(reader.close().ok());
         return;
     }
-    ASSERT_TRUE(status.ok()) << status;
-
-    Block block = make_output_block(slots);
-    bool eos = false;
-    const auto read_status = reader.get_block(&block, &eos);
-    ASSERT_TRUE(read_status.ok()) << read_status;
-    verify_mixed_id_position_delete_row(block, eos);
-
+    // Each FE slice creates its own nested reader. Only one owns the single row group,
+    // but both need the footer to decide which slice owns it.
+    const int slices = encryption != nullptr ? 2 : 1;
+    const int64_t size = split_options.current_range.file_size;
+    size_t rows = 0;
+    for (int slice = 0; slice < slices; ++slice) {
+        int64_t start = slice * size / slices;
+        split_options.current_range.__set_start_offset(start);
+        split_options.current_range.__set_size((slice + 1) * size / slices - start);
+        auto status = reader.prepare_split(split_options);
+        ASSERT_TRUE(status.ok()) << status;
+        bool eos = false;
+        while (!eos) {
+            Block block = make_output_block(slots);
+            const auto read_status = reader.get_block(&block, &eos);
+            ASSERT_TRUE(read_status.ok()) << read_status;
+            if (block.rows() != 0) {
+                verify_mixed_id_position_delete_row(block, eos);
+                rows += block.rows();
+            }
+        }
+    }
+    EXPECT_EQ(rows, 1);
+    if (encryption != nullptr) {
+        auto* child = profile.get_child("IcebergPositionDeleteFileReader");
+        ASSERT_NE(child, nullptr);
+        ASSERT_NE(child->get_counter("FileFooterReadCalls"), nullptr);
+        ASSERT_NE(child->get_counter("FileFooterHitCache"), nullptr);
+        EXPECT_EQ(child->get_counter("FileFooterReadCalls")->value(), 1);
+        EXPECT_EQ(child->get_counter("FileFooterHitCache")->value(), 1);
+    }
     ASSERT_TRUE(reader.close().ok());
 }
 

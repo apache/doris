@@ -40,6 +40,7 @@ struct IOContext;
 
 namespace doris {
 class RuntimeProfile;
+class ShardedKVCache;
 class TFileEncryptionInfo;
 } // namespace doris
 
@@ -68,6 +69,7 @@ public:
     const NativeFieldDescriptor& schema() const { return _schema; }
     const std::shared_ptr<const ParquetFileCrypto>& encryption() const { return _crypto; }
     const std::vector<int64_t>& row_group_first_rows() const { return _row_group_first_rows; }
+    size_t estimated_cache_bytes() const;
     size_t get_mem_size() const {
         return _parsed_size + _row_group_first_rows.capacity() * sizeof(int64_t);
     }
@@ -86,7 +88,7 @@ struct ParquetSharedFileContext final : public FileContext {
     std::string file_identity;
     bool has_stable_identity = false;
     const NativeParquetMetadata* metadata = nullptr;
-    std::unique_ptr<NativeParquetMetadata> metadata_owner;
+    std::shared_ptr<const NativeParquetMetadata> metadata_owner;
     ObjLRUCache::CacheHandle metadata_cache_handle;
     // Predicate-keyed adaptive state is shared only by children of one parent split.
     std::shared_ptr<ParquetAdaptiveContext> adaptive_scan_context;
@@ -176,7 +178,7 @@ struct ParquetFileContext {
                 bool enable_mapping_timestamp_tz = false, bool preserve_binary_uuid = false,
                 const TFileEncryptionInfo* encryption_info = nullptr,
                 std::shared_ptr<const FileContext> file_context = nullptr,
-                bool spatial_annotations_as_bytes = false);
+                bool spatial_annotations_as_bytes = false, ShardedKVCache* scan_cache = nullptr);
     bool can_refine_physical_splits() const;
     Status load_native_offset_indexes(
             int row_group_id, const std::unordered_set<int>& leaf_column_ids,

@@ -39,6 +39,25 @@ import java.util.Random;
 
 class FileScanRangeSizeTest {
     @Test
+    void largeBinaryPayloadIsMeasuredWithoutEnforcingATransportLimit() {
+        // Share the backing bytes so the test exercises wire accounting without allocating a large message.
+        ByteBuffer payload = ByteBuffer.allocate(1 << 20);
+        Map<Integer, ByteBuffer> keys = new LinkedHashMap<>();
+        for (int index = 0; index < 101; index++) {
+            keys.put(index, payload);
+        }
+        TScanRangeLocations range = range("file");
+        TFileEncryptionInfo info = new TFileEncryptionInfo().setVersion(2).setKey(new byte[32])
+                .setAadPrefix(new byte[0]).setColumnKeys(keys);
+        range.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0).setTableFormatParams(
+                new TTableFormatFileDesc().setIcebergParams(new TIcebergFileDesc().setEncryptionInfo(info)));
+        long bytes = FileScanRangeSize.bytes(range);
+        Assertions.assertTrue(bytes > (100L << 20));
+        keys.remove(100);
+        Assertions.assertEquals((1L << 20) + 8, bytes - FileScanRangeSize.bytes(range));
+    }
+
+    @Test
     void binarySizeIncludesProtectedKeyMapsAndMatchesRealWireBytes() throws Exception {
         Map<Integer, ByteBuffer> keys = new LinkedHashMap<>();
         for (int group = 0; group < 256; group++) {

@@ -44,7 +44,8 @@ Status FileReaderFactory::create(FileFormat format, const FileReadResource& reso
                 decode.mapping_timestamp_tz, decode.int96_timezone,
                 semantics.uuid == UuidRepresentation::BINARY, services.parquet_profile_cache,
                 resource.encryption, resource.context, resource.split_begin, resource.split_end,
-                semantics.spatial == SpatialRepresentation::BINARY);
+                // Initial data and delete slices have no parent context. Reuse is scoped to the scan.
+                semantics.spatial == SpatialRepresentation::BINARY, services.encrypted_file_cache);
         return Status::OK();
     case FileFormat::ORC:
         *reader = std::make_unique<orc::OrcReader>(properties, file, services.io_ctx,

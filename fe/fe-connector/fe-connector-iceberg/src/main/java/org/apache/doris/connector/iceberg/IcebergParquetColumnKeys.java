@@ -62,34 +62,72 @@ final class IcebergParquetColumnKeys {
     static Map<Integer, byte[]> read(FileIO io, ContentFile<?> file, ConnectorContext context,
             Map<String, String> catalogProperties, Runnable checkCancelled) {
         checkCancelled.run();
-        // Operator configuration is a separate namespace. Catalog/table/vended properties cannot load code.
-        String implementation = context == null ? null : ConnectorConf.get(context, PROVIDER_CONFIG, null, null);
-        if (implementation == null || implementation.isBlank()) {
-            return Collections.emptyMap();
+        try (Reader reader = new Reader(io, context, catalogProperties)) {
+            return reader.read(file, checkCancelled);
+        } catch (RuntimeException failure) {
+            checkCancelled.run();
+            throw failure();
         }
-        try (IcebergParquetColumnKeyProvider provider = Class.forName(implementation, true,
-                IcebergParquetColumnKeys.class.getClassLoader()).asSubclass(IcebergParquetColumnKeyProvider.class)
-                .getDeclaredConstructor().newInstance();
-                KeyUnwrapper kms = new KeyUnwrapper(kmsProperties(catalogProperties, io), checkCancelled)) {
-            // Footer reads must observe cancellation without replacing the catalog's shared IO.
-            FileIO scanIO = new IcebergScanFileIO(io, checkCancelled);
-            InputFile input = file instanceof DataFile ? scanIO.newInputFile((DataFile) file)
-                    : scanIO.newInputFile((DeleteFile) file);
-            if (!(input instanceof NativeEncryptionInputFile)) {
+    }
+
+    /** One serialized scan owns its provider and lazy KMS client, independent of file-key cache eviction. */
+    static final class Reader implements AutoCloseable {
+        private final FileIO io;
+        private final IcebergParquetColumnKeyProvider provider;
+        private final KeyUnwrapper kms;
+
+        Reader(FileIO io, ConnectorContext context, Map<String, String> catalogProperties) {
+            this.io = io;
+            // Operator configuration is a separate namespace. Catalog/table/vended properties cannot load code.
+            String implementation = context == null ? null : ConnectorConf.get(context, PROVIDER_CONFIG, null, null);
+            try {
+                kms = new KeyUnwrapper(implementation == null || implementation.isBlank()
+                        ? Collections.emptyMap() : kmsProperties(catalogProperties, io));
+                provider = implementation == null || implementation.isBlank() ? null
+                        : Class.forName(implementation, true, IcebergParquetColumnKeys.class.getClassLoader())
+                                .asSubclass(IcebergParquetColumnKeyProvider.class)
+                                .getDeclaredConstructor().newInstance();
+            } catch (ReflectiveOperationException | RuntimeException failure) {
                 throw failure();
             }
-            NativeEncryptionInputFile nativeInput = (NativeEncryptionInputFile) input;
-            NativeEncryptionKeyMetadata key = nativeInput.keyMetadata();
-            InputFile physical = nativeInput.encryptedInputFile();
-            IcebergParquetFooter footer = IcebergParquetFooter.read(physical,
-                    ByteBuffers.toByteArray(key.encryptionKey()), ByteBuffers.toByteArray(key.aadPrefix()));
-            Map<Integer, byte[]> keys = resolve(footer, physical.location(), provider, kms, checkCancelled);
+        }
+
+        Map<Integer, byte[]> read(ContentFile<?> file, Runnable checkCancelled) {
             checkCancelled.run();
-            return keys;
-        } catch (ReflectiveOperationException | RuntimeException failure) {
-            checkCancelled.run();
-            // User implementations and SDK exceptions can include opaque metadata or credentials.
-            throw failure();
+            if (provider == null) {
+                return Collections.emptyMap();
+            }
+            try {
+                // Footer reads must observe this read's cancellation without replacing shared catalog IO.
+                FileIO scanIO = new IcebergScanFileIO(io, checkCancelled);
+                InputFile input = file instanceof DataFile ? scanIO.newInputFile((DataFile) file)
+                        : scanIO.newInputFile((DeleteFile) file);
+                if (!(input instanceof NativeEncryptionInputFile)) {
+                    throw failure();
+                }
+                NativeEncryptionInputFile nativeInput = (NativeEncryptionInputFile) input;
+                NativeEncryptionKeyMetadata key = nativeInput.keyMetadata();
+                InputFile physical = nativeInput.encryptedInputFile();
+                IcebergParquetFooter footer = IcebergParquetFooter.read(physical,
+                        ByteBuffers.toByteArray(key.encryptionKey()), ByteBuffers.toByteArray(key.aadPrefix()));
+                Map<Integer, byte[]> keys = resolve(footer, physical.location(), provider,
+                        (wrapped, wrappingId) -> kms.unwrap(wrapped, wrappingId, checkCancelled), checkCancelled);
+                checkCancelled.run();
+                return keys;
+            } catch (RuntimeException failure) {
+                checkCancelled.run();
+                // User implementations and SDK exceptions can include opaque metadata or credentials.
+                throw failure();
+            }
+        }
+
+        @Override
+        public void close() {
+            try (IcebergParquetColumnKeyProvider owned = provider) {
+                kms.close();
+            } catch (RuntimeException failure) {
+                throw failure();
+            }
         }
     }
 
@@ -193,18 +231,15 @@ final class IcebergParquetColumnKeys {
         return new IllegalArgumentException("Iceberg encryption [COLUMN_KEY_RESOLUTION_FAILED]");
     }
 
-    private static final class KeyUnwrapper implements IcebergParquetColumnKeyProvider.KeyUnwrapper, AutoCloseable {
+    private static final class KeyUnwrapper implements AutoCloseable {
         private final Map<String, String> properties;
-        private final Runnable checkCancelled;
         private KeyManagementClient kms;
 
-        private KeyUnwrapper(Map<String, String> properties, Runnable checkCancelled) {
+        private KeyUnwrapper(Map<String, String> properties) {
             this.properties = properties;
-            this.checkCancelled = checkCancelled;
         }
 
-        @Override
-        public byte[] unwrap(byte[] wrappedKey, String wrappingKeyId) {
+        private byte[] unwrap(byte[] wrappedKey, String wrappingKeyId, Runnable checkCancelled) {
             // A provider can unwrap several keys in one callback; cancellation must stop its next request.
             checkCancelled.run();
             if (wrappedKey == null || wrappedKey.length > 65536 || wrappingKeyId == null

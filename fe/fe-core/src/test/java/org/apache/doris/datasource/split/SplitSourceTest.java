@@ -35,6 +35,7 @@ import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TIcebergDeleteFileDesc;
 import org.apache.doris.thrift.TIcebergFileDesc;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TScanRange;
@@ -164,13 +165,24 @@ public class SplitSourceTest {
     }
 
     @Test
-    void oversizedSingleRangeFailsBeforeEnteringTheQueue() throws Exception {
-        TScanRangeLocations large = ranges.get(0).deepCopy();
-        large.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0)
-                .setPath("A".repeat(101 << 20));
-        IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
-                () -> assignment.getAssignedSplits(backend).offer(List.of(large), 0));
-        Assertions.assertTrue(failure.getMessage().contains("SCAN_RANGE_TOO_LARGE"));
+    void largePlaintextRangeCanEnterAnEmptyQueueAndLeaveAlone() throws Exception {
+        // Repeated descriptors keep the fixture small while the serialized range exceeds 100 MiB.
+        TIcebergDeleteFileDesc delete = new TIcebergDeleteFileDesc().setPath("x".repeat(1024));
+        TScanRangeLocations large = ranges.get(0);
+        large.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0).setTableFormatParams(
+                new TTableFormatFileDesc().setIcebergParams(new TIcebergFileDesc()
+                        .setDeleteFiles(Collections.nCopies(105000, delete))));
+        List<TScanRangeLocations> batch = assignment.createScanRanges(backend, splits.subList(0, 2));
+        SplitAssignment.AssignmentQueue queue = assignment.getAssignedSplits(backend);
+        Assertions.assertEquals(1, queue.offer(batch, 0));
+        Assertions.assertEquals(0, queue.offer(batch, 1));
+
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        Assertions.assertEquals(List.of(large), source.getNextBatch(1000));
+        Assertions.assertEquals(1, queue.offer(batch, 1));
+        assignment.finishSchedule();
+        Assertions.assertEquals(List.of(ranges.get(1)), source.getNextBatch(1000));
+        Assertions.assertTrue(source.getNextBatch(1000).isEmpty());
     }
 
     @Test

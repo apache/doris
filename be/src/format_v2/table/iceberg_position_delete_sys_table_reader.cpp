@@ -148,6 +148,8 @@ public:
         auto resource_options = options;
         resource_options.file_encryption = _resource_encryption;
         RETURN_IF_ERROR(NativeTableReader::prepare_split(resource_options));
+        // Iceberg delete files are immutable too. Sibling ranges may have no storage mtime.
+        mark_current_data_file_immutable();
         return Status::OK();
     }
 
@@ -197,7 +199,7 @@ Status IcebergPositionDeleteSysTableV2Reader::prepare_split(
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
     _current_range = options.current_range;
-    _deletion_vector_cache = options.cache;
+    _split_cache = options.cache;
     _has_split = true;
     return _init_split();
 }
@@ -402,7 +404,8 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_position_delete_reader() {
     auto split_options = format::SplitReadOptions {};
     split_options.partition_values = {};
     split_options.partition_prune_conjuncts = {};
-    split_options.cache = nullptr;
+    // Slices must share their scan's authenticated footer, never a process-wide entry.
+    split_options.cache = _split_cache;
     split_options.current_range = _current_range;
     auto& physical_range = split_options.current_range;
     const auto fallback_type = _scan_params != nullptr && _scan_params->__isset.file_type
@@ -438,7 +441,7 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_deletion_vector_reader() {
     options.profile = _scanner_profile;
     options.scan_params = _scan_params;
     options.io_ctx = _io_ctx.get();
-    options.cache = _deletion_vector_cache;
+    options.cache = _split_cache;
     if (_current_range.__isset.fs_name) {
         options.fs_name = &_current_range.fs_name;
     }

@@ -28,9 +28,9 @@ import java.nio.ByteBuffer;
 
 /** Binary wire size without buffering payloads or using diagnostic protocols that redact file keys. */
 final class FileScanRangeSize {
-    // Leave room for the RPC/result/status envelopes, including under the default framed-transport limit.
+    // These targets throttle batches and queues. A single split may exceed either target
+    // and travel alone because the actual message limit depends on the RPC transport.
     static final long MAX_BATCH_BYTES = (8L << 20) - (64L << 10);
-    static final long MAX_RANGE_BYTES = (100L << 20) - (64L << 10);
     static final long MAX_QUEUE_BYTES = 32L << 20;
 
     private FileScanRangeSize() {
@@ -42,8 +42,7 @@ final class FileScanRangeSize {
             range.write(new TBinaryProtocol(new TIOStreamTransport(counter)) {
                 @Override
                 public void writeString(String value) throws TException {
-                    // Reject an oversized string before UTF-8 encoding allocates another large array.
-                    counter.check(4L + value.length());
+                    // Count UTF-8 bytes without allocating a second copy of large metadata strings.
                     long length = 0;
                     for (int index = 0; index < value.length(); index++) {
                         char character = value.charAt(index);
@@ -62,12 +61,12 @@ final class FileScanRangeSize {
                             length += 3;
                         }
                     }
-                    counter.add(4 + length);
+                    counter.bytes += 4 + length;
                 }
 
                 @Override
                 public void writeBinary(ByteBuffer value) {
-                    counter.add(4L + value.remaining());
+                    counter.bytes += 4L + value.remaining();
                 }
             });
         } catch (TException failure) {
@@ -79,27 +78,13 @@ final class FileScanRangeSize {
     private static final class Counter extends OutputStream {
         private long bytes;
 
-        private void check(long additional) {
-            if (additional > MAX_RANGE_BYTES - bytes) {
-                throw new IllegalArgumentException("File scan [SCAN_RANGE_TOO_LARGE]: "
-                        + "one split exceeds the supported RPC byte budget");
-            }
-        }
-
-        private void add(long additional) {
-            check(additional);
-            bytes += additional;
-        }
-
         @Override
         public void write(int value) {
-            check(1);
             bytes++;
         }
 
         @Override
         public void write(byte[] value, int offset, int length) {
-            check(length);
             bytes += length;
         }
     }
