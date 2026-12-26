@@ -17,11 +17,16 @@
 
 package org.apache.doris.connector.lance;
 
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
 
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * The per-statement memo of table metadata. One statement asks for the same table version several times
@@ -39,6 +44,7 @@ final class LanceStatementScope {
     static final String INDEX_METADATA_NAMESPACE = "lance.index_metadata";
     /** Namespace for the per-statement memo of the datasets file table functions name, one per resolved handle. */
     static final String FILE_METADATA_NAMESPACE = "lance.file_metadata";
+    static final String ZONEMAP_STATISTICS_NAMESPACE = "lance.zonemap_statistics";
 
     private LanceStatementScope() {
     }
@@ -93,5 +99,25 @@ final class LanceStatementScope {
         return ConnectorStatementScopes.resolveInStatement(session, INDEX_METADATA_NAMESPACE, handle.getDbName(),
                 versionKey(handle.getTableName(), metadata.getBranch(), String.valueOf(metadata.getVersion())),
                 loader);
+    }
+
+    static Optional<ColumnZoneMapStatistics> sharedZoneMapStatistics(ConnectorSession session, LanceTableHandle handle,
+            LanceTableMetadata metadata, String columnName, Supplier<Optional<ColumnZoneMapStatistics>> loader) {
+        if (session == null) {
+            return loader.get();
+        }
+        // Share across planning passes, then drop the decoded zones before BE execution. As in
+        // scan-reuse memos, the scope loader only creates a map; the statistics loader runs outside it.
+        String memoKey = ZONEMAP_STATISTICS_NAMESPACE + ":" + session.getCatalogId() + ":" + session.getQueryId();
+        Map<String, Optional<ColumnZoneMapStatistics>> statistics = session.getStatementScope()
+                .computeIfAbsentForPlanning(memoKey, ConcurrentHashMap::new);
+        // Raw separators alias database a:b / table t with database a / table b:t.
+        // Length-prefix every coordinate, including the column, so names may contain any separator.
+        String key = Stream.of(handle.getDbName(), handle.getTableName(),
+                        metadata.getBranch().map(branch -> "branch:" + branch).orElse("main"),
+                        String.valueOf(metadata.getVersion()), columnName)
+                .map(component -> component.length() + ":" + component)
+                .collect(Collectors.joining());
+        return statistics.computeIfAbsent(key, ignored -> loader.get());
     }
 }

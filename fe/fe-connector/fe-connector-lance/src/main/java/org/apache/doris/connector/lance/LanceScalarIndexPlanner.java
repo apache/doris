@@ -266,7 +266,7 @@ final class LanceScalarIndexPlanner {
         return true;
     }
 
-    private static boolean exceedsExpressionBudget(List<ConnectorExpression> conjuncts) {
+    static boolean exceedsExpressionBudget(List<ConnectorExpression> conjuncts) {
         return balancedNodes(conjuncts, 0, conjuncts.size(), 0) > MAX_EXPRESSION_NODES;
     }
 

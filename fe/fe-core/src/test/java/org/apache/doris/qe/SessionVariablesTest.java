@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.BoolLiteral;
 import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.analysis.SetVar;
@@ -253,6 +254,31 @@ public class SessionVariablesTest extends TestWithFeService {
                 () -> VariableMgr.setVar(sessionVar, new SetVar(SetType.SESSION,
                         SessionVariable.LANCE_FRAGMENTS_PER_SPLIT, new IntLiteral(-1))));
         Assertions.assertEquals(3, sessionVar.lanceFragmentsPerSplit);
+    }
+
+    @Test
+    public void testLanceZoneMapPruningDefaultsToDisabledAndReachesConnectors() throws Exception {
+        SessionVariable sessionVar = new SessionVariable();
+        Assertions.assertFalse(sessionVar.enableLanceZoneMapPruning);
+        Assertions.assertEquals("false",
+                VariableMgr.toMap(sessionVar).get(SessionVariable.ENABLE_LANCE_ZONEMAP_PRUNING));
+
+        VariableMgr.setVar(sessionVar, new SetVar(SetType.SESSION,
+                SessionVariable.ENABLE_LANCE_ZONEMAP_PRUNING, new BoolLiteral(true)));
+        Assertions.assertTrue(sessionVar.enableLanceZoneMapPruning);
+        Assertions.assertEquals("true",
+                VariableMgr.toMap(sessionVar).get(SessionVariable.ENABLE_LANCE_ZONEMAP_PRUNING));
+        SessionVariable forwarded = new SessionVariable();
+        forwarded.setForwardedSessionVariables(sessionVar.getForwardVariables());
+        Assertions.assertTrue(forwarded.enableLanceZoneMapPruning);
+
+        VariableMgr.setVar(sessionVar, new SetVar(SetType.SESSION,
+                SessionVariable.ENABLE_LANCE_ZONEMAP_PRUNING, new BoolLiteral(false)));
+        Assertions.assertFalse(sessionVar.enableLanceZoneMapPruning);
+        Assertions.assertEquals("false",
+                VariableMgr.toMap(sessionVar).get(SessionVariable.ENABLE_LANCE_ZONEMAP_PRUNING));
+        forwarded.setForwardedSessionVariables(sessionVar.getForwardVariables());
+        Assertions.assertFalse(forwarded.enableLanceZoneMapPruning);
     }
 
     @Test

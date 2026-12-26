@@ -17,12 +17,17 @@
 
 package org.apache.doris.connector.lance;
 
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
+
+import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.lance.index.scalar.ZoneStats;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Optional;
 
 class LanceStatementScopeTest {
 
@@ -36,6 +41,7 @@ class LanceStatementScopeTest {
         String type = new LanceConnectorProvider().getType();
         for (String namespace : Arrays.asList(LanceStatementScope.TABLE_METADATA_NAMESPACE,
                 LanceStatementScope.INDEX_METADATA_NAMESPACE, LanceStatementScope.FILE_METADATA_NAMESPACE,
+                LanceStatementScope.ZONEMAP_STATISTICS_NAMESPACE,
                 LanceMetadataMetrics.TABLE_METRICS_NAMESPACE, LanceMetadataMetrics.SCAN_PROFILES_KEY_PREFIX)) {
             Assertions.assertTrue(namespace.startsWith(type + "."),
                     "Namespace '" + namespace + "' must start with the connector type '" + type + ".'");
@@ -77,6 +83,96 @@ class LanceStatementScopeTest {
             });
         }
         Assertions.assertEquals(3, loads[0]);
+    }
+
+    @Test
+    void zoneMapMemoSharesColumnsAcrossOverlappingScanRequests() {
+        LanceTestSession session = new LanceTestSession();
+        LanceTableHandle handle = new LanceTableHandle("default", "t");
+        LanceTableMetadata metadata = metadata(3);
+        int[] loads = {0};
+        Optional<ColumnZoneMapStatistics> first = LanceStatementScope.sharedZoneMapStatistics(session, handle,
+                metadata, "a", () -> {
+                    loads[0]++;
+                    return columnStatistics(10);
+                });
+        LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata, "b", () -> {
+            loads[0]++;
+            return columnStatistics(20);
+        });
+        Assertions.assertSame(first, LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata, "a",
+                () -> Assertions.fail("The a column is shared by {a} and {a,b}")));
+        Assertions.assertEquals(2, loads[0]);
+    }
+
+    @Test
+    void zoneMapMemoKeepsAllSnapshotCoordinatesAndColumnNamesSeparate() {
+        LanceTestSession session = new LanceTestSession();
+        LanceTableMetadata metadata = metadata(3);
+        Optional<ColumnZoneMapStatistics> first = columnStatistics(10);
+        Optional<ColumnZoneMapStatistics> second = columnStatistics(20);
+        LanceStatementScope.sharedZoneMapStatistics(session, new LanceTableHandle("a:b", "t"), metadata,
+                "z", () -> first);
+        Assertions.assertSame(second, LanceStatementScope.sharedZoneMapStatistics(session,
+                new LanceTableHandle("a", "b:t"), metadata, "z", () -> second));
+        Assertions.assertSame(second, LanceStatementScope.sharedZoneMapStatistics(session,
+                new LanceTableHandle("a:b", "t"), metadata(4), "z", () -> second));
+        Assertions.assertSame(second, LanceStatementScope.sharedZoneMapStatistics(session,
+                new LanceTableHandle("a:b", "t"), metadata, "z,c", () -> second));
+        LanceTableMetadata branchMetadata = new LanceTableMetadata(metadata.getAccess().onBranch("main",
+                "file:///unused.lance/tree/main"), metadata.getVersion(), metadata.getSchema(), metadata.getFragments(),
+                Collections.emptyList());
+        Assertions.assertSame(second, LanceStatementScope.sharedZoneMapStatistics(session,
+                new LanceTableHandle("a:b", "t"), branchMetadata, "z", () -> second));
+        LanceStatementScope.sharedZoneMapStatistics(session, new LanceTableHandle("default", "t@3#a"), metadata,
+                "b,z", () -> first);
+        Assertions.assertSame(second, LanceStatementScope.sharedZoneMapStatistics(session,
+                new LanceTableHandle("default", "t"), metadata, "a@3#b,z", () -> second));
+    }
+
+    @Test
+    void zoneMapMemoEndsWithPlanningWhileTableMetadataSurvives() {
+        LanceTestSession session = new LanceTestSession();
+        LanceTableHandle handle = new LanceTableHandle("default", "t").withVersion(3);
+        LanceTableMetadata metadata = metadata(3);
+        LanceStatementScope.sharedMetadata(session, handle, () -> metadata);
+        Optional<ColumnZoneMapStatistics> first = columnStatistics(10);
+        Assertions.assertSame(first,
+                LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata, "z", () -> first));
+        Assertions.assertSame(first, LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata, "z",
+                () -> Assertions.fail("Planning passes must share the statistics")));
+        session.getStatementScope().endPlanning();
+        Assertions.assertSame(metadata, LanceStatementScope.sharedMetadata(session, handle,
+                () -> Assertions.fail("Ordinary table metadata survives endPlanning")));
+        Optional<ColumnZoneMapStatistics> second = columnStatistics(20);
+        Assertions.assertSame(second,
+                LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata, "z", () -> second));
+    }
+
+    @Test
+    void zoneMapMemoWithoutStatementRunsTheLoaderEveryTime() {
+        for (LanceTestSession session : Arrays.asList(null, LanceTestSession.withoutStatement())) {
+            int[] loads = {0};
+            for (int i = 0; i < 2; i++) {
+                LanceStatementScope.sharedZoneMapStatistics(session, new LanceTableHandle("default", "t"),
+                        metadata(3), "z", () -> columnStatistics(++loads[0]));
+            }
+            Assertions.assertEquals(2, loads[0]);
+        }
+    }
+
+    @Test
+    void unusableColumnStatisticsAreMemoized() {
+        LanceTestSession session = new LanceTestSession();
+        LanceTableHandle handle = new LanceTableHandle("default", "t");
+        LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata(3), "z", Optional::empty);
+        Assertions.assertFalse(LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata(3), "z",
+                () -> Assertions.fail("Do not reread unusable statistics")).isPresent());
+    }
+
+    private static Optional<ColumnZoneMapStatistics> columnStatistics(long value) {
+        return Optional.of(new ColumnZoneMapStatistics("z_zonemap", new ArrowType.Int(64, true),
+                Collections.singletonMap(0L, Collections.singletonList(new ZoneStats(0, 0, 1, value, value, 0)))));
     }
 
     private static LanceTableMetadata metadata(long version) {

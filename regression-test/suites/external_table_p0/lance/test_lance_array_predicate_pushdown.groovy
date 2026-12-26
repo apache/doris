@@ -78,9 +78,9 @@ suite("test_lance_array_predicate_pushdown", "p0,external") {
                     contains "lancePushdownPredicate="
                     notContains "PREDICATES:"
                     if (table != "unindexed" && c[2] != -1) {
-                        contains "lanceScalarIndexScan=SEGMENT"
+                        contains "lanceFragmentGrouping=INDEX_SEGMENT"
                     } else {
-                        notContains "lanceScalarIndexScan=SEGMENT"
+                        notContains "lanceFragmentGrouping=INDEX_SEGMENT"
                         contains "lanceFragmentGrouping=FRAGMENT"
                         contains "lanceFragments=2"
                     }

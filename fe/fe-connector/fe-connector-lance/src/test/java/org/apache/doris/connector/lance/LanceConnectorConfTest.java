@@ -24,7 +24,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
 /**
- * How this connector's one deployment-level setting is resolved: lance.conf, then the built-in default.
+ * How this connector's deployment-level settings are resolved: lance.conf, then the built-in default.
  *
  * <p>Asserted rather than trusted because every failure direction here is silent: a template under the
  * wrong name deploys a file the engine never opens, and a read that consults fe.conf would keep a setting
@@ -40,7 +40,20 @@ class LanceConnectorConfTest {
             String text = new String(template.readAllBytes(), StandardCharsets.UTF_8);
             Assertions.assertTrue(text.contains("# " + LanceConf.CONF_ARROW_MEMORY_LIMIT_BYTES + "="
                     + LanceConf.DEFAULT_ARROW_MEMORY_LIMIT_BYTES), text);
+            Assertions.assertTrue(text.contains("# lance_zonemap_pruning_max_bytes=8388608"), text);
         }
+    }
+
+    @Test
+    void zoneMapReadBudgetUsesTheDeployedKeyAndAllowsZero() {
+        String key = "lance_zonemap_pruning_max_bytes";
+        Assertions.assertEquals(8388608L, LanceConf.zoneMapPruningMaxBytes(new LanceTestContext()));
+        Assertions.assertEquals(0L, LanceConf.zoneMapPruningMaxBytes(new LanceTestContext().withConf(key, "0")));
+        Assertions.assertEquals(1024L, LanceConf.zoneMapPruningMaxBytes(new LanceTestContext().withConf(key, " 1024 ")));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> LanceConf.zoneMapPruningMaxBytes(new LanceTestContext().withConf(key, "-1")));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> LanceConf.zoneMapPruningMaxBytes(new LanceTestContext().withConf(key, "8MB")));
     }
 
     @Test

@@ -67,7 +67,8 @@ public final class LanceConnector implements Connector {
     private LanceConnector(LanceCatalogProperties props, ConnectorContext context) {
         this(props, context, new LanceCatalogClient(props,
                 () -> context.getStorageContext().getStorageProperties(),
-                () -> LanceConf.arrowMemoryLimitBytes(context)));
+                () -> LanceConf.arrowMemoryLimitBytes(context),
+                () -> LanceConf.zoneMapPruningMaxBytes(context)));
     }
 
     /** Over a catalog client built by the caller, which tests give recording resources. */
