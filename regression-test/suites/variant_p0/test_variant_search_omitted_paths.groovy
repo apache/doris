@@ -64,13 +64,17 @@ suite("test_variant_search_omitted_paths", "p0") {
         INDEX idx(v) USING INVERTED PROPERTIES("field_pattern"="__DORIS_VARIANT_SPARSE__*","parser"="english")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES("replication_num"="1", "storage_format"="V3", "inverted_index_storage_format"="V3")"""
-    sql """INSERT INTO test_variant_search_bucket_prefix VALUES
-        (1, parse_to_variant('{"hot":1,"b":1,"c":2,"__DORIS_VARIANT_SPARSE__":{"b0_extra":"hit"}}')),
-        (2, parse_to_variant('{"hot":1}'))"""
-    ["v.__DORIS_VARIANT_SPARSE__:hit", "NOT v.__DORIS_VARIANT_SPARSE__:hit"].each { dsl ->
-        test {
-            sql """SELECT id FROM test_variant_search_bucket_prefix WHERE SEARCH('${dsl}')"""
-            exception "SEARCH index unavailable for Variant field 'v.__DORIS_VARIANT_SPARSE__'"
+    // Only the MAP type check can distinguish the exact numeric suffix.
+    ["b0_extra", "b0"].each { leaf ->
+        sql "TRUNCATE TABLE test_variant_search_bucket_prefix"
+        sql """INSERT INTO test_variant_search_bucket_prefix VALUES
+            (1, parse_to_variant('{"hot":1,"b":1,"c":2,"__DORIS_VARIANT_SPARSE__":{"${leaf}":"hit"}}')),
+            (2, parse_to_variant('{"hot":1}'))"""
+        ["v.__DORIS_VARIANT_SPARSE__:hit", "NOT v.__DORIS_VARIANT_SPARSE__:hit"].each { dsl ->
+            test {
+                sql """SELECT id FROM test_variant_search_bucket_prefix WHERE SEARCH('${dsl}')"""
+                exception "SEARCH index unavailable for Variant field 'v.__DORIS_VARIANT_SPARSE__'"
+            }
         }
     }
 }
