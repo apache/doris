@@ -43,6 +43,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -445,6 +446,79 @@ public class AuthenticationPluginManagerTest {
         Assertions.assertEquals("", pluginManager.apiVersionRejectionHint());
     }
 
+    @Test
+    @DisplayName("UT-HANDLER-PM-024: getPlugin replaces and closes cached instance when runtime config changes")
+    void testGetPluginReplacesOnRuntimeConfigChange() throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
+
+        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
+                .name("corp").type("recording-config").property("endpoint", "v1").build();
+        AuthenticationIntegration v1CommentOnly = AuthenticationIntegration.builder()
+                .name("corp").type("recording-config").property("endpoint", "v1").comment("new comment").build();
+        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
+                .name("corp").type("recording-config").property("endpoint", "v2").build();
+
+        AuthenticationPlugin first = pluginManager.getPlugin(v1);
+        Assertions.assertSame(first, pluginManager.getPlugin(v1CommentOnly));
+        Assertions.assertTrue(closed.isEmpty());
+
+        AuthenticationPlugin second = pluginManager.getPlugin(v2);
+        Assertions.assertNotSame(first, second);
+        Assertions.assertEquals(Arrays.asList("v1", "v2"), initialized);
+        Assertions.assertEquals(Collections.singletonList("v1"), closed);
+    }
+
+    @Test
+    @DisplayName("UT-HANDLER-PM-025: removePluginIfConfigMismatch preserves matching config and evicts mismatch")
+    void testRemovePluginIfConfigMismatch() throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
+
+        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
+                .name("corp").type("recording-config").property("endpoint", "v1").build();
+        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
+                .name("corp").type("recording-config").property("endpoint", "v2").build();
+
+        Assertions.assertFalse(pluginManager.removePluginIfConfigMismatch(v1));
+        AuthenticationPlugin cached = pluginManager.getPlugin(v1);
+        Assertions.assertTrue(pluginManager.removePluginIfConfigMismatch(v1));
+        Assertions.assertSame(cached, pluginManager.getPlugin(v1));
+        Assertions.assertTrue(closed.isEmpty());
+
+        Assertions.assertFalse(pluginManager.removePluginIfConfigMismatch(v2));
+        Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
+        Assertions.assertEquals(Collections.singletonList("v1"), closed);
+    }
+
+    @Test
+    @DisplayName("UT-HANDLER-PM-026: removePlugin and clearCache isolate RuntimeException from close()")
+    void testCloseRuntimeExceptionIsIsolated() throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
+
+        AuthenticationIntegration flaky1 = AuthenticationIntegration.builder()
+                .name("flaky1").type("recording-config")
+                .property("endpoint", "f1").property("fail_close", "true").build();
+        AuthenticationIntegration healthy = AuthenticationIntegration.builder()
+                .name("healthy").type("recording-config")
+                .property("endpoint", "h1").build();
+
+        pluginManager.getPlugin(flaky1);
+        Assertions.assertDoesNotThrow(() -> pluginManager.removePlugin("flaky1"));
+        Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
+        Assertions.assertEquals(Collections.singletonList("f1"), closed);
+
+        pluginManager.getPlugin(flaky1);
+        pluginManager.getPlugin(healthy);
+        Assertions.assertDoesNotThrow(() -> pluginManager.clearCache());
+        Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
+        Assertions.assertTrue(closed.contains("h1"));
+    }
+
     private static void createServiceOnlyJar(Path jarPath, String providerClassName) throws IOException {
         createPluginJar(jarPath, providerClassName, AUTH_GATE.getExpectedVersion());
     }
@@ -648,6 +722,74 @@ public class AuthenticationPluginManagerTest {
         @Override
         public List<PluginHandle<AuthenticationPluginFactory>> list() {
             return Collections.emptyList();
+        }
+    }
+
+    private static class ConfigurableRecordingPluginFactory implements AuthenticationPluginFactory {
+        private final List<String> initialized;
+        private final List<String> closed;
+
+        private ConfigurableRecordingPluginFactory(List<String> initialized, List<String> closed) {
+            this.initialized = initialized;
+            this.closed = closed;
+        }
+
+        @Override
+        public String name() {
+            return "recording-config";
+        }
+
+        @Override
+        public AuthenticationPlugin create() {
+            return new ConfigurableRecordingPlugin(initialized, closed);
+        }
+    }
+
+    private static class ConfigurableRecordingPlugin implements AuthenticationPlugin {
+        private final List<String> initialized;
+        private final List<String> closed;
+        private String endpoint;
+        private boolean failClose;
+
+        private ConfigurableRecordingPlugin(List<String> initialized, List<String> closed) {
+            this.initialized = initialized;
+            this.closed = closed;
+        }
+
+        @Override
+        public void initialize(AuthenticationIntegration integration) {
+            endpoint = integration.getProperty("endpoint", "unset");
+            failClose = Boolean.parseBoolean(integration.getProperty("fail_close", "false"));
+            initialized.add(endpoint);
+        }
+
+        @Override
+        public void close() {
+            if (endpoint != null) {
+                closed.add(endpoint);
+            }
+            if (failClose) {
+                throw new IllegalStateException("Simulated close failure for " + endpoint);
+            }
+        }
+
+        @Override
+        public String name() {
+            return "recording-config";
+        }
+
+        @Override
+        public boolean supports(AuthenticationRequest request) {
+            return true;
+        }
+
+        @Override
+        public AuthenticationResult authenticate(
+                AuthenticationRequest request, AuthenticationIntegration integration) {
+            return AuthenticationResult.success(BasicPrincipal.builder()
+                    .name(request.getUsername())
+                    .authenticator(endpoint)
+                    .build());
         }
     }
 
