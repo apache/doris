@@ -295,6 +295,24 @@ public:
         }
     }
 
+    bool can_age_decompression_scratch(size_t active_bytes, size_t max_retained_bytes) const {
+        if (_decompress_buf_size <= max_retained_bytes ||
+            _active_decompress_bytes > _decompress_buf_size / 2) {
+            return false;
+        }
+        if (active_bytes <= max_retained_bytes) {
+            return true;
+        }
+        // Bounded dictionary ID work can push aggregate active size over budget even when
+        // the page only needs half of the old decompression allocation.
+        if (_current_encoding != tparquet::Encoding::RLE_DICTIONARY || _page_decoder == nullptr) {
+            return false;
+        }
+        const size_t dictionary_bytes = _page_decoder->active_scratch_bytes();
+        return dictionary_bytes != 0 && dictionary_bytes <= active_bytes &&
+               active_bytes - dictionary_bytes <= max_retained_bytes;
+    }
+
     void release_decompression_scratch(size_t max_retained_bytes) {
         if (_decompress_buf_size > max_retained_bytes) {
             if (_page_uses_decompress_buf) {

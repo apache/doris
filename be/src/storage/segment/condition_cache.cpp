@@ -17,41 +17,62 @@
 
 #include "storage/segment/condition_cache.h"
 
-#include <algorithm>
+#include <array>
+#include <cstring>
+#include <functional>
+#include <limits>
 #include <memory>
+#include <type_traits>
 
 #include "util/defer_op.h"
 
 namespace doris {
 std::shared_ptr<FineFilter> FineFilter::create(int64_t base, size_t count,
                                                const std::shared_ptr<MemTrackerLimiter>& tracker) {
-    constexpr size_t width = ConditionCacheContext::GRANULE_SIZE / BYTE_ROWS;
-    if (!tracker || count == 0 || count > (128 * 1024) / width) {
+    auto fine = reserve(base, count, tracker, 1);
+    if (!fine || !fine->initialize()) return {};
+    return fine;
+}
+
+std::shared_ptr<FineFilter> FineFilter::reserve(int64_t base, size_t count,
+                                                const std::shared_ptr<MemTrackerLimiter>& tracker,
+                                                int rows_per_bit) {
+    if (!tracker || count == 0 || count > MAX_GRANULES || base < 0 ||
+        base > std::numeric_limits<int64_t>::max() / ConditionCacheContext::GRANULE_SIZE ||
+        (rows_per_bit != 1 && rows_per_bit != GROUPED_ROWS)) {
         return {};
     }
+    const size_t width = ConditionCacheContext::GRANULE_SIZE / (BYTE_ROWS * rows_per_bit);
     auto f = std::make_shared<FineFilter>();
+    f->rows_per_bit = rows_per_bit;
     f->first_byte = base * static_cast<int64_t>(width);
     f->bytes = count * width;
     if (!tracker->try_consume(f->bytes)) {
         return {};
     }
     f->tracker = tracker;
-    f->keep.reset(new (std::nothrow) uint8_t[f->bytes]);
-    if (!f->keep) {
-        return {};
-    }
-    memset(f->keep.get(), 0xff, f->bytes);
     return f;
+}
+
+bool FineFilter::initialize() {
+    keep.reset(new (std::nothrow) uint8_t[bytes]);
+    if (!keep) return false;
+    memset(keep.get(), 0xff, bytes);
+    return true;
 }
 
 bool FineFilter::adds_pruning(const std::vector<bool>& coarse, int64_t base) const {
     // The two bitmaps can start at different file granules after pruning.
-    constexpr int64_t width = ConditionCacheContext::GRANULE_SIZE / BYTE_ROWS;
+    const int64_t width = ConditionCacheContext::GRANULE_SIZE / (BYTE_ROWS * rows_per_bit);
+    static constexpr auto full = [] {
+        std::array<uint8_t, ConditionCacheContext::GRANULE_SIZE / BYTE_ROWS> bytes {};
+        bytes.fill(0xff);
+        return bytes;
+    }();
     int64_t index = first_byte / width - base;
     for (size_t pos = 0; pos < bytes; pos += width, ++index) {
         if (index >= 0 && std::cmp_less(index, coarse.size()) && coarse[index] &&
-            std::any_of(keep.get() + pos, keep.get() + pos + width,
-                        [](uint8_t b) { return b != 0xff; })) {
+            std::memcmp(keep.get() + pos, full.data(), width) != 0) {
             return true;
         }
     }
@@ -60,6 +81,44 @@ bool FineFilter::adds_pruning(const std::vector<bool>& coarse, int64_t base) con
 } // namespace doris
 
 namespace doris::segment_v2 {
+
+namespace {
+bool fine_entry_fits(size_t limit, size_t coarse_charge, size_t key_bytes, size_t fine_bytes) {
+    for (size_t charge : {coarse_charge, key_bytes, sizeof(LRUHandle), fine_bytes}) {
+        if (charge > limit) return false;
+        limit -= charge;
+    }
+    return true;
+}
+} // namespace
+
+std::shared_ptr<FineFilter> ConditionCache::try_build_fine(
+        int64_t base, size_t count, const std::shared_ptr<MemTrackerLimiter>& query,
+        size_t key_bytes) {
+    if (!query || count == 0 || count > FineFilter::MAX_GRANULES) return {};
+    constexpr size_t width = ConditionCacheContext::GRANULE_SIZE / FineFilter::BYTE_ROWS;
+    // Match the actual vector<bool> capacity charge of the merged source span,
+    // rather than the parent reader's possibly larger temporary coarse bitmap.
+    const auto coarse_charge = std::vector<bool>(count).capacity();
+    std::shared_lock guard(_resize_guard, std::try_to_lock);
+    if (!guard.owns_lock()) return {};
+    const auto entry_limit = fine_entry_limit();
+    int rows_per_bit = 1;
+    if (!fine_entry_fits(entry_limit, coarse_charge, key_bytes, count * width)) {
+        rows_per_bit = FineFilter::GROUPED_ROWS;
+        if (!fine_entry_fits(entry_limit, coarse_charge, key_bytes, count * width / rows_per_bit))
+            return {};
+    }
+    const auto bytes = static_cast<int64_t>(count * width / rows_per_bit);
+    const auto limit = query->limit();
+    if (limit >= 0 && query->consumption() > limit - bytes) return {};
+    // Keep the capacity decision and reservation in the same resize epoch.
+    // Do not hold the resize guard during large allocations or initialization.
+    auto fine = FineFilter::reserve(base, count, _fine_builders, rows_per_bit);
+    guard.unlock();
+    if (!fine || !fine->initialize()) return {};
+    return fine;
+}
 
 template <typename KeyType>
 bool ConditionCache::lookup(const KeyType& key, ConditionCacheHandle* handle) {
@@ -87,15 +146,29 @@ void ConditionCache::insert(const KeyType& key, std::shared_ptr<std::vector<bool
     cache_value_ptr->filter_result = result;
     cache_value_ptr->base_granule = base_granule;
     size_t charge = result->capacity();
+    const bool useful = fine && fine->adds_pruning(*result, base_granule);
+    // A slower coarse fill must not replace a fine hint for the same key.
+    // Only publishers compete here. Take the resize guard after the stripe.
+    std::unique_lock<std::mutex> publisher;
+    if constexpr (std::is_same_v<KeyType, ExternalCacheKey>) {
+        if (key.may_have_fine) {
+            const auto index = std::hash<std::string> {}(encoded_key) % _publish_locks.size();
+            publisher = std::unique_lock(_publish_locks[index]);
+        }
+    }
     // Keep the capacity stable through insertion. During a resize, fall back
     // to the coarse entry without waiting for the optional hint.
     std::shared_lock guard(_resize_guard, std::defer_lock);
-    if (fine && fine->adds_pruning(*result, base_granule) && guard.try_lock() &&
-        charge + encoded_key.size() + sizeof(LRUHandle) + fine->bytes <=
-                get_capacity() / _shards / 4) {
+    if (useful && guard.try_lock() &&
+        fine_entry_fits(fine_entry_limit(), charge, encoded_key.size(), fine->bytes)) {
         charge += fine->bytes;
         fine->transfer_to(_mem_tracker);
         cache_value_ptr->fine = std::move(fine);
+    } else if (publisher.owns_lock()) {
+        if (auto* resident = LRUCachePolicy::lookup(encoded_key)) {
+            ConditionCacheHandle handle(this, resident);
+            if (handle.get_fine()) return;
+        }
     }
 
     ConditionCacheHandle(this,
