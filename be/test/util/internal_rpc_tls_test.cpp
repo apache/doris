@@ -50,6 +50,7 @@
 #include "exec/scan/split_source_connector.h"
 #include "exec/sink/load_stream_stub.h"
 #include "exec/sink/writer/maxcompute/vmc_table_writer.h"
+#include "format_v2/file_scan_context.h"
 #include "gen_cpp/FrontendService.h"
 #include "gen_cpp/HeartbeatService.h"
 #include "gen_cpp/TPaloBrokerService.h"
@@ -396,7 +397,7 @@ private:
 };
 
 Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool* has_next,
-                         TFileRangeDesc* range) {
+                         FileScanSplit* split) {
     TQueryOptions options;
     options.__set_query_type(TQueryType::SELECT);
     options.__set_mem_limit(128L * 1024 * 1024);
@@ -412,21 +413,21 @@ Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool
     RuntimeState state(query_id, 0, options, TQueryGlobals(), env, query.get());
     RemoteSplitSourceConnector source(&state, nullptr, source_id, 1, 1);
     std::atomic_bool scanner_stop {false};
-    return source.get_next(has_next, range, &scanner_stop);
+    return source.get_next(has_next, split, &scanner_stop);
 }
 
 void expect_late_response_isolation(const TNetworkAddress& address, DelayedSplitService* handler) {
     bool has_next = true;
-    TFileRangeDesc range;
-    auto first = fetch_test_source(address, 7, &has_next, &range);
+    FileScanSplit split;
+    auto first = fetch_test_source(address, 7, &has_next, &split);
     ASSERT_TRUE(first.is<ErrorCode::IO_ERROR>()) << first;
     EXPECT_FALSE(has_next);
     ASSERT_EQ(1, handler->first_calls.load());
     handler->release_first();
-    auto second = fetch_test_source(address, 8, &has_next, &range);
+    auto second = fetch_test_source(address, 8, &has_next, &split);
     ASSERT_TRUE(second.ok()) << second;
     EXPECT_TRUE(has_next);
-    EXPECT_EQ("second-query.parquet", range.path);
+    EXPECT_EQ("second-query.parquet", split.range.path);
     EXPECT_EQ(1, handler->first_calls.load());
     EXPECT_EQ(1, handler->second_calls.load());
 }

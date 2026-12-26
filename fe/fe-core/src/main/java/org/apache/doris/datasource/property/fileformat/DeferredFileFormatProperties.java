@@ -82,6 +82,12 @@ public class DeferredFileFormatProperties extends FileFormatProperties {
         return delegate.getCompressionType();
     }
 
+    @Override
+    public byte getEnclose() {
+        Preconditions.checkNotNull(delegate);
+        return delegate.getEnclose();
+    }
+
     public String getFormatName() {
         Preconditions.checkNotNull(delegate);
         return delegate.getFormatName();

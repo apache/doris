@@ -44,10 +44,10 @@ public:
     /**
      * Get the next scan range. has_next should be to true to fetch the next scan range.
      * @param has_next whether exists the next scan range
-     * @param range the obtained next scan range
+     * @param split the next range and its inline file-group parameters, when present
      * @param scanner_stop the caller's local stop signal, which can be set without query cancellation
      */
-    virtual Status get_next(bool* has_next, TFileRangeDesc* range,
+    virtual Status get_next(bool* has_next, FileScanSplit* split,
                             const std::atomic_bool* scanner_stop) = 0;
 
     // FileScannerV2 may replace one FE split with several physical children after inspecting file
@@ -138,13 +138,23 @@ private:
 public:
     LocalSplitSourceConnector(const std::vector<TScanRangeParams>& scan_ranges, int max_scanners) {
         _max_scanners = max_scanners;
-        _merge_ranges<TScanRangeParams>(_scan_ranges, scan_ranges);
+        // Each inline params entry applies to its own ranges. Coalescing those wrappers would
+        // leave later ranges with the first wrapper's load settings.
+        if (std::ranges::any_of(scan_ranges, [](const TScanRangeParams& range) {
+                return range.scan_range.ext_scan_range.file_scan_range.__isset.params;
+            })) {
+            _scan_ranges.assign(scan_ranges.begin(), scan_ranges.end());
+        } else {
+            _merge_ranges<TScanRangeParams>(_scan_ranges, scan_ranges);
+        }
     }
 
-    Status get_next(bool* has_next, TFileRangeDesc* range,
+    Status get_next(bool* has_next, FileScanSplit* split,
                     const std::atomic_bool* scanner_stop) override;
 
-    int num_scan_ranges() override { return static_cast<int>(_scan_ranges.size()); }
+    int num_scan_ranges() override {
+        return std::min(_max_scanners, static_cast<int>(_scan_ranges.size()));
+    }
 
     TFileScanRangeParams* get_params() override {
         if (_scan_ranges.size() > 0 &&
@@ -187,7 +197,7 @@ public:
         _max_scanners = max_scanners;
     }
 
-    Status get_next(bool* has_next, TFileRangeDesc* range,
+    Status get_next(bool* has_next, FileScanSplit* split,
                     const std::atomic_bool* scanner_stop) override;
 
     /*
