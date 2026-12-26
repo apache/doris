@@ -21,13 +21,18 @@
 #include <gtest/gtest.h>
 
 #include "core/data_type/data_type_number.h"
+#include "cpp/sync_point.h"
+#include "exec/runtime_filter/runtime_filter_consumer.h"
 #include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
 #include "exprs/hybrid_set.h"
+#include "runtime/memory/global_memory_arbitrator.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
+#include "util/defer_op.h"
+#include "util/mem_info.h"
 
 namespace doris {
 
@@ -100,6 +105,75 @@ public:
         ASSERT_EQ(deserialized_producer->_wrapper->_state, state);
     }
 };
+
+TEST_F(RuntimeFilterMergerTest, RemoteBloomRejectsMemoryPressureWithoutWaitingForGC) {
+    auto desc = TRuntimeFilterDescBuilder()
+                        .set_type(TRuntimeFilterType::BLOOM)
+                        .set_mode(false)
+                        .add_planId_to_target_expr(0)
+                        .build();
+    RuntimeFilterMergeControllerEntity entity;
+    auto params = TRuntimeFilterParamsBuilder()
+                          .add_rid_to_runtime_filter(0, desc)
+                          .add_runtime_filter_builder_num(0, 2)
+                          .add_rid_to_target_paramv2(0, {TRuntimeFilterTargetParamsV2()})
+                          .build();
+    ASSERT_TRUE(entity.init(_query_ctx, params).ok());
+    std::shared_ptr<RuntimeFilterConsumer> consumer;
+    ASSERT_TRUE(RuntimeFilterConsumer::create(_runtime_states[0].get(), &desc, 0, &consumer).ok());
+
+    constexpr int bytes = 1 << 20;
+    butil::IOBuf data;
+    ASSERT_EQ(data.append(std::string(bytes, '\0')), 0);
+    PMergeFilterRequest merge;
+    merge.set_filter_id(0);
+    merge.set_filter_type(PFilterType::BLOOM_FILTER);
+    merge.mutable_bloom_filter()->set_filter_length(bytes);
+    PPublishFilterRequestV2 publish;
+    publish.set_filter_type(PFilterType::BLOOM_FILTER);
+    publish.mutable_bloom_filter()->set_filter_length(bytes);
+
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    const bool wait_gc = memory.wait_gc();
+    const auto limit = MemInfo::mem_limit();
+    int waits = 0;
+    auto* sp = SyncPoint::get_instance();
+    sp->set_call_back("Allocator::sys_memory_check:wait_gc", [&](auto&&) { ++waits; });
+    sp->enable_processing();
+    Defer restore {[&] {
+        MemInfo::set_mem_limit_for_test(limit);
+        sp->disable_processing();
+        sp->clear_call_back("Allocator::sys_memory_check:wait_gc");
+        if (wait_gc) {
+            memory.enable_wait_gc();
+        } else {
+            memory.disable_wait_gc();
+        }
+    }};
+    // Allow small allocations but reject the Bloom directory in both RPC paths.
+    MemInfo::set_mem_limit_for_test(GlobalMemoryArbitrator::process_memory_usage() + 4096);
+    memory.enable_wait_gc();
+    butil::IOBufAsZeroCopyInputStream merge_stream(data);
+    auto status = entity.merge(_query_ctx, &merge, &merge_stream);
+    EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    EXPECT_EQ(waits, 0);
+    EXPECT_TRUE(memory.wait_gc());
+
+    waits = 0;
+    memory.enable_wait_gc();
+    butil::IOBufAsZeroCopyInputStream publish_stream(data);
+    status = RuntimeFilterConsumer::publish_remote({consumer}, publish, &publish_stream);
+    EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    EXPECT_EQ(waits, 0);
+    EXPECT_TRUE(memory.wait_gc());
+
+    // Retrying with GC waits already disabled must leave them disabled.
+    MemInfo::set_mem_limit_for_test(limit);
+    memory.disable_wait_gc();
+    butil::IOBufAsZeroCopyInputStream retry(data);
+    ASSERT_TRUE(RuntimeFilterConsumer::publish_remote({consumer}, publish, &retry).ok());
+    EXPECT_FALSE(memory.wait_gc());
+}
 
 // Broadcast inputs are complete copies, not local partitions. Pointer identity also
 // protects the optimization: an equal cloned payload would still be correct but wasteful.
