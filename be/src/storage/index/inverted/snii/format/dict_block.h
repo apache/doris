@@ -64,6 +64,9 @@ namespace doris::snii::format {
 // an older dict-entry layout as the current one.
 inline constexpr uint8_t kDictBlockFormatVer = 2;
 
+// A streamed block is appended in pieces of this size, or larger where one field exceeds it.
+inline constexpr size_t kDictBlockChunkBytes = 4096;
+
 // block_flags bit definitions.
 namespace dict_block_flags {
 inline constexpr uint8_t kHasPositions = 1U << 0; // whether to write prx_base / .prx fields
@@ -116,10 +119,11 @@ public:
 
     // Reads bounded inline DD bytes and a PRX length per entry, in order, so the
     // writer can retain both payload fields in shared replayable streams.
+    // *block_crc is the crc32c of every byte passed to append, the footer included.
     Status finish_streamed_sequential(
             const std::function<Status(Slice*, uint64_t*)>& next_inline_fields,
             const std::function<Status(uint32_t, const std::function<Status(Slice)>&)>& inline_prx,
-            const std::function<Status(Slice)>& append) const;
+            const std::function<Status(Slice)>& append, uint32_t* block_crc) const;
 
 private:
     bool is_anchor(uint32_t index) const { return index % anchor_interval_ == 0; }

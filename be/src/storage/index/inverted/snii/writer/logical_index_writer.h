@@ -357,7 +357,8 @@ private:
                                   BlockState* state = nullptr);
     // Serializes the summary at finalize, or leaves it out (see the definition).
     Status build_dict_gram_summary_section();
-    Status build_streamed_dictionary(BlockState* state, PostingByteBuffer* plain);
+    Status build_streamed_dictionary(BlockState* state, PostingByteBuffer* plain,
+                                     uint32_t* checksum);
 
     uint64_t index_id_;
     std::string index_suffix_;

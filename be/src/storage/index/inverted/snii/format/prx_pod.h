@@ -187,16 +187,24 @@ Status build_prx_window_flat(std::span<const uint32_t> positions_flat,
                              std::span<const uint32_t> freqs, int zstd_level_or_negative_for_auto,
                              const PrxWindowLimits& limits, ByteSink* sink);
 
+// Buffers an auto-mode build can keep between windows. They carry nothing from one window to the
+// next.
+struct PrxEncodeScratch {
+    std::vector<uint32_t> deltas;
+    ByteSink pfor_payload;
+};
+
 // Writer-facing exact attempt. kNeedsSplit is returned only when the current
 // multi-document window exceeds a shape or encoded-byte limit and every
 // standalone document is representable, so retrying at document boundaries is
 // guaranteed to resolve the limit. An unsplittable document, malformed input
 // and codec failures remain errors. The sink is unchanged unless the outcome is
-// kBuilt.
+// kBuilt. Without a scratch the build allocates its own buffers.
 Status try_build_prx_window_flat(std::span<const uint32_t> positions_flat,
                                  std::span<const uint32_t> freqs,
                                  int zstd_level_or_negative_for_auto, const PrxWindowLimits& limits,
-                                 ByteSink* sink, PrxWindowBuildOutcome* outcome);
+                                 ByteSink* sink, PrxWindowBuildOutcome* outcome,
+                                 PrxEncodeScratch* scratch = nullptr);
 
 // Read and verify a .prx window from source, reconstructing the per-doc
 // position list. CRC mismatch / invalid codec / truncation / decompression

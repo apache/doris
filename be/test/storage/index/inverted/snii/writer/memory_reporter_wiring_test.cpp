@@ -33,6 +33,7 @@
 #include "storage/index/inverted/snii/common/slice.h"
 #include "storage/index/inverted/snii/io/file_writer.h"
 #include "storage/index/inverted/snii/writer/memory_reporter.h"
+#include "storage/index/inverted/snii/writer/snii_compound_writer.h"
 #include "storage/index/inverted/snii/writer/spillable_byte_buffer.h"
 #include "storage/index/inverted/snii/writer/spimi_term_buffer.h"
 #include "storage/index/inverted/snii/writer/term_posting_test_utils.h"
@@ -62,6 +63,41 @@ std::vector<uint8_t> Block(size_t n, uint8_t seed) {
         v[i] = static_cast<uint8_t>((i + seed) & 0xFF);
     }
     return v;
+}
+
+// How many times building an index of `term_count` two-document terms reserves or releases memory.
+size_t count_reservation_changes(uint32_t term_count) {
+    size_t changes = 0;
+    {
+        MemoryReporter reporter([&](int64_t) { ++changes; });
+        SniiIndexInput input;
+        input.index_id = 1;
+        input.config = format::IndexConfig::kDocsPositions;
+        input.doc_count = term_count + 1;
+        input.mem_reporter = &reporter;
+        for (uint32_t i = 0; i < term_count; ++i) {
+            TermPostings term;
+            term.term = std::to_string(100'000 + i);
+            term.docids = {i, i + 1};
+            term.freqs = {1, 2};
+            term.positions_flat = {3, 1, 4};
+            input.terms.push_back(std::move(term));
+        }
+        NullWriter output;
+        SniiCompoundWriter writer(&output);
+        EXPECT_TRUE(writer.add_logical_index(input).ok());
+        EXPECT_TRUE(writer.finish().ok());
+        EXPECT_EQ(reporter.postings_current_bytes(), 0);
+    }
+    return changes;
+}
+
+// Terms with few postings share one workspace, so the reservations follow the blocks and the
+// growth of the index, not the number of terms.
+TEST(SniiMemoryReporterWiring, SmallTermsReserveNothingOfTheirOwn) {
+    const size_t few = count_reservation_changes(1000);
+    const size_t many = count_reservation_changes(5000);
+    EXPECT_LT(many - few, 400) << "few=" << few << " many=" << many;
 }
 
 // ---- dict side (SpillableByteBuffer) ---------------------------------------

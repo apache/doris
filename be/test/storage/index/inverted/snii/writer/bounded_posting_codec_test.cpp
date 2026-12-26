@@ -27,6 +27,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
@@ -584,13 +585,59 @@ TEST(SniiBoundedPostingCodec, SmallWindowsKeepTheExistingBytes) {
     }
 }
 
+std::vector<uint8_t> encoded_window(PostingPrxEncoder* encoder, uint32_t documents,
+                                    uint32_t frequency, int level) {
+    const std::vector<uint32_t> frequencies(documents, frequency);
+    std::vector<uint32_t> positions;
+    for (uint32_t doc = 0; doc < documents; ++doc) {
+        for (uint32_t i = 0; i < frequency; ++i) {
+            positions.push_back(doc * 7 % 50 + i * (doc % 5 + 1));
+        }
+    }
+    format::PrxWindowBuildOutcome outcome;
+    const Status built = encoder->build(
+            {.flat = positions, .buffer = nullptr, .offset = 0, .count = positions.size()},
+            frequencies, level, format::kReaderPrxWindowLimits, &outcome);
+    EXPECT_TRUE(built.ok()) << built.to_string();
+    EXPECT_EQ(outcome, format::PrxWindowBuildOutcome::kBuilt);
+    const Slice bytes = encoder->resident_bytes();
+    return {bytes.data(), bytes.data() + bytes.size()};
+}
+
+TEST(SniiBoundedPostingCodec, KeptSmallBuffersLeaveWindowsAndBudgetUnchanged) {
+    MemoryReporter reporter(nullptr, 32 * kMiB);
+    PostingPrxEncoder keeping(&reporter, /*keep_small_buffers=*/true);
+    // Small windows run before and after one large enough for ZSTD. 101 and 102 values are the two
+    // sides of the small-window bound.
+    const std::vector<std::pair<uint32_t, uint32_t>> windows {{1, 1},    {3, 2}, {1, 100}, {1, 101},
+                                                              {4000, 4}, {1, 1}, {20, 3},  {1, 2}};
+    for (int level : {0, -3, 3}) {
+        for (const auto& [documents, frequency] : windows) {
+            SCOPED_TRACE(::testing::Message()
+                         << "level " << level << " window " << documents << "x" << frequency);
+            PostingPrxEncoder fresh(nullptr);
+            EXPECT_EQ(encoded_window(&keeping, documents, frequency, level),
+                      encoded_window(&fresh, documents, frequency, level));
+            if (level <= 0 && documents * (frequency + 1) <= 101) {
+                EXPECT_EQ(reporter.postings_current_bytes(), 0);
+            }
+            keeping.clear();
+            EXPECT_EQ(keeping.size(), 0);
+            EXPECT_EQ(reporter.postings_current_bytes(), 0);
+        }
+    }
+}
+
 void verify_large_position_frame(MemoryReporter* reporter, const std::vector<uint32_t>& docs,
                                  const std::vector<uint32_t>& frequencies,
                                  const std::vector<uint32_t>& positions, int level) {
     TermPostingBuffer source(reporter);
     ASSERT_TRUE(source.append(docs, frequencies, positions).ok());
     ASSERT_TRUE(source.positions_spooled());
-    PostingPrxEncoder encoder(reporter);
+    const uint64_t source_bytes = reporter->postings_current_bytes();
+    // A small window comes first, so the spooled one must not be taken for it.
+    PostingPrxEncoder encoder(reporter, /*keep_small_buffers=*/true);
+    encoded_window(&encoder, 1, 2, level);
     format::PrxWindowBuildOutcome outcome;
     const Status built =
             encoder.build({.flat = {}, .buffer = &source, .offset = 0, .count = positions.size()},
@@ -613,6 +660,9 @@ void verify_large_position_frame(MemoryReporter* reporter, const std::vector<uin
     for (size_t doc = 0; doc <= docs.size(); ++doc) {
         EXPECT_EQ(offsets[doc], doc * frequencies.front());
     }
+    encoder.clear();
+    EXPECT_EQ(encoder.size(), 0);
+    EXPECT_EQ(reporter->postings_current_bytes(), source_bytes);
     EXPECT_LE(reporter->postings_peak_bytes(), 8 * kMiB);
 }
 
@@ -719,6 +769,55 @@ TEST(SniiBoundedPostingCodec, StreamedInlineDictionaryKeepsBytesAndAnchorOffsets
             });
     ASSERT_TRUE(encoded.ok()) << encoded.to_string();
     EXPECT_EQ(actual, resident.finish_owned());
+}
+
+TEST(SniiBoundedPostingCodec, StreamedDictionaryIsAppendedInChunksAndReportsItsChecksum) {
+    using namespace format;
+    constexpr uint32_t kEntries = 1000;
+    DictBlockBuilder resident(IndexTier::kT2, true, 0, 0);
+    DictBlockBuilder streamed(IndexTier::kT2, true, 0, 0);
+    std::vector<std::vector<uint8_t>> payloads(kEntries);
+    for (uint32_t i = 0; i < kEntries; ++i) {
+        DictEntry entry;
+        entry.term = std::to_string(10'000 + i);
+        if (i % 500 == 1) {
+            entry.term.append(3 * kDictBlockChunkBytes, 'k');
+        }
+        entry.kind = DictEntryKind::kInline;
+        entry.enc = DictEntryEnc::kSlim;
+        entry.df = 1;
+        entry.frq_bytes = {1, 2, 3};
+        entry.dd_meta.uncomp_len = 3;
+        entry.prx_bytes.assign(i % 250 == 0 ? 3 * kDictBlockChunkBytes : 7,
+                               static_cast<uint8_t>(i));
+        resident.add_entry(entry);
+        payloads[i] = std::move(entry.prx_bytes);
+        entry.prx_bytes.clear();
+        streamed.add_entry(std::move(entry), payloads[i].size());
+    }
+    std::vector<uint8_t> actual;
+    size_t appends = 0;
+    uint32_t next = 0;
+    uint32_t block_crc = 0;
+    const Status encoded = streamed.finish_streamed_sequential(
+            [&](Slice*, uint64_t* length) {
+                *length = payloads[next++].size();
+                return Status::OK();
+            },
+            [&](uint32_t entry, const std::function<Status(Slice)>& append) {
+                return append(Slice(payloads[entry]));
+            },
+            [&](Slice bytes) {
+                ++appends;
+                actual.insert(actual.end(), bytes.data(), bytes.data() + bytes.size());
+                return Status::OK();
+            },
+            &block_crc);
+    ASSERT_TRUE(encoded.ok()) << encoded.to_string();
+    EXPECT_EQ(actual, resident.finish_owned());
+    EXPECT_EQ(block_crc, crc32c(Slice(actual)));
+    // Four large payloads and two long keys each end the chunk before them.
+    EXPECT_LE(appends, actual.size() / kDictBlockChunkBytes + 2 * 6 + 2);
 }
 
 void verify_sorted_posting_batch(const TermPostingBuffer& postings, uint32_t* next_doc) {

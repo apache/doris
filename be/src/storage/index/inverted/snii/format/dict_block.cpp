@@ -65,33 +65,67 @@ size_t estimate_entry_bytes(const DictEntry& e, IndexTier tier,
     return varint_len(static_cast<uint64_t>(body)) + body;
 }
 
-Status append_dictionary_bytes(Slice bytes, const std::function<Status(Slice)>& append,
-                               uint32_t* crc, uint64_t* written) {
-    RETURN_IF_ERROR(append(bytes));
-    *crc = crc32c_extend(*crc, bytes);
-    *written += bytes.size();
-    return Status::OK();
-}
+// Hands the covered bytes of a block on in chunks, so that the checksum and the destination see few
+// large pieces instead of every field of every entry. It never holds more than one chunk.
+class CoveredBytes {
+public:
+    explicit CoveredBytes(const std::function<Status(Slice)>& append) : append_(append) {
+        chunk_.reserve(kDictBlockChunkBytes);
+    }
+
+    uint64_t written() const { return handed_on_ + chunk_.size(); }
+    uint32_t crc() const { return crc_; }
+
+    Status append(Slice bytes) {
+        if (bytes.size() > kDictBlockChunkBytes - chunk_.size()) {
+            RETURN_IF_ERROR(flush());
+        }
+        if (bytes.size() > kDictBlockChunkBytes) {
+            return hand_on(bytes);
+        }
+        chunk_.put_bytes(bytes);
+        return Status::OK();
+    }
+
+    Status flush() {
+        RETURN_IF_ERROR(hand_on(chunk_.view()));
+        chunk_.clear();
+        return Status::OK();
+    }
+
+private:
+    Status hand_on(Slice bytes) {
+        RETURN_IF_ERROR(append_(bytes));
+        crc_ = crc32c_extend(crc_, bytes);
+        handed_on_ += bytes.size();
+        return Status::OK();
+    }
+
+    const std::function<Status(Slice)>& append_;
+    ByteSink chunk_;
+    uint64_t handed_on_ = 0;
+    uint32_t crc_ = 0;
+};
 
 // Replace the empty inline PRX field emitted by the shared entry codec with a streamed field.
 Status append_external_inline_prx(
         Slice entry_bytes, uint64_t length,
         const std::function<Status(const std::function<Status(Slice)>&)>& visit,
-        const std::function<Status(Slice)>& append) {
+        CoveredBytes* covered) {
     ByteSource encoded(entry_bytes);
     uint64_t body_length = 0;
     RETURN_IF_ERROR(encoded.get_varint64(&body_length));
     DORIS_CHECK(body_length != 0 && entry_bytes.data()[entry_bytes.size() - 1] == 0);
     ByteSink header;
     header.put_varint64(body_length - 1 + varint_len(length) + length);
-    RETURN_IF_ERROR(append(header.view()));
-    RETURN_IF_ERROR(append(entry_bytes.subslice(encoded.position(), body_length - 1)));
+    RETURN_IF_ERROR(covered->append(header.view()));
+    RETURN_IF_ERROR(covered->append(entry_bytes.subslice(encoded.position(), body_length - 1)));
     header.clear();
     header.put_varint64(length);
-    RETURN_IF_ERROR(append(header.view()));
+    RETURN_IF_ERROR(covered->append(header.view()));
     uint64_t written = 0;
     RETURN_IF_ERROR(visit([&](Slice bytes) {
-        RETURN_IF_ERROR(append(bytes));
+        RETURN_IF_ERROR(covered->append(bytes));
         written += bytes.size();
         return Status::OK();
     }));
@@ -195,23 +229,20 @@ Status DictBlockBuilder::finish_streamed(
         const std::function<Status(Slice)>& append) const {
     DORIS_CHECK(inline_prx_lengths.size() == entries_.size());
     size_t next = 0;
+    uint32_t block_crc = 0;
     return finish_streamed_sequential(
             [&](Slice*, uint64_t* length) {
                 *length = inline_prx_lengths[next++];
                 return Status::OK();
             },
-            inline_prx, append);
+            inline_prx, append, &block_crc);
 }
 
 Status DictBlockBuilder::finish_streamed_sequential(
         const std::function<Status(Slice*, uint64_t*)>& next_inline_fields,
         const std::function<Status(uint32_t, const std::function<Status(Slice)>&)>& inline_prx,
-        const std::function<Status(Slice)>& append) const {
-    uint64_t written = 0;
-    uint32_t crc = 0;
-    auto covered = [&](Slice bytes) {
-        return append_dictionary_bytes(bytes, append, &crc, &written);
-    };
+        const std::function<Status(Slice)>& append, uint32_t* block_crc) const {
+    CoveredBytes covered(append);
     ByteSink sink;
     sink.put_varint64(n_entries_);
     sink.put_u8(kDictBlockFormatVer);
@@ -220,19 +251,19 @@ Status DictBlockBuilder::finish_streamed_sequential(
     if (has_positions_) {
         sink.put_varint64(prx_base_);
     }
-    RETURN_IF_ERROR(covered(sink.view()));
+    RETURN_IF_ERROR(covered.append(sink.view()));
     std::vector<uint32_t> anchors;
     anchors.reserve(n_anchors_);
     ByteSink body;
     std::string_view previous;
     for (uint32_t i = 0; i < n_entries_; ++i) {
         const bool anchor = is_anchor(i);
-        if (anchor && written > UINT32_MAX) {
+        if (anchor && covered.written() > UINT32_MAX) {
             return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(
                     "dict block: anchor offset exceeds uint32");
         }
         if (anchor) {
-            anchors.push_back(static_cast<uint32_t>(written));
+            anchors.push_back(static_cast<uint32_t>(covered.written()));
         }
         sink.clear();
         const DictEntry& entry = entries_[i];
@@ -242,7 +273,7 @@ Status DictBlockBuilder::finish_streamed_sequential(
         RETURN_IF_ERROR(encode_dict_entry(entry, anchor ? std::string_view {} : previous, tier_,
                                           &sink, &body, inline_frq));
         if (inline_prx_length == 0) {
-            RETURN_IF_ERROR(covered(sink.view()));
+            RETURN_IF_ERROR(covered.append(sink.view()));
         } else {
             DORIS_CHECK(entry.kind == DictEntryKind::kInline && tier_ >= IndexTier::kT2 &&
                         entry.prx_bytes.empty());
@@ -251,7 +282,7 @@ Status DictBlockBuilder::finish_streamed_sequential(
                     [&](const std::function<Status(Slice)>& visitor) {
                         return inline_prx(i, visitor);
                     },
-                    covered));
+                    &covered));
         }
         previous = entry.term;
     }
@@ -260,9 +291,11 @@ Status DictBlockBuilder::finish_streamed_sequential(
         sink.put_fixed32(offset);
     }
     sink.put_fixed32(static_cast<uint32_t>(anchors.size()));
-    RETURN_IF_ERROR(covered(sink.view()));
+    RETURN_IF_ERROR(covered.append(sink.view()));
+    RETURN_IF_ERROR(covered.flush());
     sink.clear();
-    sink.put_fixed32(crc);
+    sink.put_fixed32(covered.crc());
+    *block_crc = crc32c_extend(covered.crc(), sink.view());
     return append(sink.view());
 }
 

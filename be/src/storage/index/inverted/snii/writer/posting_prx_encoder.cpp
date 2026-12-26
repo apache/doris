@@ -51,12 +51,22 @@ Status append_sink(PostingByteBuffer* buffer, const ByteSink& sink) {
     return buffer->append({sink.view().data(), sink.size()});
 }
 
+// Five bytes is the widest varint of the plain payload.
+size_t plain_payload_bound(uint64_t positions, size_t documents) {
+    return 5 * (positions + documents + 1);
+}
+
+// The auto and raw levels encode such a window without a compressor.
+bool is_small_window(uint64_t positions, size_t documents, int level) {
+    return level <= 0 && plain_payload_bound(positions, documents) < format::kPrxAutoZstdMinBytes;
+}
+
 Status admit_resident_encoder(uint64_t positions, size_t documents, int level,
                               MemoryReporter* reporter, MemoryReporter::Reservation* reservation,
                               bool* admitted) {
     // Cover overlapping candidate vectors, geometric growth, and the one-shot
     // compressor before entering the existing fast path.
-    const size_t plain_bound = 5 * (positions + documents + 1);
+    const size_t plain_bound = plain_payload_bound(positions, documents);
     const int compression_level = level < 0 ? -level : level;
     size_t context_bytes = 0;
     if (level != 0 && (level > 0 || plain_bound >= format::kPrxAutoZstdMinBytes)) {
@@ -313,14 +323,19 @@ Status compress_posting_bytes(PostingByteBuffer* input, int level, PostingByteBu
     return Status::OK();
 }
 
-PostingPrxEncoder::PostingPrxEncoder(MemoryReporter* reporter)
+PostingPrxEncoder::PostingPrxEncoder(MemoryReporter* reporter, bool keep_small_buffers)
         : reporter_(reporter),
+          keep_small_buffers_(keep_small_buffers),
           resident_reservation_(reporter == nullptr ? MemoryReporter::Reservation()
                                                     : reporter->make_postings_reservation()),
           replayable_(reporter) {}
 
 void PostingPrxEncoder::clear() {
-    std::vector<uint8_t>().swap(resident_);
+    if (small_) {
+        resident_.clear();
+        return;
+    }
+    resident_ = ByteSink {};
     resident_reservation_.reset();
     replayable_.release();
     replayable_result_ = false;
@@ -337,7 +352,7 @@ bool PostingPrxEncoder::resident() const {
 Slice PostingPrxEncoder::resident_bytes() const {
     DORIS_CHECK(resident());
     if (!replayable_result_) {
-        return Slice(resident_);
+        return resident_.view();
     }
     const auto bytes = replayable_.resident_bytes();
     return {bytes.data(), bytes.size()};
@@ -347,19 +362,19 @@ Status PostingPrxEncoder::stream_into(io::FileWriter* output) {
     if (replayable_result_) {
         return replayable_.stream_into(output);
     }
-    return output->append(Slice(resident_));
+    return output->append(resident_.view());
 }
 
 Status PostingPrxEncoder::copy_to(PostingByteBuffer* output) {
     if (replayable_result_) {
         return replayable_.copy_to(output);
     }
-    return output->append(resident_);
+    return output->append(resident_.buffer());
 }
 
 Status PostingPrxEncoder::visit_bytes(const std::function<Status(Slice)>& append) {
     if (!replayable_result_) {
-        return append(Slice(resident_));
+        return append(resident_.view());
     }
     PostingByteCursor cursor(&replayable_);
     RETURN_IF_ERROR(cursor.reset());
@@ -406,22 +421,30 @@ Status PostingPrxEncoder::build(const PostingPositionView& positions,
         *outcome = format::PrxWindowBuildOutcome::kNeedsSplit;
         return Status::OK();
     }
+    small_ = keep_small_buffers_ && positions.buffer == nullptr &&
+             is_small_window(positions.count, freqs.size(), level);
     if (positions.buffer == nullptr) {
-        bool admitted = false;
-        RETURN_IF_ERROR(admit_resident_encoder(positions.count, freqs.size(), level, reporter_,
-                                               &resident_reservation_, &admitted));
+        bool admitted = small_;
+        if (!small_) {
+            RETURN_IF_ERROR(admit_resident_encoder(positions.count, freqs.size(), level, reporter_,
+                                                   &resident_reservation_, &admitted));
+        }
         if (admitted) {
             if (positions.offset > positions.flat.size() ||
                 positions.count > positions.flat.size() - positions.offset) {
                 return invalid_position_input("position view exceeds its flat input");
             }
+            const auto flat = positions.flat.subspan(positions.offset, positions.count);
+            if (small_) {
+                return format::try_build_prx_window_flat(flat, freqs, level, limits, &resident_,
+                                                         outcome, &small_scratch_);
+            }
             ByteSink sink;
-            RETURN_IF_ERROR(format::try_build_prx_window_flat(
-                    positions.flat.subspan(positions.offset, positions.count), freqs, level, limits,
-                    &sink, outcome));
-            resident_ = sink.take();
+            RETURN_IF_ERROR(
+                    format::try_build_prx_window_flat(flat, freqs, level, limits, &sink, outcome));
+            resident_ = std::move(sink);
             if (reporter_ != nullptr) {
-                RETURN_IF_ERROR(resident_reservation_.set_bytes(resident_.capacity()));
+                RETURN_IF_ERROR(resident_reservation_.set_bytes(resident_.buffer().capacity()));
             }
             return Status::OK();
         }
