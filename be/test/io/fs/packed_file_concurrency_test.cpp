@@ -59,6 +59,7 @@
 #include "cpp/sync_point.h"
 #include "fmt/format.h"
 #include "glog/logging.h"
+#include "io/cache/block_file_cache.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/cache/file_cache_common.h"
@@ -76,6 +77,8 @@
 #include "runtime/exec_env.h"
 #include "runtime/thread_context.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
+#include "testutil/scoped_file_cache.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/slice.h"
 #include "util/threadpool.h"
 
@@ -96,40 +99,9 @@ constexpr int kThreadCount = 10;
 constexpr int kIterationPerThread = 100;
 constexpr int64_t kLargeThreshold = 512 * 1024;
 
-std::unique_ptr<FileCacheFactory> g_owned_cache_factory;
-bool g_owned_factory_in_use = false;
-bool g_cache_initialized = false;
-std::string g_cache_base_path;
 bool g_thread_pool_initialized = false;
 bool g_upload_pool_initialized = false;
 std::shared_ptr<FileSystem> g_remote_file_system;
-bool g_owned_fd_cache = false;
-
-FileCacheFactory* ensure_file_cache_factory_on_exec_env() {
-    auto* exec_env = ExecEnv::GetInstance();
-    auto* factory = exec_env->file_cache_factory();
-    if (factory == nullptr) {
-        if (!g_owned_cache_factory) {
-            g_owned_cache_factory = std::make_unique<FileCacheFactory>();
-        }
-        factory = g_owned_cache_factory.get();
-        exec_env->set_file_cache_factory(factory);
-        g_owned_factory_in_use = true;
-    }
-    if (exec_env->file_cache_open_fd_cache() == nullptr) {
-        exec_env->set_file_cache_open_fd_cache(std::make_unique<FDCache>());
-        g_owned_fd_cache = true;
-    }
-    return factory;
-}
-
-void release_owned_file_cache_factory() {
-    if (g_owned_factory_in_use) {
-        ExecEnv::GetInstance()->set_file_cache_factory(nullptr);
-        g_owned_cache_factory.reset();
-        g_owned_factory_in_use = false;
-    }
-}
 
 void ensure_non_block_close_pool() {
     auto* exec_env = ExecEnv::GetInstance();
@@ -533,38 +505,6 @@ void reset_manager_state(PackedFileManager* manager) {
     manager->reset_packed_file_bvars_for_test();
 }
 
-void create_file_cache_once(const std::string& base_path) {
-    static std::once_flag once;
-    std::call_once(once, [&] {
-        ensure_file_cache_factory_on_exec_env();
-        std::filesystem::create_directories(base_path);
-        auto settings = get_file_cache_settings(64 * 1024 * 1024, 8 * 1024 * 1024);
-        auto status = FileCacheFactory::instance()->create_file_cache(base_path, settings);
-        ASSERT_TRUE(status.ok()) << status;
-        g_cache_initialized = true;
-        g_cache_base_path = base_path;
-    });
-}
-
-void cleanup_file_cache_resources() {
-    if (g_cache_initialized) {
-        auto* factory = ExecEnv::GetInstance()->file_cache_factory();
-        if (factory != nullptr) {
-            factory->_caches.clear();
-            factory->_path_to_cache.clear();
-            factory->_capacity = 0;
-        }
-        g_cache_initialized = false;
-        g_cache_base_path.clear();
-    }
-    g_remote_file_system.reset();
-    if (g_owned_fd_cache) {
-        ExecEnv::GetInstance()->set_file_cache_open_fd_cache(nullptr);
-        g_owned_fd_cache = false;
-    }
-    release_owned_file_cache_factory();
-}
-
 } // namespace
 
 class MergeFileConcurrencyTest : public ::testing::Test {
@@ -587,15 +527,11 @@ protected:
         _s3_fs = fs_or.value();
         g_remote_file_system = std::make_shared<MockRemoteFileSystem>(
                 &mock_s3_store(), _s3_fs->bucket(), _s3_fs->prefix());
-
-        std::string cache_path =
-                (std::filesystem::current_path() / "ut_dir/packed_file_cache").string();
-        create_file_cache_once(cache_path);
     }
 
     static void TearDownTestSuite() {
         remove_mock_environment();
-        cleanup_file_cache_resources();
+        g_remote_file_system.reset();
         release_non_block_close_pool();
         release_upload_pool();
         _s3_fs.reset();
@@ -607,13 +543,21 @@ protected:
         _old_merge_threshold = config::packed_file_size_threshold_bytes;
         _old_cleanup_seconds = config::uploaded_file_retention_seconds;
         _old_time_threshold = config::packed_file_time_threshold_ms;
-        _old_enable_file_cache = config::enable_file_cache;
+        const auto path = _cache_dir.path().string();
+        auto settings = get_file_cache_settings(64 * 1024 * 1024, 8 * 1024 * 1024);
+        auto status = _cache.factory().create_file_cache(path, settings);
+        ASSERT_TRUE(status.ok()) << status;
+        auto* cache = _cache.factory().get_by_path(path);
+        ASSERT_NE(cache, nullptr);
+        for (int i = 0; i < 200 && !cache->get_async_open_success(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_TRUE(cache->get_async_open_success());
 
         config::small_file_threshold_bytes = kLargeThreshold;
         config::packed_file_size_threshold_bytes = kLargeThreshold * 2;
         config::uploaded_file_retention_seconds = 10;
         config::packed_file_time_threshold_ms = 1;
-        config::enable_file_cache = true;
 
         reset_manager_state(PackedFileManager::instance());
         PackedFileManager::instance()->start_background_manager();
@@ -624,7 +568,6 @@ protected:
         config::packed_file_size_threshold_bytes = _old_merge_threshold;
         config::uploaded_file_retention_seconds = _old_cleanup_seconds;
         config::packed_file_time_threshold_ms = _old_time_threshold;
-        config::enable_file_cache = _old_enable_file_cache;
         reset_manager_state(PackedFileManager::instance());
     }
 
@@ -635,7 +578,8 @@ private:
     int64_t _old_merge_threshold = 0;
     int64_t _old_cleanup_seconds = 0;
     int64_t _old_time_threshold = 0;
-    bool _old_enable_file_cache = false;
+    test::ScopedTempDirectory _cache_dir {"packed_file_cache"};
+    test::ScopedFileCache _cache;
 };
 
 std::shared_ptr<ObjStorageFileSystem> MergeFileConcurrencyTest::_s3_fs;

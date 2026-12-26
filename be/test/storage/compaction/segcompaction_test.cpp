@@ -127,6 +127,8 @@ public:
         l_engine = nullptr;
         exec_env->set_storage_engine(nullptr);
         exec_env->set_inverted_index_searcher_cache(nullptr);
+        config::segcompaction_batch_size = _saved_batch_size;
+        config::segcompaction_candidate_max_rows = _saved_candidate_max_rows;
     }
 
 protected:
@@ -292,6 +294,8 @@ protected:
     }
 
 private:
+    const int32_t _saved_batch_size = config::segcompaction_batch_size;
+    const int32_t _saved_candidate_max_rows = config::segcompaction_candidate_max_rows;
     std::unique_ptr<DataDir> _data_dir;
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
 };
@@ -469,6 +473,7 @@ TEST_F(SegCompactionTest, SegCompactionThenRead) {
 
 TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
     config::enable_segcompaction = true;
+    config::segcompaction_batch_size = 10; // The expected layout assumes ten segments per batch.
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, DUP_KEYS);

@@ -35,7 +35,7 @@
 namespace doris {
 
 TEST(TabletMetaTest, SaveAndParse) {
-    std::string meta_path = "./be/test/storage/test_data/tablet_meta_test.hdr";
+    std::string meta_path = "./ut_dir/tablet_meta_test.hdr";
 
     TabletMeta old_tablet_meta(1, 2, 3, 3, 4, 5, TTabletSchema(), 6, {{7, 8}}, UniqueId(9, 10),
                                TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F);

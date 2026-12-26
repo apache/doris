@@ -29,6 +29,7 @@
 
 namespace doris::io {
 
+// Concurrent writers update the recorder. Only bvar's collector may sample the shared window.
 bvar::IntRecorder packed_file_writer_first_append_to_close_ms_recorder;
 bvar::Window<bvar::IntRecorder> packed_file_writer_first_append_to_close_ms_window(
         "packed_file_writer_first_append_to_close_ms",
@@ -105,9 +106,6 @@ Status PackedFileWriter::close(bool non_block) {
                                   now - *_first_append_timestamp)
                                   .count();
         packed_file_writer_first_append_to_close_ms_recorder << latency_ms;
-        if (auto* sampler = packed_file_writer_first_append_to_close_ms_recorder.get_sampler()) {
-            sampler->take_sample();
-        }
         _close_latency_recorded = true;
     };
 
@@ -163,10 +161,6 @@ Status PackedFileWriter::_close_sync() {
                                       now - *_first_append_timestamp)
                                       .count();
             packed_file_writer_first_append_to_close_ms_recorder << latency_ms;
-            if (auto* sampler =
-                        packed_file_writer_first_append_to_close_ms_recorder.get_sampler()) {
-                sampler->take_sample();
-            }
             _close_latency_recorded = true;
         }
     }

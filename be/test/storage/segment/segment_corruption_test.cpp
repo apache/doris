@@ -17,11 +17,8 @@
 
 #include <gtest/gtest.h>
 
-#include <chrono>
-#include <filesystem>
 #include <memory>
 #include <string>
-#include <thread>
 
 #include "common/status.h"
 #include "core/field.h"
@@ -43,21 +40,16 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
+#include "testutil/scoped_file_cache.h"
 
 namespace doris::segment_v2 {
 
 class SegmentCorruptionTest : public testing::Test {
 public:
     static constexpr const char* kTestDir = "./ut_dir/segment_corruption_test";
-    static constexpr const char* kCacheDir = "./ut_dir/segment_corruption_test_cache";
     static constexpr const std::string_view tmp_dir = "./ut_dir/segment_corruption_test/tmp";
 
     static void SetUpTestSuite() {
-        // Initialize FileCacheFactory if not already done
-        if (ExecEnv::GetInstance()->file_cache_factory() == nullptr) {
-            _suite_factory = std::make_unique<io::FileCacheFactory>();
-            ExecEnv::GetInstance()->_file_cache_factory = _suite_factory.get();
-        }
         std::vector<StorePath> paths;
         paths.emplace_back(config::storage_root_path, -1);
 
@@ -66,48 +58,27 @@ public:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
+        _previous_tmp_dirs = std::move(ExecEnv::GetInstance()->_tmp_file_dirs);
         ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
 
-        // Initialize InvertedIndexSearcherCache
-        if (ExecEnv::GetInstance()->get_inverted_index_searcher_cache() == nullptr) {
-            int64_t inverted_index_cache_limit = 1024 * 1024 * 1024;
-            _inverted_index_searcher_cache = std::unique_ptr<InvertedIndexSearcherCache>(
-                    InvertedIndexSearcherCache::create_global_instance(inverted_index_cache_limit,
-                                                                       1));
-            ExecEnv::GetInstance()->set_inverted_index_searcher_cache(
-                    _inverted_index_searcher_cache.get());
-        }
+        auto* env = ExecEnv::GetInstance();
+        _previous_searcher_cache = env->get_inverted_index_searcher_cache();
+        _inverted_index_searcher_cache.reset(
+                InvertedIndexSearcherCache::create_global_instance(1024 * 1024 * 1024, 1));
+        env->set_inverted_index_searcher_cache(_inverted_index_searcher_cache.get());
     }
 
     static void TearDownTestSuite() {
-        // Disable sync point processing before clearing caches to prevent
-        // background threads from accessing SyncPoint during/after destruction
-        SyncPoint::get_instance()->disable_processing();
-
-        auto* factory = io::FileCacheFactory::instance();
-        if (factory != nullptr) {
-            factory->clear_file_caches(true);
-
-            factory->_caches.clear();
-            factory->_path_to_cache.clear();
-        }
-
-        // Give background threads time to stop after cache destruction
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-        _suite_factory.reset(nullptr);
-        _inverted_index_searcher_cache.reset(nullptr);
+        auto* env = ExecEnv::GetInstance();
+        env->set_inverted_index_searcher_cache(_previous_searcher_cache);
+        _inverted_index_searcher_cache.reset();
+        env->set_tmp_file_dir(std::move(_previous_tmp_dirs));
     }
 
     void SetUp() override {
         auto st = io::global_local_filesystem()->delete_directory(kTestDir);
         ASSERT_TRUE(st.ok() || st.is<ErrorCode::NOT_FOUND>()) << st;
         st = io::global_local_filesystem()->create_directory(kTestDir);
-        ASSERT_TRUE(st.ok()) << st;
-
-        st = io::global_local_filesystem()->delete_directory(kCacheDir);
-        ASSERT_TRUE(st.ok() || st.is<ErrorCode::NOT_FOUND>()) << st;
-        st = io::global_local_filesystem()->create_directory(kCacheDir);
         ASSERT_TRUE(st.ok()) << st;
 
         doris::EngineOptions options;
@@ -120,38 +91,13 @@ public:
         settings.storage = "memory";
         settings.capacity = 1024 * 1024;          // 1MB
         settings.max_file_block_size = 64 * 1024; // 64KB
-        auto cache = std::make_unique<io::BlockFileCache>(kCacheDir, settings);
-        ASSERT_TRUE(cache->initialize());
-        for (int i = 0; i < 1000; ++i) {
-            if (cache->get_async_open_success()) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        auto* raw = cache.get();
-        auto* factory = io::FileCacheFactory::instance();
-        factory->_caches.emplace_back(std::move(cache));
-        factory->_path_to_cache[kCacheDir] = raw;
+        ASSERT_TRUE(_file_cache.factory().create_file_cache("memory", settings).ok());
     }
 
     void TearDown() override {
-        // Disable sync point processing before clearing caches to prevent
-        // background threads from accessing SyncPoint during/after destruction
         SyncPoint::get_instance()->disable_processing();
-
-        auto* factory = io::FileCacheFactory::instance();
-        if (factory != nullptr) {
-            factory->clear_file_caches(true);
-
-            factory->_caches.clear();
-            factory->_path_to_cache.clear();
-        }
-
-        // Give background threads time to stop after cache destruction
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
         auto st = io::global_local_filesystem()->delete_directory(kTestDir);
         ASSERT_TRUE(st.ok()) << st;
-        st = io::global_local_filesystem()->delete_directory(kCacheDir);
-        ASSERT_TRUE(st.ok() || st.is<ErrorCode::NOT_FOUND>()) << st;
     }
 
     // Create schema with inverted index
@@ -256,10 +202,12 @@ public:
     }
 
 protected:
+    test::ScopedFileCache _file_cache;
     std::unique_ptr<StorageEngine> _engine;
     std::unique_ptr<DataDir> _data_dir;
 
-    inline static std::unique_ptr<io::FileCacheFactory> _suite_factory;
+    inline static std::unique_ptr<TmpFileDirs> _previous_tmp_dirs;
+    inline static InvertedIndexSearcherCache* _previous_searcher_cache = nullptr;
     inline static std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
 };
 

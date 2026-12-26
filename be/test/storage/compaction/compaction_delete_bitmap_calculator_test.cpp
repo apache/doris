@@ -217,6 +217,10 @@ public:
     }
 
     void TearDown() override {
+        _tablet.reset();
+        engine_ref = nullptr;
+        // Release the engine while the metrics it deregisters are still alive.
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
         delete _meta;
         EXPECT_TRUE(std::filesystem::remove_all("./meta"));
     }
