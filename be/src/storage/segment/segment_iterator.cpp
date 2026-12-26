@@ -2265,14 +2265,29 @@ Status SegmentIterator::_init_index_iterators() {
                 const auto format = schema.get_inverted_index_storage_format();
                 if (!inverted_indexs_holder.empty() &&
                     root.variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V2 &&
-                    (format == InvertedIndexStorageFormatPB::V2 ||
-                     format == InvertedIndexStorageFormatPB::V3) &&
-                    column.path_info_ptr()->get_parts().front().key != root.name_lower_case()) {
-                    _index_query_context->renamed_variant_fields.emplace(
-                            _storage_name_and_type[cid].first,
-                            std::to_string(column.parent_unique_id()) + "." +
-                                    root.name_lower_case() + "." +
-                                    column.path_info_ptr()->copy_pop_front().get_path());
+                    format != InvertedIndexStorageFormatPB::V1) {
+                    const auto& stored = variant_reader->stored_root_name();
+                    const auto& name = stored.empty() ? root.name_lower_case() : stored;
+                    const bool remap_suffix = name != root.name_lower_case() ||
+                                              (variant_reader->path_encoding() == 1) !=
+                                                      schema.variant_escape_dots_in_keys();
+                    // A backfilled schema can point both template and inherited indexes at
+                    // the new name. The reader returned private copies of the selected indexes.
+                    if (remap_suffix || column.path_info_ptr()->get_parts().front().key != name) {
+                        const auto path =
+                                name + "." + column.path_info_ptr()->copy_pop_front().get_path();
+                        if (remap_suffix) {
+                            for (auto& index : inverted_indexs_holder) {
+                                index->set_escaped_escaped_index_suffix_path(
+                                        path, variant_reader->path_encoding() == 1);
+                            }
+                        }
+                        if (format != InvertedIndexStorageFormatPB::SNII) {
+                            _index_query_context->renamed_variant_fields.emplace(
+                                    _storage_name_and_type[cid].first,
+                                    std::to_string(column.parent_unique_id()) + "." + path);
+                        }
+                    }
                 }
                 // Extract raw pointers from shared_ptr for iteration
                 for (const auto& index_ptr : inverted_indexs_holder) {

@@ -1347,6 +1347,9 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
                                   column_uid);
     }
     _root_unique_id = self_column_pb.unique_id();
+    // Recovery can fill a missing rowset schema with the latest tablet schema. Preserve
+    // the root from this UID's own footer independently, including an unknown old name.
+    _stored_root_name = self_column_pb.column_path_info().path();
     _data_type = DataTypeFactory::instance().create_data_type(self_column_pb);
     const bool should_record_path_stats = variant_util::should_record_variant_path_stats(
             opts.tablet_schema->column_by_uid(self_column_pb.unique_id()));

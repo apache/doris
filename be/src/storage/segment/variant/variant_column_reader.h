@@ -185,6 +185,7 @@ public:
     Status healthy_status() const override;
 
     uint32_t path_encoding() const { return _path_encoding; }
+    const std::string& stored_root_name() const { return _stored_root_name; }
 
     VariantColumnReader() = default;
 
@@ -442,6 +443,7 @@ private:
     std::vector<std::string> _omitted_materialized_paths;
     // Sparse column readers (single or bucketized)
     std::shared_ptr<BinaryColumnReader> _binary_column_reader;
+    std::string _stored_root_name;
     uint32_t _path_encoding = 0;
     std::shared_ptr<ColumnReader> _root_column_reader;
     std::unique_ptr<VariantStatistics> _statistics;
