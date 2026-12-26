@@ -481,7 +481,7 @@ namespace {
 VariantScoringIndex physical_variant_index(const CollectInfo& info, const std::string& root,
                                            bool escape_percent) {
     auto index = std::make_shared<TabletIndex>(*info.index_meta);
-    const std::string path = root + "." + info.variant_relative_path;
+    const std::string path = root + info.variant_relative_path;
     // Only the file suffix is escaped. CLucene indexed the original uid.path field.
     index->set_escaped_escaped_index_suffix_path(path, escape_percent);
     auto field = segment_v2::inverted_index::StringHelper::to_wstring(
@@ -566,7 +566,7 @@ Status recover_variant_index(const RowsetSharedPtr& rowset, const RowsetSegmentV
     // when it contains none of the requested terms, so never report a partial N.
     TabletColumn leaf;
     leaf.set_parent_unique_id(uid);
-    leaf.set_path_info(PathInData(root.name_lower_case() + "." + info.variant_relative_path));
+    leaf.set_path_info(PathInData(root.name_lower_case() + info.variant_relative_path));
     std::shared_ptr<segment_v2::ColumnReader> column;
     status = segment->get_column_reader_for_pruning(leaf, options, &column);
     if (status.is<ErrorCode::NOT_FOUND>()) {

@@ -620,7 +620,16 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
 
     const int32_t col_uid = variant_root_uid(target_col);
     auto relative_path = target_col.path_info_ptr()->copy_pop_front();
-    const auto* node = (!relative_path.empty() && target_col.has_path_info())
+    // A generated compaction projection can share its name with an ordinary leaf.
+    // Sparse projections are MAPs, while a doc projection reads a VARIANT.
+    const auto& rel = relative_path.get_path();
+    const bool is_map = target_col.type() == FieldType::OLAP_FIELD_TYPE_MAP;
+    const bool single_sparse = is_map && rel == SPARSE_COLUMN_PATH;
+    const bool sparse_bucket = is_map && rel.starts_with(SPARSE_COLUMN_PATH + ".b");
+    const bool doc_bucket = target_col.is_variant_type() && target_col.variant_enable_doc_mode() &&
+                            rel.starts_with(DOC_VALUE_COLUMN_PATH + ".b");
+    const bool is_projection = single_sparse || sparse_bucket || doc_bucket;
+    const auto* node = (!is_projection && !relative_path.empty() && target_col.has_path_info())
                                ? _subcolumns_meta_info->find_leaf(relative_path)
                                : nullptr;
 
@@ -631,11 +640,8 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
 
     // compaction need to read flat leaves nodes data to prevent from amplification
     if (!node) {
-        // Handle sparse column reads in flat-leaf compaction.
-        const std::string rel = relative_path.get_path();
         // Case 1: single sparse column path
-        if (rel == SPARSE_COLUMN_PATH &&
-            _binary_column_reader->get_type() == BinaryColumnType::SINGLE_SPARSE) {
+        if (single_sparse && _binary_column_reader->get_type() == BinaryColumnType::SINGLE_SPARSE) {
             plan->kind = ReadKind::SPARSE_MERGE;
             plan->type = DataTypeFactory::instance().create_data_type(target_col);
             plan->relative_path = relative_path;
@@ -645,7 +651,7 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
             return Status::OK();
         }
         // Case 2: bucketized sparse column path: __DORIS_VARIANT_SPARSE__.b{i}
-        if (rel.rfind(std::string(SPARSE_COLUMN_PATH) + ".b", 0) == 0) {
+        if (sparse_bucket) {
             CHECK(_binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_SPARSE);
             // parse bucket index
             uint32_t bucket_index = static_cast<uint32_t>(
@@ -664,8 +670,8 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
             return Status::OK();
         }
 
-        // case 3: doc snapshot column
-        if (rel.find(DOC_VALUE_COLUMN_PATH) != std::string::npos) {
+        // Case 3: doc snapshot column
+        if (doc_bucket) {
             CHECK(_binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_DOC_VALUE);
             size_t bucket = rel.rfind('b');
             uint32_t bucket_value = static_cast<uint32_t>(std::stoul(rel.substr(bucket + 1)));

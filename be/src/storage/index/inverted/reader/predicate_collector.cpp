@@ -211,7 +211,11 @@ ScoringIndexCandidates resolve_text_scoring_index_candidates(const TabletSchemaS
         tablet_schema->has_column_unique_id(column.parent_unique_id()) &&
         tablet_schema->column_by_uid(column.parent_unique_id()).variant_serialize_type() ==
                 VariantSerializeTypePB::VARIANT_SERIALIZE_V2) {
-        candidates.variant_relative_path = column.path_info_ptr()->copy_pop_front().get_path();
+        const auto relative = column.path_info_ptr()->copy_pop_front();
+        if (!relative.empty()) {
+            // Keep the separator so an empty member (v['']) is distinct from no subpath.
+            candidates.variant_relative_path = "." + relative.get_path();
+        }
     }
 
     // The collector has tablet-schema context but no segment-side variant
