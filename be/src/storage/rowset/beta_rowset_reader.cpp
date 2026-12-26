@@ -117,10 +117,14 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
     _read_options.tablet_id = _rowset->rowset_meta()->tablet_id();
     _read_options.topn_limit = _topn_limit;
     if (_read_context->lower_bound_keys != nullptr) {
+        DORIS_CHECK(_read_context->upper_bound_keys != nullptr);
         for (int i = 0; i < _read_context->lower_bound_keys->size(); ++i) {
+            const RowCursor* upper_bound_key = i < _read_context->upper_bound_keys->size()
+                                                       ? &_read_context->upper_bound_keys->at(i)
+                                                       : nullptr;
             _read_options.key_ranges.emplace_back(&_read_context->lower_bound_keys->at(i),
                                                   _read_context->is_lower_keys_included->at(i),
-                                                  &_read_context->upper_bound_keys->at(i),
+                                                  upper_bound_key,
                                                   _read_context->is_upper_keys_included->at(i));
         }
     }
