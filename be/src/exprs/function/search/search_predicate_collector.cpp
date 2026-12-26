@@ -64,8 +64,7 @@ Result<ScoringIndexCandidates> resolve_search_scoring_index_candidates(
     }
 
     if (!variant_binding || !field_binding->__isset.parent_field_name ||
-        field_binding->parent_field_name.empty() || !field_binding->__isset.subcolumn_path ||
-        field_binding->subcolumn_path.empty()) {
+        field_binding->parent_field_name.empty() || !field_binding->__isset.subcolumn_path) {
         return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                 "Index statistics collection failed: Cannot resolve search field={}", field_name));
     }
@@ -92,13 +91,19 @@ Result<ScoringIndexCandidates> resolve_search_scoring_index_candidates(
                       "." + field_binding->subcolumn_path;
     const auto& storage_name = v2 ? path : field_name;
     const int32_t storage_index = tablet_schema->field_index(storage_name);
+    const bool empty_member = field_binding->subcolumn_path.empty();
     // A dotted scalar can have the very same name as a V2 extracted column.
-    if (storage_index >= 0) {
+    if (storage_index >= 0 && (v2 || !empty_member)) {
         const auto& stored = tablet_schema->column(storage_index);
         if (!v2 || (stored.is_extracted_column() &&
                     stored.parent_unique_id() == parent_column.unique_id())) {
             return resolve_text_scoring_index_candidates(tablet_schema, stored);
         }
+    }
+    // A quoted field "v." can bind v[''] above. Never infer it from an empty path.
+    if (empty_member) {
+        return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
+                "Index statistics collection failed: Cannot resolve search field={}", field_name));
     }
     TabletColumn dynamic_column;
     dynamic_column.set_unique_id(-1);
