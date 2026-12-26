@@ -17,7 +17,6 @@
 
 import java.util.concurrent.atomic.AtomicBoolean
 import org.apache.doris.regression.suite.ClusterOptions
-import org.codehaus.groovy.runtime.IOGroovyMethods
 import org.apache.doris.regression.util.Http
 import org.apache.doris.regression.util.OutputUtils
 
@@ -81,12 +80,7 @@ suite("test_filecache_with_alter_table", "docker") {
         def beHost = backendId_to_backendIP[backendId]
         def beHttpPort = backendId_to_backendHttpPort[backendId]
         
-        String command = "curl -s -X GET http://${beHost}:${beHttpPort}/api/compaction/show?tablet_id=${tabletId}"
-
-        logger.info("Executing: ${command}")
-        def process = command.execute()
-        def exitCode = process.waitFor()
-        def output = process.getText()
+        def (exitCode, output) = be_show_tablet_status(beHost, beHttpPort, tabletId)
         
         logger.info("Get tablet status response: code=${exitCode}, out=${output}")
         assertEquals(0, exitCode, "Failed to get tablet status.")
@@ -113,7 +107,7 @@ suite("test_filecache_with_alter_table", "docker") {
     }
 
     def listRowsetDataCache = { beHost, beHttpPort, rowsetId ->
-        def data = Http.GET("http://${beHost}:${beHttpPort}/api/file_cache?op=list_cache&value=${rowsetId}_0.dat", true)
+        def data = Http.opsGet("http://${beHost}:${beHttpPort}/api/file_cache?op=list_cache&value=${rowsetId}_0.dat", true)
         data.findAll { item -> !item.endsWith("_idx") && !item.endsWith("_disposable") }
     }
 
@@ -196,7 +190,7 @@ suite("test_filecache_with_alter_table", "docker") {
         logger.info("Total data rowsets: ${originalRowsetInfos.size()}. Clearing cache for ${numToClear} rowsets to achieve ~${inputCacheRatio * 100}% hit ratio.")
 
         originalRowsetInfos.take(numToClear).each { rowset ->
-            Http.GET("http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true&value=${rowset.id}_0.dat", true)
+            Http.opsGet("http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true&value=${rowset.id}_0.dat", true)
         }
         waitForRowsetsDataCacheAbsent(beHost, beHttpPort, originalRowsetInfos.take(numToClear), 60000)
 

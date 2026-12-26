@@ -20,7 +20,9 @@
 
 #include <algorithm>
 #include <boost/iterator/iterator_facade.hpp>
+#include <cmath>
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 #include "common/status.h"
@@ -29,6 +31,7 @@
 #include "core/block/column_numbers.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_nullable.h"
@@ -37,6 +40,7 @@
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function.h"
+#include "exprs/function/function_null_map.h"
 #include "exprs/function/simple_function_factory.h"
 
 namespace doris {
@@ -57,18 +61,43 @@ public:
     size_t get_number_of_arguments() const override { return 4; }
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
-        return std::make_shared<DataTypeInt64>();
+        auto res = std::make_shared<DataTypeInt64>();
+        for (const auto& arg : arguments) {
+            if (arg->is_nullable()) {
+                return make_nullable(std::move(res));
+            }
+        }
+        return res;
     }
+
+    // Skip NULL rows directly instead of replacing masked NULL payloads with 0, which avoids
+    // evaluating uninitialized slots and prevents synthesized equal bounds (min=0, max=0).
+    bool use_default_implementation_for_nulls() const override { return false; }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        ColumnPtr expr_ptr =
-                block.get_by_position(arguments[0]).column->convert_to_full_column_if_const();
-        ColumnPtr min_value_ptr =
-                block.get_by_position(arguments[1]).column->convert_to_full_column_if_const();
-        ColumnPtr max_value_ptr =
-                block.get_by_position(arguments[2]).column->convert_to_full_column_if_const();
-        ColumnPtr num_buckets_ptr = block.get_by_position(arguments[3]).column;
+        const auto& result_col = block.get_by_position(result);
+        if (input_rows_count == 0) {
+            block.replace_by_position(result, result_col.type->create_column());
+            return Status::OK();
+        }
+        const auto nulls = FunctionNullMap::collect<4>(block, arguments);
+        if (nulls.only_null) {
+            block.replace_by_position(
+                    result, result_col.type->create_column_const(input_rows_count, Field()));
+            return Status::OK();
+        }
+        const auto* mask = nulls.data();
+
+        ColumnPtr expr_ptr = remove_nullable(block.get_by_position(arguments[0]).column)
+                                     ->convert_to_full_column_if_const();
+        ColumnPtr min_value_ptr = remove_nullable(block.get_by_position(arguments[1]).column)
+                                          ->convert_to_full_column_if_const();
+        ColumnPtr max_value_ptr = remove_nullable(block.get_by_position(arguments[2]).column)
+                                          ->convert_to_full_column_if_const();
+        const auto& num_buckets_col = block.get_by_position(arguments[3]).column;
+        DORIS_CHECK(!num_buckets_col->is_null_at(0));
+        ColumnPtr num_buckets_ptr = remove_nullable(num_buckets_col);
         int64_t num_buckets = num_buckets_ptr->get_int(0);
 
         if (num_buckets <= 0) {
@@ -78,15 +107,18 @@ public:
         }
 
         auto nested_column_ptr = ColumnInt64::create(input_rows_count, 0);
-        DataTypePtr expr_type = block.get_by_position(arguments[0]).type;
-
+        DataTypePtr expr_type = remove_nullable(block.get_by_position(arguments[0]).type);
         if (!_execute_by_type(*expr_ptr, *min_value_ptr, *max_value_ptr, num_buckets,
-                              nested_column_ptr, expr_type)) {
+                              nested_column_ptr, expr_type, mask)) {
             return Status::InvalidArgument("Unsupported type for width_bucket: {}",
                                            expr_type->get_name());
         }
 
-        block.replace_by_position(result, std::move(nested_column_ptr));
+        if (result_col.type->is_nullable()) {
+            block.replace_by_position(result, nulls.wrap(std::move(nested_column_ptr)));
+        } else {
+            block.replace_by_position(result, std::move(nested_column_ptr));
+        }
         return Status::OK();
     }
 
@@ -94,7 +126,7 @@ private:
     template <typename ColumnType>
     void _execute(const IColumn& expr_column, const IColumn& min_value_column,
                   const IColumn& max_value_column, const int64_t num_buckets,
-                  ColumnInt64::MutablePtr& nested_column) const {
+                  ColumnInt64::MutablePtr& nested_column, const uint8_t* null_map_data) const {
         const auto& expr_column_concrete = assert_cast<const ColumnType&>(expr_column);
         const auto& min_value_column_concrete = assert_cast<const ColumnType&>(min_value_column);
         const auto& max_value_column_concrete = assert_cast<const ColumnType&>(max_value_column);
@@ -106,51 +138,72 @@ private:
         const auto* max_value_data = max_value_column_concrete.get_data().data();
         auto* nested_data = nested_column_concrete.get_data().data();
 
+        using ValueType = std::remove_cv_t<std::remove_reference_t<decltype(expr_data[0])>>;
         for (size_t i = 0; i < input_rows_count; ++i) {
+            // Skip rows where any argument is NULL; nested_data[i] is already zero-initialized.
+            if (null_map_data != nullptr && null_map_data[i] != 0) {
+                continue;
+            }
             auto min_value = min_value_data[i];
             auto max_value = max_value_data[i];
-            auto average_value = (max_value - min_value) / (1.0 * num_buckets);
-            if (expr_data[i] < min_value) {
+            auto expr_value = expr_data[i];
+            if (expr_value < min_value) {
                 continue;
-            } else if (expr_data[i] >= max_value) {
+            } else if (expr_value >= max_value) {
                 nested_data[i] = num_buckets + 1;
+            } else if constexpr (std::is_integral_v<ValueType>) {
+                // min <= expr < max, so both differences fit in UInt64 even
+                // across the full BIGINT range. Only the product needs 128 bits.
+                const auto width =
+                        static_cast<uint64_t>(max_value) - static_cast<uint64_t>(min_value);
+                const auto distance =
+                        static_cast<uint64_t>(expr_value) - static_cast<uint64_t>(min_value);
+                const auto scaled =
+                        static_cast<__uint128_t>(distance) * static_cast<uint64_t>(num_buckets);
+                nested_data[i] = static_cast<int64_t>(1 + scaled / width);
             } else {
-                if ((max_value - min_value) / num_buckets == 0) {
+                const long double width =
+                        static_cast<long double>(max_value) - static_cast<long double>(min_value);
+                const long double scaled = (static_cast<long double>(expr_value) -
+                                            static_cast<long double>(min_value)) *
+                                           static_cast<long double>(num_buckets) / width;
+                if (!std::isfinite(scaled)) {
                     continue;
                 }
-                nested_data[i] = (int64_t)(1 + (expr_data[i] - min_value) / average_value);
+                nested_data[i] = static_cast<int64_t>(
+                        1 + std::min(scaled, static_cast<long double>(num_buckets - 1)));
             }
         }
     }
 
     bool _execute_by_type(const IColumn& expr_column, const IColumn& min_value_column,
                           const IColumn& max_value_column, const int64_t num_buckets,
-                          ColumnInt64::MutablePtr& nested_column_column,
-                          DataTypePtr& expr_type) const {
+                          ColumnInt64::MutablePtr& nested_column_column, DataTypePtr& expr_type,
+                          const uint8_t* null_map_data) const {
         switch (expr_type->get_primitive_type()) {
         case PrimitiveType::TYPE_TINYINT:
             _execute<ColumnInt8>(expr_column, min_value_column, max_value_column, num_buckets,
-                                 nested_column_column);
+                                 nested_column_column, null_map_data);
             break;
         case PrimitiveType::TYPE_SMALLINT:
             _execute<ColumnInt16>(expr_column, min_value_column, max_value_column, num_buckets,
-                                  nested_column_column);
+                                  nested_column_column, null_map_data);
             break;
         case PrimitiveType::TYPE_INT:
             _execute<ColumnInt32>(expr_column, min_value_column, max_value_column, num_buckets,
-                                  nested_column_column);
+                                  nested_column_column, null_map_data);
             break;
         case PrimitiveType::TYPE_BIGINT:
             _execute<ColumnInt64>(expr_column, min_value_column, max_value_column, num_buckets,
-                                  nested_column_column);
+                                  nested_column_column, null_map_data);
             break;
         case PrimitiveType::TYPE_FLOAT:
             _execute<ColumnFloat32>(expr_column, min_value_column, max_value_column, num_buckets,
-                                    nested_column_column);
+                                    nested_column_column, null_map_data);
             break;
         case PrimitiveType::TYPE_DOUBLE:
             _execute<ColumnFloat64>(expr_column, min_value_column, max_value_column, num_buckets,
-                                    nested_column_column);
+                                    nested_column_column, null_map_data);
             break;
         default:
             return false;

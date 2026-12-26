@@ -18,8 +18,9 @@
 suite("regression_test_variant_var_index", "p0, nonConcurrent"){
     def variantV2Function = "parse_to_variant"
     def table_name = "var_index"
-    sql """ set default_variant_enable_typed_paths_to_sparse = false """
-    sql """ set default_variant_enable_doc_mode = false """
+    sql """ set debug_variant_enable_typed_paths_to_sparse = false """
+    sql """ set debug_variant_doc_materialization_min_rows = 0 """
+    sql """ set debug_variant_enable_doc_mode = false """
     sql "DROP TABLE IF EXISTS var_index"
     sql """
         CREATE TABLE IF NOT EXISTS var_index (
@@ -58,7 +59,7 @@ suite("regression_test_variant_var_index", "p0, nonConcurrent"){
     sql """
     CREATE TABLE IF NOT EXISTS ${table_name} (
         k bigint,
-        v variant<properties("variant_max_subcolumns_count" = "0")>,
+        v variant<properties("variant_max_subcolumns_count" = "2048")>,
         INDEX idx_var(v) USING INVERTED  PROPERTIES("parser" = "english") COMMENT '',
         INDEX idx_var2(v) USING INVERTED
     )
@@ -101,7 +102,7 @@ suite("regression_test_variant_var_index", "p0, nonConcurrent"){
         String backend_id = tablets[0].BackendId
         String ip = backendId_to_backendIP.get(backend_id)
         String port = backendId_to_backendHttpPort.get(backend_id)
-        def (code, out, err) = http_client("GET", String.format("http://%s:%s/api/show_nested_index_file?tablet_id=%s", ip, port, tablet_id))
+        def (code, out, err) = be_show_nested_index_file(ip, port, tablet_id)
         logger.info("Run show_nested_index_file_on_tablet: code=" + code + ", out=" + out + ", err=" + err)
         if (parseJson(out.trim()).status == "E-6003") {
             return 0

@@ -26,22 +26,23 @@
 #include <glog/logging.h>
 #include <google/protobuf/message.h>
 #include <google/protobuf/service.h>
-#include <google/protobuf/util/json_util.h>
 #include <rapidjson/document.h>
-#include <rapidjson/error/en.h>
 #include <rapidjson/prettywriter.h>
 #include <rapidjson/stringbuffer.h>
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
 
 #include "common/http_helper.h"
+#include "common/http_token_manager.h"
 #include "common/logging.h"
 #include "meta-service/meta_service_helper.h"
 #include "meta-store/txn_kv.h"
@@ -52,24 +53,6 @@ namespace doris::cloud {
 
 extern void get_kv_range_boundaries_count(std::vector<std::string>& partition_boundaries,
                                           std::unordered_map<std::string, size_t>& partition_count);
-
-template <typename Message>
-static google::protobuf::util::Status parse_json_message(const std::string& unresolved_path,
-                                                         const std::string& body, Message* req) {
-    static_assert(std::is_base_of_v<google::protobuf::Message, Message>);
-    auto st = google::protobuf::util::JsonStringToMessage(body, req);
-    if (!st.ok()) {
-        std::string msg = "failed to strictly parse http request for '" + unresolved_path +
-                          "' error: " + st.ToString();
-        LOG_WARNING(msg).tag("body", encryt_sk(hide_access_key(body)));
-
-        // ignore unknown fields
-        google::protobuf::util::JsonParseOptions json_parse_options;
-        json_parse_options.ignore_unknown_fields = true;
-        return google::protobuf::util::JsonStringToMessage(body, req, json_parse_options);
-    }
-    return {};
-}
 
 std::tuple<int, std::string_view> convert_ms_code_to_http_code(MetaServiceCode ret) {
     switch (ret) {
@@ -151,14 +134,19 @@ static std::string format_http_request(brpc::Controller* cntl) {
     ss << "\nmethod=" << brpc::HttpMethod2Str(request.method());
     ss << "\nquery strings:";
     for (auto it = uri.QueryBegin(); it != uri.QueryEnd(); ++it) {
-        ss << "\n" << it->first << "=" << it->second;
+        // The token is the admin credential of every instance, never log it
+        ss << "\n" << it->first << "=" << (it->first == "token" ? "***" : it->second);
     }
     ss << "\nheaders:";
     for (auto it = request.HeaderBegin(); it != request.HeaderEnd(); ++it) {
         ss << "\n" << it->first << ":" << it->second;
     }
-    std::string body = cntl->request_attachment().to_string();
-    ss << "\nbody=" << (body.empty() ? "(empty)" : body);
+    if (split_http_api_path(unresolved_path).route == "rotate_cloud_unique_id") {
+        ss << "\nbody=(redacted)";
+    } else {
+        std::string body = cntl->request_attachment().to_string();
+        ss << "\nbody=" << (body.empty() ? "(empty)" : body);
+    }
     return ss.str();
 }
 
@@ -168,26 +156,26 @@ void MetaServiceImpl::http(::google::protobuf::RpcController* controller,
     auto* cntl = static_cast<brpc::Controller*>(controller);
     brpc::ClosureGuard closure_guard(done);
 
-    LOG(INFO) << "rpc from " << cntl->remote_side()
-              << " request: " << cntl->http_request().uri().path();
-    std::string http_request = format_http_request(cntl);
-    std::string http_request_for_log = encryt_sk(http_request);
-    http_request_for_log = hide_ak(http_request_for_log);
-    const auto& unresolved_path = cntl->http_request().unresolved_path();
+    const auto& request = cntl->http_request();
+    const auto& path = request.uri().path();
+    LOG(INFO) << "rpc from " << cntl->remote_side() << " request: " << path;
+
+    const auto& unresolved_path = request.unresolved_path();
     auto api_path = split_http_api_path(unresolved_path);
     const auto& handlers = get_http_handlers();
     auto it = handlers.find(api_path.route);
 
     // Auth
     auto token = http_query(cntl->http_request().uri(), "token");
-    if (token != config::http_token) {
-        std::string body = fmt::format("incorrect token, token={}",
-                                       (token.empty() ? std::string_view("(not given)") : token));
+    if (!HttpTokenManager::instance().verify(token)) {
+        std::string body = token.empty() ? "incorrect token, token=(not given)" : "incorrect token";
         cntl->http_response().set_status_code(403);
         cntl->response_attachment().append(body);
         cntl->response_attachment().append("\n");
-        LOG(WARNING) << "failed to handle http from " << cntl->remote_side()
-                     << " request: " << http_request_for_log << " msg: " << body;
+        LOG(WARNING) << "failed to handle http from " << cntl->remote_side() << " request: " << path
+                     << " ret=403 msg: " << body;
+        VLOG_DEBUG << "http request details from " << cntl->remote_side()
+                   << hide_ak(encryt_sk(format_http_request(cntl)));
         return;
     }
 
@@ -209,8 +197,9 @@ void MetaServiceImpl::http(::google::protobuf::RpcController* controller,
 
     int ret = cntl->http_response().status_code();
     LOG(INFO) << (ret == 200 ? "succ to " : "failed to ") << __PRETTY_FUNCTION__ << " "
-              << cntl->remote_side() << " request=\n"
-              << http_request_for_log << "\n ret=" << ret << " msg=" << msg;
+              << cntl->remote_side() << " request: " << path << " ret=" << ret << " msg=" << msg;
+    VLOG_DEBUG << "http request details from " << cntl->remote_side()
+               << hide_ak(encryt_sk(format_http_request(cntl)));
 }
 
 } // namespace doris::cloud

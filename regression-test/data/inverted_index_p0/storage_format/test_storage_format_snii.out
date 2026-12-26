@@ -99,6 +99,18 @@
 3
 5
 
+-- !bkd_ne --
+1
+2
+4
+5
+7
+
+-- !bkd_not_in --
+2
+4
+7
+
 -- !bkd_is_null --
 6
 
@@ -152,6 +164,18 @@
 -- !bkd_noindex_decimal --
 4
 5
+7
+
+-- !bkd_noindex_ne --
+1
+2
+4
+5
+7
+
+-- !bkd_noindex_not_in --
+2
+4
 7
 
 -- !array_contains_20 --

@@ -20,7 +20,6 @@ package org.apache.doris.cloud.catalog;
 import org.apache.doris.analysis.ResourceTypeEnum;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.OlapTable;
@@ -33,7 +32,6 @@ import org.apache.doris.cloud.CacheHotspotManager;
 import org.apache.doris.cloud.CloudWarmUpJob;
 import org.apache.doris.cloud.CloudWarmUpJob.JobState;
 import org.apache.doris.cloud.datasource.CloudInternalCatalog;
-import org.apache.doris.cloud.load.CleanCopyJobScheduler;
 import org.apache.doris.cloud.persist.UpdateCloudReplicaInfo;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.proto.Cloud.NodeInfoPB;
@@ -49,9 +47,8 @@ import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.commands.CancelWarmUpJobCommand;
-import org.apache.doris.nereids.trees.plans.commands.CreateStageCommand;
-import org.apache.doris.nereids.trees.plans.commands.DropStageCommand;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.rpc.RpcException;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService.HostInfo;
 import org.apache.doris.task.AgentBatchTask;
@@ -87,7 +84,6 @@ public class CloudEnv extends Env {
 
     private boolean enableStorageVault;
 
-    private CleanCopyJobScheduler cleanCopyJobScheduler;
     private CloudSnapshotHandler cloudSnapshotHandler;
 
     private String cloudInstanceId;
@@ -123,9 +119,6 @@ public class CloudEnv extends Env {
 
     public CloudEnv(boolean isCheckpointCatalog) {
         super(isCheckpointCatalog);
-        this.cleanCopyJobScheduler = new CleanCopyJobScheduler();
-        this.loadManager = ((CloudEnvFactory) EnvFactory.getInstance())
-                .createLoadManager(loadJobScheduler, cleanCopyJobScheduler);
         this.cloudClusterCheck = new CloudClusterChecker((CloudSystemInfoService) systemInfo);
         this.cloudInstanceStatusChecker = new CloudInstanceStatusChecker((CloudSystemInfoService) systemInfo);
         this.cloudTabletRebalancer = new CloudTabletRebalancer((CloudSystemInfoService) systemInfo);
@@ -197,7 +190,6 @@ public class CloudEnv extends Env {
     protected void startMasterOnlyDaemonThreads() {
         LOG.info("start cloud Master only daemon threads");
         super.startMasterOnlyDaemonThreads();
-        cleanCopyJobScheduler.start();
         cloudClusterCheck.start();
         cloudTabletRebalancer.start();
         if (Config.enable_fetch_cluster_cache_hotspot) {
@@ -268,22 +260,31 @@ public class CloudEnv extends Env {
         return local.orElse(null);
     }
 
-    private void tryAddMyselfToMS() {
+    private boolean bootstrapInstance() throws IOException {
+        Cloud.MetaServiceResponseStatus status;
         try {
-            try {
-                getCloudSystemInfoService().tryCreateInstance(getCloudInstanceId(),
-                        getCloudInstanceId(), false);
-            } catch (Exception e) {
-                return;
-            }
-            addFrontend(FrontendNodeType.MASTER, selfNode.getHost(), selfNode.getPort());
-        } catch (DdlException e) {
-            LOG.warn("get ddl exception ", e);
+            status = getCloudSystemInfoService().bootstrapInstance(getCloudInstanceId(),
+                    selfNode.getHost(), selfNode.getPort());
+        } catch (RpcException e) {
+            LOG.warn("Failed to contact Meta Service for instance bootstrap", e);
+            return false;
+        }
+        switch (status.getCode()) {
+            case OK:
+            case ALREADY_EXISTED:
+                // The startup loop verifies that this FE is registered, including after a lost response.
+                return true;
+            case INVALID_ARGUMENT:
+                throw new IOException("Instance bootstrap rejected: " + status.getMsg());
+            default:
+                LOG.warn("Instance bootstrap returned {}, will retry", status.getCode());
+                return false;
         }
     }
 
     protected void getClusterIdAndRole() throws IOException {
         NodeInfoPB.NodeType type = NodeInfoPB.NodeType.UNKNOWN;
+        boolean bootstrapSubmitted = false;
         // cloud mode
         while (true) {
             Cloud.NodeInfoPB nodeInfoPB = null;
@@ -296,8 +297,8 @@ public class CloudEnv extends Env {
             if (nodeInfoPB == null) {
                 LOG.warn("failed to get local fe's type, sleep {} s, try again.",
                         Config.resource_not_ready_sleep_seconds);
-                if (isStartFromEmpty()) {
-                    tryAddMyselfToMS();
+                if (isStartFromEmpty() && !bootstrapSubmitted && Config.cluster_id != -1) {
+                    bootstrapSubmitted = bootstrapInstance();
                 }
                 try {
                     Thread.sleep(Config.resource_not_ready_sleep_seconds * 1000);
@@ -394,23 +395,6 @@ public class CloudEnv extends Env {
 
     public boolean getEnableStorageVault() {
         return this.enableStorageVault;
-    }
-
-    public void createStage(CreateStageCommand command) throws DdlException {
-        if (Config.isNotCloudMode()) {
-            throw new DdlException("stage is only supported in cloud mode");
-        }
-        if (!command.isDryRun()) {
-            ((CloudInternalCatalog) getInternalCatalog()).createStage(command.toStageProto(), command.isIfNotExists());
-        }
-    }
-
-    public void dropStage(DropStageCommand command) throws DdlException {
-        if (Config.isNotCloudMode()) {
-            throw new DdlException("stage is only supported in cloud mode");
-        }
-        ((CloudInternalCatalog) getInternalCatalog()).dropStage(Cloud.StagePB.StageType.EXTERNAL,
-                null, null, command.getStageName(), null, command.isIfExists());
     }
 
     public long loadCloudWarmUpJob(DataInputStream dis, long checksum) throws Exception {

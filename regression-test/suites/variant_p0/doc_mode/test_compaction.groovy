@@ -22,7 +22,7 @@ suite("compaction_variant_doc_value", "p0") {
     def enableVariantV2 = true
     def variantV2Function = "parse_to_variant"
     // ColumnVariantV2 intentionally does not support nested arrays yet.
-    sql """ set default_variant_enable_doc_mode = true; """
+    sql """ set debug_variant_enable_doc_mode = true; """
     try {
         String backend_id;
         def backendId_to_backendIP = [:]
@@ -104,7 +104,7 @@ suite("compaction_variant_doc_value", "p0") {
             int rowCount = 0
             for (def tablet in tablets) {
                 String tablet_id = tablet.TabletId
-                (code, out, err) = curl("GET", tablet.CompactionStatus)
+                (code, out, err) = opsGet(tablet.CompactionStatus)
                 logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
                 assertEquals(code, 0)
                 def tabletJson = parseJson(out.trim())

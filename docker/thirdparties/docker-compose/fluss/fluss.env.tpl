@@ -36,18 +36,18 @@ DOCKER_FLUSS_MINIO_EXTERNAL_PORT=19125
 # pins fluss.version to, so the cluster the suites run against is the release
 # the connector and the BE scanner were compiled against; moving it means
 # editing both tags (and fe/pom.xml with them).
-FLUSS_SERVER_IMAGE=apache/fluss:1.0.0
-FLUSS_FLINK_IMAGE=apache/fluss-quickstart-flink:1.20-1.0.0
+FLUSS_SERVER_IMAGE=apache/fluss:1.0.0@sha256:ff461b45438033da4fd1c2556d3f978f3603bb3632fe075c2bd57388339a58cb
+FLUSS_FLINK_IMAGE=apache/fluss-quickstart-flink:1.20-1.0.0@sha256:70e67eeea65929cfb939aed89146212cfbda6dd4709aae9764fea1209072fcf9
 
 # Address the fluss servers advertise to clients. Doris FE/BE run on the host,
 # so the servers must hand out the host address plus the published ports, not
 # their in-container hostnames.
-FLUSS_HOST_IP=${IP_HOST}
+FLUSS_HOST_IP="${FLUSS_HOST_IP:-${IP_HOST}}"
 
-# remote.data.dir holds remote log segments and kv snapshots. Doris BE reads
-# those files directly (primary-key table reads), so the directory is bind
-# mounted at the SAME absolute path inside the containers and on the host.
-FLUSS_REMOTE_DATA_DIR=${FLUSS_COMPOSE_DIR}/data/remote
+# The launcher always resets the checkout-specific host directory. Only
+# the logical path is recorded in Fluss metadata and seen by Doris BE.
+FLUSS_REMOTE_HOST_DIR="${FLUSS_COMPOSE_DIR}/data/remote"
+FLUSS_REMOTE_DATA_DIR="${FLUSS_REMOTE_DATA_DIR}"
 
 # The paimon warehouse the tiering service writes the lake tables into. It lives
 # in the object store this compose brings up rather than in a directory, and that
@@ -87,7 +87,7 @@ FLUSS_PAIMON_WAREHOUSE_DIR=${FLUSS_COMPOSE_DIR}/data/paimon
 # runs on the host and uses the published port through the explicit
 # fluss.lake.paimon.s3.endpoint catalog property in the regression suites; that
 # catalog value overrides the endpoint copied into the lake table properties.
-FLUSS_LAKE_S3_ENDPOINT=http://${CONTAINER_UID}fluss-minio:9000
+FLUSS_LAKE_S3_ENDPOINT=http://fluss-lake-minio:9000
 FLUSS_LAKE_S3_ACCESS_KEY=minioadmin
 FLUSS_LAKE_S3_SECRET_KEY=minioadmin
 
@@ -103,12 +103,6 @@ FLUSS_LAKE_S3_SECRET_KEY=minioadmin
 # quickstart uses. Matched to the paimon.version fluss 1.0.0 was compiled
 # against, which is what its images ship as paimon-bundle and paimon-flink; read
 # it off the fluss parent pom (org/apache/fluss/fluss/<version>/ on central) when
-# the image tags move. NOT matched to Doris's own paimon.version (1.3.1 as of
-# this pin): Doris reads the lake half of a table with its own paimon, so the
-# tables tiered here double as the check that a paimon 1.x reader still reads
-# what a 2.x writer produced. The version is spelled out again in the jar name
-# below, because this file is rendered with envsubst, which resolves names from
-# the environment and not from the lines above it; fetch-paimon-s3.sh derives
-# the same name from FLUSS_PAIMON_VERSION.
+# the image tags move. Doris reads these tables with its own Paimon version.
 FLUSS_PAIMON_VERSION=2.0.0
-FLUSS_PAIMON_S3_JAR=${FLUSS_COMPOSE_DIR}/cache/paimon-s3-2.0.0.jar
+FLUSS_PAIMON_S3_JAR="${FLUSS_ARTIFACT_CACHE}/paimon-s3-2.0.0.jar"

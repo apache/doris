@@ -16,15 +16,13 @@
 // under the License.
 
 suite("test_query_tvf_cross_catalog", "p0,external") {
-    String jdbcUrl = context.config.jdbcUrl + "&jdbcCompliantTruncation=false&sessionVariables=return_object_data_as_binary=true"
+    String jdbcUrl = context.config.catalogJdbcUrl + "&jdbcCompliantTruncation=false&sessionVariables=return_object_data_as_binary=true"
     String jdbcUser = context.config.jdbcUser
     String jdbcPassword = context.config.jdbcPassword
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
         String mysql_port = context.config.otherConfigs.get("mysql_57_port");
 
         sql """drop catalog if exists test_query_tvf_cross_catalog_mysql """

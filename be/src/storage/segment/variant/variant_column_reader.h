@@ -20,6 +20,7 @@
 #include <gen_cpp/segment_v2.pb.h>
 #include <sys/types.h>
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
@@ -40,7 +41,6 @@
 #include "storage/segment/variant/variant_statistics.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/json/path_in_data.h"
-#include "util/once.h"
 
 namespace roaring {
 class Roaring;
@@ -182,6 +182,10 @@ using PathToBinaryColumnCacheUPtr = std::unique_ptr<PathToBinaryColumnCache>;
 
 class VariantColumnReader : public ColumnReader {
 public:
+    Status healthy_status() const override;
+
+    uint32_t path_encoding() const { return _path_encoding; }
+
     VariantColumnReader() = default;
 
     Status init(const ColumnReaderOptions& opts, ColumnMetaAccessor* accessor,
@@ -273,8 +277,9 @@ public:
     // 1) Extracted subcolumns in `_subcolumns_meta_info`
     // 2) Sparse column statistics in `_statistics->sparse_column_non_null_size`
     // 3) Externalized metas via `_ext_meta_reader`
-    bool has_prefix_path(const PathInData& relative_path, OlapReaderStatistics* stats = nullptr,
-                         const io::IOContext* io_ctx = nullptr) const;
+    Status has_prefix_path(const PathInData& relative_path, bool* has_prefix,
+                           OlapReaderStatistics* stats = nullptr,
+                           const io::IOContext* io_ctx = nullptr) const;
 
     // NestedGroup support
     // Get NestedGroup reader for a given array path
@@ -299,11 +304,16 @@ public:
     const NestedGroupReaders& get_nested_group_readers() const { return _nested_group_readers; }
 
 private:
+    // Legacy external keys flatten literal dots, so a tree miss alone is inconclusive.
+    bool _has_complete_path_tree() const {
+        return _path_encoding == 1 && _external_meta_loaded.load(std::memory_order_acquire);
+    }
+
     // Internal unlocked helpers. Caller must hold `_subcolumns_meta_mutex` when using them.
     bool _is_exceeded_sparse_column_limit_unlocked() const;
-    bool _has_prefix_path_unlocked(const PathInData& relative_path,
-                                   OlapReaderStatistics* stats = nullptr,
-                                   const io::IOContext* io_ctx = nullptr) const;
+    Status _has_prefix_path_unlocked(const PathInData& relative_path, bool* has_prefix,
+                                     OlapReaderStatistics* stats = nullptr,
+                                     const io::IOContext* io_ctx = nullptr) const;
 
     // Describe how a variant sub-path should be read. This is a logical plan only and
     // does not create any concrete ColumnIterator.
@@ -362,7 +372,8 @@ private:
                             const StorageReadOptions* opt, ColumnReaderCache* column_reader_cache,
                             PathToBinaryColumnCache* binary_column_cache_ptr);
 
-    static bool _need_read_flat_leaves(const StorageReadOptions* opts);
+    static bool _need_read_flat_leaves(const StorageReadOptions* opts,
+                                       const TabletColumn& target_col);
     bool _can_use_nested_group_read_path() const;
     // Only root-path reads need the extra merge; child-path reads are already served by the
     // specific iterator selected in the plan.
@@ -418,11 +429,13 @@ private:
             PathToBinaryColumnCache* binary_column_cache_ptr, const std::string& path,
             std::shared_ptr<ColumnReader> binary_column_reader);
 
-    // Protect `_subcolumns_meta_info` and `_statistics` when loading external meta.
+    // Protect subcolumn metadata and statistics during external metadata loading.
     mutable std::shared_mutex _subcolumns_meta_mutex;
+    std::atomic<bool> _external_meta_loaded {false};
     std::unique_ptr<SubcolumnColumnMetaInfo> _subcolumns_meta_info;
     // Sparse column readers (single or bucketized)
     std::shared_ptr<BinaryColumnReader> _binary_column_reader;
+    uint32_t _path_encoding = 0;
     std::shared_ptr<ColumnReader> _root_column_reader;
     std::unique_ptr<VariantStatistics> _statistics;
     std::shared_ptr<TabletSchema> _tablet_schema;
@@ -436,8 +449,6 @@ private:
     io::FileReaderSPtr _segment_file_reader;
     uint64_t _num_rows {0};
     uint32_t _root_unique_id {0};
-
-    // call-once guard moved into VariantExternalMetaReader
 
     // NestedGroup readers for array<object> paths
     NestedGroupReaders _nested_group_readers;

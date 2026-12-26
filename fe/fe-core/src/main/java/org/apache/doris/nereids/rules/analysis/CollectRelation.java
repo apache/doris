@@ -21,15 +21,19 @@ import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.NameSpaceContext;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.common.Pair;
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
+import org.apache.doris.datasource.plugin.ExternalViewDialect;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.mtmv.BaseTableInfo;
-import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.nereids.CTEContext;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
@@ -42,6 +46,7 @@ import org.apache.doris.nereids.analyzer.UnboundTVFTableSink;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.parser.SqlDialectHelper;
 import org.apache.doris.nereids.pattern.MatchingContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.Rule;
@@ -62,8 +67,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.util.ExpressionUtils;
-import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.AutoCloseSessionVariable;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -75,6 +80,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
@@ -179,21 +185,13 @@ public class CollectRelation implements AnalysisRuleFactory {
 
     private Plan collectFromUnboundRelation(MatchingContext<UnboundRelation> ctx) {
         List<String> nameParts = ctx.root.getNameParts();
-        switch (nameParts.size()) {
-            case 1:
-                // table
-                // Use current database name from catalog.
-            case 2:
-                // db.table
-                // Use database name from table name parts.
-            case 3:
-                // catalog.db.table
-                // Use catalog and database name from name parts.
-                collectFromUnboundRelation(ctx.cascadesContext, nameParts, TableFrom.QUERY, Optional.of(ctx.root));
-                return null;
-            default:
-                throw new IllegalStateException("Table name [" + ctx.root.getTableName() + "] is invalid.");
+        // table, db.table or catalog.db.table; only a view read through SUPPORTS_VIEW_METADATA may name a table
+        // in a multi-level namespace.
+        if (nameParts.size() > 3 && !ctx.cascadesContext.getStatementContext().inExternalViewScope()) {
+            throw new IllegalStateException("Table name [" + ctx.root.getTableName() + "] is invalid.");
         }
+        collectFromUnboundRelation(ctx.cascadesContext, nameParts, TableFrom.QUERY, Optional.of(ctx.root));
+        return null;
     }
 
     private void collectFromUnboundRelation(CascadesContext cascadesContext,
@@ -216,7 +214,7 @@ public class CollectRelation implements AnalysisRuleFactory {
             }
         }
 
-        List<String> tableQualifier = RelationUtil.getQualifierName(cascadesContext.getConnectContext(), nameParts);
+        List<String> tableQualifier = cascadesContext.getStatementContext().qualifyViewRelation(nameParts);
         TableIf table;
         if (cascadesContext.getRewritePlan() instanceof UnboundDictionarySink) {
             table = ((UnboundDictionarySink) cascadesContext.getRewritePlan()).getDictionary();
@@ -259,6 +257,20 @@ public class CollectRelation implements AnalysisRuleFactory {
         if (table instanceof View) {
             parseAndCollectFromView(tableQualifier, (View) table, cascadesContext);
         }
+        // Mirrors the view branch of BindRelation, which rejects time travel on a view. An external view's body is
+        // collected when its catalog reads views through SUPPORTS_VIEW_METADATA, or when it is met inside the body of
+        // an external view being collected, whose tables all have to be locked. Elsewhere it is not collected and
+        // isView() is not asked here, as before. Binding follows the isView() answer recorded here.
+        if (tableFrom == TableFrom.QUERY && unboundRelation.isPresent()
+                && !unboundRelation.get().getTableSnapshot().isPresent()
+                && table instanceof PluginDrivenExternalTable && table.getType() == TableType.PLUGIN_EXTERNAL_TABLE) {
+            PluginDrivenExternalTable external = (PluginDrivenExternalTable) table;
+            StatementContext statement = cascadesContext.getStatementContext();
+            if ((external.usesViewMetadata() || statement.inExternalViewExpansion())
+                    && statement.recordConnectorView(external)) {
+                parseAndCollectFromConnectorView(external, cascadesContext);
+            }
+        }
         // we need to collect stream table's base table as well
         if (table instanceof BaseTableStream) {
             collectFromTableStream((BaseTableStream) table, cascadesContext, tableFrom, unboundRelation);
@@ -294,26 +306,29 @@ public class CollectRelation implements AnalysisRuleFactory {
             for (MTMV mtmv : mtmvSet) {
                 cascadesContext.getStatementContext().getCandidateMTMVs().add(mtmv);
                 cascadesContext.getStatementContext().getMtmvRelatedTables().put(mtmv.getFullQualifiers(), mtmv);
+                List<List<String>> baseTableQualifiers;
                 mtmv.readMvLock();
                 try {
-                    for (BaseTableInfo baseTableInfo : mtmv.getRelation().getBaseTables()) {
-                        if (!baseTableInfo.isValid()) {
-                            continue;
-                        }
-                        if (isDebugEnabled) {
-                            LOG.debug("mtmv {} related base table include {}", new BaseTableInfo(mtmv), baseTableInfo);
-                        }
-                        try {
-                            // Collect all base tables and lock them before querying
-                            cascadesContext.getStatementContext().getAndCacheTable(baseTableInfo.toList(),
-                                    TableFrom.MTMV, Optional.empty());
-                        } catch (AnalysisException exception) {
-                            LOG.warn("mtmv related base table get err, related table is {}",
-                                    baseTableInfo.toList(), exception);
-                        }
-                    }
+                    // Copy names under the MV lock, but resolve external metadata after releasing it:
+                    // catalog retirement holds the catalog monitor while invalidating MV rewrite caches.
+                    baseTableQualifiers = mtmv.getRelation().getBaseTables().stream()
+                            .filter(BaseTableInfo::isValid)
+                            .map(BaseTableInfo::toList)
+                            .collect(Collectors.toList());
                 } finally {
                     mtmv.readMvUnlock();
+                }
+                for (List<String> baseTableQualifier : baseTableQualifiers) {
+                    if (isDebugEnabled) {
+                        LOG.debug("mtmv {} related base table include {}", new BaseTableInfo(mtmv), baseTableQualifier);
+                    }
+                    try {
+                        // Collect all base tables and lock them before querying
+                        cascadesContext.getStatementContext().getAndCacheTable(baseTableQualifier,
+                                TableFrom.MTMV, Optional.empty());
+                    } catch (AnalysisException exception) {
+                        LOG.warn("mtmv related base table get err, related table is {}", baseTableQualifier, exception);
+                    }
                 }
             }
         }
@@ -330,6 +345,103 @@ public class CollectRelation implements AnalysisRuleFactory {
         if (parsedViewPlan instanceof UnboundResultSink) {
             parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();
         }
+        // A Doris view's names resolve in the session's namespace, also inside a view read through view metadata,
+        // as BindRelation.parseAndAnalyzeDorisView binds them. Binding analyzes the body, and the stored view
+        // definitions nested in it, under the view's saved session variables, so those are read under them here too.
+        StatementContext statement = parentContext.getStatementContext();
+        Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(null);
+        Map<String, String> previousVariables = statement.exchangeCollectedViewSessionVariables(
+                viewInfo.second == null || viewInfo.second.isEmpty()
+                        ? statement.getCollectedViewSessionVariables() : viewInfo.second);
+        try {
+            collectFromViewBody(parsedViewPlan, parentContext);
+        } finally {
+            statement.exchangeCollectedViewSessionVariables(previousVariables);
+            statement.exchangeExternalViewQualifier(previous);
+        }
+    }
+
+    /**
+     * Collects the tables an external view's body reads, the way binding analyzes that body, so that they are in the
+     * statement before the read locks are taken: an internal table reached through iceberg.view.catalog-mapping is
+     * locked like any other, and the view's metadata is read outside the locks. A body read through view metadata
+     * comes from the per-statement snapshot BindRelation.analyzeConnectorView expands, with the same name
+     * resolution; a stored definition (a Hive view, or a view of a catalog without SUPPORTS_VIEW_METADATA) is
+     * converted by the session dialect and uses its saved database for bare names when present, as
+     * BindRelation.parseAndAnalyzeExternalView does. A view that binding rejects (no Doris SQL, definer rights, a
+     * body that is not a query) is skipped, and binding reports it. So is a view already on the expansion path:
+     * binding enters the same identities, a stored definition met inside an expansion included
+     * (BindRelation.analyzeStoredDefinitionView), and reports the cycle.
+     */
+    protected void parseAndCollectFromConnectorView(PluginDrivenExternalTable table, CascadesContext parentContext) {
+        ConnectorViewMetadata view = table.getViewMetadata();
+        ExternalViewDialect.Selection selection = ExternalViewDialect.select(view, Set.of());
+        if (selection.diagnostic() != null || view.requiresDefinerRights()) {
+            return;
+        }
+        StatementContext statement = parentContext.getStatementContext();
+        String identity = BindRelation.connectorViewIdentity(table, view);
+        if (!statement.enterExternalView(identity)) {
+            return;
+        }
+        try {
+            if (view.legacyDefinition() != null) {
+                collectFromStoredDefinition(table, view.legacyDefinition(), parentContext);
+                return;
+            }
+            String currentCatalog = table.getCatalog().getName();
+            String viewName = BindRelation.qualifiedConnectorViewName(table);
+            Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(
+                    names -> BindRelation.qualifyConnectorView(view, viewName, currentCatalog, names));
+            try {
+                LogicalPlan parsedViewPlan = BindRelation.parseConnectorViewSql(selection.sql());
+                if (!BindRelation.isQuery(parsedViewPlan)) {
+                    return;
+                }
+                if (parsedViewPlan instanceof UnboundResultSink) {
+                    parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();
+                }
+                collectFromViewBody(parsedViewPlan, parentContext);
+            } finally {
+                statement.exchangeExternalViewQualifier(previous);
+            }
+        } finally {
+            statement.leaveExternalView(identity);
+        }
+    }
+
+    /**
+     * Collects a view's stored definition the way BindRelation.parseAndAnalyzeExternalView analyzes it. Inside a
+     * Doris view binding converts and parses it under that view's saved session variables, whose SQL mode and
+     * dialect decide what the text means, so it is read under them here too.
+     */
+    private void collectFromStoredDefinition(PluginDrivenExternalTable table, ConnectorViewDefinition definition,
+            CascadesContext parentContext) {
+        ConnectContext ctx = parentContext.getConnectContext();
+        LogicalPlan parsedViewPlan;
+        try (AutoCloseSessionVariable autoClose = new AutoCloseSessionVariable(ctx,
+                parentContext.getStatementContext().getCollectedViewSessionVariables())) {
+            parsedViewPlan = new NereidsParser().parseSingle(
+                    SqlDialectHelper.convertSqlByDialect(definition.getSql(), ctx.getSessionVariable()));
+        }
+        if (parsedViewPlan instanceof UnboundResultSink) {
+            parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();
+        }
+        StatementContext statement = parentContext.getStatementContext();
+        NameSpaceContext previousNamespace = ctx.getNameSpaceContext();
+        Function<List<String>, List<String>> previousQualifier = statement.exchangeStoredViewQualifier(
+                table, definition);
+        try {
+            ctx.changeDefaultCatalog(table.getCatalog().getName());
+            ctx.setDatabase(table.getDatabase().getFullName());
+            collectFromViewBody(parsedViewPlan, parentContext);
+        } finally {
+            ctx.restoreNameSpaceContext(previousNamespace);
+            statement.exchangeExternalViewQualifier(previousQualifier);
+        }
+    }
+
+    private void collectFromViewBody(LogicalPlan parsedViewPlan, CascadesContext parentContext) {
         CascadesContext viewContext = CascadesContext.initContext(
                 parentContext.getStatementContext(), parsedViewPlan, PhysicalProperties.ANY);
         Set<RelationId> outerFilteredRelations = parentContext.getStatementContext().getExternalTablePreloadInfos()
@@ -361,8 +473,8 @@ public class CollectRelation implements AnalysisRuleFactory {
             // IVM creates stream scans during analysis, after the collector has visited ordinary base scans.
             // Full refresh can also reconstruct a non-PCT table at its stream snapshot using changelog.
             boolean ivmReadsChangelog = statementContext.getIvmRewriteContext()
-                    .map(context -> context.getMode() == IvmRewriteContext.Mode.INCREMENTAL
-                            || context.getMode() == IvmRewriteContext.Mode.FULL
+                    .map(context -> context.isIncrementalRefresh()
+                            || context.isPartitionBasedRefresh()
                             && context.getFullRefreshNonPctReadMode().orElse(null) == StreamReadMode.SNAPSHOT)
                     .orElse(false);
             if (((OlapTable) table).hasChangelogTtl()
@@ -421,7 +533,7 @@ public class CollectRelation implements AnalysisRuleFactory {
             }
             if (context.getConnectContext().getCurrentUserIdentity().isSystemUser()) {
                 TableIf table = context.getStatementContext().getTables().get(
-                        RelationUtil.getQualifierName(context.getConnectContext(), relation.getNameParts()));
+                        context.getStatementContext().qualifyViewRelation(relation.getNameParts()));
                 if (table instanceof PluginDrivenExternalTable) {
                     context.getStatementContext().registerSystemPartitionFilter(
                             relation.getRelationId(), context.getConnectContext().getCurrentUserIdentity());
@@ -429,7 +541,7 @@ public class CollectRelation implements AnalysisRuleFactory {
                 return true;
             }
             TableIf table = context.getStatementContext().getTables().get(
-                    RelationUtil.getQualifierName(context.getConnectContext(), relation.getNameParts()));
+                    context.getStatementContext().qualifyViewRelation(relation.getNameParts()));
             return table != null && context.getStatementContext().proveInitialPartitionValues(relation, table);
         }
         if (plan instanceof LogicalSubQueryAlias || plan instanceof LogicalFilter) {

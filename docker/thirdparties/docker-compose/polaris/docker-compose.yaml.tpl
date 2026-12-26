@@ -77,7 +77,7 @@ services:
       polaris.realm-context.realms: default-realm
       
       # MinIO credentials and endpoints (S3-compatible)
-      AWS_REGION: ${AWSRegion}
+      AWS_REGION: ${awsRegion}
       AWS_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY}
       AWS_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY}
       AWS_ENDPOINT_URL_S3: http://minio:9000
@@ -109,10 +109,15 @@ services:
       POLARIS_BOOTSTRAP_PASSWORD: ${POLARIS_BOOTSTRAP_PASSWORD}
       POLARIS_CATALOG_NAME: ${POLARIS_CATALOG_NAME}
       CATALOG_BASE_LOCATION: ${CATALOG_BASE_LOCATION}
-      AWSRegion: ${AWSRegion}
+      awsRegion: ${awsRegion}
     volumes:
       - ./init-catalog.sh:/init-catalog.sh:ro
     entrypoint: ["/bin/sh","-c","/init-catalog.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/polaris_initialized"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
     networks:
       - ${CONTAINER_UID}polaris
 

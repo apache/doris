@@ -52,6 +52,7 @@
 #include "core/data_type_serde/data_type_time_serde.h"
 #include "core/data_type_serde/data_type_timestamptz_serde.h"
 #include "core/data_type_serde/data_type_varbinary_serde.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 namespace {
@@ -60,10 +61,12 @@ class ScopedArrowInputValidation {
 public:
     explicit ScopedArrowInputValidation(bool enabled)
             : _old_value(config::enable_arrow_input_validation) {
-        config::enable_arrow_input_validation = enabled;
+        test::set_config(config::enable_arrow_input_validation, enabled);
     }
 
-    ~ScopedArrowInputValidation() { config::enable_arrow_input_validation = _old_value; }
+    ~ScopedArrowInputValidation() {
+        test::set_config(config::enable_arrow_input_validation, _old_value);
+    }
 
 private:
     bool _old_value;

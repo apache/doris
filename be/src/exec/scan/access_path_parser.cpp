@@ -98,12 +98,21 @@ void inherit_schema_metadata(format::ColumnDefinition* column,
 
 const format::ColumnDefinition* find_schema_child_by_path(
         const format::ColumnDefinition* schema_column, const std::string& child_path,
-        bool prefer_exact_name_match) {
+        bool prefer_exact_name_match, bool id_path = false) {
     if (schema_column == nullptr) {
         return nullptr;
     }
     int32_t parsed_field_id = -1;
     if (parse_non_negative_int(child_path, &parsed_field_id)) {
+        // A numeric struct name can equal a sibling's field ID. Only an ID-rooted
+        // path disambiguates that collision in favor of the ID.
+        if (!id_path) {
+            const auto named = std::ranges::find(schema_column->children, child_path,
+                                                 &format::ColumnDefinition::name);
+            if (named != schema_column->children.end()) {
+                return &*named;
+            }
+        }
         const auto child_it = std::ranges::find_if(
                 schema_column->children, [&](const format::ColumnDefinition& child) {
                     return child.has_identifier_field_id() &&
@@ -157,11 +166,13 @@ std::string schema_field_name_or(const format::ColumnDefinition* schema_column,
 
 struct AccessPathNode {
     bool project_all = false;
+    bool id_path = false;
     std::map<std::string, AccessPathNode> children;
 };
 
 void merge_access_path_node(AccessPathNode* dst, const AccessPathNode& src) {
     DORIS_CHECK(dst != nullptr);
+    dst->id_path = src.id_path;
     if (dst->project_all) {
         return;
     }
@@ -186,7 +197,9 @@ void insert_access_path(AccessPathNode* root, const std::vector<std::string>& pa
         root->children.clear();
         return;
     }
-    insert_access_path(&root->children[path[path_idx]], path, path_idx + 1);
+    auto& child = root->children[path[path_idx]];
+    child.id_path = root->id_path;
+    insert_access_path(&child, path, path_idx + 1);
 }
 
 void collect_variant_access_paths(const AccessPathNode& node, std::vector<std::string>* path,
@@ -221,7 +234,7 @@ Status build_nested_children_from_access_node(format::ColumnDefinition* column,
 //     struct children item and quantity.
 //   - MAP<STRING, STRUCT<full_name, age>> should create semantic children key/value directly, then
 //     expand the value struct children full_name and age. Do not introduce a physical entries
-//     wrapper here: ColumnMapper and TableReader treat MAP children as [key, value].
+//     wrapper here: ColumnMapper and NativeTableReader treat MAP children as [key, value].
 Status build_all_nested_children_from_schema(format::ColumnDefinition* column,
                                              const DataTypePtr& type, const std::string& path,
                                              const format::ColumnDefinition* schema_column,
@@ -306,8 +319,8 @@ Status build_struct_children_from_access_node(format::ColumnDefinition* column,
 
         // Prefer the table/schema ColumnDefinition because it carries field ids and aliases.
         // Fallback to the struct type name only for formats without external schema metadata.
-        const auto* schema_child =
-                find_schema_child_by_path(schema_column, child_path, prefer_exact_name_match);
+        const auto* schema_child = find_schema_child_by_path(schema_column, child_path,
+                                                             prefer_exact_name_match, node.id_path);
         int32_t field_id = schema_field_id(schema_child);
         std::string field_name = schema_child == nullptr ? child_path : schema_child->name;
         DataTypePtr field_type = schema_child == nullptr ? nullptr : schema_child->type;
@@ -376,7 +389,7 @@ Status build_map_children_from_access_node(format::ColumnDefinition* column,
         // A key-only MAP projection is not independently materializable yet. FileScannerV2 can
         // describe a projection such as `m.KEYS`, but the downstream file block -> table block path
         // still builds a ColumnMap from key column + value column + offsets. If the value child is
-        // omitted here, TableReader/ColumnMapper cannot reconstruct a valid table MAP column even
+        // omitted here, NativeTableReader/ColumnMapper cannot reconstruct a valid table MAP column even
         // though the query only needs keys.
         //
         // Example:
@@ -439,6 +452,10 @@ Status build_nested_children_from_access_node(format::ColumnDefinition* column,
     }
 
     switch (nested_type->get_primitive_type()) {
+    case TYPE_FILE:
+        // FILE has a fixed six-child schema. Keep the whole value in the scan projection;
+        // element_at selects its public field after the reader materializes the FILE column.
+        return Status::OK();
     case TYPE_STRUCT:
         return build_struct_children_from_access_node(
                 column, assert_cast<const DataTypeStruct&>(*nested_type), node, path, schema_column,
@@ -519,13 +536,21 @@ Status AccessPathParser::build_nested_children(format::ColumnDefinition* column,
             continue;
         }
         int32_t top_level_id = -1;
-        if (to_lower(path.front()) != to_lower(column->name) &&
-            (!parse_non_negative_int(path.front(), &top_level_id) ||
-             !column->has_identifier_field_id() ||
-             top_level_id != column->get_identifier_field_id())) {
+        // Iceberg rewrites the root to its ID even when the root's name is that same number.
+        const bool id_path = column->has_identifier_field_id() &&
+                             parse_non_negative_int(path.front(), &top_level_id) &&
+                             top_level_id == column->get_identifier_field_id();
+        if (!id_path && to_lower(path.front()) != to_lower(column->name)) {
             return Status::NotSupported("AccessPathParser access path {} does not match slot {}",
                                         access_path_to_string(path), column->name);
         }
+        if (!root.children.empty() && root.id_path != id_path) {
+            // The same child token can refer to two fields across the two path encodings.
+            root.project_all = true;
+            root.children.clear();
+            break;
+        }
+        root.id_path = id_path;
         insert_access_path(&root, path, 1);
     }
     // Recursively build nested children for the column based on the AccessPathNode tree.

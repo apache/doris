@@ -18,7 +18,6 @@
 package org.apache.doris.cloud.catalog;
 
 import org.apache.doris.analysis.BrokerDesc;
-import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.CloudTabletStatMgr;
 import org.apache.doris.catalog.DynamicPartitionProperty;
@@ -31,11 +30,8 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.cloud.common.util.CloudPropertyAnalyzer;
 import org.apache.doris.cloud.datasource.CloudInternalCatalog;
-import org.apache.doris.cloud.load.CleanCopyJobScheduler;
 import org.apache.doris.cloud.load.CloudBrokerLoadJob;
-import org.apache.doris.cloud.load.CloudLoadManager;
 import org.apache.doris.cloud.load.CloudRoutineLoadManager;
-import org.apache.doris.cloud.qe.CloudCoordinator;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.cloud.transaction.CloudGlobalTransactionMgr;
 import org.apache.doris.common.MetaNotFoundException;
@@ -43,25 +39,12 @@ import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.load.loadv2.BrokerLoadJob;
-import org.apache.doris.load.loadv2.LoadJobScheduler;
-import org.apache.doris.load.loadv2.LoadManager;
 import org.apache.doris.load.routineload.RoutineLoadManager;
-import org.apache.doris.nereids.NereidsPlanner;
-import org.apache.doris.nereids.stats.StatsErrorEstimator;
-import org.apache.doris.planner.PlanFragment;
-import org.apache.doris.planner.Planner;
-import org.apache.doris.planner.ScanNode;
-import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.Coordinator;
-import org.apache.doris.qe.NereidsCoordinator;
 import org.apache.doris.qe.OriginStatement;
-import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.system.SystemInfoService;
-import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
 
 import java.lang.reflect.Type;
-import java.util.List;
 import java.util.Map;
 
 public class CloudEnvFactory extends EnvFactory {
@@ -156,43 +139,8 @@ public class CloudEnvFactory extends EnvFactory {
     }
 
     @Override
-    public Coordinator createCoordinator(ConnectContext context, Planner planner,
-                                         StatsErrorEstimator statsErrorEstimator) {
-        if (planner instanceof NereidsPlanner && hasNereidsDistributedPlans((NereidsPlanner) planner)) {
-            return new NereidsCoordinator(context, (NereidsPlanner) planner, statsErrorEstimator);
-        }
-        return new CloudCoordinator(context, planner, statsErrorEstimator);
-    }
-
-    @Override
-    public Coordinator createCoordinator(ConnectContext context, Planner planner,
-                                         StatsErrorEstimator statsErrorEstimator, long jobId) {
-        if (planner instanceof NereidsPlanner && hasNereidsDistributedPlans((NereidsPlanner) planner)) {
-            return new NereidsCoordinator(context, (NereidsPlanner) planner, statsErrorEstimator, jobId);
-        }
-        return new CloudCoordinator(context, planner, statsErrorEstimator, jobId);
-    }
-
-    @Override
-    public Coordinator createCoordinator(Long jobId, TUniqueId queryId, DescriptorTable descTable,
-                                         List<PlanFragment> fragments, List<ScanNode> scanNodes,
-                                         String timezone, boolean loadZeroTolerance, boolean enableProfile) {
-        if (SessionVariable.canUseNereidsDistributePlanner()) {
-            return super.createCoordinator(
-                    jobId, queryId, descTable, fragments, scanNodes, timezone, loadZeroTolerance, enableProfile);
-        }
-        return new CloudCoordinator(jobId, queryId, descTable, fragments, scanNodes, timezone, loadZeroTolerance,
-                                enableProfile);
-    }
-
-    @Override
     public RoutineLoadManager createRoutineLoadManager() {
         return new CloudRoutineLoadManager();
-    }
-
-    public LoadManager createLoadManager(LoadJobScheduler loadJobScheduler,
-                                        CleanCopyJobScheduler cleanCopyJobScheduler) {
-        return new CloudLoadManager(loadJobScheduler, cleanCopyJobScheduler);
     }
 
     public MasterDaemon createTabletStatMgr() {

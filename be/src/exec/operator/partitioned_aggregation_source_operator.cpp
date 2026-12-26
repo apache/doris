@@ -285,7 +285,8 @@ Status PartitionedAggSourceOperatorX::get_block_impl(RuntimeState* state, Block*
         return Status::OK();
     }
 
-    auto* memory_sufficient_dependency = state->get_query_ctx()->get_memory_sufficient_dependency();
+    const auto& memory_sufficient_dependency =
+            state->get_query_ctx()->get_memory_sufficient_dependency();
     // Phase 3: Merge recovered blocks into hash table.
     if (!local_state._blocks.empty()) {
         size_t merged_rows = 0;

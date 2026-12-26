@@ -88,13 +88,8 @@ suite('test_cross_cg_server_fill', 'docker') {
     }
 
     def checkBeHttpReady = { be, key ->
-        def cmd = "curl -s --max-time 2 -X GET " +
-            "http://${be.Host}:${be.HttpPort}/api/show_config?conf_item=${key}"
-        def process = cmd.execute()
-        def out = new StringBuilder()
-        def err = new StringBuilder()
-        process.waitForProcessOutput(out, err)
-        process.exitValue() == 0 && out.toString().contains(key)
+        def (code, out) = show_be_config(be.Host, be.HttpPort, key, 2, 1)
+        code == 0 && out.contains(key)
     }
 
     def waitForBeHttpReady = { be, key ->
@@ -105,8 +100,7 @@ suite('test_cross_cg_server_fill', 'docker') {
 
     def updateBeConfig = { be, key, value ->
         waitForBeHttpReady(be, key)
-        def (code, out, err) = curl("POST",
-            "http://${be.Host}:${be.HttpPort}/api/update_config?${key}=${value}")
+        def (code, out, err) = update_be_config(be.Host, be.HttpPort, key, value)
         assertEquals(0, code, "failed to set ${key}=${value} on ${be.Host}:${be.HttpPort}: ${err}")
         assertTrue(out.contains("OK"),
             "failed to set ${key}=${value} on ${be.Host}:${be.HttpPort}: ${out}")

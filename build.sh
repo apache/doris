@@ -486,11 +486,15 @@ else
     LAST_THIRDPARTY_LIB='hadoop_hdfs_3_4/native/libhdfs.a'
 fi
 
-# Old installs can contain the sentinel but predate Paimon. Rebuild the whole
+# Old installs can contain the sentinel but predate Paimon or Avro. Rebuild the whole
 # dependency set so Lance and Paimon also use the same selected Rust toolchain.
 # An interrupted header/archive publication must be repaired before either file is reused.
+# Only native BE/benchmark targets link Avro; an FE-only build can reuse a pre-Avro install.
 if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
       ! -f "${DORIS_THIRDPARTY}/installed/lib64/liblance_c.a" ||
+      ( ( "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ) &&
+        ( ! -s "${DORIS_THIRDPARTY}/installed/lib/libavrocpp_s.a" ||
+          ! -s "${DORIS_THIRDPARTY}/installed/include/avro/Generic.hh" ) ) ||
       ! -f "${DORIS_THIRDPARTY}/installed/lib64/libpaimon_c.a" ||
       ! -f "${DORIS_THIRDPARTY}/installed/include/paimon_rust/paimon.h" ||
       ! -s "${DORIS_THIRDPARTY}/installed/lib64/libpaimon_c.a" ||
@@ -832,7 +836,7 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     # Keep this list identical to the deploy loop's (search CONN_PLUGIN_DIR). A module missing here
     # but present there is not a no-op: the deploy step unzips whatever archive is left in the
     # module's target/ from some earlier build, so the plugin silently ships stale.
-    for _conn_mod in es jdbc maxcompute trino hms hive paimon hudi iceberg adbc fluss; do
+    for _conn_mod in es jdbc maxcompute trino hms hive paimon hudi iceberg adbc fluss mongodb lance; do
         if [[ -d "${DORIS_HOME}/fe/fe-connector/fe-connector-${_conn_mod}" ]]; then
             modules+=("fe-connector/fe-connector-${_conn_mod}")
         fi
@@ -1348,7 +1352,7 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     # Deploy connector provider plugins as independent plugin directories.
     # Each sub-directory is one connector backend loaded at runtime by ConnectorPluginManager.
     CONN_PLUGIN_DIR="${DORIS_OUTPUT}/fe/plugins/connector"
-    for conn_module in es jdbc maxcompute trino hms hive paimon hudi iceberg adbc fluss; do
+    for conn_module in es jdbc maxcompute trino hms hive paimon hudi iceberg adbc fluss mongodb lance; do
         conn_plugin_target="${CONN_PLUGIN_DIR}/${conn_module}"
         conn_module_dir="${DORIS_HOME}/fe/fe-connector/fe-connector-${conn_module}"
         if [ ! -d "${conn_module_dir}" ]; then
@@ -1417,6 +1421,17 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
         cp -p "${DORIS_OUTPUT}/fe/lib/jindofs/"bennett-iceberg-plugin-*.jar "${ICEBERG_CONN_LIB}/" 2>/dev/null || true
     fi
     unset ICEBERG_CONN_LIB
+
+    # Replace Lance's Linux x86_64 JNI with its glibc 2.17 build, and rebuild Arrow C Data JNI with
+    # static C++ runtimes. Both libraries are needed for schema reads on older hosts. Run after the
+    # deploy loop, because it clears and refills the plugin's lib/.
+    LANCE_CONN_LIB="${DORIS_OUTPUT}/fe/plugins/connector/lance/lib"
+    if [[ -d "${LANCE_CONN_LIB}" ]]; then
+        # shellcheck source=/dev/null
+        . "${DORIS_HOME}/docker/thirdparties/lance-jni-helpers.sh"
+        lance_jni_replace "${LANCE_CONN_LIB}" "${DORIS_THIRDPARTY}" "${TARGET_SYSTEM}" "${TARGET_ARCH}"
+    fi
+    unset LANCE_CONN_LIB
 
     if [ "${TARGET_SYSTEM}" = "Darwin" ] || [ "${TARGET_SYSTEM}" = "Linux" ]; then
       mkdir -p "${DORIS_OUTPUT}/fe/arthas"

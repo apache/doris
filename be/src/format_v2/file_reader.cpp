@@ -19,12 +19,71 @@
 
 #include <sstream>
 
+#include "exprs/vexpr_context.h"
 #include "format_v2/column_mapper.h"
+#include "format_v2/predicate_snapshot.h"
 #include "io/fs/buffered_reader.h"
 #include "io/fs/tracing_file_reader.h"
 #include "runtime/runtime_state.h"
 
 namespace doris::format {
+Status normalize_projection(LocalColumnIndex* projection) {
+    if (projection->children.empty()) {
+        return Status::OK();
+    }
+    if (projection->is_null_only()) {
+        return Status::InvalidArgument("Nullability projection cannot select child values");
+    }
+    auto& children = projection->children;
+    // A duplicate would be picked once by schema lookup but twice by positional decoders.
+    // The builder merges independent requests. Within one tree each id must be unique.
+    if (!std::ranges::is_sorted(children, {}, &LocalColumnIndex::index)) {
+        std::ranges::sort(children, {}, &LocalColumnIndex::index);
+    }
+    int32_t previous = -1;
+    for (auto& child : children) {
+        if (child.index <= previous) {
+            return Status::InvalidArgument("Invalid or repeated projection child {}", child.index);
+        }
+        previous = child.index;
+        RETURN_IF_ERROR(normalize_projection(&child));
+    }
+    return Status::OK();
+}
+
+Status FileReader::open(std::shared_ptr<FileScanRequest> request) {
+    // A direct request can bypass the mapper. A single cursor would leave the output slot empty.
+    if (!request->non_predicate_positions.empty() &&
+        !projection_capabilities().independent_predicate_projection) {
+        return Status::NotSupported(
+                "File reader cannot decode separate predicate and output slots");
+    }
+    if (request->row_ids.has_value()) {
+        if (!supports_rowid_fetch()) {
+            return Status::NotSupported("File reader does not support row-id fetch");
+        }
+        const auto& row_ids = *request->row_ids;
+        if (std::ranges::any_of(row_ids, [](int64_t row_id) { return row_id < 0; }) ||
+            std::ranges::adjacent_find(row_ids, std::greater_equal<>()) != row_ids.end()) {
+            return Status::InvalidArgument(
+                    "Row-id fetch requires non-negative, strictly increasing file row ids");
+        }
+    }
+    // Direct scan requests can bypass FileScanRequestBuilder.
+    for (auto* columns : {&request->predicate_columns, &request->non_predicate_columns}) {
+        for (auto& projection : *columns) {
+            RETURN_IF_ERROR(normalize_projection(&projection));
+        }
+    }
+    _request = std::move(request);
+    return Status::OK();
+}
+
+Status FileReader::infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema) {
+    RETURN_IF_ERROR(init(state));
+    return get_schema(schema);
+}
+
 namespace {
 
 template <typename T, typename Formatter>
@@ -42,6 +101,22 @@ std::string join_debug_strings(const std::vector<T>& values, Formatter formatter
 }
 
 } // namespace
+
+std::optional<uint64_t> PredicateSnapshot::digest() const {
+    std::call_once(_digest_once, [this] {
+        // Independent of the optional Condition Cache seed; zero disables adaptive sharing for
+        // predicates whose full semantics cannot be represented. Cache that outcome as well.
+        uint64_t digest = 0xcbf29ce484222325ULL;
+        for (const auto& conjunct : _conjuncts) {
+            digest = conjunct->get_digest(digest);
+            if (digest == 0) {
+                return;
+            }
+        }
+        _digest = digest;
+    });
+    return _digest;
+}
 
 std::string FileScanRequest::debug_string() const {
     std::ostringstream out;
@@ -79,7 +154,10 @@ std::string FileScanRequest::debug_string() const {
     } else {
         out << "nullopt";
     }
-    out << ", conjunct_count=" << conjuncts.size()
+    out << ", conjunct_count=" << conjuncts.size() << ", residual_predicate_columns="
+        << join_debug_strings(
+                   residual_predicate_columns,
+                   [](LocalColumnId column_id) { return std::to_string(column_id.value()); })
         << ", metadata_pruning_safe_conjunct_count=" << metadata_pruning_safe_conjunct_count
         << ", constant_pruning_safe_table_filter_count=" << constant_pruning_safe_table_filter_count
         << ", delete_conjunct_count=" << delete_conjuncts.size() << ", variant_schema_overrides="
@@ -118,7 +196,7 @@ Status FileReader::init(RuntimeState* state) {
 
 std::unique_ptr<TableColumnMapper> FileReader::create_column_mapper(
         TableColumnMapperOptions options) const {
-    return std::make_unique<TableColumnMapper>(std::move(options));
+    return std::make_unique<TableColumnMapper>(options, projection_capabilities());
 }
 
 } // namespace doris::format

@@ -17,19 +17,574 @@
 
 #include "format_v2/table/load_reader.h"
 
+#include <cmath>
+#include <unordered_map>
+
+#include "core/column/column_array.h"
 #include "core/column/column_complex.h"
+#include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "core/string_buffer.hpp"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/vslot_ref.h"
 #include "format_v2/arrow/arrow_stream_reader.h"
 #include "format_v2/wal/wal_reader.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 
 namespace doris::format {
+
+namespace {
+
+// STRUCT casts are positional. Build a view in the destination's field order for each
+// consumer, sharing the original leaves so a sibling alias can still read the file order.
+struct LoadProjection {
+    size_t index = 0;
+    DataTypePtr type;
+    std::vector<LoadProjection> children;
+    bool normalize_map = false;
+
+    ColumnPtr apply(const ColumnPtr& input) const {
+        if (!type) {
+            return input;
+        }
+        if (type->is_nullable()) {
+            const auto& nullable = assert_cast<const ColumnNullable&>(*input);
+            return ColumnNullable::create(project_nested(*nullable.get_nested_column_ptr()),
+                                          nullable.get_null_map_column_ptr());
+        }
+        return project_nested(*input);
+    }
+
+    ColumnPtr project_nested(const IColumn& input) const {
+        switch (remove_nullable(type)->get_primitive_type()) {
+        case TYPE_ARRAY: {
+            const auto& array = assert_cast<const ColumnArray&>(input);
+            return ColumnArray::create(children[0].apply(array.get_data_ptr()),
+                                       array.get_offsets_ptr());
+        }
+        case TYPE_MAP: {
+            const auto& map = assert_cast<const ColumnMap&>(input);
+            // The text cast kept the last value of each key, while a typed cast can pass
+            // through an unchanged MAP. Normalize a separate wrapper to preserve other aliases.
+            auto projected =
+                    ColumnMap::create(map.get_keys_ptr(), children[0].apply(map.get_values_ptr()),
+                                      map.get_offsets_ptr());
+            if (normalize_map) {
+                THROW_IF_ERROR(projected->deduplicate_keys());
+            }
+            return projected;
+        }
+        default: {
+            const auto& record = assert_cast<const ColumnStruct&>(input);
+            Columns fields;
+            fields.reserve(children.size());
+            for (const auto& child : children) {
+                fields.push_back(child.apply(record.get_column_ptr(child.index)));
+            }
+            return ColumnStruct::create(fields);
+        }
+        }
+    }
+};
+
+bool plan_struct_fields(const DataTypeStruct& a, const DataTypeStruct& b, LoadProjection& plan);
+
+// FE source expressions retain their VARCHAR contract. Only consumers whose value semantics
+// agree with a typed cast may bypass that view; in particular STRUCT equality ignores names.
+bool plan_load_shape(const DataTypePtr& from, const DataTypePtr& to, LoadProjection& plan,
+                     bool root = false) {
+    if (!root && from->is_nullable() && !to->is_nullable()) {
+        return false;
+    }
+    const auto source = remove_nullable(from);
+    const auto target = remove_nullable(to);
+    // Master exposes physical BYTES as VARBINARY. Its typed STRING cast preserves raw bytes;
+    // serializing a nested binary as 0xFF text would instead load those literal characters.
+    if (source->get_primitive_type() == TYPE_VARBINARY &&
+        is_string_type(target->get_primitive_type())) {
+        return true;
+    }
+    if (source->get_primitive_type() != target->get_primitive_type()) {
+        const auto a = source->get_primitive_type();
+        const auto b = target->get_primitive_type();
+        // Lossless Avro numeric widening must not force a sibling BYTES field through hex text:
+        // STRUCT<blob:BYTES,n:INT> -> STRUCT<blob:STRING,n:BIGINT> retains the original blob.
+        return (a == TYPE_INT && (b == TYPE_BIGINT || b == TYPE_LARGEINT)) ||
+               (a == TYPE_BIGINT && b == TYPE_LARGEINT) || (a == TYPE_FLOAT && b == TYPE_DOUBLE);
+    }
+    switch (source->get_primitive_type()) {
+    case TYPE_ARRAY: {
+        LoadProjection child;
+        if (!plan_load_shape(assert_cast<const DataTypeArray&>(*source).get_nested_type(),
+                             assert_cast<const DataTypeArray&>(*target).get_nested_type(), child)) {
+            return false;
+        }
+        if (child.type) {
+            plan.type = std::make_shared<DataTypeArray>(child.type);
+            plan.children.push_back(std::move(child));
+        }
+        break;
+    }
+    case TYPE_MAP: {
+        // Avro map keys are always strings. Only values can contain reordered records.
+        const auto& a = assert_cast<const DataTypeMap&>(*source);
+        const auto& b = assert_cast<const DataTypeMap&>(*target);
+        LoadProjection key;
+        LoadProjection value;
+        if (!plan_load_shape(a.get_key_type(), b.get_key_type(), key) || key.type ||
+            !plan_load_shape(a.get_value_type(), b.get_value_type(), value)) {
+            return false;
+        }
+        // A non-identity MAP cast already deduplicates keys. Only normalize here when
+        // the projected type bypasses that cast, including after field reordering.
+        auto projected =
+                value.type ? std::make_shared<DataTypeMap>(a.get_key_type(), value.type) : source;
+        plan.normalize_map = projected->equals(*target);
+        if (plan.normalize_map || value.type) {
+            plan.type = std::move(projected);
+            plan.children.push_back(std::move(value));
+        }
+        break;
+    }
+    case TYPE_STRUCT:
+        if (!plan_struct_fields(assert_cast<const DataTypeStruct&>(*source),
+                                assert_cast<const DataTypeStruct&>(*target), plan)) {
+            return false;
+        }
+        break;
+    default:
+        return source->equals(*target);
+    }
+    if (plan.type && from->is_nullable()) {
+        plan.type = make_nullable(plan.type);
+    }
+    return true;
+}
+
+bool plan_struct_fields(const DataTypeStruct& a, const DataTypeStruct& b, LoadProjection& plan) {
+    const auto count = a.get_elements().size();
+    if (count != b.get_elements().size()) {
+        return false;
+    }
+    const bool reordered = a.get_element_names() != b.get_element_names();
+    std::unordered_map<std::string, size_t> positions;
+    if (reordered) {
+        for (size_t i = 0; i < count; ++i) {
+            positions.emplace(a.get_element_name(i), i);
+        }
+    }
+    std::vector<LoadProjection> children(count);
+    bool changed = reordered;
+    for (size_t i = 0; i < count; ++i) {
+        auto& child = children[i];
+        child.index = i;
+        if (reordered) {
+            // Only a bijection can use the typed path. Keep defaults and missing fields
+            // on the original parser path.
+            auto pos = positions.extract(b.get_element_name(i));
+            if (pos.empty()) {
+                return false;
+            }
+            child.index = pos.mapped();
+        }
+        if (!plan_load_shape(a.get_element(child.index), b.get_element(i), child)) {
+            return false;
+        }
+        changed |= child.type != nullptr;
+    }
+    if (changed) {
+        DataTypes types;
+        types.reserve(count);
+        for (const auto& child : children) {
+            types.push_back(child.type ? child.type : a.get_element(child.index));
+        }
+        plan.type = std::make_shared<DataTypeStruct>(types, b.get_element_names());
+        plan.children = std::move(children);
+    }
+    return true;
+}
+
+bool can_bind_typed_load_cast(const DataTypePtr& from, const DataTypePtr& to,
+                              LoadProjection& plan) {
+    const auto source = remove_nullable(from);
+    const auto target = remove_nullable(to);
+    if (plan_load_shape(from, to, plan, true)) {
+        return !is_string_type(target->get_primitive_type()) ||
+               source->get_primitive_type() == TYPE_VARBINARY;
+    }
+    const auto a = source->get_primitive_type();
+    const auto b = target->get_primitive_type();
+    // Enumerate implemented temporal casts. Numeric truncation and BOOL coercion can differ
+    // from parsing the old lexical value, so they deliberately keep the original expression.
+    return (a == TYPE_DATEV2 && b == TYPE_DATETIMEV2) ||
+           (a == TYPE_DATETIMEV2 && b == TYPE_DATEV2) ||
+           (a == TYPE_DATETIMEV2 && b == TYPE_TIMESTAMPTZ) ||
+           (a == TYPE_TIMESTAMPTZ && b == TYPE_DATETIMEV2) ||
+           (a == b && (a == TYPE_DATETIMEV2 || a == TYPE_TIMESTAMPTZ));
+}
+
+bool is_load_cast(TExprNodeType::type type) {
+    // Both cast nodes consume the same value views while retaining their own failure policy.
+    return type == TExprNodeType::CAST_EXPR || type == TExprNodeType::TRY_CAST_EXPR;
+}
+
+bool is_load_json_parser(const std::string& name) {
+    // Explicit strict VARIANT parsing needs JSON escapes just like the implicit nullable parser.
+    return name == "parse_to_variant" || name == "try_parse_to_variant" || name == "json_parse" ||
+           name == "jsonb_parse" || name == "json_parse_error_to_null" ||
+           name == "jsonb_parse_error_to_null" || name == "json_parse_error_to_value" ||
+           name == "jsonb_parse_error_to_value";
+}
+
+// Cache the recursive formatter with the file schema, rather than allocating SerDes per row.
+// Native complex parsers consume prefix escapes; JSON parsers require JSON control escapes.
+struct LoadTextNode {
+    DataTypePtr type;
+    DataTypeSerDeSPtr leaf;
+    std::vector<LoadTextNode> children;
+    Strings names;
+
+    explicit LoadTextNode(DataTypePtr input) : type(std::move(input)) {
+        const auto nested = remove_nullable(type);
+        switch (nested->get_primitive_type()) {
+        case TYPE_ARRAY:
+            children.emplace_back(assert_cast<const DataTypeArray&>(*nested).get_nested_type());
+            break;
+        case TYPE_MAP: {
+            const auto& map = assert_cast<const DataTypeMap&>(*nested);
+            children.emplace_back(map.get_key_type());
+            children.emplace_back(map.get_value_type());
+            break;
+        }
+        case TYPE_STRUCT: {
+            const auto& record = assert_cast<const DataTypeStruct&>(*nested);
+            names = record.get_element_names();
+            for (const auto& field : record.get_elements()) {
+                children.emplace_back(field);
+            }
+            break;
+        }
+        default:
+            leaf = nested->get_serde(2);
+        }
+    }
+
+    static void quoted(BufferWritable& out, StringRef value, bool json) {
+        if (json) {
+            out.write_json_string(value.data, value.size);
+            return;
+        }
+        out.write('"');
+        for (size_t i = 0; i < value.size; ++i) {
+            const char c = value.data[i];
+            if (c == '\\' || c == '"' || c == '\'') {
+                out.write('\\');
+            }
+            out.write(c);
+        }
+        out.write('"');
+    }
+
+    void write(const IColumn& input, size_t row, BufferWritable& out, bool json, bool nested_value,
+               const DataTypeSerDe::FormatOptions& options) const {
+        const IColumn* column = &input;
+        if (type->is_nullable()) {
+            const auto& nullable = assert_cast<const ColumnNullable&>(input);
+            if (nullable.is_null_at(row)) {
+                out.write("null", 4);
+                return;
+            }
+            column = &nullable.get_nested_column();
+        }
+        const auto primitive = remove_nullable(type)->get_primitive_type();
+        if (is_string_type(primitive)) {
+            const auto value = column->get_data_at(row);
+            if (nested_value) {
+                quoted(out, value, json);
+            } else {
+                out.write(value.data, value.size);
+            }
+        } else if (json && primitive == TYPE_VARBINARY) {
+            // JSON has no binary literal: bare 0xAB becomes NULL in try_parse_to_variant.
+            // A quoted hexadecimal string preserves arbitrary bytes without assuming UTF-8.
+            out.write('"');
+            leaf->to_string(*column, row, out, options);
+            out.write('"');
+        } else if (json && primitive == TYPE_BOOLEAN) {
+            // Numeric BOOL SerDes emit 1/0, which JSON accepts as integers rather than booleans.
+            const bool value = assert_cast<const ColumnUInt8&>(*column).get_element(row) != 0;
+            out.write(value ? "true" : "false", value ? 4 : 5);
+        } else if (json && (primitive == TYPE_FLOAT || primitive == TYPE_DOUBLE)) {
+            const double value =
+                    primitive == TYPE_FLOAT
+                            ? assert_cast<const ColumnFloat32&>(*column).get_element(row)
+                            : assert_cast<const ColumnFloat64&>(*column).get_element(row);
+            // Match Variant JSON's quoted nonfinite convention; bare NaN/Infinity invalidates
+            // the entire container and error-to-null parsers silently discard valid siblings.
+            if (std::isfinite(value)) {
+                leaf->to_string(*column, row, out, options);
+            } else if (std::isnan(value)) {
+                out.write("\"NaN\"", 5);
+            } else if (value > 0) {
+                out.write("\"Infinity\"", 10);
+            } else {
+                out.write("\"-Infinity\"", 11);
+            }
+        } else if (primitive == TYPE_ARRAY) {
+            const auto& array = assert_cast<const ColumnArray&>(*column);
+            out.write('[');
+            const auto begin = array.offset_at(cast_set<ssize_t>(row));
+            for (auto i = begin; i < array.get_offsets()[row]; ++i) {
+                if (i != begin) {
+                    out.write(", ", 2);
+                }
+                children[0].write(array.get_data(), i, out, json, true, options);
+            }
+            out.write(']');
+        } else if (primitive == TYPE_MAP) {
+            const auto& map = assert_cast<const ColumnMap&>(*column);
+            out.write('{');
+            const auto begin = map.offset_at(cast_set<ssize_t>(row));
+            for (auto i = begin; i < map.get_offsets()[row]; ++i) {
+                if (i != begin) {
+                    out.write(", ", 2);
+                }
+                children[0].write(map.get_keys(), i, out, json, true, options);
+                out.write(':');
+                children[1].write(map.get_values(), i, out, json, true, options);
+            }
+            out.write('}');
+        } else if (primitive == TYPE_STRUCT) {
+            const auto& record = assert_cast<const ColumnStruct&>(*column);
+            out.write('{');
+            for (size_t i = 0; i < children.size(); ++i) {
+                if (i != 0) {
+                    out.write(", ", 2);
+                }
+                quoted(out, StringRef(names[i]), json);
+                out.write(':');
+                children[i].write(record.get_column(i), row, out, json, true, options);
+            }
+            out.write('}');
+        } else {
+            // Retain lexical leaf semantics (including temporal strings and numeric BOOLs).
+            // A top-level scalar uses a level-one SerDe, cached separately by the caller.
+            leaf->to_string(*column, row, out, options);
+        }
+    }
+};
+
+} // namespace
+
+struct LoadTableReader::AvroLoadState {
+    struct Source {
+        std::optional<size_t> file_position;
+        DataTypePtr type;
+        std::unique_ptr<LoadTextNode> text;
+        DataTypeSerDeSPtr scalar;
+        bool lexical = false;
+        bool typed = false;
+        bool json = false;
+        size_t typed_position = 0;
+        size_t json_position = 0;
+
+        ColumnPtr render(const ColumnPtr& input, size_t rows, bool use_json,
+                         const DataTypeSerDe::FormatOptions& options) const {
+            auto strings = ColumnString::create();
+            strings->reserve(rows);
+            VectorBufferWriter out(*strings);
+            const auto primitive = remove_nullable(type)->get_primitive_type();
+            const bool complex =
+                    primitive == TYPE_ARRAY || primitive == TYPE_MAP || primitive == TYPE_STRUCT;
+            for (size_t row = 0; row < rows; ++row) {
+                if (!input->is_null_at(row)) {
+                    if (complex || use_json) {
+                        text->write(*input, row, out, use_json, false, options);
+                    } else {
+                        const auto& nested = type->is_nullable()
+                                                     ? assert_cast<const ColumnNullable&>(*input)
+                                                               .get_nested_column()
+                                                     : *input;
+                        scalar->to_string(nested, row, out, options);
+                    }
+                }
+                out.commit();
+            }
+            auto nulls = ColumnUInt8::create(rows, 0);
+            if (type->is_nullable()) {
+                const auto& input_nulls =
+                        assert_cast<const ColumnNullable&>(*input).get_null_map_data();
+                nulls->get_data().assign(input_nulls.begin(), input_nulls.end());
+            }
+            return ColumnNullable::create(std::move(strings), std::move(nulls));
+        }
+    };
+    enum class View { LEXICAL, TYPED, JSON };
+    struct Binding {
+        View view = View::LEXICAL;
+        size_t source = 0;
+        size_t argument_depth = 1;
+        std::optional<size_t> projection = std::nullopt;
+    };
+    static VExprSPtr consumer(const VExprContextSPtr& expr, const Binding& binding) {
+        auto result = expr->root();
+        for (size_t depth = 1; depth < binding.argument_depth; ++depth) {
+            result = result->children()[0];
+        }
+        return result;
+    }
+    std::vector<Source> sources;
+    std::vector<Binding> bindings;
+    std::vector<LoadProjection> projections;
+    size_t projection_start = 0;
+    VExprContextSPtrs destinations;
+
+    void require_lexical(const VExprContextSPtr& expr) {
+        std::set<int> positions;
+        expr->root()->collect_slot_column_ids(positions);
+        for (const auto position : positions) {
+            if (position >= 0 && cast_set<size_t>(position) < sources.size()) {
+                sources[position].lexical = true;
+            }
+        }
+    }
+
+    static bool needs_json(const TExprNode& root, const VExprContextSPtr& expr,
+                           const VExprSPtr& consumer) {
+        const bool json_cast =
+                is_load_cast(root.node_type) &&
+                remove_nullable(consumer->data_type())->get_primitive_type() == TYPE_JSONB &&
+                !expr->fn_context(consumer->fn_context_index())->string_as_jsonb_string();
+        const bool json_parser = root.node_type == TExprNodeType::FUNCTION_CALL &&
+                                 root.__isset.fn && is_load_json_parser(root.fn.name.function_name);
+        return json_cast || json_parser;
+    }
+
+    Binding choose_binding(const TExpr& tree, const TupleDescriptor& tuple,
+                           const VExprContextSPtr& expr) {
+        if (tree.nodes.size() < 2) {
+            return {};
+        }
+        size_t node = 0;
+        auto input_consumer = expr->root();
+        // The sink can cast a parser's generic VARIANT to the column's properties. Retain
+        // every outer cast and select the actual source consumer below that unary chain.
+        while (node + 1 < tree.nodes.size() && is_load_cast(tree.nodes[node].node_type) &&
+               tree.nodes[node].num_children == 1 &&
+               tree.nodes[node + 1].node_type != TExprNodeType::SLOT_REF) {
+            ++node;
+            input_consumer = input_consumer->children()[0];
+        }
+        const auto& root = tree.nodes[node];
+        // Rebind only the consumer's direct first argument. Preserve parser fallback subtrees;
+        // arbitrary SET expressions such as CONCAT(array_source, 'suffix') remain lexical.
+        if (node + 1 == tree.nodes.size() ||
+            (root.num_children != 1 && !needs_json(root, expr, input_consumer)) ||
+            tree.nodes[node + 1].node_type != TExprNodeType::SLOT_REF) {
+            return {};
+        }
+        const auto slot_id = tree.nodes[node + 1].slot_ref.slot_id;
+        for (size_t position = 0; position < sources.size(); ++position) {
+            if (tuple.slots()[position]->id() != slot_id) {
+                continue;
+            }
+            auto& source = sources[position];
+            // FE declares a NULL fallback for present nullable fields too. Only an absent physical
+            // field needs default synthesis; a declaration must not suppress typed/JSON views.
+            if (!source.file_position.has_value()) {
+                return {};
+            }
+            LoadProjection plan;
+            if (is_load_cast(root.node_type) &&
+                can_bind_typed_load_cast(source.type, input_consumer->data_type(), plan)) {
+                source.typed = true;
+                Binding binding {
+                        .view = View::TYPED, .source = position, .argument_depth = node + 1};
+                if (plan.type) {
+                    plan.index = position;
+                    binding.projection = projections.size();
+                    projections.push_back(std::move(plan));
+                }
+                return binding;
+            }
+            // Raw BYTES and numeric BOOL text lose their JSON semantics at the root too.
+            // Keep STRING inputs lexical because they may already contain JSON documents.
+            const auto primitive = remove_nullable(source.type)->get_primitive_type();
+            if ((is_complex_type(primitive) || primitive == TYPE_VARBINARY ||
+                 primitive == TYPE_BOOLEAN) &&
+                needs_json(root, expr, input_consumer)) {
+                source.json = true;
+                return {.view = View::JSON, .source = position, .argument_depth = node + 1};
+            }
+            return {};
+        }
+        return {};
+    }
+
+    void assign_positions() {
+        size_t next = sources.size();
+        for (size_t position = 0; position < sources.size(); ++position) {
+            auto& source = sources[position];
+            // Unused inputs still provide the original tuple for defaults and error rows.
+            if (!source.typed) {
+                source.lexical = true;
+            }
+            source.typed_position = source.lexical && source.typed ? next++ : position;
+            if (source.json) {
+                source.json_position = next++;
+            }
+        }
+        projection_start = next;
+    }
+
+    Status prepare_destinations(const TupleDescriptor& source_tuple,
+                                const TupleDescriptor& destination_tuple,
+                                const TFileScanRangeParams& scan_params, RuntimeState* runtime,
+                                const RowDescriptor& source_row) {
+        for (size_t i = 0; i < bindings.size(); ++i) {
+            const auto& binding = bindings[i];
+            if (binding.view == View::LEXICAL) {
+                continue;
+            }
+            const auto& source = sources[binding.source];
+            auto position =
+                    binding.view == View::TYPED ? source.typed_position : source.json_position;
+            auto type = binding.view == View::TYPED
+                                ? source.type
+                                : make_nullable(std::make_shared<DataTypeString>());
+            if (binding.projection) {
+                position = projection_start + *binding.projection;
+                type = projections[*binding.projection].type;
+            }
+            VExprContextSPtr expr;
+            RETURN_IF_ERROR(VExpr::create_expr_tree(
+                    scan_params.expr_of_dest_slot.at(destination_tuple.slots()[i]->id()), expr));
+            const auto* slot = source_tuple.slots()[binding.source];
+            auto input_consumer = consumer(expr, binding);
+            auto children = input_consumer->children();
+            children[0] = VSlotRef::create_shared(slot->id(), cast_set<int>(position),
+                                                  slot->col_unique_id(), type, slot->col_name());
+            // Replacing only the source preserves every original fallback expression and policy.
+            input_consumer->set_children(std::move(children));
+            // Recreate the original root: CAST/TRY_CAST strictness and parser failure policy
+            // belong to the FE expression, independently of the load's strict_mode.
+            RETURN_IF_ERROR(expr->prepare(runtime, source_row));
+            RETURN_IF_ERROR(expr->open(runtime));
+            destinations[i] = std::move(expr);
+        }
+        return Status::OK();
+    }
+};
 
 LoadTableReader::LoadTableReader(TupleDescriptor* source, const TupleDescriptor* destination)
         : _source_tuple(source), _destination_tuple(destination), _source_row(source) {}
@@ -87,16 +642,16 @@ Status LoadTableReader::init(TableReadOptions&& options) {
     }
     // Destination predicates must run after conversions and error accounting. Passing them to
     // the source reader would both bind the wrong slots and change rejected-row statistics.
-    return TableReader::init({.projected_columns = std::move(_source_columns),
-                              .conjuncts = {},
-                              .format = options.format,
-                              .scan_params = options.scan_params,
-                              .io_ctx = options.io_ctx,
-                              .runtime_state = options.runtime_state,
-                              .scanner_profile = options.scanner_profile,
-                              .file_slot_descs = &_source_file_slots,
-                              .push_down_agg_type = TPushAggOp::NONE,
-                              .condition_cache_digest = 0});
+    return NativeTableReader::init({.projected_columns = std::move(_source_columns),
+                                    .conjuncts = {},
+                                    .format = options.format,
+                                    .scan_params = options.scan_params,
+                                    .io_ctx = options.io_ctx,
+                                    .runtime_state = options.runtime_state,
+                                    .scanner_profile = options.scanner_profile,
+                                    .file_slot_descs = &_source_file_slots,
+                                    .push_down_agg_type = TPushAggOp::NONE,
+                                    .condition_cache_digest = 0});
 }
 
 Status LoadTableReader::_init_source_columns() {
@@ -183,10 +738,11 @@ Status LoadTableReader::prepare_split(const SplitReadOptions& options) {
         column->get(0, field);
         source_options.partition_values.insert_or_assign(slot->col_name(), std::move(field));
     }
-    return TableReader::prepare_split(source_options);
+    return NativeTableReader::prepare_split(source_options);
 }
 
-Status LoadTableReader::refresh_conjuncts(VExprContextSPtrs) {
+Status LoadTableReader::refresh_conjuncts(VExprContextSPtrs, std::optional<uint64_t>, bool,
+                                          std::shared_ptr<const format::PredicateSnapshot>) {
     return Status::OK();
 }
 
@@ -269,6 +825,14 @@ Status LoadTableReader::_materialize_missing_values() {
 }
 
 Status LoadTableReader::_convert(Block* output) {
+    if (_avro_load) {
+        // Project after pre-filtering so aliases share the filtered columns and null maps.
+        for (const auto& plan : _avro_load->projections) {
+            const auto position = _avro_load->sources[plan.index].typed_position;
+            _source.insert({plan.apply(_source.get_by_position(position).column), plan.type,
+                            "load_projected"});
+        }
+    }
     const size_t rows = _source.rows();
     auto keep = ColumnUInt8::create(rows, 1);
     const std::vector<BitmapValue>* skip = nullptr;
@@ -280,7 +844,8 @@ Status LoadTableReader::_convert(Block* output) {
     for (size_t i = 0; i < _destination_exprs.size(); ++i) {
         const auto* slot = _destination_tuple->slots()[i];
         ColumnPtr column;
-        RETURN_IF_ERROR(_destination_exprs[i]->execute(&_source, column));
+        const auto& expr = _avro_load ? _avro_load->destinations[i] : _destination_exprs[i];
+        RETURN_IF_ERROR(expr->execute(&_source, column));
         column = column->convert_to_full_column_if_const();
         for (size_t row = 0; row < rows; ++row) {
             if (!keep->get_data()[row] || !column->is_null_at(row) ||
@@ -309,7 +874,7 @@ Status LoadTableReader::_convert(Block* output) {
 }
 
 Status LoadTableReader::validate_file_mapping(const TableColumnMapper& mapper) const {
-    RETURN_IF_ERROR(TableReader::validate_file_mapping(mapper));
+    RETURN_IF_ERROR(NativeTableReader::validate_file_mapping(mapper));
     for (const auto& mapping : mapper.mappings()) {
         const auto position = mapping.global_index.value();
         if (mapping.file_local_id.has_value() || _projected_columns[position].is_partition_key) {
@@ -326,13 +891,125 @@ Status LoadTableReader::validate_file_mapping(const TableColumnMapper& mapper) c
     return Status::OK();
 }
 
-Status LoadTableReader::finalize_chunk(Block* block, size_t physical_rows) {
+Status LoadTableReader::prepare_output() {
+    _avro_load.reset();
+    if (_format != FileFormat::AVRO) {
+        return Status::OK();
+    }
+    auto state = std::make_unique<AvroLoadState>();
+    const auto count = _source_tuple->slots().size();
+    state->sources.resize(count);
+    state->destinations = _destination_exprs;
+    for (const auto& mapping : _data_reader.column_mapper->mappings()) {
+        auto& source = state->sources[mapping.global_index.value()];
+        if (mapping.file_local_id.has_value()) {
+            source.file_position =
+                    _file_scan_request
+                            ->non_predicate_position(LocalColumnId(*mapping.file_local_id))
+                            .value();
+            source.type = _data_reader.block_template.get_by_position(*source.file_position).type;
+            source.text = std::make_unique<LoadTextNode>(source.type);
+            source.scalar = remove_nullable(source.type)->get_serde();
+        } else {
+            source.lexical = true;
+        }
+    }
+    for (const auto& expr : _pre_filters) {
+        state->require_lexical(expr);
+    }
+    for (const auto& [position, expr] : _source_defaults) {
+        state->sources[position].lexical = true;
+        state->require_lexical(expr);
+    }
+    state->bindings.reserve(_destination_exprs.size());
+    for (size_t i = 0; i < _destination_exprs.size(); ++i) {
+        const auto& tree = _scan_params->expr_of_dest_slot.at(_destination_tuple->slots()[i]->id());
+        const auto binding = state->choose_binding(tree, *_source_tuple, _destination_exprs[i]);
+        // A parser's fallback may refer to another source (or the same source lexically).
+        if (binding.view == AvroLoadState::View::JSON) {
+            const auto& children =
+                    AvroLoadState::consumer(_destination_exprs[i], binding)->children();
+            for (size_t child = 1; child < children.size(); ++child) {
+                state->require_lexical(VExprContext::create_shared(children[child]));
+            }
+        }
+        if (binding.view == AvroLoadState::View::LEXICAL) {
+            state->require_lexical(_destination_exprs[i]);
+        }
+        state->bindings.push_back(binding);
+    }
+    state->assign_positions();
+    RETURN_IF_ERROR(state->prepare_destinations(*_source_tuple, *_destination_tuple, *_scan_params,
+                                                _runtime_state, _source_row));
+    _avro_load = std::move(state);
+    return Status::OK();
+}
+
+Status LoadTableReader::_materialize_avro_source(size_t rows) {
+    auto zone = cctz::utc_time_zone();
+    DataTypeSerDe::FormatOptions options;
+    // UTC retains distinct instants through lexical SET expressions, including DST folds and
+    // historical session offsets that the destination text parser cannot accept as offsets.
+    options.timezone = &zone;
+    const auto& mappings = _data_reader.column_mapper->mappings();
+    for (size_t position = 0; position < _avro_load->sources.size(); ++position) {
+        const auto& source = _avro_load->sources[position];
+        if (!source.file_position.has_value()) {
+            ColumnPtr column;
+            RETURN_IF_ERROR(_materialize_mapping_column(
+                    mappings[position], &_data_reader.block_template, rows, &column));
+            _source.replace_by_position(position, std::move(column));
+            continue;
+        }
+        const auto input =
+                _data_reader.block_template.get_by_position(*source.file_position).column;
+        if (source.lexical) {
+            _source.replace_by_position(position, source.render(input, rows, false, options));
+        } else {
+            _source.get_by_position(position) = {input, source.type,
+                                                 _source_tuple->slots()[position]->col_name()};
+        }
+    }
+    // Apply source VARCHAR bounds before appending hidden views. Only lexical consumers use
+    // bounded source slots; a pure typed consumer never creates an unused VARCHAR column.
+    for (size_t position = 0; position < mappings.size(); ++position) {
+        if (_avro_load->sources[position].lexical &&
+            _runtime_state->query_options().truncate_char_or_varchar_columns &&
+            _should_truncate_char_or_varchar_column(mappings[position])) {
+            const auto length = assert_cast<const DataTypeString&>(
+                                        *remove_nullable(mappings[position].table_type))
+                                        .len();
+            _truncate_char_or_varchar_column(&_source, position, length);
+        }
+    }
+    for (const auto& source : _avro_load->sources) {
+        if (!source.file_position.has_value()) {
+            continue;
+        }
+        const auto input =
+                _data_reader.block_template.get_by_position(*source.file_position).column;
+        if (source.typed && source.lexical) {
+            _source.insert({input, source.type, "load_typed"});
+        }
+        if (source.json) {
+            _source.insert({source.render(input, rows, true, options),
+                            make_nullable(std::make_shared<DataTypeString>()), "load_json"});
+        }
+    }
+    return Status::OK();
+}
+
+Status LoadTableReader::materialize_output(Block* block, size_t physical_rows) {
     _source = Block(_source_tuple->slots(), 0);
-    RETURN_IF_ERROR(TableReader::finalize_chunk(&_source, physical_rows));
+    if (_avro_load) {
+        RETURN_IF_ERROR(_materialize_avro_source(physical_rows));
+    } else {
+        // Run the native table-schema stage before applying load defaults and row filters.
+        RETURN_IF_ERROR(NativeTableReader::materialize_output(&_source, physical_rows));
+    }
     RETURN_IF_ERROR(_materialize_missing_values());
     const auto rows = _source.rows();
-    RETURN_IF_ERROR(
-            VExprContext::filter_block(_pre_filters, &_source, _source_tuple->slots().size()));
+    RETURN_IF_ERROR(VExprContext::filter_block(_pre_filters, &_source, _source.columns()));
     _io_ctx->load_unselected_rows += cast_set<int64_t>(rows - _source.rows());
     if (_source.rows() > 0) {
         RETURN_IF_ERROR(_convert(block));
@@ -343,7 +1020,7 @@ Status LoadTableReader::finalize_chunk(Block* block, size_t physical_rows) {
 
 Status LoadTableReader::abort_split() {
     _source.clear();
-    return TableReader::abort_split();
+    return NativeTableReader::abort_split();
 }
 
 Status LoadTableReader::customize_file_scan_request(FileScanRequest* request) {
@@ -369,17 +1046,18 @@ Status LoadTableReader::create_file_reader(std::unique_ptr<FileReader>* reader) 
                                                    _io_ctx, _scanner_profile, _projected_columns);
         return Status::OK();
     }
-    return TableReader::create_file_reader(reader);
+    return NativeTableReader::create_file_reader(reader);
 }
 
 Status LoadTableReader::close() {
     if (_closed) {
         return Status::OK();
     }
-    RETURN_IF_ERROR(TableReader::close());
+    RETURN_IF_ERROR(NativeTableReader::close());
     _pre_filters.clear();
     _destination_exprs.clear();
     _source_defaults.clear();
+    _avro_load.reset();
     _source.clear();
     _closed = true;
     return Status::OK();

@@ -122,7 +122,7 @@ suite('test_sc_compaction_cross_v1_stale_base_refresh', 'docker') {
                 // The override only exercises the intended retry path when the new tablet
                 // already has a compacted rowset crossing the forced V1=6 boundary.
                 awaitUntil(90, 1) {
-                    def (code, out, err) = curl("GET", newTablet.CompactionStatus)
+                    def (code, out, err) = opsGet(newTablet.CompactionStatus)
                     if (code != 0) {
                         return false
                     }

@@ -27,13 +27,13 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.rpc.MetaServiceProxy;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.InternalErrorCode;
 import org.apache.doris.common.LoadException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
-import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.LogBuilder;
@@ -80,11 +80,11 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
@@ -192,6 +192,21 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
                 return KafkaProgress.OFFSET_END_VAL;
             } else {
                 return KafkaProgress.OFFSET_END_VAL;
+            }
+        }
+    }
+
+    private static void checkPropertyBlacklist(Map<String, String> properties) throws AnalysisException {
+        if (MapUtils.isEmpty(properties)) {
+            return;
+        }
+        List<String> blockedProperties = Arrays.asList(Config.routine_load_kafka_property_blacklist);
+        for (String key : properties.keySet()) {
+            // librdkafka reads the property name as a NUL-terminated string.
+            int nul = key.indexOf('\0');
+            String effectiveKey = nul < 0 ? key : key.substring(0, nul);
+            if (blockedProperties.contains(effectiveKey)) {
+                throw new AnalysisException("Kafka property '" + effectiveKey + "' is not allowed in Routine Load");
             }
         }
     }
@@ -702,6 +717,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         }
         // set group id if not specified
         this.customProperties.putIfAbsent(PROP_GROUP_ID, name + "_" + UUID.randomUUID());
+        checkPropertyBlacklist(customProperties);
         convertCustomProperties(true);
         if (CollectionUtils.isNotEmpty(kafkaDataSourceProperties.getKafkaPartitionOffsets())) {
             setCustomKafkaPartitions(kafkaDataSourceProperties);
@@ -757,25 +773,8 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
     private Map<String, String> getMaskedCustomProperties(String keyPrefix) {
         Map<String, String> maskedProperties = new HashMap<>();
-        customProperties.forEach((key, value) -> {
-            String lowerKey = key.toLowerCase(Locale.ROOT);
-            boolean sensitive = KafkaConfiguration.SASL_JAAS_CONFIG.equalsIgnoreCase(key)
-                    || KafkaConfiguration.AWS_ACCESS_KEY.equalsIgnoreCase(key)
-                    || DatasourcePrintableMap.isSensitiveKey(key)
-                    || lowerKey.endsWith(".password")
-                    || lowerKey.endsWith(".secret")
-                    || lowerKey.endsWith(".secret_key")
-                    || lowerKey.endsWith(".secret.key")
-                    || lowerKey.endsWith(".session_key")
-                    || lowerKey.endsWith(".session.token")
-                    || lowerKey.contains(".private.key.")
-                    || lowerKey.endsWith(".private.key")
-                    || lowerKey.endsWith(".private_key")
-                    || lowerKey.endsWith(".passphrase")
-                    || "ssl.keystore.key".equals(lowerKey)
-                    || "ssl.key.pem".equals(lowerKey);
-            maskedProperties.put(keyPrefix + key, sensitive ? SENSITIVE_PROPERTY_MASK : value);
-        });
+        customProperties.forEach((key, value) -> maskedProperties.put(
+                keyPrefix + key, KafkaConfiguration.isSensitiveProperty(key) ? SENSITIVE_PROPERTY_MASK : value));
         return maskedProperties;
     }
 
@@ -797,18 +796,8 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         Map<String, String> jobProperties = command.getAnalyzedJobProperties();
         KafkaDataSourceProperties dataSourceProperties = (KafkaDataSourceProperties) command.getDataSourceProperties();
         String declaredComputeGroup = jobProperties.get(CreateRoutineLoadInfo.COMPUTE_GROUP);
-        if (!Strings.isNullOrEmpty(declaredComputeGroup)) {
-            // Every task looks the job's workload group up in the compute group the job runs in
-            // (KafkaTaskInfo#rePlan), so moving the job checks it in the new group, as CREATE does in the group
-            // it declares. One the new group does not have would otherwise fail every task with the retryable
-            // CREATE_TASKS_ERR, which auto resume repeats for good. Checked as the owner, whom the tasks run as.
-            String workloadGroup = jobProperties.containsKey(CreateRoutineLoadInfo.WORKLOAD_GROUP)
-                    ? jobProperties.get(CreateRoutineLoadInfo.WORKLOAD_GROUP) : getWorkloadGroup();
-            if (!Strings.isNullOrEmpty(workloadGroup)) {
-                CreateRoutineLoadInfo.checkWorkloadGroup(getUserIdentity(), workloadGroup, declaredComputeGroup);
-            }
-        }
         if (null != dataSourceProperties) {
+            checkPropertyBlacklist(dataSourceProperties.getCustomKafkaProperties());
             // The offsets are converted before modifyPropertiesInternal installs the new properties,
             // so a compute group this ALTER declares has to be used already: for
             // ALTER ... PROPERTIES("compute_group" = "cg_b") FROM KAFKA("kafka_offsets" = "OFFSET_END")
@@ -820,6 +809,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
         writeLock();
         try {
+            checkAlteredWorkloadGroup(jobProperties);
             if (getState() != JobState.PAUSED) {
                 throw new DdlException("Only supports modification of PAUSED jobs");
             }
@@ -1125,7 +1115,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
     }
 
     @Override
-    public NereidsRoutineLoadTaskInfo toNereidsRoutineLoadTaskInfo() throws UserException {
+    public NereidsRoutineLoadTaskInfo toNereidsRoutineLoadTaskInfo(long txnId) throws UserException {
         Expression deleteCondition = getDeleteCondition() != null
                 ? NereidsLoadUtils.parseExpressionSeq(
                         getDeleteCondition().accept(ExprToSqlVisitor.INSTANCE,
@@ -1151,7 +1141,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
                 importColumnDescs.descs.add(new NereidsImportColumnDesc(desc.getColumnName(), expression));
             }
         }
-        return new NereidsRoutineLoadTaskInfo(execMemLimit, new HashMap<>(jobProperties), maxBatchIntervalS,
+        return new NereidsRoutineLoadTaskInfo(txnId, execMemLimit, new HashMap<>(jobProperties), maxBatchIntervalS,
                 partitionNamesInfo, mergeType, deleteCondition, sequenceCol, maxFilterRatio, importColumnDescs,
                 precedingFilter, whereExpr, columnSeparator, lineDelimiter, enclose, escape, sendBatchParallelism,
                 loadToSingleTablet, uniqueKeyUpdateMode, partialUpdateNewKeyPolicy, memtableOnSinkNode);

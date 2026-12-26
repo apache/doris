@@ -51,6 +51,9 @@ suitePath = "${DORIS_HOME}/regression-test/suites"
 dataPath = "${DORIS_HOME}/regression-test/data"
 pluginPath = "${DORIS_HOME}/regression-test/plugins"
 realDataPath = "${DORIS_HOME}/regression-test/realdata"
+
+// The default private RPC regression provisions its own TLS/plaintext clusters from these local packages.
+privateRpcTlsPackageHome = "${DORIS_HOME}"
 sslCertificatePath = "${DORIS_HOME}/regression-test/ssl_default_certificate"
 
 // suite configs
@@ -112,8 +115,8 @@ brokerName = "broker_name"
 // broker load test config
 enableBrokerLoad=true
 
-// for s3 releated cases, "aliyun" or "aliyun-internal" or "tencent" or "huawei" or "azure" or "gcp"
-// if s3Source is set,  s3Endpoint s3BucketName s3Region s3Provider will be filled with default value if not set
+// For S3 fixture cases, configure the generic keys or select a provider with explicit settings.
+// Providers: aliyun, aliyun-internal, tencent, huawei, aws, azure, gcp.
 s3Source="aliyun"
 // s3Endpoint = ""
 // s3BucketName = ""
@@ -142,6 +145,8 @@ oceanbase_cdc_port=2883
 // See `docker/thirdparties/run-thirdparties-docker.sh`
 enableHiveTest=false
 enablePaimonTest=false
+// Required when Legacy DLF suites are enabled.
+dlfWarehouse=""
 
 // port of hive2 docker
 hive2HmsPort=9083
@@ -162,8 +167,9 @@ enableKafkaTest=false
 kafka_port=19193
 
 // fluss catalog test config
-// to enable fluss test, you need firstly to start fluss containers
-// See `docker/thirdparties/run-thirdparties-docker.sh -c fluss`
+// The self-contained P0 cluster needs a JDK and Maven, but no external services.
+enableFlussEmbeddedTest=false
+// For external fixtures, first run `docker/thirdparties/run-thirdparties-docker.sh -c fluss`.
 enableFlussTest=false
 fluss_coordinator_port=19123
 // The object store the fluss lake lives in. Fluss removes every lake option whose
@@ -204,6 +210,10 @@ hadoopSecurityAutoToLocal = ""
 //paimon catalog test config for bigdata
 enableExternalPaimonTest = false
 
+// EMR fixtures: set the warehouse in a private config before enabling the suites.
+enableExternalEmrTest = false
+emrPaimonWarehouse = ""
+
 //mysql jdbc connector test config for bigdata
 enableExternalMysqlTest = false
 extMysqlHost = "***.**.**.**"
@@ -228,18 +238,17 @@ extMinioSk = "minioadmin"
 extMinioRegion = "us-east-1"
 extMinioBucket = "test-bucket"
 
-enableExternalHudiTest = false
-hudiEmrCatalog = "***********"
-
 enableObjStorageTest=false
 enableMaxComputeTest=false
-aliYunAk="***********"
+// Required when MaxCompute suites are enabled; use an endpoint reachable from Doris.
+mcEndpoint=""
+ossAccessKey="***********"
 dlfUid="***********"
-aliYunSk="***********"
-hwYunAk="***********"
-hwYunSk="***********"
-txYunAk="***********"
-txYunSk="***********"
+ossSecretKey="***********"
+obsAccessKey="***********"
+obsSecretKey="***********"
+cosAccessKey="***********"
+cosSecretKey="***********"
 
 //arrow flight sql test config
 extArrowFlightSqlHost = "127.0.0.1"
@@ -251,7 +260,12 @@ extArrowFlightHttpPort= 8030
 // iceberg rest catalog config
 iceberg_rest_uri_port=18181
 iceberg_scan_planning_rest_uri_port=18182
+// Avoid the hms_port suffix: shared CI rewrites it for the default Hive service.
+iceberg_encryption_metastore_port=18383
+iceberg_encryption_kms_port=18384
+iceberg_encryption_fixture_port=18385
 iceberg_minio_port=19001
+lance_rest_port=19102
 iceberg_rest_uri_port_s3=19181
 iceberg_rest_uri_port_oss=19182
 iceberg_rest_uri_port_cos=19183
@@ -282,7 +296,11 @@ trino_jdbc_port = 8080
 // trino-connector catalog test config
 enableTrinoConnectorTest = false
 
-// Optional MongoDB fixture: run-thirdparties-docker.sh -c mongodb.
+// External enables native coverage after starting MongoDB; ordinary local/P0 runs need no fixture.
+enableMongoDBNativeTest = false
+enableMongoSplitTest = false
+enableMongoReadParameterTest = false
+// Legacy Trino MongoDB suites require the separately installed Trino connector.
 enableMongoDBTest = false
 mongodb_port = 27017
 mongodb_user = "mongodb_test"
@@ -291,6 +309,10 @@ mongodb_password = "mongodb_test"
 enableKerberosTest=false
 kerberosHmsPort=9883
 kerberosHdfsPort=8820
+// Hive, Iceberg and Paimon remote suites use the first Kerberos stack.
+kerberosPrimaryHmsPort=9583
+kerberosPrimaryHdfsPort=8520
+kerberosPrimaryKeytabDir="/keytabs"
 enableRefactorParamsHdfsTest=true
 
 
@@ -311,9 +333,6 @@ enableExternalIcebergTest = false
 // The properties string of iceberg catalog
 icebergS3TablesCatalog = ""
 
-enableExternalHudiTest = false
-// The properties string of hudi catalog
-hudiEmrCatalog = ""
 icebergS3TablesCatalog=""
 icebergS3TablesCatalogGlueRest=""
 
@@ -364,6 +383,9 @@ objectStorageIamGcpAnonymousExpectedRows=""
 // To enable hudi test, you need first start hudi container.
 // See `docker/thirdparties/run-thirdparties-docker.sh -c hudi`
 enableHudiTest=true
+// For test_hudi_uuid, set hudiSparkContainer to the writable Spark container from the
+// same Docker stack as hudiHmsPort and hudiMinioPort. Use the Docker CLI on that host.
+// hudiSparkContainer="local-hudi-spark"
 // hudi catalog config
 hudiHmsPort=19083
 hudiMinioPort=19100
@@ -372,4 +394,13 @@ hudiMinioSecretKey="minio123"
 icebergDlfRestCatalog="'type' = 'iceberg', 'warehouse' = 'new_dlf_iceberg_catalog', 'iceberg.catalog.type' = 'rest', 'iceberg.rest.uri' = 'http://cn-beijing-vpc.dlf.aliyuncs.com/iceberg', 'iceberg.rest.sigv4-enabled' = 'true', 'iceberg.rest.signing-name' = 'DlfNext', 'iceberg.rest.access-key-id' = 'ak', 'iceberg.rest.secret-access-key' = 'sk', 'iceberg.rest.signing-region' = 'cn-beijing', 'iceberg.rest.vended-credentials-enabled' = 'true', 'io-impl' = 'org.apache.iceberg.rest.DlfFileIO', 'fs.oss.support' = 'true'"
 
 // For python UDF test, set the runtime version of python, default: 3.8.10
-// pythonUdfRuntimeVersion = ""
+
+pythonUdfRuntimeVersion = "3.8.10"
+
+// Import fixture settings through the conf file so storage suites never read the runner environment.
+["s3BucketName", "s3Endpoint", "s3Region", "ossBucket", "ossEndpoint", "ossRegion"].each { key ->
+    String value = System.getenv(key)
+    if (value?.trim()) {
+        this.setProperty(key, value)
+    }
+}

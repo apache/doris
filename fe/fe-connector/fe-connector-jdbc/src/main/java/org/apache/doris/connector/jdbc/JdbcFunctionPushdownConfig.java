@@ -54,6 +54,8 @@ public final class JdbcFunctionPushdownConfig {
     static {
         TreeSet<String> s = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         s.addAll(Arrays.asList("date_trunc", "money_format", "negative"));
+        // MariaDB supports UUID columns but has no UUID_VERSION function.
+        s.add("uuid_version");
         MYSQL_UNSUPPORTED_FUNCTIONS = Collections.unmodifiableSet(s);
     }
 

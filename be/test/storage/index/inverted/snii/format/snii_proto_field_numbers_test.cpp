@@ -71,7 +71,9 @@ TEST(SniiProtoFieldNumbers, SectionRefsMatchTheShippedLayout) {
                                                            {"posting_region", 2},
                                                            {"null_bitmap", 3},
                                                            {"bsbf", 4},
-                                                           {"norms", 5}});
+                                                           {"norms", 5},
+                                                           {"sparse_norms", 6},
+                                                           {"dict_gram_summary", 7}});
 }
 
 TEST(SniiProtoFieldNumbers, CoreMetadataMatchesTheShippedLayout) {

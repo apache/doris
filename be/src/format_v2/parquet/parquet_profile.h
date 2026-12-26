@@ -53,6 +53,8 @@ struct ParquetVariantProfile {
     std::shared_ptr<RuntimeProfile::Counter> variant_direct_leaf_rows;
     std::shared_ptr<RuntimeProfile::Counter> variant_direct_leaf_path_misses;
     std::shared_ptr<RuntimeProfile::Counter> variant_direct_leaf_residual_fallbacks;
+    std::shared_ptr<RuntimeProfile::Counter> variant_direct_leaf_residual_merged_rows;
+    std::shared_ptr<RuntimeProfile::Counter> variant_residual_seek_rows;
     std::shared_ptr<RuntimeProfile::Counter> variant_direct_leaf_unsupported_fallbacks;
 };
 
@@ -123,6 +125,7 @@ struct ParquetScanProfile {
     RuntimeProfile::Counter* predicate_compaction_time = nullptr;
     RuntimeProfile::Counter* predicate_compaction_bytes = nullptr;
     RuntimeProfile::Counter* predicate_compaction_count = nullptr;
+    RuntimeProfile::Counter* condition_cache_fine_filtered_rows = nullptr;
     RuntimeProfile::Counter* predicate_alignment_columns = nullptr;
     RuntimeProfile::Counter* fixed_width_predicate_direct_batches = nullptr;
     RuntimeProfile::Counter* fixed_width_predicate_direct_rows = nullptr;
@@ -183,6 +186,7 @@ struct ParquetProfile {
     RuntimeProfile::Counter* variant_leaf_projections = nullptr;
     // Row-group outcomes for candidate Variant projections, counted per projected column opened.
     RuntimeProfile::Counter* variant_leaf_projection_row_group_columns = nullptr;
+    RuntimeProfile::Counter* variant_residual_projection_row_group_columns = nullptr;
     RuntimeProfile::Counter* variant_full_projection_row_group_columns = nullptr;
 
     // ======== Page Skip ========
@@ -267,6 +271,7 @@ struct ParquetProfile {
     RuntimeProfile::Counter* predicate_compaction_time = nullptr;
     RuntimeProfile::Counter* predicate_compaction_bytes = nullptr;
     RuntimeProfile::Counter* predicate_compaction_count = nullptr;
+    RuntimeProfile::Counter* condition_cache_fine_filtered_rows = nullptr;
     RuntimeProfile::Counter* predicate_alignment_columns = nullptr;
     RuntimeProfile::Counter* fixed_width_predicate_direct_batches = nullptr;
     RuntimeProfile::Counter* fixed_width_predicate_direct_rows = nullptr;

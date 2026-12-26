@@ -41,6 +41,8 @@
 #include "core/value/jsonb_value.h"
 #include "core/value/vdatetime_value.h"
 #include "storage/types.h"
+#include "testutil/datetime_ut_util.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -78,15 +80,13 @@ TEST(StorageLayoutTest, StorageValueSizeIsFieldTypeSize) {
 }
 
 TEST(StorageLayoutTest, DateV1PacksYearMonthDayIntoThreeBytes) {
-    VecDateTimeValue value;
-    ASSERT_TRUE(value.from_date_int64(20200101));
+    const auto value = make_date_v1(2020, 1, 1);
     const uint24_t stored = StorageLayout<FieldType::OLAP_FIELD_TYPE_DATE>::to_storage(value);
     EXPECT_EQ(static_cast<uint32_t>(stored), (2020U << 9) | (1U << 5) | 1U);
 }
 
 TEST(StorageLayoutTest, DateTimeV1PacksDecimalDigits) {
-    VecDateTimeValue value;
-    ASSERT_TRUE(value.from_date_int64(20200101123045));
+    const auto value = make_datetime_v1(2020, 1, 1, 12, 30, 45);
     EXPECT_EQ(StorageLayout<FieldType::OLAP_FIELD_TYPE_DATETIME>::to_storage(value),
               20200101123045);
 }
@@ -211,8 +211,7 @@ TEST(StorageLayoutTest, ColumnToStoragePreservesSource) {
             << "the source column is left alone";
 
     auto dates = ColumnDate::create();
-    VecDateTimeValue day;
-    ASSERT_TRUE(day.from_date_int64(20200101));
+    const auto day = make_date_v1(2020, 1, 1);
     dates->insert_value(day);
     dates->insert_value(day);
     using DateLayout = StorageLayout<FieldType::OLAP_FIELD_TYPE_DATE>;
@@ -290,9 +289,7 @@ TEST(StorageLayoutTest, AdmitsOnlyStringsWithinTheSoftLimit) {
     ASSERT_TRUE(document.from_json_string(R"({"key": "longer than the limit set below"})").ok());
     strings->insert_data(document.value(), document.size());
 
-    const auto saved_limit = config::string_type_length_soft_limit_bytes;
-    config::string_type_length_soft_limit_bytes = 8;
-    Defer restore {[&] { config::string_type_length_soft_limit_bytes = saved_limit; }};
+    test::set_config(config::string_type_length_soft_limit_bytes, 8);
 
     EXPECT_FALSE(
             admit_storage_rows(FieldType::OLAP_FIELD_TYPE_STRING, *strings, 0, 1, nullptr).ok());
@@ -392,8 +389,7 @@ TEST(StorageLayoutTest, RuntimeTypeConvertsThroughItsLayout) {
               reinterpret_cast<const uint8_t*>(ints->get_data().data() + 1));
 
     auto dates = ColumnDate::create();
-    VecDateTimeValue day;
-    ASSERT_TRUE(day.from_date_int64(20200101));
+    const auto day = make_date_v1(2020, 1, 1);
     dates->insert_value(day);
     using StoredDate = StorageTypeTraits<FieldType::OLAP_FIELD_TYPE_DATE>::StorageType;
     StoredDate stored;
@@ -413,18 +409,15 @@ TEST(StorageLayoutTest, RuntimeTypeConvertsThroughItsLayout) {
 
 TEST(StorageLayoutTest, ToPrimitiveInvertsToStorage) {
     using DateLayout = StorageLayout<FieldType::OLAP_FIELD_TYPE_DATE>;
-    VecDateTimeValue day;
-    ASSERT_TRUE(day.from_date_int64(20200229));
+    const auto day = make_date_v1(2020, 2, 29);
     const VecDateTimeValue read_day = DateLayout::to_primitive(DateLayout::to_storage(day));
     EXPECT_EQ(read_day, day);
     EXPECT_EQ(read_day.to_olap_date(), day.to_olap_date());
-    VecDateTimeValue last_day;
-    ASSERT_TRUE(last_day.from_date_int64(99991231));
+    const auto last_day = make_date_v1(9999, 12, 31);
     EXPECT_EQ(DateLayout::to_primitive(DateLayout::to_storage(last_day)), last_day);
 
     using DateTimeLayout = StorageLayout<FieldType::OLAP_FIELD_TYPE_DATETIME>;
-    VecDateTimeValue moment;
-    ASSERT_TRUE(moment.from_date_int64(20200101123045));
+    const auto moment = make_datetime_v1(2020, 1, 1, 12, 30, 45);
     EXPECT_EQ(DateTimeLayout::to_primitive(DateTimeLayout::to_storage(moment)), moment);
 
     using DecimalLayout = StorageLayout<FieldType::OLAP_FIELD_TYPE_DECIMAL>;
@@ -458,12 +451,9 @@ TEST(StorageLayoutTest, StorageToColumnRepacksTheV1LayoutsFromUnalignedBytes) {
     using DateTimeLayout = StorageLayout<FieldType::OLAP_FIELD_TYPE_DATETIME>;
     using DecimalLayout = StorageLayout<FieldType::OLAP_FIELD_TYPE_DECIMAL>;
 
-    VecDateTimeValue day1;
-    VecDateTimeValue day2;
-    ASSERT_TRUE(day1.from_date_int64(20200101));
-    ASSERT_TRUE(day2.from_date_int64(20211231));
-    VecDateTimeValue moment;
-    ASSERT_TRUE(moment.from_date_int64(20200101123045));
+    const auto day1 = make_date_v1(2020, 1, 1);
+    const auto day2 = make_date_v1(2021, 12, 31);
+    const auto moment = make_datetime_v1(2020, 1, 1, 12, 30, 45);
     const DecimalV2Value amount(-123, -456000000);
 
     // A page holds the stored values after a header, so they are not aligned.

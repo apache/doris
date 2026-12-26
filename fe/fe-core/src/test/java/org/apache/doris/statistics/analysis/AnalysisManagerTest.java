@@ -22,12 +22,21 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.LocalTablet;
+import org.apache.doris.catalog.LocalTabletInvertedIndex;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.RecyclePartitionParam;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableProperty;
+import org.apache.doris.catalog.TabletInvertedIndex;
+import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
@@ -42,6 +51,7 @@ import org.apache.doris.nereids.trees.plans.commands.AnalyzeTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.KillAnalyzeJobCommand;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.MoreFieldsThread;
+import org.apache.doris.persist.AnalyzeDeletionLog;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.TableStatsDeletionLog;
 import org.apache.doris.qe.ConnectContext;
@@ -49,9 +59,11 @@ import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.analysis.AnalysisInfo.JobType;
 import org.apache.doris.statistics.analysis.AnalysisInfo.ScheduleType;
+import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.statistics.util.DBObjects;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.thrift.TQueryColumn;
+import org.apache.doris.thrift.TStorageMedium;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -67,6 +79,7 @@ import java.io.DataInputStream;
 import java.io.DataOutput;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -386,6 +399,8 @@ public class AnalysisManagerTest {
                 .setAnalysisType(AnalysisType.FUNDAMENTALS).build();
         // Tasks share the job's partitionUpdateRows map.
         Assertions.assertSame(job.partitionUpdateRows, taskInfo.partitionUpdateRows);
+        job.recordCollectionTime("k", "2025-01-01 00:00:00", ZoneOffset.UTC, 7);
+        Assertions.assertNotNull(job.collectionTime("k"));
 
         BaseAnalysisTask task = Mockito.mock(BaseAnalysisTask.class);
         task.info = taskInfo;
@@ -416,6 +431,9 @@ public class AnalysisManagerTest {
         }
         MoreFieldsThread.removeConnectContext();
         Assertions.assertEquals(AnalysisState.FAILED, job.state);
+        Assertions.assertNull(job.collectionTime("k"));
+        job.recordCollectionTime("late", "2025-01-01 00:00:00", ZoneOffset.UTC, 7);
+        Assertions.assertNull(job.collectionTime("late"));
         Assertions.assertTrue(partitionRows.isEmpty(),
                 "shared map must be cleared when a running job is killed");
     }
@@ -723,6 +741,138 @@ public class AnalysisManagerTest {
         Mockito.when(table.getTableProperty()).thenReturn(tableProperty);
         db.registerTable(table);
         return table;
+    }
+
+    @Test
+    public void testChangelogRowCountUpdatedByLoadsAndPartitionLifecycle() throws Exception {
+        AnalysisManager manager = new AnalysisManager();
+        InternalCatalog catalog = new InternalCatalog();
+        Database db = new Database(20001L, "test_changelog_tablet_rows");
+        catalog.unprotectCreateDb(db);
+        PartitionInfo partitionInfo = Mockito.mock(PartitionInfo.class);
+        OlapTable table = Mockito.spy(new OlapTable(30001L, "t_changelog", ImmutableList.of(),
+                KeysType.DUP_KEYS, partitionInfo, null));
+        table.setBaseIndexId(10001L);
+        Mockito.doReturn(db).when(table).getDatabase();
+        TableProperty tableProperty = Mockito.mock(TableProperty.class);
+        Mockito.doReturn(tableProperty).when(table).getTableProperty();
+        Mockito.when(tableProperty.getReplicaAllocation()).thenReturn(new ReplicaAllocation((short) 3));
+        db.registerTable(table);
+        long changelogIndexId = 10002L;
+        MaterializedIndexMeta changelogMeta = Mockito.mock(MaterializedIndexMeta.class);
+        Mockito.when(changelogMeta.getIndexId()).thenReturn(changelogIndexId);
+        Mockito.doReturn(true).when(table).hasChangelog();
+        Mockito.doReturn(changelogMeta).when(table).getChangelogIndexMeta();
+        Mockito.when(partitionInfo.getReplicaAllocation(10L)).thenReturn(new ReplicaAllocation((short) 1));
+        Mockito.when(partitionInfo.getReplicaAllocation(20L)).thenReturn(new ReplicaAllocation((short) 3));
+        MaterializedIndex baseOne = Mockito.spy(new MaterializedIndex(
+                table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL));
+        MaterializedIndex baseThree = Mockito.spy(new MaterializedIndex(
+                table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL));
+        baseThree.appendTablets(ImmutableList.of(new LocalTablet(1L)));
+        Partition partitionOne = new Partition(10L, "p_one", baseOne, null);
+        Partition partitionThree = new Partition(20L, "p_three", baseThree, null);
+        partitionOne.updateVisibleVersionAndTime(2L, 100L);
+        partitionThree.updateVisibleVersionAndTime(2L, 200L);
+        MaterializedIndex indexOne = new MaterializedIndex(changelogIndexId, MaterializedIndex.IndexState.NORMAL);
+        MaterializedIndex indexThree = new MaterializedIndex(changelogIndexId, MaterializedIndex.IndexState.NORMAL);
+        indexOne.setIsChangelog(true);
+        indexOne.appendTablets(ImmutableList.of(new LocalTablet(2L)));
+        indexThree.setIsChangelog(true);
+        indexThree.appendTablets(ImmutableList.of(new LocalTablet(3L)));
+        indexThree.setRowCount(100);
+        partitionOne.createRollupIndex(indexOne);
+        partitionThree.createRollupIndex(indexThree);
+        table.addPartition(partitionOne);
+        table.addPartition(partitionThree);
+
+        TabletInvertedIndex invertedIndex = new LocalTabletInvertedIndex();
+        invertedIndex.addTablet(1L, new TabletMeta(db.getId(), table.getId(), 20L,
+                table.getBaseIndexId(), 0, TStorageMedium.HDD, false));
+        invertedIndex.addTablet(2L, new TabletMeta(db.getId(), table.getId(), 10L,
+                changelogIndexId, 0, TStorageMedium.HDD, true));
+        invertedIndex.addTablet(3L, new TabletMeta(db.getId(), table.getId(), 20L,
+                changelogIndexId, 0, TStorageMedium.HDD, true));
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getTabletInvertedIndex()).thenReturn(invertedIndex);
+        Map<Long, Map<Long, Long>> tabletRecords = ImmutableMap.of(table.getId(),
+                ImmutableMap.of(1L, 12L, 2L, 9L, 3L, 18L));
+        try (MockedStatic<Env> envMockedStatic = Mockito.mockStatic(Env.class)) {
+            envMockedStatic.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            envMockedStatic.when(Env::getCurrentEnv).thenReturn(env);
+            try (MockedStatic<StatisticsUtil> suStatic = Mockito.mockStatic(StatisticsUtil.class)) {
+                suStatic.when(StatisticsUtil::enablePartitionAnalyze).thenReturn(true);
+                manager.replayUpdateRowsRecord(new UpdateRowsEvent(tabletRecords, db.getId()));
+            }
+            TableStatsMeta record = manager.findTableStatsStatus(table.getId());
+            Assertions.assertEquals(4, record.updatedRows.get());
+            Assertions.assertEquals(ImmutableMap.of(20L, 4L), record.partitionUpdateRows);
+            // The loaded base tablet is in the newest partition. Once it is matched, changelog
+            // IDs must not keep the pending map nonempty and probe the older partition.
+            Mockito.verify(baseThree).getTablet(1L);
+            Mockito.verify(baseOne, Mockito.never()).getTablet(Mockito.anyLong());
+            Assertions.assertEquals(ImmutableMap.of(1L, 12L, 2L, 9L, 3L, 18L), tabletRecords.get(table.getId()));
+            Assertions.assertEquals(9, indexOne.getRowCount());
+            Assertions.assertEquals(106, indexThree.getRowCount());
+            Assertions.assertEquals(9, table.getRowCountForPartitionIndex(10L, changelogIndexId, false));
+            Assertions.assertEquals(106, table.getRowCountForPartitionIndex(20L, changelogIndexId, false));
+            Assertions.assertEquals(115, table.getRowCountForIndex(changelogIndexId, false));
+            Assertions.assertFalse(indexOne.getRowCountReported());
+            Assertions.assertFalse(indexThree.getRowCountReported());
+
+            // No loaded row (or fewer replica rows than the partition allocation) conveys no
+            // information about the retained stock and must leave an unknown baseline untouched.
+            indexOne.setRowCount(-1);
+            indexThree.setRowCount(-1);
+            manager.replayUpdateRowsRecord(new UpdateRowsEvent(ImmutableMap.of(table.getId(),
+                    ImmutableMap.of(2L, 0L, 3L, 2L)), db.getId()));
+            Assertions.assertEquals(-1, indexOne.getRowCount());
+            Assertions.assertEquals(-1, indexThree.getRowCount());
+            indexOne.setRowCount(9);
+            indexThree.setRowCount(106);
+
+
+            // A late transaction report can still contain a force-dropped changelog tablet.
+            invertedIndex.deleteTablet(2L);
+            manager.replayUpdateRowsRecord(new UpdateRowsEvent(tabletRecords, db.getId()));
+            Assertions.assertEquals(8, record.updatedRows.get());
+            Assertions.assertEquals(9, indexOne.getRowCount());
+            Assertions.assertEquals(112, indexThree.getRowCount());
+
+            // DROP STATS/recreation does not erase the changelog row-count baseline.
+            manager.removeTableStats(table.getId());
+            manager.replayUpdateTableStatsStatus(new TableStatsMeta(table));
+            record = manager.findTableStatsStatus(table.getId());
+            Assertions.assertEquals(121, table.getRowCountForIndex(changelogIndexId, false));
+
+            // Periodic tablet statistics replace the estimate after TTL removes rowsets.
+            indexThree.setRowCount(5);
+            Assertions.assertEquals(5, table.getRowCountForPartitionIndex(20L, changelogIndexId, false));
+            manager.replayUpdateRowsRecord(new UpdateRowsEvent(tabletRecords, db.getId()));
+            Assertions.assertEquals(4, record.updatedRows.get());
+            Assertions.assertEquals(11, table.getRowCountForPartitionIndex(20L, changelogIndexId, false));
+
+            // Tablet identity protects replacements even when partition and index IDs stay the same.
+            indexThree.clearTabletsForRestore();
+            indexThree.appendTablets(ImmutableList.of(new LocalTablet(4L)));
+            manager.replayUpdateRowsRecord(new UpdateRowsEvent(ImmutableMap.of(table.getId(),
+                    ImmutableMap.of(3L, 18L)), db.getId()));
+            Assertions.assertEquals(-1, indexThree.getRowCount());
+            Assertions.assertEquals(4, record.updatedRows.get());
+
+
+            // A partial TRUNCATE replaces just this partition and its changelog index. Old
+            // reports must not repopulate it, even while the old tablet metadata still exists.
+            Partition replacement = new Partition(30L, "p_three", new MaterializedIndex(
+                    table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL), null);
+            replacement.createRollupIndex(new MaterializedIndex(changelogIndexId, MaterializedIndex.IndexState.NORMAL));
+            table.replacePartition(replacement, new RecyclePartitionParam());
+            manager.replayUpdateRowsRecord(new UpdateRowsEvent(tabletRecords, db.getId()));
+            Assertions.assertEquals(4, record.updatedRows.get());
+            Assertions.assertEquals(0, table.getRowCountForPartitionIndex(30L, changelogIndexId, false));
+            Assertions.assertEquals(9, table.getRowCountForIndex(changelogIndexId, false));
+            Assertions.assertEquals(9, indexOne.getRowCount());
+        }
     }
 
     /**
@@ -1126,5 +1276,70 @@ public class AnalysisManagerTest {
         Assertions.assertFalse(AnalysisManager.reportCountsCurrentPartitions(table, ImmutableList.of(2L)));
         // A report which counts rows of a removed partition is stale as a whole.
         Assertions.assertFalse(AnalysisManager.reportCountsCurrentPartitions(table, ImmutableList.of(1L, 2L)));
+    }
+
+    @Test
+    public void failedFinalFlushStillReportsAsyncFailure() throws Exception {
+        AnalysisManager manager = new AnalysisManager();
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class)) {
+            Env env = Mockito.mock(Env.class);
+            EditLog log = Mockito.mock(EditLog.class);
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getAnalysisManager()).thenReturn(manager);
+            Mockito.when(env.getEditLog()).thenReturn(log);
+            AnalysisInfo job = new AnalysisInfoBuilder().setJobId(1).setState(AnalysisState.RUNNING)
+                    .setAnalysisType(AnalysisType.FUNDAMENTALS).setScheduleType(ScheduleType.ONCE)
+                    .setJobType(JobType.SYSTEM).build();
+            BaseAnalysisTask task = Mockito.mock(ExternalAnalysisTask.class);
+            task.info = new AnalysisInfoBuilder(job).setTaskId(2).setJobColumns(new HashSet<>()).build();
+            manager.constructJob(job, List.of(task));
+            manager.replayCreateAnalysisJob(job);
+            manager.analysisJobIdToTaskMap.put(job.jobId, Map.of(2L, task));
+            job.recordCollectionTime("k", "2025-01-01 00:00:00", ZoneOffset.UTC, 7);
+            task.job = Mockito.spy(task.job);
+            Mockito.doThrow(new RuntimeException("final insert failed")).when(task.job).flushBuffer();
+            Mockito.doAnswer(invocation -> {
+                task.job.appendBuf(task, List.of(Mockito.mock(ColStatsData.class)));
+                return null;
+            }).when(task).execute();
+
+            new AnalysisTaskWrapper(Mockito.mock(AnalysisTaskExecutor.class), task).run();
+
+            Assertions.assertEquals(AnalysisState.FAILED, task.info.state);
+            Assertions.assertEquals(AnalysisState.FAILED, manager.findJobInfo(job.jobId).state);
+            Assertions.assertTrue(job.message.contains("final insert failed"));
+            Mockito.verify(log).logCreateAnalysisJob(job);
+            Assertions.assertFalse(manager.analysisJobIdToTaskMap.containsKey(job.jobId));
+            Assertions.assertNull(job.collectionTime("k"));
+        }
+    }
+
+    @Test
+    public void deregistrationReleasesOrphanedAsyncCollectionTimesOnly() {
+        AnalysisManager manager = new AnalysisManager();
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class)) {
+            Env env = Mockito.mock(Env.class);
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getAnalysisManager()).thenReturn(manager);
+            for (boolean async : List.of(true, false)) {
+                AnalysisInfo job = new AnalysisInfoBuilder().setJobId(1).setState(AnalysisState.RUNNING)
+                        .setAnalysisType(AnalysisType.FUNDAMENTALS).setJobType(JobType.SYSTEM).build();
+                BaseAnalysisTask task = Mockito.mock(ExternalAnalysisTask.class);
+                task.info = new AnalysisInfoBuilder(job).setTaskId(2).build();
+                manager.constructJob(job, List.of(task));
+                if (async) {
+                    manager.replayCreateAnalysisJob(job);
+                    manager.analysisJobIdToTaskMap.put(job.jobId, Map.of(2L, task));
+                    manager.replayDeleteAnalysisJob(new AnalyzeDeletionLog(job.jobId));
+                }
+                job.recordCollectionTime("k", "2025-01-01 00:00:00", ZoneOffset.UTC, 7);
+                Assertions.assertNotNull(job.collectionTime("k"));
+                task.job.taskDoneWithoutData(task);
+                job.recordCollectionTime("late", "2025-01-01 00:00:00", ZoneOffset.UTC, 7);
+                Assertions.assertEquals(async, job.collectionTime("k") == null);
+                Assertions.assertEquals(async, job.collectionTime("late") == null);
+                Assertions.assertFalse(manager.analysisJobIdToTaskMap.containsKey(job.jobId));
+            }
+        }
     }
 }

@@ -58,7 +58,7 @@ CREATE_PAYLOAD=$(cat <<JSON
     "s3.path-style-access": "true",
     "s3.access-key-id": "admin",
     "s3.secret-access-key": "password",
-    "s3.region": "${AWSRegion:-us-east-1}"
+    "s3.region": "${awsRegion:-us-east-1}"
   },
   "storageConfigInfo": {
     "roleArn": "arn:aws:iam::000000000000:role/minio-polaris-role",
@@ -142,4 +142,6 @@ fi
 
 echo "[polaris-init] Permissions setup completed."
 echo "[polaris-init] Done."
+touch /tmp/polaris_initialized
+exec tail -f /dev/null
 

@@ -48,8 +48,6 @@
 namespace doris {
 using namespace ErrorCode;
 
-uint64_t VerticalBlockReader::nextId = 1;
-
 VerticalBlockReader::~VerticalBlockReader() {
     for (int i = 0; i < _agg_functions.size(); ++i) {
         _agg_functions[i]->destroy(_agg_places[i]);
@@ -305,8 +303,7 @@ Status VerticalBlockReader::init(const ReaderParams& read_params,
     }
 
     RETURN_IF_ERROR(_read_schema->init_from_tablet_schema(*_tablet_schema,
-                                                          /*merge_by_sequence_mapping=*/false,
-                                                          /*map_changelog_columns=*/false));
+                                                          /*merge_by_sequence_mapping=*/false));
 
     auto status = _init_collect_iter(read_params, sample_info);
     if (!status.ok()) [[unlikely]] {
@@ -513,8 +510,6 @@ Status VerticalBlockReader::_unique_key_next_block(Block* block, bool* eof) {
         // Record row_source_buffer current size for key column agg flag
         // _vcollect_iter->next_batch(block) fills row_source_buffer. Post-merge row visibility
         // updates its aggregation flags after the key block has been produced.
-        VLOG_NOTICE << "reader id: " << _id
-                    << ", buffer size: " << _row_sources_buffer->buffered_size();
         const uint64_t row_source_start = _row_sources_buffer->total_size();
         uint64_t merged_rows_start = _vcollect_iter->merged_rows();
 

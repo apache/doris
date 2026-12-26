@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <list>
 #include <memory>
@@ -183,6 +184,7 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
 
     Status status = Status::OK();
     bool eos = false;
+    scan_task->resource_wait = false;
     auto append_late_arrival_runtime_filter = [&] {
         Status rf_status = scanner->try_append_late_arrival_runtime_filter();
         if (!rf_status.ok()) {
@@ -191,11 +193,15 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
         }
     };
 
-    ASSIGN_STATUS_IF_CATCH_EXCEPTION(
-            RuntimeState* state = ctx->state(); DCHECK(nullptr != state);
+    try {
+        auto scan = [&] {
+            RuntimeState* state = ctx->state();
+            DCHECK(nullptr != state);
             // scanner->open may alloc plenty amount of memory(read blocks of data),
             // so better to also check low memory and clear free blocks here.
-            if (ctx->low_memory_mode()) { ctx->clear_free_blocks(); }
+            if (ctx->low_memory_mode()) {
+                ctx->clear_free_blocks();
+            }
 
             if (scanner->is_pruned_by_runtime_filter()) {
                 if (!scanner->is_open()) {
@@ -229,10 +235,14 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
                 scanner->set_opened();
             }
 
-            if (!eos) { append_late_arrival_runtime_filter(); }
+            if (!eos) {
+                append_late_arrival_runtime_filter();
+            }
 
             // After processing late RFs, check whether this scanner's scan range was pruned.
-            if (!eos && scanner->is_pruned_by_runtime_filter()) { eos = true; }
+            if (!eos && scanner->is_pruned_by_runtime_filter()) {
+                eos = true;
+            }
 
             size_t raw_bytes_threshold = config::doris_scanner_row_bytes;
             if (ctx->low_memory_mode()) {
@@ -244,7 +254,9 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
 
             bool first_read = true;
             int64_t limit = scanner->limit();
-            if (UNLIKELY(ctx->done())) { eos = true; } else if (!eos) {
+            if (UNLIKELY(ctx->done())) {
+                eos = true;
+            } else if (!eos) {
                 do {
                     DEFER_RELEASE_RESERVED();
                     BlockUPtr free_block;
@@ -271,6 +283,17 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
                     // We got a new created block or a reused block.
                     status = scanner->get_block_after_projects(state, free_block.get(), &eos);
                     first_read = false;
+                    if (status.is<ErrorCode::NEED_SEND_AGAIN>()) {
+                        // A pool waiter must release this worker so a queued lease holder can
+                        // resume (including a workload group with just one scan thread).
+                        // The reader retains its split/deadline and produced no output to publish.
+                        DCHECK_EQ(free_block->rows(), 0);
+                        scan_task->resource_wait = true;
+                        ctx->inc_block_usage(free_block->allocated_bytes());
+                        scan_task->cached_block = std::move(free_block);
+                        status = Status::OK();
+                        break;
+                    }
                     if (!status.ok()) {
                         LOG(WARNING) << "Scan thread read Scanner failed: " << status.to_string();
                         break;
@@ -303,12 +326,13 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
                     }
                 } while (false);
             }
-
-            if (UNLIKELY(!status.ok())) {
-                scan_task->set_status(status);
-                eos = true;
-            },
-            status);
+        };
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(scan(), status);
+    } catch (const std::exception& e) {
+        // The macro only handles doris::Exception. Deferred expression cloning can
+        // throw std::bad_alloc, e.g. when resizing the projection vector.
+        status = Status::InternalError("Catch std::exception: {}", e.what());
+    }
 
     if (UNLIKELY(!status.ok())) {
         scan_task->set_status(status);

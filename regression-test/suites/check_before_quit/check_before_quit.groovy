@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.codehaus.groovy.runtime.IOGroovyMethods
 
 suite("check_before_quit", "nonConcurrent,p0") {
     List<List<Object>> be_result = sql "show backends"
@@ -60,13 +59,7 @@ suite("check_before_quit", "nonConcurrent,p0") {
             clear = true
         }
 
-        StringBuilder strBuilder = new StringBuilder()
-        strBuilder.append("curl http://" + beHost + ":" + bePort + "/api/running_pipeline_tasks/10")
-        String command = strBuilder.toString()
-        def process = command.toString().execute()
-        def code = process.waitFor()
-        def err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-        def out = process.getText()
+        def (code, out, err) = opsGet("http://${beHost}:${bePort}/api/running_pipeline_tasks/10")
         logger.info("Request be running task: code=" + code + ", err=" + err)
         logger.info("print be task:${out}")
     }
@@ -126,8 +119,6 @@ suite("check_before_quit", "nonConcurrent,p0") {
 
     def command_metrics = "curl http://${beHost}:${bePort}/metrics"
     def command_vars = "curl http://${beHost}:${beBrpcPort}/vars"
-    def command_load_channels = "curl http://${beHost}:${bePort}/api/load_channels"
-    def command_load_streams = "curl http://${beHost}:${bePort}/api/load_streams"
     while ((System.currentTimeMillis() - beginTime) < timeoutMs) {
         clear = true
         logger.info("executing command: ${command_metrics}")
@@ -215,23 +206,11 @@ suite("check_before_quit", "nonConcurrent,p0") {
             break
         }
 
-        logger.info("executing command: ${command_load_channels}")
-        def process_load_channels = command_load_channels.execute()
-        def outputStream_load_channels = new StringBuffer()
-        def errorStream_load_channels = new StringBuffer()
-        process_load_channels.consumeProcessOutput(outputStream_load_channels, errorStream_load_channels)
-        def code_load_channels = process_load_channels.waitFor()
-        def load_channels = outputStream_load_channels.toString()
+        def (code_load_channels, load_channels, errorStream_load_channels) = opsGet("http://${beHost}:${bePort}/api/load_channels")
         logger.info("Request BE load_channels: code=" + code_load_channels + ", err=" + errorStream_load_channels.toString())
         logger.info("load_channels: " + load_channels);
 
-        logger.info("executing command: ${command_load_streams}")
-        def process_load_streams = command_load_streams.execute()
-        def outputStream_load_streams = new StringBuffer()
-        def errorStream_load_streams = new StringBuffer()
-        process_load_streams.consumeProcessOutput(outputStream_load_streams, errorStream_load_streams)
-        def code_load_streams = process_load_streams.waitFor()
-        def load_streams = outputStream_load_streams.toString()
+        def (code_load_streams, load_streams, errorStream_load_streams) = opsGet("http://${beHost}:${bePort}/api/load_streams")
         logger.info("Request BE load_streams: code=" + code_load_streams + ", err=" + errorStream_load_streams.toString())
         logger.info("load_streams: " + load_streams);
 
@@ -252,9 +231,9 @@ suite("check_before_quit", "nonConcurrent,p0") {
     // columns when a property is omitted. The per-connection session-variable fuzzer
     // randomizes these, which would otherwise make a sparse variant column re-render as
     // doc mode, or make a bare-variant origin re-render with PROPERTIES.
-    sql "set default_variant_enable_doc_mode = false;"
-    sql "set default_variant_max_subcolumns_count = 0;"
-    sql "set default_variant_sparse_hash_shard_count = 0;"
+    sql "set debug_variant_enable_doc_mode = false;"
+    sql "set debug_variant_max_subcolumns_count = 0;"
+    sql "set debug_variant_doc_hash_shard_count = 0;"
     sql """
         ADMIN SET ALL FRONTENDS CONFIG ('enable_inverted_index_v1_for_variant' = 'true');
     """

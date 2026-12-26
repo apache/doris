@@ -278,6 +278,14 @@ if ! test -f ${RUN_JAR:+${RUN_JAR}}; then
     cd "${DORIS_HOME}" || { echo "Failed to return to DORIS_HOME"; exit 1; }
 
     mkdir -p "${OUTPUT_DIR}"/{lib,log}
+    # P0 case workers must be able to start Fluss without resolving dependencies at runtime.
+    cd "${DORIS_HOME}/regression-test/script/external_table_p0/fluss"
+    FLUSS_CLASSPATH="${REGRESSION_TEST_BUILD_DIR}/fluss-classpath.txt"
+    FLUSS_CLASSES="${REGRESSION_TEST_BUILD_DIR}/fluss-classes"
+    execute_maven_with_retry '"${MVN_CMD}" -B -ntp dependency:build-classpath -Dmdep.outputFile="${FLUSS_CLASSPATH}"'
+    "${JAVA_HOME}/bin/javac" -proc:none -cp "$(cat "${FLUSS_CLASSPATH}")" -d "${FLUSS_CLASSES}" FlussCluster.java
+    "${JAVA_HOME}/bin/java" PackageFlussFixture.java "${REGRESSION_TEST_BUILD_DIR}"/regression-test-*.jar \
+        "${FLUSS_CLASSPATH}" "${FLUSS_CLASSES}"
     cp -r "${REGRESSION_TEST_BUILD_DIR}"/regression-test-*.jar "${OUTPUT_DIR}/lib"
 
     echo "===== BUILD JAVA_UDF_SRC TO GENERATE JAR ====="

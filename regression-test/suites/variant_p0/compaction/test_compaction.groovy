@@ -59,7 +59,7 @@ suite("test_compaction_variant") {
             """
         }
 
-        sql """ set default_variant_enable_doc_mode = false; """
+        sql """ set debug_variant_enable_doc_mode = false; """
 
         def key_types = ["DUPLICATE", "UNIQUE", "AGGREGATE"]
         // def key_types = ["AGGREGATE"]
@@ -98,7 +98,7 @@ suite("test_compaction_variant") {
             int rowCount = 0
             for (def tablet in tablets) {
                 String tablet_id = tablet.TabletId
-                (code, out, err) = curl("GET", tablet.CompactionStatus)
+                (code, out, err) = opsGet(tablet.CompactionStatus)
                 logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
                 assertEquals(code, 0)
                 def tabletJson = parseJson(out.trim())

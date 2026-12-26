@@ -28,11 +28,14 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.ConnectorBackendCapabilities;
+import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.datasource.scan.TableFormatType;
 import org.apache.doris.datasource.split.FileSplit;
 import org.apache.doris.datasource.split.FileSplit.FileSplitCreator;
 import org.apache.doris.datasource.split.FileSplitter;
+import org.apache.doris.foundation.format.AvroFileSplitSize;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.SessionVariable;
@@ -94,6 +97,10 @@ public class TVFScanNode extends FileQueryScanNode {
             }
         }
         backendPolicy.init(preferLocations);
+        // A successful schema RPC says nothing about the other possible scan targets.
+        if (getFileFormatType() == TFileFormatType.FORMAT_AVRO && !isFileStreamType()) {
+            ConnectorBackendCapabilities.requireNativeAvro(backendPolicy.getBackends());
+        }
         numNodes = backendPolicy.numBackends();
     }
 
@@ -114,7 +121,7 @@ public class TVFScanNode extends FileQueryScanNode {
     }
 
     @Override
-    protected boolean isFileStreamType() {
+    public boolean isFileStreamType() {
         return tableValuedFunction.getTFileType() == TFileType.FILE_STREAM;
     }
 
@@ -150,17 +157,27 @@ public class TVFScanNode extends FileQueryScanNode {
             needSplit = FileSplitter.needSplitForCountPushdown(parallelNum, numBackends, totalFileNum);
         }
 
+        boolean formatSplittable = isFormatSplittable();
         long targetFileSplitSize = determineTargetFileSplitSize(fileStatuses);
+        boolean avro = getFileFormatType() == TFileFormatType.FORMAT_AVRO;
 
         for (TBrokerFileStatus fileStatus : fileStatuses) {
             try {
+                // A chunked HTTP body has no HEAD length. Keep it as one open-ended OCF range.
+                if (avro && tableValuedFunction.getTFileType() == TFileType.FILE_HTTP && fileStatus.getSize() < 0) {
+                    splits.add(new FileSplit(LocationPath.of(fileStatus.getPath()), 0, -1, -1,
+                            fileStatus.getModificationTime(), null, null));
+                    continue;
+                }
                 splits.addAll(fileSplitter.splitFile(
                         LocationPath.of(fileStatus.getPath()),
-                        targetFileSplitSize,
+                        avro ? AvroFileSplitSize.bounded(fileStatus.getSize(), targetFileSplitSize)
+                                : targetFileSplitSize,
                         null,
                         fileStatus.getSize(),
                         fileStatus.getModificationTime(),
-                        fileStatus.isSplitable && needSplit,
+                        fileStatus.isSplitable && needSplit && formatSplittable,
+                        tableValuedFunction.getTFileCompressType(),
                         null,
                         FileSplitCreator.DEFAULT));
             } catch (IOException e) {
@@ -171,6 +188,32 @@ public class TVFScanNode extends FileQueryScanNode {
         return splits;
     }
 
+    private boolean isFormatSplittable() {
+        TFileFormatType format = tableValuedFunction.getTFileFormatType();
+        if (format == TFileFormatType.FORMAT_JSON) {
+            // Document mode parses each range as a complete JSON value, including implicit array mode.
+            return getFileAttributes().isReadJsonByLine();
+        }
+        if (Util.isCsvFormat(format) || format == TFileFormatType.FORMAT_TEXT) {
+            TFileAttributes attributes = getFileAttributes();
+            if (Util.isCsvFormat(format) && attributes.getTextParams().getEnclose() != 0) {
+                // A byte boundary may lie inside a quoted multiline field; ranges cannot recover quote state.
+                return false;
+            }
+            int skippedLines = attributes.getSkipLines();
+            // Header modes override skip_lines in the reader.
+            if (FileFormatProperties.FORMAT_CSV_WITH_NAMES.equalsIgnoreCase(attributes.getHeaderType())) {
+                skippedLines = 1;
+            } else if (FileFormatProperties.FORMAT_CSV_WITH_NAMES_AND_TYPES
+                    .equalsIgnoreCase(attributes.getHeaderType())) {
+                skippedLines = 2;
+            }
+            // Non-first ranges skip one partial record, but cannot consume a remaining multi-record prefix.
+            return skippedLines <= 1;
+        }
+        return true;
+    }
+
     @Override
     protected TColumnCategory classifyColumn(SlotDescriptor slot, List<String> partitionKeys) {
         if (slot.getColumn().getName().startsWith(Column.GLOBAL_ROWID_COL)) {
@@ -179,9 +222,20 @@ public class TVFScanNode extends FileQueryScanNode {
         return super.classifyColumn(slot, partitionKeys);
     }
 
-    private long determineTargetFileSplitSize(List<TBrokerFileStatus> fileStatuses) {
-        if (sessionVariable.getFileSplitSize() > 0) {
-            return sessionVariable.getFileSplitSize();
+    @Override
+    protected long coarseSplitSizeForBeRefinement() {
+        // HTTP discovery has no stable mtime/version. BE refuses refinement for that identity,
+        // so a coarse FE range would lose the parallelism supplied by legacy byte ranges.
+        return tableValuedFunction.getTFileType() == TFileType.FILE_HTTP
+                ? -1 : super.coarseSplitSizeForBeRefinement();
+    }
+
+    private long determineTargetFileSplitSize(List<TBrokerFileStatus> fileStatuses) throws UserException {
+        TFileFormatType format = getFileFormatType();
+        long explicitSize = sessionVariable.getFileSplitSize();
+        if (explicitSize > 0 && format != TFileFormatType.FORMAT_AVRO) {
+            return selectFeSplitSizeForBe(explicitSize, format,
+                    !isTableLevelCountStarPushdown());
         }
         long result = sessionVariable.getMaxInitialSplitSize();
         long totalFileSize = 0;
@@ -193,9 +247,16 @@ public class TVFScanNode extends FileQueryScanNode {
                 exceedInitialThreshold = true;
             }
         }
-        result = exceedInitialThreshold ? sessionVariable.getMaxSplitSize() : result;
-        result = applyMaxFileSplitNumLimit(result, totalFileSize);
-        return result;
+        if (explicitSize > 0) {
+            // Avro has no BE refinement: honor the FE request and retain its descriptor cap.
+            result = explicitSize;
+        } else if (exceedInitialThreshold) {
+            result = sessionVariable.getMaxSplitSize();
+        }
+        result = selectFeSplitSizeForBe(result, format, !isTableLevelCountStarPushdown());
+        // Coarse sizing must not replace the independent non-batch FE memory bound. For example,
+        // max_file_split_num=1 still keeps a 2 GiB file whole with the 512 MiB coarse target.
+        return applyMaxFileSplitNumLimit(result, totalFileSize);
     }
 
     @Override

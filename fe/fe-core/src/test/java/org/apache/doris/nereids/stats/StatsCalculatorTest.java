@@ -24,6 +24,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.Pair;
@@ -34,12 +35,20 @@ import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.WhenClause;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DaysAdd;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.WeekOfYear;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Year;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -54,8 +63,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.LogicalPlanBuilder;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -100,6 +111,36 @@ public class StatsCalculatorTest {
                 new LogicalProperties(Collections::emptyList, () -> DataTrait.EMPTY_TRAIT));
         group.getLogicalExpressions().remove(0);
         return group;
+    }
+
+    @Test
+    public void nullableProjectionPreservesUnknownNullCount() {
+        SlotReference date = new SlotReference("d", DateV2Type.INSTANCE, true);
+        ColumnStatistic input = new ColumnStatisticBuilder(100).setNdv(54).setNullCountUnknown().build();
+        Statistics source = new Statistics(100, Map.of(date, input));
+        Alias weekOfYear = new Alias(new WeekOfYear(date), "w");
+        LogicalProject<?> project = new LogicalProject<>(List.of(weekOfYear), scan1);
+        StatsCalculator calculator = new StatsCalculator(null);
+        Statistics projected = calculator.computeProject(project, source);
+        Expression week = weekOfYear.toSlot();
+        LogicalTopN<?> topN = new LogicalTopN<>(Collections.emptyList(), 100, 0, project);
+        Statistics limited = calculator.computeTopN(topN, projected);
+        Assertions.assertEquals(0.5, new FilterEstimation().estimate(new IsNull(week), limited).getRowCount());
+        Assertions.assertTrue(limited.findColumnStatistics(week).nullCountUnknown);
+        Assertions.assertTrue(ExpressionEstimation.estimate(new Year(date), source).nullCountUnknown);
+        Assertions.assertTrue(ExpressionEstimation.estimate(
+                new EqualTo(new IntegerLiteral(1), week), projected).nullCountUnknown);
+
+        IsNull condition = new IsNull(week);
+        IntegerLiteral one = new IntegerLiteral(1);
+        Assertions.assertTrue(ExpressionEstimation.estimate(new If(condition, one, week), projected).nullCountUnknown);
+        CaseWhen conditional = new CaseWhen(List.of(new WhenClause(condition, week)), one);
+        Assertions.assertTrue(ExpressionEstimation.estimate(conditional, projected).nullCountUnknown);
+        ColumnStatistic zero = new ColumnStatisticBuilder(input).setNumNulls(0).build();
+        Statistics mixed = new Statistics(100, Map.of(date, zero, week, input));
+        Assertions.assertTrue(ExpressionEstimation.estimate(new DaysAdd(date, week), mixed).nullCountUnknown);
+        Assertions.assertFalse(ExpressionEstimation.estimate(new WeekOfYear(date),
+                new Statistics(100, Map.of(date, zero))).nullCountUnknown);
     }
 
     @Test
@@ -284,6 +325,31 @@ public class StatsCalculatorTest {
         }
     }
 
+    @Test
+    public void testExplicitScanRowsDoNotInvalidateWholeIndexNdv() {
+        ColumnStatistic tableStatistic = new ColumnStatisticBuilder(100_000).setNdv(50_000).build();
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, tableStatistic, null, true, false)) {
+            CascadesContext context = Mockito.mock(CascadesContext.class);
+            Mockito.when(context.getConnectContext()).thenReturn(ConnectContext.get());
+            Assertions.assertEquals(4, fixture.computeOlapScan().getRowCount());
+            Assertions.assertTrue(StatsCalculator.disableJoinReorderIfStatsInvalid(
+                    ImmutableList.of(fixture.scan), context).isEmpty());
+            Assertions.assertFalse(context.getConnectContext().getSessionVariable().isDisableJoinReorder());
+        }
+    }
+
+    @Test
+    public void testExplicitScanRowsKeepInjectedColumnStatistics() {
+        PartitionColumnStatistic partitionStatistic = new PartitionColumnStatisticBuilder(4)
+                .setNdv(newHll128(2)).build();
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(
+                true, newTableStatistic(2), partitionStatistic, true, true)) {
+            Statistics statistics = fixture.computeOlapScan();
+            Assertions.assertEquals(4, statistics.getRowCount());
+            Assertions.assertEquals(2, statistics.findColumnStatistics(fixture.slot).ndv);
+        }
+    }
+
     private static ColumnStatistic newTableStatistic(double ndv) {
         return new ColumnStatisticBuilder(12)
                 .setNdv(ndv)
@@ -311,6 +377,12 @@ public class StatsCalculatorTest {
      */
     private static MockPartitionPrunedScan mockPartitionPrunedScan(boolean enablePartitionStatics,
             ColumnStatistic tableStatistic, PartitionColumnStatistic partitionStatistic) {
+        return mockPartitionPrunedScan(enablePartitionStatics, tableStatistic, partitionStatistic, false, false);
+    }
+
+    private static MockPartitionPrunedScan mockPartitionPrunedScan(boolean enablePartitionStatics,
+            ColumnStatistic tableStatistic, PartitionColumnStatistic partitionStatistic,
+            boolean explicitScanEstimate, boolean userInjected) {
         ConnectContext previousContext = ConnectContext.get();
         ConnectContext connectContext = new ConnectContext();
         connectContext.setThreadLocalInfo();
@@ -321,7 +393,7 @@ public class StatsCalculatorTest {
         StatisticsCache statisticsCache = Mockito.mock(StatisticsCache.class);
         StatisticsCache.OlapTableStatistics olapTableStatistics
                 = Mockito.mock(StatisticsCache.OlapTableStatistics.class);
-        OlapTable table = Mockito.mock(OlapTable.class);
+        OlapTable table = explicitScanEstimate ? Mockito.mock(OlapTableWrapper.class) : Mockito.mock(OlapTable.class);
         LogicalOlapScan scan = Mockito.mock(LogicalOlapScan.class);
         Partition selectedPartition = Mockito.mock(Partition.class);
 
@@ -333,7 +405,6 @@ public class StatsCalculatorTest {
 
         Mockito.when(env.getAnalysisManager()).thenReturn(analysisManager);
         Mockito.when(env.getStatisticsCache()).thenReturn(statisticsCache);
-        Mockito.when(statisticsCache.getOlapTableStats(scan)).thenReturn(olapTableStatistics);
         Mockito.when(olapTableStatistics.getColumnStatistics("val", connectContext)).thenReturn(tableStatistic);
         if (partitionStatistic != null) {
             Mockito.when(olapTableStatistics.getPartitionColumnStatistics("p1", "val", connectContext))
@@ -347,6 +418,19 @@ public class StatsCalculatorTest {
         Mockito.when(table.getBaseIndexId()).thenReturn(baseIndexId);
         Mockito.when(table.getRowCountForIndex(baseIndexId, true)).thenReturn(12L);
         Mockito.when(table.getRowCountForPartitionIndex(selectedPartitionId, baseIndexId, true)).thenReturn(4L);
+        if (explicitScanEstimate) {
+            OlapTable origin = Mockito.mock(OlapTable.class);
+            Mockito.when(((OlapTableWrapper) table).getOriginTable()).thenReturn(origin);
+            Mockito.when(((OlapTableWrapper) table).hasRowCountEstimates(baseIndexId)).thenReturn(true);
+            Mockito.when(statisticsCache.getOlapTableStats(origin, baseIndexId)).thenReturn(olapTableStatistics);
+        } else {
+            Mockito.when(statisticsCache.getOlapTableStats(scan)).thenReturn(olapTableStatistics);
+        }
+        if (userInjected) {
+            TableStatsMeta tableStats = Mockito.mock(TableStatsMeta.class);
+            tableStats.userInjected = true;
+            Mockito.when(analysisManager.findTableStatsStatus(table.getId())).thenReturn(tableStats);
+        }
         Mockito.when(table.getPartitionNum()).thenReturn(3);
         Mockito.when(table.getPartition(selectedPartitionId)).thenReturn(selectedPartition);
         Mockito.when(table.getQualifiedDbName()).thenReturn("test");

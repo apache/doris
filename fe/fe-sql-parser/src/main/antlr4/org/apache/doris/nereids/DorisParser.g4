@@ -150,6 +150,51 @@ statementBase
     | analyzeStatsStatement
     | transactionStatement
     | grantRevokeStatement
+    | hboStatement
+    ;
+
+// HBO manual statistics management. 'HBO' is a lexer keyword which is also listed in nonReserved,
+// so it stays usable as an identifier everywhere else; the statement has to start with that token
+// rather than with a plain identifier, otherwise a statement which matches no alternative at all
+// (e.g. 'abcdefg') would enter these alternatives, consume the identifier and be reported as
+// "no viable alternative" instead of as the plain syntax error of an unknown statement. The
+// remaining words are not reserved: 'STATISTICS' and 'EXPANSION' are matched as identifiers and
+// validated in the logical plan builder. The more specific STATISTICS forms come first:
+// 'HBO DELETE EXPANSION <fp>' can only match the expansion alternative because the statistics
+// alternative would require an extra identifier token after the scope.
+hboStatement
+    // 'VALUE' / 'TYPE' / 'STRUCT' are non reserved words, i.e. they are also valid identifiers, so
+    // the parameter names are matched with hboWord (plain identifiers only) to keep
+    // 'SET STATISTICS VALUE=1 TYPE=EXACT' distinguishable from 'SET STATISTICS VALUE=1 FINGERPRINT=..'
+    : HBO SET scope=identifier? statistics=identifier
+          hboSetParam+                                                 #hboSetStatistics
+    | HBO DELETE staleWord=identifier statistics=identifier
+          (olderWord=identifier olderThan=INTEGER_VALUE)?               #hboDeleteStaleStatistics
+    | HBO DELETE scope=identifier? statistics=identifier
+          fingerprintWord=hboWord EQ fingerprint=STRING_LITERAL      #hboDeleteStatistics
+    | HBO SHOW scope=identifier? statistics=identifier (FULL)?
+          (LIKE likePattern=STRING_LITERAL)?                           #hboShowStatistics
+    ;
+
+// one named parameter of HBO SET STATISTICS: they are collected in any order and validated in the
+// logical plan builder, so a wrong, repeated or unknown parameter gives a readable error
+hboSetParam
+    : VALUE EQ value=(INTEGER_VALUE | DECIMAL_VALUE)                   #hboSetValue
+    | TYPE EQ typeName=identifier                                      #hboSetType
+    | STRUCT EQ structCanonical=STRING_LITERAL                         #hboSetStruct
+    | fingerprintWord=hboWord EQ fingerprint=STRING_LITERAL            #hboSetFingerprint
+    | valueWord=hboWord EQ valueName=identifier                        #hboSetWord
+    // a parameter name which is not one of the words above, with any value shape, so that a typo
+    // like FOO=1 is reported as an unknown parameter instead of as a parser error
+    | unknownWord=hboWord EQ unknownString=STRING_LITERAL              #hboSetUnknown
+    | unknownWord=hboWord EQ unknownNumber=(INTEGER_VALUE | DECIMAL_VALUE)   #hboSetUnknown
+    | unknownWord=hboWord EQ unknownName=identifier                    #hboSetUnknown
+    ;
+
+// hbo parameter name: deliberately not 'identifier' (which includes the non reserved keywords)
+hboWord
+    : IDENTIFIER
+    | quotedIdentifier
     ;
 
 queryOrDmlStatement
@@ -373,10 +418,6 @@ nonExplainableDmlStatement
         TO filePath=STRING_LITERAL
         (propertyClause)?
         (withRemoteStorageSystem)?                                     #export
-    | COPY INTO selectHint? name=multipartIdentifier columns=identifierList? FROM
-            (stageAndPattern | (LEFT_PAREN SELECT selectColumnClause
-                FROM stageAndPattern whereClause? RIGHT_PAREN))
-            properties=propertyClause?                                 #copyInto
     | TRUNCATE TABLE multipartIdentifier specifiedPartition?  FORCE?   #truncateTable
     ;
 
@@ -469,7 +510,6 @@ createStatement
 		LEFT_PAREN dictionaryColumnDefs RIGHT_PAREN
         LAYOUT LEFT_PAREN layoutType=identifier RIGHT_PAREN
         properties=propertyClause?         # createDictionary
-    | CREATE STAGE (IF NOT EXISTS)? name=identifier properties=propertyClause?      #createStage
     | CREATE STORAGE VAULT (IF NOT EXISTS)?
         name=identifierOrText properties=propertyClause?                            #createStorageVault
     | CREATE INVERTED INDEX ANALYZER (IF NOT EXISTS)?
@@ -501,6 +541,7 @@ alterStatement
       (MODIFY commentSpec |
       (LEFT_PAREN cols=simpleColumnDefs RIGHT_PAREN)?
       (COMMENT STRING_LITERAL)? AS query)                                                   #alterView
+    | ALTER VIEW name=multipartIdentifier operation=(ADD | MODIFY) DIALECT AS query         #alterViewDialect
     | ALTER CATALOG name=identifier RENAME newName=identifier                               #alterCatalogRename
     | ALTER ROLE role=identifierOrText commentSpec                                          #alterRole
     | ALTER STORAGE VAULT name=multipartIdentifier properties=propertyClause                #alterStorageVault
@@ -549,6 +590,7 @@ alterStatement
     | ALTER COLOCATE GROUP name=multipartIdentifier
         SET LEFT_PAREN propertyItemList RIGHT_PAREN                                         #alterColocateGroup
     | ALTER USER (IF EXISTS)? grantUserIdentify
+        (retainCurrent=RETAIN CURRENT PASSWORD | discardOld=DISCARD OLD PASSWORD)?
         passwordOption requireClause? commentSpec?                                          #alterUser
     ;
 
@@ -578,7 +620,6 @@ dropStatement
         ON tableName=multipartIdentifier
         (FOR (userIdentify | ROLE roleName=identifier))?                        #dropRowPolicy
     | DROP DICTIONARY (IF EXISTS)? name=multipartIdentifier                     #dropDictionary
-    | DROP STAGE (IF EXISTS)? name=identifier                                   #dropStage
     | DROP VIEW (IF EXISTS)? name=multipartIdentifier                           #dropView
     | DROP INVERTED INDEX ANALYZER (IF EXISTS)? name=identifier                 #dropIndexAnalyzer
     | DROP INVERTED INDEX TOKENIZER (IF EXISTS)? name=identifier                #dropIndexTokenizer
@@ -604,7 +645,7 @@ showStatement
     | SHOW EXPORT ((FROM | IN) database=multipartIdentifier)? wildWhere?
         sortClause? limitClause?                                                    #showExport
     | SHOW LAST INSERT                                                              #showLastInsert
-    | SHOW ((CHAR SET) | CHARSET)                                                   #showCharset
+    | SHOW ((CHAR SET) | CHARSET) wildWhere?                                        #showCharset
     | SHOW DELETE ((FROM | IN) database=multipartIdentifier)?                       #showDelete
     | SHOW CREATE statementScope? FUNCTION functionIdentifier
         LEFT_PAREN functionArguments? RIGHT_PAREN
@@ -648,6 +689,7 @@ showStatement
     | SHOW STORAGE POLICY (USING (FOR policy=identifierOrText)?)?                   #showStoragePolicy   
     | SHOW SQL_BLOCK_RULE (FOR ruleName=identifier)?                                #showSqlBlockRule
     | SHOW CREATE VIEW name=multipartIdentifier                                     #showCreateView
+    | SHOW VIEW DIALECTS FROM name=multipartIdentifier                              #showViewDialects
     | SHOW CREATE STORAGE VAULT identifier                                          #showCreateStorageVault
     | SHOW DATA TYPES                                                               #showDataTypes
     | SHOW DATA (ALL)? (FROM tableName=multipartIdentifier)?
@@ -657,7 +699,6 @@ showStatement
     | SHOW (WARNINGS | ERRORS) limitClause?                                         #showWarningErrors
     | SHOW COUNT LEFT_PAREN ASTERISK RIGHT_PAREN (WARNINGS | ERRORS)                #showWarningErrorCount
     | SHOW BACKENDS                                                                 #showBackends
-    | SHOW STAGES                                                                   #showStages
     | SHOW REPLICA DISTRIBUTION FROM baseTableRef                                   #showReplicaDistribution
     | SHOW RESOURCES wildWhere? sortClause? limitClause?                            #showResources
     | SHOW STREAM? LOAD ((FROM | IN) database=identifier)? wildWhere?
@@ -697,8 +738,6 @@ showStatement
     | SHOW TRANSACTION ((FROM | IN) database=multipartIdentifier)? wildWhere?       #showTransaction
     | SHOW REPLICA STATUS FROM baseTableRef whereClause?                            #showReplicaStatus
     | SHOW WORKLOAD GROUPS (LIKE STRING_LITERAL)?                                   #showWorkloadGroups
-    | SHOW COPY ((FROM | IN) database=identifier)?
-        whereClause? sortClause? limitClause?                                       #showCopy
     | SHOW QUERY STATS ((FOR database=identifier)
             | (FROM tableName=multipartIdentifier (ALL VERBOSE?)?))?                #showQueryStats
     | SHOW (KEY | KEYS | INDEX | INDEXES)
@@ -883,8 +922,8 @@ adminStatement
         (COMMA backends+=STRING_LITERAL)* RIGHT_PAREN)?                             #adminCancelRebalanceDisk
     | ADMIN DIAGNOSE TABLET tabletId=INTEGER_VALUE                                  #adminDiagnoseTablet
     | ADMIN SHOW REPLICA STATUS FROM baseTableRef (WHERE STATUS EQ|NEQ STRING_LITERAL)?   #adminShowReplicaStatus
-    | ADMIN COMPACT TABLE baseTableRef (WHERE TYPE EQ STRING_LITERAL)?              #adminCompactTable
-    | ADMIN COMPACT TABLET tabletId=INTEGER_VALUE WHERE TYPE EQ STRING_LITERAL       #adminCompactTablet
+    | ADMIN COMPACT TABLE baseTableRef compactionTypeClause                         #adminCompactTable
+    | ADMIN COMPACT TABLET tabletId=INTEGER_VALUE compactionTypeClause               #adminCompactTablet
     | ADMIN CHECK tabletList properties=propertyClause?                             #adminCheckTablets
     | ADMIN SHOW TABLET STORAGE FORMAT VERBOSE?                                     #adminShowTabletStorageFormat
     | ADMIN SET (FRONTEND | (ALL FRONTENDS)) CONFIG
@@ -906,6 +945,10 @@ adminStatement
     | ADMIN DROP CLUSTER SNAPSHOT WHERE (key=identifier) EQ (value=STRING_LITERAL)  #adminDropClusterSnapshot
     | ADMIN SET CLUSTER SNAPSHOT FEATURE (ON | OFF)                                 #adminSetClusterSnapshotFeatureSwitch
     | ADMIN ROTATE TDE ROOT KEY properties=propertyClause?                          #adminRotateTdeRootKey
+    ;
+
+compactionTypeClause
+    : PROPERTIES LEFT_PAREN propertyItem RIGHT_PAREN
     ;
 
 roleMappingRuleClause
@@ -943,12 +986,12 @@ grantRevokeStatement
     : GRANT privilegeList ON multipartIdentifierOrAsterisk
         TO (userIdentify | ROLE identifierOrText)                                           #grantTablePrivilege
     | GRANT privilegeList ON
-        (RESOURCE | CLUSTER | COMPUTE GROUP | STAGE | STORAGE VAULT | WORKLOAD GROUP)
+        (RESOURCE | CLUSTER | COMPUTE GROUP | STORAGE VAULT | WORKLOAD GROUP)
         identifierOrTextOrAsterisk TO (userIdentify | ROLE identifierOrText)                #grantResourcePrivilege
     | GRANT roles+=identifierOrText (COMMA roles+=identifierOrText)* TO userIdentify        #grantRole
     | REVOKE roles+=identifierOrText (COMMA roles+=identifierOrText)* FROM userIdentify     #revokeRole
     | REVOKE privilegeList ON
-        (RESOURCE | CLUSTER | COMPUTE GROUP | STAGE | STORAGE VAULT | WORKLOAD GROUP)
+        (RESOURCE | CLUSTER | COMPUTE GROUP | STORAGE VAULT | WORKLOAD GROUP)
         identifierOrTextOrAsterisk FROM (userIdentify | ROLE identifierOrText)              #revokeResourcePrivilege
     | REVOKE privilegeList ON multipartIdentifierOrAsterisk
         FROM (userIdentify | ROLE identifierOrText)                                         #revokeTablePrivilege
@@ -1238,7 +1281,8 @@ optionWithoutType
     | NAMES (charsetName=identifierOrText | DEFAULT)
         (COLLATE collateName=identifierOrText | DEFAULT)?               #setCollate
     | PASSWORD (FOR userIdentify)? EQ (pwd=STRING_LITERAL
-        | (isPlain=PASSWORD LEFT_PAREN pwd=STRING_LITERAL RIGHT_PAREN)) #setPassword
+        | (isPlain=PASSWORD LEFT_PAREN pwd=STRING_LITERAL RIGHT_PAREN))
+        (retainCurrent=RETAIN CURRENT PASSWORD)?                        #setPassword
     | LDAP_ADMIN_PASSWORD EQ (pwd=STRING_LITERAL
         | (PASSWORD LEFT_PAREN pwd=STRING_LITERAL RIGHT_PAREN))         #setLdapAdminPassword
     | variable                                                          #setVariableWithoutType
@@ -1267,11 +1311,6 @@ useStatement
      : SWITCH catalog=identifier                                                        #switchCatalog
      | USE (catalog=identifier DOT)? database=identifier                                #useDatabase
      | USE ((catalog=identifier DOT)? database=identifier)? ATSIGN cluster=identifier   #useCloudCluster
-    ;
-
-stageAndPattern
-    : ATSIGN (stage=identifier | TILDE)
-        (LEFT_PAREN pattern=STRING_LITERAL RIGHT_PAREN)?
     ;
 
 describeStatement
@@ -2141,6 +2180,8 @@ dataType
     | AGG_STATE LT functionNameIdentifier
         LEFT_PAREN dataTypes+=dataTypeWithNullable
         (COMMA dataTypes+=dataTypeWithNullable)* RIGHT_PAREN GT     #aggStateDataType
+    | spatialType=(GEOMETRY | GEOGRAPHY) (LEFT_PAREN crs=STRING_LITERAL
+      (COMMA algorithm=STRING_LITERAL)? RIGHT_PAREN)?              #spatialDataType
     | primitiveColType (LEFT_PAREN (INTEGER_VALUE | ASTERISK)
       (COMMA INTEGER_VALUE)* RIGHT_PAREN)?                          #primitiveDataType
     ;
@@ -2180,6 +2221,7 @@ primitiveColType
     | type=IPV6
     | type=UUID
     | type=VARBINARY
+    | type=FILE
     | type=VARIANT
     | type=ALL
     ;
@@ -2375,6 +2417,7 @@ nonReserved
     | DIAGNOSIS
     | DICTIONARIES
     | DICTIONARY
+    | DISCARD
     | DISTINCTPC
     | DISTINCTPCSA
     | DO
@@ -2415,6 +2458,8 @@ nonReserved
     | FUNCTION
     | GENERATED
     | GENERIC
+    | GEOGRAPHY
+    | GEOMETRY
     | GLOBAL
     | GRAPH
     | GROUPING
@@ -2515,6 +2560,7 @@ nonReserved
     | OF
     | OFF
     | OFFSET
+    | OLD
     | ONLY
     | OPEN
     | OPTIMIZE
@@ -2661,6 +2707,8 @@ nonReserved
     | VERSIONS
     | VIEW
     | VIEWS
+    | DIALECT
+    | DIALECTS
     | WARM
     | WARNINGS
     | WEEK
@@ -2668,4 +2716,5 @@ nonReserved
     | YEAR
     | YEAR_MONTH
 //--DEFAULT-NON-RESERVED-END
+    | HBO
     ;

@@ -23,6 +23,7 @@
 #include <arrow/type_fwd.h>
 #include <glog/logging.h>
 
+#include "common/logging.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/block/column_numbers.h"
@@ -44,13 +45,11 @@
 #include "udf/python/python_env.h"
 #include "udf/python/python_server.h"
 #include "udf/python/python_udf_meta.h"
-#include "util/timezone_utils.h"
 
 namespace doris {
 
 PythonUDTFFunction::PythonUDTFFunction(const TFunction& t_fn) : TableFunction(), _t_fn(t_fn) {
     _fn_name = _t_fn.name.function_name;
-    TimezoneUtils::find_cctz_time_zone(TimezoneUtils::default_time_zone, _timezone_obj);
 
     // Like Java UDTF, FE passes the element type T, and we wrap it into array<T> here
     // This makes the behavior consistent with Java UDTF
@@ -58,9 +57,16 @@ PythonUDTFFunction::PythonUDTFFunction(const TFunction& t_fn) : TableFunction(),
     _return_type = make_nullable(std::make_shared<DataTypeArray>(make_nullable(element_type)));
 }
 
-Status PythonUDTFFunction::open() {
+Status PythonUDTFFunction::open(RuntimeState* state) {
+    _timezone = state->timezone();
+    _timezone_obj = state->timezone_obj();
+
     PythonUDFMeta python_udf_meta;
     python_udf_meta.id = _t_fn.id;
+    python_udf_meta.pool_size = _t_fn.__isset.pool_size ? _t_fn.pool_size : 3;
+    python_udf_meta.auto_suspend = _t_fn.__isset.auto_suspend
+                                           ? _t_fn.auto_suspend
+                                           : PythonUDFMeta::DEFAULT_AUTO_SUSPEND_SECONDS;
     python_udf_meta.name = _t_fn.name.function_name;
     python_udf_meta.symbol = _t_fn.scalar_fn.symbol;
 
@@ -78,11 +84,14 @@ Status PythonUDTFFunction::open() {
     }
 
     python_udf_meta.client_type = PythonClientType::UDTF;
+    python_udf_meta.datetime_naive = PythonUDFMeta::uses_naive_datetime(_t_fn);
+    python_udf_meta.timezone = _timezone;
 
+    std::shared_ptr<UserFunctionCacheEntry> package_cache_entry;
     if (python_udf_meta.type == PythonUDFLoadType::MODULE) {
         RETURN_IF_ERROR(UserFunctionCache::instance()->get_pypath(
                 python_udf_meta.id, python_udf_meta.location, python_udf_meta.checksum,
-                &python_udf_meta.location));
+                &python_udf_meta.location, &package_cache_entry));
     }
 
     PythonVersion version;
@@ -105,8 +114,8 @@ Status PythonUDTFFunction::open() {
     python_udf_meta.always_nullable = python_udf_meta.return_type->is_nullable();
     RETURN_IF_ERROR(python_udf_meta.check());
 
-    RETURN_IF_ERROR(
-            PythonServerManager::instance().get_client(python_udf_meta, version, &_udtf_client));
+    RETURN_IF_ERROR(PythonServerManager::instance().get_client(
+            python_udf_meta, version, &_udtf_client, nullptr, std::move(package_cache_entry)));
 
     if (!_udtf_client) {
         return Status::InternalError("Failed to create Python UDTF client");
@@ -135,8 +144,8 @@ Status PythonUDTFFunction::process_init(Block* block, RuntimeState* state) {
     }
     int64_t input_rows = block->rows();
     std::shared_ptr<arrow::RecordBatch> input_batch;
-    PythonArrowBlockConvertor converter(input_block, TimezoneUtils::default_time_zone,
-                                        _timezone_obj);
+    PythonArrowBlockConvertor converter(input_block, _timezone, _timezone_obj,
+                                        PythonUDFMeta::uses_naive_datetime(_t_fn));
     RETURN_IF_ERROR(converter.init());
     if (child_column_idxs.empty()) {
         RETURN_IF_ERROR(

@@ -69,6 +69,8 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.annotations.SerializedName;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -322,7 +324,6 @@ public abstract class LoadJob extends AbstractTxnStateChangeCallback
     private void initDefaultJobProperties() {
         long timeout = Config.broker_load_default_timeout_second;
         switch (jobType) {
-            case COPY:
             case BROKER:
                 timeout = Config.broker_load_default_timeout_second;
                 break;
@@ -834,7 +835,12 @@ public abstract class LoadJob extends AbstractTxnStateChangeCallback
     }
 
     public static LoadJob read(DataInput in) throws IOException {
-        return GsonUtils.GSON.fromJson(Text.readString(in), LoadJob.class);
+        // Old images and CREATE_LOAD_JOB journal entries can contain retired COPY jobs.
+        JsonObject record = JsonParser.parseString(Text.readString(in)).getAsJsonObject();
+        if (record.has("clazz") && "CopyJob".equals(record.get("clazz").getAsString())) {
+            return null;
+        }
+        return GsonUtils.GSON.fromJson(record, LoadJob.class);
     }
 
     @Override

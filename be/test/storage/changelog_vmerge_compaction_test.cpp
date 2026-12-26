@@ -66,6 +66,8 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
 
@@ -180,11 +182,8 @@ protected:
                                                      const SegmentsOverlapPB& overlap,
                                                      uint32_t max_rows_per_segment, Version version,
                                                      bool enable_changelog) {
-        static int64_t inc_id = 0;
         RowsetWriterContext context;
-        RowsetId rowset_id;
-        rowset_id.init(++inc_id);
-        context.rowset_id = rowset_id;
+        context.rowset_id = _engine->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.rowset_state = VISIBLE;
         context.tablet_schema = tablet_schema;
@@ -283,8 +282,7 @@ protected:
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
 
         RowsetReaderSharedPtr reader;
@@ -455,13 +453,15 @@ protected:
         paths.emplace_back(_absolute_dir, 1024000000);
         auto dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         ASSERT_TRUE(dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(dirs));
+        _tmp_file_dirs_scope.install(std::move(dirs));
     }
 
     void TearDown() override {
-        ExecEnv::GetInstance()->set_tmp_file_dir(nullptr);
+        _tmp_file_dirs_scope.restore();
         ChangelogVmergeCompactionTest::TearDown();
     }
+
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
 };
 
 TEST_P(RowTtlFullCompactionTest, RespectsDeleteBitmapAtCompactionVersion) {
@@ -517,10 +517,7 @@ TEST_P(RowTtlFullCompactionTest, RespectsDeleteBitmapAtCompactionVersion) {
         ASSERT_TRUE(rowset->create_reader(&reader).ok());
         readers.push_back(std::move(reader));
     }
-    auto old_group_size = config::vertical_compaction_num_columns_per_group;
-    config::vertical_compaction_num_columns_per_group = 1;
-    Defer restore_group_size(
-            [&] { config::vertical_compaction_num_columns_per_group = old_group_size; });
+    test::set_config(config::vertical_compaction_num_columns_per_group, 1);
     Merger::Statistics stats;
     Status status;
     if (vertical) {

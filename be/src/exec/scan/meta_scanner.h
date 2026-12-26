@@ -53,7 +53,7 @@ public:
 
     Status _open_impl(RuntimeState* state) override;
     Status close(RuntimeState* state) override;
-    Status init(RuntimeState* state, const VExprContextSPtrs& conjuncts) override;
+    Status init(RuntimeState* state);
 
 protected:
     Status _get_block_impl(RuntimeState* state, Block* block, bool* eos) override;
@@ -83,6 +83,14 @@ private:
                                            TFetchSchemaTableDataRequest* request);
     Status _build_partition_values_metadata_request(const TMetaScanRange& meta_scan_range,
                                                     TFetchSchemaTableDataRequest* request);
+    // Pure request assembly, kept static so unit tests can exercise it without
+    // constructing a full Scanner/RuntimeState graph.
+    static Status _build_connector_table_function_metadata_request(
+            const TMetaScanRange& meta_scan_range, const TUserIdentity& user_identity,
+            TFetchSchemaTableDataRequest* request);
+    static Status _build_lance_index_entries_metadata_request(
+            const TMetaScanRange& meta_scan_range, const TUserIdentity& user_identity,
+            TFetchSchemaTableDataRequest* request);
     bool _meta_eos;
     TupleId _tuple_id;
     TUserIdentity _user_identity;

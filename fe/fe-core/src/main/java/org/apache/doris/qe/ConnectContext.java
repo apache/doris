@@ -31,6 +31,7 @@ import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.TimeStampNsLiteral;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedQuery;
 import org.apache.doris.arrowflight.results.FlightSqlChannel;
 import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.authentication.Principal;
@@ -82,11 +83,13 @@ import org.apache.doris.task.LoadTaskInfo;
 import org.apache.doris.thrift.TResultSinkType;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.thrift.TUserIdentity;
 import org.apache.doris.transaction.TransactionEntry;
 import org.apache.doris.transaction.TransactionStatus;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.apache.commons.lang3.StringUtils;
@@ -276,6 +279,17 @@ public class ConnectContext {
     // it's default thread-safe
     private boolean isProxy = false;
 
+    // Set only by client authentication. Internal jobs construct unrestricted execution contexts.
+    private boolean passwordResetRequired;
+
+    public boolean isPasswordResetRequired() {
+        return passwordResetRequired;
+    }
+
+    public void setPasswordResetRequired(boolean passwordResetRequired) {
+        this.passwordResetRequired = passwordResetRequired;
+    }
+
     public void setUserQueryTimeout(int queryTimeout) {
         if (queryTimeout > 0) {
             sessionVariable.setQueryTimeoutS(queryTimeout);
@@ -458,6 +472,39 @@ public class ConnectContext {
     public ConnectContext(ProtocolAdapter protocolAdapter) {
         this.protocolAdapter = protocolAdapter;
         init();
+    }
+
+    /**
+     * Isolate a read-only internal query from the client protocol and statement state while
+     * retaining the caller's session identity, name resolution and variable values.
+     * The caller still owns the session and its cleanup.
+     */
+    public ConnectContext createInternalQueryContext() {
+        return new ConnectContext(this);
+    }
+
+    private ConnectContext(ConnectContext parent) {
+        protocolAdapter = new MysqlProtocolAdapter(new DummyMysqlChannel());
+        command = MysqlCommand.COM_QUERY;
+        state = new QueryState();
+        sessionVariable = VariableMgr.cloneSessionVariable(parent.sessionVariable);
+        userVars.putAll(parent.userVars);
+        env = parent.env;
+        currentUserIdentity = parent.currentUserIdentity;
+        authenticatedPrincipal = parent.authenticatedPrincipal;
+        authenticatedRoles = parent.authenticatedRoles;
+        sessionContext = parent.sessionContext;
+        isTempUser = parent.isTempUser;
+        remoteIP = parent.remoteIP;
+        connectionId = parent.connectionId;
+        startTime = parent.startTime;
+        startTimeInstant = parent.startTimeInstant;
+        lastQueryId = parent.lastQueryId;
+        computeGroup = parent.computeGroup;
+        cloudCluster = parent.cloudCluster;
+        restoreNameSpaceContext(parent.getNameSpaceContext());
+        // Borrow the caller's temporary-table namespace without registering a new session.
+        sessionId = parent.sessionId;
     }
 
     /** The context of a MySQL client connection. */
@@ -725,6 +772,33 @@ public class ConnectContext {
         return currentUserIdentity;
     }
 
+    /** Snapshot the authenticated session for FE/BE metadata and forwarded statement RPCs. */
+    public TUserIdentity getCurrentUserIdentityForRpc() {
+        return currentUserIdentity.toThrift(getAuthenticatedRolesFor(currentUserIdentity));
+    }
+
+    /** Merge forwarded and local session roles only for the account they belong to. */
+    public Set<String> getAuthenticatedRolesFor(UserIdentity identity) {
+        Set<String> roles = identity.getAuthenticatedRoles();
+        if (!identity.equals(currentUserIdentity) || authenticatedRoles.isEmpty()) {
+            return roles;
+        }
+        if (roles.isEmpty()) {
+            return authenticatedRoles;
+        }
+        Set<String> merged = new HashSet<>(roles);
+        merged.addAll(authenticatedRoles);
+        return merged;
+    }
+
+    /** Restore session roles separately so retained account identities never inherit request authority. */
+    public void setCurrentUserIdentityFromRpc(TUserIdentity identity) {
+        setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithRoles(
+                identity.getUsername(), identity.getHost(), identity.is_domain, Collections.emptySet()));
+        setAuthenticatedRoles(identity.isSetAuthenticatedRoles()
+                ? identity.getAuthenticatedRoles() : Collections.emptySet());
+    }
+
     public Principal getAuthenticatedPrincipal() {
         return authenticatedPrincipal;
     }
@@ -874,11 +948,11 @@ public class ConnectContext {
     }
 
     // Arrow Flight SQL only.
-    public void addPreparedQuery(String preparedStatementId, String preparedQuery) {
+    public void addPreparedQuery(String preparedStatementId, PreparedQuery preparedQuery) {
         FlightProtocolAdapter.of(this).addPreparedQuery(preparedStatementId, preparedQuery);
     }
 
-    public String getPreparedQuery(String preparedStatementId) {
+    public PreparedQuery getPreparedQuery(String preparedStatementId) {
         return FlightProtocolAdapter.of(this).getPreparedQuery(preparedStatementId);
     }
 
@@ -1052,11 +1126,13 @@ public class ConnectContext {
     }
 
     // A request that failed after deferring its query: the query is cancelled on the backends, then
-    // its executor finalized (see FlightProtocolAdapter.cancelDeferredExecutors).
-    public void cancelFlightSqlDeferredExecutors(Status cancelReason) {
+    // its executor finalized (see FlightProtocolAdapter.cancelDeferredExecutors). Returns the ids of the
+    // queries it cancelled.
+    public List<TUniqueId> cancelFlightSqlDeferredExecutors(Status cancelReason) {
         if (protocolAdapter instanceof FlightProtocolAdapter) {
-            ((FlightProtocolAdapter) protocolAdapter).cancelDeferredExecutors(cancelReason);
+            return ((FlightProtocolAdapter) protocolAdapter).cancelDeferredExecutors(cancelReason);
         }
+        return Collections.emptyList();
     }
 
     /**
@@ -1455,6 +1531,10 @@ public class ConnectContext {
         int userQueryTimeout = getQueryTimeoutSFromProperty();
         if (userQueryTimeout > 0) {
             return userQueryTimeout;
+        }
+        Integer timeoutOverride = statementQueryTimeoutOverrideS;
+        if (timeoutOverride != null) {
+            return timeoutOverride;
         }
         return sessionVariable.getQueryTimeoutS();
     }
@@ -1911,5 +1991,63 @@ public class ConnectContext {
 
     public int getTotalInstanceNum() {
         return getAliveBeNumber() * getParallelInstanceNum();
+    }
+
+    // Optional statement-scoped query timeout override (in seconds) for outer statements whose
+    // internal execution carries its own effective timeout (e.g. REFRESH ... WITH DRY RUN).
+    // Volatile because ConnectPoolMgr's timeout checker reads getExecTimeoutS() from another thread.
+    private volatile Integer statementQueryTimeoutOverrideS;
+
+    public Integer getStatementQueryTimeoutOverrideS() {
+        return statementQueryTimeoutOverrideS;
+    }
+
+    public void setStatementQueryTimeoutOverrideS(Integer statementQueryTimeoutOverrideS) {
+        this.statementQueryTimeoutOverrideS = statementQueryTimeoutOverrideS;
+    }
+
+    // Canonical session variable names explicitly overridden by REFRESH /*+ SET_VAR(...) */ hints
+    // (or locked by MTMV refresh invariants) on an internal MTMV refresh context. MV query SQL
+    // SET_VAR hints must not clobber them.
+    private Set<String> overriddenSessionVars = Collections.emptySet();
+
+    public void setOverriddenSessionVars(Set<String> canonicalVarNames) {
+        if (canonicalVarNames == null || canonicalVarNames.isEmpty()) {
+            this.overriddenSessionVars = Collections.emptySet();
+        } else {
+            this.overriddenSessionVars = expandCoupledSessionVars(canonicalVarNames);
+        }
+    }
+
+    public void addOverriddenSessionVars(Set<String> canonicalVarNames) {
+        if (canonicalVarNames == null || canonicalVarNames.isEmpty()) {
+            return;
+        }
+        Set<String> merged = new HashSet<>(this.overriddenSessionVars);
+        merged.addAll(canonicalVarNames);
+        this.overriddenSessionVars = expandCoupledSessionVars(merged);
+    }
+
+    private static Set<String> expandCoupledSessionVars(Set<String> canonicalVarNames) {
+        ImmutableSet.Builder<String> builder = ImmutableSet.builder();
+        for (String name : canonicalVarNames) {
+            String canonical = VariableMgr.getCanonicalVarName(name);
+            builder.add(canonical);
+            // SessionVariable.setMaxExecutionTimeMS also writes queryTimeoutS, so overriding
+            // either query_timeout or max_execution_time must shield both from MV SQL SET_VAR.
+            if (SessionVariable.QUERY_TIMEOUT.equals(canonical)) {
+                builder.add(SessionVariable.MAX_EXECUTION_TIME);
+            } else if (SessionVariable.MAX_EXECUTION_TIME.equals(canonical)) {
+                builder.add(SessionVariable.QUERY_TIMEOUT);
+            }
+        }
+        return builder.build();
+    }
+
+    public boolean isSessionVarOverridden(String varName) {
+        if (overriddenSessionVars.isEmpty() || varName == null) {
+            return false;
+        }
+        return overriddenSessionVars.contains(VariableMgr.getCanonicalVarName(varName));
     }
 }

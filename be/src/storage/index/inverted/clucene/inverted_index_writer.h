@@ -25,7 +25,7 @@
 #include "CLucene/search/Similarity.h"
 #include "storage/index/index_writer.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
-#include "storage/index/inverted/analysis/reader.h"
+#include "storage/index/inverted/clucene/lucene_reader.h"
 #include "storage/olap_common.h"
 #include "storage/segment/common.h"
 #include "storage/types.h"
@@ -110,6 +110,8 @@ private:
     IndexFileWriter* _index_file_writer;
     uint32_t _ignore_above;
     bool _should_analyzer = false;
+    bool _write_norms = false;
+    bool _sparse_norms = false;
 };
 
 /// Instantiated once in inverted_index_writer.cpp; suppresses per-TU implicit instantiation.

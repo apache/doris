@@ -68,7 +68,7 @@ public class OutfileCsvQuoteTest {
         properties.put(CsvFileFormatProperties.PROP_LINE_DELIMITER, "\r\n");
         OutFileClause clause = new OutFileClause("file:///tmp/outfile-csv-quote", "csv_with_names",
                 properties);
-        clause.analyze(Collections.emptyList(), Collections.emptyList(), false);
+        clause.analyze(Collections.emptyList(), Collections.emptyList());
 
         TResultFileSinkOptions sinkOptions = clause.toSinkOptions();
         Assertions.assertTrue(sinkOptions.isCsvQuote());
@@ -92,7 +92,7 @@ public class OutfileCsvQuoteTest {
         OutFileClause clause = new OutFileClause("file:///tmp/outfile-csv-quote", "parquet", properties);
 
         Exception exception = Assertions.assertThrows(Exception.class,
-                () -> clause.analyze(Collections.emptyList(), Collections.emptyList(), false));
+                () -> clause.analyze(Collections.emptyList(), Collections.emptyList()));
         Assertions.assertTrue(exception.getMessage().contains("csv_quote is only supported for CSV format"));
     }
 

@@ -30,8 +30,10 @@
 #include "exprs/create_predicate_function.h"
 #include "gtest/internal/gtest-internal.h"
 #include "testutil/column_helper.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/hash_util.hpp"
 
 namespace doris {
 
@@ -562,6 +564,40 @@ TEST_F(HybridSetTest, DynamicFloatingSetFindsDorisEqualNanPayload) {
                                                 uint64_t {0x7ff8000000000002ULL});
 }
 
+TEST_F(HybridSetTest, FloatingDigestWithNaN) {
+    const auto check_type = []<PrimitiveType Type>() {
+        using T = typename HybridSet<Type>::ElementType;
+        const T nan = std::numeric_limits<T>::quiet_NaN();
+        const std::array<T, 21> values = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, nan,
+                                          12, 13, 14, 15, 16, 17, 18, 19, 20, 0};
+        HybridSet<Type> forward(false);
+        HybridSet<Type> reverse(false);
+        HybridSet<Type> duplicate_ten(false);
+        for (size_t i = 0; i < values.size(); ++i) {
+            forward.insert(&values[i]);
+            reverse.insert(&values[values.size() - 1 - i]);
+            const T value = values[i] == 0 ? T {10} : values[i];
+            duplicate_ten.insert(&value);
+        }
+        EXPECT_EQ(21, forward.size());
+        EXPECT_EQ(20, duplicate_ten.size());
+
+        // Hash iteration order can differ from insertion order. Check the exact NaN-last sequence.
+        const T sorted[] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10,
+                            12, 13, 14, 15, 16, 17, 18, 19, 20, nan};
+        const bool contains_null = false;
+        // With a zero CRC seed, the leading zero would leave the hash unchanged.
+        constexpr uint64_t seed = 42;
+        const auto values_hash = HashUtil::crc_hash64(sorted, sizeof(sorted), seed);
+        const auto digest = forward.get_digest(seed);
+        EXPECT_EQ(HashUtil::crc_hash64(&contains_null, sizeof(contains_null), values_hash), digest);
+        EXPECT_EQ(digest, reverse.get_digest(seed));
+        EXPECT_NE(digest, duplicate_ten.get_digest(seed));
+    };
+    check_type.template operator()<TYPE_FLOAT>();
+    check_type.template operator()<TYPE_DOUBLE>();
+}
+
 TEST_F(HybridSetTest, string) {
     std::unique_ptr<HybridSetBase> set(create_set(PrimitiveType::TYPE_VARCHAR, false));
     StringRef a;
@@ -832,14 +868,10 @@ TEST_F(HybridSetTest, StringValueSet) {
     }
 
     // test ColumnStr64
-    auto origin_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT,
                                              {{"max_string_size", "10"}});
-    Defer defer([origin_enable_debug_points]() {
-        DebugPoints::instance()->remove(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT);
-        config::enable_debug_points = origin_enable_debug_points;
-    });
+    Defer defer([]() { DebugPoints::instance()->remove(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT); });
 
     ColumnPtr string64_column = string_column->clone()->convert_column_if_overflow();
     ASSERT_TRUE(string64_column->is_column_string64());

@@ -21,13 +21,6 @@ import com.azure.storage.common.StorageSharedKeyCredential
 suite("test_parquet_boolean_dictionary", "p0,external") {
     String provider = getS3Provider()
     String endpoint = getS3Endpoint()
-    if (provider.equalsIgnoreCase("AZURE")) {
-        if (endpoint == "azure-endpoint") {
-            endpoint = "https://${getS3AK()}.blob.core.windows.net"
-        } else if (!endpoint.contains("://")) {
-            endpoint = "https://${endpoint}"
-        }
-    }
     String bucket = context.config.otherConfigs.get('s3BucketName')
     String key = "parquet_boolean_dictionary/${UUID.randomUUID()}/values.parquet"
     File fixture = new File(context.dataPath, "test_data/boolean_rle_dictionary.parquet")

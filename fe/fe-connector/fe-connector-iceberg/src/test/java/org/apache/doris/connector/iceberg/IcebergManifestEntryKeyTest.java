@@ -22,8 +22,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 /**
- * Unit tests for {@link IcebergManifestEntryKey} (T08). The key is path + content; two manifests that share a
- * path (across tables) hit the same cache entry, which is what lets a REFRESH TABLE keep the manifest cache.
+ * Unit tests for {@link IcebergManifestEntryKey} (T08). Two manifests sharing a path, content type and row-ID
+ * context can reuse an entry across tables, which lets REFRESH TABLE keep the manifest cache.
  */
 public class IcebergManifestEntryKeyTest {
 

@@ -29,6 +29,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.options.MemorySize;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.PredicateVisitor;
@@ -98,6 +99,11 @@ public class PaimonJniScanner extends JniScanner {
     private static final String ASYNC_READER_THREAD_NAME_PREFIX = "paimon-reader-async-thread";
     private static final String FILE_READER_ASYNC_THRESHOLD = "file-reader-async-threshold";
     private static final String SERIALIZED_TABLE = "serialized_table";
+    private static final String PAIMON_SPLIT = "paimon_split";
+    private static final String PAIMON_PREDICATE = "paimon_predicate";
+    private static final String SERIALIZED_TABLE_CACHE_KEY = "serialized_table_cache_key";
+    private static final String PAIMON_BLOB_MAX_SIZE = "paimon_blob_max_size";
+    private static final String TIME_ZONE = "time_zone";
     private static final String VARIANT_ACCESS_PATH_PREFIX = "variant_access_path.";
     private static final int MAX_MANIFEST_PARALLELISM = 256;
     static final String DORIS_MANIFEST_PARALLELISM_CAP =
@@ -165,13 +171,15 @@ public class PaimonJniScanner extends JniScanner {
             // values derived from a fixed non-sensitive whitelist.
             LOG.debug(buildDebugSummary(batchSize, requiredFields.length));
         }
-        paimonSplit = params.get("paimon_split");
-        paimonPredicate = params.get("paimon_predicate");
-        tableCacheKey = params.get("serialized_table_cache_key");
+        paimonSplit = params.get(PAIMON_SPLIT);
+        paimonPredicate = params.get(PAIMON_PREDICATE);
+        tableCacheKey = params.get(SERIALIZED_TABLE_CACHE_KEY);
         Preconditions.checkState(tableCacheKey != null && !tableCacheKey.isEmpty(),
                 "Missing required Paimon scanner parameter: serialized_table_cache_key");
-        timeZone = params.getOrDefault("time_zone", TimeZone.getDefault().getID());
+        timeZone = params.getOrDefault(TIME_ZONE, TimeZone.getDefault().getID());
         columnValue.setTimeZone(timeZone);
+        columnValue.setBlobMaxSize(Long.parseLong(params.getOrDefault(PAIMON_BLOB_MAX_SIZE,
+                Long.toString(PaimonColumnValue.DEFAULT_BLOB_MAX_SIZE))));
         variantAccessPathsByColumn = variantAccessPathsByColumn(params, requiredFields.length);
         initTableInfo(columnTypes, requiredFields, batchSize);
         hadoopOptionParams = params.entrySet().stream()
@@ -198,11 +206,7 @@ public class PaimonJniScanner extends JniScanner {
                 return null;
             });
         } catch (Throwable e) {
-            try {
-                close();
-            } catch (IOException closeException) {
-                e.addSuppressed(closeException);
-            }
+            closeAfterFailure(e);
             LOG.warn("Failed to open paimon_scanner: " + e.getMessage(), e);
             throw new RuntimeException(e);
         } finally {
@@ -210,7 +214,21 @@ public class PaimonJniScanner extends JniScanner {
         }
     }
 
+    private void closeAfterFailure(Throwable failure) {
+        // The SDK may rethrow the same exception on close. Never replace the original
+        // open or read failure with a cleanup error or a self-suppression exception.
+        try {
+            close();
+        } catch (IOException | RuntimeException cleanup) {
+            if (cleanup != failure) {
+                failure.addSuppressed(cleanup);
+            }
+        }
+    }
+
     private void initReader() throws IOException {
+        // Read the effective option on cache hits and relation overrides as well.
+        columnValue.setBlobAsDescriptor(new Options(table.options()).get(CoreOptions.BLOB_AS_DESCRIPTOR));
         Split split = getSplit();
         QueryAuthSplit authSplit = PaimonTimestampQueryAuth.findAuthSplit(split);
         Table dataSource = dataSource(table);
@@ -223,7 +241,6 @@ public class PaimonJniScanner extends JniScanner {
                                 .collect(Collectors.toList()))) {
             requiresDatetimeV2PrecisionRepair = true;
         }
-        ReadBuilder readBuilder = table.newReadBuilder();
         if (Arrays.stream(fields).filter(field -> !isFileMetadataField(field)).count() > paimonAllFieldNames.size()) {
             throw new IOException(
                     String.format(
@@ -294,6 +311,18 @@ public class PaimonJniScanner extends JniScanner {
             split = PaimonTimestampQueryAuth.repairPolicy(split, new RowType(currentFields));
             hasReadTypeProjection = true;
         }
+        Table readTable = table;
+        if (readFields.stream().anyMatch(field -> PaimonTypeUtils.containsBlob(field.type()))) {
+            // The SDK otherwise allocates each managed BLOB before returning its row. Request
+            // references so PaimonColumnValue can enforce the size limit before reading inline.
+            // Keep this copy scanner-local: cached table options still describe the output mode.
+            Map<String, String> blobReadOptions = Collections.singletonMap(
+                    CoreOptions.BLOB_AS_DESCRIPTOR.key(), "true");
+            readTable = table instanceof FileStoreTable
+                    ? ((FileStoreTable) table).copyWithoutTimeTravel(blobReadOptions)
+                    : table.copy(blobReadOptions);
+        }
+        ReadBuilder readBuilder = readTable.newReadBuilder();
         if (hasReadTypeProjection) {
             readBuilder.withReadType(new RowType(readFields));
         } else {
@@ -584,10 +613,11 @@ public class PaimonJniScanner extends JniScanner {
                 try {
                     reader.close();
                     reader = null;
-                } catch (IOException e) {
+                } catch (IOException | RuntimeException e) {
+                    // An unchecked SDK failure must not skip spill cleanup or prevent a close retry.
                     if (exception == null) {
-                        exception = e;
-                    } else {
+                        exception = e instanceof IOException ? (IOException) e : new IOException(e);
+                    } else if (exception != e) {
                         exception.addSuppressed(e);
                     }
                 }
@@ -600,7 +630,7 @@ public class PaimonJniScanner extends JniScanner {
                     LOG.warn("Failed to close Paimon JNI IOManager, temp dirs: {}", ioManagerTempDirs, e);
                     if (exception == null) {
                         exception = new IOException(e);
-                    } else {
+                    } else if (exception != e) {
                         exception.addSuppressed(e);
                     }
                 }
@@ -674,10 +704,10 @@ public class PaimonJniScanner extends JniScanner {
             }
             rowsRead += rows;
         } catch (Exception e) {
-            close();
-            LOG.warn("Failed to get the next batch of paimon. "
-                            + "split: {}, requiredFieldNames: {}, paimonAllFieldNames: {}, dataType: {}",
-                    getSplit(), params.get("required_fields"), paimonAllFieldNames, paimonDataTypeList, e);
+            closeAfterFailure(e);
+            // Deserializing a failed split again for logging could obscure the original error.
+            LOG.warn("Failed to read a Paimon batch. Required fields: {}, table fields: {}, types: {}",
+                    params.get("required_fields"), paimonAllFieldNames, paimonDataTypeList, e);
             throw new IOException(e);
         }
         return rows;

@@ -159,17 +159,20 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
     @Override
     public ColumnStatistic visitCaseWhen(CaseWhen caseWhen, Statistics context) {
         double ndv = caseWhen.getWhenClauses().size();
+        boolean unknownNulls = false;
         double width = 1;
         if (caseWhen.getDefaultValue().isPresent()) {
             ndv += 1;
         }
         for (WhenClause clause : caseWhen.getWhenClauses()) {
             ColumnStatistic colStats = ExpressionEstimation.estimate(clause.getResult(), context);
+            unknownNulls |= colStats.nullCountUnknown;
             ndv = Math.max(ndv, colStats.ndv);
             width = Math.max(width, clause.getResult().getDataType().width());
         }
         if (caseWhen.getDefaultValue().isPresent()) {
             ColumnStatistic colStats = ExpressionEstimation.estimate(caseWhen.getDefaultValue().get(), context);
+            unknownNulls |= colStats.nullCountUnknown;
             ndv = Math.max(ndv, colStats.ndv);
             width = Math.max(width, caseWhen.getDefaultValue().get().getDataType().width());
         }
@@ -178,7 +181,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
                 .setMinValue(Double.NEGATIVE_INFINITY)
                 .setMaxValue(Double.POSITIVE_INFINITY)
                 .setAvgSizeByte(width)
-                .setNumNulls(0)
+                .setDerivedNullCount(0, unknownNulls)
                 .build();
     }
 
@@ -199,7 +202,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
                 .setMinValue(Double.NEGATIVE_INFINITY)
                 .setMaxValue(Double.POSITIVE_INFINITY)
                 .setAvgSizeByte(width)
-                .setNumNulls(0)
+                .setDerivedNullCount(0, colStatsThen.nullCountUnknown || colStatsElse.nullCountUnknown)
                 .build();
     }
 
@@ -278,7 +281,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
 
     @Override
     public ColumnStatistic visitLiteral(Literal literal, Statistics context) {
-        if (ColumnStatistic.UNSUPPORTED_TYPE.contains(literal.getDataType().toCatalogDataType())) {
+        if (ColumnStatistic.isUnsupportedType(literal.getDataType().toCatalogDataType())) {
             return ColumnStatistic.UNKNOWN;
         }
         double literalVal = literal.getDouble();
@@ -322,8 +325,12 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         double leftNullCount = leftColStats.numNulls;
         double rightNullCount = rightColStats.numNulls;
         double rowCount = context.getRowCount();
-        double numNulls = context.getRowCount()
-                * (1 - (1 - (leftNullCount / rowCount) * (1 - rightNullCount / rowCount)));
+        // Strict arithmetic is null when either input is null, even if only one count is known.
+        double numNulls = leftColStats.nullCountUnknown || rightColStats.nullCountUnknown
+                ? Math.max(leftNullCount, rightNullCount)
+                : context.getRowCount() * (1 - (1 - (leftNullCount / rowCount) * (1 - rightNullCount / rowCount)));
+        ColumnStatisticBuilder result = new ColumnStatisticBuilder().setNdv(ndv)
+                .setDerivedNullCount(numNulls, leftColStats.nullCountUnknown || rightColStats.nullCountUnknown);
         double leftMax = leftColStats.maxValue;
         double rightMax = rightColStats.maxValue;
         double leftMin = leftColStats.minValue;
@@ -331,19 +338,26 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         int exprResultTypeWidth = binaryArithmetic.getDataType().width();
         double dataSize = exprResultTypeWidth * rowCount;
         if (binaryArithmetic instanceof Add) {
-            return new ColumnStatisticBuilder().setNdv(ndv).setAvgSizeByte(leftColStats.avgSizeByte)
-                    .setNumNulls(numNulls).setDataSize(dataSize).setMinValue(leftMin + rightMin)
+            return result.setAvgSizeByte(leftColStats.avgSizeByte)
+                    .setDataSize(dataSize).setMinValue(leftMin + rightMin)
                     .setMaxValue(leftMax + rightMax)
                     .setMinExpr(null).setMaxExpr(null).build();
         }
         if (binaryArithmetic instanceof Subtract) {
-            return new ColumnStatisticBuilder().setNdv(ndv).setAvgSizeByte(leftColStats.avgSizeByte)
-                    .setNumNulls(numNulls).setDataSize(dataSize).setMinValue(leftMin - rightMax)
+            return result.setAvgSizeByte(leftColStats.avgSizeByte)
+                    .setDataSize(dataSize).setMinValue(leftMin - rightMax)
                     .setMaxValue(leftMax - rightMin).setMinExpr(null)
                     .setMaxExpr(null).build();
         }
+        boolean isMultiply = binaryArithmetic instanceof Multiply;
+        boolean isDivide = binaryArithmetic instanceof Divide || binaryArithmetic instanceof IntegralDivide;
+        if ((isMultiply || isDivide) && (leftColStats.isMinMaxInvalid() || rightColStats.isMinMaxInvalid())) {
+            // Unavailable endpoints can produce NaN or a spurious zero range in multiplication and division.
+            return result.setAvgSizeByte(leftColStats.avgSizeByte)
+                    .setDataSize(isDivide ? exprResultTypeWidth : dataSize).build();
+        }
         // TODO: stat for multiply and divide produced by below algorithm may have huge deviation with reality.
-        if (binaryArithmetic instanceof Multiply) {
+        if (isMultiply) {
             double min = Math.min(
                     Math.min(
                             Math.min(leftMin * rightMin, leftMin * rightMax),
@@ -354,11 +368,11 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
                         Math.max(leftMin * rightMin, leftMin * rightMax),
                         leftMax * rightMin),
                     leftMax * rightMax);
-            return new ColumnStatisticBuilder().setNdv(ndv).setAvgSizeByte(leftColStats.avgSizeByte)
-                    .setNumNulls(numNulls).setDataSize(dataSize).setMinValue(min).setMaxValue(max)
+            return result.setAvgSizeByte(leftColStats.avgSizeByte)
+                    .setDataSize(dataSize).setMinValue(min).setMaxValue(max)
                     .setMaxExpr(null).setMinExpr(null).build();
         }
-        if (binaryArithmetic instanceof Divide || binaryArithmetic instanceof IntegralDivide) {
+        if (isDivide) {
             double min = Math.min(
                     Math.min(
                             Math.min(leftMin / noneZeroDivisor(rightMin), leftMin / noneZeroDivisor(rightMax)),
@@ -369,17 +383,15 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
                             Math.max(leftMin / noneZeroDivisor(rightMin), leftMin / noneZeroDivisor(rightMax)),
                             leftMax / noneZeroDivisor(rightMin)),
                     leftMax / noneZeroDivisor(rightMax));
-            return new ColumnStatisticBuilder().setNdv(ndv).setAvgSizeByte(leftColStats.avgSizeByte)
-                    .setNumNulls(numNulls).setDataSize(binaryArithmetic.getDataType().width()).setMinValue(min)
+            return result.setAvgSizeByte(leftColStats.avgSizeByte)
+                    .setDataSize(binaryArithmetic.getDataType().width()).setMinValue(min)
                     .setMaxValue(max).build();
         }
         if (binaryArithmetic instanceof Mod) {
             double min = -Math.max(Math.abs(rightMin), Math.abs(rightMax));
             double max = -min;
-            return new ColumnStatisticBuilder().setNdv(ndv)
-                    .setAvgSizeByte(exprResultTypeWidth)
+            return result.setAvgSizeByte(exprResultTypeWidth)
                     .setDataSize(dataSize)
-                    .setNumNulls(numNulls)
                     .setMaxValue(max)
                     .setMinValue(min)
                     .build();
@@ -449,7 +461,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         return new ColumnStatisticBuilder()
                 .setNdv(maxYear - minYear + 1)
                 .setAvgSizeByte(4)
-                .setNumNulls(childStat.numNulls)
+                .setDerivedNullCount(childStat.numNulls, childStat.nullCountUnknown)
                 .setDataSize(4 * rowCount)
                 .setMinValue(minYear)
                 .setMaxValue(maxYear).setMinExpr(null).build();
@@ -464,7 +476,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         return new ColumnStatisticBuilder()
                 .setNdv(maxYear - minYear + 1)
                 .setAvgSizeByte(4)
-                .setNumNulls(childStat.numNulls)
+                .setDerivedNullCount(childStat.numNulls, childStat.nullCountUnknown)
                 .setDataSize(4 * rowCount)
                 .setMinValue(minYear)
                 .setMaxValue(maxYear).setMinExpr(null).build();
@@ -477,7 +489,6 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         return new ColumnStatisticBuilder(childStat)
                 .setNdv(54)
                 .setAvgSizeByte(width)
-                .setNumNulls(childStat.numNulls)
                 .setDataSize(1).setMinValue(1).setMaxValue(53).setMinExpr(null)
                 .build();
     }
@@ -509,34 +520,31 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         ColumnStatistic leftStats = cp.left().accept(this, context);
         ColumnStatistic rightStats = cp.right().accept(this, context);
         return new ColumnStatisticBuilder(leftStats)
-                .setNumNulls(StatsMathUtil.maxNonNaN(leftStats.numNulls, rightStats.numNulls))
+                .setDerivedNullCount(StatsMathUtil.maxNonNaN(leftStats.numNulls, rightStats.numNulls),
+                        leftStats.nullCountUnknown || rightStats.nullCountUnknown)
                 .setNdv(2).build();
     }
 
     @Override
     public ColumnStatistic visitOr(Or or, Statistics inputStats) {
-        List<Expression> children = or.children();
-        // TODO: this algorithm is not right, fix it latter
-        ColumnStatistic firstChild = children.get(0).accept(this, inputStats);
-        double maxNull = StatsMathUtil.maxNonNaN(firstChild.numNulls, 1);
-        for (int i = 1; i < children.size(); i++) {
-            ColumnStatistic columnStatistic = children.get(i).accept(this, inputStats);
-            maxNull = StatsMathUtil.maxNonNaN(maxNull, columnStatistic.numNulls);
-        }
-        return new ColumnStatisticBuilder(firstChild).setNumNulls(maxNull).setNdv(2).build();
+        return estimateCompoundPredicate(or.children(), inputStats);
     }
 
     @Override
     public ColumnStatistic visitAnd(And and, Statistics inputStats) {
-        List<Expression> children = and.children();
-        // TODO: this algorithm is not right, fix it latter
-        ColumnStatistic firstChild = children.get(0).accept(this, inputStats);
-        double maxNull = StatsMathUtil.maxNonNaN(firstChild.numNulls, 1);
+        return estimateCompoundPredicate(and.children(), inputStats);
+    }
+
+    private ColumnStatistic estimateCompoundPredicate(List<Expression> children, Statistics inputStats) {
+        ColumnStatistic first = children.get(0).accept(this, inputStats);
+        double maxNull = StatsMathUtil.maxNonNaN(first.numNulls, 1);
+        boolean unknown = first.nullCountUnknown;
         for (int i = 1; i < children.size(); i++) {
-            ColumnStatistic columnStatistic = children.get(i).accept(this, inputStats);
-            maxNull = StatsMathUtil.maxNonNaN(maxNull, columnStatistic.numNulls);
+            ColumnStatistic child = children.get(i).accept(this, inputStats);
+            maxNull = StatsMathUtil.maxNonNaN(maxNull, child.numNulls);
+            unknown |= child.nullCountUnknown;
         }
-        return new ColumnStatisticBuilder(firstChild).setNumNulls(maxNull).setNdv(2).build();
+        return new ColumnStatisticBuilder(first).setDerivedNullCount(maxNull, unknown).setNdv(2).build();
     }
 
     @Override
@@ -564,7 +572,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
                 .setNdv(128)
                 .setMinValue(0)
                 .setMaxValue(127)
-                .setNumNulls(childColumnStats.numNulls)
+                .setDerivedNullCount(childColumnStats.numNulls, childColumnStats.nullCountUnknown)
                 .setAvgSizeByte(returnType.width()).build();
     }
 
@@ -576,7 +584,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
                 .setNdv(4)
                 .setMinValue(1)
                 .setMaxValue(4)
-                .setNumNulls(childColumnStats.numNulls)
+                .setDerivedNullCount(childColumnStats.numNulls, childColumnStats.nullCountUnknown)
                 .setAvgSizeByte(returnType.width())
                 .setDataSize(returnType.width() * context.getRowCount()).build();
     }
@@ -890,6 +898,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         ColumnStatistic leftChild = date.child(0).accept(this, context);
         ColumnStatistic rightChild = date.child(1).accept(this, context);
         return new ColumnStatisticBuilder(leftChild)
+                .setDerivedNullCount(leftChild.numNulls, leftChild.nullCountUnknown || rightChild.nullCountUnknown)
                 .setMinValue(leftChild.minValue + rightChild.minValue)
                 .setMaxValue(leftChild.maxValue + rightChild.maxValue)
                 .setAvgSizeByte(date.getDataType().width())
@@ -900,6 +909,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         ColumnStatistic leftChild = date.child(0).accept(this, context);
         ColumnStatistic rightChild = date.child(1).accept(this, context);
         return new ColumnStatisticBuilder(leftChild)
+                .setDerivedNullCount(leftChild.numNulls, leftChild.nullCountUnknown || rightChild.nullCountUnknown)
                 .setMinValue(leftChild.minValue - rightChild.minValue)
                 .setMaxValue(leftChild.maxValue - rightChild.maxValue)
                 .setAvgSizeByte(date.getDataType().width())
@@ -910,6 +920,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         ColumnStatistic leftChild = date.child(0).accept(this, context);
         ColumnStatistic rightChild = date.child(1).accept(this, context);
         return new ColumnStatisticBuilder(leftChild)
+                .setDerivedNullCount(leftChild.numNulls, leftChild.nullCountUnknown || rightChild.nullCountUnknown)
                 .setMinValue((leftChild.minValue - rightChild.maxValue) / interval)
                 .setMaxValue((leftChild.maxValue - rightChild.minValue) / interval)
                 .setAvgSizeByte(date.getDataType().width())

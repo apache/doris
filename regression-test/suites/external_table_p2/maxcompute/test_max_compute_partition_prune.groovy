@@ -107,9 +107,10 @@ suite("test_max_compute_partition_prune", "p2,external") {
 
     String enabled = context.config.otherConfigs.get("enableMaxComputeTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String ak = context.config.otherConfigs.get("ak")
-        String sk = context.config.otherConfigs.get("sk");
-        String mc_db = "mc_datalake"
+        String endpoint = requireConf("mcEndpoint")
+        String ak = requireConf("mcAccessKey")
+        String sk = requireConf("mcSecretKey");
+        String mc_db = requireConf("mcDefaultProject")
         String mc_catalog_name = "test_max_compute_partition_prune"
 
 
@@ -120,7 +121,8 @@ suite("test_max_compute_partition_prune", "p2,external") {
                 "mc.default.project" = "${mc_db}",
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
-                "mc.endpoint" = "http://service.cn-beijing-vpc.maxcompute.aliyun-inc.com/api"
+                "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}"
             );
         """
         sql """ switch ${mc_catalog_name} """

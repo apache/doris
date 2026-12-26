@@ -24,25 +24,12 @@ import org.apache.doris.connector.cache.MetaCacheDefinition;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimators;
 import org.apache.doris.connector.cache.ScopePath;
 
-import org.apache.iceberg.DataFile;
-import org.apache.iceberg.DeleteFile;
-import org.apache.iceberg.ManifestContent;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.ManifestFile;
-import org.apache.iceberg.ManifestFiles;
-import org.apache.iceberg.ManifestReader;
-import org.apache.iceberg.PartitionField;
-import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.Schema;
-import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.types.Types;
 
-import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -55,7 +42,8 @@ import java.util.function.Supplier;
 
 /**
  * Per-catalog cache of an iceberg manifest's parsed files, keyed by {@link IcebergManifestEntryKey}
- * (manifest path + content). Ported from the legacy fe-core {@code IcebergExternalMetaCache} manifest entry +
+ * (manifest path + content + inherited first row ID). Ported from the legacy fe-core
+ * {@code IcebergExternalMetaCache} manifest entry +
  * {@code IcebergManifestCacheLoader}, now backed by the shared {@link MetaCache} framework
  * (independent-copy meta-cache migration).
  *
@@ -74,7 +62,8 @@ import java.util.function.Supplier;
  * {@link IcebergConnector#invalidateAll()}, mirroring legacy catalog-wide {@code group.invalidateAll()}) and
  * dropped wholesale when the {@link IcebergConnector} is rebuilt (ADD/MODIFY CATALOG). Overflow is bounded by
  * Caffeine {@code maximumSize} eviction (re-reads are harmless — the value is immutable). The parse loader runs
- * OUTSIDE Caffeine's compute lock (manual miss-load, single-flight per key).
+ * outside Caffeine's compute lock. Unclassified misses are isolated, and only decoded plaintext
+ * values are retained and shared across requests.
  */
 final class IcebergManifestCache {
 
@@ -181,6 +170,7 @@ final class IcebergManifestCache {
                 .<IcebergManifestEntryKey, ManifestCacheValue>builder(
                         "iceberg-manifest", spec, ignored -> ScopePath.catalog())
                 .sizeEstimator(IcebergCacheSizeEstimator::estimateManifestEntry)
+                .retainIf(ManifestCacheValue::isCacheable)
                 .build());
         this.equalityDeleteFieldIds = owner.create(MetaCacheDefinition
                 .<SnapshotKey, Set<Integer>>builder(
@@ -203,29 +193,35 @@ final class IcebergManifestCache {
                 ignored -> Collections.unmodifiableSet(new HashSet<>(loader.get())));
     }
 
-    /**
-     * Returns the parsed files for {@code manifest}, loading (and reading from storage) only on a miss. The
-     * loader runs OUTSIDE Caffeine's compute lock (manual miss-load; single-flight per key), so a same-key
-     * miss parses at most once.
-     */
+    /** One-shot callers own their table; planning uses the statement's retained reader instead. */
     ManifestCacheValue getManifestCacheValue(ManifestFile manifest, Table table) {
-        IcebergManifestEntryKey key = IcebergManifestEntryKey.of(manifest);
-        return entry.get(key, k -> loadManifestCacheValue(
-                manifest, table, k.getContent(), entry.isWeightBounded()));
+        return getManifestCacheValue(manifest, table, null);
     }
 
-    /** Runs the elected read here; a shared in-flight read only registers a completion observer. */
+    /** The elected read completes here; the returned observer cannot cancel another consumer's I/O. */
     CompletionStage<ManifestCacheValue> getManifestCacheValueFuture(
             ManifestFile manifest, Table table, String queryId) {
-        IcebergManifestEntryKey key = IcebergManifestEntryKey.of(manifest);
-        recordAccess(key, queryId);
-        return entry.getOrLoadFuture(key, k -> loadManifestCacheValue(
-                manifest, table, k.getContent(), entry.isWeightBounded()));
+        try (IcebergManifestReader reader = new IcebergManifestReader(this, table, queryId, () -> { })) {
+            return reader.readFuture(manifest);
+        }
     }
 
     /** Cached-only probe: avoids futures and executor traffic on the warm planning path. */
     ManifestCacheValue getCachedManifestValue(ManifestFile manifest, String queryId) {
-        ManifestCacheValue value = entry.getIfPresent(IcebergManifestEntryKey.of(manifest));
+        return getCachedManifestValue(manifest, null, queryId);
+    }
+
+    ManifestCacheValue getCachedManifestValue(ManifestFile manifest, Table table, String queryId) {
+        if (manifest.keyMetadata() != null) {
+            return null;
+        }
+        // This probe also runs under the prefetch queue lock. Bind ambiguous provenance only on the elected
+        // read path, which can still reuse the parsed payload without holding that lock during storage I/O.
+        IcebergV4FileIO paths = table == null ? null : IcebergV4FileIO.find(table.io());
+        if (paths != null && !paths.isManifestPrepared(manifest)) {
+            return null;
+        }
+        ManifestCacheValue value = entry.getIfPresent(manifestKey(manifest, table));
         if (value != null && queryId != null && !queryId.isEmpty()) {
             touch(queryId).hits.increment();
         }
@@ -239,15 +235,41 @@ final class IcebergManifestCache {
      * A blank queryId is not recorded.
      */
     ManifestCacheValue getManifestCacheValue(ManifestFile manifest, Table table, String queryId) {
-        IcebergManifestEntryKey key = IcebergManifestEntryKey.of(manifest);
-        recordAccess(key, queryId);
-        return entry.get(key, k -> loadManifestCacheValue(
-                manifest, table, k.getContent(), entry.isWeightBounded()));
+        try (IcebergManifestReader reader = new IcebergManifestReader(this, table, queryId, () -> { })) {
+            return reader.read(manifest);
+        }
     }
 
-    private void recordAccess(IcebergManifestEntryKey key, String queryId) {
+    /** Uses one stable statement identity while retaining only values classified as plaintext. */
+    ManifestCacheValue readForStatement(ManifestFile manifest, Table table, Object loadScope, boolean privateRead) {
+        IcebergV4FileIO paths = IcebergV4FileIO.find(table.io());
+        if (paths != null) {
+            paths.prepareManifest(manifest);
+        }
+        IcebergManifestEntryKey key = manifestKey(manifest, table);
+        return privateRead ? IcebergManifestLoader.read(manifest, table, manifest.content(), false)
+                : entry.getForLoadScope(key, loadScope, k -> IcebergManifestLoader.read(
+                        manifest, table, k.getContent(), entry.isWeightBounded()));
+    }
+
+    void recordStatementAccess(ManifestFile manifest, Table table, String queryId, boolean allowCacheHit) {
+        recordAccess(manifestKey(manifest, table), queryId, allowCacheHit);
+    }
+
+    static IcebergManifestEntryKey manifestKey(ManifestFile manifest, Table table) {
+        if (table instanceof BaseTable && ((BaseTable) table).operations().current().formatVersion() >= 4) {
+            // Parsed files inherit the descriptor's raw manifest location. Physical aliases cannot share
+            // that provenance across table bases, even when they open the same immutable manifest bytes.
+            return new IcebergManifestEntryKey(manifest.path(),
+                    manifest.content(), table.location(), manifest.snapshotId(),
+                    manifest.sequenceNumber(), manifest.firstRowId());
+        }
+        return IcebergManifestEntryKey.of(manifest);
+    }
+
+    private void recordAccess(IcebergManifestEntryKey key, String queryId, boolean allowCacheHit) {
         if (queryId != null && !queryId.isEmpty()) {
-            boolean hit = entry.getIfPresent(key) != null;
+            boolean hit = allowCacheHit && entry.getIfPresent(key) != null;
             ScanStats stats = touch(queryId);
             if (hit) {
                 stats.hits.increment();
@@ -298,77 +320,6 @@ final class IcebergManifestCache {
     /** Drops stats entries untouched for longer than the TTL — leaked non-EXPLAIN query tallies only. */
     private void sweepExpiredStats(long nowNanos) {
         statsByQuery.entrySet().removeIf(e -> nowNanos - e.getValue().lastTouchNanos >= statsTtlNanos);
-    }
-
-    private static ManifestCacheValue loadManifestCacheValue(ManifestFile manifest, Table table,
-            ManifestContent content, boolean estimateWeight) {
-        try {
-            if (content == ManifestContent.DELETES) {
-                return ManifestCacheValue.forDeleteFiles(loadDeleteFiles(manifest, table), estimateWeight);
-            }
-            return ManifestCacheValue.forDataFiles(loadDataFiles(manifest, table), estimateWeight);
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to read iceberg manifest " + manifest.path(), e);
-        }
-    }
-
-    private static List<DataFile> loadDataFiles(ManifestFile manifest, Table table) throws IOException {
-        List<DataFile> dataFiles = new ArrayList<>();
-        // .copy() is mandatory: the ManifestReader iterator reuses the same object across iterations.
-        try (ManifestReader<DataFile> reader = ManifestFiles.read(manifest, table.io(),
-                manifestReadSpecs(manifest, table))) {
-            for (DataFile dataFile : reader) {
-                dataFiles.add(dataFile.copy());
-            }
-        }
-        return dataFiles;
-    }
-
-    /** Recover the manifest writer's partition source types, or read its header when that schema expired. */
-    private static Map<Integer, PartitionSpec> manifestReadSpecs(ManifestFile manifest, Table table) {
-        PartitionSpec spec = table.specs().get(manifest.partitionSpecId());
-        // Fixed-result transforms (bucket/year/month/day/hour) remain readable without their source
-        // schema. Iceberg resolves their result from UNKNOWN; do not require expired source schemas.
-        boolean missingSource = spec.rawPartitionType().fields().stream()
-                .anyMatch(field -> field.type().typeId() == org.apache.iceberg.types.Type.TypeID.UNKNOWN);
-        if (!missingSource) {
-            return Collections.singletonMap(spec.specId(), spec);
-        }
-        Long writerSnapshotId = manifest.snapshotId();
-        Snapshot writerSnapshot = writerSnapshotId == null ? null : table.snapshot(writerSnapshotId);
-        Schema writerSchema = writerSnapshot == null ? null : table.schemas().get(writerSnapshot.schemaId());
-        if (writerSchema == null) {
-            // The manifest header retains its physical partition type after snapshot/schema expiration.
-            return null;
-        }
-        Map<Integer, Types.NestedField> sources = new LinkedHashMap<>();
-        Set<String> reservedNames = new HashSet<>();
-        spec.fields().forEach(field -> reservedNames.add(field.name()));
-        for (PartitionField field : spec.fields()) {
-            Types.NestedField source = writerSchema.findField(field.sourceId());
-            if (source == null) {
-                return null;
-            }
-            String name = "source_" + field.sourceId();
-            while (!reservedNames.add(name)) {
-                name += "_";
-            }
-            sources.put(field.sourceId(), Types.NestedField.optional(field.sourceId(), name, source.type()));
-        }
-        PartitionSpec readable = spec.toUnbound().bind(new Schema(
-                new ArrayList<>(sources.values())), true);
-        return Collections.singletonMap(readable.specId(), readable);
-    }
-
-    private static List<DeleteFile> loadDeleteFiles(ManifestFile manifest, Table table) throws IOException {
-        List<DeleteFile> deleteFiles = new ArrayList<>();
-        try (ManifestReader<DeleteFile> reader =
-                ManifestFiles.readDeleteManifest(manifest, table.io(), manifestReadSpecs(manifest, table))) {
-            for (DeleteFile deleteFile : reader) {
-                deleteFiles.add(deleteFile.copy());
-            }
-        }
-        return deleteFiles;
     }
 
     /**

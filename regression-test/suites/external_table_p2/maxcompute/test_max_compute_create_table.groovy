@@ -31,10 +31,11 @@
 suite("test_max_compute_create_table", "p2,external") {
     String enabled = context.config.otherConfigs.get("enableMaxComputeTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String ak = context.config.otherConfigs.get("ak")
-        String sk = context.config.otherConfigs.get("sk")
+        String endpoint = requireConf("mcEndpoint")
+        String ak = requireConf("mcAccessKey")
+        String sk = requireConf("mcSecretKey")
         String mc_catalog_name = "test_max_compute_create_table"
-        String defaultProject = "mc_datalake"
+        String defaultProject = requireConf("mcDefaultProject")
 
         sql """drop catalog if exists ${mc_catalog_name} """
 
@@ -44,8 +45,8 @@ suite("test_max_compute_create_table", "p2,external") {
                 "mc.default.project" = "${defaultProject}",
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
-                "mc.endpoint" = "http://service.cn-beijing-vpc.maxcompute.aliyun-inc.com/api",
-                "mc.quota" = "pay-as-you-go"
+                "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}"
         );
         """
 

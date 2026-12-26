@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.spi.ConnectorBrokerAddress;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
@@ -25,20 +26,30 @@ import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
+import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.filesystem.FileSystemType;
 import org.apache.doris.filesystem.properties.BackendStorageKind;
 import org.apache.doris.filesystem.properties.BackendStorageProperties;
 import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.filesystem.properties.StorageProperties;
+import org.apache.doris.thrift.TExternalSearchQuery;
+import org.apache.doris.thrift.TExternalSearchRequest;
+import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TFileType;
+import org.apache.doris.thrift.TPaimonBlobResource;
+import org.apache.doris.thrift.TPaimonFileDesc;
 import org.apache.doris.thrift.TPrimitiveType;
+import org.apache.doris.thrift.TTableFormatFileDesc;
+import org.apache.doris.thrift.TVectorSearchParams;
 import org.apache.doris.thrift.schema.external.TField;
 import org.apache.doris.thrift.schema.external.TFieldPtr;
 import org.apache.doris.thrift.schema.external.TSchema;
@@ -48,10 +59,15 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.deletionvectors.Bitmap64DeletionVector;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
+import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
+import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.index.IndexFileMeta;
@@ -59,14 +75,17 @@ import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
+import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.format.FormatDataSplit;
@@ -87,12 +106,18 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.thrift.TSerializer;
+import org.apache.thrift.protocol.TBinaryProtocol;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -102,6 +127,7 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -110,6 +136,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -130,9 +157,416 @@ public class PaimonScanPlanProviderTest {
     private static final String PAIMON_ROW_POSITION_COL = "__paimon_row_index";
 
     @Test
+    public void vectorSchemaHistoryIsLoadedOncePerStatement(@TempDir Path directory) throws Exception {
+        TableSchema schema = new TableSchema(0,
+                Collections.singletonList(new DataField(0, "v", DataTypes.INT())),
+                0, Collections.emptyList(), Collections.emptyList(), Collections.emptyMap(), null);
+        FileStoreTable original = FileStoreTableFactory.create(
+                LocalFileIO.create(), new org.apache.paimon.fs.Path(directory.toUri()),
+                schema, CatalogEnvironment.empty());
+        AtomicInteger reads = new AtomicInteger();
+        FileStoreTable counted = (FileStoreTable) Proxy.newProxyInstance(
+                FileStoreTable.class.getClassLoader(), new Class<?>[] {FileStoreTable.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("schemaManager")) {
+                        reads.incrementAndGet();
+                    }
+                    return method.invoke(original, args);
+                });
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());
+        PaimonTableHandle handle = new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList());
+        ConnectorVectorSearch search =
+                new ConnectorVectorSearch(
+                        new TExternalSearchRequest().setSearchQuery(
+                                TExternalSearchQuery.vector_search(
+                                        new TVectorSearchParams().setColumn("v"))),
+                        "_distance", true, Optional.empty());
+        ConnectorSession session = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
+        Assertions.assertTrue(provider.compatibleVectorSchema(session, handle, counted, search));
+        int firstReadCount = reads.get();
+        Assertions.assertTrue(firstReadCount > 0);
+        Assertions.assertTrue(provider.compatibleVectorSchema(session, handle, counted, search));
+        Assertions.assertEquals(firstReadCount, reads.get());
+        ConnectorSession otherStatement = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
+        Assertions.assertTrue(provider.compatibleVectorSchema(otherStatement, handle, counted, search));
+        Assertions.assertTrue(reads.get() > firstReadCount);
+    }
+
+    @Test
+    public void coarseSizeIsLimitedToNativeColumnarFiles() {
+        Assertions.assertEquals(512 * MB,
+                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.parquet", "orc", 512 * MB));
+        Assertions.assertEquals(512 * MB,
+                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.orc", "parquet", 512 * MB));
+        Assertions.assertEquals(-1,
+                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.avro", "avro", 512 * MB));
+        Assertions.assertEquals(-1,
+                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.parquet", "parquet", 0));
+    }
+
+    @Test
     public void scanReuseNamespaceUsesConnectorType() {
         String prefix = new PaimonConnectorProvider().getType() + ".";
         Assertions.assertTrue(PaimonScanPlanProvider.SCAN_REUSE_NAMESPACE.startsWith(prefix));
+    }
+
+    @Test
+    public void descriptorReadsSharePayloadResourcesAndPreserveCachePolicy() throws Exception {
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());
+        Map<String, String> props = new HashMap<>();
+        props.put("paimon.options_json", "{\"blob-as-descriptor\":\"true\"}");
+        TFileScanRangeParams params = new TFileScanRangeParams()
+                .setFileType(org.apache.doris.thrift.TFileType.FILE_HDFS)
+                .setHdfsParams(new org.apache.doris.thrift.THdfsParams().setFsName("hdfs://default"))
+                .setProperties(Collections.singletonMap("key", "value"))
+                .setBrokerAddresses(Collections.singletonList(
+                        new org.apache.doris.thrift.TNetworkAddress("broker", 8000)));
+        TPaimonBlobResource paimonBlobResource = new TPaimonBlobResource()
+                .setFileType(params.getFileType()).setHdfsParams(params.getHdfsParams())
+                .setProperties(params.getProperties()).setBrokerAddresses(params.getBrokerAddresses());
+        props.put(PaimonScanPlanProvider.BLOB_READ_RESOURCE, Base64.getEncoder().encodeToString(
+                new TSerializer(new TBinaryProtocol.Factory()).serialize(paimonBlobResource)));
+        provider.populateScanLevelParams(params, props);
+        Map<String, org.apache.doris.thrift.TBlobReadResource> resources = params.getBlobReadResources();
+        int sourceId = 1;
+        for (org.apache.doris.thrift.TBlobReadResource resource : resources.values()) {
+            Assertions.assertEquals(org.apache.doris.thrift.TBlobReadProvider.PAIMON, resource.getProvider());
+            resource.setSourceId(sourceId++);
+            Assertions.assertEquals("value", resource.getPaimonResource().getProperties().get("key"));
+            Assertions.assertEquals("hdfs://default", resource.getPaimonResource().getHdfsParams().getFsName());
+            Assertions.assertEquals(params.getBrokerAddresses(), resource.getPaimonResource().getBrokerAddresses());
+        }
+        Assertions.assertEquals(2, resources.size());
+        for (String producer : Arrays.asList("native_append", "native_pk", "jni")) {
+            for (boolean admit : new boolean[] {true, false}) {
+                TPaimonFileDesc split = new TPaimonFileDesc();
+                if (producer.equals("native_append")) {
+                    split.setBlobFiles(Collections.emptyList());
+                } else if (producer.equals("native_pk")) {
+                    split.setBlobDescriptorFieldIds(Collections.singletonList(1));
+                } else {
+                    split.setReaderType(org.apache.doris.thrift.TPaimonReaderType.PAIMON_JNI);
+                }
+                TFileRangeDesc range = new TFileRangeDesc().setFileCacheAdmission(admit)
+                        .setTableFormatParams(new TTableFormatFileDesc().setPaimonParams(split));
+                provider.bindBlobReadResources(range, resources);
+                String key = admit ? "raw" : "raw.no-cache";
+                Assertions.assertEquals(resources.get(key).getSourceId(), split.getBlobReadSourceId());
+                Assertions.assertEquals(admit, resources.get(key).getPaimonResource().isFileCacheAdmission());
+            }
+        }
+        // A pathless JNI scan has no scan-level file_type, but still needs its storage binding.
+        TFileScanRangeParams jniScan = new TFileScanRangeParams();
+        provider.populateScanLevelParams(jniScan, props);
+        Assertions.assertFalse(jniScan.isSetFileType());
+        Assertions.assertEquals(paimonBlobResource, jniScan.getBlobReadResources().get("raw").getPaimonResource());
+        Assertions.assertThrows(DorisConnectorException.class, () -> provider.populateScanLevelParams(
+                jniScan, Collections.singletonMap(PaimonScanPlanProvider.BLOB_READ_RESOURCE, "invalid")));
+        // Reusing params for eager content must not retain resources from descriptor mode.
+        provider.populateScanLevelParams(params, Collections.emptyMap());
+        Assertions.assertFalse(params.isSetBlobReadResources());
+    }
+
+    @Test
+    public void managedBlobReadsUseNativeInputsAndRetainJniFallback(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            for (String name : Arrays.asList("append_blob", "pk_raw_blob", "pk_merge_blob")) {
+                boolean primaryKey = name.startsWith("pk_");
+                boolean requiresMerge = name.equals("pk_merge_blob");
+                Identifier id = Identifier.create("db", name);
+                Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT())
+                        .column("payload", DataTypes.BLOB()).option("blob-field", "payload")
+                        .option("file.format", "parquet");
+                if (primaryKey) {
+                    schema.primaryKey("id").option("bucket", "1")
+                            .option("deletion-vectors.enabled", String.valueOf(!requiresMerge))
+                            .option("changelog-producer", "none");
+                } else {
+                    schema.option("bucket", "-1").option("row-tracking.enabled", "true")
+                            .option("data-evolution.enabled", "true");
+                }
+                catalog.createTable(id, schema.build(), false);
+                FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+                BatchWriteBuilder writer = table.newBatchWriteBuilder();
+                try (IOManager ioManager = new IOManagerImpl(warehouse.toString());
+                        BatchTableWrite write = writer.newWrite().withIOManager(ioManager);
+                        BatchTableCommit commit = writer.newCommit()) {
+                    write.write(GenericRow.of(1, org.apache.paimon.data.Blob.fromData(new byte[] {0, 1, -1})));
+                    write.write(GenericRow.of(2, null));
+                    commit.commit(write.prepareCommit());
+                }
+                if (requiresMerge) {
+                    BatchWriteBuilder update = table.newBatchWriteBuilder();
+                    try (IOManager ioManager = new IOManagerImpl(warehouse.toString());
+                            BatchTableWrite write = update.newWrite().withIOManager(ioManager);
+                            BatchTableCommit commit = update.newCommit()) {
+                        write.write(GenericRow.of(1, org.apache.paimon.data.Blob.fromData(new byte[] {42})));
+                        commit.commit(write.prepareCommit());
+                    }
+                }
+                RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+                ops.table = catalog.getTable(id);
+                PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                        PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+                PaimonTableHandle handle = new PaimonTableHandle("db", name, Collections.emptyList(),
+                        Collections.emptyList());
+                List<ConnectorColumnHandle> columns = Arrays.asList(new PaimonColumnHandle("id", 0),
+                        new PaimonColumnHandle("payload", 1));
+                for (boolean forceJni : Arrays.asList(false, true)) {
+                    List<ConnectorScanRange> ranges = provider.planScan(
+                            sessionWithProps(Collections.singletonMap("force_jni_scanner", String.valueOf(forceJni))),
+                            ConnectorScanRequest.builder(handle, columns).build());
+                    Assertions.assertFalse(ranges.isEmpty());
+                    Map<String, String> legacyScannerProperties = new HashMap<>();
+                    legacyScannerProperties.put("force_jni_scanner", String.valueOf(forceJni));
+                    legacyScannerProperties.put("enable_file_scanner_v2", "false");
+                    List<ConnectorScanRange> legacyScannerRanges = provider.planScan(
+                            sessionWithProps(legacyScannerProperties),
+                            ConnectorScanRequest.builder(handle, columns).build());
+                    Assertions.assertEquals(ranges.size(), legacyScannerRanges.size());
+                    for (int index = 0; index < ranges.size(); index++) {
+                        Assertions.assertEquals(ranges.get(index).isNativeReadRange(),
+                                legacyScannerRanges.get(index).isNativeReadRange());
+                    }
+                    for (ConnectorScanRange range : ranges) {
+                        Assertions.assertEquals(!forceJni && !requiresMerge, range.isNativeReadRange());
+                        org.apache.doris.thrift.TTableFormatFileDesc format =
+                                new org.apache.doris.thrift.TTableFormatFileDesc();
+                        range.populateRangeParams(format, new org.apache.doris.thrift.TFileRangeDesc());
+                        org.apache.doris.thrift.TPaimonFileDesc params = format.getPaimonParams();
+                        if (forceJni || requiresMerge) {
+                            Assertions.assertFalse(params.isSetBlobFiles());
+                            Assertions.assertFalse(params.isSetBlobDescriptorFieldIds());
+                        } else if (primaryKey) {
+                            Assertions.assertEquals(Collections.singletonList(1), params.getBlobDescriptorFieldIds());
+                        } else {
+                            Assertions.assertFalse(params.getBlobFiles().isEmpty());
+                            Assertions.assertEquals(2, params.getAnchorRowCount());
+                            Assertions.assertEquals(1, params.getBlobFiles().get(0).getFieldId());
+                        }
+                    }
+                }
+                ops.table = ops.table.copy(Collections.singletonMap("blob-as-descriptor", "true"));
+                Map<String, String> descriptorProps = provider.getScanNodeProperties(
+                        sessionWithProps(Collections.singletonMap("force_jni_scanner", "true")),
+                        handle, columns, Optional.empty());
+                TFileScanRangeParams jniParams = new TFileScanRangeParams();
+                provider.populateScanLevelParams(jniParams, descriptorProps);
+                Assertions.assertFalse(jniParams.isSetFileType());
+                Assertions.assertEquals(TFileType.FILE_LOCAL,
+                        jniParams.getBlobReadResources().get("raw").getPaimonResource().getFileType());
+                int sourceId = 1;
+                for (org.apache.doris.thrift.TBlobReadResource resource : jniParams.getBlobReadResources().values()) {
+                    resource.setSourceId(sourceId++);
+                }
+                List<ConnectorScanRange> jniRanges = provider.planScan(
+                        sessionWithProps(Collections.singletonMap("force_jni_scanner", "true")),
+                        ConnectorScanRequest.builder(handle, columns).build());
+                Assertions.assertFalse(jniRanges.isEmpty());
+                for (ConnectorScanRange range : jniRanges) {
+                    Assertions.assertFalse(range.getPath().isPresent());
+                    TFileRangeDesc thriftRange = new TFileRangeDesc();
+                    TTableFormatFileDesc tableFormat = new TTableFormatFileDesc();
+                    range.populateRangeParams(tableFormat, thriftRange);
+                    thriftRange.setTableFormatParams(tableFormat);
+                    provider.bindBlobReadResources(thriftRange, jniParams.getBlobReadResources());
+                    Assertions.assertEquals(jniParams.getBlobReadResources().get("raw").getSourceId(),
+                            tableFormat.getPaimonParams().getBlobReadSourceId());
+                }
+                if (!primaryKey) {
+                    assertAppendBlobUrisMatchSdk(table);
+                }
+                Assertions.assertEquals("FILE", PaimonTypeMapping.toConnectorType(
+                        table.rowType().getTypeAt(1), PaimonTypeMapping.Options.DEFAULT).getTypeName());
+                if (primaryKey) {
+                    Assertions.assertEquals(Collections.singletonList(1),
+                            PaimonBlobScanPlanner.descriptorFieldIds(table, Collections.singleton("payload")));
+                    Assertions.assertTrue(PaimonBlobScanPlanner.descriptorFieldIds(table, Collections.singleton("id")).isEmpty());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void appendBlobPacksRequireExactAnchorCoverage(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "append_blob_coverage");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("payload", DataTypes.BLOB()).column("thumbnail", DataTypes.BLOB())
+                    .option("blob-field", "payload,thumbnail").option("file.format", "parquet")
+                    .option("bucket", "-1").option("row-tracking.enabled", "true")
+                    .option("data-evolution.enabled", "true").build(), false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (IOManager ioManager = new IOManagerImpl(warehouse.toString());
+                    BatchTableWrite write = builder.newWrite().withIOManager(ioManager);
+                    BatchTableCommit commit = builder.newCommit()) {
+                for (int row = 0; row < 6; row++) {
+                    write.write(GenericRow.of(row, Blob.fromData(new byte[] {(byte) row}),
+                            Blob.fromData(new byte[] {(byte) (row + 10)})));
+                }
+                commit.commit(write.prepareCommit());
+            }
+            DataSplit original = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+            // Keep real SDK schemas and pack metadata, and vary only the manifest row intervals.
+            DataFileMeta anchor = original.dataFiles().stream().filter(file -> file.fileName().endsWith(".parquet"))
+                    .findFirst().orElseThrow().assignFirstRowId(100);
+            DataFileMeta payload = original.dataFiles().stream()
+                    .filter(file -> file.fileName().endsWith(".blob")
+                            && file.writeCols().equals(Collections.singletonList("payload")))
+                    .findFirst().orElseThrow();
+            DataFileMeta thumbnail = original.dataFiles().stream()
+                    .filter(file -> file.fileName().endsWith(".blob")
+                            && file.writeCols().equals(Collections.singletonList("thumbnail")))
+                    .findFirst().orElseThrow().assignFirstRowId(100);
+            Assertions.assertEquals(6, anchor.rowCount());
+            List<String> names = Arrays.asList("complete", "contiguous_reversed", "overlap", "duplicate",
+                    "missing_tail", "missing_middle", "missing_prefix");
+            List<long[][]> layouts = Arrays.asList(new long[][] {{100, 6}}, new long[][] {{103, 3}, {100, 3}},
+                    new long[][] {{100, 6}, {102, 2}}, new long[][] {{100, 6}, {100, 6}},
+                    new long[][] {{100, 3}}, new long[][] {{100, 2}, {104, 2}}, new long[][] {{102, 4}});
+            for (int layout = 0; layout < layouts.size(); layout++) {
+                List<DataFileMeta> files = new ArrayList<>(Arrays.asList(anchor, thumbnail));
+                for (int pack = 0; pack < layouts.get(layout).length; pack++) {
+                    long[] interval = layouts.get(layout)[pack];
+                    files.add(copyBlobPackRange(payload, "coverage-" + pack + ".blob", interval[0], interval[1]));
+                }
+                DataSplit split = DataSplit.builder().withSnapshot(original.snapshotId())
+                        .withPartition(original.partition()).withBucket(original.bucket())
+                        .withBucketPath(original.bucketPath()).withDataFiles(files).build();
+                // SDK logical counts also equal the anchor for sparse and overlapping packs.
+                for (DataEvolutionSplitRead.FieldBunch bunch : DataEvolutionSplitRead.splitFieldBunches(
+                        DataEvolutionSplitRead.mergeRangesAndSort(files).get(0),
+                        file -> table.schemaManager().schema(file.schemaId()).logicalRowType())) {
+                    Assertions.assertEquals(anchor.rowCount(), bunch.rowCount(), names.get(layout));
+                }
+                for (boolean descriptor : Arrays.asList(false, true)) {
+                    FileStoreTable readingTable = table.copy(
+                            Collections.singletonMap("blob-as-descriptor", String.valueOf(descriptor)));
+                    PaimonBlobScanPlanner planner = new PaimonBlobScanPlanner(readingTable, uri -> uri, file -> true);
+                    Optional<List<PaimonScanRange>> ranges = planner.planAppend(split,
+                            new HashSet<>(Arrays.asList("id", "payload", "thumbnail")),
+                            Collections.emptyMap(), 1024 * 1024, 1024 * 1024);
+                    Assertions.assertEquals(layout < 2, ranges.isPresent(), names.get(layout));
+                    Assertions.assertTrue(planner.planAppend(split, Collections.singleton("thumbnail"),
+                            Collections.emptyMap(), 1024 * 1024, 1024 * 1024).isPresent(),
+                            "An unprojected BLOB layout must not disable the supported projection");
+                }
+            }
+        }
+    }
+
+    private static DataFileMeta copyBlobPackRange(DataFileMeta file, String name, long firstRowId, long rowCount) {
+        return DataFileMeta.create(name, file.fileSize(), rowCount, file.minKey(), file.maxKey(),
+                file.keyStats(), file.valueStats(), file.minSequenceNumber(), file.maxSequenceNumber(),
+                file.schemaId(), file.level(), file.extraFiles(), file.deleteRowCount().orElse(null),
+                file.embeddedIndex(), file.fileSource().orElse(null), file.valueStatsCols(),
+                file.externalPath().orElse(null), firstRowId, file.writeCols());
+    }
+
+    private static void assertAppendBlobUrisMatchSdk(FileStoreTable table) throws Exception {
+        DataSplit original = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        for (String scheme : Arrays.asList("oss", "s3a")) {
+            String bucketPath = scheme + "://bucket/db/table/bucket-0";
+            DataSplit split = DataSplit.builder().withSnapshot(original.snapshotId())
+                    .withPartition(original.partition()).withBucket(original.bucket())
+                    .withBucketPath(bucketPath).withDataFiles(original.dataFiles()).build();
+            PaimonBlobScanPlanner planner = new PaimonBlobScanPlanner(table,
+                    uri -> uri.replaceFirst("^(oss|s3a)://", "s3://"), anchor -> true);
+            List<PaimonScanRange> ranges = planner.planAppend(split, Collections.singleton("payload"),
+                    Collections.emptyMap(), 1024 * 1024, 1024 * 1024).orElseThrow();
+            Assertions.assertFalse(ranges.isEmpty());
+            String blobName = original.dataFiles().stream()
+                    .filter(file -> file.fileName().endsWith(".blob")).findFirst().orElseThrow().fileName();
+            String sdkUri = Blob.fromFile(table.fileIO(),
+                    new org.apache.paimon.fs.Path(bucketPath, blobName).toString(), 4, 3)
+                    .toDescriptor().uri();
+            for (PaimonScanRange range : ranges) {
+                Assertions.assertTrue(range.getPath().orElseThrow().startsWith("s3://"));
+                TTableFormatFileDesc format = new TTableFormatFileDesc();
+                range.populateRangeParams(format, new TFileRangeDesc());
+                Assertions.assertEquals(sdkUri, format.getPaimonParams().getBlobFiles().get(0).getPath());
+            }
+        }
+    }
+
+    @Test
+    public void descriptorResourcesUseActualTableStorageInsteadOfLogicalSplitPaths() {
+        for (TFileType fileType : Arrays.asList(TFileType.FILE_S3, TFileType.FILE_HDFS, TFileType.FILE_BROKER)) {
+            String location = fileType == TFileType.FILE_S3 ? "oss://bucket/db/t"
+                    : fileType == TFileType.FILE_HDFS ? "hdfs://namenode:8020/db/t" : "ofs://cluster/db/t";
+            Map<String, String> backend = new HashMap<>();
+            backend.put("AWS_ENDPOINT", "http://minio:9000");
+            backend.put("AWS_ACCESS_KEY", "static-key");
+            backend.put("fs.defaultFS", "hdfs://namenode:8020");
+            backend.put("hadoop.username", "reader");
+            backend.put("dfs.nameservices", "nameservice");
+            ConnectorStorageContext storage = new ConnectorStorageContext() {
+                @Override
+                public List<StorageProperties> getStorageProperties() {
+                    return Collections.singletonList(fakeBackendStorage(backend));
+                }
+
+                @Override
+                public Map<String, String> vendStorageCredentials(Map<String, String> raw) {
+                    return Collections.singletonMap("AWS_ACCESS_KEY", "vended-key");
+                }
+
+                @Override
+                public String getBackendFileType(String rawUri, Map<String, String> rawVendedCredentials) {
+                    Assertions.assertEquals(location, rawUri);
+                    return fileType.name();
+                }
+
+                @Override
+                public List<ConnectorBrokerAddress> getBrokerAddresses() {
+                    return Collections.singletonList(new ConnectorBrokerAddress("broker", 8000));
+                }
+            };
+            Map<String, String> options = new HashMap<>();
+            options.put("blob-as-descriptor", "true");
+            options.put("blob-field", "payload");
+            options.put("data-evolution.enabled", "true");
+            options.put("row-tracking.enabled", "true");
+            TableSchema schema = new TableSchema(0, Arrays.asList(new DataField(0, "id", DataTypes.INT()),
+                    new DataField(1, "payload", DataTypes.BLOB())), 1, Collections.emptyList(),
+                    Collections.emptyList(), options, null);
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = FileStoreTableFactory.create(LocalFileIO.create(), new org.apache.paimon.fs.Path(location),
+                    schema, CatalogEnvironment.empty());
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops, scanContext(storage));
+            Map<String, String> properties = provider.getScanNodeProperties(
+                    sessionWithProps(Collections.singletonMap("force_jni_scanner", "true")),
+                    new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList()),
+                    Collections.singletonList(new PaimonColumnHandle("payload", 1)), Optional.empty());
+            TFileScanRangeParams params = new TFileScanRangeParams();
+            provider.populateScanLevelParams(params, properties);
+            Assertions.assertFalse(params.isSetFileType());
+            TPaimonBlobResource paimonBlobResource = params.getBlobReadResources().get("raw").getPaimonResource();
+            Assertions.assertEquals(fileType, paimonBlobResource.getFileType());
+            Assertions.assertEquals("http://minio:9000", paimonBlobResource.getProperties().get("AWS_ENDPOINT"));
+            Assertions.assertEquals("vended-key", paimonBlobResource.getProperties().get("AWS_ACCESS_KEY"));
+            if (fileType == TFileType.FILE_HDFS || fileType == TFileType.FILE_BROKER) {
+                Assertions.assertEquals("hdfs://namenode:8020", paimonBlobResource.getHdfsParams().getFsName());
+                Assertions.assertEquals("reader", paimonBlobResource.getHdfsParams().getUser());
+                Assertions.assertTrue(paimonBlobResource.getHdfsParams().getHdfsConf().stream()
+                        .anyMatch(conf -> conf.getKey().equals("dfs.nameservices")
+                                && conf.getValue().equals("nameservice")));
+            }
+            if (fileType == TFileType.FILE_BROKER) {
+                Assertions.assertEquals("broker", paimonBlobResource.getBrokerAddresses().get(0).getHostname());
+                Assertions.assertEquals(8000, paimonBlobResource.getBrokerAddresses().get(0).getPort());
+            }
+            Assertions.assertTrue(paimonBlobResource.isFileCacheAdmission());
+            Assertions.assertFalse(params.getBlobReadResources().get("raw.no-cache")
+                    .getPaimonResource().isFileCacheAdmission());
+        }
     }
 
     private static RowType rowType(String... columnNames) {
@@ -171,6 +605,250 @@ public class PaimonScanPlanProviderTest {
                 samePrecision, current));
         Assertions.assertTrue(PaimonScanPlanProvider.hasTimestampPrecisionNarrowing(
                 widenedHistorical, current));
+    }
+
+    @Test
+    public void stringCastsTrackNestedFieldIdsAndIgnoreReusedNames() {
+        DataType before = DataTypes.ROW(DataTypes.FIELD(3, "old", DataTypes.STRING()));
+        DataType after = DataTypes.ROW(DataTypes.FIELD(3, "renamed", DataTypes.VARCHAR(3)));
+        DataType replaced = DataTypes.ROW(DataTypes.FIELD(4, "old", DataTypes.VARCHAR(3)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(before, after));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(after, before));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(before, replaced));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(after, after));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.ARRAY(before), DataTypes.ARRAY(after)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.MAP(DataTypes.INT(), before),
+                DataTypes.MAP(DataTypes.INT(), after)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.MAP(DataTypes.CHAR(6), before),
+                DataTypes.MAP(DataTypes.VARCHAR(3), before)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.CHAR(3), DataTypes.CHAR(10)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.VARCHAR(3), DataTypes.CHAR(3)));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.CHAR(3).notNull(), DataTypes.CHAR(3)));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.CHAR(3), DataTypes.VARCHAR(10)));
+        Assertions.assertFalse(PaimonScanPlanProvider.hasTimestampPrecisionNarrowing(before, after));
+    }
+
+    @Test
+    public void nativeCastChecksReuseBranchProjectionAndHistory(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "history");
+            catalog.createTable(id, Schema.newBuilder().column("v", DataTypes.INT())
+                    .column("ts", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6))
+                    .option(org.apache.paimon.format.OrcOptions.ORC_TIMESTAMP_LTZ_LEGACY_TYPE.key(), "true")
+                    .build(), false);
+            catalog.alterTable(id, Collections.singletonList(
+                    SchemaChange.updateColumnType("v", DataTypes.STRING(), true)), false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            AtomicInteger projections = new AtomicInteger();
+            AtomicInteger lookups = new AtomicInteger();
+            FileStoreTable counted = (FileStoreTable) Proxy.newProxyInstance(
+                    FileStoreTable.class.getClassLoader(), new Class<?>[] {FileStoreTable.class},
+                    (proxy, method, args) -> {
+                        if (method.getName().equals("schemaManager")) {
+                            lookups.incrementAndGet();
+                        }
+                        return method.invoke(table, args);
+                    });
+            PaimonScanPlanProvider.NativeCastChecks checks = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps())
+                    .new NativeCastChecks(null, counted, new HashMap<>(), () -> {
+                        projections.incrementAndGet();
+                        return table.rowType();
+                    });
+            RawFile current = new RawFile("new.parquet", 0L, 100L, 1L, "parquet", table.schema().id(), 0L);
+            RawFile old = new RawFile("old.parquet", 0L, 100L, 1L, "parquet", 0L, 0L);
+            Assertions.assertFalse(checks.requiresSdkCast(List.of(current), true));
+            Assertions.assertEquals(0, projections.get());
+            Assertions.assertEquals(0, lookups.get());
+            for (int i = 0; i < 100; i++) {
+                Assertions.assertTrue(checks.requiresSdkCast(List.of(current, old), true));
+            }
+            Assertions.assertEquals(1, projections.get());
+            Assertions.assertEquals(1, lookups.get());
+            // Current-schema ORC still needs the independent legacy timestamp check.
+            RawFile orc = new RawFile("new.orc", 0L, 100L, 1L, "orc", table.schema().id(), 0L);
+            Assertions.assertTrue(checks.requiresSdkCast(List.of(current, orc), true));
+            Assertions.assertTrue(checks.requiresSdkCast(List.of(orc), true));
+            Assertions.assertEquals(1, projections.get());
+            Assertions.assertEquals(2, lookups.get());
+        }
+    }
+
+    @Test
+    public void nativeCastsKeepOnlyCompatibleLeafConversions() {
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.INT(), DataTypes.TINYINT()));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.DOUBLE(), DataTypes.DECIMAL(3, 2)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(DataTypes.DECIMAL(9, 4), DataTypes.DECIMAL(9, 2)));
+        Assertions.assertTrue(PaimonScanPlanProvider.needsSdkCast(
+                DataTypes.ARRAY(DataTypes.INT()), DataTypes.ARRAY(DataTypes.TIMESTAMP(3))));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.INT(), DataTypes.BIGINT()));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.FLOAT(), DataTypes.DOUBLE()));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.DECIMAL(9, 2), DataTypes.DECIMAL(12, 4)));
+        Assertions.assertFalse(PaimonScanPlanProvider.needsSdkCast(DataTypes.TIMESTAMP(6), DataTypes.TIMESTAMP(3)));
+    }
+
+    @Test
+    public void projectionCannotChangeHistoricalNumericConversions(@TempDir Path warehouse) throws Exception {
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        TimestampHistoryFileIO io = new TimestampHistoryFileIO(context);
+        try (Catalog catalog = new FileSystemCatalog(io, new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("a", DataTypes.VARCHAR(10))
+                    .column("b", DataTypes.INT()).column("c", DataTypes.INT()).column("d", DataTypes.DOUBLE())
+                    .column("e", DataTypes.INT()).option("file.format", "parquet").build(), false);
+            FileStoreTable old = (FileStoreTable) catalog.getTable(id);
+            BatchWriteBuilder writer = old.newBatchWriteBuilder();
+            try (BatchTableWrite write = writer.newWrite(); BatchTableCommit commit = writer.newCommit()) {
+                write.write(GenericRow.of(BinaryString.fromString("abcdef"), 20240101, 383, 1.005, 7));
+                commit.commit(write.prepareCommit());
+            }
+            catalog.alterTable(id, Arrays.asList(
+                    SchemaChange.updateColumnType("a", DataTypes.VARCHAR(3), true),
+                    SchemaChange.updateColumnType("b", DataTypes.TIMESTAMP(3), true),
+                    SchemaChange.updateColumnType("c", DataTypes.TINYINT(), true),
+                    SchemaChange.updateColumnType("d", DataTypes.DECIMAL(3, 2), true),
+                    SchemaChange.updateColumnType("e", DataTypes.BIGINT(), true)), false);
+            FileStoreTable current = (FileStoreTable) catalog.getTable(id);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of());
+            handle.setPaimonTable(current);
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = current;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops, context);
+            ConnectorSession session = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
+            List<ConnectorColumnHandle> widened = List.of(new PaimonColumnHandle("e", 4));
+            Assertions.assertTrue(provider.planScan(session, ConnectorScanRequest.builder(handle, widened)
+                    .build()).get(0).isNativeReadRange());
+            for (int index = 1; index <= 3; index++) {
+                ConnectorColumnHandle column = new PaimonColumnHandle(current.rowType().getFieldNames().get(index), index);
+                for (boolean sibling : new boolean[] {false, true}) {
+                    List<ConnectorColumnHandle> columns = sibling
+                            ? List.of(new PaimonColumnHandle("a", 0), column) : List.of(column);
+                    Assertions.assertFalse(provider.planScan(session, ConnectorScanRequest.builder(handle, columns)
+                            .build()).get(0).isNativeReadRange(), "index=" + index + " sibling=" + sibling);
+                }
+            }
+            ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("c", ConnectorType.of("TINYINT")), ConnectorLiteral.ofInt(127));
+            Map<String, String> props = provider.getScanNodeProperties(session, handle, widened, Optional.of(filter));
+            List<Predicate> pushed = InstantiationUtil.deserializeObject(
+                    Base64.getDecoder().decode(props.get("paimon.predicate")), getClass().getClassLoader());
+            Assertions.assertTrue(pushed.isEmpty(), "383 is 127 after Paimon's narrowing cast");
+            int reads = io.schemaReads;
+            provider.requiresTimestampPrecisionRepair(
+                    sessionWithProps(Collections.emptyMap(), new TestStatementScope()), current, handle);
+            Assertions.assertEquals(reads, io.schemaReads, "a warm catalog must reuse committed schemas");
+
+            Map<String, String> options = PaimonScanParams.withBoundSchema(
+                    PaimonScanParams.pinOptionsToSnapshot(Collections.emptyMap(), 1L), current.schema().id());
+            options.putAll(PaimonSchemaPin.capture(current, current.schema().id(), 1L));
+            PaimonTableHandle pinned = handle.withScanOptions(options);
+            for (PaimonTableHandle scan : List.of(handle, pinned)) {
+                ConnectorScanRequest request = ConnectorScanRequest.builder(scan, widened)
+                        .filter(Optional.of(filter)).build();
+                int before = io.initialSchemaReads;
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    ConnectorSession fresh = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
+                    Assertions.assertFalse(provider.planScan(fresh, request).isEmpty());
+                    provider.getScanNodeProperties(fresh, scan, widened, Optional.of(filter));
+                    // The pin has its own generation. Pruning, physical files, and the dictionary
+                    // must all share its first schema-0 load, even across statement scopes.
+                    Assertions.assertEquals(before + (scan == pinned ? 1 : 0), io.initialSchemaReads);
+                }
+            }
+        }
+    }
+
+    private static List<Arguments> historicalStringCasts() {
+        BinaryString text = BinaryString.fromString("abcdef");
+        return Arrays.asList(
+                Arguments.of(DataTypes.VARCHAR(10), text, DataTypes.VARCHAR(3), "abc"),
+                Arguments.of(DataTypes.VARCHAR(10), text, DataTypes.CHAR(10), "abcdef    "),
+                Arguments.of(DataTypes.INT(), 12345, DataTypes.VARCHAR(3), "123"),
+                Arguments.of(DataTypes.INT(), 7, DataTypes.CHAR(3), "7  "),
+                Arguments.of(DataTypes.BOOLEAN(), true, DataTypes.STRING(), "true"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("historicalStringCasts")
+    public void historicalStringProjectionAndFilterUseSdkCast(DataType source, Object value, DataType target,
+            String expected, @TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            for (String format : Arrays.asList("parquet", "orc")) {
+                Identifier id = Identifier.create("db", "cast_" + format);
+                catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                        .column("v", source).column("pt", DataTypes.STRING()).partitionKeys("pt")
+                        .option("file.format", format).option("write-only", "true").build(), false);
+                BatchWriteBuilder writer = catalog.getTable(id).newBatchWriteBuilder();
+                try (BatchTableWrite write = writer.newWrite(); BatchTableCommit commit = writer.newCommit()) {
+                    write.write(GenericRow.of(1, value, BinaryString.fromString("old")));
+                    commit.commit(write.prepareCommit());
+                }
+                catalog.alterTable(id, Collections.singletonList(
+                        SchemaChange.updateColumnType("v", target, true)), false);
+                Table table = catalog.getTable(id);
+                PaimonTableHandle handle = new PaimonTableHandle(
+                        "db", id.getObjectName(), Collections.emptyList(), Collections.emptyList());
+                handle.setPaimonTable(table);
+                RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+                ops.table = table;
+                PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                        PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+                ConnectorSession session = sessionWithProps(Collections.emptyMap());
+                List<ConnectorColumnHandle> ids = Collections.singletonList(new PaimonColumnHandle("id", 0));
+                List<ConnectorColumnHandle> values = Collections.singletonList(new PaimonColumnHandle("v", 1));
+                ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                        new ConnectorColumnRef("v", ConnectorType.of("STRING")),
+                        ConnectorLiteral.ofString(expected));
+                List<ConnectorScanRange> raw = provider.planScan(session,
+                        ConnectorScanRequest.builder(handle, ids).build());
+                Assertions.assertEquals(1, raw.size());
+                Assertions.assertTrue(raw.get(0).isNativeReadRange(), "unrelated projections remain native");
+                List<ConnectorScanRange> projection = provider.planScan(session,
+                        ConnectorScanRequest.builder(handle, values).aggregatePushdown(true).build());
+                Assertions.assertEquals(1, projection.size());
+                Assertions.assertFalse(projection.get(0).isNativeReadRange(), "footer values are historical");
+                List<ConnectorScanRange> filtered = provider.planScan(session,
+                        ConnectorScanRequest.builder(handle, ids).filter(Optional.of(filter)).build());
+                Assertions.assertEquals(1, filtered.size(), "the historical file must survive split pruning");
+                Assertions.assertFalse(filtered.get(0).isNativeReadRange(), "filter-only columns also need casts");
+                Map<String, String> props = provider.getScanNodeProperties(session, handle, ids, Optional.of(filter));
+                List<Predicate> predicates = InstantiationUtil.deserializeObject(
+                        Base64.getDecoder().decode(props.get("paimon.predicate")), getClass().getClassLoader());
+                Assertions.assertTrue(predicates.isEmpty(), "JNI must not filter historical bytes");
+                ConnectorExpression partition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                        new ConnectorColumnRef("pt", ConnectorType.of("STRING")), ConnectorLiteral.ofString("old"));
+                props = provider.getScanNodeProperties(session, handle, ids,
+                        Optional.of(new ConnectorAnd(Arrays.asList(filter, partition))));
+                predicates = InstantiationUtil.deserializeObject(
+                        Base64.getDecoder().decode(props.get("paimon.predicate")), getClass().getClassLoader());
+                Assertions.assertEquals(1, predicates.size(), "unaffected partition pruning must survive");
+
+                // A second partition written after ALTER must not inherit the first split's fallback.
+                BatchWriteBuilder current = table.newBatchWriteBuilder();
+                try (BatchTableWrite write = current.newWrite(); BatchTableCommit commit = current.newCommit()) {
+                    write.write(GenericRow.of(2, BinaryString.fromString(expected), BinaryString.fromString("new")));
+                    commit.commit(write.prepareCommit());
+                }
+                for (boolean rust : new boolean[] {false, true}) {
+                    ConnectorSession mode = sessionWithProps(Map.of("enable_paimon_rust_reader", String.valueOf(rust)));
+                    List<ConnectorScanRange> mixed = provider.planScan(mode,
+                            ConnectorScanRequest.builder(handle, values)
+                                    .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                                    .build());
+                    Assertions.assertEquals(2, mixed.size());
+                    List<String> routes = mixed.stream().map(range -> range.getProperties()
+                            .getOrDefault("paimon.reader_type", "PAIMON_NATIVE")).sorted().toList();
+                    Assertions.assertEquals(Arrays.asList("PAIMON_JNI", rust ? "PAIMON_RUST" : "PAIMON_NATIVE"),
+                            routes, format);
+                }
+            }
+        }
     }
 
     @Test
@@ -307,6 +985,14 @@ public class PaimonScanPlanProviderTest {
             ro.setSysBaseTable(fallback);
             Table readOptimized = new ReadOptimizedTable(fallback);
             ro.setPaimonTable(readOptimized);
+            // Equal system aliases retain independently resolved source generations.
+            PaimonTableHandle earlier = PaimonTableHandle.forSystemTable("db", "fallback", "ro", false);
+            earlier.setSysBaseTable(main);
+            Table previous = new ReadOptimizedTable(main);
+            earlier.setPaimonTable(previous);
+            Assertions.assertEquals(earlier, ro);
+            Assertions.assertFalse(provider.requiresTimestampPrecisionRepair(session, previous, earlier));
+            Assertions.assertTrue(provider.requiresTimestampPrecisionRepair(session, readOptimized, ro));
             Assertions.assertTrue(provider.requiresTimestampPrecisionRepair(
                     sessionWithProps(Collections.emptyMap()), readOptimized, ro),
                     "$ro history reads must also stay inside the plugin authentication scope");
@@ -415,6 +1101,8 @@ public class PaimonScanPlanProviderTest {
         private final transient RecordingConnectorContext context;
         private boolean requireAuthentication;
         private int schemaLists;
+        private int schemaReads;
+        private int initialSchemaReads;
 
         private TimestampHistoryFileIO(RecordingConnectorContext context) {
             this.context = context;
@@ -434,6 +1122,12 @@ public class PaimonScanPlanProviderTest {
         @Override
         public org.apache.paimon.fs.SeekableInputStream newInputStream(org.apache.paimon.fs.Path path)
                 throws IOException {
+            if (path.getName().startsWith("schema-")) {
+                schemaReads++;
+                if (path.getName().equals("schema-0")) {
+                    initialSchemaReads++;
+                }
+            }
             if (requireAuthentication && path.getName().startsWith("schema-")) {
                 Assertions.assertTrue(context.authDepth > 0, "schema loading must be authenticated");
             }
@@ -1233,12 +1927,15 @@ public class PaimonScanPlanProviderTest {
 
     /** Deletes the first row of the first data file the way a Spark DELETE persists its deletion vectors. */
     private static String deleteFirstRow(Table table) throws Exception {
+        return deleteFirstRow(table, new BitmapDeletionVector());
+    }
+
+    private static String deleteFirstRow(Table table, DeletionVector deletionVector) throws Exception {
         DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
         // PaimonSparkWriter.persistDeletionVectors writes the index files under the table's current options.
         BaseAppendDeleteFileMaintainer maintainer = BaseAppendDeleteFileMaintainer.forUnawareAppend(
                 ((FileStoreTable) table).store().newIndexFileHandler(), table.latestSnapshot().get(),
                 split.partition());
-        BitmapDeletionVector deletionVector = new BitmapDeletionVector();
         deletionVector.delete(0);
         maintainer.notifyNewDeletionVector(split.dataFiles().get(0).fileName(), deletionVector);
         List<IndexFileMeta> indexFiles = new ArrayList<>();
@@ -1249,6 +1946,83 @@ public class PaimonScanPlanProviderTest {
                     CompactIncrement.emptyIncrement())));
         }
         return indexFiles.get(0).fileName();
+    }
+
+    @Test
+    public void evolvedDeletionVectorsRetainBoundaryMatches(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            for (String format : Arrays.asList("parquet", "orc")) {
+                for (boolean bitmap64 : new boolean[] {true, false}) {
+                    Identifier id = Identifier.create("db", "dv_" + format + "_" + bitmap64);
+                    catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                            .column("v", DataTypes.TINYINT()).column("pt", DataTypes.INT()).partitionKeys("pt")
+                            .option("file.format", format).option("bucket", "-1").option("write-only", "true")
+                            .option("deletion-vectors.enabled", "true")
+                            .option("deletion-vectors.bitmap64", String.valueOf(bitmap64)).build(), false);
+                    Table original = catalog.getTable(id);
+                    BatchWriteBuilder writer = original.newBatchWriteBuilder();
+                    try (BatchTableWrite write = writer.newWrite(); BatchTableCommit commit = writer.newCommit()) {
+                        write.write(GenericRow.of(1, (byte) 127, 7));
+                        write.write(GenericRow.of(2, (byte) 127, 7));
+                        write.write(GenericRow.of(3, null, 7));
+                        commit.commit(write.prepareCommit());
+                    }
+                    deleteFirstRow(original, bitmap64 ? new Bitmap64DeletionVector() : new BitmapDeletionVector());
+                    catalog.alterTable(id, Collections.singletonList(SchemaChange.addColumn("extra", DataTypes.INT())),
+                            false);
+                    Table table = catalog.getTable(id);
+                    ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.LT,
+                            new ConnectorColumnRef("v", ConnectorType.of("TINYINT")), ConnectorLiteral.ofLong(128));
+                    assertEvolvedDeletionVectorPlan(table, id, filter);
+                    // Both 127s pass the residual. The physical deletion must remove just the first one.
+                    List<Integer> matches = new ArrayList<>();
+                    var read = table.newReadBuilder().withFilter(
+                            new PaimonPredicateConverter(table.rowType()).convert(filter));
+                    for (Split split : read.newScan().plan().splits()) {
+                        try (RecordReader<InternalRow> reader = read.newRead().createReader(split)) {
+                            reader.forEachRemaining(row -> {
+                                Assertions.assertTrue(row.isNullAt(3));
+                                if (!row.isNullAt(1)) {
+                                    matches.add(row.getInt(0));
+                                }
+                            });
+                        }
+                    }
+                    Assertions.assertEquals(Collections.singletonList(2), matches, id.toString());
+                }
+            }
+        }
+    }
+
+    private void assertEvolvedDeletionVectorPlan(Table table, Identifier id, ConnectorExpression filter) {
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = table;
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+        PaimonTableHandle handle = new PaimonTableHandle(
+                "db", id.getObjectName(), Collections.emptyList(), Collections.emptyList());
+        handle.setPaimonTable(table);
+        List<ConnectorColumnHandle> columns = Arrays.asList(
+                new PaimonColumnHandle("id", 0), new PaimonColumnHandle("extra", 3));
+        for (boolean force : new boolean[] {false, true}) {
+            for (boolean rust : new boolean[] {false, true}) {
+                ConnectorSession session = sessionWithProps(Map.of("enable_paimon_rust_reader", String.valueOf(rust),
+                        "force_jni_scanner", String.valueOf(force)));
+                List<ConnectorScanRange> ranges = provider.planScan(session,
+                        ConnectorScanRequest.builder(handle, columns).filter(Optional.of(filter))
+                                .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                                .build());
+                Assertions.assertEquals(1, ranges.size(), id.toString());
+                Map<String, String> properties = ranges.get(0).getProperties();
+                String expected = force ? "PAIMON_JNI" : (rust ? "PAIMON_RUST" : "PAIMON_NATIVE");
+                Assertions.assertEquals(expected, properties.getOrDefault("paimon.reader_type", "PAIMON_NATIVE"));
+                if (ranges.get(0).isNativeReadRange()) {
+                    Assertions.assertNotNull(properties.get("paimon.deletion_file.path"));
+                }
+            }
+        }
     }
 
     @Test
@@ -1787,6 +2561,109 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void prunedSecondStructFieldCanUseRust(
+            @TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "rust_nested");
+            catalog.createTable(id, Schema.newBuilder()
+                    .column("v", DataTypes.ROW(DataTypes.FIELD(1, "a", DataTypes.INT()),
+                            DataTypes.FIELD(2, "b", DataTypes.INT())))
+                    .option("bucket", "-1")
+                    .option("file.format", "parquet")
+                    .build(), false);
+            Table table = catalog.getTable(id);
+            commitRows(table, GenericRow.of(GenericRow.of(11, 22)));
+
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle(
+                    "db", "rust_nested", Collections.emptyList(), Collections.emptyList());
+            List<ConnectorColumnHandle> columns = Collections.singletonList(
+                    new PaimonColumnHandle("v", 0).withProjectedFieldIds(Collections.singleton(2)));
+
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, columns)
+                    .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                    .build();
+            Map<String, String> properties = new HashMap<>();
+            properties.put("enable_paimon_rust_reader", "true");
+            for (boolean forceJni : Arrays.asList(false, true)) {
+                properties.put("force_jni_scanner", Boolean.toString(forceJni));
+                List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(properties), request);
+                Assertions.assertFalse(ranges.isEmpty());
+                for (ConnectorScanRange range : ranges) {
+                    Assertions.assertEquals(!forceJni, "PAIMON_RUST".equals(
+                            range.getProperties().get("paimon.reader_type")));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void rustSystemAndIncrementalRangesUseThePhysicalSchema(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "rust_source");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                    .option("bucket", "-1").option("file.format", "parquet").build(), false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            commitRows(table, GenericRow.of(1));
+            commitRows(table, GenericRow.of(2));
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            for (String kind : List.of("audit_log", "ro", "incremental")) {
+                boolean audit = "audit_log".equals(kind);
+                PaimonTableHandle handle;
+                if ("incremental".equals(kind)) {
+                    handle = new PaimonTableHandle("db", table.name(), Collections.emptyList(), Collections.emptyList())
+                            .withScanOptions(Map.of("incremental-between", "1,2",
+                                    "incremental-between-scan-mode", "delta"));
+                } else {
+                    handle = PaimonTableHandle.forSystemTable("db", table.name(), kind, audit);
+                    handle.setPaimonTable(SystemTableLoader.load(kind, table));
+                    handle.setSysBaseTable(table);
+                    handle.setSystemTableSource(table);
+                }
+                List<ConnectorColumnHandle> columns = List.of(new PaimonColumnHandle(audit ? "rowkind" : "id", 0));
+                ConnectorScanRequest request = ConnectorScanRequest.builder(handle, columns)
+                        .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                        .build();
+                Map<String, String> props = new HashMap<>();
+                props.put("enable_paimon_rust_reader", "true");
+                props.put("enable_file_scanner_v2", "true");
+                ConnectorSession session = sessionWithProps(props, new TestStatementScope());
+                List<ConnectorScanRange> ranges = provider.planScan(session, request);
+                Assertions.assertFalse(ranges.isEmpty(), kind);
+                for (ConnectorScanRange range : ranges) {
+                    Assertions.assertEquals(audit ? "PAIMON_RUST_AUDIT" : "PAIMON_RUST",
+                            range.getProperties().get("paimon.reader_type"), kind);
+                }
+                TFileScanRangeParams params = new TFileScanRangeParams();
+                provider.populateScanLevelParams(params,
+                        provider.getScanNodeProperties(session, handle, columns, Optional.empty()));
+                Assertions.assertEquals(table.name(), params.getPaimonTableDesc().getTableName());
+                TableSchema schema = JsonSerdeUtil.fromJson(params.getPaimonTableDesc().getSchemaJson(),
+                        TableSchema.class);
+                Assertions.assertEquals(table.rowType(), schema.logicalRowType());
+                Assertions.assertFalse(schema.options().containsKey("incremental-between"));
+                props.put("force_jni_scanner", "true");
+                List<ConnectorScanRange> forced = provider.planScan(
+                        sessionWithProps(props, new TestStatementScope()), request);
+                Assertions.assertFalse(forced.isEmpty());
+                for (ConnectorScanRange range : forced) {
+                    Assertions.assertEquals("PAIMON_JNI", range.getProperties().get("paimon.reader_type"), kind);
+                }
+            }
+        }
+    }
+
+    @Test
     public void explicitlyEnabledRustReaderPrecedesNativeAndForceJniStillWins(
             @TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
@@ -1861,9 +2738,14 @@ public class PaimonScanPlanProviderTest {
             Assertions.assertFalse(pinnedRanges.isEmpty());
             Map<String, String> payload = pinnedRanges.get(0).getProperties();
             Assertions.assertEquals("PAIMON_RUST", payload.get("paimon.reader_type"));
-            Assertions.assertEquals("db", payload.get("paimon.database_name"));
-            Assertions.assertEquals("rust_reader_priority", payload.get("paimon.table_name"));
-            TableSchema schema = JsonSerdeUtil.fromJson(payload.get("paimon.table_schema_json"), TableSchema.class);
+            Map<String, String> scanProperties = provider.getScanNodeProperties(sessionWithProps(rustProperties),
+                    pinned, columns, Optional.empty());
+            TFileScanRangeParams scanParams = new TFileScanRangeParams();
+            provider.populateScanLevelParams(scanParams, scanProperties);
+            Assertions.assertEquals("db", scanParams.getPaimonTableDesc().getDatabaseName());
+            Assertions.assertEquals("rust_reader_priority", scanParams.getPaimonTableDesc().getTableName());
+            TableSchema schema = JsonSerdeUtil.fromJson(scanParams.getPaimonTableDesc().getSchemaJson(),
+                    TableSchema.class);
             Assertions.assertFalse(schema.options().containsKey(CoreOptions.SCAN_SNAPSHOT_ID.key()));
             int expectedParallelism = Math.min(17,
                     PaimonReaderOptions.backendManifestParallelismCap(table).getAsInt());
@@ -1926,7 +2808,7 @@ public class PaimonScanPlanProviderTest {
         // A binlog/audit_log sys handle: forceJni=true. Its DataSplit WOULD support native (raw
         // parquet files present), but the binlog/audit_log read semantics (pack/merge, rowkind/
         // sequence-number projection) are not reproducible by the native ORC/Parquet reader.
-        Optional<java.util.List<RawFile>> rawFiles = Optional.of(
+        Optional<List<RawFile>> rawFiles = Optional.of(
                 Arrays.asList(parquetRawFile("/data/part-0.parquet")));
 
         // WHY: legacy forces binlog/audit_log to JNI (PaimonScanNode.shouldForceJniForSystemTable,
@@ -1944,7 +2826,7 @@ public class PaimonScanPlanProviderTest {
     public void nonForcedSplitWithRawFilesStillTakesNativePath() {
         // A normal table (or a non-forced DataTable sys table like "ro"): forceJni=false. With raw
         // files that support the native reader, it must still be allowed the native path.
-        Optional<java.util.List<RawFile>> rawFiles = Optional.of(
+        Optional<List<RawFile>> rawFiles = Optional.of(
                 Arrays.asList(parquetRawFile("/data/part-0.parquet")));
 
         // WHY: the gate must be the forceJni flag ONLY — over-forcing JNI for non-forced splits
@@ -1972,7 +2854,7 @@ public class PaimonScanPlanProviderTest {
         // native reader must STILL route to JNI when the session sets force_jni_scanner=true — this is the
         // user escape hatch legacy honors (PaimonScanNode.getSplits gate: !forceJniScanner && ...). Without
         // it the native-reader bug the user is trying to dodge stays on the native path.
-        Optional<java.util.List<RawFile>> rawFiles = Optional.of(
+        Optional<List<RawFile>> rawFiles = Optional.of(
                 Arrays.asList(parquetRawFile("/data/part-0.parquet")));
 
         // WHY: routing-correctness — force_jni_scanner is a sibling of the handle name-force, ANDed into
@@ -2929,6 +3811,15 @@ public class PaimonScanPlanProviderTest {
                     "the single count range must carry the cross-split SUM (2 + 3 = 5), "
                             + "a total unreachable from any single split");
 
+            // Both partitions match. A residual still needs their rows even if COUNT was requested.
+            ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.GT,
+                    new ConnectorColumnRef("val", ConnectorType.of("BIGINT")), ConnectorLiteral.ofLong(100));
+            List<ConnectorScanRange> filtered = provider.planScan(session,
+                    ConnectorScanRequest.builder(handle, noColumns).filter(Optional.of(filter))
+                            .countPushdown(true).build());
+            Assertions.assertTrue(filtered.size() >= 2);
+            Assertions.assertTrue(filtered.stream().noneMatch(r -> r.getProperties().containsKey("paimon.row_count")));
+
             // count pushdown OFF: no range may carry a pushed-down row count (normal scan; BE counts).
             // MUTATION: emitting row_count regardless of the flag -> red.
             List<ConnectorScanRange> withoutCount = provider.planScan(session,
@@ -3179,7 +4070,7 @@ public class PaimonScanPlanProviderTest {
                     .build();
             // The local Paimon test writer cannot materialize Variant values. Keep its real ORC
             // split while overriding only the planning schema so this test reaches Doris routing.
-            Table planningTable = (Table) java.lang.reflect.Proxy.newProxyInstance(
+            Table planningTable = (Table) Proxy.newProxyInstance(
                     Table.class.getClassLoader(), new Class<?>[] {Table.class}, (proxy, method, args) -> {
                         if ("rowType".equals(method.getName())) {
                             return variantRowType;
@@ -3253,7 +4144,7 @@ public class PaimonScanPlanProviderTest {
                     .field("id", DataTypes.INT())
                     .field("payload", new org.apache.paimon.types.VariantType())
                     .build();
-            FileStoreTable planningTable = (FileStoreTable) java.lang.reflect.Proxy.newProxyInstance(
+            FileStoreTable planningTable = (FileStoreTable) Proxy.newProxyInstance(
                     FileStoreTable.class.getClassLoader(), new Class<?>[] {FileStoreTable.class},
                     (proxy, method, args) -> {
                         if ("rowType".equals(method.getName())) {
@@ -3317,7 +4208,7 @@ public class PaimonScanPlanProviderTest {
                     .field("id", DataTypes.INT())
                     .field("payload", new org.apache.paimon.types.VariantType())
                     .build();
-            FileStoreTable pinnedBase = (FileStoreTable) java.lang.reflect.Proxy.newProxyInstance(
+            FileStoreTable pinnedBase = (FileStoreTable) Proxy.newProxyInstance(
                     FileStoreTable.class.getClassLoader(), new Class<?>[] {FileStoreTable.class},
                     (proxy, method, args) -> {
                         if ("rowType".equals(method.getName())) {
@@ -4026,7 +4917,8 @@ public class PaimonScanPlanProviderTest {
             // WHY: this is the whole fix — one scanner per large file becomes N parallel sub-ranges.
             // MUTATION: neuter computeFileSplitOffsets to a single whole-file range -> nativeRanges==1 -> red.
             ConnectorSession splitting = sessionWithProps(
-                    Collections.singletonMap("file_split_size", String.valueOf(splitSize)));
+                    Map.of("file_split_size", String.valueOf(splitSize), "enable_external_scan_task_reuse", "true"),
+                    new TestStatementScope());
             List<ConnectorScanRange> ranges = provider.planScan(splitting,
                     ConnectorScanRequest.builder(handle, noColumns)
                     .countPushdown(false).build());
@@ -4051,6 +4943,19 @@ public class PaimonScanPlanProviderTest {
             }
             Assertions.assertEquals(fileLength, expectedStart,
                     "native sub-ranges must cover exactly [0, fileLength)");
+
+            List<ConnectorScanRange> coarse = provider.planScan(splitting,
+                    ConnectorScanRequest.builder(handle, noColumns).coarseSplitSize(fileLength * 2).build());
+            Assertions.assertEquals(1, coarse.size());
+            Assertions.assertEquals(fileLength * 2, coarse.get(0).getTargetSplitSize());
+            Assertions.assertTrue(coarse.get(0).supportsBeSplitRefinement());
+
+            ConnectorSession cappedSession = sessionWithProps(Map.of("max_file_split_num", "1"));
+            List<ConnectorScanRange> capped = provider.planScan(cappedSession,
+                    ConnectorScanRequest.builder(handle, noColumns).coarseSplitSize(splitSize).build());
+            Assertions.assertEquals(1, capped.size(), "the count bound must survive coarse target selection");
+            Assertions.assertEquals(0, capped.get(0).getStart());
+            Assertions.assertEquals(fileLength, capped.get(0).getLength());
 
             // Contrast: with the default (large) split size the small file stays a SINGLE native range.
             List<ConnectorScanRange> whole = provider.planScan(sessionWithProps(Collections.emptyMap()),
@@ -4272,6 +5177,10 @@ public class PaimonScanPlanProviderTest {
                 return vended;
             }
         };
+        return scanContext(storage);
+    }
+
+    private static ConnectorContext scanContext(ConnectorStorageContext storage) {
         return new ConnectorContext() {
             @Override
             public String getCatalogName() {
@@ -4298,6 +5207,10 @@ public class PaimonScanPlanProviderTest {
      * model in fe-filesystem yet, so a real HDFS catalog yields no entry here — see DV-004 / R-007.)
      */
     private static StorageProperties fakeBackendStorage(Map<String, String> beMap) {
+        return fakeBackendStorage("fake", beMap);
+    }
+
+    private static StorageProperties fakeBackendStorage(String provider, Map<String, String> beMap) {
         BackendStorageProperties backend = new BackendStorageProperties() {
             @Override
             public BackendStorageKind backendKind() {
@@ -4312,7 +5225,7 @@ public class PaimonScanPlanProviderTest {
         return new StorageProperties() {
             @Override
             public String providerName() {
-                return "fake";
+                return provider;
             }
 
             @Override
@@ -4442,6 +5355,30 @@ public class PaimonScanPlanProviderTest {
                 "no context -> the raw alias must not be shipped to BE");
         Assertions.assertFalse(scanProps.containsKey("location.AWS_ACCESS_KEY"),
                 "no context -> no normalized overlay");
+    }
+
+    @Test
+    public void customOssEndpointRetainsProviderForScanAndVectorRouting(@TempDir Path warehouse) throws Exception {
+        DataSplit split = buildRealDataSplit(warehouse);
+        TableSchema schema = new TableSchema(0, List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "val", DataTypes.BIGINT())), 1, List.of(), List.of("id"),
+                Map.of("bucket", "1"), "");
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path("oss://bucket/table"), schema, CatalogEnvironment.empty());
+        ConnectorSession session = sessionWithProps(Map.of("enable_paimon_rust_reader", "true",
+                "enable_file_scanner_v2", "true"));
+        // Both providers serialize the same Jindo class and custom host without a DLS suffix.
+        Map<String, String> backend = Map.of("fs.oss.endpoint", "custom.example.org",
+                "fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem");
+        for (String name : List.of("OSS", "OSS_HDFS")) {
+            ConnectorContext context = scanContextWithStorage(List.of(fakeBackendStorage(name, backend)));
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Map.of()), new RecordingPaimonCatalogOps(), context);
+            PaimonRustReaderSelector selector = new PaimonRustReaderSelector(session, true, table,
+                    provider.rustStorageProperties(), false, false, false);
+            Assertions.assertEquals("OSS".equals(name), selector.canRead(split), name);
+            Assertions.assertEquals("OSS".equals(name), selector.canPlanVectorSearch(), name);
+        }
     }
 
     @Test

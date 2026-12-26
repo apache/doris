@@ -133,7 +133,7 @@ public class PaimonRustReaderEvolutionTest {
     @Test
     public void testHistoricalIntegerNarrowing() throws Exception {
         for (DataType target : Arrays.asList(DataTypes.TINYINT(), DataTypes.SMALLINT(), DataTypes.INT())) {
-            assertNestedEvolution(DataTypes.BIGINT(), target, false);
+            assertNestedEvolution(DataTypes.BIGINT(), target, true);
         }
     }
 
@@ -196,7 +196,7 @@ public class PaimonRustReaderEvolutionTest {
         java.nio.file.Path directory = Files.createTempDirectory(temporaryFolder, "history");
         Files.createDirectories(directory.resolve("schema"));
         Files.write(directory.resolve("schema/schema-1"),
-                PaimonScanPlanProvider.encodeTableSchema(schema(1, source)).getBytes(StandardCharsets.UTF_8));
+                org.apache.paimon.utils.JsonSerdeUtil.toJson(schema(1, source)).getBytes(StandardCharsets.UTF_8));
         FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), new Path(directory.toUri()),
                 schema(2, target), CatalogEnvironment.empty());
         DataFileMeta file = DataFileMeta.forAppend("historical.parquet", 100L, 1L, SimpleStats.EMPTY_STATS,
@@ -205,7 +205,7 @@ public class PaimonRustReaderEvolutionTest {
         DataSplit split = DataSplit.builder().withPartition(BinaryRow.EMPTY_ROW).withBucket(0)
                 .withBucketPath("file:///warehouse/table/bucket-0")
                 .withDataFiles(Collections.singletonList(file)).build();
-        return new PaimonRustReaderCapabilities(table, Collections.emptyList()).canRead(split);
+        return new PaimonRustReaderCapabilities(table).canRead(split);
     }
 
     private TableSchema schema(long id, DataType valueType) {

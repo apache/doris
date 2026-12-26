@@ -97,6 +97,8 @@ public class FunctionToThriftConverter {
                 tfn.setFunctionCode(fn.getFunctionCode());
             }
             tfn.setRuntimeVersion(fn.getRuntimeVersion());
+            tfn.setPoolSize(fn.getPoolSize());
+            tfn.setAutoSuspend(fn.getAutoSuspend());
         }
         if (fn.getDictFunction() != null) {
             tfn.setDictFunction(fn.getDictFunction());
@@ -144,6 +146,8 @@ public class FunctionToThriftConverter {
                 tfn.setFunctionCode(fn.getFunctionCode());
             }
             tfn.setRuntimeVersion(fn.getRuntimeVersion());
+            tfn.setPoolSize(fn.getPoolSize());
+            tfn.setAutoSuspend(fn.getAutoSuspend());
         }
 
         return tfn;
@@ -158,6 +162,7 @@ public class FunctionToThriftConverter {
         tName.setFunctionName(fn.getFunctionName().getFunction());
         tfn.setName(tName);
         tfn.setBinaryType(toThriftBinaryType(fn.getBinaryType()));
+        tfn.setEnablePythonUdfArrowTimeV2(true);
         if (fn.getLocation() != null) {
             tfn.setHdfsLocation(fn.getLocation().getLocation());
         }

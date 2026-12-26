@@ -19,6 +19,7 @@
 
 #include <gen_cpp/internal_service.pb.h>
 #include <gtest/gtest.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -31,17 +32,46 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <thread>
 
 #include "common/config.h"
+#include "common/macros.h"
 #include "common/status.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "util/defer_op.h"
+#include "util/time.h"
 
 namespace doris {
 
 namespace {
+
+std::optional<std::string> snapshot_env(const char* name) {
+    // A missing variable and an empty value must remain distinct when restoring it.
+    const char* value = std::getenv(name);
+    return value == nullptr ? std::nullopt : std::optional<std::string>(value);
+}
+
+ssize_t read_cdc_pipe_byte(int fd, char* byte) {
+    // A missing handshake must fail the test even if the shell still holds the pipe open.
+    pollfd pipe_fd {.fd = fd, .events = POLLIN, .revents = 0};
+    // SIGCHLD can interrupt poll even with SA_RESTART. Keep the original deadline.
+    const auto deadline = MonotonicMillis() + 5000;
+    int ready;
+    do {
+        const auto remaining = deadline - MonotonicMillis();
+        // Still consume a reply queued while the test thread was descheduled.
+        ready = poll(&pipe_fd, 1, remaining > 0 ? static_cast<int>(remaining) : 0);
+    } while (ready < 0 && errno == EINTR);
+    if (ready <= 0) {
+        ADD_FAILURE() << (ready == 0 ? "CDC helper timed out" : "CDC helper poll failed");
+        return -1;
+    }
+    ssize_t count;
+    RETRY_ON_EINTR(count, read(fd, byte, 1));
+    return count;
+}
 
 void reap_direct_child_if_present(pid_t pid) {
     siginfo_t child_info {};
@@ -64,10 +94,17 @@ void reap_direct_child_if_present(pid_t pid) {
 class CdcClientMgrTest : public testing::Test {
 public:
     void SetUp() override {
-        // Save original environment variables
-        _original_doris_home = getenv("DORIS_HOME");
-        _original_log_dir = getenv("LOG_DIR");
-        _original_java_home = getenv("JAVA_HOME");
+        // Inherited SIG_IGN or SA_NOCLDWAIT auto-reaps the launcher before waitpid() can
+        // collect it. TearDown also restores the handler replaced by start_cdc_client().
+        struct sigaction default_action {};
+        default_action.sa_handler = SIG_DFL;
+        sigemptyset(&default_action.sa_mask);
+        ASSERT_EQ(sigaction(SIGCHLD, &default_action, &_original_sigchld_action), 0);
+        // Missing-env tests call unsetenv("JAVA_HOME"), which can free getenv()'s storage.
+        // Own the saved values until TearDown() and any intermediate restores finish.
+        _original_doris_home = snapshot_env("DORIS_HOME");
+        _original_log_dir = snapshot_env("LOG_DIR");
+        _original_java_home = snapshot_env("JAVA_HOME");
 
         // Use existing DORIS_HOME
         const char* doris_home = std::getenv("DORIS_HOME");
@@ -102,19 +139,19 @@ public:
     void TearDown() override {
         // Restore original environment variables
         if (_original_doris_home) {
-            setenv("DORIS_HOME", _original_doris_home, 1);
+            setenv("DORIS_HOME", _original_doris_home->c_str(), 1);
         } else {
             unsetenv("DORIS_HOME");
         }
 
         if (_original_log_dir) {
-            setenv("LOG_DIR", _original_log_dir, 1);
+            setenv("LOG_DIR", _original_log_dir->c_str(), 1);
         } else if (_log_dir_set) {
             unsetenv("LOG_DIR");
         }
 
         if (_original_java_home) {
-            setenv("JAVA_HOME", _original_java_home, 1);
+            setenv("JAVA_HOME", _original_java_home->c_str(), 1);
         } else {
             unsetenv("JAVA_HOME");
         }
@@ -125,16 +162,19 @@ public:
         }
 
         ExecEnv::GetInstance()->set_cluster_info(nullptr);
+        // Each case's managers are gone by now: their children are stopped and reaped.
+        EXPECT_EQ(sigaction(SIGCHLD, &_original_sigchld_action, nullptr), 0);
     }
 
 protected:
+    struct sigaction _original_sigchld_action {};
     std::string _doris_home;
     std::string _log_dir;
     std::string _lib_dir;
     std::string _jar_path;
-    const char* _original_doris_home = nullptr;
-    const char* _original_log_dir = nullptr;
-    const char* _original_java_home = nullptr;
+    std::optional<std::string> _original_doris_home;
+    std::optional<std::string> _original_log_dir;
+    std::optional<std::string> _original_java_home;
     bool _jar_created = false;
     bool _log_dir_set = false;
     std::unique_ptr<ClusterInfo> _cluster_info;
@@ -194,7 +234,9 @@ TEST_F(CdcClientMgrTest, StopDoesNotSignalANonChildPid) {
         if (phase_pipe[0] >= 0) {
             close(phase_pipe[0]);
         }
-        close(phase_pipe[1]);
+        if (phase_pipe[1] >= 0) {
+            close(phase_pipe[1]);
+        }
     }};
 
     struct sigaction old_pipe_action {};
@@ -231,22 +273,43 @@ TEST_F(CdcClientMgrTest, StopDoesNotSignalANonChildPid) {
     ASSERT_EQ(posix_spawnattr_setsigdefault(&attr, &default_signals), 0);
     ASSERT_EQ(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF), 0);
 
-    // The launcher reports its background helper's PID and exits. The helper keeps the report and
-    // phase pipes open but is no longer this process's child when the launcher has been reaped.
+    // Keep the launcher alive until the helper exits. Otherwise a test running as PID 1 or a
+    // subreaper adopts the orphan and waitpid(helper_pid) no longer reports ECHILD.
+    // Preserve the phase pipe on fd 3 before the shell redirects an asynchronous job's stdin
+    // to /dev/null. The helper redirects its stdin back to the pipe explicitly.
     pid_t launcher = 0;
-    char* const argv[] = {const_cast<char*>("sh"), const_cast<char*>("-c"),
-                          const_cast<char*>("sh -c 'trap \"printf S >&2\" TERM; printf R >&2; "
-                                            "while IFS= read -r phase; do printf A >&2; done' "
-                                            "<&0 >/dev/null & echo $!"),
-                          nullptr};
+    char* const argv[] = {
+            const_cast<char*>("sh"), const_cast<char*>("-c"),
+            const_cast<char*>("exec 3<&0; sh -c 'trap \"printf S >&2\" TERM; printf R >&2; "
+                              "while IFS= read -r phase; do printf A >&2; done' "
+                              "<&3 3<&- >/dev/null & echo $!; wait \"$!\""),
+            nullptr};
     char* const envp[] = {const_cast<char*>("PATH=/bin:/usr/bin"), nullptr};
-    ASSERT_EQ(posix_spawn(&launcher, "/bin/sh", &actions, &attr, argv, envp), 0);
+    // The Linux compatibility shim for posix_spawn ignores file actions.
+    ASSERT_EQ(posix_spawnp(&launcher, "/bin/sh", &actions, &attr, argv, envp), 0);
     ASSERT_GT(launcher, 0);
-    bool launcher_reaped = false;
     Defer cleanup_launcher {[&]() {
-        if (!launcher_reaped) {
-            reap_direct_child_if_present(launcher);
+        // EOF releases the helper even on a fatal assertion. Its parent collects it before exiting.
+        close(phase_pipe[1]);
+        phase_pipe[1] = -1;
+        int status = 0;
+        for (int i = 0; i < 5000; ++i) {
+            pid_t reaped;
+            RETRY_ON_EINTR(reaped, waitpid(launcher, &status, WNOHANG | WUNTRACED));
+            if (reaped == launcher && WIFSTOPPED(status)) {
+                EXPECT_EQ(kill(launcher, SIGCONT), 0);
+                continue;
+            }
+            if (reaped == launcher) {
+                ASSERT_TRUE(WIFEXITED(status));
+                EXPECT_EQ(WEXITSTATUS(status), 0);
+                return;
+            }
+            ASSERT_EQ(reaped, 0) << "waitpid failed, errno=" << errno;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        reap_direct_child_if_present(launcher);
+        FAIL() << "CDC launcher did not exit after the phase pipe closed";
     }};
     close(pid_pipe[1]);
     pid_pipe[1] = -1;
@@ -259,7 +322,7 @@ TEST_F(CdcClientMgrTest, StopDoesNotSignalANonChildPid) {
     size_t pid_length = 0;
     char digit = 0;
     for (; pid_length < sizeof(pid_text) - 1; ++pid_length) {
-        ASSERT_EQ(read(pid_pipe[0], &digit, 1), 1);
+        ASSERT_EQ(read_cdc_pipe_byte(pid_pipe[0], &digit), 1);
         if (digit == '\n') {
             break;
         }
@@ -268,17 +331,15 @@ TEST_F(CdcClientMgrTest, StopDoesNotSignalANonChildPid) {
     ASSERT_EQ(digit, '\n');
     const pid_t helper_pid = std::atoi(pid_text);
     ASSERT_GT(helper_pid, 0);
-    int launcher_status = 0;
-    ASSERT_EQ(waitpid(launcher, &launcher_status, 0), launcher);
-    launcher_reaped = true;
-    ASSERT_TRUE(WIFEXITED(launcher_status));
-    ASSERT_EQ(WEXITSTATUS(launcher_status), 0);
+    // The parallel runner cancels the whole worker group.
+    ASSERT_EQ(getpgid(launcher), getpgrp());
+    ASSERT_EQ(getpgid(helper_pid), getpgrp());
     errno = 0;
     ASSERT_EQ(waitpid(helper_pid, nullptr, WNOHANG), -1);
     ASSERT_EQ(errno, ECHILD);
 
     char ready = 0;
-    ASSERT_EQ(read(report_pipe[0], &ready, 1), 1);
+    ASSERT_EQ(read_cdc_pipe_byte(report_pipe[0], &ready), 1);
     ASSERT_EQ(ready, 'R');
     mgr.set_child_pid_for_test(helper_pid);
     mgr.stop();
@@ -286,7 +347,7 @@ TEST_F(CdcClientMgrTest, StopDoesNotSignalANonChildPid) {
 
     ASSERT_EQ(write(phase_pipe[1], "\n", 1), 1);
     char phase_ack = 0;
-    ASSERT_EQ(read(report_pipe[0], &phase_ack, 1), 1);
+    ASSERT_EQ(read_cdc_pipe_byte(report_pipe[0], &phase_ack), 1);
     ASSERT_EQ(phase_ack, 'A') << "stop() sent SIGTERM to a process it could not reap";
 }
 
@@ -316,19 +377,18 @@ TEST_F(CdcClientMgrTest, StopWithRealProcessForceKill) {
     char* const argv[] = {const_cast<char*>("sh"), const_cast<char*>("-c"),
                           const_cast<char*>("trap '' TERM; printf R; exec sleep 3600"), nullptr};
     char* const envp[] = {const_cast<char*>("PATH=/bin:/usr/bin"), nullptr};
-    ASSERT_EQ(posix_spawn(&pid, "/bin/sh", &actions, nullptr, argv, envp), 0);
+    ASSERT_EQ(posix_spawnp(&pid, "/bin/sh", &actions, nullptr, argv, envp), 0);
     ASSERT_GT(pid, 0);
     bool child_reaped = false;
     Defer cleanup_child {[&]() {
         if (!child_reaped) {
-            kill(pid, SIGKILL);
-            waitpid(pid, nullptr, 0);
+            reap_direct_child_if_present(pid);
         }
     }};
     close(ready_pipe[1]);
     ready_pipe[1] = -1;
     char ready = 0;
-    ASSERT_EQ(read(ready_pipe[0], &ready, 1), 1);
+    ASSERT_EQ(read_cdc_pipe_byte(ready_pipe[0], &ready), 1);
     ASSERT_EQ(ready, 'R');
 
     mgr.set_child_pid_for_test(pid);
@@ -444,7 +504,7 @@ TEST_F(CdcClientMgrTest, RequestCdcClientImplStartFailed) {
 
     // Restore JAVA_HOME
     if (_original_java_home) {
-        setenv("JAVA_HOME", _original_java_home, 1);
+        setenv("JAVA_HOME", _original_java_home->c_str(), 1);
     }
 }
 
@@ -520,7 +580,8 @@ TEST_F(CdcClientMgrTest, SigchldHandlerReapsOwnedChildAndPreservesErrno) {
     ASSERT_EQ(pthread_sigmask(SIG_BLOCK, &blocked, &old_mask), 0);
     Defer restore_mask {[&]() { pthread_sigmask(SIG_SETMASK, &old_mask, nullptr); }};
 
-    // Earlier cases install the production SIGCHLD handler process-wide. Temporarily restore the
+    // A manager started earlier in this process may have installed the production SIGCHLD handler
+    // process-wide. Temporarily restore the
     // default disposition so only the deterministic direct invocation below can collect this child;
     // blocking SIGCHLD on this thread alone cannot stop another test/runtime thread receiving it.
     struct sigaction old_action {};
@@ -704,17 +765,20 @@ TEST_F(CdcClientMgrTest, StaleGenerationCannotTerminateAReusedNumericPid) {
     ASSERT_EQ(posix_spawnattr_setsigdefault(&attr, &default_signals), 0);
     ASSERT_EQ(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF), 0);
 
-    // The shell reports S if the stale identity signals it. It acknowledges the phase change with
-    // A only after processing the first phase, then reports T for the intentional stop().
+    // Start the blocking reader before A so stop() never races a fork. The shell's wait
+    // handles a pending TERM even if it arrives just before wait. EOF releases the reader.
     pid_t pid = 0;
     char* const argv[] = {
             const_cast<char*>("sh"), const_cast<char*>("-c"),
-            const_cast<char*>("trap 'printf S' TERM; printf R; "
-                              "IFS= read -r phase; trap 'printf T; exit 0' TERM; "
-                              "printf A; sleep 10 </dev/null >/dev/null 2>&1 & wait $!"),
+            const_cast<char*>(
+                    "trap 'printf S; exit 1' TERM; printf R; "
+                    "IFS= read -r phase || exit 1; exec 3<&0; "
+                    "IFS= read -r end <&3 >/dev/null & "
+                    "trap 'printf T; kill -KILL \"$!\"; wait \"$!\" 2>/dev/null; exit 0' TERM; "
+                    "printf A; wait \"$!\""),
             nullptr};
     char* const envp[] = {const_cast<char*>("PATH=/bin:/usr/bin"), nullptr};
-    ASSERT_EQ(posix_spawn(&pid, "/bin/sh", &actions, &attr, argv, envp), 0);
+    ASSERT_EQ(posix_spawnp(&pid, "/bin/sh", &actions, &attr, argv, envp), 0);
     ASSERT_GT(pid, 0);
     close(report_pipe[1]);
     report_pipe[1] = -1;
@@ -725,15 +789,15 @@ TEST_F(CdcClientMgrTest, StaleGenerationCannotTerminateAReusedNumericPid) {
     // first: it kills and reaps this direct child, and the manager's stop() then observes ECHILD
     // instead of signalling a numeric pid whose ownership it has already given up.
     CdcClientMgr mgr;
-    bool child_needs_cleanup = true;
+    bool child_reaped = false;
     Defer cleanup {[&]() {
-        if (child_needs_cleanup) {
+        if (!child_reaped) {
             reap_direct_child_if_present(pid);
         }
     }};
 
     char ready = 0;
-    ASSERT_EQ(read(report_pipe[0], &ready, 1), 1);
+    ASSERT_EQ(read_cdc_pipe_byte(report_pipe[0], &ready), 1);
     ASSERT_EQ(ready, 'R');
 
     const uint64_t old_identity = mgr.set_child_pid_for_test(pid);
@@ -746,7 +810,7 @@ TEST_F(CdcClientMgrTest, StaleGenerationCannotTerminateAReusedNumericPid) {
     ASSERT_FALSE(mgr.terminate_child_identity_for_test(old_identity));
     ASSERT_EQ(write(phase_pipe[1], "\n", 1), 1);
     char phase_ack = 0;
-    ASSERT_EQ(read(report_pipe[0], &phase_ack, 1), 1);
+    ASSERT_EQ(read_cdc_pipe_byte(report_pipe[0], &phase_ack), 1);
     ASSERT_EQ(phase_ack, 'A') << "the stale generation delivered SIGTERM before stop()";
 
     mgr.stop();
@@ -754,15 +818,15 @@ TEST_F(CdcClientMgrTest, StaleGenerationCannotTerminateAReusedNumericPid) {
     errno = 0;
     const pid_t wait_result = waitpid(pid, nullptr, WNOHANG);
     const int wait_error = errno;
-    child_needs_cleanup = wait_result < 0 && wait_error == ECHILD;
-    EXPECT_EQ(wait_result, -1);
-    EXPECT_EQ(wait_error, ECHILD);
+    child_reaped = wait_result == pid || (wait_result < 0 && wait_error == ECHILD);
+    ASSERT_EQ(wait_result, -1);
+    ASSERT_EQ(wait_error, ECHILD);
 
     char handled = 0;
-    EXPECT_EQ(read(report_pipe[0], &handled, 1), 1)
-            << "the published child was collected without reporting the SIGTERM trap: it either "
-               "never got to run it, or was not scheduled inside the grace window";
-    EXPECT_EQ(handled, 'T') << "stop() fell through the grace window to the forced kill";
+    // stop() consumes the exit status. Check TERM delivery separately from reaping.
+    ASSERT_EQ(read_cdc_pipe_byte(report_pipe[0], &handled), 1)
+            << "the current generation did not acknowledge SIGTERM from stop()";
+    EXPECT_EQ(handled, 'T');
 }
 
 // The controlled interleaving and cleanup must remain visible in one test.
@@ -973,7 +1037,7 @@ TEST_F(CdcClientMgrTest, StartCdcClientMissingEnv) {
 
     // Restore JAVA_HOME
     if (_original_java_home) {
-        setenv("JAVA_HOME", _original_java_home, 1);
+        setenv("JAVA_HOME", _original_java_home->c_str(), 1);
     }
 }
 
@@ -1079,7 +1143,7 @@ TEST_F(CdcClientMgrTest, MultipleRequestCalls) {
 // Test behavior when DORIS_HOME has trailing slash
 TEST_F(CdcClientMgrTest, DorisHomeWithTrailingSlash) {
     if (_original_doris_home) {
-        std::string doris_home_with_slash = std::string(_original_doris_home) + "/";
+        std::string doris_home_with_slash = *_original_doris_home + "/";
         setenv("DORIS_HOME", doris_home_with_slash.c_str(), 1);
 
         CdcClientMgr mgr;
@@ -1090,7 +1154,7 @@ TEST_F(CdcClientMgrTest, DorisHomeWithTrailingSlash) {
         EXPECT_TRUE(status.ok());
 
         // Restore original
-        setenv("DORIS_HOME", _original_doris_home, 1);
+        setenv("DORIS_HOME", _original_doris_home->c_str(), 1);
     }
 }
 
@@ -1172,7 +1236,7 @@ TEST_F(CdcClientMgrTest, StartAfterFailedStart) {
 
     // Restore JAVA_HOME
     if (_original_java_home) {
-        setenv("JAVA_HOME", _original_java_home, 1);
+        setenv("JAVA_HOME", _original_java_home->c_str(), 1);
     }
 
     // Second attempt: should succeed now

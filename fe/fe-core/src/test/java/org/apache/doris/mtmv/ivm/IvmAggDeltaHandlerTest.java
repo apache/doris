@@ -22,15 +22,19 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
+import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
+import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
-import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
@@ -38,9 +42,11 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -52,6 +58,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
 
@@ -60,7 +67,11 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -69,6 +80,27 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
 
     private AggRewriteResult rewriteAgg(LogicalAggregate<? extends Plan> agg) {
         PlanBundle bundle = normalizeAggPlan(agg);
+        MTMV mtmv = buildMtmvFromPlan(bundle.normalizedPlan.getOutput());
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                bundle.normalizedPlan, bundle.rewriteResult,
+                IvmRewriteContext.incremental(mtmv), bundle.connectContext);
+        Assertions.assertNotNull(rewritten);
+        InsertIntoTableCommand command = new IvmIncrRefreshManager()
+                .buildInsertCommand((LogicalPlan) rewritten, mtmv);
+        UnboundTableSink<?> sink = getSink(command);
+        return new AggRewriteResult(bundle, mtmv, sink, (LogicalProject<?>) sink.child());
+    }
+
+    /**
+     * Same as {@link #rewriteAgg}, but pins the MIN/MAX capacity on the statement's rewrite context
+     * so the test does not depend on the fixture scan's key model.
+     */
+    private AggRewriteResult rewriteAggWithTopK(LogicalAggregate<? extends Plan> agg, long topK) {
+        ConnectContext connectContext = newConnectContext();
+        connectContext.getStatementContext().getIvmRewriteContext().get().setMinMaxTopK(topK);
+        PlanBundle bundle = normalizeAggPlan(agg, connectContext);
         MTMV mtmv = buildMtmvFromPlan(bundle.normalizedPlan.getOutput());
         mtmv.getIvmInfo().advanceSequencePrefix();
         mtmv.getIvmInfo().advanceSequencePrefix();
@@ -293,10 +325,15 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     void testMaxDeltaSubPlanHasDeleteExtremeSlot() {
         AggRewriteResult result = rewriteAgg(buildMaxAgg(buildScan()));
         LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) getDeltaTopProject(result).child();
-        // Expected: [group_key, delta_group_count, delta_max, delta_del_max, delta_count]
+        // A capacity of at most one emits MAX + COUNT_AT_MAX per side and derives both pair arrays
+        // above the aggregate, so the aggregate carries the extremes and the top project the arrays.
         List<String> outputNames = deltaAgg.getOutput().stream().map(Slot::getName).collect(Collectors.toList());
-        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("DELMAX") || n.contains("transient")));
-        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("MAX")));
+        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("EXTREME_INS_VALUE")));
+        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("EXTREME_DEL_VALUE")));
+        List<String> topNames = getDeltaTopProject(result).getOutput().stream()
+                .map(Slot::getName).collect(Collectors.toList());
+        Assertions.assertTrue(topNames.stream().anyMatch(n -> n.contains("DELMAX")));
+        Assertions.assertTrue(topNames.stream().anyMatch(n -> n.contains("MAX")));
     }
 
     @Test
@@ -304,8 +341,12 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         AggRewriteResult result = rewriteAgg(buildMinAgg(buildScan()));
         LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) getDeltaTopProject(result).child();
         List<String> outputNames = deltaAgg.getOutput().stream().map(Slot::getName).collect(Collectors.toList());
-        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("DELMIN") || n.contains("transient")));
-        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("MIN")));
+        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("EXTREME_INS_VALUE")));
+        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("EXTREME_DEL_VALUE")));
+        List<String> topNames = getDeltaTopProject(result).getOutput().stream()
+                .map(Slot::getName).collect(Collectors.toList());
+        Assertions.assertTrue(topNames.stream().anyMatch(n -> n.contains("DELMIN")));
+        Assertions.assertTrue(topNames.stream().anyMatch(n -> n.contains("MIN")));
     }
 
     @Test
@@ -438,6 +479,8 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         // COUNT(name), SUM(id), AVG(id), MIN(name), MAX(name): AVG reuses visible sum_id as its hidden
         // SUM, AVG's hidden COUNT dedups with SUM's hidden COUNT, and MIN/MAX reuse visible cnt_name as
         // their hidden COUNT, so shared state removes two duplicate COUNT delta outputs.
+        // MIN/MAX run with a capacity of at most one here, so each contributes four aggregates
+        // (value and count per side) instead of two top-K arrays: 10 + 2 * 2.
         List<String> outputNames = deltaAgg.getOutput().stream().map(Slot::getName).collect(Collectors.toList());
         Assertions.assertEquals(14, outputNames.size());
         Assertions.assertTrue(outputNames.contains(Column.IVM_DELTA_GROUP_COUNT_COL));
@@ -450,19 +493,24 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(2, "SUM")));
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(2, "COUNT")));
         Assertions.assertTrue(outputNames.contains("sum_id"));
-        // ordinal 3: MIN(name) -> MIN + DELMIN + insert/delete extreme counts; COUNT absorbed by visible cnt_name
-        Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(3, "MIN")));
-        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(3, "DELMIN")));
+        // ordinal 3: MIN(name) -> MIN and COUNT_AT_MIN per side; COUNT absorbed by visible cnt_name
+        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(3, "EXTREME_INS_VALUE")));
         Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(3, "EXTREME_INS_COUNT")));
+        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(3, "EXTREME_DEL_VALUE")));
         Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(3, "EXTREME_DEL_COUNT")));
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(3, "COUNT")));
         Assertions.assertTrue(outputNames.contains("cnt_name"));
-        // ordinal 4: MAX(name) -> MAX + DELMAX + insert/delete extreme counts; COUNT absorbed by visible cnt_name
-        Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(4, "MAX")));
-        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(4, "DELMAX")));
-        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(4, "EXTREME_INS_COUNT")));
+        // ordinal 4: MAX(name) -> MAX and COUNT_AT_MAX per side; COUNT absorbed by visible cnt_name
+        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(4, "EXTREME_INS_VALUE")));
         Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(4, "EXTREME_DEL_COUNT")));
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(4, "COUNT")));
+        // The pair arrays themselves are derived above the delta aggregate.
+        List<String> topNames = getDeltaTopProject(result).getOutput().stream()
+                .map(Slot::getName).collect(Collectors.toList());
+        Assertions.assertTrue(topNames.contains(IvmUtil.ivmAggHiddenColumnName(3, "MIN")));
+        Assertions.assertTrue(topNames.contains(transientDeltaColumnName(3, "DELMIN")));
+        Assertions.assertTrue(topNames.contains(IvmUtil.ivmAggHiddenColumnName(4, "MAX")));
+        Assertions.assertTrue(topNames.contains(transientDeltaColumnName(4, "DELMAX")));
     }
 
     @Test
@@ -620,11 +668,11 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     // ---- B3: Assert_true predicate semantics ----
 
     @Test
-    void testAssertTrueGuardPredicateIsCompoundOrExpression() {
-        AggRewriteResult result = rewriteAgg(buildMinAgg(buildScan()));
+    void testTopKGuardNegatesExhaustedCondition() {
+        AggRewriteResult result = rewriteAggWithTopK(buildMinAgg(buildScan()), 8);
 
-        // Find the boundary guard AssertTrue — the one whose condition is an Or expression.
-        // (assertNonNegative also uses AssertTrue but with GreaterThanEqual; skip those)
+        // The top-K boundary guard is assert_true(NOT(size(values) == 0 AND n' > 0)).
+        // assertNonNegative also uses AssertTrue but with GreaterThanEqual; skip those.
         List<AssertTrue> allAssertTrue = new ArrayList<>();
         for (NamedExpression expr : getApplyProject(result).getProjects()) {
             collectAssertTrue(expr, allAssertTrue);
@@ -633,23 +681,58 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
 
         AssertTrue boundaryGuard = null;
         for (AssertTrue at : allAssertTrue) {
-            if (at.child(0) instanceof Or) {
+            if (at.child(0) instanceof Not) {
                 boundaryGuard = at;
                 break;
             }
         }
         Assertions.assertNotNull(boundaryGuard,
-                "Should find a boundary guard AssertTrue with Or condition. Found "
+                "Should find a boundary guard AssertTrue negating the exhausted condition. Found "
                 + allAssertTrue.size() + " AssertTrue(s) with conditions: "
                 + allAssertTrue.stream().map(at -> at.child(0).getClass().getSimpleName())
                         .collect(Collectors.joining(", "))
                 + ". Projects: " + getApplyProject(result).getProjects().stream()
                         .map(e -> e.getName()).collect(Collectors.joining(", ")));
 
-        // Guard should be: OR(IS_NULL(deltaDel), OR(IS_NULL(old), deltaDel > old))
         Expression guardCondition = boundaryGuard.child(0);
-        Assertions.assertInstanceOf(Or.class, guardCondition,
-                "Guard predicate should be a compound Or expression");
+        Assertions.assertInstanceOf(Not.class, guardCondition,
+                "Guard predicate should negate the exhausted condition");
+        Expression exhausted = ((Not) guardCondition).child();
+        Assertions.assertInstanceOf(And.class, exhausted,
+                "Exhausted should require both an empty values list and surviving rows");
+        Expression emptyValues = exhausted.child(0);
+        Assertions.assertInstanceOf(EqualTo.class, emptyValues,
+                "Exhausted must compare the list size with zero");
+        Assertions.assertInstanceOf(Cardinality.class, emptyValues.child(0),
+                "The list size comes from cardinality(values)");
+        Assertions.assertInstanceOf(GreaterThan.class, exhausted.child(1),
+                "Exhausted must also require n' > 0");
+        assertGuardMessage(boundaryGuard);
+    }
+
+    @Test
+    void testExtremeOnlyGuardRejectsRetractions() {
+        AggRewriteResult result = rewriteAggWithTopK(buildMinAgg(buildScan()), 0);
+
+        // K = 0 relies on the append-only premise: a non-empty delete-side array means a value was
+        // retracted, which the extreme-only merge cannot handle.
+        List<AssertTrue> allAssertTrue = new ArrayList<>();
+        for (NamedExpression expr : getApplyProject(result).getProjects()) {
+            collectAssertTrue(expr, allAssertTrue);
+        }
+        AssertTrue boundaryGuard = allAssertTrue.stream()
+                .filter(at -> at.child(0) instanceof EqualTo
+                        && at.child(0).child(0) instanceof Cardinality)
+                .findFirst()
+                .orElse(null);
+        Assertions.assertNotNull(boundaryGuard,
+                "Extreme-only guard should be assert_true(cardinality(delete-side array) = 0)");
+        Assertions.assertInstanceOf(EqualTo.class, boundaryGuard.child(0));
+        Assertions.assertInstanceOf(Cardinality.class, boundaryGuard.child(0).child(0));
+        assertGuardMessage(boundaryGuard);
+    }
+
+    private void assertGuardMessage(AssertTrue boundaryGuard) {
         // The second child of AssertTrue should be the error message (StringLiteral)
         Assertions.assertInstanceOf(
                 StringLiteral.class,
@@ -840,6 +923,203 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 "same-named identity keys must map to distinct delta key slots");
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(0).getExprId()));
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(1).getExprId()));
+    }
+
+    private void markMvKeyColumns(MTMV mtmv, String... keyColNames) {
+        Set<String> keySet = new HashSet<>(Arrays.asList(keyColNames));
+        for (Column col : mtmv.getBaseSchema(true)) {
+            if (keySet.contains(col.getName())) {
+                col.setIsKey(true);
+            }
+        }
+    }
+
+    private AggRewriteResult rewriteAggPlanWithMvKeys(Plan plan, List<Slot> identityKeys, String... mvKeyCols) {
+        return rewriteAggPlanWithMvKeys(newConnectContext(), plan, identityKeys, mvKeyCols);
+    }
+
+    private AggRewriteResult rewriteAggPlanWithMvKeys(ConnectContext connectContext, Plan plan,
+            List<Slot> identityKeys, String... mvKeyCols) {
+        JobContext jobContext = newJobContextForRoot(plan, connectContext);
+        Plan normalizedPlan = new IvmNormalizeUniqKeysMTMV().normalize(plan, jobContext);
+        IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, normalizedPlan);
+        PlanBundle bundle = new PlanBundle(connectContext, normalizedPlan, rewriteResult);
+        if (identityKeys != null) {
+            bundle.rewriteResult.setIdentityKeySlots(identityKeys);
+        }
+        MTMV mtmv = buildMtmvFromPlan(bundle.normalizedPlan.getOutput());
+        markMvKeyColumns(mtmv, mvKeyCols);
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                bundle.normalizedPlan, bundle.rewriteResult,
+                IvmRewriteContext.incremental(mtmv), bundle.connectContext);
+        Assertions.assertNotNull(rewritten);
+        InsertIntoTableCommand command = new IvmIncrRefreshManager()
+                .buildInsertCommand((LogicalPlan) rewritten, mtmv);
+        UnboundTableSink<?> sink = getSink(command);
+        return new AggRewriteResult(bundle, mtmv, sink, (LogicalProject<?>) sink.child());
+    }
+
+    @Test
+    void testApplyJoinAddsVisibleMvKeyConjunctsWithoutFullKeys() {
+        LogicalOlapScan scan = buildScan();
+        LogicalAggregate<LogicalOlapScan> agg = buildGroupedAgg(scan);
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(agg, null, "id");
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(2, join.getHashJoinConjuncts().size(),
+                "expected visible MV key conjunct plus row_id conjunct, got: " + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().stream()
+                .anyMatch(c -> c instanceof EqualTo
+                        && c.toSql().contains("id")
+                        && !c.toSql().contains(Column.IVM_ROW_ID_COL)),
+                "non-nullable visible MV key should use EqualTo to allow runtime-filter pushdown: "
+                        + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().stream()
+                .anyMatch(c -> c instanceof NullSafeEqual && c.toSql().contains(Column.IVM_ROW_ID_COL)));
+    }
+
+    @Test
+    void testApplyJoinDeduplicatesVisibleMvKeyWithFullKeys() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        LogicalAggregate<LogicalOlapScan> agg = buildGroupedAgg(scan);
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(agg, ImmutableList.of(idSlot), "id");
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(2, join.getHashJoinConjuncts().size(),
+                "visible MV key already covered by identityKeys must not duplicate conjuncts: "
+                        + join.getHashJoinConjuncts());
+    }
+
+    @Test
+    void testApplyJoinMapsAliasedSameNamedGroupKeysBySlotIdentity() {
+        LogicalOlapScan leftScan = buildScanForTable(1L, "l");
+        LogicalOlapScan rightScan = buildScanForTable(2L, "r");
+        Slot leftId = leftScan.getOutput().get(0);
+        Slot leftName = leftScan.getOutput().get(1);
+        Slot rightId = rightScan.getOutput().get(0);
+        Slot rightName = rightScan.getOutput().get(1);
+        // Join on name rather than id so left_id and right_id can hold distinct values.
+        LogicalJoin<LogicalOlapScan, LogicalOlapScan> joinInput = new LogicalJoin<>(
+                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(leftName, rightName)),
+                leftScan, rightScan, JoinReorderContext.EMPTY);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> agg = new LogicalAggregate<>(
+                ImmutableList.of(leftId, rightId),
+                ImmutableList.of(leftId, rightId, countAlias),
+                true, Optional.empty(), joinInput);
+        LogicalProject<LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>>> topProject =
+                new LogicalProject<>(ImmutableList.of(
+                        new Alias(leftId, "left_id"),
+                        new Alias(rightId, "right_id"),
+                        countAlias.toSlot()), agg);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(topProject, null, "left_id", "right_id");
+        LogicalJoin<?, ?> join = getJoin(result);
+        LogicalProject<?> deltaTop = getDeltaTopProject(result);
+        Slot deltaLeftId = deltaTop.getOutput().get(1);
+        Slot deltaRightId = deltaTop.getOutput().get(2);
+
+        Map<String, ExprId> mvToDeltaKey = new HashMap<>();
+        for (Expression conjunct : join.getHashJoinConjuncts()) {
+            if (conjunct.toSql().contains(Column.IVM_ROW_ID_COL)) {
+                continue;
+            }
+            Assertions.assertTrue(conjunct instanceof EqualTo || conjunct instanceof NullSafeEqual,
+                    "unexpected apply join conjunct: " + conjunct);
+            Slot leftSlot = (Slot) conjunct.child(0);
+            Slot rightSlot = (Slot) conjunct.child(1);
+            mvToDeltaKey.put(leftSlot.getName(), rightSlot.getExprId());
+        }
+        Assertions.assertEquals(2, mvToDeltaKey.size(),
+                "expected aliased visible MV keys to produce distinct conjuncts: " + mvToDeltaKey);
+        Assertions.assertEquals(deltaLeftId.getExprId(), mvToDeltaKey.get("left_id"));
+        Assertions.assertEquals(deltaRightId.getExprId(), mvToDeltaKey.get("right_id"));
+    }
+
+    @Test
+    void testApplyJoinSkipsTransformedGroupKeyExpression() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idSlot),
+                ImmutableList.of(idSlot, countAlias),
+                true, Optional.empty(), scan);
+        // Project transforms id -> id + 1 while keeping column name "id".
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> topProject = new LogicalProject<>(
+                ImmutableList.of(
+                        new Alias(new Add(idSlot, new IntegerLiteral(1)), "id"),
+                        countAlias.toSlot()),
+                agg);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(topProject, null, "id");
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(1, join.getHashJoinConjuncts().size(),
+                "transformed MV key must not be joined against raw delta group key: "
+                        + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
+    void testApplyJoinDoesNotConflateUnicodeCaseFoldedColumnNames() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idSlot),
+                ImmutableList.of(idSlot, countAlias),
+                true, Optional.empty(), scan);
+        // U+0069 U+0307 (2 chars) and U+0130 (1 char) both map to the same string under
+        // toLowerCase(Locale.ROOT), but are distinct column names under equalsIgnoreCase().
+        // The transformed key must not pick up the direct alias of the other Unicode name.
+        String dottedLowerI = new String(new char[] {'i', 0x0307});
+        String dottedUpperI = String.valueOf((char) 0x0130);
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> topProject = new LogicalProject<>(
+                ImmutableList.of(
+                        new Alias(new Add(idSlot, new IntegerLiteral(1)), dottedLowerI),
+                        new Alias(idSlot, dottedUpperI),
+                        countAlias.toSlot()),
+                agg);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(topProject, null, dottedLowerI);
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(1, join.getHashJoinConjuncts().size(),
+                "transformed key must not match distinct Unicode column under toLowerCase: "
+                        + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
+    void testApplyJoinSkipsVarcharKeyWhenInsertStrictDisabled() {
+        LogicalOlapScan scan = buildScan();
+        Slot nameSlot = scan.getOutput().get(1);
+        Alias vcAlias = new Alias(new Cast(nameSlot, VarcharType.createVarcharType(16)), "vc");
+        LogicalProject<LogicalOlapScan> inputProject = new LogicalProject<>(ImmutableList.of(vcAlias), scan);
+        Slot vcSlot = vcAlias.toSlot();
+        Assertions.assertTrue(vcSlot.getDataType().isVarcharType());
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalProject<LogicalOlapScan>> agg = new LogicalAggregate<>(
+                ImmutableList.of(vcSlot),
+                ImmutableList.of(vcSlot, countAlias),
+                true, Optional.empty(), inputProject);
+
+        ConnectContext strictCtx = newConnectContext();
+        strictCtx.getSessionVariable().setEnableInsertStrict(true);
+        LogicalJoin<?, ?> strictJoin = getJoin(rewriteAggPlanWithMvKeys(strictCtx, agg, null, "vc"));
+        Assertions.assertEquals(2, strictJoin.getHashJoinConjuncts().size(),
+                "strict mode should keep VARCHAR visible MV key conjunct: " + strictJoin.getHashJoinConjuncts());
+
+        ConnectContext nonStrictCtx = newConnectContext();
+        nonStrictCtx.getSessionVariable().setEnableInsertStrict(false);
+        LogicalJoin<?, ?> nonStrictJoin = getJoin(rewriteAggPlanWithMvKeys(nonStrictCtx, agg, null, "vc"));
+        Assertions.assertEquals(1, nonStrictJoin.getHashJoinConjuncts().size(),
+                "non-strict mode must skip VARCHAR visible MV key conjunct: " + nonStrictJoin.getHashJoinConjuncts());
+        Assertions.assertTrue(nonStrictJoin.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
     }
 
     private static final class AggRewriteResult {

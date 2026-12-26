@@ -26,6 +26,7 @@ import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.spi.Connector;
@@ -35,9 +36,10 @@ import org.apache.doris.connector.spi.ConnectorColumnStatistics;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
-import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
@@ -60,6 +62,7 @@ import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.systable.PartitionsSysTable;
 import org.apache.doris.datasource.systable.PluginDrivenSysTable;
 import org.apache.doris.datasource.systable.SysTable;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
@@ -69,12 +72,14 @@ import org.apache.doris.statistics.analysis.ExternalAnalysisTask;
 import org.apache.doris.statistics.analysis.PluginDrivenSampleAnalysisTask;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.ColumnStatisticBuilder;
+import org.apache.doris.thrift.TPartitionValuesSnapshot;
 import org.apache.doris.thrift.TTableDescriptor;
 import org.apache.doris.thrift.TTableType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -89,6 +94,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -128,11 +134,27 @@ public class PluginDrivenExternalTable extends ExternalTable {
      */
     public Optional<ConnectorTableHandle> resolveConnectorTableHandle(
             ConnectorSession session, ConnectorMetadata metadata) {
+        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
+        Optional<Runnable> observation = observeConnectorTableLookup(connector);
+        String dbName = db != null ? db.getRemoteName() : "";
+        // Some catalogs reject table requests for views with non-404 errors. Classify views before
+        // probing the table endpoint so snapshot loading can continue to view expansion.
+        Optional<ConnectorTableHandle> handle = readConnectorMetadata(observation, session, metadata,
+                () -> supportsView() && isView()
+                        ? Optional.empty() : metadata.getTableHandle(session, dbName, getRemoteName()));
+        // A view has no table handle. Check live view existence before treating an empty handle as a
+        // dropped table; the cached isView flag can outlive a remote view deletion.
+        if (!handle.isPresent() && !metadata.viewExists(session, dbName, getRemoteName())) {
+            observation.ifPresent(Runnable::run);
+        }
+        return handle;
+    }
+
+    private Optional<Runnable> observeConnectorTableLookup(Connector connector) {
         PluginDrivenExternalCatalog owner = (PluginDrivenExternalCatalog) catalog;
-        Connector connector = owner.getConnector();
         ExternalDatabase<?> database = getDb();
         boolean invalidateDatabase = owner.getLowerCaseTableNames() != 0;
-        Optional<Runnable> observation = database.observeTableLookup(this, () -> {
+        return database.observeTableLookup(this, () -> {
             try {
                 if (invalidateDatabase) {
                     connector.invalidateDb(db.getRemoteName());
@@ -148,17 +170,63 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 }
             }
         });
-        String dbName = db != null ? db.getRemoteName() : "";
-        // Some catalogs reject table requests for views with non-404 errors. Classify views before
-        // probing the table endpoint so snapshot loading can continue to view expansion.
-        Optional<ConnectorTableHandle> handle = supportsView() && isView()
-                ? Optional.empty() : metadata.getTableHandle(session, dbName, getRemoteName());
-        // A view has no table handle. Check live view existence before treating an empty handle as a
-        // dropped table; the cached isView flag can outlive a remote view deletion.
-        if (!handle.isPresent() && !metadata.viewExists(session, dbName, getRemoteName())) {
-            observation.ifPresent(Runnable::run);
+    }
+
+    /** A synthetic system relation repairs the shared source identity rather than its transient name. */
+    protected PluginDrivenExternalTable lookupRepairSource() {
+        return this;
+    }
+
+    /** Capture before resolving a handle, then retain through every provider read made with that handle. */
+    public MetadataRead observeConnectorMetadata(ConnectorSession session, ConnectorMetadata metadata) {
+        PluginDrivenExternalTable source = lookupRepairSource();
+        Connector connector = ((PluginDrivenExternalCatalog) source.catalog).getConnector();
+        return new MetadataRead(source, source.observeConnectorTableLookup(connector), session, metadata);
+    }
+
+    /** Query-local observation; it owns no cache or remote resource and may also guard deferred reads. */
+    public static final class MetadataRead {
+        private final PluginDrivenExternalTable source;
+        private final Optional<Runnable> observation;
+        private final ConnectorSession session;
+        private final ConnectorMetadata metadata;
+
+        private MetadataRead(PluginDrivenExternalTable source, Optional<Runnable> observation,
+                ConnectorSession session, ConnectorMetadata metadata) {
+            this.source = source;
+            this.observation = observation;
+            this.session = session;
+            this.metadata = metadata;
         }
-        return handle;
+
+        public <T> T execute(Supplier<T> read) {
+            return source.readConnectorMetadata(observation, session, metadata, read);
+        }
+    }
+
+    /** Keep provider IO outside the existing identity guards, including failures after handle resolution. */
+    private <T> T readConnectorMetadata(Optional<Runnable> observation, ConnectorSession session,
+            ConnectorMetadata metadata, Supplier<T> read) {
+        try {
+            return read.get();
+        } catch (RuntimeException failure) {
+            Optional<ConnectorTableNotFoundException> missing = ExceptionUtils.getThrowableList(failure).stream()
+                    .filter(ConnectorTableNotFoundException.class::isInstance)
+                    .map(ConnectorTableNotFoundException.class::cast).findFirst();
+            if (observation.isPresent() && missing.isPresent()
+                    && db.getRemoteName().equals(missing.get().getDatabaseName())
+                    && getRemoteName().equals(missing.get().getTableName())) {
+                try {
+                    // Iceberg table loads also report absence for live views. That is not a dropped relation.
+                    if (!metadata.viewExists(session, db.getRemoteName(), getRemoteName())) {
+                        observation.get().run();
+                    }
+                } catch (RuntimeException cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+            }
+            throw failure;
+        }
     }
 
     /**
@@ -250,7 +318,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 .map(handle -> writePlanProvider(connector, handle));
     }
 
-    private static <T> T withPluginContextClassLoader(Object plugin, Supplier<T> callback) {
+    static <T> T withPluginContextClassLoader(Object plugin, Supplier<T> callback) {
         ClassLoader previous = Thread.currentThread().getContextClassLoader();
         try {
             Thread.currentThread().setContextClassLoader(plugin.getClass().getClassLoader());
@@ -328,16 +396,19 @@ public class PluginDrivenExternalTable extends ExternalTable {
         withPluginContextClassLoader(connector, () -> {
             ConnectorSession session = pluginCatalog.buildConnectorSession();
             ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+            MetadataRead read = observeConnectorMetadata(session, metadata);
             ConnectorTableHandle handle = resolveConnectorTableHandle(session, metadata)
                     .orElseThrow(() -> new DorisConnectorException(
                             "Cannot resolve row-level DML target " + getName()));
-            metadata.validateRowLevelDmlMode(session, handle, request.getOperation());
-            ConnectorWritePlanProvider provider = writePlanProvider(connector, handle);
-            withPluginContextClassLoader(provider, () -> {
-                provider.validateRowLevelDml(session, handle, request);
+            return read.execute(() -> {
+                metadata.validateRowLevelDmlMode(session, handle, request.getOperation());
+                ConnectorWritePlanProvider provider = writePlanProvider(connector, handle);
+                withPluginContextClassLoader(provider, () -> {
+                    provider.validateRowLevelDml(session, handle, request);
+                    return null;
+                });
                 return null;
             });
-            return null;
         });
     }
 
@@ -535,12 +606,11 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * paimon-only engine-name gate, which doubled as the JDBC/ES credential-leak guard).
      */
     public boolean supportsShowCreateDdl() {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
-            return false;
-        }
-        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
-        return connector != null
-                && connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL);
+        return hasCapability(ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL);
+    }
+
+    public boolean supportsPartitionStats() {
+        return hasCapability(ConnectorCapability.SUPPORTS_PARTITION_STATS);
     }
 
     /**
@@ -702,6 +772,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
         ConnectorSession session = buildSchemaSession(pluginCatalog);
         try {
             ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+            MetadataRead read = observeConnectorMetadata(session, metadata);
             String dbName = db != null ? db.getRemoteName() : "";
             String tableName = getRemoteName();
             if (isView()) {
@@ -709,9 +780,17 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 // from the view definition's columns instead. Mirrors legacy IcebergUtils.loadViewSchemaCacheValue
                 // (icebergView.schema()). Gated on isView() => only view-supporting connectors (SUPPORTS_VIEW) reach
                 // here; view-less connectors (jdbc/paimon/maxcompute) keep isView()==false and skip this.
-                ConnectorViewDefinition viewDefinition = metadata.getViewDefinition(session, dbName, tableName);
+                // With SUPPORTS_VIEW_METADATA the columns are the view's declared columns, read with this load's own
+                // session: the cache is shared by every statement, so it must not take the version a running
+                // statement pinned (getViewMetadata()), which a REFRESH may already have replaced. BindRelation
+                // carries the pinned columns in its ExternalView. Otherwise they come from the single stored
+                // definition, as before.
+                List<ConnectorColumn> viewColumns = usesViewMetadata()
+                        ? withPluginContextClassLoader(metadata, () -> read.execute(
+                                () -> metadata.getViewMetadata(session, dbName, tableName))).columns()
+                        : read.execute(() -> metadata.getViewDefinition(session, dbName, tableName)).getColumns();
                 ConnectorTableSchema viewSchema = new ConnectorTableSchema(
-                        tableName, viewDefinition.getColumns(), null, Collections.emptyMap());
+                        tableName, viewColumns, null, Collections.emptyMap());
                 return Optional.of(toSchemaCacheValue(metadata, session, dbName, tableName, viewSchema));
             }
             Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
@@ -720,7 +799,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 return Optional.empty();
             }
 
-            ConnectorTableSchema tableSchema = metadata.getTableSchema(session, handleOpt.get());
+            ConnectorTableSchema tableSchema = read.execute(() -> metadata.getTableSchema(session, handleOpt.get()));
             return Optional.of(toSchemaCacheValue(metadata, session, dbName, tableName, tableSchema));
         } finally {
             closeSchemaSession(session);
@@ -802,7 +881,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
         }
         return new PluginDrivenSchemaCacheValue(columns, partitionColumns, partitionColumnRemoteNames,
                 tableSchema.getProperties(), tableSchema.getTableCapabilities(),
-                tableSchema.getWriteMetadataIdentity(), displayColumns);
+                tableSchema.getWriteMetadataIdentity(), displayColumns, tableSchema.getDelegation());
     }
 
     /**
@@ -877,22 +956,91 @@ public class PluginDrivenExternalTable extends ExternalTable {
     }
 
     /**
-     * Returns the stored SQL text of this view, mirroring legacy {@code IcebergExternalTable.getViewText}.
-     * Issues one connector round-trip ({@code getViewDefinition}) — the same single remote load the legacy
-     * query path made — so {@code BindRelation} (and SHOW CREATE) can parse and analyze the view body.
-     * Callers gate on {@link #supportsView()} + {@link #isView()}; on a view-less connector the SPI default
-     * fails loud. (Legacy {@code getSqlDialect} is intentionally not ported — it has no caller; the view
-     * body is converted by the session dialect in {@code BindRelation.parseAndAnalyzeExternalView}, and the
-     * connector already uses the view's own dialect internally to pick the SQL representation.)
+     * Whether the connector serves this catalog's views through {@link ConnectorMetadata#getViewMetadata}
+     * ({@link ConnectorCapability#SUPPORTS_VIEW_METADATA}). Without it a view is its single stored definition
+     * ({@code getViewDefinition}), which may supply a default database for bare table names. Binding shares
+     * that definition across references to the same view in the statement.
+     * Within a statement the first answer for the catalog holds, so that every phase of planning takes the same path.
      */
-    public String getViewText() {
+    public boolean usesViewMetadata() {
+        PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
+        BooleanSupplier current = () -> pluginCatalog.hasConnectorCapability(
+                ConnectorCapability.SUPPORTS_VIEW_METADATA);
+        ConnectContext context = ConnectContext.get();
+        return context == null || context.getStatementContext() == null ? current.getAsBoolean()
+                : context.getStatementContext().viewMetadataMode(pluginCatalog.getId(), current);
+    }
+
+    /**
+     * Reads this view. With {@link #usesViewMetadata()} the connector's snapshot is shared by the whole statement;
+     * otherwise the single stored definition is wrapped as a {@code LEGACY} snapshot, from which
+     * {@link #getViewText()} takes the SQL every such view runs. A stored definition read inside an external view
+     * expansion is shared by the statement too: the table collection reads it before the read locks, and binding
+     * expands that body instead of reading the view again under the locks. Elsewhere every read goes to the
+     * connector, as before.
+     */
+    public ConnectorViewMetadata getViewMetadata() {
+        return getViewMetadata(false);
+    }
+
+    /** Binding must use the same declared positions for every reference, even for a standalone stored view. */
+    public ConnectorViewMetadata getViewMetadata(boolean forBinding) {
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
         String dbName = db != null ? db.getRemoteName() : "";
-        ConnectorViewDefinition definition = metadata.getViewDefinition(session, dbName, getRemoteName());
-        return definition.getSql();
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        if (!usesViewMetadata()) {
+            Supplier<ConnectorViewMetadata> storedDefinition = () -> ConnectorViewMetadata.unversioned(
+                    ConnectorViewMetadata.Kind.LEGACY, dbName, getRemoteName(),
+                    readConnectorMetadata(observeConnectorTableLookup(connector), session, metadata,
+                            () -> metadata.getViewDefinition(session, dbName, getRemoteName())));
+            return statement == null || (!forBinding && !statement.inExternalViewExpansion())
+                    ? storedDefinition.get()
+                    : statement.getOrLoadExternalView(session, dbName, getRemoteName(), storedDefinition);
+        }
+        Supplier<ConnectorViewMetadata> snapshot = () -> withPluginContextClassLoader(metadata,
+                () -> readConnectorMetadata(observeConnectorTableLookup(connector), session, metadata,
+                        () -> metadata.getViewMetadata(session, dbName, getRemoteName())));
+        return statement == null ? snapshot.get()
+                : statement.getOrLoadExternalView(session, dbName, getRemoteName(), snapshot);
+    }
+
+    /**
+     * Returns the SQL Doris runs for this view. Without {@link #usesViewMetadata()} this is the original contract,
+     * mirroring legacy {@code IcebergExternalTable.getViewText}: the connector's single stored definition.
+     */
+    public String getViewText() {
+        if (!usesViewMetadata()) {
+            return getViewMetadata().legacyDefinition().getSql();
+        }
+        ExternalViewDialect.Selection selection = ExternalViewDialect.select(getViewMetadata(), Set.of());
+        if (selection.diagnostic() != null) {
+            throw new DorisConnectorException(selection.diagnostic());
+        }
+        return selection.sql();
+    }
+
+    /**
+     * The statement SHOW CREATE TABLE and SHOW CREATE VIEW print for this view. Without {@link #usesViewMetadata()}
+     * it is {@code CREATE VIEW `name` AS <stored SQL>}, as before. With it the declared columns name the output, not
+     * the aliases in the SQL, and the SQL is the one Doris runs; a view without one fails with the reason.
+     */
+    public String getCreateViewStatement() {
+        if (!usesViewMetadata()) {
+            return String.format("CREATE VIEW `%s` AS ", getName()) + getViewText();
+        }
+        ConnectorViewMetadata view = getViewMetadata();
+        ExternalViewDialect.Selection selection = ExternalViewDialect.select(view, Set.of());
+        if (selection.diagnostic() != null) {
+            throw new DorisConnectorException(selection.diagnostic());
+        }
+        String columns = view.columns().stream()
+                .map(column -> "`" + column.getName().replace("`", "``") + "`")
+                .collect(Collectors.joining(", "));
+        return "CREATE VIEW `" + getName().replace("`", "``") + "` (" + columns + ") AS " + selection.sql();
     }
 
     /**
@@ -913,11 +1061,12 @@ public class PluginDrivenExternalTable extends ExternalTable {
         }
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        MetadataRead read = observeConnectorMetadata(session, metadata);
         Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
         if (!handleOpt.isPresent()) {
             return Optional.empty();
         }
-        return metadata.renderShowCreateTableDdl(session, handleOpt.get());
+        return read.execute(() -> metadata.renderShowCreateTableDdl(session, handleOpt.get()));
     }
 
     @Override
@@ -1143,6 +1292,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
         }
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        MetadataRead read = observeConnectorMetadata(session, metadata);
         Optional<ConnectorTableHandle> handle = resolveConnectorTableHandle(session, metadata);
         if (!handle.isPresent()) {
             return Optional.empty();
@@ -1151,7 +1301,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
         if (provider == null) {
             return Optional.empty();
         }
-        return withPluginContextClassLoader(provider, () -> {
+        return read.execute(() -> withPluginContextClassLoader(provider, () -> {
             Optional<List<ConnectorColumn>> connectorColumns =
                     provider.getWriteColumns(session, handle.get(), branchName);
             if (!connectorColumns.isPresent()) {
@@ -1163,7 +1313,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 ctx.getStatementContext().setConnectorWriteMetadataIdentity(getId(), identity);
             }
             return connectorColumns.map(ConnectorColumnConverter::convertColumns);
-        });
+        }));
     }
 
     /** The raw connector-emitted table-property map (including FE-internal / render-hint keys). */
@@ -1256,6 +1406,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
         Connector connector = pluginCatalog.getConnector();
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        MetadataRead read = observeConnectorMetadata(session, metadata);
         Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
         if (!handleOpt.isPresent()) {
             return Collections.emptyMap();
@@ -1265,8 +1416,9 @@ public class PluginDrivenExternalTable extends ExternalTable {
         // would describe a partition set the data scan never reads. The connector-FILTERED shape does not
         // come through here - it is served by applyPartitionFilterForScan - so this eager path is always
         // unfiltered.
-        ConnectorTableHandle handle = pinPartitionViewHandle(handleOpt.get(), metadata, session, snapshot);
-        return buildNameToPartitionItems(snapshot, metadata, session, handle, partitionColumns);
+        ConnectorTableHandle handle =
+                read.execute(() -> pinPartitionViewHandle(handleOpt.get(), metadata, session, snapshot));
+        return buildNameToPartitionItems(snapshot, read, metadata, session, handle, partitionColumns);
     }
 
     /**
@@ -1375,17 +1527,20 @@ public class PluginDrivenExternalTable extends ExternalTable {
         Connector connector = pluginCatalog.getConnector();
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        MetadataRead read = observeConnectorMetadata(session, metadata);
         Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
         if (!handleOpt.isPresent()) {
             return Optional.empty();
         }
         // Pin FIRST, in both shapes: a time-travel / @options query must apply the connector predicate to - and
         // enumerate - the generation this statement pinned, never the latest one.
-        ConnectorTableHandle handle = pinPartitionViewHandle(handleOpt.get(), metadata, session, snapshot);
+        ConnectorTableHandle handle =
+                read.execute(() -> pinPartitionViewHandle(handleOpt.get(), metadata, session, snapshot));
         Optional<FilterApplicationResult<ConnectorTableHandle>> filterResult = Optional.empty();
         if (partitionFilter.isPresent()) {
-            Optional<FilterApplicationResult<ConnectorTableHandle>> applied = metadata.applyFilter(
-                    session, handle, new ConnectorFilterConstraint(partitionFilter.get()));
+            ConnectorTableHandle pinnedHandle = handle;
+            Optional<FilterApplicationResult<ConnectorTableHandle>> applied = read.execute(() -> metadata.applyFilter(
+                    session, pinnedHandle, new ConnectorFilterConstraint(partitionFilter.get())));
             if (!applied.isPresent()) {
                 return Optional.empty();
             }
@@ -1396,7 +1551,9 @@ public class PluginDrivenExternalTable extends ExternalTable {
         List<String> remoteNames = getSchemaCacheValue(snapshot)
                 .map(value -> ((PluginDrivenSchemaCacheValue) value).getPartitionColumnRemoteNames())
                 .orElse(Collections.emptyList());
-        List<ConnectorPartitionInfo> partitions = metadata.listPartitions(session, handle, partitionFilter);
+        ConnectorTableHandle selectedHandle = handle;
+        List<ConnectorPartitionInfo> partitions =
+                read.execute(() -> metadata.listPartitions(session, selectedHandle, partitionFilter));
         Map<String, PartitionItem> nameToPartitionItem = Maps.newHashMapWithExpectedSize(partitions.size());
         for (ConnectorPartitionInfo partition : partitions) {
             try {
@@ -1469,13 +1626,14 @@ public class PluginDrivenExternalTable extends ExternalTable {
     }
 
     private Map<String, PartitionItem> buildNameToPartitionItems(Optional<MvccSnapshot> snapshot,
-            ConnectorMetadata metadata, ConnectorSession session, ConnectorTableHandle handle,
+            MetadataRead read, ConnectorMetadata metadata, ConnectorSession session, ConnectorTableHandle handle,
             List<Column> partitionColumns) {
         List<String> remoteNames = getSchemaCacheValue(snapshot)
                 .map(value -> ((PluginDrivenSchemaCacheValue) value).getPartitionColumnRemoteNames())
                 .orElse(Collections.emptyList());
         List<Type> types = partitionColumns.stream().map(Column::getType).collect(Collectors.toList());
-        List<ConnectorPartitionInfo> partitions = metadata.listPartitions(session, handle, Optional.empty());
+        List<ConnectorPartitionInfo> partitions =
+                read.execute(() -> metadata.listPartitions(session, handle, Optional.empty()));
         List<String> partitionNames = new ArrayList<>(partitions.size());
         List<List<String>> partitionValues = new ArrayList<>(partitions.size());
         for (ConnectorPartitionInfo partition : partitions) {
@@ -1503,35 +1661,43 @@ public class PluginDrivenExternalTable extends ExternalTable {
     }
 
     /**
-     * Partition display-name -> per-column partition values (in partition-column order), sourced from the
-     * connector's {@code listPartitions} in one round-trip (no FE-side partition-value cache, per the
-     * cutover's connector-owned caching). Values are extracted by the cached remote names; a value absent
-     * from the connector's raw map is left {@code null} (the partition_values() TVF renders it as SQL NULL,
-     * mirroring the legacy HMS {@code HivePartitionValues.getNameToPartitionValues()}). Empty for a
-     * non-partitioned table or an unresolved handle. Partition order preserved via a {@link LinkedHashMap}.
-     *
-     * <p>Deliberately separate from {@link #getNameToPartitionItems} (not a shared helper) so that live
-     * path stays byte- and cost-identical for paimon/iceberg — a shared name-keyed map would collapse the
-     * pathological duplicate-partition-name case that the parallel-list build there tolerates.
+     * Read the partition_values() schema and values from one connector handle. A second schema
+     * lookup by name could return a replacement table after the partitions have been listed.
      */
-    public Map<String, List<String>> getNameToPartitionValues(Optional<MvccSnapshot> snapshot) {
-        if (getPartitionColumns(snapshot).isEmpty()) {
-            return Collections.emptyMap();
-        }
-        List<String> remoteNames = getSchemaCacheValue(snapshot)
-                .map(value -> ((PluginDrivenSchemaCacheValue) value).getPartitionColumnRemoteNames())
-                .orElse(Collections.emptyList());
-
+    public Pair<List<Column>, Map<String, List<String>>> getPartitionValues(
+            Optional<TPartitionValuesSnapshot> requested) {
+        makeSureInitialized();
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
-        if (!handleOpt.isPresent()) {
-            return Collections.emptyMap();
+        MetadataRead read = observeConnectorMetadata(session, metadata);
+        ConnectorTableHandle handle = resolveConnectorTableHandle(session, metadata)
+                .orElseThrow(() -> new IllegalStateException("Table not found: " + getName()));
+        ConnectorTableHandle selected;
+        ConnectorTableSchema schema;
+        if (requested.isPresent()) {
+            TPartitionValuesSnapshot version = requested.get();
+            if (!version.isSetSnapshotId() || !version.isSetSchemaId() || !version.isSetFingerprint()) {
+                throw new DorisConnectorException("Incomplete partition_values() snapshot for " + getName());
+            }
+            ConnectorMvccSnapshot pin = read.execute(() -> metadata.restorePartitionValuesSnapshot(
+                    session, handle, version.getSnapshotId(), version.getSchemaId(), version.getFingerprint()));
+            selected = read.execute(() -> metadata.applySnapshot(session, handle, pin));
+            schema = read.execute(() -> metadata.getTableSchema(session, selected, pin));
+        } else {
+            // Legacy requests and tables without a portable snapshot retain name-based binding.
+            selected = handle;
+            schema = read.execute(() -> metadata.getTableSchema(session, handle));
+        }
+        PluginDrivenSchemaCacheValue view = toSchemaCacheValue(
+                metadata, session, getRemoteDbName(), getRemoteName(), schema);
+        List<String> remoteNames = view.getPartitionColumnRemoteNames();
+        if (remoteNames.isEmpty()) {
+            throw new DorisConnectorException("Table " + getName() + " is not a partitioned table");
         }
         List<ConnectorPartitionInfo> partitions =
-                metadata.listPartitions(session, handleOpt.get(), Optional.empty());
+                read.execute(() -> metadata.listPartitions(session, selected, Optional.empty()));
         Map<String, List<String>> nameToValues = Maps.newLinkedHashMap();
         for (ConnectorPartitionInfo partition : partitions) {
             List<String> values = new ArrayList<>(remoteNames.size());
@@ -1540,7 +1706,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
             }
             nameToValues.put(partition.getPartitionName(), values);
         }
-        return nameToValues;
+        return Pair.of(view.getPartitionColumns(), nameToValues);
     }
 
     @Override
@@ -1569,7 +1735,8 @@ public class PluginDrivenExternalTable extends ExternalTable {
             ConnectorSession session = pluginCatalog.buildConnectorSession();
             ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
             String tableName = getRemoteName();
-            String comment = metadata.getTableComment(session, remoteDbName, tableName);
+            String comment = readConnectorMetadata(observeConnectorTableLookup(connector), session, metadata,
+                    () -> metadata.getTableComment(session, remoteDbName, tableName));
             if (escapeQuota && comment != null) {
                 return comment.replace("'", "\\'");
             }
@@ -1710,11 +1877,12 @@ public class PluginDrivenExternalTable extends ExternalTable {
         ConnectorSession session = pluginCatalog.buildCrossStatementSession();
         try {
             ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+            MetadataRead read = observeConnectorMetadata(session, metadata);
             Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
             if (!handleOpt.isPresent()) {
                 return Collections.emptyList();
             }
-            return metadata.listFileSizes(session, handleOpt.get());
+            return read.execute(() -> metadata.listFileSizes(session, handleOpt.get()));
         } finally {
             session.getStatementScope().closeAll();
         }
@@ -1786,12 +1954,14 @@ public class PluginDrivenExternalTable extends ExternalTable {
     }
 
     private long fetchRowCount(ConnectorSession session, ConnectorMetadata metadata) {
+        MetadataRead read = observeConnectorMetadata(session, metadata);
         Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
         if (!handleOpt.isPresent()) {
             return UNKNOWN_ROW_COUNT;
         }
 
-        Optional<ConnectorTableStatistics> statsOpt = metadata.getTableStatistics(session, handleOpt.get());
+        Optional<ConnectorTableStatistics> statsOpt =
+                read.execute(() -> metadata.getTableStatistics(session, handleOpt.get()));
         if (statsOpt.isPresent()) {
             ConnectorTableStatistics stats = statsOpt.get();
             if (stats.getRowCount() >= 0) {
@@ -1821,9 +1991,15 @@ public class PluginDrivenExternalTable extends ExternalTable {
         // row width, this time EXCLUDING partition columns because their values live in the directory path,
         // not the data files. Mirrors legacy HMSExternalTable.getRowCountFromFileList. Gated by the global
         // feature flag because the listing can be a costly remote round-trip; the connector self-samples,
-        // pins its classloader, and degrades to -1 rather than throwing.
+        // pins its classloader, and degrades ordinary failures to -1. Confirmed absence first repairs the lookup.
         if (GlobalVariable.enable_get_row_count_from_file_list) {
-            long dataSize = metadata.estimateDataSizeByListingFiles(session, handleOpt.get());
+            long dataSize;
+            try {
+                dataSize = read.execute(() -> metadata.estimateDataSizeByListingFiles(session, handleOpt.get()));
+            } catch (ConnectorTableNotFoundException missing) {
+                // Repair confirmed absence before preserving this best-effort estimate's UNKNOWN result.
+                return UNKNOWN_ROW_COUNT;
+            }
             if (dataSize > 0) {
                 long rowWidth = estimatedRowWidth(true);
                 if (rowWidth > 0) {
@@ -1878,12 +2054,13 @@ public class PluginDrivenExternalTable extends ExternalTable {
         ConnectorSession session = pluginCatalog.buildCrossStatementSession();
         try {
             ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+            MetadataRead read = observeConnectorMetadata(session, metadata);
             Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
             if (!handleOpt.isPresent()) {
                 return UNKNOWN_ROW_COUNT;
             }
             Optional<ConnectorTableStatistics> statsOpt =
-                    metadata.getTableStatistics(session, handleOpt.get(), snapshot);
+                    read.execute(() -> metadata.getTableStatistics(session, handleOpt.get(), snapshot));
             if (statsOpt.isPresent() && statsOpt.get().getRowCount() >= 0) {
                 return statsOpt.get().getRowCount();
             }
@@ -1933,18 +2110,16 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 : super.getEngine();
     }
 
-    /**
-     * What {@code SHOW CREATE TABLE} prints after {@code ENGINE=}. Deliberately the same string as
-     * {@link #getEngine()}: one connector, one engine name, however the user reaches it.
-     *
-     * <p>It is display only, and was never round-trippable — an HMS catalog prints {@code hms} here while the
-     * name it accepts back in {@code CREATE TABLE ... ENGINE=} is {@code hive}. Connectors that render their
-     * own DDL ({@code ConnectorTableMetadataOps#renderShowCreateTableDdl}, which hive does) never reach this
-     * at all; their statement carries no {@code ENGINE=} clause.</p>
-     */
+    /** Only a gateway with multiple CREATE engines needs the table schema to render ENGINE. */
     @Override
     public String getEngineTableTypeName() {
-        return getEngine();
+        PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
+        Map<String, String> engines = pluginCatalog.getDelegatedCreateTableEngines();
+        if (engines.isEmpty()) {
+            return getEngine();
+        }
+        return getSchemaCacheValue().map(value -> ((PluginDrivenSchemaCacheValue) value).getDelegatedConnectorType())
+                .map(engines::get).orElseGet(this::getEngine);
     }
 
     @Override

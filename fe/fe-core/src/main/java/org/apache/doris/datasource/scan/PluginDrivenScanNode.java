@@ -17,11 +17,14 @@
 
 package org.apache.doris.datasource.scan;
 
+import org.apache.doris.analysis.CaseExpr;
 import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.ColumnAccessPath;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.ExprToSqlVisitor;
+import org.apache.doris.analysis.ExprToThriftVisitor;
 import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TableSample;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
@@ -29,6 +32,7 @@ import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.StructType;
@@ -39,6 +43,8 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.Counter;
 import org.apache.doris.common.profile.RuntimeProfile;
 import org.apache.doris.common.profile.SummaryProfile;
+import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.ConnectorBackendCapabilities;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
@@ -60,6 +66,7 @@ import org.apache.doris.connector.spi.scan.ConnectorScanProfile;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertiesResult;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.datasource.ExternalTable;
@@ -79,16 +86,20 @@ import org.apache.doris.datasource.split.PluginDrivenSplit;
 import org.apache.doris.datasource.split.SplitAssignment;
 import org.apache.doris.datasource.split.SplitProducer;
 import org.apache.doris.datasource.split.SplitTaskCleanup;
+import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.rpc.FileScanEncryption;
 import org.apache.doris.spi.Split;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TBlobReadResource;
 import org.apache.doris.thrift.TColumnCategory;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TFileAttributes;
@@ -97,8 +108,10 @@ import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileTextScanRangeParams;
 import org.apache.doris.thrift.TPushAggOp;
+import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 import org.apache.doris.thrift.TUnit;
+import org.apache.doris.thrift.TVectorSearchParams;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -147,6 +160,7 @@ import java.util.stream.Collectors;
  */
 public class PluginDrivenScanNode extends FileQueryScanNode {
     private static final int SUPPORT_ICEBERG_VARIANT_EXEC_VERSION = 12;
+    private static final long MAX_STAGED_SPLIT_BYTES = 8L << 20;
 
     private static final Logger LOG = LogManager.getLogger(PluginDrivenScanNode.class);
 
@@ -167,6 +181,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     // Set during filter pushdown; may be updated from the original table handle.
     private ConnectorTableHandle currentHandle;
+    // A query TVF has no shared table identity; persisted base/sys scans retain their pre-handle observation.
+    private final Optional<PluginDrivenExternalTable.MetadataRead> metadataRead;
 
     // Nereids partition-pruning result, injected by the translator. Defaults to NOT_PRUNED
     // so that connectors / non-partitioned tables read all partitions unless pruning applies.
@@ -205,10 +221,16 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     // Volatile so the concurrent partition-batch appendBatch threads read a self-consistent (handle, provider).
     private volatile ResolvedScanProvider resolvedScanProvider;
 
+    // Publish frozen IDs to lazy split-dispatch threads, including ranges queued before planning.
+    private volatile Map<String, TBlobReadResource> blobReadResources = Collections.emptyMap();
+
     // This node's per-statement ConnectorMetadata. The funnel already memoizes it in the statement scope
     // (keyed by catalogId); cached here as well so the per-method resolvers don't re-hit the scope map.
     // Volatile mirrors resolvedScanProvider — keeps an off-path metadata() read race-free.
     private volatile ConnectorMetadata cachedMetadata;
+
+    // The columns Top-N lazy materialization fetches after this scan; see setTopnLazyMaterializedColumns.
+    private List<String> topnLazyMaterializedColumns = Collections.emptyList();
 
     // COUNT(*) providers can promise metadata-only execution before planning, but TABLESAMPLE and
     // routing decisions may invalidate that promise. Keep these plans synchronous and fence their
@@ -219,10 +241,19 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             boolean needCheckColumnPriv, SessionVariable sv,
             ScanContext scanContext, Connector connector,
             ConnectorSession connectorSession, ConnectorTableHandle tableHandle) {
+        this(id, desc, needCheckColumnPriv, sv, scanContext, connector, connectorSession, tableHandle,
+                Optional.empty());
+    }
+
+    private PluginDrivenScanNode(PlanNodeId id, TupleDescriptor desc,
+            boolean needCheckColumnPriv, SessionVariable sv, ScanContext scanContext, Connector connector,
+            ConnectorSession connectorSession, ConnectorTableHandle tableHandle,
+            Optional<PluginDrivenExternalTable.MetadataRead> metadataRead) {
         super(id, desc, "PluginDrivenScanNode", scanContext, needCheckColumnPriv, sv);
         this.connector = connector;
         this.connectorSession = connectorSession;
         this.currentHandle = tableHandle;
+        this.metadataRead = metadataRead;
     }
 
     @Override
@@ -305,6 +336,10 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         return m;
     }
 
+    private <T> T readMetadata(Supplier<T> operation) {
+        return metadataRead.isPresent() ? metadataRead.get().execute(operation) : operation.get();
+    }
+
     /**
      * Creates a PluginDrivenScanNode by resolving the connector, session, and table handle
      * from the plugin-driven catalog and table.
@@ -316,6 +351,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         Connector connector = catalog.getConnector();
         ConnectorSession session = catalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        PluginDrivenExternalTable.MetadataRead read = table.observeConnectorMetadata(session, metadata);
         // Resolve through the table's sys-aware seam (NOT raw metadata.getTableHandle): for a normal
         // table this is identical to getTableHandle(session, dbName, remoteName), but for a
         // PluginDrivenSysExternalTable the override returns the connector's SYSTEM handle (carrying
@@ -328,7 +364,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                                 + (table.getDb() == null ? "" : table.getDb().getFullName()) + "." + table.getName()
                                 + "' does not exist"));
         return new PluginDrivenScanNode(id, desc, needCheckColumnPriv, sv,
-                scanContext, connector, session, handle);
+                scanContext, connector, session, handle, Optional.of(read));
     }
 
     /**
@@ -378,6 +414,17 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         ConnectorScanPlanProvider scanProvider = resolveScanProvider();
         return scanProvider == null || onPluginClassLoader(
                 scanProvider, scanProvider::applyColumnDefaultsOnRead);
+    }
+
+    private ConnectorVectorSearch vectorSearch;
+    private List<Expr> vectorPrefilter = Collections.emptyList();
+
+    public void setVectorSearch(ConnectorVectorSearch vectorSearch) {
+        this.vectorSearch = vectorSearch;
+    }
+
+    public void setVectorPrefilter(List<Expr> prefilter) {
+        this.vectorPrefilter = prefilter;
     }
 
     /**
@@ -644,6 +691,13 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     @Override
     public String getNodeExplainString(String prefix, TExplainLevel detailLevel) {
         StringBuilder output = new StringBuilder();
+        if (vectorSearch != null) {
+            TVectorSearchParams vector =
+                    vectorSearch.getRequest().getSearchQuery().getVectorSearch();
+            output.append(prefix).append("annSortColumnName=").append(vector.getColumn())
+                    .append(", annSortLimit=").append(vector.getTopK())
+                    .append(", annMetric=").append(vector.getMetric()).append("\n");
+        }
         if (currentHandle instanceof PassthroughQueryTableHandle) {
             output.append(prefix).append("TABLE VALUE FUNCTION\n");
             String query = ((PassthroughQueryTableHandle) currentHandle).getQuery();
@@ -656,8 +710,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             // Surface the backing connector/catalog type (e.g. es, jdbc, max_compute) so the
             // generic node name does not hide which connector this scan delegates to. Reuses the
             // same getDatabase().getCatalog() chain getNameWithFullQualifiers() already walks here.
+            // A file table function whose format a plugin reads (s3(... "format" = <name>)) has no
+            // database: its connector belongs to no catalog, and its session is named after the format.
+            DatabaseIf<?> database = desc.getTable().getDatabase();
             output.append(prefix).append("CONNECTOR: ")
-                    .append(desc.getTable().getDatabase().getCatalog().getType()).append("\n");
+                    .append(database != null ? database.getCatalog().getType() : connectorSession.getCatalogName())
+                    .append("\n");
             if (query != null) {
                 output.append(prefix).append("QUERY: ").append(query).append("\n");
             }
@@ -750,7 +808,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 Map<String, String> explainProps = new HashMap<>(props);
                 explainProps.put(ScanNodePropertyKeys.SYNTHETIC_NATIVE_READ_SPLITS, String.valueOf(nativeReadSplitNum));
                 explainProps.put(ScanNodePropertyKeys.SYNTHETIC_TOTAL_READ_SPLITS, String.valueOf(totalReadSplitNum));
-                injectPushdownFacts(explainProps, limit, conjuncts.isEmpty());
+                // Tracking indices belong to the original predicates; EXPLAIN sees the final residual list.
+                injectPushdownFacts(explainProps, limit, conjuncts.isEmpty(),
+                        isTableLevelCountStarPushdown() && conjuncts.isEmpty());
                 if (detailLevel == TExplainLevel.VERBOSE) {
                     explainProps.put(ScanNodePropertyKeys.SYNTHETIC_EXPLAIN_VERBOSE, "true");
                 }
@@ -791,7 +851,22 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     @Override
     protected List<String> getPathPartitionKeys() throws UserException {
+        // Asked first while the node initializes, before the filter is attached: a provider that can name
+        // the columns directly spares building its whole property map, which is rebuilt once the filter is in.
+        ConnectorScanPlanProvider scanProvider = resolveScanProvider();
+        if (scanProvider != null) {
+            Optional<List<String>> named = onPluginClassLoader(scanProvider,
+                    () -> scanProvider.getPathPartitionKeys(connectorSession, currentHandle));
+            if (named.isPresent()) {
+                return named.get();
+            }
+        }
         Map<String, String> props = getOrLoadScanNodeProperties();
+        // Only the array preserves column boundaries when a source name contains a comma.
+        String keyArray = props.get(ScanNodePropertyKeys.PATH_PARTITION_KEYS + ".json");
+        if (keyArray != null) {
+            return Arrays.asList(GsonUtils.GSON.fromJson(keyArray, String[].class));
+        }
         String keys = props.get(ScanNodePropertyKeys.PATH_PARTITION_KEYS);
         if (keys != null && !keys.isEmpty()) {
             return Arrays.asList(keys.split(","));
@@ -839,6 +914,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * A connector with no scan provider (no scan capability) contributes no special columns ({@code DEFAULT}).
      */
     ConnectorColumnCategory classifyColumnByConnector(String columnName) {
+        if (vectorSearch != null && vectorSearch.getDistanceColumn().equalsIgnoreCase(columnName)) {
+            return ConnectorColumnCategory.SYNTHESIZED;
+        }
         ConnectorScanPlanProvider scanProvider = resolveScanProvider();
         if (scanProvider == null) {
             return ConnectorColumnCategory.DEFAULT;
@@ -866,7 +944,15 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         Set<String> columns = onPluginClassLoader(scanProvider,
                 () -> scanProvider.getMustReadColumns(connectorSession, currentHandle));
-        return columns == null ? Collections.emptySet() : columns;
+        Set<String> required = columns == null ? new HashSet<>() : new HashSet<>(columns);
+        if (vectorSearch != null) {
+            for (Expr predicate : vectorPrefilter) {
+                List<SlotRef> slots = new ArrayList<>();
+                predicate.collect(SlotRef.class, slots);
+                slots.forEach(slot -> required.add(slot.getColumnName()));
+            }
+        }
+        return required;
     }
 
     /**
@@ -1280,6 +1366,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         if (conjuncts == null || conjuncts.isEmpty()) {
             return;
         }
+        // The SPI converter strips casts. Comparing the resulting strings could prune a compact
+        // UUID partition that matches the canonical UUID after casting.
+        List<Expr> metadataConjuncts = conjuncts.stream()
+                .filter(conjunct -> !containsUuidValueCast(conjunct))
+                .collect(Collectors.toList());
+        boolean allConjunctsPushable = metadataConjuncts.size() == conjuncts.size();
         // Reuse the connector filter result logical pruning already obtained for THIS scan: the partition
         // selection was materialized from that exact handle, so applying the predicate again could observe a
         // different remote generation and leave the batched split path resolving this selection's names
@@ -1287,15 +1379,21 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         Optional<FilterApplicationResult<ConnectorTableHandle>> reused =
                 reusedConnectorFilterResult(selectedPartitions);
         if (reused.isPresent()) {
-            ConnectorExpression currentPredicate = buildFilterConstraint(conjuncts).getExpression();
-            boolean samePredicate = connectorFilterCoversCurrentPredicate(selectedPartitions, currentPredicate);
+            boolean samePredicate = allConjunctsPushable && connectorFilterCoversCurrentPredicate(
+                    selectedPartitions, buildFilterConstraint(metadataConjuncts).getExpression());
             applyConnectorFilterResult(reused.get(), samePredicate);
             invalidatePredicateCaches();
             return;
         }
+        if (metadataConjuncts.isEmpty()) {
+            return;
+        }
         ConnectContext context = ConnectContext.get();
         StatementContext statement = context == null ? null : context.getStatementContext();
+        // The table of a file table function whose format a plugin reads is no catalog table, and no partition
+        // view of it was warmed before the locks.
         if (statement != null && statement.hasAnyPlanReadLockTable()
+                && desc.getTable() instanceof PluginDrivenExternalTable
                 && ((PluginDrivenExternalTable) desc.getTable()).supportsConnectorPartitionPruning()
                 && getQueryTableSnapshot() == null && getScanParams() == null
                 && statement.getExternalTablePreloadInfo(desc.getTable().getId())
@@ -1307,10 +1405,10 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         ConnectorMetadata metadata = metadata();
         ConnectorScanPlanProvider scanProvider = resolveScanProvider();
-        ConnectorFilterConstraint constraint = buildFilterConstraint(conjuncts);
+        ConnectorFilterConstraint constraint = buildFilterConstraint(metadataConjuncts);
         Optional<FilterApplicationResult<ConnectorTableHandle>> result;
         try {
-            result = metadata.applyFilter(connectorSession, currentHandle, constraint);
+            result = readMetadata(() -> metadata.applyFilter(connectorSession, currentHandle, constraint));
         } catch (RuntimeException failure) {
             if (scanProvider != null) {
                 try {
@@ -1322,7 +1420,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             throw failure;
         }
         if (result.isPresent()) {
-            applyConnectorFilterResult(result.get(), true);
+            // Full consumption of the submitted subset does not consume the UUID cast residuals.
+            applyConnectorFilterResult(result.get(), allConjunctsPushable);
         }
         invalidatePredicateCaches();
     }
@@ -1507,7 +1606,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         if (snapshot.isPresent() && snapshot.get() instanceof PluginDrivenMvccSnapshot) {
             List<Column> boundColumns = new ArrayList<>();
             for (SlotDescriptor slot : desc.getSlots()) {
-                if (slot.getColumn() != null) {
+                if (slot.getColumn() != null && (vectorSearch == null
+                        || !vectorSearch.getDistanceColumn().equalsIgnoreCase(slot.getColumn().getName()))) {
                     boundColumns.add(slot.getColumn());
                 }
             }
@@ -1634,14 +1734,24 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * pruned to the requested columns must rebuild it over the full schema (legacy
      * {@code IcebergScanNode.createScanRangeLocations} {@code haveTopnLazyMatCol} parity). A no-op for
      * every non-lazy-mat scan and for every connector whose {@link ConnectorMetadata#applyTopnLazyMaterialization}
-     * is the default (handle unchanged), so it is byte-identical for normal reads.
+     * is the default (handle unchanged), so it is byte-identical for normal reads. The connector is also told
+     * which columns the second phase fetches ({@link #setTopnLazyMaterializedColumns}).
      */
     private void pinTopnLazyMaterialize() {
         if (!hasTopnLazyMaterializeSlot(desc.getSlots())) {
             return;
         }
         ConnectorMetadata metadata = metadata();
-        currentHandle = metadata.applyTopnLazyMaterialization(connectorSession, currentHandle);
+        currentHandle = metadata.applyTopnLazyMaterialization(connectorSession, currentHandle,
+                topnLazyMaterializedColumns);
+    }
+
+    /**
+     * The columns, by name, that Top-N lazy materialization fetches by row id after this scan instead of reading
+     * them here; set by the translator for a lazily materialized scan before the scan node initializes.
+     */
+    public void setTopnLazyMaterializedColumns(List<String> columns) {
+        this.topnLazyMaterializedColumns = Collections.unmodifiableList(new ArrayList<>(columns));
     }
 
     /**
@@ -1918,10 +2028,14 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         boolean countPushdown = isTableLevelCountStarPushdown() && !applySample;
         ConnectorScanRequest request = ConnectorScanRequest.builder(currentHandle, columns)
                 .filter(remainingFilter)
+                .vectorSearch(Optional.ofNullable(vectorSearch))
                 .limit(sourceLimit)
                 .requiredPartitions(requiredPartitions)
                 .partitionsPrunedToEmpty(partitionsPrunedToEmpty)
                 .countPushdown(countPushdown)
+                .countStarOnly(isTableLevelCountStarPushdown() && conjuncts.isEmpty())
+                // Sampling selects FE ranges, so coarsening here would enlarge the sample itself.
+                .coarseSplitSize(applySample ? -1 : coarseSplitSizeForBeRefinement())
                 .aggregatePushdown(getPushDownAggNoGroupingOp() != TPushAggOp.NONE)
                 .backendCapabilities(commonBackendCapabilities(backendPolicy.getBackends()))
                 // EXPLAIN plans the scan for real -- that is where its inputSplitNum comes from -- so a
@@ -1931,8 +2045,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 .explainOnly(isExplainOnly())
                 .build();
         List<ConnectorScanRange> ranges = executeWithProfileFinalization(
-                () -> onPluginClassLoader(scanProvider,
-                        () -> scanProvider.planScan(connectorSession, request)),
+                () -> readMetadata(() -> onPluginClassLoader(scanProvider,
+                        () -> scanProvider.planScan(connectorSession, request))),
                 () -> collectAndAppendConnectorScanProfiles(scanProvider));
 
         if (variantCompatibilityDeferred) {
@@ -2053,16 +2167,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     }
 
     /** Capabilities supported by every backend eligible for this scan. */
-    static Set<String> commonBackendCapabilities(Iterable<Backend> backends) {
-        Set<String> common = null;
-        for (Backend backend : backends) {
-            if (common == null) {
-                common = new HashSet<>(backend.getConnectorCapabilities());
-            } else {
-                common.retainAll(backend.getConnectorCapabilities());
-            }
-        }
-        return common == null ? Collections.emptySet() : common;
+    public static Set<String> commonBackendCapabilities(Iterable<Backend> backends) {
+        return ConnectorBackendCapabilities.intersect(backends);
     }
 
     /**
@@ -2143,6 +2249,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     }
 
     private boolean computeBatchMode() {
+        if (vectorSearch != null) {
+            return false;
+        }
         // The query-level switch governs both partition batching and connector streaming. Check it
         // before probing the provider, which may access remote metadata to estimate file counts.
         if (!sessionVariable.getEnableExternalTableBatchMode()) {
@@ -2181,8 +2290,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         // scans below the partition-batch threshold.
         if (hasSlots) {
             boolean countPushdown = isTableLevelCountStarPushdown();
-            long estimate = onPluginClassLoader(scanProvider, () -> scanProvider.streamingSplitEstimate(
-                    connectorSession, currentHandle, buildRemainingFilter(), countPushdown));
+            long estimate = readMetadata(() -> onPluginClassLoader(scanProvider,
+                    () -> scanProvider.streamingSplitEstimate(
+                            connectorSession, currentHandle, buildRemainingFilter(), countPushdown)));
             if (estimate >= 0) {
                 // Streaming does not know the final scanned-partition count before dispatch. Partition
                 // rules need that count now; use synchronous planning, which publishes the connector count.
@@ -2331,7 +2441,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         pinMvccSnapshot();
         pinRewriteFileScope();
         queryFinishCleanup.bind(resolveScanProvider());
+        // Streaming sources enforce the same file-format admission as eager planning.
         return ConnectorScanRequest.builder(currentHandle, columns).filter(remainingFilter)
+                .backendCapabilities(commonBackendCapabilities(backendPolicy.getBackends()))
+                .countStarOnly(isTableLevelCountStarPushdown() && conjuncts.isEmpty())
+                .coarseSplitSize(isTableLevelCountStarPushdown() ? -1 : coarseSplitSizeForBeRefinement())
                 .scanContext(splitAssignment.getScanContext()).build();
     }
 
@@ -2360,6 +2474,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         });
 
         // Admission does no connector I/O and remains owned by the planning thread.
+        int startedSources = 0;
         try {
             splitAssignment.startEnumeration();
             Executor scheduleExecutor = connectorSession.getTaskScheduler(ConnectorTaskScheduler.Stage.SPLIT);
@@ -2367,6 +2482,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 if (batchException.get() != null || splitAssignment.isStop()) {
                     break;
                 }
+                startedSources++;
                 profileFinalizer.taskSubmitted();
                 new SplitProducer(splitAssignment, scheduleExecutor, source, failure -> {
                     try {
@@ -2382,6 +2498,13 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         } catch (Exception e) {
             publishBatchFailure(batchException, splitAssignment, new UserException(e.getMessage(), e));
         } finally {
+            for (int i = startedSources; i < sources.size(); i++) {
+                try {
+                    sources.get(i).close();
+                } catch (Exception e) {
+                    publishBatchFailure(batchException, splitAssignment, new UserException(e.getMessage(), e));
+                }
+            }
             profileFinalizer.closeDispatch();
         }
     }
@@ -2395,6 +2518,14 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         if (producerLimit > 0) {
             sourceCount = Math.min(sourceCount, producerLimit);
         }
+        int maxSources = sourceCount;
+        Optional<List<ConnectorSplitSource>> cooperating = onPluginClassLoader(scanProvider,
+                () -> scanProvider.streamPartitionSources(connectorSession,
+                        request.withRequiredPartitions(partitions), partitionsPerBatch, maxSources));
+        if (cooperating.isPresent()) {
+            return cooperating.get().stream().map(source -> cooperatingBatchSource(scanProvider, source))
+                    .collect(Collectors.toList());
+        }
         List<SplitProducer.BatchSource> sources = new ArrayList<>(sourceCount);
         // Bound active partition batches even when full queues make producers yield their workers.
         // Hive streams within each batch; the SPI adapter retains one list for older implementations.
@@ -2405,12 +2536,18 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
                 @Override
                 public List<Split> getNextBatch() {
-                    return onPluginClassLoader(scanProvider, () -> {
+                    return readMetadata(() -> onPluginClassLoader(scanProvider, () -> {
                         List<Split> splits = new ArrayList<>(splitAssignment.getSplitBatchSize());
+                        long retainedBytes = 0;
                         while (splits.size() < splitAssignment.getSplitBatchSize()
+                                && retainedBytes < MAX_STAGED_SPLIT_BYTES
                                 && splitAssignment.needMoreSplit()) {
                             if (source != null && source.hasNext()) {
-                                splits.add(toSplit(source.next(), splitFactory));
+                                ConnectorScanRange range = source.next();
+                                splits.add(toSplit(range, splitFactory));
+                                // Including the crossing split lets even oversized metadata make progress.
+                                retainedBytes = Math.min(MAX_STAGED_SPLIT_BYTES, retainedBytes
+                                        + Math.min(MAX_STAGED_SPLIT_BYTES, range.estimatedRetainedSizeInBytes()));
                                 continue;
                             }
                             closeSource();
@@ -2424,7 +2561,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                                     request.withRequiredPartitions(partitions.subList(begin, end)));
                         }
                         return splits;
-                    });
+                    }));
                 }
 
                 private void closeSource() {
@@ -2451,6 +2588,66 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         return sources;
     }
 
+    private SplitProducer.BatchSource cooperatingBatchSource(ConnectorScanPlanProvider scanProvider,
+            ConnectorSplitSource source) {
+        return new SplitProducer.BatchSource() {
+            private final PluginDrivenSplit.Factory splitFactory = new PluginDrivenSplit.Factory();
+            private CompletableFuture<Void> blocked;
+
+            @Override
+            public CompletableFuture<Void> isBlocked() {
+                return blocked;
+            }
+
+            @Override
+            public List<Split> getNextBatch() {
+                return readMetadata(() -> onPluginClassLoader(scanProvider, () -> {
+                    blocked = null;
+                    List<Split> splits = new ArrayList<>(splitAssignment.getSplitBatchSize());
+                    long retainedBytes = 0;
+                    while (splits.size() < splitAssignment.getSplitBatchSize()
+                            && retainedBytes < MAX_STAGED_SPLIT_BYTES
+                            && splitAssignment.needMoreSplit()) {
+                        CompletableFuture<Void> dependency = source.isBlocked();
+                        if (dependency != null) {
+                            if (!dependency.isDone()) {
+                                blocked = dependency;
+                                break;
+                            }
+                            dependency.join();
+                        }
+                        if (source.hasNext()) {
+                            ConnectorScanRange range = source.next();
+                            splits.add(toSplit(range, splitFactory));
+                            // Including the crossing split lets even oversized metadata make progress.
+                            retainedBytes = Math.min(MAX_STAGED_SPLIT_BYTES, retainedBytes
+                                    + Math.min(MAX_STAGED_SPLIT_BYTES, range.estimatedRetainedSizeInBytes()));
+                            continue;
+                        }
+                        blocked = source.isBlocked();
+                        if (blocked == null || !blocked.isDone()) {
+                            break;
+                        }
+                        blocked.join();
+                    }
+                    return splits;
+                }));
+            }
+
+            @Override
+            public void close() {
+                onPluginClassLoader(scanProvider, () -> {
+                    try {
+                        source.close();
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                    return null;
+                });
+            }
+        };
+    }
+
     private SplitProducer.BatchSource createStreamingBatchSource(ConnectorScanPlanProvider scanProvider,
             ConnectorScanRequest request, SummaryProfile summaryProfile) {
         RuntimeProfile generationProfile = new RuntimeProfile("Split Generation " + getId());
@@ -2468,7 +2665,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
             @Override
             public List<Split> getNextBatch() {
-                return onPluginClassLoader(scanProvider, () -> {
+                return readMetadata(() -> onPluginClassLoader(scanProvider, () -> {
                     request.getScanContext().checkCancelled();
                     if (source == null) {
                         source = scanProvider.streamSplits(connectorSession, request);
@@ -2476,13 +2673,19 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                                 buildSplitSourceDemandCallback(scanProvider, source));
                     }
                     List<Split> splits = new ArrayList<>(splitAssignment.getSplitBatchSize());
+                    long retainedBytes = 0;
                     while (splits.size() < splitAssignment.getSplitBatchSize()
+                            && retainedBytes < MAX_STAGED_SPLIT_BYTES
                             && splitAssignment.needMoreSplit() && source.hasNext()) {
-                        splits.add(toSplit(source.next(), splitFactory));
+                        ConnectorScanRange range = source.next();
+                        splits.add(toSplit(range, splitFactory));
+                        // Including the crossing split lets even oversized metadata make progress.
+                        retainedBytes = Math.min(MAX_STAGED_SPLIT_BYTES, retainedBytes
+                                + Math.min(MAX_STAGED_SPLIT_BYTES, range.estimatedRetainedSizeInBytes()));
                     }
                     generatedSplits.setValue(generatedSplits.getValue() + splits.size());
                     return splits;
-                });
+                }));
             }
 
             @Override
@@ -2504,6 +2707,48 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     }
 
     @Override
+    protected boolean supportsBeSplitRefinement(FileSplit split) {
+        return ((PluginDrivenSplit) split).getConnectorScanRange().supportsBeSplitRefinement();
+    }
+
+    @Override
+    protected boolean supportsFeSplitRefinement(FileSplit split) {
+        ConnectorScanRange range = ((PluginDrivenSplit) split).getConnectorScanRange();
+        return range.supportsBeSplitRefinement() && range.getPushDownRowCount() < 0
+                && ("parquet".equals(range.getFileFormat()) || "orc".equals(range.getFileFormat()));
+    }
+
+    @Override
+    public void prepareBlobReadResources() {
+        if (!params.isSetBlobReadResources() || params.getBlobReadResources().isEmpty()) {
+            return;
+        }
+        blobReadResources = Collections.unmodifiableMap(new HashMap<>(params.getBlobReadResources()));
+        bindBlobReadResources(scanRangeLocations);
+    }
+
+    @Override
+    public void bindBlobReadResources(List<TScanRangeLocations> ranges) {
+        Map<String, TBlobReadResource> resources = blobReadResources;
+        if (resources.isEmpty() || ranges.isEmpty()) {
+            return;
+        }
+        ConnectorScanPlanProvider scanProvider = resolveScanProvider();
+        onPluginClassLoader(scanProvider, () -> {
+            for (TScanRangeLocations locations : ranges) {
+                // Batch-mode initial dispatch carries a split-source ID, not physical file ranges.
+                if (locations.getScanRange().getExtScanRange().getFileScanRange().isSetRanges()) {
+                    for (TFileRangeDesc range : locations.getScanRange().getExtScanRange()
+                            .getFileScanRange().getRanges()) {
+                        scanProvider.bindBlobReadResources(range, resources);
+                    }
+                }
+            }
+            return null;
+        });
+    }
+
+    @Override
     protected void setScanParams(TFileRangeDesc rangeDesc, Split split) {
         if (!(split instanceof PluginDrivenSplit)) {
             return;
@@ -2516,7 +2761,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
         // Delegate format-specific Thrift construction to the connector SPI
         scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc);
-        if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET) {
+        if (FileScanEncryption.isProtectedFormat(rangeDesc.getFormatType())) {
+            // Shared protection fences late encrypted files without changing a range's physical reader.
+            params.setFormatType(rangeDesc.getFormatType());
+        }
+        if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET
+                || rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET_PME) {
             // Mixed JNI/native scans must retain the Parquet contract after subsequent non-Parquet ranges.
             params.setContainsNativeParquet(true);
         }
@@ -2547,37 +2797,70 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             }
         }
         super.createScanRangeLocations();
-        ConnectorScanPlanProvider scanProvider = resolveScanProvider();
-        // Prune BEFORE delegating: "the connector took ALL the filtering" is only true of the pruned set, and
-        // the connector is told that below so it can decide whether limiting rows at the source is safe.
-        // ATTN this reordering is inert, but NOT for the reason it looks like: the property cache is already
-        // warm here, because super.createScanRangeLocations() asks for the file format type first, which loads
-        // it. So pruning cannot pull the connector call, the MVCC-snapshot/rewrite-scope/topn pins, or a
-        // wrapped load failure any earlier than they already happened. Keep this call below
-        // resolveScanProvider() above: the provider memo is keyed on handle identity, and the pins can replace
-        // the handle.
         pruneConjunctsFromNodeProperties();
+    }
+
+    @Override
+    protected void prepareScanRangeParams(Map<String, String> locationProperties) throws UserException {
+        TFileFormatType format = getFileFormatType();
+        // A protected scan can read an HDFS delete file for an S3 data range. Publish both
+        // transports before any range is emitted, even if no data range uses HDFS.
+        if (format == TFileFormatType.FORMAT_PARQUET || format == TFileFormatType.FORMAT_ORC
+                || format == TFileFormatType.FORMAT_AVRO || format == TFileFormatType.FORMAT_TEXT
+                || format == TFileFormatType.FORMAT_JSON || Util.isCsvFormat(format)
+                || FileScanEncryption.isProtectedFormat(format)) {
+            prepareNativeFileSystemParams(locationProperties);
+        }
+        ConnectorScanPlanProvider scanProvider = resolveScanProvider();
+        // Keep planning predicates intact: connectors such as Lance use them to select index
+        // ranges. Publish the eventual residual-filter fact without pruning the node yet.
         if (scanProvider != null) {
             // A copy, like the EXPLAIN path: the synthetic facts must not pollute the cached property map.
             Map<String, String> scanProps = new HashMap<>(getOrLoadScanNodeProperties());
-            injectPushdownFacts(scanProps, limit, conjuncts.isEmpty());
+            injectPushdownFacts(scanProps, limit, remainingConjunctsFromNodeProperties().isEmpty(),
+                    isTableLevelCountStarPushdown() && conjuncts.isEmpty());
             onPluginClassLoader(scanProvider, () -> {
                 scanProvider.populateScanLevelParams(params, scanProps);
+                if (vectorSearch != null) {
+                    scanProvider.populateVectorSearchParams(params, vectorSearch,
+                            (vectorSearch.isTableFunction() ? vectorPrefilter : conjuncts).stream()
+                                    .map(ExprToThriftVisitor::treeToThrift)
+                                    .collect(Collectors.toList()));
+                }
                 return null;
             });
         }
+        if (format == TFileFormatType.FORMAT_PARQUET && params.isSetProperties()) {
+            setNativeS3CacheKey(params.getProperties());
+        }
+    }
+
+    private static void setNativeS3CacheKey(Map<String, String> properties) {
+        if (properties.getOrDefault("AWS_ENDPOINT", "").isEmpty()) {
+            return;
+        }
+        // Native readers get a flat map, separate from Hadoop's per-scheme configuration.
+        // Fingerprint the final S3 settings after credential overrides, excluding scan metadata.
+        Map<String, String> storage = new HashMap<>();
+        properties.forEach((key, value) -> {
+            if (key.startsWith("AWS_") || key.equals("provider") || key.equals("use_path_style")) {
+                storage.put(key, value);
+            }
+        });
+        properties.put(FsCacheKeys.FS_CACHE_KEY_PROPERTY, FsCacheKeys.fingerprintOf("s3", storage));
     }
 
     /**
-     * Writes the two engine-only facts a connector needs to decide whether it may ask its source to stop
-     * early: the pushed-down limit, and whether the engine has any filtering left to do after the scan.
+     * Publishes limit, residual-filter and count-only semantics without changing planning inputs.
      * Both paths (EXPLAIN and thrift) inject them, so a connector reports the same thing it does.
      *
      * <p>Package-visible and static so the mapping is unit-testable without a planner.</p>
      */
-    static void injectPushdownFacts(Map<String, String> props, long pushdownLimit, boolean allConjunctsPushed) {
+    static void injectPushdownFacts(Map<String, String> props, long pushdownLimit, boolean allConjunctsPushed,
+            boolean countStarOnly) {
         props.put(ScanNodePropertyKeys.SYNTHETIC_PUSHDOWN_LIMIT, String.valueOf(pushdownLimit));
         props.put(ScanNodePropertyKeys.SYNTHETIC_ALL_CONJUNCTS_PUSHED, String.valueOf(allConjunctsPushed));
+        props.put(ScanNodePropertyKeys.SYNTHETIC_COUNT_STAR_ONLY, String.valueOf(countStarOnly));
     }
 
 
@@ -2593,14 +2876,20 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * implement tracking.</p>
      */
     private void pruneConjunctsFromNodeProperties() {
+        List<Expr> remaining = remainingConjunctsFromNodeProperties();
+        conjuncts.clear();
+        conjuncts.addAll(remaining);
+    }
+
+    private List<Expr> remainingConjunctsFromNodeProperties() {
         if (conjuncts == null || conjuncts.isEmpty()) {
-            return;
+            return Collections.emptyList();
         }
         ScanNodePropertiesResult result = getOrLoadPropertiesResult();
 
         if (!result.hasConjunctTracking()) {
-            // No conjunct tracking — do not prune (keep all conjuncts for safety)
-            return;
+            // Do not interpret missing tracking as a claim that every predicate was pushed.
+            return new ArrayList<>(conjuncts);
         }
 
         // notPushedSet indices are relative to the filtered conjunct list
@@ -2635,8 +2924,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 remaining.add(conjuncts.get(i));
             }
         }
-        conjuncts.clear();
-        conjuncts.addAll(remaining);
+        return remaining;
     }
 
     /**
@@ -2672,9 +2960,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 // rebuilds it over the full schema (no-op for every non-lazy-mat read / every connector
                 // without a pruned dictionary).
                 pinTopnLazyMaterialize();
-                cachedPropertiesResult = onPluginClassLoader(scanProvider,
+                cachedPropertiesResult = readMetadata(() -> onPluginClassLoader(scanProvider,
                         () -> scanProvider.getScanNodePropertiesResult(
-                                connectorSession, currentHandle, columns, filter));
+                                connectorSession, currentHandle, columns, filter)));
             }
             if (cachedPropertiesResult == null) {
                 cachedPropertiesResult = ScanNodePropertiesResult.of(Collections.emptyMap());
@@ -2704,6 +2992,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         switch (format.toLowerCase()) {
             case "parquet":
                 return TFileFormatType.FORMAT_PARQUET;
+            case "parquet_pme":
+                // Scan-level protection must reach BE before a lazy scan discovers its first keyed range.
+                return TFileFormatType.FORMAT_PARQUET_PME;
             case "orc":
                 return TFileFormatType.FORMAT_ORC;
             case "text":
@@ -2718,11 +3009,16 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 return TFileFormatType.FORMAT_AVRO;
             case "es_http":
                 return TFileFormatType.FORMAT_ES_HTTP;
+            case "mongodb":
+                return TFileFormatType.FORMAT_MONGODB;
             case "arrow":
                 // A connector whose reader hands BE Arrow record batches rather than a file (adbc, and the
                 // remote_doris scan node already outside this switch). Without this the format falls to
                 // FORMAT_JNI below and BE never enters the Arrow reader path.
                 return TFileFormatType.FORMAT_ARROW;
+            case "lance":
+                // BE reads a Lance dataset through lance-c rather than a file reader or JNI.
+                return TFileFormatType.FORMAT_LANCE;
             default:
                 return TFileFormatType.FORMAT_JNI;
         }
@@ -2763,9 +3059,10 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         Map<String, ConnectorColumnHandle> allHandles;
         if (pinnedSchema != null) {
-            allHandles = metadata.getColumnHandles(connectorSession, currentHandle, connectorSnapshot);
+            ConnectorMvccSnapshot pinnedSnapshot = connectorSnapshot;
+            allHandles = readMetadata(() -> metadata.getColumnHandles(connectorSession, currentHandle, pinnedSnapshot));
         } else {
-            allHandles = metadata.getColumnHandles(connectorSession, currentHandle);
+            allHandles = readMetadata(() -> metadata.getColumnHandles(connectorSession, currentHandle));
         }
         if (allHandles.isEmpty()) {
             return Collections.emptyList();
@@ -2777,7 +3074,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         // recovers from the drop by its own means (iceberg's pinned-schema dict rebuild) keeps the
         // unchanged silent-skip path; synthetic slots absent from the pinned schema are still skipped.
         Set<String> pinnedNames = Collections.emptySet();
-        if (pinnedSchema != null && metadata.supportsColumnHandleSnapshotPin(connectorSession)) {
+        if (pinnedSchema != null && metadata.supportsColumnHandleSnapshotPin(connectorSession, currentHandle)) {
             pinnedNames = pinnedSchema.getSchema().stream()
                     .map(Column::getName).collect(Collectors.toSet());
         }
@@ -2868,7 +3165,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     /**
      * Builds the remaining filter expression from unconsumed conjuncts.
      * If no conjuncts remain, returns {@link Optional#empty()}.
-     * Filters out CAST-containing predicates when the connector does not support CAST pushdown.
+     * Filters out CAST-containing predicates when the connector does not support CAST pushdown, and
+     * TIMESTAMPTZ, UUID value, complex-kind and column-to-string casts for every connector.
      */
     private Optional<ConnectorExpression> buildRemainingFilter() {
         if (conjuncts == null || conjuncts.isEmpty()) {
@@ -2877,12 +3175,15 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         List<Expr> pushableConjuncts = new ArrayList<>();
         filteredToOriginalIndex = new ArrayList<>();
-        boolean supportsCast = metadata().supportsCastPredicatePushdown(connectorSession);
+        boolean supportsCast = metadata().supportsCastPredicatePushdown(connectorSession, currentHandle);
         for (int i = 0; i < conjuncts.size(); i++) {
             Expr conjunct = conjuncts.get(i);
             // The neutral converter strips CASTs. Instant casts can depend on the Doris session
-            // timezone, so both the predicate and its LIMIT must stay local before type information is lost.
-            if ((!supportsCast && containsCastExpr(conjunct)) || containsTimestampTzCast(conjunct)) {
+            // timezone, complex casts can change the value's shape, and a column cast to a string
+            // can change its ordering. Keep the predicate and its LIMIT local in these cases.
+            if ((!supportsCast && containsCastExpr(conjunct)) || containsTimestampTzCast(conjunct)
+                    || containsComplexKindCast(conjunct) || containsUuidValueCast(conjunct)
+                    || containsUuidCase(conjunct) || containsColumnCastToString(conjunct)) {
                 continue;
             }
             pushableConjuncts.add(conjunct);
@@ -2897,11 +3198,89 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         return Optional.of(ExprToConnectorExpressionConverter.convertConjuncts(pushableConjuncts));
     }
 
+    private static boolean containsUuidCase(Expr expr) {
+        // CASE becomes an opaque SQL fragment. Its result type alone cannot reveal a UUID
+        // comparison with different remote ordering, so keep the whole conjunct and LIMIT local.
+        return expr.contains((Expr node) -> node instanceof CaseExpr
+                && node.contains((Expr child) -> containsUuidType(child.getType())));
+    }
+
+    static boolean containsUuidValueCast(Expr expr) {
+        // Erasing UUID-to-text casts lets a remote UUID comparator coerce compact text, losing rows.
+        // Keep nonidentity conversions and their LIMIT local before the neutral converter strips them.
+        return expr.contains((Expr node) -> node instanceof CastExpr
+                && (containsUuidType(node.getType()) || containsUuidType(node.getChild(0).getType()))
+                && !node.getType().equals(node.getChild(0).getType()));
+    }
+
+    private static boolean containsUuidType(Type type) {
+        // ARRAY<UUID> to ARRAY<STRING> changes element comparison just like a scalar UUID cast.
+        // The outer kind stays ARRAY, so the complex-kind guard alone cannot protect this conversion.
+        if (type.isUuid()) {
+            return true;
+        }
+        if (type instanceof ArrayType) {
+            return containsUuidType(((ArrayType) type).getItemType());
+        }
+        if (type instanceof MapType) {
+            MapType map = (MapType) type;
+            return containsUuidType(map.getKeyType()) || containsUuidType(map.getValueType());
+        }
+        if (type instanceof StructType) {
+            return ((StructType) type).getFields().stream().anyMatch(field -> containsUuidType(field.getType()));
+        }
+        return false;
+    }
+
     static boolean containsTimestampTzCast(Expr expr) {
         List<Expr> casts = new ArrayList<>();
         expr.collect(node -> node instanceof CastExpr
                 && (node.getType().isTimeStampTz() || node.getChild(0).getType().isTimeStampTz()), casts);
         return !casts.isEmpty();
+    }
+
+    /**
+     * Whether {@code expr} holds a CAST into or out of ARRAY, MAP or STRUCT, other than one between two types of
+     * the same kind. Such a cast changes the shape of the value, so the operand the converter hands over in its
+     * place is not what the cast yields: {@code CAST([true] AS STRING)} is the text {@code [1]} in Doris, but its
+     * operand reaches the connector as the element list {@code [true]}, and {@code CAST(arr AS STRING) = '[1]'}
+     * reaches it as {@code arr = '[1]'}.
+     */
+    static boolean containsComplexKindCast(Expr expr) {
+        List<Expr> casts = new ArrayList<>();
+        expr.collect(node -> node instanceof CastExpr
+                && changesComplexKind(node.getChild(0).getType(), node.getType()), casts);
+        return !casts.isEmpty();
+    }
+
+    private static boolean changesComplexKind(Type from, Type to) {
+        return from.isArrayType() != to.isArrayType() || from.isMapType() != to.isMapType()
+                || from.isStructType() != to.isStructType();
+    }
+
+    /**
+     * Whether {@code expr} casts a column to a string type through a non-string value. The converter strips
+     * every CAST in the chain, so a connector would bind the string literal to the column's own type and
+     * prune on that order instead: {@code CAST(int_col AS VARCHAR) >= '100'}, or the nested
+     * {@code CAST(CAST(int_col AS BIGINT) AS VARCHAR) >= '100'}, becomes {@code int_col >= 100}, which skips
+     * a file holding only {@code 15} although {@code '15' >= '100'}. A cast of a constant, or a chain of
+     * string casts over a string column, compares in string order on both sides and is not matched.
+     */
+    static boolean containsColumnCastToString(Expr expr) {
+        List<Expr> casts = new ArrayList<>();
+        expr.collect(node -> node instanceof CastExpr && node.getType().isStringType()
+                && castsColumnThroughNonString(node.getChild(0)), casts);
+        return !casts.isEmpty();
+    }
+
+    /** Whether {@code expr} is a column, under zero or more CASTs, with a non-string type on the way. */
+    private static boolean castsColumnThroughNonString(Expr expr) {
+        boolean nonString = !expr.getType().isStringType();
+        while (expr instanceof CastExpr) {
+            expr = expr.getChild(0);
+            nonString |= !expr.getType().isStringType();
+        }
+        return expr instanceof SlotRef && nonString;
     }
 
     static boolean containsCastExpr(Expr expr) {

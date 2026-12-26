@@ -18,6 +18,7 @@
 package org.apache.doris.connector.hms;
 
 import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
 
@@ -55,6 +56,7 @@ import org.apache.hadoop.hive.metastore.api.SQLDefaultConstraint;
 import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
 import org.apache.hadoop.hive.metastore.api.StringColumnStatsData;
 import org.apache.hadoop.hive.metastore.api.Table;
+import org.apache.hadoop.hive.metastore.api.UnknownTableException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import shade.doris.hive.org.apache.thrift.TApplicationException;
@@ -183,8 +185,12 @@ public class ThriftHmsClient implements HmsClient {
     @Override
     public HmsTableInfo getTable(String dbName, String tableName) {
         return execute(client -> {
-            Table table = client.getTable(dbName, tableName);
-            return convertTable(table);
+            try {
+                return convertTable(client.getTable(dbName, tableName));
+            } catch (NoSuchObjectException | UnknownTableException failure) {
+                // execute preserves the HmsClientException boundary while retaining this typed cause.
+                throw new ConnectorTableNotFoundException(dbName, tableName, failure);
+            }
         });
     }
 
@@ -214,16 +220,23 @@ public class ThriftHmsClient implements HmsClient {
     @Override
     public List<String> listPartitionNames(String dbName, String tableName,
             int maxParts) {
-        return execute(
-                client -> client.listPartitionNames(dbName, tableName,
-                        toThriftMaxParts(maxParts)));
+        return execute(client -> listPartitionNames(client, dbName, tableName, maxParts));
     }
 
     @Override
     public List<String> listPartitionNames(String dbName, String tableName, int maxParts,
             ConnectorScanContext scanContext) {
-        return executeScanCall(scanContext, client -> client.listPartitionNames(
-                dbName, tableName, toThriftMaxParts(maxParts)));
+        return executeScanCall(scanContext, client -> listPartitionNames(client, dbName, tableName, maxParts));
+    }
+
+    private static List<String> listPartitionNames(IMetaStoreClient client, String dbName, String tableName,
+            int maxParts) throws Exception {
+        try {
+            return client.listPartitionNames(dbName, tableName, toThriftMaxParts(maxParts));
+        } catch (NoSuchObjectException | UnknownTableException failure) {
+            // This table-scoped listing RPC has no individual partition argument; absence identifies the table.
+            throw new ConnectorTableNotFoundException(dbName, tableName, failure);
+        }
     }
 
     /**
@@ -842,11 +855,15 @@ public class ThriftHmsClient implements HmsClient {
     // ========== Type conversion ==========
 
     private HmsTableInfo convertTable(Table table) {
+        return toTableInfo(table, typeMappingOptions);
+    }
+
+    public static HmsTableInfo toTableInfo(Table table, HmsTypeMapping.Options typeMappingOptions) {
         StorageDescriptor sd = table.getSd();
         List<ConnectorColumn> columns = convertFieldSchemas(
-                sd != null ? sd.getCols() : Collections.emptyList());
+                sd != null ? sd.getCols() : Collections.emptyList(), false, typeMappingOptions);
         List<FieldSchema> rawPartKeys = table.getPartitionKeys();
-        List<ConnectorColumn> partKeys = convertFieldSchemas(rawPartKeys, true);
+        List<ConnectorColumn> partKeys = convertFieldSchemas(rawPartKeys, true, typeMappingOptions);
         Map<String, String> partitionKeyHiveTypes = rawPartKeys == null
                 ? Collections.emptyMap()
                 : rawPartKeys.stream().collect(Collectors.toMap(FieldSchema::getName, FieldSchema::getType));
@@ -882,12 +899,8 @@ public class ThriftHmsClient implements HmsClient {
         return builder.build();
     }
 
-    private List<ConnectorColumn> convertFieldSchemas(
-            List<FieldSchema> schemas) {
-        return convertFieldSchemas(schemas, false);
-    }
-
-    private List<ConnectorColumn> convertFieldSchemas(List<FieldSchema> schemas, boolean partitionKeys) {
+    private static List<ConnectorColumn> convertFieldSchemas(
+            List<FieldSchema> schemas, boolean partitionKeys, HmsTypeMapping.Options typeMappingOptions) {
         if (schemas == null || schemas.isEmpty()) {
             return Collections.emptyList();
         }
@@ -916,7 +929,9 @@ public class ThriftHmsClient implements HmsClient {
                 sd != null ? sd.getOutputFormat() : null,
                 sd != null && sd.getSerdeInfo() != null
                         ? sd.getSerdeInfo().getSerializationLib() : null,
-                partition.getParameters());
+                partition.getParameters(),
+                // A partition reader schema overrides the table schema even when the files are old.
+                sd != null && sd.getSerdeInfo() != null ? sd.getSerdeInfo().getParameters() : null);
     }
 
     // ========== Pool management ==========
@@ -1182,12 +1197,20 @@ public class ThriftHmsClient implements HmsClient {
         IMetaStoreClient create(HiveConf hiveConf) throws MetaException;
     }
 
-    /** Default provider using RetryingMetaStoreClient over the standard HMS thrift client. */
+    /** Default provider using the client selected by the gateway metastore type. */
     private static class DefaultMetaStoreClientProvider
             implements MetaStoreClientProvider {
         @Override
         public IMetaStoreClient create(HiveConf hiveConf)
                 throws MetaException {
+            if (HmsClientConfig.METASTORE_TYPE_DLF.equalsIgnoreCase(
+                    hiveConf.get(HmsClientConfig.METASTORE_TYPE_KEY))) {
+                // The DLF Hive-3 adapter retains this class name and requires its exact HiveConf ctor.
+                return RetryingMetaStoreClient.getProxy(hiveConf,
+                        new Class<?>[] {HiveConf.class, HiveMetaHookLoader.class, Boolean.class},
+                        new Object[] {hiveConf, DUMMY_HOOK_LOADER, true},
+                        "com.aliyun.datalake.metastore.hive2.ProxyMetaStoreClient");
+            }
             return RetryingMetaStoreClient.getProxy(
                     hiveConf, DUMMY_HOOK_LOADER,
                     HiveMetaStoreClient.class.getName());

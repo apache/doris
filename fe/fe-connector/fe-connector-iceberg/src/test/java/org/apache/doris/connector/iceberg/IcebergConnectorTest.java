@@ -155,6 +155,34 @@ public class IcebergConnectorTest {
     }
 
     @Test
+    public void declaresNestedSpatialTypesCapability() {
+        // Without this opt-in, generic column validation rejects ARRAY<GEOMETRY> before connector DDL runs.
+        IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
+        Assertions.assertTrue(connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_NESTED_SPATIAL_TYPES));
+    }
+
+    @Test
+    public void declaresViewDialectWritesOnlyForHmsCatalogsInDialectMode() {
+        // WHY: fe-core admits ALTER VIEW ... ADD/MODIFY DIALECT only under SUPPORTS_VIEW_DIALECT_WRITE. An Iceberg
+        // REST commit asserts only the view's UUID, which every version of the view shares, so a REST catalog must not
+        // declare it even in dialect mode. MUTATION: declare it with SUPPORTS_VIEW_METADATA -> the REST case is red;
+        // declare it for every HMS catalog -> the case without dialect mode is red.
+        Set<ConnectorCapability> hmsDialect = new IcebergConnector(Map.of("iceberg.catalog.type", "hms",
+                "iceberg.view.dialect-mode", "true"), new RecordingConnectorContext()).getCapabilities();
+        Assertions.assertTrue(hmsDialect.contains(ConnectorCapability.SUPPORTS_VIEW_DIALECT_WRITE));
+        Assertions.assertTrue(hmsDialect.contains(ConnectorCapability.SUPPORTS_VIEW_METADATA));
+
+        Set<ConnectorCapability> hms = new IcebergConnector(Map.of("iceberg.catalog.type", "hms"),
+                new RecordingConnectorContext()).getCapabilities();
+        Assertions.assertFalse(hms.contains(ConnectorCapability.SUPPORTS_VIEW_DIALECT_WRITE));
+
+        Set<ConnectorCapability> restDialect = new IcebergConnector(Map.of("iceberg.catalog.type", "rest",
+                "iceberg.view.dialect-mode", "true"), new RecordingConnectorContext()).getCapabilities();
+        Assertions.assertTrue(restDialect.contains(ConnectorCapability.SUPPORTS_VIEW_METADATA));
+        Assertions.assertFalse(restDialect.contains(ConnectorCapability.SUPPORTS_VIEW_DIALECT_WRITE));
+    }
+
+    @Test
     public void ownsHandleOnlyForIcebergTableHandle() {
         // WHY (hms 3-way sibling routing): a flipped hms gateway embeds this connector as a sibling and asks it
         // "is this foreign handle yours?" to route a scan/metadata call, because the concrete handle type is
@@ -180,6 +208,14 @@ public class IcebergConnectorTest {
         Assertions.assertTrue(
                 connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_METADATA_PRELOAD),
                 "iceberg must declare SUPPORTS_METADATA_PRELOAD so post-flip async metadata pre-load survives");
+    }
+
+    @Test
+    public void declaresNestedVarbinaryTypesCapability() {
+        IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
+        Assertions.assertTrue(
+                connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES),
+                "iceberg must declare SUPPORTS_NESTED_VARBINARY_TYPES so CREATE TABLE accepts nested VARBINARY");
     }
 
     @Test

@@ -45,6 +45,9 @@ suitePath = "${DORIS_HOME}/regression-test/suites"
 dataPath = "${DORIS_HOME}/regression-test/data"
 pluginPath = "${DORIS_HOME}/regression-test/plugins"
 realDataPath = "${DORIS_HOME}/regression-test/realdata"
+
+// The default private RPC regression provisions its own TLS/plaintext clusters from these local packages.
+privateRpcTlsPackageHome = "${DORIS_HOME}"
 trinoPluginsPath = "/tmp/trino_connector"
 
 // will test <group>/<suite>.groovy
@@ -124,6 +127,7 @@ kafka_port=19193
 iceberg_rest_uri_port=18181
 iceberg_scan_planning_rest_uri_port=18182
 iceberg_minio_port=19001
+lance_rest_port=19102
 iceberg_rest_uri_port_s3=19181
 iceberg_rest_uri_port_oss=19182
 iceberg_rest_uri_port_cos=19183
@@ -144,7 +148,6 @@ es_8_port=39200
 cacheDataPath = "/data/regression/"
 
 s3Source = "aliyun"
-s3Endpoint = "oss-cn-hongkong-internal.aliyuncs.com"
 
 //arrow flight sql test config
 extArrowFlightSqlHost = "127.0.0.1"
@@ -158,3 +161,20 @@ externalEnvIp="127.0.0.1"
 
 // trino-connector catalog test config
 enableTrinoConnectorTest = false
+
+// Backup adapter failures, compaction assertions and suite timeouts must remain
+// visible. Do not exclude those suites to turn this lane green.
+if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
+    // Preserve the Hong Kong regression fixtures and their public HTTPS endpoint.
+    s3Provider = "S3"
+}
+
+pythonUdfRuntimeVersion = "3.8.10"
+
+// Import fixture settings through the conf file so storage suites never read the runner environment.
+["s3BucketName", "s3Endpoint", "s3Region", "ossBucket", "ossEndpoint", "ossRegion"].each { key ->
+    String value = System.getenv(key)
+    if (value?.trim()) {
+        this.setProperty(key, value)
+    }
+}

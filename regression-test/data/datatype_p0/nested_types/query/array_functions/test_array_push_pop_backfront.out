@@ -179,3 +179,67 @@ array_popback-popfront
 -- !nereid_sql --
 ["b", "c"]
 
+-- !sql_const_null_pushfront --
+0	\N
+1	\N
+10	\N
+11	\N
+12	\N
+13	\N
+14	\N
+15	\N
+2	\N
+3	\N
+4	\N
+5	\N
+6	\N
+7	\N
+8	\N
+9	\N
+
+-- !sql_order --
+1	[10, 20, 30, 40, 100]	[-100, 10, 20, 30, 40]
+2	[7, 100]	[-100, 7]
+3	[100]	[-100]
+4	[1, null, 3, 100]	[-100, 1, null, 3]
+5	\N	\N
+
+-- !sql_mixed_const --
+const_array	1	[11, 22, 33, 1]
+const_array	2	[11, 22, 33, 2]
+const_array	3	[11, 22, 33, 3]
+const_array	4	[11, 22, 33, 4]
+const_array	5	[11, 22, 33, 5]
+const_right	1	[888, 10, 20, 30, 40]
+const_right	2	[888, 7]
+const_right	3	[888]
+const_right	4	[888, 1, null, 3]
+const_right	5	\N
+
+-- !sql_nested_array_element --
+1	[[1, 2], [3], [99, 100]]	[[-1], [1, 2], [3]]
+2	[[], [4, 5], [99, 100]]	[[-1], [], [4, 5]]
+3	[[99, 100]]	[[-1]]
+4	[[null, 8], [99, 100]]	[[-1], [null, 8]]
+5	\N	\N
+
+-- !sql_bool_array --
+1	[1, 0, 1, 1]	[0, 1, 0, 1]
+2	[0, 1]	[0, 0]
+3	[1]	[0]
+4	[null, 1, 1]	[0, null, 1]
+5	\N	\N
+
+-- !sql_null_elements --
+1	[10, 20, 30, 40, null]	[null, 1, 0, 1]	[1.125, 2.250, null]	[null, "aa", "bb"]
+2	[7, null]	[null, 0]	[null, 3.500, null]	[null, "cc", null]
+3	[null]	[null]	[null]	[null]
+4	[1, null, 3, null]	[null, null, 1]	[4.000, null, null]	[null, null]
+5	\N	\N	\N	\N
+
+-- !sql_empty_single --
+[null]	[5, null]	[""]
+
+-- !sql_alias --
+[10, 20, 30, 40]	[10, 20, 30, null]	[[1, 2], [3], [9]]
+

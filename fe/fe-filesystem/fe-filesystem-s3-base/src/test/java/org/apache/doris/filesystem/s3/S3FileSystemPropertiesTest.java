@@ -33,7 +33,7 @@ import java.util.Map;
 class S3FileSystemPropertiesTest {
 
     @Test
-    void toString_masksSecretsButShowsAccessKey() {
+    void toString_masksAllCredentialsWithoutChangingConnectionValues() {
         Map<String, String> raw = new HashMap<>();
         raw.put("s3.endpoint", "https://minio.local");
         raw.put("region", "us-west-2");
@@ -41,13 +41,16 @@ class S3FileSystemPropertiesTest {
         raw.put("s3.secret_key", "s3-sk-plain");
         raw.put("s3.session_token", "s3-token-plain");
 
-        String rendered = S3FileSystemProperties.of(raw).toString();
+        S3FileSystemProperties properties = S3FileSystemProperties.of(raw);
+        String rendered = properties.toString();
 
         Assertions.assertFalse(rendered.contains("s3-sk-plain"), rendered);
         Assertions.assertFalse(rendered.contains("s3-token-plain"), rendered);
         Assertions.assertTrue(rendered.contains("secretKey=***"), rendered);
         Assertions.assertTrue(rendered.contains("sessionToken=***"), rendered);
-        Assertions.assertTrue(rendered.contains("accessKey=s3-ak-plain"), rendered);
+        Assertions.assertFalse(rendered.contains("s3-ak-plain"), rendered);
+        Assertions.assertTrue(rendered.contains("accessKey=***"), rendered);
+        Assertions.assertEquals("s3-ak-plain", properties.getAccessKey());
         Assertions.assertTrue(rendered.contains("https://minio.local"), rendered);
     }
 
@@ -70,6 +73,91 @@ class S3FileSystemPropertiesTest {
         Assertions.assertEquals("GSK", props.getSecretKey());
         Assertions.assertEquals("GST", props.getSessionToken(),
                 "the glue session token must reach the store, not just the access/secret key");
+    }
+
+    @Test
+    void explicitS3KeysDoNotInheritGlueToken() {
+        Map<String, String> raw = glueCredentials();
+        raw.put("s3.access_key", "storage-ak");
+        raw.put("s3.secret_key", "storage-sk");
+        S3FileSystemProperties properties = S3FileSystemProperties.of(raw);
+        Assertions.assertEquals("storage-ak", properties.getAccessKey());
+        Assertions.assertEquals("storage-sk", properties.getSecretKey());
+        Assertions.assertEquals("", properties.getSessionToken());
+        Assertions.assertFalse(properties.toMap().containsKey("AWS_TOKEN"));
+        Assertions.assertFalse(properties.toHadoopConfigurationMap().containsKey("fs.s3a.session.token"));
+        Assertions.assertFalse(properties.matchedProperties().containsKey("aws.glue.session-token"));
+        Assertions.assertEquals("glue-token", properties.rawProperties().get("aws.glue.session-token"));
+        Assertions.assertEquals(raw, properties.rawProperties());
+    }
+
+    @Test
+    void explicitS3AliasesSelectTheirOwnCompleteCredentials() {
+        for (List<String> names : List.of(
+                List.of("s3.access_key", "s3.secret_key", "s3.session_token"),
+                List.of("s3.access-key-id", "s3.secret-access-key", "s3.session-token"),
+                List.of("AWS_ACCESS_KEY", "AWS_SECRET_KEY", "AWS_TOKEN"),
+                List.of("access_key", "secret_key", "session_token"),
+                List.of("ACCESS_KEY", "SECRET_KEY", "s3.session-token"))) {
+            Map<String, String> raw = glueCredentials();
+            raw.put(names.get(0), "storage-ak");
+            raw.put(names.get(1), "storage-sk");
+            raw.put(names.get(2), "storage-token");
+            S3FileSystemProperties properties = S3FileSystemProperties.of(raw);
+            Assertions.assertEquals("storage-ak", properties.getAccessKey(), names.toString());
+            Assertions.assertEquals("storage-sk", properties.getSecretKey(), names.toString());
+            Assertions.assertEquals("storage-token", properties.getSessionToken(), names.toString());
+            Assertions.assertEquals("storage-token", properties.toMap().get("AWS_TOKEN"));
+        }
+    }
+
+    @Test
+    void partialStorageCredentialsCannotBeCompletedByGlue() {
+        for (String name : List.of("s3.access_key", "s3.secret_key", "s3.session_token",
+                "s3.access-key-id", "s3.secret-access-key", "s3.session-token")) {
+            Map<String, String> raw = glueCredentials();
+            raw.put(name, "storage-value");
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> S3FileSystemProperties.of(raw), name);
+        }
+    }
+
+    @Test
+    void glueProviderAliasesPreserveTheCompleteFallback() {
+        Map<String, String> raw = new HashMap<>(Map.of(
+                "s3.endpoint", "https://s3.us-west-2.amazonaws.com", "s3.region", "us-west-2",
+                "client.credentials-provider.glue.access_key", "glue-ak",
+                "client.credentials-provider.glue.secret_key", "glue-sk",
+                "client.credentials-provider.glue.session_token", "glue-token"));
+        S3FileSystemProperties properties = S3FileSystemProperties.of(raw);
+        Assertions.assertEquals("glue-ak", properties.getAccessKey());
+        Assertions.assertEquals("glue-sk", properties.getSecretKey());
+        Assertions.assertEquals("glue-token", properties.getSessionToken());
+        Assertions.assertEquals("glue-token", properties.toMap().get("AWS_TOKEN"));
+    }
+
+    @Test
+    void restCredentialsRemainACompleteFallback() {
+        Map<String, String> raw = new HashMap<>(Map.of(
+                "s3.endpoint", "https://s3.us-west-2.amazonaws.com", "s3.region", "us-west-2",
+                "iceberg.rest.access-key-id", "rest-ak", "iceberg.rest.secret-access-key", "rest-sk",
+                "iceberg.rest.session-token", "rest-token"));
+        S3FileSystemProperties fallback = S3FileSystemProperties.of(raw);
+        Assertions.assertEquals("rest-ak", fallback.getAccessKey());
+        Assertions.assertEquals("rest-token", fallback.getSessionToken());
+        raw.put("s3.access_key", "storage-ak");
+        raw.put("s3.secret_key", "storage-sk");
+        S3FileSystemProperties explicit = S3FileSystemProperties.of(raw);
+        Assertions.assertEquals("storage-ak", explicit.getAccessKey());
+        Assertions.assertEquals("storage-sk", explicit.getSecretKey());
+        Assertions.assertEquals("", explicit.getSessionToken());
+    }
+
+    private static Map<String, String> glueCredentials() {
+        return new HashMap<>(Map.of(
+                "s3.endpoint", "https://s3.us-west-2.amazonaws.com", "s3.region", "us-west-2",
+                "glue.access_key", "glue-ak", "glue.secret_key", "glue-sk",
+                "aws.glue.session-token", "glue-token"));
     }
 
     @Test
@@ -429,4 +517,19 @@ class S3FileSystemPropertiesTest {
         Assertions.assertEquals("s3.us-west-2.amazonaws.com", properties.getEndpoint());
         Assertions.assertEquals("us-west-2", properties.getRegion());
     }
+
+    @Test
+    void dottedPathStyleAliasReachesBackendAndHadoopProperties() {
+        for (String value : new String[] {"true", "false"}) {
+            S3FileSystemProperties properties = S3FileSystemProperties.of(Map.of(
+                    "s3.endpoint", "http://127.0.0.1:9000", "s3.region", "us-east-1",
+                    "s3.access_key", "ak", "s3.secret_key", "sk", "s3.path.style.access", value));
+            Assertions.assertEquals(value, properties.getUsePathStyle());
+            Assertions.assertEquals(value, properties.toBackendProperties().orElseThrow().toMap()
+                    .get("use_path_style"));
+            Assertions.assertEquals(value, properties.toHadoopProperties().orElseThrow()
+                    .toHadoopConfigurationMap().get("fs.s3a.path.style.access"));
+        }
+    }
+
 }

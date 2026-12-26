@@ -113,6 +113,9 @@ public final class PaimonScanParams {
             .build();
 
     private static final Set<String> TIME_TRAVEL_SELECTOR_KEYS = ImmutableSet.of(
+            CoreOptions.INCREMENTAL_BETWEEN.key(),
+            CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(),
+            CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE.key(),
             CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
             CoreOptions.SCAN_WATERMARK.key(),
             CoreOptions.SCAN_VERSION.key(),
@@ -120,6 +123,7 @@ public final class PaimonScanParams {
             CoreOptions.SCAN_TAG_NAME.key());
 
     private static final Set<String> SELECTOR_DEPENDENT_SCAN_MODES = ImmutableSet.of(
+            "incremental",
             "from-snapshot",
             "from-snapshot-full",
             "from-timestamp",
@@ -331,6 +335,17 @@ public final class PaimonScanParams {
         TableSchema bound = table.schemaManager().schema(schemaId);
         Map<String, String> persisted = persistedSchema.options();
         Map<String, String> merged = new HashMap<>(bound.options());
+        // Paimon 0.7 accepts one implicit bucket. Switching it to unaware mode invalidates fixed-bucket
+        // options such as full-compaction.delta-commits, even when the historical schema is readable.
+        boolean legacySingleBucket = bound.version() == TableSchema.PAIMON_07_VERSION && bound.numBuckets() == 1;
+        if (!legacySingleBucket && bound.primaryKeys().isEmpty()
+                && bound.numBuckets() > 0 && bound.bucketKeys().isEmpty()) {
+            // Legacy append schemas used an implicit full-row hash. Guessing a key could prune valid files.
+            merged.put(CoreOptions.BUCKET.key(), "-1");
+            merged.remove(CoreOptions.BUCKET_KEY.key());
+            // This writer interval requires fixed buckets. Only the temporary read schema is unaware.
+            merged.remove(CoreOptions.FULL_COMPACTION_DELTA_COMMITS.key());
+        }
         // Field-referencing options evolve with the schema (e.g. bucket-key and sequence.field
         // on rename). Only replay the catalog/runtime delta, never another generation's options.
         table.options().forEach((key, value) -> {
@@ -543,6 +558,16 @@ public final class PaimonScanParams {
         // bound schema generation. Explicit user selectors must not carry this provenance marker.
         pinned.put(PRESERVE_BOUND_SCHEMA, Boolean.TRUE.toString());
         return pinned;
+    }
+
+    static Optional<Long> boundSchemaId(Map<String, String> options) {
+        return Optional.ofNullable(options.get(BOUND_SCHEMA_ID)).map(Long::parseLong);
+    }
+
+    static Map<String, String> pinSearchSchema(Map<String, String> options, long schemaId) {
+        Map<String, String> pinned = new HashMap<>(options);
+        pinned.put(PRESERVE_BOUND_SCHEMA, Boolean.TRUE.toString());
+        return withBoundSchema(pinned, schemaId);
     }
 
     public static Map<String, String> withBoundSchema(Map<String, String> options, long schemaId) {

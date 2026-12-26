@@ -32,6 +32,8 @@
 #include "common/object_pool.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/column/column_array.h"
+#include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_struct.h"
@@ -42,10 +44,12 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "cpp/obj-storage/client/obj_storage_client_factory.h"
 #include "exec/scan/scanner.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "format_v2/column_mapper.h"
+#include "format_v2/schema_projection.h"
 #include "io/fs/stream_load_pipe.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
@@ -54,9 +58,9 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
-#include "util/s3_util.h"
 #include "util/threadpool.h"
 
 namespace doris::format::csv {
@@ -309,7 +313,7 @@ int64_t counter_value(RuntimeProfile* profile, const std::string& name) {
 class NullableIntGreaterThanExpr final : public VExpr {
 public:
     NullableIntGreaterThanExpr(size_t block_position, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _block_position(block_position),
               _value(value) {}
 
@@ -351,7 +355,7 @@ private:
 class StructIntChildGreaterThanExpr final : public VExpr {
 public:
     StructIntChildGreaterThanExpr(size_t block_position, size_t child_index, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _block_position(block_position),
               _child_index(child_index),
               _value(value) {}
@@ -545,9 +549,12 @@ TEST_F(PlainCsvSplitTest, FirstSplitStillHonorsHeadersAndSkipLines) {
 }
 
 class CsvV2ReaderTest : public testing::Test {
+protected:
+    doris::test::ScopedTempDirectory scoped_temp_dir_ {"csv_reader_test"};
+
 public:
     void SetUp() override {
-        _test_dir = std::filesystem::temp_directory_path() / "doris_format_v2_csv_reader_test";
+        _test_dir = scoped_temp_dir_.path() / "doris_format_v2_csv_reader_test";
         std::filesystem::remove_all(_test_dir);
         std::filesystem::create_directories(_test_dir);
         _file_path = (_test_dir / "reader.csv").string();
@@ -575,12 +582,10 @@ protected:
 TEST_F(CsvV2ReaderTest, S3PrefetchPreservesSplitRowsAndReadStatistics) {
     auto* env = ExecEnv::GetInstance();
     auto saved_pool = std::move(env->_buffered_reader_prefetch_thread_pool);
-    const auto saved_in_memory_size = config::in_memory_file_size;
     Defer restore([&] {
         env->_buffered_reader_prefetch_thread_pool.reset();
         env->_buffered_reader_prefetch_thread_pool = std::move(saved_pool);
-        config::in_memory_file_size = saved_in_memory_size;
-        S3ClientFactory::instance().clear_client_creator_for_test();
+        ObjStorageClientFactory::instance().clear_client_creator_for_test();
     });
     ASSERT_TRUE(ThreadPoolBuilder("CsvPrefetchTest")
                         .set_min_threads(1)
@@ -588,10 +593,10 @@ TEST_F(CsvV2ReaderTest, S3PrefetchPreservesSplitRowsAndReadStatistics) {
                         .build(&env->_buffered_reader_prefetch_thread_pool)
                         .ok());
     // Keep the small fixture on the same prefetch path as a large S3 CSV file.
-    config::in_memory_file_size = 0;
+    test::set_config(config::in_memory_file_size, 0);
     auto client = std::make_shared<CsvPrefetchS3Client>();
-    S3ClientFactory::instance().set_client_creator_for_test(
-            [client](const S3ClientConf&) { return client; });
+    ObjStorageClientFactory::instance().set_client_creator_for_test(
+            [client](const ObjStorageClientConfig&) { return client; });
     _params.__set_file_type(TFileType::FILE_S3);
     _state._query_options.__set_enable_file_cache(false);
 
@@ -661,7 +666,7 @@ TEST_F(CsvV2ReaderTest, SchemaUsesSlotTypesAndColumnIdxs) {
 
 // Scenario: FE slot types for CSV are table target types. CHAR/VARCHAR length is not stored in the
 // CSV file, so the file schema must expose bounded strings as unbounded STRING. Otherwise
-// TableReader believes the file value already satisfies the table length and skips truncation.
+// NativeTableReader believes the file value already satisfies the table length and skips truncation.
 TEST_F(CsvV2ReaderTest, SchemaTreatsCharVarcharSlotsAsUnboundedFileStrings) {
     auto slots = build_char_varchar_slots(&_pool);
     auto reader = create_reader(_file_path, &_params, slots, &_state, &_profile);
@@ -789,9 +794,7 @@ TEST_F(CsvV2ReaderTest, HonorsChangingBatchSizeAndZeroPrediction) {
 }
 
 TEST_F(CsvV2ReaderTest, BatchPredictionStillHonorsByteBudget) {
-    const bool saved = config::enable_adaptive_batch_size;
-    Defer restore {[&] { config::enable_adaptive_batch_size = saved; }};
-    config::enable_adaptive_batch_size = true;
+    test::set_config(config::enable_adaptive_batch_size, true);
     _state._query_options.__set_preferred_block_size_bytes(1);
     auto reader = create_reader(_file_path, &_params, _slots, &_state, &_profile);
     reader->set_batch_size(100);
@@ -967,7 +970,7 @@ TEST_F(CsvV2ReaderTest, LoadRejectsWrongFieldCountsWithoutShiftingFollowingRows)
     EXPECT_EQ(counter_value(&_profile, "CellsDeserialized"), 6);
 }
 
-// Scenario: CSV v2 honors FileScanRequest local positions, so TableReader can request a subset of
+// Scenario: CSV v2 honors FileScanRequest local positions, so NativeTableReader can request a subset of
 // CSV fields in an order different from the physical CSV field order.
 TEST_F(CsvV2ReaderTest, ReadsRequestedColumnsInFileLocalBlockOrder) {
     auto reader = create_reader(_file_path, &_params, _slots, &_state, &_profile);
@@ -1163,6 +1166,102 @@ TEST_F(CsvV2ReaderTest, FullStructColumnSupportsChildConjunctFiltering) {
     EXPECT_EQ(nullable_struct_int_child_at(*block.get_by_position(0).column, 1, 0), 20);
 }
 
+TEST_F(CsvV2ReaderTest, ProjectsSecondStructChildBeforeFiltering) {
+    const auto complex_path = (_test_dir / "projected.csv").string();
+    std::ofstream output(complex_path, std::ios::binary);
+    output << "id|s|score\n";
+    output << "1|{\"a\": 11, \"b\": 5}|10\n";
+    output << "2|{\"a\": 22, \"b\": 20}|20\n";
+    output.close();
+
+    _params.file_attributes.text_params.__set_column_separator("|");
+    _params.__set_column_idxs({0, 1, 2});
+    auto slots = build_struct_slots(&_pool);
+    auto reader = create_reader(complex_path, &_params, slots, &_state, &_profile);
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+
+    auto request = std::make_shared<FileScanRequest>();
+    auto root = LocalColumnIndex::partial_local(1);
+    root.children.push_back(LocalColumnIndex::local(1));
+    request->non_predicate_columns = {root};
+    request->local_positions.emplace(LocalColumnId(1), LocalIndex(0));
+    request->conjuncts = {prepared_conjunct(
+            &_state, std::make_shared<StructIntChildGreaterThanExpr>(
+                             /*block_position=*/0, /*child_index=*/0, /*value=*/10))};
+    ASSERT_TRUE(reader->open(request).ok());
+
+    ColumnDefinition projected;
+    ASSERT_TRUE(project_column_definition(schema[1], root, &projected).ok());
+    Block block;
+    block.insert({projected.type, projected.name});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 1);
+    EXPECT_TRUE(block.get_by_position(0).type->equals(*projected.type));
+    EXPECT_EQ(nullable_struct_int_child_at(*block.get_by_position(0).column, 0, 0), 20);
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    EXPECT_EQ(rows, 0);
+    EXPECT_TRUE(eof);
+    EXPECT_TRUE(block.get_by_position(0).type->equals(*projected.type));
+}
+
+void check_projected_collections(const Block& block) {
+    const auto& xs = assert_cast<const ColumnArray&>(
+            block.get_by_position(1).get_nullable_column().get_nested_column());
+    EXPECT_EQ(xs.get_offsets()[0], 2);
+    EXPECT_EQ(xs.get_offsets()[1], 2);
+    ASSERT_EQ(xs.get_data().size(), 2);
+    EXPECT_FALSE(xs.get_data().is_null_at(0));
+    EXPECT_TRUE(xs.get_data().is_null_at(1));
+    const auto& kv = assert_cast<const ColumnMap&>(
+            block.get_by_position(0).get_nullable_column().get_nested_column());
+    EXPECT_EQ(kv.get_offsets()[0], 1);
+    EXPECT_EQ(kv.get_offsets()[1], 1);
+    EXPECT_EQ(nullable_string_at(*kv.get_keys_ptr(), 0), "k");
+    EXPECT_EQ(nullable_struct_int_child_at(*kv.get_values_ptr(), 0, 0), 2);
+}
+
+TEST_F(CsvV2ReaderTest, PreservesCollectionOffsetsAndNullStructValues) {
+    const auto path = (_test_dir / "collections.csv").string();
+    std::ofstream output(path, std::ios::binary);
+    output << "id|xs|kv\n";
+    output << R"(1|[{"a":1,"b":"x"},null]|{"k":{"a":2,"b":"y"}})"
+           << "\n";
+    output << "2|[]|{}\n";
+    output.close();
+
+    _params.file_attributes.text_params.__set_column_separator("|");
+    _params.__set_column_idxs({0, 1, 2});
+    auto slots = build_nested_complex_slots(&_pool);
+    auto reader = create_reader(path, &_params, slots, &_state, &_profile);
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 3);
+
+    auto array = LocalColumnIndex::partial_local(1);
+    array.children.push_back(LocalColumnIndex::nullability_only(0));
+    auto map = LocalColumnIndex::partial_local(2);
+    map.children.push_back(LocalColumnIndex::partial_local(1));
+    map.children[0].children.push_back(LocalColumnIndex::local(0));
+    auto request = std::make_shared<FileScanRequest>();
+    Block block;
+    for (const auto& root : {map, array}) {
+        ColumnDefinition projected;
+        ASSERT_TRUE(project_column_definition(schema[root.local_id()], root, &projected).ok());
+        block.insert({projected.type, projected.name});
+        ASSERT_TRUE(FileScanRequestBuilder(request.get()).add_non_predicate_column(root).ok());
+    }
+    ASSERT_TRUE(reader->open(request).ok());
+    size_t rows = 0;
+    bool eof = false;
+    const auto status = reader->get_block(&block, &rows, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows, 2);
+    ASSERT_NO_FATAL_FAILURE(check_projected_collections(block));
+}
+
 // Scenario: a table-level scan can need only partition/default columns, leaving the CSV
 // FileScanRequest with no file-local columns. The reader must still report the number of rows read.
 TEST_F(CsvV2ReaderTest, EmptyFileLocalProjectionStillReportsRows) {
@@ -1201,7 +1300,7 @@ TEST_F(CsvV2ReaderTest, UnknownFirstSplitSizeReadsUntilEof) {
     EXPECT_EQ(nullable_string_at(*block.get_by_position(1).column, 1), "bob");
 }
 
-// Scenario: stream load/http_stream CSV input is not backed by a filesystem. If TableReader fails
+// Scenario: stream load/http_stream CSV input is not backed by a filesystem. If NativeTableReader fails
 // to preserve the stream load id, the v2 reader should report that directly instead of calling the
 // generic FileFactory path and returning "unsupported file reader type: 2".
 TEST_F(CsvV2ReaderTest, StreamInputRequiresLoadIdBeforeOpeningPipe) {
@@ -1443,14 +1542,11 @@ TEST_F(CsvV2ReaderTest, MultiCharacterSeparatorAcrossOutputBufferRefill) {
     _params.file_attributes.text_params.__set_enclose('"');
     _params.file_attributes.text_params.__set_escape('\\');
 
-    const bool enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params("NewPlainTextLineReader.shrink_output_buf",
                                              {{"output_buf_size", "32"}});
-    Defer restore_debug_point([enable_debug_points]() {
-        DebugPoints::instance()->remove("NewPlainTextLineReader.shrink_output_buf");
-        config::enable_debug_points = enable_debug_points;
-    });
+    Defer restore_debug_point(
+            []() { DebugPoints::instance()->remove("NewPlainTextLineReader.shrink_output_buf"); });
 
     auto reader = create_reader(refill_path, &_params, slots, &_state, &_profile);
     std::vector<ColumnDefinition> schema;
@@ -1830,7 +1926,7 @@ TEST_F(CsvV2ReaderTest, NonFirstCompressedSplitReturnsError) {
     EXPECT_FALSE(reader->open(request).ok());
 }
 
-// Scenario: FileScanRequest is a TableReader-to-FileReader contract. Unknown CSV ordinals,
+// Scenario: FileScanRequest is a NativeTableReader-to-FileReader contract. Unknown CSV ordinals,
 // out-of-range block positions, and sparse block-position maps must fail during reader open.
 TEST_F(CsvV2ReaderTest, InvalidScanRequestReturnsError) {
     {

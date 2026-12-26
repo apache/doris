@@ -191,11 +191,24 @@ public final class AdbcQueryBuilder {
         return null;
     }
 
+    private static boolean isUuidOperand(ConnectorExpression expr) {
+        if (expr instanceof ConnectorColumnRef) {
+            return "UUID".equals(((ConnectorColumnRef) expr).getType().getTypeName());
+        }
+        return expr instanceof ConnectorLiteral && "UUID".equals(((ConnectorLiteral) expr).getType().getTypeName());
+    }
+
     private static String renderComparison(AdbcDialect dialect, ConnectorComparison comparison) {
         if (comparison.getOperator() == ConnectorComparison.Operator.EQ_FOR_NULL) {
             // Doris's null-safe equality has no portable spelling: standard SQL's IS NOT DISTINCT FROM is
             // not universally implemented, and every substitute (=, IS NULL OR =) differs from it on nulls.
             // Getting it wrong changes which rows match rather than failing, so it is not pushed at all.
+            return null;
+        }
+        // Arrow UUID describes the value layout, but a source such as SQL Server can order its bytes differently.
+        if (!dialect.supportsUuidOrdering() && comparison.getOperator() != ConnectorComparison.Operator.EQ
+                && comparison.getOperator() != ConnectorComparison.Operator.NE
+                && (isUuidOperand(comparison.getLeft()) || isUuidOperand(comparison.getRight()))) {
             return null;
         }
         String left = render(dialect, comparison.getLeft());
