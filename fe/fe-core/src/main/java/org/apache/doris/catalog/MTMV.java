@@ -627,7 +627,7 @@ public class MTMV extends OlapTable {
      * same one, so it is non-null by the time anything reads it.
      */
     private boolean maintainsIvmBaseline() {
-        return ivmInfo.isEnableIvm() && relation != null && relation.getBaseTables() != null;
+        return ivmInfo.isEnableIvm() && relation != null && relation.getBaseTablesOneLevelAndFromView() != null;
     }
 
     /**
@@ -638,7 +638,7 @@ public class MTMV extends OlapTable {
      */
     private boolean unexcludesABaseTable(Set<TableNameInfo> oldExcludedTriggerTables) {
         Set<TableNameInfo> newExcludedTriggerTables = parseExcludedTriggerTables();
-        for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
+        for (BaseTableInfo baseTableInfo : relation.getBaseTablesOneLevelAndFromView()) {
             TableNameInfo baseTableName = new TableNameInfo(baseTableInfo.getCtlName(),
                     baseTableInfo.getDbName(), baseTableInfo.getTableName());
             if (MTMVPartitionUtil.isTableExcluded(oldExcludedTriggerTables, baseTableName)
@@ -656,7 +656,7 @@ public class MTMV extends OlapTable {
     private boolean widensPartitionWindowLimit(Map<TableNameInfo, Integer> oldWindowLimits) {
         Map<TableNameInfo, Integer> newWindowLimits =
                 MTMVPropertyUtil.getIvmPartitionWindowLimit(this.mvProperties);
-        for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
+        for (BaseTableInfo baseTableInfo : relation.getBaseTablesOneLevelAndFromView()) {
             TableNameInfo baseTableName = new TableNameInfo(baseTableInfo.getCtlName(),
                     baseTableInfo.getDbName(), baseTableInfo.getTableName());
             int oldLimit = MTMVPropertyUtil.getPartitionWindowLimit(oldWindowLimits, baseTableName);

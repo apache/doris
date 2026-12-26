@@ -23,6 +23,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
@@ -113,10 +114,11 @@ public class AlterMTMVPropertyInfo extends AlterMTMVInfo {
             return;
         }
         MTMVRelation relation = mtmv.getRelation();
-        if (relation == null || relation.getBaseTables() == null) {
+        Set<BaseTableInfo> directBaseTables = relation == null ? null : relation.getBaseTablesOneLevelAndFromView();
+        if (directBaseTables == null) {
             return;
         }
-        Set<TableNameInfo> baseTableNames = relation.getBaseTables().stream()
+        Set<TableNameInfo> baseTableNames = directBaseTables.stream()
                 .map(baseTableInfo -> new TableNameInfo(baseTableInfo.getCtlName(),
                         baseTableInfo.getDbName(), baseTableInfo.getTableName()))
                 .collect(Collectors.toSet());
