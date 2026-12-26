@@ -11,9 +11,3 @@
 5	Lucy	4	95
 5	Lucy	4	95
 
--- !select --
-3	Jack	\N	90
-4	Mike	3	\N
-5	Lucy	4	95
-5	Lucy	4	95
-

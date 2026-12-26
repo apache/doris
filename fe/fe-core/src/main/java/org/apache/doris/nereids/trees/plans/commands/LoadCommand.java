@@ -37,8 +37,6 @@ import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.load.EtlJobType;
-import org.apache.doris.load.LoadJobRowResult;
-import org.apache.doris.load.loadv2.LoadManager;
 import org.apache.doris.load.loadv2.LoadTask;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.load.NereidsDataDescription;
@@ -59,7 +57,6 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 /**
  * load OLAP table data from external bulk file
@@ -90,13 +87,10 @@ public class LoadCommand extends Command implements NeedAuditEncryption, Forward
     public static final String KEY_IN_PARAM_HLL = "hll";
     public static final String KEY_IN_PARAM_COLUMN_SEPARATOR = "column_separator";
     public static final String KEY_IN_PARAM_LINE_DELIMITER = "line_delimiter";
-    public static final String KEY_IN_PARAM_PARTITIONS = "partitions";
     public static final String KEY_IN_PARAM_FORMAT_TYPE = "format";
 
     public static final String KEY_IN_PARAM_WHERE = "where";
-    public static final String KEY_IN_PARAM_MAX_FILTER_RATIO = "max_filter_ratio";
     public static final String KEY_IN_PARAM_TIMEOUT = "timeout";
-    public static final String KEY_IN_PARAM_TEMP_PARTITIONS = "temporary_partitions";
     public static final String KEY_IN_PARAM_NEGATIVE = "negative";
     public static final String KEY_IN_PARAM_STRICT_MODE = "strict_mode";
     public static final String KEY_IN_PARAM_TIMEZONE = "timezone";
@@ -116,7 +110,6 @@ public class LoadCommand extends Command implements NeedAuditEncryption, Forward
     public static final String PARTIAL_COLUMNS = "partial_columns";
     public static final String PARTIAL_UPDATE_NEW_KEY_POLICY = "partial_update_new_key_behavior";
     public static final String KEY_COMMENT = "comment";
-    public static final String KEY_CLOUD_CLUSTER = "cloud_cluster";
     public static final String KEY_ENCLOSE = "enclose";
     public static final String KEY_ESCAPE = "escape";
     public static final ImmutableMap<String, Function> PROPERTIES_MAP = new ImmutableMap.Builder<String, Function>()
@@ -217,7 +210,6 @@ public class LoadCommand extends Command implements NeedAuditEncryption, Forward
     private EtlJobType etlJobType = EtlJobType.UNKNOWN;
 
     private String comment;
-    private String mysqlLoadId;
     private UserIdentity userIdentity;
 
     /**
@@ -490,26 +482,11 @@ public class LoadCommand extends Command implements NeedAuditEncryption, Forward
      */
     public void handleLoadCommand(ConnectContext ctx, StmtExecutor executor) {
         try {
-            // EtlJobType jobType = loadStmt.getEtlJobType();
             if (etlJobType == EtlJobType.UNKNOWN) {
                 throw new DdlException("Unknown load job type");
             }
-            LoadManager loadManager = ctx.getEnv().getLoadManager();
-            if (etlJobType == EtlJobType.LOCAL_FILE) {
-                if (getDataDescriptions().get(0).isClientLocal() && !ctx.getCapability().supportClientLocalFile()) {
-                    ctx.getState().setError(ErrorCode.ERR_NOT_ALLOWED_COMMAND, "This client is not support"
-                            + " to load client local file.");
-                    return;
-                }
-                String loadId = UUID.randomUUID().toString();
-                mysqlLoadId = loadId;
-                LoadJobRowResult submitResult = loadManager.getMysqlLoadManager()
-                        .executeMySqlLoadJobFromCommand(ctx, getDataDescriptions().get(0), loadId);
-                ctx.getState().setOk(submitResult.getRecords(), submitResult.getWarnings(), submitResult.toString());
-            } else {
-                loadManager.createLoadJobFromCommand(this, executor, ctx);
-                ctx.getState().setOk();
-            }
+            ctx.getEnv().getLoadManager().createLoadJobFromCommand(this, executor, ctx);
+            ctx.getState().setOk();
         } catch (UserException e) {
             // Return message to info client what happened.
             if (LOG.isDebugEnabled()) {

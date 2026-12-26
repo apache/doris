@@ -2681,20 +2681,6 @@ public class Config extends ConfigBase {
     public static int token_generate_period_hour = 12;
 
     /**
-     * The secure local path of the FE node the place the data which will be loaded in doris.
-     * The default value is empty for this config which means this feature is not allowed.
-     * User who want to load fe server local file should config the value to a right local path.
-     */
-    @ConfField(mutable = false, masterOnly = false)
-    public static String mysql_load_server_secure_path = "";
-
-    @ConfField(mutable = false, masterOnly = false)
-    public static int mysql_load_in_memory_record = 20;
-
-    @ConfField(mutable = false, masterOnly = false)
-    public static int mysql_load_thread_pool = 4;
-
-    /**
      * BDBJE file logging level
      * OFF, SEVERE, WARNING, INFO, CONFIG, FINE, FINER, FINEST, ALL
      */

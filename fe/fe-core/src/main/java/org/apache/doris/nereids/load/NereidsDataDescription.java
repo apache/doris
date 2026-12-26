@@ -29,7 +29,6 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.info.PartitionNamesInfo;
-import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
@@ -113,7 +112,6 @@ public class NereidsDataDescription {
     private String dbName;
     private final PartitionNamesInfo partitionNamesInfo;
     private final List<String> filePaths;
-    private boolean clientLocal = false;
     private final boolean isNegative;
     // column names in the path
     private final List<String> columnsFromPath;
@@ -149,7 +147,6 @@ public class NereidsDataDescription {
     private final LoadTask.MergeType mergeType;
     private final Expression deleteCondition;
     private final Map<String, String> properties;
-    private boolean isMysqlLoad = false;
     // use for copy into
     private boolean ignoreCsvRedundantCol = false;
 
@@ -330,52 +327,6 @@ public class NereidsDataDescription {
         // So that for broker load, this is always true,
         // and for stream load, it will set on demand.
         putAnalysisMapIfNonNull(JsonFileFormatProperties.PROP_READ_JSON_BY_LINE, DEFAULT_READ_JSON_BY_LINE);
-    }
-
-    /**
-     * data desc for mysql client
-     */
-    public NereidsDataDescription(TableNameInfo tableNameInfo,
-                                  PartitionNamesInfo partitionNamesInfo,
-                                  String file,
-                                  boolean clientLocal,
-                                  List<String> columns,
-                                  Separator columnSeparator,
-                                  Separator lineDelimiter,
-                                  int skipLines,
-                                  List<Expression> columnMappingList,
-                                  Map<String, String> properties) {
-        this.tableName = tableNameInfo.getTbl();
-        this.dbName = tableNameInfo.getDb();
-        this.partitionNamesInfo = partitionNamesInfo;
-        this.filePaths = Lists.newArrayList(file);
-        this.clientLocal = clientLocal;
-        this.fileFieldNames = columns;
-        this.columnsFromPath = null;
-        this.isNegative = false;
-        this.columnMappingList = columnMappingList;
-        this.precedingFilterExpr = null;
-        this.whereExpr = null;
-        this.srcTableName = null;
-        this.mergeType = null;
-        this.deleteCondition = null;
-        this.properties = properties;
-        if (properties != null) {
-            this.analysisMap.putAll(properties);
-        }
-        // the default value of `read_json_by_line` must be true.
-        // So that for broker load, this is always true,
-        // and for stream load, it will set on demand.
-        putAnalysisMapIfNonNull(JsonFileFormatProperties.PROP_READ_JSON_BY_LINE, DEFAULT_READ_JSON_BY_LINE);
-        if (columnSeparator != null) {
-            putAnalysisMapIfNonNull(CsvFileFormatProperties.PROP_COLUMN_SEPARATOR, columnSeparator.getOriSeparator());
-        }
-        if (lineDelimiter != null) {
-            putAnalysisMapIfNonNull(CsvFileFormatProperties.PROP_LINE_DELIMITER, lineDelimiter.getOriSeparator());
-        }
-        putAnalysisMapIfNonNull(CsvFileFormatProperties.PROP_SKIP_LINES, String.valueOf(skipLines));
-        this.isMysqlLoad = true;
-        fileFieldNamesToLowerCase(fileFieldNames);
     }
 
     /**
@@ -765,10 +716,6 @@ public class NereidsDataDescription {
         this.isHadoopLoad = isHadoopLoad;
     }
 
-    public boolean isClientLocal() {
-        return clientLocal;
-    }
-
     public String getSrcTableName() {
         return srcTableName;
     }
@@ -1085,10 +1032,7 @@ public class NereidsDataDescription {
      */
     public String toSql() {
         StringBuilder sb = new StringBuilder();
-        if (isMysqlLoad) {
-            sb.append("DATA ").append(isClientLocal() ? "LOCAL " : "");
-            sb.append("INFILE '").append(filePaths.get(0)).append("'");
-        } else if (isLoadFromTable()) {
+        if (isLoadFromTable()) {
             sb.append(mergeType.toString());
             sb.append(" DATA FROM TABLE ").append(srcTableName);
         } else {
@@ -1099,8 +1043,7 @@ public class NereidsDataDescription {
         if (isNegative) {
             sb.append(" NEGATIVE");
         }
-        sb.append(" INTO TABLE ");
-        sb.append(isMysqlLoad ? dbName + "." + tableName : tableName);
+        sb.append(" INTO TABLE ").append(tableName);
         if (partitionNamesInfo != null) {
             sb.append(" ");
             sb.append(partitionNamesInfo.toSql());
@@ -1109,12 +1052,6 @@ public class NereidsDataDescription {
             sb.append(" COLUMNS TERMINATED BY ")
                     .append("'")
                     .append(analysisMap.get(CsvFileFormatProperties.PROP_COLUMN_SEPARATOR))
-                    .append("'");
-        }
-        if (analysisMap.get(CsvFileFormatProperties.PROP_LINE_DELIMITER) != null && isMysqlLoad) {
-            sb.append(" LINES TERMINATED BY ")
-                    .append("'")
-                    .append(analysisMap.get(CsvFileFormatProperties.PROP_LINE_DELIMITER))
                     .append("'");
         }
         if (!Strings.isNullOrEmpty(analysisMap.get(FileFormatProperties.PROP_FORMAT))) {
@@ -1209,8 +1146,8 @@ public class NereidsDataDescription {
                 analysisMap.get(FileFormatProperties.PROP_COMPRESS_TYPE), this.columnsFromPath, this.isNegative,
                 legacyColumnMappingList, legacyPrecedingFilterExpr, legacyWhere, this.mergeType, legacyDeleteCondition,
                 this.sequenceCol, this.properties, this.isHadoopLoad, this.dbName, this.srcTableName,
-                parsedColumnExprList, this.columnToHadoopFunction, this.uniquekeyUpdateMode, this.clientLocal,
-                this.fileSize, this.columnDef, this.backendId, this.isMysqlLoad, this.ignoreCsvRedundantCol,
+                parsedColumnExprList, this.columnToHadoopFunction, this.uniquekeyUpdateMode,
+                this.fileSize, this.columnDef, this.backendId, this.ignoreCsvRedundantCol,
                 this.fileFormatProperties, this.analysisMap);
         // then the dataDescription object should do analyze method to get parsedColumnExprList
         dataDescription.analyzeColumns();

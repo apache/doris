@@ -122,6 +122,15 @@ public class NereidsParserTest extends ParserTestBase {
     }
 
     @Test
+    public void testRejectMysqlLoad() {
+        NereidsParser parser = new NereidsParser();
+        Assertions.assertThrows(SyntaxParseException.class,
+                () -> parser.parseSingle("LOAD DATA LOCAL INFILE 'data.csv' INTO TABLE t"));
+        Assertions.assertThrows(SyntaxParseException.class,
+                () -> parser.parseSingle("LOAD DATA INFILE 'data.csv' INTO TABLE t"));
+    }
+
+    @Test
     public void testParseMultiple() {
         NereidsParser nereidsParser = new NereidsParser();
         String sql = "SELECT b FROM test;;;;SELECT a FROM test;";

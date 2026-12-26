@@ -825,7 +825,7 @@ class Config {
 
         if (config.jdbcUrl == null) {
             //jdbcUrl needs parameter here. Refer to function: buildUrlWithDb(String jdbcUrl, String dbName)
-            config.jdbcUrl = "jdbc:mysql://127.0.0.1:9030/?useLocalSessionState=true&allowLoadLocalInfile=true"
+            config.jdbcUrl = "jdbc:mysql://127.0.0.1:9030/?useLocalSessionState=true"
             log.info("Set jdbcUrl to '${config.jdbcUrl}' because not specify.".toString())
         }
 
@@ -1302,7 +1302,7 @@ class Config {
     }
 
     String getCatalogJdbcUrl() {
-        // The regression client needs LOCAL INFILE for LOAD DATA. Catalog fixtures do not.
+        // Disable LOCAL INFILE for catalog fixtures even when a custom JDBC URL enables it.
         int queryStart = jdbcUrl.indexOf('?') + 1
         if (queryStart == 0) {
             return jdbcUrl

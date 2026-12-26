@@ -1293,8 +1293,8 @@ class GenConfCommand(Command):
 
     def run(self, args):
         base_conf = '''
-jdbcUrl = "jdbc:mysql://{fe_ip}:{query_port}/?useLocalSessionState=true&allowLoadLocalInfile=true"
-targetJdbcUrl = "jdbc:mysql://{fe_ip}:{query_port}/?useLocalSessionState=true&allowLoadLocalInfile=true"
+jdbcUrl = "jdbc:mysql://{fe_ip}:{query_port}/?useLocalSessionState=true"
+targetJdbcUrl = "jdbc:mysql://{fe_ip}:{query_port}/?useLocalSessionState=true"
 feSourceThriftAddress = "{fe_ip}:{rpc_port}"
 feTargetThriftAddress = "{fe_ip}:{rpc_port}"
 syncerAddress = "{fe_ip}:9190"
