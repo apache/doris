@@ -26,48 +26,34 @@ suite("test_gram_policy_recovery", "p0") {
     // degenerate into a tautology.
     sql "SET enable_condition_cache=false"
 
-    def waitAnalyzerInstalledNamed = { String name, int expectedTokenCount ->
-        def deadline = System.currentTimeMillis() + 180_000
-        Exception lastNotFound = null
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                def result = sql """SELECT JSON_LENGTH(TOKENIZE('abcdef',
-                    '"analyzer"="${name}"'))"""
-                // The replacement has the same name: successful lookup alone could still
-                // observe the old policy before BE receives the next heartbeat update.
-                if (result[0][0].toString() == expectedTokenCount.toString()) {
-                    return
-                }
-            } catch (Exception e) {
-                if (!e.message.contains("Policy not found")) {
-                    throw e
-                }
-                lastNotFound = e
-            }
-            sleep(1000)
-        }
-        throw new IllegalStateException(
-                "${name} did not produce ${expectedTokenCount} tokens on BE",
-                lastNotFound)
-    }
-    def waitAnalyzerInstalled = { int expectedTokenCount ->
-        waitAnalyzerInstalledNamed("gram_recovery_analyzer", expectedTokenCount)
+    // A successful lookup can still find the previous policy under the same name.
+    def dense3 = ["abc", "bcd", "cde", "def"]
+    def dense4 = ["abcd", "bcde", "cdef"]
+    def bigrams = ["ab", "bc", "cd", "de", "ef"]
+
+    // Reuse names across DROP/CREATE within this run only.
+    def runId = UUID.randomUUID().toString().replace("-", "")
+    def cleanup = { String table, String prefix ->
+        sql "DROP TABLE IF EXISTS ${table}"
+        sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${prefix}_analyzer"
+        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${prefix}_tokenizer"
     }
 
+    def recovery = "gram_recovery_${runId}"
     sql "DROP TABLE IF EXISTS test_gram_policy_recovery"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_recovery_analyzer"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_recovery_tokenizer"
-    sql """CREATE INVERTED INDEX TOKENIZER gram_recovery_tokenizer PROPERTIES (
+    onFail { cleanup("test_gram_policy_recovery", recovery) }
+    sql """CREATE INVERTED INDEX TOKENIZER ${recovery}_tokenizer PROPERTIES (
         "type"="ngram", "mode"="dense", "min_gram"="3")"""
-    sql """CREATE INVERTED INDEX ANALYZER gram_recovery_analyzer
-        PROPERTIES ("tokenizer"="gram_recovery_tokenizer")"""
-    waitAnalyzerInstalled(4)
-    qt_dense3_tokens """SELECT TOKENIZE('abcdef', '"analyzer"="gram_recovery_analyzer"')"""
+    sql """CREATE INVERTED INDEX ANALYZER ${recovery}_analyzer
+        PROPERTIES ("tokenizer"="${recovery}_tokenizer")"""
+    waitAnalyzerReady("${recovery}_analyzer", "abcdef", dense3)
+    qt_dense3_tokens """SELECT /*+ SET_VAR(enable_fold_constant_by_be=false, enable_sql_cache=false) */
+        TOKENIZE('abcdef', '"analyzer"="${recovery}_analyzer"')"""
 
     sql """CREATE TABLE test_gram_policy_recovery (
         id INT,
         msg VARCHAR(128),
-        INDEX idx_msg (msg) USING INVERTED PROPERTIES ("analyzer"="gram_recovery_analyzer")
+        INDEX idx_msg (msg) USING INVERTED PROPERTIES ("analyzer"="${recovery}_analyzer")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES ("replication_num"="1", "disable_auto_compaction"="true",
                 "inverted_index_storage_format"="SNII")"""
@@ -77,14 +63,15 @@ suite("test_gram_policy_recovery", "p0") {
 
     // Do not FORCE: the physical dense3 segment must survive in the recycle bin.
     sql "DROP TABLE test_gram_policy_recovery"
-    sql "DROP INVERTED INDEX ANALYZER gram_recovery_analyzer"
-    sql "DROP INVERTED INDEX TOKENIZER gram_recovery_tokenizer"
-    sql """CREATE INVERTED INDEX TOKENIZER gram_recovery_tokenizer PROPERTIES (
+    sql "DROP INVERTED INDEX ANALYZER ${recovery}_analyzer"
+    sql "DROP INVERTED INDEX TOKENIZER ${recovery}_tokenizer"
+    sql """CREATE INVERTED INDEX TOKENIZER ${recovery}_tokenizer PROPERTIES (
         "type"="ngram", "mode"="dense", "min_gram"="4")"""
-    sql """CREATE INVERTED INDEX ANALYZER gram_recovery_analyzer
-        PROPERTIES ("tokenizer"="gram_recovery_tokenizer")"""
-    waitAnalyzerInstalled(3)
-    qt_dense4_tokens """SELECT TOKENIZE('abcdef', '"analyzer"="gram_recovery_analyzer"')"""
+    sql """CREATE INVERTED INDEX ANALYZER ${recovery}_analyzer
+        PROPERTIES ("tokenizer"="${recovery}_tokenizer")"""
+    waitAnalyzerReady("${recovery}_analyzer", "abcdef", dense4)
+    qt_dense4_tokens """SELECT /*+ SET_VAR(enable_fold_constant_by_be=false, enable_sql_cache=false) */
+        TOKENIZE('abcdef', '"analyzer"="${recovery}_analyzer"')"""
     sql "RECOVER TABLE test_gram_policy_recovery"
 
     // MATCH terms come out of the current (dense4) analyzer while the recovered segment was
@@ -150,19 +137,19 @@ suite("test_gram_policy_recovery", "p0") {
     // bigrams. Once the policy is recreated in gram mode, an analyzed query is cut into grams
     // that mean nothing in that dictionary, so the index has to step aside exactly as it does
     // for a scheme that differs. "No scheme at all" is a mismatch, not an exemption.
+    def legacy = "gram_legacy_${runId}"
     sql "DROP TABLE IF EXISTS test_gram_legacy_recovery"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_legacy_analyzer"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_legacy_tokenizer"
-    sql """CREATE INVERTED INDEX TOKENIZER gram_legacy_tokenizer PROPERTIES (
+    onFail { cleanup("test_gram_legacy_recovery", legacy) }
+    sql """CREATE INVERTED INDEX TOKENIZER ${legacy}_tokenizer PROPERTIES (
         "type"="ngram", "min_gram"="2", "max_gram"="2")"""
-    sql """CREATE INVERTED INDEX ANALYZER gram_legacy_analyzer
-        PROPERTIES ("tokenizer"="gram_legacy_tokenizer")"""
-    waitAnalyzerInstalledNamed("gram_legacy_analyzer", 5)
+    sql """CREATE INVERTED INDEX ANALYZER ${legacy}_analyzer
+        PROPERTIES ("tokenizer"="${legacy}_tokenizer")"""
+    waitAnalyzerReady("${legacy}_analyzer", "abcdef", bigrams)
 
     sql """CREATE TABLE test_gram_legacy_recovery (
         id INT,
         msg VARCHAR(128),
-        INDEX idx_msg (msg) USING INVERTED PROPERTIES ("analyzer"="gram_legacy_analyzer")
+        INDEX idx_msg (msg) USING INVERTED PROPERTIES ("analyzer"="${legacy}_analyzer")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES ("replication_num"="1", "disable_auto_compaction"="true",
                 "inverted_index_storage_format"="SNII")"""
@@ -171,13 +158,13 @@ suite("test_gram_policy_recovery", "p0") {
     sql "sync"
 
     sql "DROP TABLE test_gram_legacy_recovery"
-    sql "DROP INVERTED INDEX ANALYZER gram_legacy_analyzer"
-    sql "DROP INVERTED INDEX TOKENIZER gram_legacy_tokenizer"
-    sql """CREATE INVERTED INDEX TOKENIZER gram_legacy_tokenizer PROPERTIES (
+    sql "DROP INVERTED INDEX ANALYZER ${legacy}_analyzer"
+    sql "DROP INVERTED INDEX TOKENIZER ${legacy}_tokenizer"
+    sql """CREATE INVERTED INDEX TOKENIZER ${legacy}_tokenizer PROPERTIES (
         "type"="ngram", "mode"="dense", "min_gram"="3")"""
-    sql """CREATE INVERTED INDEX ANALYZER gram_legacy_analyzer
-        PROPERTIES ("tokenizer"="gram_legacy_tokenizer")"""
-    waitAnalyzerInstalledNamed("gram_legacy_analyzer", 4)
+    sql """CREATE INVERTED INDEX ANALYZER ${legacy}_analyzer
+        PROPERTIES ("tokenizer"="${legacy}_tokenizer")"""
+    waitAnalyzerReady("${legacy}_analyzer", "abcdef", dense3)
     sql "RECOVER TABLE test_gram_legacy_recovery"
 
     [false, true].each { useIndex ->
@@ -190,28 +177,26 @@ suite("test_gram_policy_recovery", "p0") {
             WHERE msg LIKE '%abcdef%'""")
     }
     sql "SET enable_inverted_index_query=true"
-    sql "DROP TABLE IF EXISTS test_gram_legacy_recovery"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_legacy_analyzer"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_legacy_tokenizer"
+    cleanup("test_gram_legacy_recovery", legacy)
 
     // The same mismatch seen from the other side: a segment cut in gram mode, recovered after its
     // policy was recreated for a tokenizer that predates gram mode. The current analyzer now
     // carries no scheme while the segment still does, and the segment's dictionary holds dense3
     // grams, not the bigrams a MATCH query is cut into, so the index has to step aside here too.
     // The bigram answers are pinned: parity alone would also hold if both passes came back empty.
+    def reverse = "gram_reverse_${runId}"
     sql "DROP TABLE IF EXISTS test_gram_reverse_recovery"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_reverse_analyzer"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_reverse_tokenizer"
-    sql """CREATE INVERTED INDEX TOKENIZER gram_reverse_tokenizer PROPERTIES (
+    onFail { cleanup("test_gram_reverse_recovery", reverse) }
+    sql """CREATE INVERTED INDEX TOKENIZER ${reverse}_tokenizer PROPERTIES (
         "type"="ngram", "mode"="dense", "min_gram"="3")"""
-    sql """CREATE INVERTED INDEX ANALYZER gram_reverse_analyzer
-        PROPERTIES ("tokenizer"="gram_reverse_tokenizer")"""
-    waitAnalyzerInstalledNamed("gram_reverse_analyzer", 4)
+    sql """CREATE INVERTED INDEX ANALYZER ${reverse}_analyzer
+        PROPERTIES ("tokenizer"="${reverse}_tokenizer")"""
+    waitAnalyzerReady("${reverse}_analyzer", "abcdef", dense3)
 
     sql """CREATE TABLE test_gram_reverse_recovery (
         id INT,
         msg VARCHAR(128),
-        INDEX idx_msg (msg) USING INVERTED PROPERTIES ("analyzer"="gram_reverse_analyzer")
+        INDEX idx_msg (msg) USING INVERTED PROPERTIES ("analyzer"="${reverse}_analyzer")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES ("replication_num"="1", "disable_auto_compaction"="true",
                 "inverted_index_storage_format"="SNII")"""
@@ -221,13 +206,13 @@ suite("test_gram_policy_recovery", "p0") {
     sql "sync"
 
     sql "DROP TABLE test_gram_reverse_recovery"
-    sql "DROP INVERTED INDEX ANALYZER gram_reverse_analyzer"
-    sql "DROP INVERTED INDEX TOKENIZER gram_reverse_tokenizer"
-    sql """CREATE INVERTED INDEX TOKENIZER gram_reverse_tokenizer PROPERTIES (
+    sql "DROP INVERTED INDEX ANALYZER ${reverse}_analyzer"
+    sql "DROP INVERTED INDEX TOKENIZER ${reverse}_tokenizer"
+    sql """CREATE INVERTED INDEX TOKENIZER ${reverse}_tokenizer PROPERTIES (
         "type"="ngram", "min_gram"="2", "max_gram"="2")"""
-    sql """CREATE INVERTED INDEX ANALYZER gram_reverse_analyzer
-        PROPERTIES ("tokenizer"="gram_reverse_tokenizer")"""
-    waitAnalyzerInstalledNamed("gram_reverse_analyzer", 5)
+    sql """CREATE INVERTED INDEX ANALYZER ${reverse}_analyzer
+        PROPERTIES ("tokenizer"="${reverse}_tokenizer")"""
+    waitAnalyzerReady("${reverse}_analyzer", "abcdef", bigrams)
     sql "RECOVER TABLE test_gram_reverse_recovery"
 
     def reverseIds = { String predicate ->
@@ -248,13 +233,9 @@ suite("test_gram_policy_recovery", "p0") {
         assertEquals(entry[1], withoutIndex, "scalar answer for ${entry[0]}")
         assertEquals(withoutIndex, withIndex, "the index changed the answer for ${entry[0]}")
     }
-    sql "DROP TABLE IF EXISTS test_gram_reverse_recovery"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_reverse_analyzer"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_reverse_tokenizer"
+    cleanup("test_gram_reverse_recovery", reverse)
     // The policies live cluster-wide and the cluster is shared, so a suite that leaves
     // its own behind eats into the instance-wide policy limit for everyone else.
-    sql "DROP TABLE IF EXISTS test_gram_policy_recovery"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_recovery_analyzer"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_recovery_tokenizer"
+    cleanup("test_gram_policy_recovery", recovery)
 
 }
