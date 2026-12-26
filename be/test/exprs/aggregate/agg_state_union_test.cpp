@@ -182,16 +182,17 @@ protected:
                                             nested, nested->get_argument_types(), state_type)
                                   : nested;
             auto checked = std::make_shared<ScratchCheckingAggregateFunction>(
-                    reader, DataTypes {state_type}, state_type);
+                    reader, state_type, DataTypes {state_type});
             EXPECT_EQ(checked->needs_deserialize_and_merge_scratch(),
                       nested->needs_deserialize_and_merge_scratch());
             EXPECT_EQ(checked->deserialize_and_merge_scratch_size(inputs[0]->size()),
                       nested->deserialize_and_merge_scratch_size(inputs[0]->size()));
             for (bool merge : {false, true}) {
                 SCOPED_TRACE(merge ? "merge" : "union");
+                // The scratch probe forwards UNION's state output even in the MERGE test.
                 auto function =
                         merge ? AggregateStateMerge::create(checked, {state_type},
-                                                            nested->get_return_type())
+                                                            checked->get_return_type())
                               : AggregateStateUnion::create(checked, {state_type}, state_type);
                 check_batches(function, nested, *states, false);
                 check_batches(function, nested, *states, true);
@@ -234,6 +235,93 @@ TEST_F(AggregateStateUnionTest, AllNullSum) {
     check("sum", make_nullable(std::make_shared<DataTypeInt64>()),
           ColumnHelper::create_nullable_column<DataTypeInt64>({0, 0, 0, 0, 0, 0},
                                                               {1, 1, 1, 1, 1, 1}));
+}
+
+TEST_F(AggregateStateUnionTest, NullableResultDistinguishesEmptyPayloadFromZero) {
+    auto arg = make_nullable(std::make_shared<DataTypeInt64>());
+    auto state = std::make_shared<DataTypeAggState>(DataTypes {arg}, true, "sum",
+                                                    BeExecVersionManager::get_newest_version(),
+                                                    std::make_shared<DataTypeInt64>());
+    auto nested = state->get_nested_function();
+    auto input = ColumnHelper::create_nullable_column<DataTypeInt64>({0, 0}, {1, 0});
+    const IColumn* columns[] = {input.get()};
+    Arena arena;
+    auto states = state->create_column();
+    nested->streaming_agg_serialize_to_column(columns, states, input->size(), arena);
+    ASSERT_EQ(states->size(), 2);
+    ASSERT_FALSE(states->is_nullable());
+
+    auto fn = AggregateStateUnion::create(nested, {state}, make_nullable(state));
+    auto* place = arena.aligned_alloc(fn->size_of_data(), fn->align_of_data());
+    fn->create(place);
+    DEFER(fn->destroy(place));
+    const IColumn* state_columns[] = {states.get()};
+    auto result = fn->get_return_type()->create_column();
+    fn->insert_result_into(place, *result);
+    fn->add(place, state_columns, 0, arena);
+    fn->insert_result_into(place, *result);
+    fn->add(place, state_columns, 1, arena);
+    fn->insert_result_into(place, *result);
+    fn->reset(place);
+    fn->insert_result_into(place, *result);
+
+    ASSERT_EQ(result->size(), 4);
+    EXPECT_TRUE(result->is_null_at(0));
+    EXPECT_TRUE(result->is_null_at(1));
+    EXPECT_FALSE(result->is_null_at(2));
+    EXPECT_EQ(result->get_data_at(2), states->get_data_at(1));
+    EXPECT_TRUE(result->is_null_at(3));
+}
+
+TEST_F(AggregateStateUnionTest, RegrStateRequiresACompletePair) {
+    auto type = std::make_shared<DataTypeFloat64>();
+    DataTypes args {make_nullable(type), make_nullable(type)};
+    auto state = std::make_shared<DataTypeAggState>(
+            args, true, "regr_slope", BeExecVersionManager::get_newest_version(), type);
+    auto nested = state->get_nested_function();
+    auto result_type = make_nullable(state);
+    auto combine = AggregateStateCombine::create(nested, args, result_type);
+    auto y = ColumnHelper::create_nullable_column<DataTypeFloat64>({0, 0, 0}, {1, 0, 0});
+    auto x = ColumnHelper::create_nullable_column<DataTypeFloat64>({0, 0, 0}, {0, 0, 1});
+    const IColumn* columns[] = {y.get(), x.get()};
+    Arena arena;
+    const size_t offset = 2 * combine->align_of_data();
+    auto places = create_places(combine, arena, offset);
+    DEFER({
+        for (auto* place : places) {
+            combine->destroy(place + offset);
+        }
+    });
+    combine->add_batch(GROUPS, places.data(), offset, columns, arena, false);
+    auto result = result_type->create_column();
+    // A single (0, 0) cannot yield a slope yet, but must survive the next merge.
+    combine->insert_result_into(places[1] + offset, *result);
+    combine->insert_result_into_vec({places.begin(), places.end()}, offset, *result, GROUPS);
+    ASSERT_EQ(result->size(), 4);
+    EXPECT_FALSE(result->is_null_at(0));
+    EXPECT_TRUE(result->is_null_at(1));
+    EXPECT_FALSE(result->is_null_at(2));
+    EXPECT_TRUE(result->is_null_at(3));
+    EXPECT_EQ(result->get_data_at(0), result->get_data_at(2));
+
+    auto states = state->create_column();
+    nested->streaming_agg_serialize_to_column(columns, states, GROUPS, arena);
+    const IColumn* state_columns[] = {states.get()};
+    auto fn = AggregateStateUnion::create(nested, {state}, result_type);
+    auto* place = arena.aligned_alloc(fn->size_of_data(), fn->align_of_data());
+    fn->create(place);
+    DEFER(fn->destroy(place));
+    auto united = result_type->create_column();
+    fn->insert_result_into(place, *united);
+    fn->add(place, state_columns, 0, arena);
+    fn->insert_result_into(place, *united);
+    fn->add(place, state_columns, 1, arena);
+    fn->insert_result_into(place, *united);
+    ASSERT_EQ(united->size(), 3);
+    EXPECT_TRUE(united->is_null_at(0));
+    EXPECT_TRUE(united->is_null_at(1));
+    EXPECT_FALSE(united->is_null_at(2));
+    EXPECT_EQ(united->get_data_at(2), result->get_data_at(2));
 }
 
 TEST_F(AggregateStateUnionTest, DecimalSum) {

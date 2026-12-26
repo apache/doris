@@ -79,6 +79,11 @@ public:
         return make_nullable(std::make_shared<DataTypeFloat64>());
     }
 
+    bool is_empty_state(ConstAggregateDataPtr place) const override {
+        // The zeroth moment counts non-NULL samples, including samples with zero variance.
+        return this->data(place).m[0] == 0;
+    }
+
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
              Arena&) const override {
         if constexpr (NullableInput) {

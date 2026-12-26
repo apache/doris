@@ -30,6 +30,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
@@ -37,6 +38,7 @@
 #include "core/data_type/data_type_string.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/aggregate/aggregate_function_sort.h"
+#include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_agg_fn_evaluator.h"
@@ -342,6 +344,46 @@ TEST(AggFnEvaluatorTest, group_concat_order_by_null_placement) {
             }
         }
     }
+}
+
+TEST(AggFnEvaluatorTest, sum_merge_nullable_state) {
+    const int version = BeExecVersionManager::get_newest_version();
+    auto value_type = std::make_shared<DataTypeInt64>();
+    auto state_type = std::make_shared<DataTypeAggState>(DataTypes {value_type}, true, "sum",
+                                                         version, value_type);
+    RuntimeState state;
+    state._query_options.__set_be_exec_version(version);
+    TExprNode root;
+    root.fn.binary_type = TFunctionBinaryType::AGG_STATE;
+    root.fn.name.function_name = "sum_merge";
+    root.fn.ret_type = value_type->to_thrift();
+    root.__set_is_nullable(true);
+    auto evaluator = AggFnEvaluator::create_unique(root, false, false);
+    evaluator->_real_argument_types = {make_nullable(state_type)};
+    SlotDescriptor slot;
+    auto status = evaluator->prepare(&state, RowDescriptor(), &slot, &slot);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+
+    Arena arena;
+    auto values = ColumnHelper::create_column<DataTypeInt64>({0, 0});
+    const IColumn* inputs[] = {values.get()};
+    auto payload = state_type->create_column();
+    state_type->get_nested_function()->streaming_agg_serialize_to_column(inputs, payload, 2, arena);
+    auto null_map = ColumnUInt8::create();
+    null_map->insert_value(1);
+    null_map->insert_value(0);
+    auto states = ColumnNullable::create(std::move(payload), std::move(null_map));
+    const IColumn* columns[] = {states.get()};
+    const auto& merge = evaluator->_function;
+    AggregateFunctionGuard place(merge.get());
+    auto result = merge->get_return_type()->create_column();
+    merge->add(place.data(), columns, 0, arena);
+    merge->insert_result_into(place.data(), *result);
+    merge->add(place.data(), columns, 1, arena);
+    merge->insert_result_into(place.data(), *result);
+    EXPECT_TRUE(result->is_null_at(0));
+    ASSERT_FALSE(result->is_null_at(1));
+    EXPECT_EQ(result->get_data_at(1), values->get_data_at(1));
 }
 
 TEST(AggFnEvaluatorTest, check_input_column_type) {
