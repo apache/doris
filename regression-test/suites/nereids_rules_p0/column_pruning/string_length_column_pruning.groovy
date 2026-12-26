@@ -673,4 +673,28 @@ suite("string_length_column_pruning") {
         contains "OFFSET"
     }
     order_qt_length_varchar "select length(v) from slcp_varchar_tbl"
+
+    // Two separate inserts put the same key in two rowsets on one tablet.
+    // Keep them separate so storage must compute MAX during each scan.
+    sql "DROP TABLE IF EXISTS slcp_max_tbl"
+    sql """
+        CREATE TABLE slcp_max_tbl (k INT, v STRING MAX)
+        AGGREGATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true")
+    """
+    sql "INSERT INTO slcp_max_tbl VALUES (1, 'z')"
+    sql "INSERT INTO slcp_max_tbl VALUES (1, 'aa')"
+
+    // 'z' sorts after 'aa' but is shorter. Both branches must return 1.
+    // Offsets alone cannot tell storage which string is larger.
+    def lengthAfterMax = """
+        SELECT length(v) FROM (
+            SELECT v FROM slcp_max_tbl UNION ALL SELECT v FROM slcp_max_tbl
+        ) u
+    """
+    explain {
+        sql "verbose ${lengthAfterMax}"
+        notContains "v.OFFSET"
+    }
+    order_qt_length_after_max lengthAfterMax
 }

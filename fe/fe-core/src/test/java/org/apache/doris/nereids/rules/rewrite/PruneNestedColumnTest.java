@@ -136,7 +136,9 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
         createTable("create table nested_array_tbl(\n"
                 + "  id int,\n"
                 + "  a array<array<int>>,\n"
-                + "  indexes array<bigint>\n"
+                + "  indexes array<bigint>,\n"
+                + "  s struct<a:array<array<int>>,payload:string>,\n"
+                + "  items array<struct<k: int, v: int>>\n"
                 + ") properties ('replication_num'='1')");
 
         createTable("create table map_array_tbl(\n"
@@ -1188,6 +1190,116 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 ImmutableList.of(path("s", "city")),
                 ImmutableList.of()
         );
+    }
+
+    @Test
+    public void testExplodeRowCountReadsOnlyArrayOffsets() throws Exception {
+        // The filter reads a different column. Each array position contributes one row,
+        // including NULL elements, so the scan only needs the outer array boundaries.
+        assertColumn("select count(*) from nested_array_tbl t, unnest(t.a) u(x) where id > 1",
+                "array<array<int>>", ImmutableList.of(metaPath("a", "OFFSET")), ImmutableList.of());
+
+        // COUNT(x) inspects the element null map. A filter on x needs actual values even
+        // though the aggregate itself still counts rows. Neither may use placeholder items.
+        String from = " from nested_array_tbl lateral view explode(indexes) v as x";
+        assertColumn("select count(x)" + from, "array<bigint>",
+                ImmutableList.of(path("indexes", "*")), ImmutableList.of());
+        assertColumn("select count(*)" + from + " where x = 7", "array<bigint>",
+                ImmutableList.of(path("indexes", "*")), ImmutableList.of());
+    }
+
+    @Test
+    public void testExplodePreservesEarlierUnnestPredicateInput() throws Exception {
+        assertAllAccessPathsContain("select count(*) from nested_array_tbl t"
+                        + " join unnest(t.a) u(y) on array_contains(t.indexes, 7)"
+                        + " cross join unnest(t.indexes) v(x)",
+                ImmutableList.of(path("indexes")), ImmutableList.of(metaPath("indexes", "OFFSET")));
+    }
+
+    @Test
+    public void testUnnestPredicateReadsOnlyArrayLength() throws Exception {
+        // Neither the SELECT nor the ON condition examines an item in indexes.
+        // UNNEST expands a different array, so it cannot require those items either.
+        assertAllAccessPathsContain("select cardinality(t.indexes) from nested_array_tbl t"
+                        + " join unnest(t.a) u(y) on cardinality(t.indexes) > 0",
+                ImmutableList.of(metaPath("indexes", "OFFSET")), ImmutableList.of(path("indexes")));
+    }
+
+    @Test
+    public void testExplodePreservesSharedCteUnionOutput() throws Exception {
+        assertColumn("with c as (select indexes from nested_array_tbl)"
+                        + " select cast([0] as array<bigint>) as indexes from c cross join unnest(c.indexes) u(x)"
+                        + " union all select indexes from c",
+                "array<bigint>", ImmutableList.of(path("indexes")), ImmutableList.of());
+    }
+
+    @Test
+    public void testUnionAllPreservesSharedCteArrayOffsets() throws Exception {
+        // Both CTE consumers need lengths. The inner UNION ALL has a bare consumer
+        // and an array literal. Its output and the input from c have the same type.
+        String prefix = "with c as (select indexes from nested_array_tbl)"
+                + " select cardinality(u.indexes) from (select indexes from c";
+        String suffix = " select cast([0] as array<bigint>) as indexes) u"
+                + " union all select cardinality(c.indexes) from c";
+        assertColumn(prefix + " union all" + suffix, "array<bigint>",
+                ImmutableList.of(metaPath("indexes", "OFFSET")), ImmutableList.of());
+
+        // UNION DISTINCT compares entire arrays. Equal lengths do not imply equal values.
+        assertColumn(prefix + " union distinct" + suffix, "array<bigint>",
+                ImmutableList.of(path("indexes")), ImmutableList.of());
+    }
+
+    @Test
+    public void testUnionAllForwardsArrayMetadataToBothConsumers() throws Exception {
+        // Both CTE references are below the same UNION ALL. No other consumer can
+        // supply the producer's OFFSET path if the union fails to forward it.
+        String cte = "with c as (select indexes from nested_array_tbl) select ";
+        String from = " from (select indexes from c union all select indexes from c) u";
+        assertColumn(cte + "cardinality(u.indexes)" + from, "array<bigint>",
+                ImmutableList.of(metaPath("indexes", "OFFSET")), ImmutableList.of());
+
+        // The union output has no catalog column. Keep its NULL request until
+        // each input can check the nullability of the underlying array column.
+        assertColumn(cte + "u.indexes is null" + from, "array<bigint>",
+                ImmutableList.of(metaPath("indexes", "NULL")), ImmutableList.of());
+    }
+
+    @Test
+    public void testUnionAllKeepsSharedStructType() throws Exception {
+        String query = "with c as (select items from nested_array_tbl)"
+                + " select cardinality(u.items) from (select items from c union all"
+                + " select cast(array(named_struct('k', 1, 'v', 2)) as array<struct<k:int,v:int>>)) u"
+                + " union all select ";
+        // Both consumers need lengths. Reading only offsets preserves the two-field item type.
+        assertColumn(query + "cardinality(c.items) from c", "array<struct<k:int,v:int>>",
+                ImmutableList.of(metaPath("items", "OFFSET")), ImmutableList.of());
+
+        // Reading k alone would drop v from the shared producer. The UNION literal
+        // still has both fields, so the producer must keep the original item type.
+        assertColumn(query + "element_at(c.items[1], 'k') from c",
+                "array<struct<k:int,v:int>>", ImmutableList.of(path("items")), ImmutableList.of());
+    }
+
+    @Test
+    public void testUnionAllKeepsGeneratedArrayOffsets() throws Exception {
+        // The UNION input is x, not the enclosing struct. Dropping payload leaves
+        // x as ARRAY<INT>, so both CTE consumers can use the inner array offsets.
+        assertColumn("with c as (select x from nested_array_tbl"
+                        + " lateral view explode(element_at(s, 'a')) e as x)"
+                        + " select cardinality(u.x) from (select x from c union all"
+                        + " select cast([0] as array<int>)) u union all select cardinality(x) from c",
+                "struct<a:array<array<int>>>", ImmutableList.of(metaPath("s", "a", "*", "OFFSET")),
+                ImmutableList.of());
+    }
+
+    @Test
+    public void testUnionAllPreservesSharedMapOffsets() throws Exception {
+        // Two bare consumers feed the inner UNION. A whole-map request from
+        // either one would override the third consumer's offset-only read.
+        assertColumn("with c as (select map_col from str_tbl)"
+                        + " select cardinality(u.map_col) from (select map_col from c union all"
+                        + " select map_col from c) u union all select cardinality(map_col) from c",
+                "map<text,text>", ImmutableList.of(metaPath("map_col", "OFFSET")), ImmutableList.of());
     }
 
     @Test

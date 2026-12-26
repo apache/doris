@@ -229,6 +229,7 @@ public class NestedColumnPruning implements CustomRewriter {
                 Comparator.naturalOrder(), pathComparator);
 
         // first: build access data type tree
+        Map<DataTypeAccessTree, List<String>> unionInputs = new LinkedHashMap<>();
         for (Entry<Slot, List<CollectAccessPathResult>> kv : slotToAccessPaths.entrySet()) {
             Slot slot = kv.getKey();
             List<CollectAccessPathResult> collectAccessPathResults = kv.getValue();
@@ -254,7 +255,10 @@ public class NestedColumnPruning implements CustomRewriter {
                 DataTypeAccessTree allAccessTree = slotIdToAllAccessTree.computeIfAbsent(
                         slot, i -> DataTypeAccessTree.ofRoot(slot, allPath.first)
                 );
-                allAccessTree.setAccessByPath(allPath.second, 0, allPath.first);
+                DataTypeAccessTree node = allAccessTree.setAccessByPath(path, 0, pathType);
+                if (collectAccessPathResult.shouldPreserveType()) {
+                    unionInputs.put(node, path.subList(0, path.size() - 1));
+                }
                 allAccessPaths.put(slot.getExprId().asInt(), allPath);
 
                 if (collectAccessPathResult.isPredicate()) {
@@ -267,6 +271,17 @@ public class NestedColumnPruning implements CustomRewriter {
                     );
                 }
             }
+            // Check the exact UNION input after merging all consumers. For explode(s.a),
+            // removing a sibling of a changes the struct type but leaves the item type intact.
+            for (Entry<DataTypeAccessTree, List<String>> input : unionInputs.entrySet()) {
+                DataTypeAccessTree node = input.getKey();
+                if (!node.pruneDataType().orElseThrow().equals(node.type)) {
+                    node.accessAll = true;
+                    allAccessPaths.put(slot.getExprId().asInt(),
+                            Pair.of(ColumnAccessPathType.DATA, input.getValue()));
+                }
+            }
+            unionInputs.clear();
         }
 
         // phase 1.5: for slots with meta paths, expand map-star paths before building final
@@ -629,11 +644,11 @@ public class NestedColumnPruning implements CustomRewriter {
             return false;
         }
 
-        /** setAccessByPath */
-        public void setAccessByPath(List<String> path, int accessIndex, ColumnAccessPathType pathType) {
+        /** Record the path and return the node that provides its value or metadata. */
+        public DataTypeAccessTree setAccessByPath(List<String> path, int accessIndex, ColumnAccessPathType pathType) {
             if (accessIndex >= path.size()) {
                 accessAll = true;
-                return;
+                return this;
             }
 
             if (pathType == ColumnAccessPathType.DATA) {
@@ -646,7 +661,7 @@ public class NestedColumnPruning implements CustomRewriter {
             if (pathType == ColumnAccessPathType.META && accessIndex == path.size() - 1
                     && path.get(accessIndex).equals(AccessPathInfo.ACCESS_NULL)) {
                 hasNullPath = true;
-                return;
+                return this;
             }
 
             accessPartialChild = true;
@@ -655,32 +670,31 @@ public class NestedColumnPruning implements CustomRewriter {
                 String fieldName = path.get(accessIndex).toLowerCase(Locale.ROOT);
                 DataTypeAccessTree child = children.get(fieldName);
                 if (child != null) {
-                    child.setAccessByPath(path, accessIndex + 1, pathType);
-                } else {
-                    // can not find the field
-                    accessAll = true;
+                    return child.setAccessByPath(path, accessIndex + 1, pathType);
                 }
-                return;
+                // can not find the field
+                accessAll = true;
+                return this;
             } else if (this.type.isArrayType()) {
                 if (pathType == ColumnAccessPathType.META && accessIndex == path.size() - 1
                         && path.get(accessIndex).equals(AccessPathInfo.ACCESS_OFFSET)) {
                     // cardinality(array_col) — only the offset array is needed, not element data.
                     hasOffsetPath = true;
-                    return;
+                    return this;
                 }
                 DataTypeAccessTree child = children.get(AccessPathInfo.ACCESS_ALL);
                 if (path.get(accessIndex).equals(AccessPathInfo.ACCESS_ALL)) {
                     // enter this array and skip next *
-                    child.setAccessByPath(path, accessIndex + 1, pathType);
+                    return child.setAccessByPath(path, accessIndex + 1, pathType);
                 }
-                return;
+                return this;
             } else if (this.type.isMapType()) {
                 String fieldName = path.get(accessIndex);
                 if (pathType == ColumnAccessPathType.META && accessIndex == path.size() - 1
                         && fieldName.equals(AccessPathInfo.ACCESS_OFFSET)) {
                     // cardinality(map_col) — only the offset array is needed, not key/value data.
                     hasOffsetPath = true;
-                    return;
+                    return this;
                 }
                 if (fieldName.equals(AccessPathInfo.ACCESS_ALL)) {
                     // access value by the key, so we should access key and access value, then prune the value's type.
@@ -688,23 +702,20 @@ public class NestedColumnPruning implements CustomRewriter {
                     DataTypeAccessTree keysChild = children.get(AccessPathInfo.ACCESS_MAP_KEYS);
                     DataTypeAccessTree valuesChild = children.get(AccessPathInfo.ACCESS_MAP_VALUES);
                     keysChild.accessAll = true;
-                    valuesChild.setAccessByPath(path, accessIndex + 1, pathType);
-                    return;
+                    return valuesChild.setAccessByPath(path, accessIndex + 1, pathType);
                 } else if (fieldName.equals(AccessPathInfo.ACCESS_MAP_KEYS)) {
                     // Access the keys sub-column. Delegate to child so that trailing path
                     // components (e.g. NULL for IS NULL) are processed correctly.
                     // When no trailing component exists, setAccessByPath reaches end-of-path
                     // and sets accessAll = true, preserving the original behavior.
                     DataTypeAccessTree keysChild = children.get(AccessPathInfo.ACCESS_MAP_KEYS);
-                    keysChild.setAccessByPath(path, accessIndex + 1, pathType);
-                    return;
+                    return keysChild.setAccessByPath(path, accessIndex + 1, pathType);
                 } else if (fieldName.equals(AccessPathInfo.ACCESS_MAP_VALUES)) {
                     // only access the values without keys, and maybe prune the value's data type.
                     // e.g. map_values(map_columns)[0] will access the array of values first,
                     //      and then access the array, so the access path is ['VALUES', '*']
                     DataTypeAccessTree valuesChild = children.get(AccessPathInfo.ACCESS_MAP_VALUES);
-                    valuesChild.setAccessByPath(path, accessIndex + 1, pathType);
-                    return;
+                    return valuesChild.setAccessByPath(path, accessIndex + 1, pathType);
                 }
             } else if (type.isStringLikeType()) {
                 // String leaf accessed via the offset array (e.g. path ends in "offset").
@@ -712,20 +723,19 @@ public class NestedColumnPruning implements CustomRewriter {
                 if (pathType == ColumnAccessPathType.META && accessIndex == path.size() - 1
                         && path.get(accessIndex).equals(AccessPathInfo.ACCESS_OFFSET)) {
                     hasOffsetPath = true;
-                    return; // do NOT set accessAll — offset-only is distinguishable from full access
+                    return this;
                 }
                 // Any other sub-path on a string column means full data is needed.
                 accessAll = true;
-                return;
+                return this;
             } else if (type.isVariantType()) {
                 // Variant object keys stay in the serialized access path. Keeping the terminal type
                 // here lets BE project a shredded leaf without inventing static schema fields.
                 accessAll = true;
-                return;
+                return this;
             } else if (isRoot) {
-                children.get(path.get(accessIndex).toLowerCase(Locale.ROOT))
+                return children.get(path.get(accessIndex).toLowerCase(Locale.ROOT))
                         .setAccessByPath(path, accessIndex + 1, pathType);
-                return;
             }
             throw new AnalysisException("unsupported data type: " + this.type);
         }
