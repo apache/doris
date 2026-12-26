@@ -24,10 +24,14 @@ import org.apache.doris.filesystem.spi.ObjectListOptions;
 import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.RequestBody;
+import org.apache.doris.filesystem.spi.S3CompatibleFileSystem.DeterministicHeadOptions;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
@@ -38,6 +42,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Unit tests for {@link S3FileSystem} using a mock {@link S3ObjStorage}.
@@ -52,7 +57,7 @@ class S3FileSystemTest {
     void setUp() throws IOException {
         mockStorage = Mockito.mock(S3ObjStorage.class);
         bridgeListOptionsToLegacyStubs();
-        fs = new S3FileSystem(mockStorage);
+        fs = newFileSystemWithDeterministicHeadOptions(false, 100, false);
     }
 
     private void bridgeListOptionsToLegacyStubs() throws IOException {
@@ -99,6 +104,19 @@ class S3FileSystemTest {
             }
         }
         return Integer.compare(leftBytes.length, rightBytes.length);
+    }
+
+    private S3FileSystem newFileSystemWithDeterministicHeadOptions(
+            boolean enabled, int maxPaths, boolean usePathStyle) {
+        Mockito.when(mockStorage.isUsePathStyle()).thenReturn(usePathStyle);
+        S3FileSystem fileSystem = new S3FileSystem(mockStorage);
+        fileSystem.setDeterministicHeadOptionsSupplier(() -> new DeterministicHeadOptions(enabled, maxPaths));
+        return fileSystem;
+    }
+
+    private void verifyNoListObjectsWithOptions() throws IOException {
+        Mockito.verify(mockStorage, Mockito.never()).listObjectsWithOptions(
+                ArgumentMatchers.anyString(), ArgumentMatchers.<ObjectListOptions>any());
     }
 
     // ------------------------------------------------------------------
@@ -789,6 +807,183 @@ class S3FileSystemTest {
         Assertions.assertEquals("date=2025-02/file-c.csv", listing.getMaxFile());
         Mockito.verify(mockStorage).listObjects(
                 ArgumentMatchers.eq("s3://bucket/date=2025-02/file"), ArgumentMatchers.isNull());
+    }
+
+    // ------------------------------------------------------------------
+    // globListWithLimit() - deterministic path HEAD fast path
+    // ------------------------------------------------------------------
+
+    @Test
+    void globListWithLimit_exactPathAndEmptyCursorUseHeadInsteadOfList() throws IOException {
+        S3FileSystem deterministicFs = newFileSystemWithDeterministicHeadOptions(true, 100, false);
+        Mockito.when(mockStorage.headObject("s3://bucket/dir/file.csv"))
+                .thenReturn(new RemoteObject("dir/file.csv", "file.csv", null, 42L, 123456L));
+
+        for (String cursor : new String[] {null, ""}) {
+            GlobListing listing = deterministicFs.globListWithLimit(
+                    Location.of("s3://bucket/dir/file.csv"), cursor, 0L, 0L);
+            Assertions.assertEquals(1, listing.getFiles().size());
+            Assertions.assertEquals("s3://bucket/dir/file.csv", listing.getFiles().get(0).location().uri());
+            Assertions.assertEquals(42L, listing.getFiles().get(0).length());
+            Assertions.assertEquals(123456L, listing.getFiles().get(0).modificationTime());
+            Assertions.assertEquals("dir/file.csv", listing.getMaxFile());
+        }
+        verifyNoListObjectsWithOptions();
+    }
+
+    @Test
+    void globListWithLimit_braceBracketAndNumericRangeUseHeadAndSkipMissingKeys() throws IOException {
+        S3FileSystem deterministicFs = newFileSystemWithDeterministicHeadOptions(true, 100, false);
+        Mockito.when(mockStorage.headObject("s3://bucket/dir/file01.csv"))
+                .thenReturn(new RemoteObject("dir/file01.csv", "file01.csv", null, 10L, 1L));
+        Mockito.when(mockStorage.headObject("s3://bucket/dir/file02.csv"))
+                .thenThrow(new FileNotFoundException("missing"));
+        Mockito.when(mockStorage.headObject("s3://bucket/dir/file03.csv"))
+                .thenReturn(new RemoteObject("dir/file03.csv", "file03.csv", null, 30L, 3L));
+
+        GlobListing numeric = deterministicFs.globListWithLimit(
+                Location.of("s3://bucket/dir/file{01..03}.csv"), null, 0L, 0L);
+        Assertions.assertEquals(List.of("s3://bucket/dir/file01.csv", "s3://bucket/dir/file03.csv"),
+                numeric.getFiles().stream().map(e -> e.location().uri()).toList());
+        Assertions.assertEquals("dir/file03.csv", numeric.getMaxFile());
+
+        Mockito.when(mockStorage.headObject("s3://bucket/dir/a.csv"))
+                .thenReturn(new RemoteObject("dir/a.csv", "a.csv", null, 1L, 0L));
+        Mockito.when(mockStorage.headObject("s3://bucket/dir/b.csv"))
+                .thenReturn(new RemoteObject("dir/b.csv", "b.csv", null, 2L, 0L));
+
+        Assertions.assertEquals(2, deterministicFs.globListWithLimit(
+                Location.of("s3://bucket/dir/{b,a}.csv"), null, 0L, 0L).getFiles().size());
+        Assertions.assertEquals(2, deterministicFs.globListWithLimit(
+                Location.of("s3://bucket/dir/[ba].csv"), null, 0L, 0L).getFiles().size());
+        verifyNoListObjectsWithOptions();
+    }
+
+    @Test
+    void globListWithLimit_directoryBucketPreservesPrefixOnHead() throws IOException {
+        S3FileSystemProperties properties = S3FileSystemProperties.of(Map.of(
+                "s3.endpoint", "https://s3express-usw2-az1.us-west-2.amazonaws.com",
+                "s3.region", "us-west-2"));
+        S3FileSystem directoryBucketFs = new S3FileSystem(properties, mockStorage);
+        Mockito.when(mockStorage.headObject("s3://bucket/data/file.csv"))
+                .thenReturn(new RemoteObject("data/file.csv", "file.csv", null, 7L, 0L));
+
+        GlobListing listing = directoryBucketFs.globListWithLimit(
+                Location.of("s3://bucket/data/file.csv"), null, 0L, 0L);
+
+        Assertions.assertEquals("data/", listing.getPrefix());
+        Assertions.assertEquals("data/file.csv", listing.getMaxFile());
+        verifyNoListObjectsWithOptions();
+    }
+
+    @Test
+    void globListWithLimit_all404HeadFallsBackToListToPreserveMissingBucketError() throws IOException {
+        S3FileSystem deterministicFs = newFileSystemWithDeterministicHeadOptions(true, 100, false);
+        Mockito.when(mockStorage.headObject("s3://missing-bucket/file.csv"))
+                .thenThrow(new FileNotFoundException("404"));
+        IOException missingBucket = new IOException("NoSuchBucket");
+        Mockito.doThrow(missingBucket).when(mockStorage).listObjectsWithOptions(
+                ArgumentMatchers.eq("s3://missing-bucket/file.csv"), ArgumentMatchers.<ObjectListOptions>any());
+
+        IOException thrown = Assertions.assertThrows(IOException.class, () -> deterministicFs.globListWithLimit(
+                Location.of("s3://missing-bucket/file.csv"), null, 0L, 0L));
+        Assertions.assertSame(missingBucket, thrown.getCause());
+    }
+
+    @Test
+    void globListWithLimit_headErrorDiscardsPartialResultsAndFallsBackToList() throws IOException {
+        S3FileSystem deterministicFs = newFileSystemWithDeterministicHeadOptions(true, 100, false);
+        RemoteObject a = new RemoteObject("dir/a.csv", "a.csv", null, 1L, 0L);
+        RemoteObject b = new RemoteObject("dir/b.csv", "b.csv", null, 2L, 0L);
+        Mockito.when(mockStorage.headObject("s3://bucket/dir/a.csv")).thenReturn(a);
+        Mockito.when(mockStorage.headObject("s3://bucket/dir/b.csv")).thenThrow(new IOException("HEAD 403"));
+        Mockito.doReturn(new RemoteObjects(List.of(a), false, null)).when(mockStorage).listObjectsWithOptions(
+                ArgumentMatchers.eq("s3://bucket/dir/a.csv"), ArgumentMatchers.<ObjectListOptions>any());
+        Mockito.doReturn(new RemoteObjects(List.of(b), false, null)).when(mockStorage).listObjectsWithOptions(
+                ArgumentMatchers.eq("s3://bucket/dir/b.csv"), ArgumentMatchers.<ObjectListOptions>any());
+
+        GlobListing listing = deterministicFs.globListWithLimit(
+                Location.of("s3://bucket/dir/{a,b}.csv"), null, 0L, 0L);
+
+        Assertions.assertEquals(List.of("s3://bucket/dir/a.csv", "s3://bucket/dir/b.csv"),
+                listing.getFiles().stream().map(e -> e.location().uri()).toList());
+        Mockito.verify(mockStorage).listObjectsWithOptions(
+                ArgumentMatchers.eq("s3://bucket/dir/a.csv"), ArgumentMatchers.<ObjectListOptions>any());
+        Mockito.verify(mockStorage).listObjectsWithOptions(
+                ArgumentMatchers.eq("s3://bucket/dir/b.csv"), ArgumentMatchers.<ObjectListOptions>any());
+    }
+
+    @Test
+    void globListWithLimit_runtimeOptionsUpdateThresholdWithoutRebuildingStorage() throws IOException {
+        AtomicReference<DeterministicHeadOptions> options =
+                new AtomicReference<>(new DeterministicHeadOptions(true, 2));
+        S3FileSystem dynamicFs = new S3FileSystem(mockStorage);
+        dynamicFs.setDeterministicHeadOptionsSupplier(options::get);
+        RemoteObject a = new RemoteObject("dir/a.csv", "a.csv", null, 1L, 0L);
+        RemoteObject b = new RemoteObject("dir/b.csv", "b.csv", null, 2L, 0L);
+        Mockito.when(mockStorage.headObject("s3://bucket/dir/a.csv")).thenReturn(a);
+        Mockito.when(mockStorage.headObject("s3://bucket/dir/b.csv")).thenReturn(b);
+        Mockito.doReturn(new RemoteObjects(List.of(a), false, null)).when(mockStorage).listObjectsWithOptions(
+                ArgumentMatchers.eq("s3://bucket/dir/a.csv"), ArgumentMatchers.<ObjectListOptions>any());
+        Mockito.doReturn(new RemoteObjects(List.of(b), false, null)).when(mockStorage).listObjectsWithOptions(
+                ArgumentMatchers.eq("s3://bucket/dir/b.csv"), ArgumentMatchers.<ObjectListOptions>any());
+
+        Location twoKeys = Location.of("s3://bucket/dir/{a,b}.csv");
+        Assertions.assertEquals(2, dynamicFs.globListWithLimit(twoKeys, null, 0L, 0L).getFiles().size());
+        verifyNoListObjectsWithOptions();
+
+        options.set(new DeterministicHeadOptions(true, 1));
+        Assertions.assertEquals(2, dynamicFs.globListWithLimit(twoKeys, null, 0L, 0L).getFiles().size());
+
+        options.set(new DeterministicHeadOptions(false, 2));
+        Assertions.assertEquals(2, dynamicFs.globListWithLimit(twoKeys, null, 0L, 0L).getFiles().size());
+        Mockito.verify(mockStorage, Mockito.times(1)).headObject("s3://bucket/dir/a.csv");
+        Mockito.verify(mockStorage, Mockito.times(2)).listObjectsWithOptions(
+                ArgumentMatchers.eq("s3://bucket/dir/a.csv"), ArgumentMatchers.<ObjectListOptions>any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "dir/a.csv, 0, 0, false",
+            ", 100, 0, false",
+            ", 0, 1, false",
+            ", 0, 0, true"
+    })
+    void globListWithLimit_cursorLimitsAndPathStyleUseList(
+            String startAfter, long maxBytes, long maxFiles, boolean usePathStyle) throws IOException {
+        S3FileSystem deterministicFs = newFileSystemWithDeterministicHeadOptions(true, 100, usePathStyle);
+        Mockito.doReturn(new RemoteObjects(List.of(), false, null)).when(mockStorage).listObjectsWithOptions(
+                ArgumentMatchers.anyString(), ArgumentMatchers.<ObjectListOptions>any());
+
+        deterministicFs.globListWithLimit(Location.of("s3://bucket/dir/file.csv"), startAfter, maxBytes, maxFiles);
+
+        Mockito.verify(mockStorage, Mockito.never()).headObject(ArgumentMatchers.anyString());
+        Mockito.verify(mockStorage).listObjectsWithOptions(
+                ArgumentMatchers.anyString(), ArgumentMatchers.<ObjectListOptions>any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "s3://bucket/",
+            "s3://bucket/dir/",
+            "s3://bucket/dir/*.csv",
+            "s3://bucket/dir/file?.csv",
+            "s3://bucket/dir/file\\*.csv",
+            "s3://bucket/dir/./part.csv",
+            "s3://bucket/dir/../part.csv",
+            "s3://bucket/{/,a}foo.csv",
+            "s3://bucket/dir/file[ab&&bc].csv"
+    })
+    void globListWithLimit_unsafeOrNonDeterministicPatternsFallBackToList(String uri) throws IOException {
+        S3FileSystem deterministicFs = newFileSystemWithDeterministicHeadOptions(true, 100, false);
+        Mockito.doReturn(new RemoteObjects(List.of(), false, null)).when(mockStorage).listObjectsWithOptions(
+                ArgumentMatchers.anyString(), ArgumentMatchers.<ObjectListOptions>any());
+
+        deterministicFs.globListWithLimit(Location.of(uri), null, 0L, 0L);
+
+        Mockito.verify(mockStorage, Mockito.never()).headObject(ArgumentMatchers.anyString());
+        Mockito.verify(mockStorage, Mockito.atLeastOnce()).listObjectsWithOptions(
+                ArgumentMatchers.anyString(), ArgumentMatchers.<ObjectListOptions>any());
     }
 
     // ------------------------------------------------------------------

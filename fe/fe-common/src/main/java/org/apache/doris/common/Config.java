@@ -3672,13 +3672,13 @@ public class Config extends ConfigBase {
             + "permission. Brace patterns {1,2,3} and non-negated bracket patterns "
             + "[abc] are expanded to concrete paths. This is useful when only "
             + "GetObject permission is granted. Set to false to fall back to the " + "original listing behavior.")
-    public static boolean s3_skip_list_for_deterministic_path = true;
+    public static volatile boolean s3_skip_list_for_deterministic_path = true;
 
     @ConfField(mutable = true, description = "Maximum number of expanded paths when using HEAD requests instead of "
             + "ListObjects. If the expanded path count exceeds this limit, falls back "
             + "to ListObjects. This prevents patterns like {1..100}/{1..100} from "
             + "triggering too many HEAD requests.")
-    public static int s3_head_request_max_paths = 100;
+    public static volatile int s3_head_request_max_paths = 100;
     @ConfField(mutable = true, description = "The host suffix whitelist for Azure endpoints (both blob and dfs), "
             + "separated by commas. The default value is "
             + ".blob.core.windows.net,.dfs.core.windows.net,.blob.core.chinacloudapi.cn"

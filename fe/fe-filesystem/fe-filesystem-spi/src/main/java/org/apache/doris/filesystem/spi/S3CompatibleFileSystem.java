@@ -35,7 +35,9 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -52,8 +54,22 @@ import java.util.regex.Pattern;
  */
 public abstract class S3CompatibleFileSystem extends ObjFileSystem {
 
+    private static final System.Logger LOG = System.getLogger(S3CompatibleFileSystem.class.getName());
+
     // Object stores do not have real directories; use a zero-byte marker with trailing slash.
     private static final String DIR_MARKER_SUFFIX = "/";
+
+    /** Per-call options for resolving deterministic object keys via HEAD; non-positive maxPaths disables HEAD. */
+    public record DeterministicHeadOptions(boolean enabled, int maxPaths) {
+        public boolean isEnabled() {
+            return enabled && maxPaths > 0;
+        }
+    }
+
+    private static final DeterministicHeadOptions DEFAULT_DETERMINISTIC_HEAD_OPTIONS =
+            new DeterministicHeadOptions(true, 100);
+    private volatile Supplier<DeterministicHeadOptions> deterministicHeadOptionsSupplier =
+            () -> DEFAULT_DETERMINISTIC_HEAD_OPTIONS;
 
     private final boolean usePathStyle;
     private final Set<String> supportedSchemes;
@@ -63,6 +79,15 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem {
         super(objStorage);
         this.usePathStyle = usePathStyle;
         this.supportedSchemes = supportedSchemes;
+    }
+
+    /**
+     * Supplies mutable host HEAD-lookup settings without rebuilding cached storage clients or
+     * rebinding provider properties. The supplier must be thread-safe and perform no I/O; each
+     * glob call snapshots it once so its entire call uses the same options.
+     */
+    public void setDeterministicHeadOptionsSupplier(Supplier<DeterministicHeadOptions> supplier) {
+        deterministicHeadOptionsSupplier = Objects.requireNonNull(supplier, "supplier");
     }
 
     @Override
@@ -872,6 +897,151 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem {
         return Pattern.compile(globToRegex(ObjectStorageGlob.expandNumericRanges(keyPattern)));
     }
 
+    private boolean canUseDeterministicHead(DeterministicHeadOptions options, String startAfter,
+            long maxBytes, long maxFiles) {
+        return options != null
+                && options.isEnabled()
+                && !usePathStyle
+                && (startAfter == null || startAfter.isEmpty())
+                && maxBytes <= 0
+                && maxFiles <= 0;
+    }
+
+    private static boolean isDirectoryOrEmptyKey(String key) {
+        return key.isEmpty()
+                || key.startsWith(DIR_MARKER_SUFFIX)
+                || key.endsWith(DIR_MARKER_SUFFIX);
+    }
+
+    /**
+     * Returns true for keys that must not be resolved via HEAD because URI parsing or
+     * path-normalizing object stores (for example Ozone FSO) can alias them to a different key.
+     */
+    private static boolean isUnsafeHeadKey(String key) {
+        if (isDirectoryOrEmptyKey(key)) {
+            return true;
+        }
+        int segmentStart = 0;
+        int length = key.length();
+        while (segmentStart < length) {
+            int slash = key.indexOf('/', segmentStart);
+            int segmentEnd = slash < 0 ? length : slash;
+            int segmentLen = segmentEnd - segmentStart;
+            if (segmentLen == 0
+                    || (segmentLen == 1 && key.charAt(segmentStart) == '.')
+                    || (segmentLen == 2 && key.charAt(segmentStart) == '.'
+                            && key.charAt(segmentStart + 1) == '.')) {
+                return true;
+            }
+            if (slash < 0) {
+                break;
+            }
+            segmentStart = slash + 1;
+        }
+        return false;
+    }
+
+    private static boolean hasGlobGroupSyntax(String pattern) {
+        return pattern.indexOf('{') >= 0
+                || pattern.indexOf('}') >= 0
+                || pattern.indexOf('[') >= 0;
+    }
+
+    /**
+     * Resolves a deterministic key pattern to sorted, deduplicated candidate keys for HEAD.
+     * Returns an empty list when the pattern must use LIST instead of HEAD.
+     */
+    static List<String> resolveDeterministicHeadKeys(String pattern, int maxPaths) {
+        if (maxPaths <= 0 || isDirectoryOrEmptyKey(pattern)
+                || pattern.indexOf('*') >= 0 || pattern.indexOf('?') >= 0 || pattern.indexOf('\\') >= 0) {
+            return List.of();
+        }
+        if (!hasGlobGroupSyntax(pattern)) {
+            return isUnsafeHeadKey(pattern) ? List.of() : List.of(pattern);
+        }
+
+        List<String> expanded = ObjectStorageGlob.expandGlobKeys(pattern, maxPaths);
+        if (expanded == null || expanded.stream().anyMatch(S3CompatibleFileSystem::isUnsafeHeadKey)) {
+            return List.of();
+        }
+        // Validate syntax (e.g. unmatched '}' or invalid ranges) and filter with the LIST matcher.
+        Pattern matcher = compileGlobPattern(pattern);
+        return expanded.stream()
+                .filter(matcher.asMatchPredicate())
+                .distinct()
+                .sorted(ObjectStorageGlob::compareUtf8Binary)
+                .toList();
+    }
+
+    private RemoteObject headObjectIfPresent(String path) throws IOException {
+        try {
+            return objStorage.headObject(path);
+        } catch (IOException e) {
+            if (isNotFoundError(e)) {
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    private static FileEntry toFileEntry(String base, RemoteObject obj) {
+        return new FileEntry(
+                Location.of(base + obj.getKey()),
+                obj.getSize(),
+                false,
+                obj.getModificationTime(),
+                List.of());
+    }
+
+    private GlobListing tryGlobListByHead(String uri, String bucket, String keyPattern, String base,
+            String startAfter, long maxBytes, long maxFiles) {
+        DeterministicHeadOptions options = deterministicHeadOptionsSupplier.get();
+        if (!canUseDeterministicHead(options, startAfter, maxBytes, maxFiles)) {
+            return null;
+        }
+        List<String> headKeys = resolveDeterministicHeadKeys(keyPattern, options.maxPaths());
+        if (headKeys.isEmpty()) {
+            return null;
+        }
+        String listPrefix = globListPrefix(keyPattern);
+        try {
+            GlobListing listing = globListByHead(bucket, listPrefix, base, headKeys);
+            if (listing == null) {
+                LOG.log(System.Logger.Level.DEBUG,
+                        "HEAD returned no matches with ambiguous 404 for {0}, falling back to listing", uri);
+            }
+            return listing;
+        } catch (IOException | RuntimeException e) {
+            // Discard partial HEAD results and retry the complete pattern through LIST.
+            LOG.log(System.Logger.Level.WARNING,
+                    "Failed to use HEAD requests for " + uri + ", falling back to listing", e);
+            return null;
+        }
+    }
+
+    private GlobListing globListByHead(String bucket, String listPrefix, String base,
+            List<String> keys) throws IOException {
+        List<FileEntry> files = new ArrayList<>();
+        String lastMatchedKey = "";
+        boolean sawNotFound = false;
+        for (String key : keys) {
+            RemoteObject obj = headObjectIfPresent(base + key);
+            if (obj == null) {
+                sawNotFound = true;
+                continue;
+            }
+            files.add(toFileEntry(base, obj));
+            lastMatchedKey = obj.getKey();
+        }
+        // HTTP HEAD carries no error body, so S3/OSS SDKs map both missing keys and missing
+        // buckets to 404 / NoSuchKey. Any 200 OK proves the bucket exists; when zero keys
+        // matched after a 404, return null so LIST can confirm whether the bucket is missing.
+        if (files.isEmpty() && sawNotFound) {
+            return null;
+        }
+        return new GlobListing(files, bucket, listPrefix, lastMatchedKey);
+    }
+
     @Override
     public GlobListing globListWithLimit(Location path, String startAfter, long maxBytes,
             long maxFiles) throws IOException {
@@ -881,6 +1051,12 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem {
         String bucket = parsed.bucket();
         String keyPattern = parsed.key();
         String base = uriBase(uri, parsed);
+
+        GlobListing headListing = tryGlobListByHead(
+                uri, bucket, keyPattern, base, startAfter, maxBytes, maxFiles);
+        if (headListing != null) {
+            return headListing;
+        }
 
         String expandedKeyPattern = ObjectStorageGlob.expandNumericRanges(keyPattern);
         // Translate the glob to a regex and match against the raw object storage key. We do NOT
@@ -923,12 +1099,7 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem {
                             continue;
                         }
 
-                        files.add(new FileEntry(
-                                Location.of(base + obj.getKey()),
-                                obj.getSize(),
-                                false,
-                                obj.getModificationTime(),
-                                null));
+                        files.add(toFileEntry(base, obj));
                         totalSize += obj.getSize();
                         lastMatchedKey = obj.getKey();
 

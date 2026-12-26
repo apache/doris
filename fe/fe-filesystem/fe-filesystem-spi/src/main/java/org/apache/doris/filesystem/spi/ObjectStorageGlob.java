@@ -20,6 +20,7 @@ package org.apache.doris.filesystem.spi;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
@@ -70,7 +71,7 @@ public final class ObjectStorageGlob {
 
     /** Returns safe list prefixes sorted in the provider's key order. */
     public static List<String> expandedGlobListPrefixes(String globPattern, Comparator<String> keyOrder) {
-        List<String> prefixes = expandGlobListPrefixes(globPattern, true);
+        List<String> prefixes = expandGlobListPrefixes(globPattern, true, MAX_EXPANDED_GLOB_LIST_PREFIXES);
         if (prefixes == null) {
             return List.of(longestNonGlobPrefix(globPattern));
         }
@@ -79,7 +80,16 @@ public final class ObjectStorageGlob {
         return sorted;
     }
 
-    private static List<String> expandGlobListPrefixes(String globPattern, boolean allowPartialPrefix) {
+    /** Expands complete candidate keys for deterministic HEAD lookups within {@code maxExpansions}. */
+    static List<String> expandGlobKeys(String globPattern, int maxExpansions) {
+        if (maxExpansions <= 0) {
+            return null;
+        }
+        return expandGlobListPrefixes(globPattern, false, maxExpansions);
+    }
+
+    private static List<String> expandGlobListPrefixes(
+            String globPattern, boolean allowPartialPrefix, int maxExpansions) {
         List<String> prefixes = new ArrayList<>();
         prefixes.add("");
         int i = 0;
@@ -99,11 +109,12 @@ public final class ObjectStorageGlob {
                 continue;
             }
             if (c == '[') {
-                PrefixExpansion charClass = expandCharacterClass(globPattern, i);
+                int maxGroupValues = allowPartialPrefix ? maxExpansions : maxExpansions / prefixes.size();
+                PrefixExpansion charClass = expandCharacterClass(globPattern, i, allowPartialPrefix, maxGroupValues);
                 if (charClass == null) {
                     return allowPartialPrefix ? compactPrefixes(prefixes) : null;
                 }
-                prefixes = appendAlternatives(prefixes, charClass.values);
+                prefixes = appendAlternatives(prefixes, charClass.values, maxExpansions);
                 if (prefixes == null) {
                     return null;
                 }
@@ -111,11 +122,12 @@ public final class ObjectStorageGlob {
                 continue;
             }
             if (c == '{') {
-                PrefixExpansion brace = expandBraceGroup(globPattern, i);
+                int maxGroupValues = allowPartialPrefix ? maxExpansions : maxExpansions / prefixes.size();
+                PrefixExpansion brace = expandBraceGroup(globPattern, i, allowPartialPrefix, maxGroupValues);
                 if (brace == null) {
                     return allowPartialPrefix ? compactPrefixes(prefixes) : null;
                 }
-                prefixes = appendAlternatives(prefixes, brace.values);
+                prefixes = appendAlternatives(prefixes, brace.values, maxExpansions);
                 if (prefixes == null) {
                     return null;
                 }
@@ -135,9 +147,10 @@ public final class ObjectStorageGlob {
         }
     }
 
-    private static List<String> appendAlternatives(List<String> prefixes, List<String> alternatives) {
+    private static List<String> appendAlternatives(
+            List<String> prefixes, List<String> alternatives, int maxExpansions) {
         long expandedSize = (long) prefixes.size() * alternatives.size();
-        if (expandedSize > MAX_EXPANDED_GLOB_LIST_PREFIXES) {
+        if (expandedSize > maxExpansions) {
             return null;
         }
         List<String> expanded = new ArrayList<>((int) expandedSize);
@@ -149,7 +162,11 @@ public final class ObjectStorageGlob {
         return expanded;
     }
 
-    private static PrefixExpansion expandCharacterClass(String globPattern, int openIndex) {
+    private static PrefixExpansion expandCharacterClass(
+            String globPattern, int openIndex, boolean allowPartialPrefix, int maxValues) {
+        if (maxValues <= 0) {
+            return null;
+        }
         int closeIndex = findClosingBracket(globPattern, openIndex);
         if (closeIndex < 0 || closeIndex == openIndex + 1) {
             return null;
@@ -161,8 +178,11 @@ public final class ObjectStorageGlob {
         }
         // Escaped characters can be range endpoints in the full matcher. Keep a conservative
         // prefix rather than interpreting those endpoints differently during expansion.
+        // For HEAD key expansion, also reject Java regex class intersections ('&&').
+        String content = globPattern.substring(i, closeIndex);
         if (containsSurrogate(globPattern, i, closeIndex)
-                || globPattern.substring(i, closeIndex).indexOf('\\') >= 0) {
+                || content.indexOf('\\') >= 0
+                || (!allowPartialPrefix && content.contains("&&"))) {
             return null;
         }
         List<String> values = new ArrayList<>();
@@ -170,15 +190,24 @@ public final class ObjectStorageGlob {
             char current = globPattern.charAt(i);
             if (i + 2 < closeIndex && globPattern.charAt(i + 1) == '-') {
                 char rangeEnd = globPattern.charAt(i + 2);
+                char low = current <= rangeEnd ? current : rangeEnd;
+                char high = current <= rangeEnd ? rangeEnd : current;
+                if (low <= Character.MAX_SURROGATE && high >= Character.MIN_SURROGATE) {
+                    return null;
+                }
+                int rangeCount = (high - low) + 1;
+                if (rangeCount > maxValues - values.size()) {
+                    return null;
+                }
                 int step = current <= rangeEnd ? 1 : -1;
-                for (char ch = current; step > 0 ? ch <= rangeEnd : ch >= rangeEnd; ch += step) {
-                    values.add(String.valueOf(ch));
-                    if (values.size() > MAX_EXPANDED_GLOB_LIST_PREFIXES) {
-                        return null;
-                    }
+                for (int ch = current; step > 0 ? ch <= rangeEnd : ch >= rangeEnd; ch += step) {
+                    values.add(String.valueOf((char) ch));
                 }
                 i += 3;
                 continue;
+            }
+            if (values.size() >= maxValues) {
+                return null;
             }
             values.add(String.valueOf(current));
             i++;
@@ -209,7 +238,11 @@ public final class ObjectStorageGlob {
         return false;
     }
 
-    private static PrefixExpansion expandBraceGroup(String globPattern, int openIndex) {
+    private static PrefixExpansion expandBraceGroup(
+            String globPattern, int openIndex, boolean allowPartialPrefix, int maxValues) {
+        if (maxValues <= 0) {
+            return null;
+        }
         int closeIndex = findClosingBrace(globPattern, openIndex);
         if (closeIndex < 0) {
             return null;
@@ -219,17 +252,32 @@ public final class ObjectStorageGlob {
         if (alternatives.isEmpty()) {
             return null;
         }
+        boolean isMixed = alternatives.size() > 1;
         List<String> values = new ArrayList<>();
         for (String alternative : alternatives) {
-            if (containsNumericRange(alternative)) {
+            int remaining = maxValues - values.size();
+            if (remaining <= 0) {
                 return null;
             }
-            List<String> expandedAlternative = expandGlobListPrefixes(alternative, false);
+            if (allowPartialPrefix) {
+                if (containsNumericRange(alternative)) {
+                    return null;
+                }
+            } else {
+                Matcher range = numericRangeMatcher(alternative, isMixed);
+                if (range != null) {
+                    if (!appendNumericRangeValues(range, remaining, values)) {
+                        return null;
+                    }
+                    continue;
+                }
+            }
+            List<String> expandedAlternative = expandGlobListPrefixes(alternative, false, remaining);
             if (expandedAlternative == null) {
                 return null;
             }
             values.addAll(expandedAlternative);
-            if (values.size() > MAX_EXPANDED_GLOB_LIST_PREFIXES) {
+            if (values.size() > maxValues) {
                 return null;
             }
         }
@@ -383,24 +431,9 @@ public final class ObjectStorageGlob {
             if (range == null) {
                 values.add(expandNumericRanges(segment));
             } else {
-                long from;
-                long to;
-                try {
-                    from = Long.parseLong(range.group(1));
-                    to = Long.parseLong(range.group(2));
-                } catch (NumberFormatException e) {
+                if (!appendNumericRangeValues(
+                        range, MAX_EXPANDED_GLOB_LIST_PREFIXES - values.size(), values)) {
                     return content;
-                }
-                long cardinality = numericRangeCardinality(from, to);
-                if (cardinality < 0 || cardinality > MAX_EXPANDED_GLOB_LIST_PREFIXES - values.size()) {
-                    return content;
-                }
-                long step = from <= to ? 1L : -1L;
-                boolean zeroPad = hasLeadingZero(range.group(1)) || hasLeadingZero(range.group(2));
-                int width = Math.max(digitWidth(range.group(1)), digitWidth(range.group(2)));
-                for (long offset = 0; offset < cardinality; offset++) {
-                    long value = step > 0 ? from + offset : from - offset;
-                    values.add(formatRangeValue(value, width, zeroPad));
                 }
             }
             if (values.size() > MAX_EXPANDED_GLOB_LIST_PREFIXES) {
@@ -421,6 +454,33 @@ public final class ObjectStorageGlob {
 
     private static boolean containsNumericRange(String text) {
         return NUMERIC_RANGE_PATTERN.matcher(text).find();
+    }
+
+    private static boolean appendNumericRangeValues(
+            Matcher range, int maxValues, Collection<String> out) {
+        if (maxValues <= 0) {
+            return false;
+        }
+        long from;
+        long to;
+        try {
+            from = Long.parseLong(range.group(1));
+            to = Long.parseLong(range.group(2));
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        long cardinality = numericRangeCardinality(from, to);
+        if (cardinality < 0 || cardinality > maxValues) {
+            return false;
+        }
+        long step = from <= to ? 1L : -1L;
+        boolean zeroPad = hasLeadingZero(range.group(1)) || hasLeadingZero(range.group(2));
+        int width = Math.max(digitWidth(range.group(1)), digitWidth(range.group(2)));
+        for (long offset = 0; offset < cardinality; offset++) {
+            long value = step > 0 ? from + offset : from - offset;
+            out.add(formatRangeValue(value, width, zeroPad));
+        }
+        return true;
     }
 
     private static long numericRangeCardinality(long from, long to) {
