@@ -3980,7 +3980,30 @@ public class SchemaChangeHandler extends AlterHandler {
                 List<Index> indexList = indexMeta.getIndexes();
                 int schemaVersion = indexMeta.getSchemaVersion();
 
+                // Check all target partitions before submitting any jobs. A pending DROP on
+                // just one partition must not leave a partially submitted BUILD on retry.
+                List<Partition> targetPartitions = new ArrayList<>();
                 for (Partition partition : olapTable.getPartitions()) {
+                    String partitionName = partition.getName();
+                    if (invertedIndexOnPartitions.values().stream()
+                            .noneMatch(names -> names.contains(partitionName))) {
+                        continue;
+                    }
+                    if (hasIndexChangeJobOnPartition(originIndexId, db.getId(), olapTable.getId(),
+                            partition.getId(), alterIndexes)) {
+                        if (alterIndexes.stream().anyMatch(index -> index.getIndexType() == IndexType.ANN)) {
+                            throw new DdlException("partition " + partitionName
+                                    + " has an unfinished ANN index change job, please retry after it finishes.");
+                        }
+                        throw new DdlException("partition " + partitionName + " has been built specified index."
+                                            + " please check your build stmt.");
+                    }
+                    targetPartitions.add(partition);
+                }
+
+                for (Partition partition : targetPartitions) {
+                    long partitionId = partition.getId();
+                    String partitionName = partition.getName();
                     // create job
                     long jobId = Env.getCurrentEnv().getNextId();
                     IndexChangeJob indexChangeJob = new IndexChangeJob(
@@ -3989,25 +4012,6 @@ public class SchemaChangeHandler extends AlterHandler {
                     indexChangeJob.setOriginIndexId(originIndexId);
                     indexChangeJob.setAlterInvertedIndexInfo(isDropOp, alterIndexes);
                     indexChangeJob.setCloudClusterName(cloudClusterName);
-                    long partitionId = partition.getId();
-                    String partitionName = partition.getName();
-                    boolean found = false;
-                    for (Set<String> partitions : invertedIndexOnPartitions.values()) {
-                        if (partitions.contains(partitionName)) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        continue;
-                    }
-
-                    if (hasIndexChangeJobOnPartition(originIndexId, db.getId(), olapTable.getId(),
-                            partitionId, alterIndexes)) {
-                        throw new DdlException("partition " + partitionName + " has been built specified index."
-                                            + " please check your build stmt.");
-                    }
-
                     indexChangeJob.setPartitionId(partitionId);
                     indexChangeJob.setPartitionName(partitionName);
 
@@ -4108,9 +4112,8 @@ public class SchemaChangeHandler extends AlterHandler {
         return indexChangeJob.getOriginIndexId() == originIndexId
                 && indexChangeJob.getDbId() == dbId
                 && indexChangeJob.getTableId() == tableId
-                && ((Config.isNotCloudMode() && indexChangeJob.hasAlterInvertedIndex(alterIndexes))
-                || Config.isCloudMode())
-                && !indexChangeJob.isDone();
+                && !indexChangeJob.isDone()
+                && (Config.isCloudMode() || indexChangeJob.hasAlterInvertedIndex(alterIndexes));
     }
 
     // Throws if the BE can keep rowsets of the partition in remote storage, where it does not drop an index.

@@ -119,6 +119,12 @@ public class IndexDefinition {
         this.comment = comment;
     }
 
+    IndexDefinition(String name, PartitionNamesInfo partitionNames, Index index) {
+        this(name, false, index.getColumns(), index.getIndexType().name(),
+                index.getProperties(), index.getComment());
+        this.partitionNames = partitionNames;
+    }
+
     /**
      * constructor for build index
      */

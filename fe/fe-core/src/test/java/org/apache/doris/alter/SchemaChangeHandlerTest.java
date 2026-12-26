@@ -1682,6 +1682,51 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testAnnReplacementConflictsOnlyOnSameColumnAndPartition() throws Exception {
+        createTable("CREATE TABLE test.sc_ann_replace (id INT, embedding ARRAY<FLOAT> NOT NULL, "
+                + "other_vec ARRAY<FLOAT> NOT NULL, INDEX idx_new (embedding) USING ANN "
+                + "PROPERTIES('dim'='3','index_type'='hnsw','metric_type'='inner_product')) "
+                + "DUPLICATE KEY(id) PARTITION BY RANGE(id) (PARTITION p1 VALUES LESS THAN (10), "
+                + "PARTITION p2 VALUES LESS THAN (20)) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1')");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable table = (OlapTable) db.getTableOrMetaException("sc_ann_replace", Table.TableType.OLAP);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        // Leave DROP pending on the last partition visited, without scheduling it.
+        List<Partition> partitions = Lists.newArrayList(table.getPartitions());
+        Partition pending = partitions.get(1);
+        Index old = new Index(10, "idx_old", List.of("Embedding"), IndexType.ANN, Map.of(), "");
+        IndexChangeJob drop = new IndexChangeJob(Env.getCurrentEnv().getNextId(), db.getId(), table.getId(),
+                table.getName(), 1000L, 0, table.getBaseSchema(), table.getIndexes());
+        drop.setOriginIndexId(table.getBaseIndexId());
+        drop.setPartitionId(pending.getId());
+        drop.setPartitionName(pending.getName());
+        drop.setAlterInvertedIndexInfo(true, List.of(old));
+        handler.getIndexChangeJobs().put(drop.getJobId(), drop);
+        try {
+            String build = "BUILD INDEX idx_new ON test.sc_ann_replace";
+            Exception error = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(build));
+            Assertions.assertTrue(error.getMessage().contains("has an unfinished ANN index change job"),
+                    error.getMessage());
+            Assertions.assertTrue(handler.getIndexChangeJobs().values().stream()
+                    .noneMatch(job -> job.getTableId() == table.getId() && job != drop));
+            drop.setJobState(IndexChangeJob.JobState.RUNNING);
+            Index other = new Index(11, "other", List.of("other_vec"), IndexType.ANN, Map.of(), "");
+            Index inverted = new Index(12, "text", List.of("embedding"), IndexType.INVERTED, Map.of(), "");
+            Assertions.assertFalse(drop.hasAlterInvertedIndex(List.of(other, inverted)));
+            Assertions.assertTrue(drop.hasAlterInvertedIndex(table.getIndexes()));
+            executeNereidsSql(build + " PARTITION (" + partitions.get(0).getName() + ")");
+            Assertions.assertTrue(handler.getIndexChangeJobs().values().stream()
+                    .anyMatch(job -> job.getPartitionId() == partitions.get(0).getId()));
+            drop.setJobState(IndexChangeJob.JobState.FINISHED);
+            Assertions.assertFalse(handler.hasIndexChangeJobOnPartition(table.getBaseIndexId(), db.getId(),
+                    table.getId(), pending.getId(), table.getIndexes()));
+        } finally {
+            handler.getIndexChangeJobs().remove(drop.getJobId());
+        }
+    }
+
+    @Test
     public void testIndexChangeConflictFollowsRenamedPartition() throws Exception {
         String tableName = "sc_index_change_renamed_partition";
         dropTable("test." + tableName, false);

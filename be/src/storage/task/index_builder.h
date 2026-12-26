@@ -38,6 +38,7 @@ class IndexColumnWriter;
 class IndexFileWriter;
 } // namespace segment_v2
 
+class ReadSchema;
 class StorageEngine;
 class RowsetWriter;
 
@@ -87,6 +88,8 @@ public:
             bool source_container_has_blob, SniiIndexRewritePlan* plan);
 
 private:
+    using WriterSign = std::pair<int64_t, int64_t>;
+
     // SNII counterpart of the V1/V2 build branch in handle_single_rowset: plans
     // the rewrite per segment, inherits the source container's physical prefix
     // once, and builds only the missing indexes -- one raw column read per
@@ -108,24 +111,28 @@ private:
                                            const segment_v2::SegmentSharedPtr& seg_ptr);
     // Feeds one block into the SNII build writers. group_writer_signs parallels
     // plan.build_columns: entry g holds the writer signs fed from block position g.
-    Status _write_snii_index_data(
-            const TabletSchemaSPtr& tablet_schema, Block* block, const SniiIndexRewritePlan& plan,
-            const std::vector<std::vector<std::pair<int64_t, int64_t>>>& group_writer_signs);
-    Status _write_inverted_index_data(TabletSchemaSPtr tablet_schema, int64_t segment_idx,
-                                      Block* block);
+    Status _write_snii_index_data(const TabletSchemaSPtr& tablet_schema, Block* block,
+                                  const SniiIndexRewritePlan& plan,
+                                  const std::vector<std::vector<WriterSign>>& group_writer_signs);
+    Status _create_index_writer(const TabletColumn& column, const TabletIndex& index,
+                                IndexFileWriter* file_writer, int64_t segment_id,
+                                std::vector<WriterSign>* signs);
+    Result<segment_v2::IndexColumnWriter*> _get_index_writer(const WriterSign& sign) const;
+    Status _write_inverted_index_data(const ReadSchema& schema,
+                                      const std::vector<WriterSign>& writer_signs, Block* block);
     // Feeds a block's column to one index writer; `nested` has its Nullable
     // wrapper peeled and `null_map` is that wrapper's map, or nullptr. CHAR reads
     // back without its padding: `pad_char` feeds it padded to its length, as on
     // load, which the CLucene and BKD writers expect; SNII cuts a value at its
     // first '\0' and is fed CHAR as it reads back.
-    Status _add_column(const std::pair<int64_t, int64_t>& index_writer_sign,
-                       const TabletColumn& column, const IColumn& nested, const uint8_t* null_map,
-                       size_t num_rows, bool pad_char);
+    Status _add_column(const WriterSign& index_writer_sign, const TabletColumn& column,
+                       const IColumn& nested, const uint8_t* null_map, size_t num_rows,
+                       bool pad_char);
     // ARRAY columns: the item column plus the per-row element counts, rebuilt
     // once for every writer on the column with a per-block base of 0 -- the
     // writers only read differences.
-    Status _add_array(const std::vector<std::pair<int64_t, int64_t>>& index_writer_signs,
-                      const TabletColumn* column, const IColumn& array_column, size_t num_rows);
+    Status _add_array(const std::vector<WriterSign>& index_writer_signs, const TabletColumn* column,
+                      const IColumn& array_column, size_t num_rows);
 
 private:
     // Storage cells of the scalar batches and array rows fed to the index writers.
@@ -142,7 +149,7 @@ private:
     std::vector<PendingRowsetGuard> _pending_rs_guards;
     std::vector<RowsetReaderSharedPtr> _input_rs_readers;
     // "<segment_id, index_id>" -> IndexColumnWriter
-    std::unordered_map<std::pair<int64_t, int64_t>, std::unique_ptr<segment_v2::IndexColumnWriter>>
+    std::unordered_map<WriterSign, std::unique_ptr<segment_v2::IndexColumnWriter>>
             _index_column_writers;
     std::unordered_map<int64_t, std::unique_ptr<IndexFileWriter>> _index_file_writers;
     // <rowset_id, segment_id>

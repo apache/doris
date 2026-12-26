@@ -44,6 +44,7 @@
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/schema.h"
 #include "storage/segment/array_index_input.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
@@ -1695,6 +1696,68 @@ TEST_F(IndexBuilderTest, BuildAnnIndexAfterWritingDataTest) {
     }
     EXPECT_EQ(new_idx_file_count, 1) << "New directory should contain exactly 1 .idx files";
     EXPECT_EQ(new_dat_file_count, 1) << "New directory should contain exactly 1 .dat file";
+
+    // Force the order where a replacement BUILD reaches the tablet before the old DROP.
+    auto replacement = ann_index;
+    replacement.__set_index_id(2);
+    replacement.__set_index_name("replacement");
+    replacement.properties["metric_type"] = "inner_product";
+    IndexBuilder rebuild(*_engine_ref, _tablet, _columns, {replacement});
+    ASSERT_TRUE(rebuild.init().ok());
+    const auto conflict = rebuild.do_build_inverted_index();
+    ASSERT_TRUE(conflict.is<ErrorCode::INVALID_ARGUMENT>()) << conflict;
+    EXPECT_THAT(conflict.msg(), testing::HasSubstr("column arr1 already has ANN index 1"));
+    EXPECT_TRUE(rebuild._output_rowsets.empty());
+    ASSERT_EQ(builder._output_rowsets.size(), 1U);
+    const auto& schema = *builder._output_rowsets.front()->tablet_schema();
+    EXPECT_TRUE(schema.has_inverted_index_with_index_id(1));
+    EXPECT_FALSE(schema.has_inverted_index_with_index_id(2));
+}
+
+TEST_F(IndexBuilderTest, AnnLookupMatchesRequestedIdOnSameColumn) {
+    auto schema = create_ann_tablet_schema();
+    for (int64_t id : {1, 2}) {
+        auto request = create_build_index(id, fmt::format("idx_{}", id), "arr1", 1, {});
+        request.__set_index_type(TIndexType::ANN);
+        TabletIndex index;
+        index.init_from_thrift(request, {1});
+        schema->append_index(std::move(index));
+    }
+    const auto& column = schema->column(0);
+    const auto* second = schema->ann_index(column, 2);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second->index_id(), 2);
+    EXPECT_EQ(schema->ann_index(column, 3), nullptr);
+    EXPECT_EQ(schema->ann_index(2, "", 2), nullptr);
+}
+
+TEST_F(IndexBuilderTest, MissingIndexWriterReturnsError) {
+    IndexBuilder builder(*_engine_ref, _tablet, {}, {});
+    auto schema = create_ann_tablet_schema();
+    Block block = schema->create_storage_block();
+    const auto status =
+            builder._write_inverted_index_data(ReadSchema(schema->columns()), {{7, 42}}, &block);
+    ASSERT_TRUE(status.is<ErrorCode::INTERNAL_ERROR>()) << status;
+    EXPECT_THAT(status.msg(), testing::HasSubstr("segment 7, index 42"));
+    EXPECT_TRUE(builder._index_column_writers.empty());
+}
+
+TEST_F(IndexBuilderTest, BuildIndexSkipsMissingColumnBeforeProjectedColumn) {
+    TabletSharedPtr tablet;
+    ASSERT_NO_FATAL_FAILURE(
+            create_rows_after_all_empty_block(InvertedIndexStorageFormatPB::V2, 15704, &tablet));
+    std::vector<RowsetSharedPtr> output;
+    const auto status = build_snii_index(tablet,
+                                         {create_build_index(1, "idx_missing", "missing", -1, {}),
+                                          create_build_index(2, "idx_tags", "tags", 2, {})},
+                                         &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.size(), 1U);
+    EXPECT_FALSE(output.front()->tablet_schema()->has_inverted_index_with_index_id(1));
+    const int first = empty_rows_before_items();
+    EXPECT_EQ(clucene_terms(output.front(), 2, 2),
+              (std::vector<std::pair<std::string, std::vector<int>>> {{"a", {first, first + 1}},
+                                                                      {"b", {first + 1}}}));
 }
 
 TEST_F(IndexBuilderTest, AddIndexWhenOneExistsTest) {
@@ -3687,7 +3750,8 @@ TEST_F(IndexBuilderTest, BuildIndexFeedsCharPaddedToItsLength) {
     }
     block.set_columns(std::move(columns));
 
-    const Status st = builder._write_inverted_index_data(tablet_schema, 0, &block);
+    const Status st = builder._write_inverted_index_data(ReadSchema(tablet_schema->columns()),
+                                                         {{0, 1}, {0, 2}}, &block);
     ASSERT_TRUE(st.ok()) << st;
     using Values = std::vector<std::optional<std::string>>;
     EXPECT_EQ(char_values,

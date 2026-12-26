@@ -28,6 +28,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
@@ -179,6 +180,13 @@ public class IndexChangeJob implements Writable {
         for (Index inputIndex : inputAlterInvertedIndexes) {
             for (Index existIndex : this.alterInvertedIndexes) {
                 if (inputIndex.getIndexId() == existIndex.getIndexId()) {
+                    return true;
+                }
+                // DROP removes the old definition from the catalog before it removes it from rowsets.
+                // A replacement ANN index has a new ID but needs the same single slot on the column.
+                if (inputIndex.getIndexType() == IndexType.ANN && existIndex.getIndexType() == IndexType.ANN
+                        && inputIndex.getColumns().stream().anyMatch(column ->
+                                existIndex.getColumns().stream().anyMatch(column::equalsIgnoreCase))) {
                     return true;
                 }
             }
