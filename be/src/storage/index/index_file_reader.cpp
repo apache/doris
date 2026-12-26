@@ -527,24 +527,27 @@ Status IndexFileReader::index_file_exist(const TabletIndex* index_meta, bool* re
                 _index_path_prefix, index_meta->index_id(), index_meta->get_index_suffix());
         return _fs->exists(index_file_path, res);
     } else if (_storage_format == InvertedIndexStorageFormatPB::SNII) {
+        {
+            std::shared_lock<std::shared_mutex> lock(_mutex);
+            if (_snii_segment_reader != nullptr) {
+                return _snii_segment_reader->index_exists(
+                        cast_set<uint64_t>(index_meta->index_id()), index_meta->get_index_suffix(),
+                        res);
+            }
+        }
         auto index_file_path = InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix);
         RETURN_IF_ERROR(_fs->exists(index_file_path, res));
         if (!*res) {
             return Status::OK();
         }
-        std::shared_lock<std::shared_mutex> lock(_mutex);
-        if (_snii_segment_reader == nullptr) {
-            // The container is on disk but this reader never opened it, so we
-            // cannot tell whether the index is in there. Answering "absent"
-            // would make a BUILD INDEX rewrite drop it silently; report the real
-            // condition instead, as the V2 branch below does.
-            *res = false;
-            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>(
-                    "SNII idx file {} exists but is not opened",
-                    InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix));
-        }
-        return _snii_segment_reader->index_exists(cast_set<uint64_t>(index_meta->index_id()),
-                                                  index_meta->get_index_suffix(), res);
+        // The container is on disk but this reader never opened it, so we
+        // cannot tell whether the index is in there. Answering "absent"
+        // would make a BUILD INDEX rewrite drop it silently; report the real
+        // condition instead, as the V2 branch below does.
+        *res = false;
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>(
+                "SNII idx file {} exists but is not opened",
+                InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix));
     } else {
         std::shared_lock<std::shared_mutex> lock(_mutex); // Lock for reading
         if (_stream == nullptr) {
