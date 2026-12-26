@@ -298,6 +298,28 @@ Result<bool> VariantColumnReader::sparse_stats_may_hide_path(const PathInData& p
     // Keep empty paths conservative for older layouts and omitted metadata above.
     const bool v2 = _tablet_schema->column_by_uid(_root_unique_id).variant_serialize_type() ==
                     VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    // V2 caps statistics per bucket. The merged count can reach the limit
+    // even though no bucket did. A backfilled schema may have a different
+    // limit, so also account for every physical key using footer counts.
+    if (v2 && _binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_SPARSE &&
+        _statistics->has_sparse_shard &&
+        !_statistics->has_capped_sparse_statistics(_variant_sparse_column_statistics_size)) {
+        uint64_t physical_keys = 0;
+        for (uint32_t bucket = 0; bucket < _binary_column_reader->num_buckets(); ++bucket) {
+            const auto map = _binary_column_reader->select_reader(bucket);
+            if (!map || map->_sub_readers.empty()) {
+                return true;
+            }
+            physical_keys += map->_sub_readers.front()->num_rows();
+        }
+        uint64_t recorded_keys = 0;
+        for (const auto& [_, count] : _statistics->sparse_column_non_null_size) {
+            recorded_keys += count;
+        }
+        if (recorded_keys == physical_keys) {
+            return false;
+        }
+    }
     const auto may_contain_path = [&](std::string_view key) {
         return (!v2 && key.empty()) || matches_path(key);
     };
