@@ -390,6 +390,9 @@ if (NOT OS_MACOSX) # MACOSX's lld will core dump
 endif()
 
 
+include(cmake/regexp_jit.cmake)
+doris_add_regexp_jit_dependencies()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_C_STANDARD 17)
 
