@@ -73,5 +73,33 @@ suite("test_variant_search_rename_score", "p0") {
         sql """INSERT INTO ${tableName} VALUES (5, parse_to_variant('{"s":"fresh"}'))"""
         check("payload", "fresh", [5], 5)
         check("payload", "hit", [1, 4], 5)
+
+        // Keep the same slot for x.s in both plans by projecting c.k only in the
+        // first. Renaming b to x must not reuse a's cached rows for either term.
+        def reuse = tableName + "_reuse"
+        def col = 'VARIANT<PROPERTIES("variant_max_subcolumns_count"="2", "variant_enable_doc_mode"="false", "variant_doc_materialization_min_rows"="0")>'
+        sql "DROP TABLE IF EXISTS ${reuse}"
+        sql """CREATE TABLE ${reuse} (
+            id INT NOT NULL, c ${col}, a ${col}, b ${col},
+            INDEX idx_a(a) USING INVERTED PROPERTIES("parser"="english", "norms"="true"),
+            INDEX idx_b(b) USING INVERTED PROPERTIES("parser"="english", "norms"="true")
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES("replication_num"="1", "inverted_index_storage_format"="${format}",
+                   "disable_auto_compaction"="true", "light_schema_change"="true")"""
+        sql """INSERT INTO ${reuse} VALUES (1, parse_to_variant('{"k":"ok"}'),
+            parse_to_variant('{"s":"hit"}'), parse_to_variant('{"s":"other"}'))"""
+        sql "SET enable_inverted_index_query_cache = true"
+        sql "ALTER TABLE ${reuse} RENAME COLUMN a x"
+        def checkBinding = { String projection, String expected ->
+            ["hit", "other"].each { term ->
+                def query = "SELECT ${projection} FROM ${reuse} WHERE SEARCH('x.s:${term}')"
+                def ids = term == expected ? [1] : []
+                2.times { assertEquals(ids, sql(query).collect { it[0] }) }
+            }
+        }
+        checkBinding("id,c['k']", "hit")
+        sql "ALTER TABLE ${reuse} RENAME COLUMN x y"
+        sql "ALTER TABLE ${reuse} RENAME COLUMN b x"
+        checkBinding("id", "other")
     }
 }

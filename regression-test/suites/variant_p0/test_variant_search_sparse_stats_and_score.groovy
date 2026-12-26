@@ -126,6 +126,20 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
         (13, parse_to_variant('${largeKeys}'))"""
     checkLabelUnavailable()
 
+    // An empty member in either the key dictionary or the PLAIN tail is unrelated
+    // to label_Key. The first row fills the sparse statistics in both cases.
+    ['{"hot":1,"aaa_noise":1}', largeKeys].each { first ->
+        sql "TRUNCATE TABLE ${tbl}"
+        sql """INSERT INTO ${tbl} VALUES
+            (14, parse_to_variant('${first}')),
+            (15, parse_to_variant('{"hot":2,"":2}'))"""
+        assertEquals([], sql("""SELECT id FROM ${tbl} WHERE SEARCH('mixedRoot.label_Key:hit')"""))
+        def missing = "SEARCH('NOT mixedRoot.label_Key:hit')"
+        assertEquals([[14], [15]], sql("SELECT id FROM ${tbl} WHERE ${missing} ORDER BY id"))
+        assertEquals([[15, 2]], sql("""SELECT id, CAST(mixedRoot['hot'] AS INT) FROM ${tbl}
+            WHERE ${missing} AND CAST(mixedRoot['hot'] AS INT) = 2"""))
+    }
+
     // Pin both keys for the inherited parent index even when dynamic paths remain sparse.
     // A lower-case parent makes the dotted scalar collide with the logical name too.
     [["mixedRoot", "'string_*':TEXT,"], ["mixedRoot", ""], ["mixedroot", ""]].each { parent, template ->

@@ -66,13 +66,18 @@
 #include "storage/index/inverted/snii/stats/snii_stats_provider.h"
 #include "storage/index/inverted/snii/writer/snii_compound_writer.h"
 #include "storage/rowset/rowset.h"
+#include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_reader.h"
+#include "storage/rowset/rowset_writer.h"
+#include "storage/storage_engine.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/index_storage_test_util.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/tmp_file_dirs_util.h"
+#include "testutil/variant_util.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 #include "util/time.h"
@@ -472,16 +477,21 @@ protected:
         return tablet_schema;
     }
 
-    // Writes `rows`, the rows of `null_rows` as NULL whatever their value.
-    Status write_legacy_v3_segment(const TabletSchemaSPtr& tablet_schema,
-                                   const std::string& segment_path, size_t column_ordinal = 0,
-                                   const std::vector<std::string>& rows = {"alpha beta"},
-                                   const std::set<size_t>& null_rows = {}) {
+    Status install_tmp_file_dirs() {
         std::vector<StorePath> paths;
         paths.emplace_back(test_dir_, 1024);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         RETURN_IF_ERROR(tmp_file_dirs->init());
         _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
+        return Status::OK();
+    }
+
+    // Writes `rows`, the rows of `null_rows` as NULL whatever their value.
+    Status write_legacy_v3_segment(const TabletSchemaSPtr& tablet_schema,
+                                   const std::string& segment_path, size_t column_ordinal = 0,
+                                   const std::vector<std::string>& rows = {"alpha beta"},
+                                   const std::set<size_t>& null_rows = {}) {
+        RETURN_IF_ERROR(install_tmp_file_dirs());
 
         const std::string index_path_prefix {
                 segment_v2::InvertedIndexDescriptor::get_index_file_path_prefix(segment_path)};
@@ -986,6 +996,83 @@ TEST_F(CollectionStatisticsTest, RenamedVariantReadsOldCluceneFieldUnderQueryKey
     expect_collected_term(L"2.payload.host", L"alpha", 1);
     expect_no_collected_tokens(L"2.v.host");
     expect_no_collected_term(L"2.v.host", L"alpha");
+}
+
+TEST_F(CollectionStatisticsTest, BackfilledVariantSchemaRecoversZeroHitSegmentFromFooter) {
+    ASSERT_TRUE(install_tmp_file_dirs().ok());
+    EngineOptions engine_options;
+    StorageEngine engine(engine_options);
+    index_storage_test::IndexTabletOptions options;
+    options.index_storage_format = InvertedIndexStorageFormatPB::V3;
+    auto& root = options.variant_columns.emplace_back();
+    root.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    options.inverted_indexes.push_back(index_storage_test::IndexSpec::column_index(
+            2, "idx", root.unique_id, {{"parser", "english"}, {"norms", "true"}}));
+
+    std::vector<RowsetSharedPtr> written;
+    for (const auto& name : {"v", "mixedRoot"}) {
+        root.name = name;
+        RowsetWriterContext ctx;
+        ctx.rowset_id = engine.next_rowset_id();
+        ctx.tablet_schema = index_storage_test::build_tablet_schema(options);
+        ctx.tablet_path = test_dir_;
+        ctx.rowset_state = VISIBLE;
+        ctx.write_type = DataWriteType::TYPE_DIRECT;
+        auto writer = RowsetFactory::create_rowset_writer(engine, ctx, false);
+        ASSERT_TRUE(writer.has_value()) << writer.error();
+        Block block = ctx.tablet_schema->create_storage_block();
+        {
+            auto guard = block.mutate_columns_scoped();
+            auto& columns = guard.mutable_columns();
+            auto& values = assert_cast<ColumnVariantV2&>(*columns[1]);
+            VariantUtil::insert_json_rows(
+                    values, {root.name == "v" ? R"({"s":"pear"})" : R"({"s":"hit"})"});
+            columns[0]->insert_default();
+        }
+        ASSERT_TRUE(writer.value()->add_block(&block).ok());
+        ASSERT_TRUE(writer.value()->flush().ok());
+        ASSERT_TRUE(writer.value()->build(written.emplace_back()).ok());
+    }
+
+    // Simulate a schema backfill. Both rowsets now say mixedRoot. Only the original
+    // footer can identify v.s in the first segment, which still contributes to N.
+    auto schema = index_storage_test::build_tablet_schema(options);
+    auto meta = std::make_shared<RowsetMeta>();
+    ASSERT_TRUE(meta->init(written.front()->rowset_meta().get()));
+    meta->set_tablet_schema(schema);
+    RowsetSharedPtr reopened;
+    ASSERT_TRUE(RowsetFactory::create_rowset(schema, test_dir_, meta, &reopened).ok());
+    ASSERT_EQ(reopened->tablet_schema()->column_by_uid(2).name(), "mixedRoot");
+
+    TSearchClause clause;
+    clause.__set_clause_type("TERM");
+    clause.__set_field_name("mixedRoot.s");
+    clause.__set_value("hit");
+    TSearchFieldBinding binding;
+    binding.__set_field_name(clause.field_name);
+    binding.__set_slot_index(0);
+    binding.__set_is_variant_subcolumn(true);
+    binding.__set_parent_field_name(root.name);
+    binding.__set_subcolumn_path("s");
+    auto contexts = create_search_contexts(clause, {binding});
+    auto status = stats_->collect_full_collection(runtime_state_.get(), {reopened, written.back()},
+                                                  schema, contexts, nullptr);
+    ASSERT_TRUE(status.ok()) << status;
+    expect_collected_stats(L"2.mixedroot.s", 2, 2);
+    expect_collected_term(L"2.mixedroot.s", L"hit", 1);
+    expect_no_collected_tokens(L"2.v.s");
+
+    // V1 has no footer recovery. Keep the original binding instead of collecting
+    // only the new, lowercased segment's statistics.
+    root.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
+    CollectInfoMap infos;
+    ASSERT_TRUE(stats_->extract_collect_info(runtime_state_.get(), contexts,
+                                             index_storage_test::build_tablet_schema(options),
+                                             &infos)
+                        .ok());
+    ASSERT_EQ(infos.size(), 1);
+    EXPECT_EQ(infos.begin()->first, L"2.mixedRoot.s");
+    EXPECT_TRUE(infos.begin()->second.variant_relative_path.empty());
 }
 
 TEST_F(CollectionStatisticsTest, MissingFieldIndexPreservesOtherFieldStatistics) {
