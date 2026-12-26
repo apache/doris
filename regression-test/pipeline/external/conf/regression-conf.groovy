@@ -267,6 +267,9 @@ hudiHmsPort=19083
 hudiMinioPort=19100
 hudiMinioAccessKey="minio"
 hudiMinioSecretKey="minio123"
+// Optional: fully qualified Hudi MOR table containing a delta-log-only file slice.
+// Example: catalog_name.database_name.table_name
+hudiEmptyBaseFileTable=""
 
 // Keep rootless CI exclusions opt-in; other external-test environments are unchanged.
 // Do not append a second private excludeSuites assignment after loading this file.
