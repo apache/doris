@@ -832,6 +832,7 @@ class IvmNormalizeUniqKeysMTMVTest {
 
     @Test
     void testWrappedAggStateCarriersPerFunction() {
+        scan.getTable().getColumn("name").setIsAllowNull(true);
         Slot idSlot = scan.getOutput().get(0);
         Slot nameSlot = scan.getOutput().get(1);
         List<String> groupCount = ImmutableList.of(Column.IVM_AGG_COUNT_COL);
@@ -865,6 +866,7 @@ class IvmNormalizeUniqKeysMTMVTest {
                         IvmUtil.ivmAggHiddenColumnName(0, "SUM"), IvmUtil.ivmAggHiddenColumnName(0, "COUNT"))),
                 Pair.of(new BitmapUnionCount(new BitmapFromString(nameSlot)), concat(groupCount,
                         IvmUtil.ivmAggHiddenColumnName(0, "BITMAP_UNION"))),
+                Pair.of(new Count(idSlot), groupCount),
                 Pair.of(new Count(), groupCount));
 
         for (Pair<AggregateFunction, List<String>> shape : shapes) {
@@ -904,6 +906,24 @@ class IvmNormalizeUniqKeysMTMVTest {
                         IvmUtil.ivmAggHiddenColumnName(0, "COUNT"),
                         IvmUtil.ivmAggHiddenColumnName(0, "SUM")),
                 hiddenAggColumnNames(result));
+    }
+
+    @Test
+    void testNonNullableCountPreservesLegacyCarrierOnRefresh() {
+        Slot idSlot = scan.getOutput().get(0);
+        Alias countAlias = new Alias(new Count(idSlot), "cnt_id");
+        Alias wrapped = new Alias(new org.apache.doris.nereids.trees.expressions.Multiply(
+                countAlias.toSlot(), new IntegerLiteral(100)), "scaled");
+        LogicalAggregate<Plan> agg = new LogicalAggregate<>(ImmutableList.of(),
+                ImmutableList.of(countAlias), true, Optional.empty(), scan);
+        LogicalProject<Plan> project = new LogicalProject<>(ImmutableList.of(wrapped), agg);
+        String carrier = IvmUtil.ivmAggHiddenColumnName(0, "COUNT");
+        MTMV legacy = Mockito.mock(MTMV.class);
+        Mockito.when(legacy.getColumn(carrier)).thenReturn(new Column());
+        Plan result = new IvmNormalizeUniqKeysMTMV().normalize(project,
+                newJobContextForRoot(project, true, Collections.emptySet(),
+                        Optional.of(IvmRewriteContext.normalize(legacy))));
+        Assertions.assertEquals(ImmutableList.of(Column.IVM_AGG_COUNT_COL, carrier), hiddenAggColumnNames(result));
     }
 
     @Test
@@ -1062,6 +1082,7 @@ class IvmNormalizeUniqKeysMTMVTest {
 
     @Test
     void testCountExprProducesCountExprType() {
+        scan.getTable().getColumn("name").setIsAllowNull(true);
         Slot nameSlot = scan.getOutput().get(1);
         Alias countExprAlias = new Alias(new Count(nameSlot), "cnt_name");
         List<NamedExpression> outputs = ImmutableList.of(countExprAlias);

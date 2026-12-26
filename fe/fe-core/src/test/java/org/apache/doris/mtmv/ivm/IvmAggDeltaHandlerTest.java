@@ -214,6 +214,7 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     }
 
     private LogicalAggregate<LogicalOlapScan> buildScalarMixedAgg(LogicalOlapScan scan) {
+        scan.getTable().getColumn("name").setIsAllowNull(true);
         Slot idSlot = scan.getOutput().get(0);
         Slot nameSlot = scan.getOutput().get(1);
         return new LogicalAggregate<>(
@@ -461,8 +462,27 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     }
 
     @Test
+    void testNonNullableCountUsesOnlyGroupCount() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        Alias countAlias = new Alias(new Count(idSlot), "cnt_id");
+        AggRewriteResult result = rewriteAgg(new LogicalAggregate<>(ImmutableList.of(idSlot),
+                ImmutableList.of(idSlot, new Alias(new Count(), "cnt"), countAlias),
+                true, java.util.Optional.empty(), scan));
+        LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) getDeltaTopProject(result).child();
+        Assertions.assertEquals(2, deltaAgg.getOutputExpressions().size());
+        Assertions.assertEquals(Column.IVM_DELTA_GROUP_COUNT_COL, deltaAgg.getOutput().get(1).getName());
+        LogicalProject<?> apply = getApplyProject(result);
+        Expression groupCount = findProjectExpression(apply, Column.IVM_AGG_COUNT_COL).child(0);
+        Assertions.assertEquals(groupCount, findProjectExpression(apply, "cnt").child(0));
+        Assertions.assertEquals(groupCount, findProjectExpression(apply, "cnt_id").child(0));
+    }
+
+    @Test
     void testCountExprAggProducesHiddenCountState() {
-        AggRewriteResult result = rewriteAgg(buildCountExprAgg(buildScan()));
+        LogicalOlapScan scan = buildScan();
+        scan.getTable().getColumn("name").setIsAllowNull(true);
+        AggRewriteResult result = rewriteAgg(buildCountExprAgg(scan));
         LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) getDeltaTopProject(result).child();
 
         Assertions.assertEquals(3, deltaAgg.getOutputExpressions().size());
