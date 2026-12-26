@@ -516,7 +516,7 @@ public class CloudEnv extends Env {
     }
 
     @Override
-    public void compactTablet(long tabletId, String type) throws DdlException {
+    public void compactTablet(long tabletId, String type, Integer maxSegmentsPerRowset) throws DdlException {
         TabletMeta tabletMeta = Env.getCurrentInvertedIndex().getTabletMeta(tabletId);
         if (tabletMeta == null) {
             throw new DdlException("Unknown tablet: " + tabletId);
@@ -570,7 +570,7 @@ public class CloudEnv extends Env {
             }
             batchTask.addTask(new CompactionTask(backendId, db.getId(), olapTable.getId(),
                     pendingTablet.partitionId, pendingTablet.indexId, pendingTablet.tabletId,
-                    pendingTablet.schemaHash, type));
+                    pendingTablet.schemaHash, type, maxSegmentsPerRowset));
         }
 
         if (batchTask.getTaskNum() == 0) {
@@ -580,8 +580,8 @@ public class CloudEnv extends Env {
     }
 
     @Override
-    public void compactTable(String dbName, String tableName, String type, List<String> partitionNames)
-            throws DdlException {
+    public void compactTable(String dbName, String tableName, String type, List<String> partitionNames,
+                             Integer maxSegmentsPerRowset) throws DdlException {
         Database db = getInternalCatalog().getDbOrDdlException(dbName);
         OlapTable olapTable = db.getOlapTableOrDdlException(tableName);
 
@@ -631,7 +631,7 @@ public class CloudEnv extends Env {
                         + ": " + e.getMessage());
             }
             CompactionTask compactionTask = new CompactionTask(beId, dbId, tableId, p.partitionId,
-                    p.indexId, p.tabletId, p.schemaHash, type);
+                    p.indexId, p.tabletId, p.schemaHash, type, maxSegmentsPerRowset);
             batchTask.addTask(compactionTask);
         }
 
