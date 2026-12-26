@@ -236,7 +236,6 @@ public class ChildrenPropertiesRegulator extends PlanVisitor<List<List<PhysicalP
      * statistics available during property regulation. Returns true if the
      * pattern should be allowed (stats pass or unavailable), false if it should
      * be banned due to unfavorable data characteristics.
-     * Mirrors the checks from the old implementBucketedPhase.
      */
     private boolean bucketedDataVolumeGatesPass(PhysicalHashAggregate<? extends Plan> aggregate) {
         Statistics inputStats = aggregate.getGroupExpression().get().childStatistics(0);
@@ -248,14 +247,16 @@ public class ChildrenPropertiesRegulator extends PlanVisitor<List<List<PhysicalP
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         double rows = inputStats.getRowCount();
 
-        // Gate 1: minimum input rows
+        // Minimum input rows
         if (sv.bucketedAggMinInputRows > 0 && rows < sv.bucketedAggMinInputRows) {
             return false;
         }
 
-        // Gate 2: high-cardinality GROUP BY columns
+        // Both ratio checks protect unbounded local tables. Frozen buckets stage excess rows
+        // for replay, but the explicit input and group-count limits still apply.
         double highCardThreshold = sv.bucketedAggHighCardThreshold;
-        if (highCardThreshold > 0) {
+        boolean checkCardinality = highCardThreshold > 0 && !AggregateUtils.canFreezeBucketedAgg(aggregate, sv);
+        if (checkCardinality) {
             for (Expression groupByKey : aggregate.getGroupByExpressions()) {
                 ColumnStatistic colStat = inputStats.findColumnStatistics(groupByKey);
                 if (colStat != null && !colStat.isUnKnown
@@ -265,14 +266,14 @@ public class ChildrenPropertiesRegulator extends PlanVisitor<List<List<PhysicalP
             }
         }
 
-        // Gate 3: max group keys (merge phase cost dominates)
+        // Maximum group count (merge phase cost dominates)
         if (sv.bucketedAggMaxGroupKeys > 0 && outputStats != null
                 && outputStats.getRowCount() > sv.bucketedAggMaxGroupKeys) {
             return false;
         }
 
-        // Gate 4: aggregation output cardinality ratio
-        if (highCardThreshold > 0 && outputStats != null
+        // Aggregation output cardinality ratio
+        if (checkCardinality && outputStats != null
                 && outputStats.getRowCount() > rows * highCardThreshold) {
             return false;
         }

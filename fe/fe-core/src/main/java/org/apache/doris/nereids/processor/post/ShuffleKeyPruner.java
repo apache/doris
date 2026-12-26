@@ -54,6 +54,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFTableSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalUnary;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalWindow;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
+import org.apache.doris.nereids.util.AggregateUtils;
 import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.collect.ImmutableList;
@@ -479,6 +480,13 @@ public class ShuffleKeyPruner extends PlanPostProcessor {
                 .map(SlotReference::getExprId)
                 .collect(Collectors.toList());
         if (newIds.size() != best.get().size() || newIds.size() >= hashSpec.getOrderedShuffledColumns().size()) {
+            return agg;
+        }
+        // Fusion removes this exchange. Pruning a key would prevent the translator from
+        // matching the full GROUP BY list and leave an exchange of unaggregated rows.
+        if (AggregateUtils.isBucketedHashAggFusible(agg, hashSpec)
+                && AggregateUtils.canFreezeBucketedAgg(agg, cascadesContext.getConnectContext().getSessionVariable())
+                && AggregateUtils.isSingleOlapScanPipeline(dist.child())) {
             return agg;
         }
         DistributionSpecHash newSpec = hashSpec.withShuffleExprs(newIds);

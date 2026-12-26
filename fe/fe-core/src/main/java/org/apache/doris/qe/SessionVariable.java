@@ -3338,7 +3338,8 @@ public class SessionVariable implements Serializable, Writable {
     public long bucketedAggMaxGroupKeys = 0;
 
     @VarAttrDef.VarAttr(name = BUCKETED_AGG_HIGH_CARD_THRESHOLD, needForward = true, description = "High-cardinality "
-            + "ratio threshold for bucketed hash aggregation. When any GROUP BY key's NDV "
+            + "ratio threshold for bucketed hash aggregation without adaptive bucket freezing. "
+            + "When any GROUP BY key's NDV "
             + "exceeds input rows * threshold, or aggregation output rows exceed input rows * threshold, "
             + "bucketed agg is skipped. Range (0, 1.0]. Default 0.3.")
     public double bucketedAggHighCardThreshold = 0.3;
