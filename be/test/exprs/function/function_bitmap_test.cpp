@@ -101,8 +101,8 @@ DECLARE_Bool(enable_set_in_bitmap_value);
 }
 
 std::string encode_bitmap_to_base64(const BitmapValue& bitmap) {
-    std::string serialized(bitmap.getSizeInBytes(), '\0');
-    bitmap.write_to(serialized.data());
+    std::string serialized;
+    bitmap.write(serialized);
     std::string encoded;
     base64_encode(serialized, &encoded);
     return encoded;
@@ -133,6 +133,10 @@ TEST(function_bitmap_test, function_bitmap_to_base64) {
     BitmapValue bitmap64_3(bits64);                    // bitmap
 
     BitmapValue empty_bitmap;
+    BitmapValue raw32(bitmap32_3);
+    BitmapValue raw64(bitmap64_3);
+    bitmap32_3.optimize();
+    bitmap64_3.optimize();
 
     EXPECT_EQ(bitmap32_1.get_type_code(), BitmapTypeCode::SINGLE32);
     EXPECT_EQ(bitmap32_2.get_type_code(), BitmapTypeCode::BITMAP32);
@@ -145,13 +149,13 @@ TEST(function_bitmap_test, function_bitmap_to_base64) {
     {
         DataSet data_set = {
                 {{&bitmap32_1}, std::string("AQEAAAA=")},
-                {{&bitmap32_2}, std::string("AjowAAACAAAAAAAAAJgAAAAYAAAAGgAAAAEAf5Y=")},
+                {{&bitmap32_2}, std::string("AjswAQAAAAAAAJgAAAABAH+W")},
                 {{&bitmap32_3}, std::string("AjswAAABAAAgAAEAAAAgAA==")},
+                {{&raw32}, encode_bitmap_to_base64(bitmap32_3)},
+                {{&raw64}, encode_bitmap_to_base64(bitmap64_3)},
                 {{&bitmap64_1}, std::string("AwAAAAABAAAA")},
-                {{&bitmap64_2},
-                 std::string("BAIAAAAAOjAAAAEAAAAAAAAAEAAAAAEAAQAAADowAAABAAAAAAAAABAAAAAAAA==")},
-                {{&bitmap64_3},
-                 std::string("BAIAAAAAOzAAAAEAAB8AAQAAAB8AAQAAADowAAABAAAAAAAAABAAAAAAAA==")},
+                {{&bitmap64_2}, std::string("BAIAAAAAOzAAAAAAAAAAAQABAAAAOzAAAAAAAAAAAAA=")},
+                {{&bitmap64_3}, std::string("BAIAAAAAOzAAAAEAAB8AAQAAAB8AAQAAADswAAAAAAAAAAAA")},
                 {{&empty_bitmap}, std::string("AA==")},
                 {{Null()}, Null()}};
 
@@ -167,6 +171,8 @@ TEST(function_bitmap_test, function_bitmap_to_base64) {
     bitmap64_2 = BitmapValue({1, (uint64_t)4294967296}); // set
     bitmap64_3 = BitmapValue(bits64);                    // bitmap
 
+    bitmap32_3.optimize();
+    bitmap64_3.optimize();
     EXPECT_EQ(bitmap32_1.get_type_code(), BitmapTypeCode::SINGLE32);
     EXPECT_EQ(bitmap32_2.get_type_code(), BitmapTypeCode::SET);
     EXPECT_EQ(bitmap32_3.get_type_code(), BitmapTypeCode::BITMAP32);
@@ -180,8 +186,7 @@ TEST(function_bitmap_test, function_bitmap_to_base64) {
                 {{&bitmap32_1}, std::string("AQEAAAA=")},
                 {{&bitmap32_3}, std::string("AjswAAABAAAgAAEAAAAgAA==")},
                 {{&bitmap64_1}, std::string("AwAAAAABAAAA")},
-                {{&bitmap64_3},
-                 std::string("BAIAAAAAOzAAAAEAAB8AAQAAAB8AAQAAADowAAABAAAAAAAAABAAAAAAAA==")},
+                {{&bitmap64_3}, std::string("BAIAAAAAOzAAAAEAAB8AAQAAAB8AAQAAADswAAAAAAAAAAAA")},
                 {{&empty_bitmap}, std::string("AA==")},
                 {{Null()}, Null()}};
 
@@ -210,6 +215,8 @@ TEST(function_bitmap_test, function_bitmap_to_base64) {
     test::set_config(config::bitmap_serialize_version, 2);
     bitmap32_3 = BitmapValue(bits32); // bitmap32
     bitmap64_3 = BitmapValue(bits64); // bitmap64
+    bitmap32_3.optimize();
+    bitmap64_3.optimize();
     EXPECT_EQ(bitmap32_3.get_type_code(), BitmapTypeCode::BITMAP32_V2);
     EXPECT_EQ(bitmap64_3.get_type_code(), BitmapTypeCode::BITMAP64_V2);
 

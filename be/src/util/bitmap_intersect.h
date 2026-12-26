@@ -56,9 +56,11 @@ public:
 
 template <>
 inline char* Helper::write_to<VecDateTimeValue>(const VecDateTimeValue& v, char* dest) {
-    *(int64_t*)dest = v.to_int64_datetime_packed();
+    int64_t packed_time = v.to_int64_datetime_packed();
+    memcpy(dest, &packed_time, DATETIME_PACKED_TIME_BYTE_SIZE);
     dest += DATETIME_PACKED_TIME_BYTE_SIZE;
-    *(int*)dest = v.type();
+    int type = v.type();
+    memcpy(dest, &type, DATETIME_TYPE_BYTE_SIZE);
     dest += DATETIME_TYPE_BYTE_SIZE;
     return dest;
 }
@@ -73,7 +75,8 @@ inline char* Helper::write_to<DecimalV2Value>(const DecimalV2Value& v, char* des
 
 template <>
 inline char* Helper::write_to<StringRef>(const StringRef& v, char* dest) {
-    *(int32_t*)dest = cast_set<int32_t>(v.size);
+    int32_t size = cast_set<int32_t>(v.size);
+    memcpy(dest, &size, sizeof(size));
     dest += 4;
     memcpy(dest, v.data, v.size);
     dest += v.size;
@@ -82,7 +85,8 @@ inline char* Helper::write_to<StringRef>(const StringRef& v, char* dest) {
 
 template <>
 inline char* Helper::write_to<std::string>(const std::string& v, char* dest) {
-    *(uint32_t*)dest = cast_set<uint32_t>(v.size());
+    uint32_t size = cast_set<uint32_t>(v.size());
+    memcpy(dest, &size, sizeof(size));
     dest += 4;
     memcpy(dest, v.c_str(), v.size());
     dest += v.size();
@@ -112,10 +116,23 @@ inline int32_t Helper::serialize_size<std::string>(const std::string& v) {
 // serialize_size end
 
 template <>
+inline void Helper::read_from<BitmapValue>(const char** src, BitmapValue* result) {
+    size_t consumed = result->deserialize_with_size(*src);
+    if (consumed == 0) {
+        throw Exception(ErrorCode::INTERNAL_ERROR, "Invalid bitmap in serialized intersection");
+    }
+    *src += consumed;
+}
+
+template <>
 inline void Helper::read_from<VecDateTimeValue>(const char** src, VecDateTimeValue* result) {
-    result->from_packed_time(*(int64_t*)(*src));
+    int64_t packed_time = 0;
+    memcpy(&packed_time, *src, DATETIME_PACKED_TIME_BYTE_SIZE);
+    result->from_packed_time(packed_time);
     *src += DATETIME_PACKED_TIME_BYTE_SIZE;
-    if (*(int*)(*src) == TIME_DATE) {
+    int type = 0;
+    memcpy(&type, *src, DATETIME_TYPE_BYTE_SIZE);
+    if (type == TIME_DATE) {
         result->cast_to_date();
     }
     *src += DATETIME_TYPE_BYTE_SIZE;
@@ -131,7 +148,8 @@ inline void Helper::read_from<DecimalV2Value>(const char** src, DecimalV2Value* 
 
 template <>
 inline void Helper::read_from<StringRef>(const char** src, StringRef* result) {
-    int32_t length = *(int32_t*)(*src);
+    int32_t length = 0;
+    memcpy(&length, *src, sizeof(length));
     *src += 4;
     *result = StringRef((char*)*src, length);
     *src += length;
@@ -139,12 +157,27 @@ inline void Helper::read_from<StringRef>(const char** src, StringRef* result) {
 
 template <>
 inline void Helper::read_from<std::string>(const char** src, std::string* result) {
-    int32_t length = *(int32_t*)(*src);
+    int32_t length = 0;
+    memcpy(&length, *src, sizeof(length));
     *src += 4;
     *result = std::string((char*)*src, length);
     *src += length;
 }
 // read_from end
+
+template <typename Map>
+void serialize_intersect(const Map& bitmaps, std::string& data) {
+    data.resize(sizeof(int32_t));
+    Helper::write_to(cast_set<int32_t>(bitmaps.size()), data.data());
+    for (const auto& [key, bitmap] : bitmaps) {
+        const size_t start = data.size();
+        const size_t key_size = Helper::serialize_size(key);
+        data.resize(start + key_size + bitmap.getSizeInBytes());
+        char* dst = Helper::write_to(key, data.data() + start);
+        const size_t written = bitmap.write_to(dst);
+        data.resize(start + key_size + written);
+    }
+}
 } // namespace detail
 
 // Calculate the intersection of two or more bitmaps
@@ -214,39 +247,17 @@ public:
         return intersect().cardinality();
     }
 
-    // the serialize size
-    size_t size() {
-        size_t size = 4;
-        for (auto& kv : _bitmaps) {
-            size += detail::Helper::serialize_size(kv.first);
-            size += kv.second.getSizeInBytes();
-        }
-        return size;
-    }
-
-    //must call size() first
-    void serialize(char* dest) {
-        char* writer = dest;
-        *(int32_t*)writer = cast_set<int32_t>(_bitmaps.size());
-        writer += 4;
-        for (auto& kv : _bitmaps) {
-            writer = detail::Helper::write_to(kv.first, writer);
-            kv.second.write_to(writer);
-            writer += kv.second.getSizeInBytes();
-        }
-    }
+    void serialize(std::string& data) const { detail::serialize_intersect(_bitmaps, data); }
 
     void deserialize(const char* src) {
         const char* reader = src;
-        int32_t bitmaps_size = *(int32_t*)reader;
-        reader += 4;
+        int32_t bitmaps_size = 0;
+        detail::Helper::read_from(&reader, &bitmaps_size);
         for (int32_t i = 0; i < bitmaps_size; i++) {
             T key;
             detail::Helper::read_from(&reader, &key);
             BitmapValue bitmap;
-            const size_t consumed = bitmap.deserialize_with_size(reader);
-            DCHECK_GT(consumed, 0);
-            reader += consumed;
+            detail::Helper::read_from(&reader, &bitmap);
             _bitmaps[key] = std::move(bitmap);
         }
     }
@@ -315,39 +326,17 @@ public:
         return intersect().cardinality();
     }
 
-    // the serialize size
-    size_t size() {
-        size_t size = 4;
-        for (auto& kv : _bitmaps) {
-            size += detail::Helper::serialize_size(kv.first);
-            size += kv.second.getSizeInBytes();
-        }
-        return size;
-    }
-
-    //must call size() first
-    void serialize(char* dest) {
-        char* writer = dest;
-        *(int32_t*)writer = cast_set<int32_t>(_bitmaps.size());
-        writer += 4;
-        for (auto& kv : _bitmaps) {
-            writer = detail::Helper::write_to(kv.first, writer);
-            kv.second.write_to(writer);
-            writer += kv.second.getSizeInBytes();
-        }
-    }
+    void serialize(std::string& data) const { detail::serialize_intersect(_bitmaps, data); }
 
     void deserialize(const char* src) {
         const char* reader = src;
-        int32_t bitmaps_size = *(int32_t*)reader;
-        reader += 4;
+        int32_t bitmaps_size = 0;
+        detail::Helper::read_from(&reader, &bitmaps_size);
         for (int32_t i = 0; i < bitmaps_size; i++) {
             std::string key;
             detail::Helper::read_from(&reader, &key);
             BitmapValue bitmap;
-            const size_t consumed = bitmap.deserialize_with_size(reader);
-            DCHECK_GT(consumed, 0);
-            reader += consumed;
+            detail::Helper::read_from(&reader, &bitmap);
             _bitmaps[key] = std::move(bitmap);
         }
     }
