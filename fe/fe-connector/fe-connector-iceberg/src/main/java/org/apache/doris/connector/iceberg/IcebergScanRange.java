@@ -22,6 +22,7 @@ import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TIcebergDeleteFileDesc;
 import org.apache.doris.thrift.TIcebergFileDesc;
+import org.apache.doris.thrift.TIcebergResidualExpr;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import org.apache.iceberg.FileContent;
@@ -127,6 +128,8 @@ public class IcebergScanRange implements ConnectorScanRange {
     // DV (content==3) only: the blob's offset/size within the puffin file.
     private final Long positionDeleteContentOffset;
     private final Long positionDeleteContentSizeInBytes;
+    // Per-file residual expression from REST server-side scan planning (field 15 on TIcebergFileDesc).
+    private final TIcebergResidualExpr residualExpr;
 
     @Override
     public long estimatedRetainedSizeInBytes() {
@@ -143,7 +146,8 @@ public class IcebergScanRange implements ConnectorScanRange {
 
     @Override
     public boolean supportsBeSplitRefinement() {
-        return serializedSplit == null && !positionDeleteSystemTableSplit && deleteFiles.isEmpty();
+        return serializedSplit == null && !positionDeleteSystemTableSplit
+                && deleteFiles.isEmpty() && residualExpr == null;
     }
 
     private IcebergScanRange(Builder builder) {
@@ -180,6 +184,11 @@ public class IcebergScanRange implements ConnectorScanRange {
         this.positionDeleteReferencedDataFilePath = builder.positionDeleteReferencedDataFilePath;
         this.positionDeleteContentOffset = builder.positionDeleteContentOffset;
         this.positionDeleteContentSizeInBytes = builder.positionDeleteContentSizeInBytes;
+        this.residualExpr = builder.residualExpr;
+    }
+
+    TIcebergResidualExpr getResidualExpr() {
+        return residualExpr;
     }
 
     @Override
@@ -452,6 +461,9 @@ public class IcebergScanRange implements ConnectorScanRange {
         if (encryption != null) {
             fileDesc.setEncryptionInfo(encryption.toThrift());
         }
+        if (residualExpr != null) {
+            fileDesc.setResidualExpr(residualExpr);
+        }
         // original_file_path = the RAW (un-normalized) data-file path; BE matches position-delete entries
         // against it (legacy setOriginalFilePath:304 uses the raw originalPath, not the normalized location).
         // This stays raw even though the range path (getPath) is scheme-normalized for BE to open.
@@ -565,6 +577,7 @@ public class IcebergScanRange implements ConnectorScanRange {
         private String positionDeleteReferencedDataFilePath;
         private Long positionDeleteContentOffset;
         private Long positionDeleteContentSizeInBytes;
+        private TIcebergResidualExpr residualExpr;
 
         public Builder path(String path) {
             this.path = path;
@@ -624,6 +637,11 @@ public class IcebergScanRange implements ConnectorScanRange {
 
         Builder encryption(IcebergFileEncryption encryption) {
             this.encryption = encryption;
+            return this;
+        }
+
+        Builder residualExpr(TIcebergResidualExpr residualExpr) {
+            this.residualExpr = residualExpr;
             return this;
         }
 

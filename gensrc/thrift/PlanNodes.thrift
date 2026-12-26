@@ -64,7 +64,9 @@ enum TPlanNodeType {
   REC_CTE_NODE = 35,
   REC_CTE_SCAN_NODE = 36,
   BUCKETED_AGGREGATION_NODE = 37,
-  LOCAL_EXCHANGE_NODE = 38
+  LOCAL_EXCHANGE_NODE = 38,
+  // Older readers must reject a fragment whose per-range filters they would otherwise skip.
+  FILE_SCAN_NODE_WITH_RANGE_FILTERS = 39
 }
 
 struct TKeyRange {
@@ -368,6 +370,65 @@ struct TIcebergDeleteFileDesc {
     12: optional TFileEncryptionInfo encryption_info;
 }
 
+// Server-side Iceberg scan planning residual expression operators.
+enum TIcebergResidualOp {
+    ALWAYS_TRUE = 0,
+    ALWAYS_FALSE = 1,
+    AND = 2,
+    OR = 3,
+    NOT = 4,
+    IS_NULL = 5,
+    NOT_NULL = 6,
+    EQ = 7,
+    NOT_EQ = 8,
+    LT = 9,
+    LT_EQ = 10,
+    GT = 11,
+    GT_EQ = 12,
+    IN = 13,
+    NOT_IN = 14,
+}
+
+enum TIcebergResidualLiteralType {
+    BOOLEAN = 0,
+    INT = 1,
+    LONG = 2,
+    FLOAT = 3,
+    DOUBLE = 4,
+    STRING = 5,
+    BINARY = 6,
+    DATE = 7,
+    TIME = 8,
+    TIMESTAMP = 9,
+    TIMESTAMPTZ = 10,
+    DECIMAL = 11,
+    UUID = 12,
+}
+
+struct TIcebergResidualLiteral {
+    1: optional TIcebergResidualLiteralType type;
+    2: optional bool bool_val;
+    3: optional i32 int_val;
+    4: optional i64 long_val;
+    5: optional double double_val;
+    6: optional string string_val;
+    7: optional binary binary_val;
+    8: optional i32 decimal_scale;
+    9: optional i32 decimal_precision;
+}
+
+struct TIcebergResidualNode {
+    1: optional TIcebergResidualOp op;
+    2: optional i32 field_id;
+    3: optional list<TIcebergResidualLiteral> literals;
+    4: optional i32 num_children;
+}
+
+// Flattened pre-order expression tree evaluated per data-file split in BE by Iceberg field_id.
+struct TIcebergResidualExpr {
+    1: optional list<TIcebergResidualNode> nodes;
+}
+
 struct TIcebergFileDesc {
     1: optional i32 format_version;
     // Iceberg file type, 0: data, 1: position delete, 2: equality delete.
@@ -394,6 +455,9 @@ struct TIcebergFileDesc {
     // carries those schemas in TFileScanRangeParams.history_schema_info. Do not reuse this id.
     // Absence retains plaintext semantics; an empty or unsupported payload must never do so.
     14: optional TFileEncryptionInfo encryption_info;
+    // Optional per-file residual filter produced by REST server-side scan planning.
+    // Must be evaluated by BE using Iceberg field_id and ANDed with scan conjuncts.
+    15: optional TIcebergResidualExpr residual_expr;
 }
 
 struct TPaimonDeletionFileDesc {

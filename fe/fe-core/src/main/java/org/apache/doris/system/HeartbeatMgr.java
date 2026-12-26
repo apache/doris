@@ -501,6 +501,8 @@ public class HeartbeatMgr extends MasterDaemon {
                             ? tBackendInfo.getNativeFileEncryptionVersion() : 0);
                     response.setNativeAvroReaderSupported(tBackendInfo.isSetSupportsNativeAvroReader()
                             && tBackendInfo.isSupportsNativeAvroReader());
+                    response.setIcebergScanResidualSupported(tBackendInfo.isSetSupportsIcebergScanResidual()
+                            && tBackendInfo.isSupportsIcebergScanResidual());
                     ok = true;
                     return response;
                 } else {
