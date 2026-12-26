@@ -31,12 +31,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include "common/config.h"
 #include "common/logging.h"
@@ -221,6 +223,17 @@ static void commit_txn(MetaServiceProxy* meta_service, int64_t db_id, int64_t tx
     meta_service->commit_txn(&cntl, &req, &res, nullptr);
     ASSERT_EQ(res.status().code(), MetaServiceCode::OK)
             << label << ", res=" << res.ShortDebugString();
+}
+
+// {table id, partition id} -> version of every partition in a commit response. The meta-service lists
+// them in hash map order, which differs between C++ standard libraries.
+static std::map<std::pair<int64_t, int64_t>, int64_t> committed_versions(
+        const CommitTxnResponse& res) {
+    std::map<std::pair<int64_t, int64_t>, int64_t> versions;
+    for (int i = 0; i < res.table_ids_size(); ++i) {
+        versions[{res.table_ids(i), res.partition_ids(i)}] = res.versions(i);
+    }
+    return versions;
 }
 
 static void get_table_version(MetaServiceProxy* meta_service, int64_t db_id, int64_t table_id,
@@ -2943,17 +2956,9 @@ TEST(MetaServiceTest, CommitTxnWithSubTxnTest) {
         // std::cout << res.DebugString() << std::endl;
         ASSERT_EQ(res.table_ids().size(), 3);
 
-        ASSERT_EQ(res.table_ids()[0], t2);
-        ASSERT_EQ(res.partition_ids()[0], t2_p3);
-        ASSERT_EQ(res.versions()[0], 2);
-
-        ASSERT_EQ(res.table_ids()[1], t1);
-        ASSERT_EQ(res.partition_ids()[1], t1_p2);
-        ASSERT_EQ(res.versions()[1], 2);
-
-        ASSERT_EQ(res.table_ids()[2], t1);
-        ASSERT_EQ(res.partition_ids()[2], t1_p1) << res.ShortDebugString();
-        ASSERT_EQ(res.versions()[2], 3) << res.ShortDebugString();
+        const std::map<std::pair<int64_t, int64_t>, int64_t> expected_versions {
+                {{t1, t1_p1}, 3}, {{t1, t1_p2}, 2}, {{t2, t2_p3}, 2}};
+        ASSERT_EQ(committed_versions(res), expected_versions) << res.ShortDebugString();
 
         ASSERT_EQ(res.table_stats().size(), 2);
         int64_t table_version = 0;
@@ -3239,17 +3244,9 @@ TEST(MetaServiceTest, CommitTxnWithSubTxnTest2) {
         ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
         ASSERT_EQ(res.table_ids().size(), 3);
 
-        ASSERT_EQ(res.table_ids()[0], t2);
-        ASSERT_EQ(res.partition_ids()[0], t2_p3);
-        ASSERT_EQ(res.versions()[0], 501);
-
-        ASSERT_EQ(res.table_ids()[1], t1);
-        ASSERT_EQ(res.partition_ids()[1], t1_p2);
-        ASSERT_EQ(res.versions()[1], 501);
-
-        ASSERT_EQ(res.table_ids()[2], t1);
-        ASSERT_EQ(res.partition_ids()[2], t1_p1);
-        ASSERT_EQ(res.versions()[2], 1001);
+        const std::map<std::pair<int64_t, int64_t>, int64_t> expected_versions {
+                {{t1, t1_p1}, 1001}, {{t1, t1_p2}, 501}, {{t2, t2_p3}, 501}};
+        ASSERT_EQ(committed_versions(res), expected_versions) << res.ShortDebugString();
     }
 }
 

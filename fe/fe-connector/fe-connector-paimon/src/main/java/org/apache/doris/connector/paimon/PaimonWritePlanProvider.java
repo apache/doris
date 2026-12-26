@@ -199,6 +199,10 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
         if (Boolean.FALSE.equals(session.getProperty(ENABLE_RUST_WRITER, Boolean.class))) {
             return Optional.of("rust_writer_disabled");
         }
+        // One library has the Rust reader and the Rust writer, so a BE that has one has the other.
+        if (!session.getBackendCapabilities().contains(PaimonRustReaderSelector.BACKEND_CAPABILITY)) {
+            return Optional.of("backend_without_rust");
+        }
         if (mode == TPaimonWriteMode.CHANGELOG) {
             return Optional.of("changelog_write");
         }

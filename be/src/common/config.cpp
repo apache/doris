@@ -1198,8 +1198,16 @@ DEFINE_Int64(segcompaction_task_max_bytes, "157286400");
 // Global segcompaction thread pool size.
 DEFINE_mInt32(segcompaction_num_threads, "5");
 
-// enable java udf and jdbc scannode
+// enable java udf and jdbc scannode.
+// Default to false under MSan because HotSpot's prebuilt libjvm.so and its
+// JIT-generated machine code cannot be MSan-instrumented; loading an embedded
+// JVM injects uninstrumented shadow writes under MSan. Operators or JNI tests
+// can still override enable_java_support=true explicitly in be.conf.
+#if defined(MEMORY_SANITIZER)
+DEFINE_Bool(enable_java_support, "false");
+#else
 DEFINE_Bool(enable_java_support, "true");
+#endif
 
 // enable python udf
 DEFINE_Bool(enable_python_udf_support, "false");

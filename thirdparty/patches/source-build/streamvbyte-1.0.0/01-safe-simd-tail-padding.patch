@@ -1,0 +1,35 @@
+--- a/src/streamvbyte_decode.c
++++ b/src/streamvbyte_decode.c
+@@ -70,17 +70,23 @@
+   const uint8_t *dataPtr = keyPtr + keyLen; // data starts at end of keys
+ 
+ #ifdef STREAMVBYTE_X64
+-  if(streamvbyte_sse41()) {
+-    dataPtr = svb_decode_sse41_simple(out, keyPtr, dataPtr, count);
+-    out += count & ~ 31U;
+-    keyPtr += (count/4) & ~ 7U;
+-    count &= 31;
++  // Each integer occupies >= 1 encoded data byte; keeping >= 16 trailing integers
++  // for the scalar tail guarantees >= 16 readable bytes for 128-bit SIMD loads.
++  if(streamvbyte_sse41() && count >= 48) {
++    uint32_t simd_count = (count - 16) & ~ 31U;
++    dataPtr = svb_decode_sse41_simple(out, keyPtr, dataPtr, simd_count);
++    out += simd_count;
++    keyPtr += simd_count / 4;
++    count -= simd_count;
+   }
+ #elif defined(__ARM_NEON__)
+-  dataPtr = svb_decode_vector(out, keyPtr, dataPtr, count);
+-  out += count - (count & 3);
+-  keyPtr += count/4;
+-  count &= 3;
++  if (count >= 20) {
++    uint32_t simd_count = (count - 16) & ~ 3U;
++    dataPtr = svb_decode_vector(out, keyPtr, dataPtr, simd_count);
++    out += simd_count;
++    keyPtr += simd_count / 4;
++    count -= simd_count;
++  }
+ #endif
+ 
+   return (size_t)(svb_decode_scalar(out, keyPtr, dataPtr, count) - in);

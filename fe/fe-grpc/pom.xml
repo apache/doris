@@ -36,14 +36,48 @@ under the License.
     </properties>
     <profiles>
         <profile>
-            <id>protoc_command</id>
+            <id>protoc-local-installed-fallback</id>
             <activation>
                 <file>
-                    <exists>${doris.thirdparty}/installed/bin/protoc</exists>
+                    <exists>${project.basedir}/../../thirdparty/installed/bin/protoc</exists>
                 </file>
             </activation>
             <properties>
-                <protoc.command>${doris.thirdparty}/installed/bin/protoc</protoc.command>
+                <protoc.command>${project.basedir}/../../thirdparty/installed/bin/protoc</protoc.command>
+            </properties>
+        </profile>
+        <profile>
+            <id>protoc_command</id>
+            <activation>
+                <file>
+                    <exists>${project.basedir}/../../thirdparty/build_host/bin/protoc</exists>
+                </file>
+            </activation>
+            <properties>
+                <protoc.command>${project.basedir}/../../thirdparty/build_host/bin/protoc</protoc.command>
+            </properties>
+        </profile>
+        <!-- The last active profile wins: DORIS_THIRDPARTY comes before the checkout. -->
+        <profile>
+            <id>protoc-env-installed-fallback</id>
+            <activation>
+                <file>
+                    <exists>${env.DORIS_THIRDPARTY}/installed/bin/protoc</exists>
+                </file>
+            </activation>
+            <properties>
+                <protoc.command>${env.DORIS_THIRDPARTY}/installed/bin/protoc</protoc.command>
+            </properties>
+        </profile>
+        <profile>
+            <id>protoc-env-build-host</id>
+            <activation>
+                <file>
+                    <exists>${env.DORIS_THIRDPARTY}/build_host/bin/protoc</exists>
+                </file>
+            </activation>
+            <properties>
+                <protoc.command>${env.DORIS_THIRDPARTY}/build_host/bin/protoc</protoc.command>
             </properties>
         </profile>
         <profile>

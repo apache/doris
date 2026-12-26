@@ -165,7 +165,8 @@ HYPERSCAN_SOURCE=hyperscan-5.4.2
 HYPERSCAN_MD5SUM="202f4b42f5dd4a7bb2506445e51a33b9"
 
 # vectorscan (support arm for hyperscan)
-MACHINE_TYPE=$(uname -m)
+MACHINE_OS="${DORIS_TARGET_OS:-$(uname -s)}"
+MACHINE_TYPE="${DORIS_TARGET_ARCH:-$(uname -m)}"
 if [[ "${MACHINE_TYPE}" == "aarch64" || "${MACHINE_TYPE}" == 'arm64' ]]; then
     echo "use vectorscan instead of hyperscan on aarch64"
     HYPERSCAN_DOWNLOAD="https://github.com/VectorCamp/vectorscan/archive/refs/tags/vectorscan/5.4.11.tar.gz"
@@ -287,7 +288,7 @@ ARROW_ADBC_MD5SUM="3d6aaf071d384fe8d3c12a9b5f62aa4e"
 # The test driver includes the connection-info isolation patch and its local capability.
 # Keep normal Doris builds Go-free; the release asset includes the standalone build recipe.
 ARROW_ADBC_FLIGHTSQL_SOURCE=""
-if [[ "$(uname -s)" == 'Linux' ]]; then
+if [[ "${MACHINE_OS}" == 'Linux' ]]; then
     if [[ "${MACHINE_TYPE}" == 'x86_64' ]]; then
         ARROW_ADBC_FLIGHTSQL_SOURCE="adbc-flightsql-1.12.0-doris-info-v1-linux-x86_64-glibc2.17"
         ARROW_ADBC_FLIGHTSQL_MD5SUM="b7a5907dcfb1651fdadbec2a24754217"
@@ -570,6 +571,7 @@ JSONCPP_MD5SUM="d6c8c609f2162eff373db62b90a051c7"
 
 # libuuid
 LIBUUID_DOWNLOAD="https://downloads.sourceforge.net/project/libuuid/libuuid-1.0.3.tar.gz"
+LIBUUID_FALLBACK_DOWNLOAD="https://doris-thirdparty-repo.bj.bcebos.com/thirdparty/libuuid-1.0.3.tar.gz"
 LIBUUID_NAME="libuuid-1.0.3.tar.gz"
 LIBUUID_SOURCE="libuuid-1.0.3"
 LIBUUID_MD5SUM="d44d866d06286c08ba0846aba1086d68"
@@ -647,6 +649,17 @@ AVRO_DOWNLOAD="https://archive.apache.org/dist/avro/avro-1.12.1/avro-src-1.12.1.
 AVRO_NAME="avro-src-1.12.1.tar.gz"
 AVRO_SOURCE="avro-src-1.12.1"
 AVRO_MD5SUM="00f8dd5324cdf512f5d262925bd0520b"
+
+# llvm-project: only libc++/libc++abi (plus the libc headers libc++ includes)
+# and openmp (libomp + Archer OMPT-TSan tool) are unpacked. Every Clang build on
+# Linux links this libc++. MSAN and TSAN instrument it and build openmp too,
+# since an uninstrumented standard library or OpenMP runtime makes MSan report
+# false positives and TSan miss std::mutex / OpenMP barrier synchronization. The
+# major version follows the clang in ldb_toolchain.
+LLVM_PROJECT_DOWNLOAD="https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.7/llvm-project-20.1.7.src.tar.xz"
+LLVM_PROJECT_NAME="llvm-project-20.1.7.src.tar.xz"
+LLVM_PROJECT_SOURCE="llvm-project-20.1.7.src"
+LLVM_PROJECT_MD5SUM="34e49bbd669e350f05c2e238fdba0647"
 
 # all thirdparties which need to be downloaded is set in array TP_ARCHIVES
 export TP_ARCHIVES=(
@@ -740,21 +753,24 @@ export TP_ARCHIVES=(
     'PUGIXML'
     'LANCE_C'
     'PAIMON_RUST'
+    'LLVM_PROJECT'
 )
 
 if [[ -n "${ARROW_ADBC_FLIGHTSQL_SOURCE}" ]]; then
     TP_ARCHIVES+=('ARROW_ADBC_FLIGHTSQL')
 fi
 
-if [[ "$(uname -s)" == 'Darwin' ]]; then
+if [[ "${MACHINE_OS}" == 'Darwin' ]]; then
     #binutils
     BINUTILS_DOWNLOAD='https://ftp.nluug.nl/pub/gnu/binutils/binutils-2.39.tar.gz'
+    BINUTILS_FALLBACK_DOWNLOAD='https://ftpmirror.gnu.org/gnu/binutils/binutils-2.39.tar.gz'
     BINUTILS_NAME=binutils-2.39.tar.gz
     BINUTILS_SOURCE=binutils-2.39
     BINUTILS_MD5SUM='ab6825df57514ec172331e988f55fc10'
 
     #gettext
     GETTEXT_DOWNLOAD='https://ftp.nluug.nl/pub/gnu/gettext/gettext-0.21.tar.gz'
+    GETTEXT_FALLBACK_DOWNLOAD='https://ftpmirror.gnu.org/gnu/gettext/gettext-0.21.tar.gz'
     GETTEXT_NAME='gettext-0.21.tar.gz'
     GETTEXT_SOURCE='gettext-0.21'
     GETTEXT_MD5SUM='28b1cd4c94a74428723ed966c38cf479'

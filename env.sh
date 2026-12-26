@@ -63,6 +63,7 @@ CELLARS=(
     cmake
     ninja
     ccache
+    sccache
     bison
     byacc
     gettext
@@ -73,15 +74,18 @@ CELLARS=(
     # dyld reimplemented dyld_shared_cache_iterate_text in Swift there and its
     # _Block_copy allocation re-enters ASAN init, so every -fsanitize=address
     # binary built with llvm@20 deadlocks before main() (llvm/llvm-project#182943,
-    # fixed in 22.1.8; no 20.x or 21.x backport exists). That is the BE's compiler:
-    # thirdparty/build-thirdparty.sh keeps the third-party libraries on llvm@20.
+    # fixed in 22.1.8; no 20.x or 21.x backport exists).
+    lld
+    lld@22
     llvm@22
+    rustup
     m4
 )
+EXPORT_CELLARS=""
 for cellar in "\${CELLARS[@]}"; do
     EXPORT_CELLARS="\${HOMEBREW_REPO_PREFIX}/opt/\${cellar}/bin:\${EXPORT_CELLARS}"
 done
-export PATH="\${EXPORT_CELLARS}:/usr/bin:\${PATH}"
+export PATH="\${HOME}/.cargo/bin:\${EXPORT_CELLARS}:/usr/bin:\${PATH}"
 
 export DORIS_BUILD_PYTHON_VERSION='python3'
 
@@ -107,7 +111,11 @@ if [[ -f "${DORIS_HOME}/custom_env.sh" ]]; then
 fi
 
 # set DORIS_THIRDPARTY
-if [[ -z "${DORIS_THIRDPARTY}" ]]; then
+# Legacy compilation containers set ENV DORIS_THIRDPARTY=/var/local/thirdparty containing
+# only prebuilt `installed/` archives (without `vars.sh` or `src/`), which is read-only in
+# rootless CI and incompatible with source-built libc++. Fall back to ${DORIS_HOME}/thirdparty
+# when an inherited DORIS_THIRDPARTY has neither `vars.sh` nor `src/`.
+if [[ -z "${DORIS_THIRDPARTY}" ]] || [[ ! -f "${DORIS_THIRDPARTY}/vars.sh" && ! -d "${DORIS_THIRDPARTY}/src" ]]; then
     export DORIS_THIRDPARTY="${DORIS_HOME}/thirdparty"
 fi
 
@@ -186,7 +194,12 @@ elif [[ "${DORIS_TOOLCHAIN}" == "clang" ]]; then
     export LLVM_PROFDATA
 
     if [[ -z "${ENABLE_PCH}" ]]; then
-        ENABLE_PCH='ON'
+        if [[ -n "${CCACHE_REMOTE_STORAGE:-}${DORIS_CCACHE_REMOTE_STORAGE:-}${SOURCE_DATE_EPOCH:-}" ]] ||
+            [[ "${DORIS_REPRODUCIBLE_BUILD:-}" =~ ^(1|ON|TRUE|on|true)$ ]]; then
+            ENABLE_PCH='OFF'
+        else
+            ENABLE_PCH='ON'
+        fi
     fi
 else
     echo "Error: unknown DORIS_TOOLCHAIN=${DORIS_TOOLCHAIN}, currently only 'gcc' and 'clang' are supported"
@@ -194,12 +207,11 @@ else
 fi
 
 export CCACHE_COMPILERCHECK=content
+export CCACHE_SLOPPINESS="pch_defines,time_macros,include_file_ctime,include_file_mtime"
 if [[ "${ENABLE_PCH}" == "ON" ]]; then
     export CCACHE_PCH_EXTSUM=true
-    export CCACHE_SLOPPINESS="pch_defines,time_macros"
 else
     export CCACHE_NOPCH_EXTSUM=true
-    export CCACHE_SLOPPINESS="default"
 fi
 
 if [[ -z "${DORIS_BIN_UTILS}" ]]; then
@@ -361,21 +373,50 @@ if NINJA_VERSION="$(ninja --version 2>/dev/null)"; then
     BUILD_SYSTEM="ninja"
 fi
 
-# for worktree build, use ubsan_ignorelist.txt from main branch to avoid ccache miss.
+# for worktree build, hash sanitizer ignorelists by content (via CCACHE_EXTRAFILES)
+# rather than their worktree-specific absolute path on the command line.
 if [[ -z "${UBSAN_IGNORELIST}" ]]; then
     export UBSAN_IGNORELIST="${DORIS_HOME}/conf/ubsan_ignorelist.txt"
 fi
 
-if CCACHE_VERSION="$(ccache --version 2>/dev/null)"; then
+if [[ "${CCACHE_DISABLE:-0}" != "1" ]] && CCACHE_VERSION="$(ccache --version 2>/dev/null)"; then
+    _doris_ccache_dir="${CCACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/ccache}"
+    if ! (mkdir -p "${_doris_ccache_dir}/tmp" 2>/dev/null && [[ -w "${_doris_ccache_dir}/tmp" ]]); then
+        _doris_ccache_fallback="${TMPDIR:-/tmp}/doris-ccache-$(id -u 2>/dev/null || echo 0)"
+        if mkdir -p "${_doris_ccache_fallback}/tmp" 2>/dev/null && [[ -w "${_doris_ccache_fallback}/tmp" ]]; then
+            export CCACHE_DIR="${_doris_ccache_fallback}"
+        else
+            export CCACHE_DISABLE=1
+        fi
+        unset _doris_ccache_fallback
+    fi
+    unset _doris_ccache_dir
+fi
+if [[ "${CCACHE_DISABLE:-0}" != "1" ]] && CCACHE_VERSION="$(ccache --version 2>/dev/null)"; then
     echo "${CCACHE_VERSION}" | head -n 1
     # shellcheck disable=2034
     CMAKE_USE_CCACHE_CXX="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
     CMAKE_USE_CCACHE_C="-DCMAKE_C_COMPILER_LAUNCHER=ccache"
 
-    export CCACHE_BASEDIR=${DORIS_HOME}
+    export CCACHE_BASEDIR="${DORIS_CCACHE_BASEDIR:-${DORIS_HOME}}"
     export CCACHE_NOHASHDIR=1
     export CCACHE_COMPRESS=1
-    export CCACHE_IGNOREOPTIONS='-ffile-prefix-map=*' # we remap path in different repo to one. the item itself could be ignore.
+    export CCACHE_IGNOREOPTIONS='-ffile-prefix-map=* -fmacro-prefix-map=* -fdebug-prefix-map=* -fprofile-prefix-map=* -fsanitize-ignorelist=*'
+    if [[ -z "${CCACHE_EXTRAFILES:-}" ]]; then
+        _doris_ccache_extrafiles=()
+        for _ign_file in "${UBSAN_IGNORELIST}" "${DORIS_HOME}/conf/msan_ignorelist.txt"; do
+            if [[ -f "${_ign_file}" ]]; then
+                _doris_ccache_extrafiles+=("${_ign_file}")
+            fi
+        done
+        if [[ ${#_doris_ccache_extrafiles[@]} -gt 0 ]]; then
+            export CCACHE_EXTRAFILES="$(IFS=:; echo "${_doris_ccache_extrafiles[*]}")"
+        fi
+        unset _doris_ccache_extrafiles _ign_file
+    fi
+    if [[ -n "${DORIS_CCACHE_REMOTE_STORAGE:-}" && -z "${CCACHE_REMOTE_STORAGE:-}" ]]; then
+        export CCACHE_REMOTE_STORAGE="${DORIS_CCACHE_REMOTE_STORAGE}"
+    fi
     # for debug. when debug enabled, will generate text fingerprint file *.ccache-input-text
     # export CCACHE_LOGFILE=
     # export CCACHE_DEBUG=1

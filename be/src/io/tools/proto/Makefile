@@ -18,7 +18,7 @@
 # This file compile all protobuf files.
 
 BUILD_DIR = ${CURDIR}/../build/proto
-PROTOC = ${DORIS_THIRDPARTY}/installed/bin/protoc
+PROTOC ?= ${DORIS_THIRDPARTY}/build_host/bin/protoc
 
 SOURCES = $(wildcard *.proto)
 OBJECTS = $(patsubst %.proto, ${BUILD_DIR}/%.pb.cc, ${SOURCES})

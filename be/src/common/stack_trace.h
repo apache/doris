@@ -61,8 +61,10 @@ public:
     using FramePointers = std::array<void*, capacity>;
     using Frames = std::array<Frame, capacity>;
 
-    /// Tries to capture stack trace
-    inline StackTrace() { tryCapture(); }
+    /// Tries to capture stack trace. Defined out-of-line so -O1/-O2/-O3 do not inline
+    /// `tryCapture()` into the caller and attribute the caller's PC to `stack_trace.h`
+    /// under DWARF `FAST` (`.debug_aranges` + line-tables without inline expansion).
+    StackTrace();
 
     /// Tries to capture stack trace. Fallbacks on parsing caller address from
     /// signal context if no stack trace could be captured

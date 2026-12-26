@@ -1,4 +1,3 @@
-#!/bin/bash
 #!/usr/bin/env bash
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements.  See the NOTICE file
@@ -17,15 +16,20 @@
 # specific language governing permissions and limitations
 # under the License.
 
+set -eo pipefail
+
 # should have UBSAN_IGNORELIST in it to enable ccache
-cp "$ROOT_WORKSPACE_PATH/custom_env.sh" custom_env.sh
-echo "Copied custom_env.sh"
+if [[ -f "$ROOT_WORKSPACE_PATH/custom_env.sh" ]]; then
+    cp "$ROOT_WORKSPACE_PATH/custom_env.sh" custom_env.sh
+    echo "Copied custom_env.sh"
+fi
 
-cp -r "$ROOT_WORKSPACE_PATH/thirdparty/installed" thirdparty/
-echo "Copied thirdparty/installed"
-
-cp -f "$ROOT_WORKSPACE_PATH/build.sh" build.sh
-echo "Copied build.sh"
+# Share unpacked third-party sources (read-only during builds) across worktrees. Host tools are not
+# shared: thirdparty/build_host is also the CMake build directory, which each checkout reconfigures.
+if [[ -d "$ROOT_WORKSPACE_PATH/thirdparty/src" && ! -e thirdparty/src ]]; then
+    ln -s "$ROOT_WORKSPACE_PATH/thirdparty/src" thirdparty/src
+    echo "Linked thirdparty/src -> $ROOT_WORKSPACE_PATH/thirdparty/src"
+fi
 
 touch .worktree_initialized
 

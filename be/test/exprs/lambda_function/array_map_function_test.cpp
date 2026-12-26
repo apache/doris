@@ -1059,6 +1059,42 @@ TEST(ArraySortByFunctionTest, MappedAndOriginalNullableArraysUseLogicalRowOffset
     EXPECT_EQ(values.get_data(), ColumnInt32::Container({1, 2}));
 }
 
+// Enough elements that std::sort does not end up in the insertion sort it uses for short ranges, which
+// happens to keep the order of equal keys.
+TEST(ArraySortByFunctionTest, EqualKeysKeepSourceOrder) {
+    constexpr int32_t element_count = 200;
+    constexpr int32_t key_count = 3;
+    std::vector<int32_t> values(element_count);
+    std::vector<int32_t> keys(element_count);
+    ColumnInt32::Container expected;
+    for (int32_t i = 0; i < element_count; ++i) {
+        values[i] = i;
+        keys[i] = i % key_count;
+    }
+    for (int32_t key = 0; key < key_count; ++key) {
+        for (int32_t i = key; i < element_count; i += key_count) {
+            expected.push_back(i);
+        }
+    }
+
+    auto type = std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt32>()));
+    Block block;
+    block.insert({make_int_array_column({values}), type, "values"});
+    block.insert({make_int_array_column({keys}), type, "keys"});
+    auto function = SimpleFunctionFactory::instance().get_function(
+            "array_sortby", block.get_columns_with_type_and_name(), type);
+    ASSERT_NE(function, nullptr);
+    block.insert({nullptr, type, "result"});
+    FunctionUtils function_utils(type, {type, type}, false);
+    auto status = function->execute(function_utils.get_fn_ctx(), block, {0, 1}, 2, 1);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+
+    const auto& result = assert_cast<const ColumnArray&>(*block.get_by_position(2).column);
+    const auto& sorted = assert_cast<const ColumnInt32&>(
+            assert_cast<const ColumnNullable&>(result.get_data()).get_nested_column());
+    EXPECT_EQ(sorted.get_data(), expected);
+}
+
 TEST(ArrayEnumerateUniqFunctionTest, AllNullLaterArgumentSkipsEarlierConstantExpansion) {
     constexpr size_t row_count = 512;
     constexpr size_t array_size = 4096;

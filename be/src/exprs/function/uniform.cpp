@@ -41,10 +41,11 @@
 #include "exprs/function/function_null_map.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
+#include "util/seeded_random.h"
 
 namespace doris {
 
-template <PrimitiveType PType, typename Distribution>
+template <PrimitiveType PType>
 struct UniformImpl {
     using DataType = typename PrimitiveTypeTraits<PType>::DataType;
     using CppType = typename PrimitiveTypeTraits<PType>::CppType;
@@ -109,8 +110,12 @@ struct UniformImpl {
             // Use gen value as seed for each row
             auto seed = gen_column.value_at(i);
             std::mt19937_64 generator(seed);
-            Distribution distribution(min, max);
-            res_data[i] = distribution(generator);
+            if constexpr (PType == TYPE_BIGINT) {
+                res_data[i] = seeded_uniform_int(generator, min, max);
+            } else {
+                std::uniform_real_distribution<double> distribution(min, max);
+                res_data[i] = distribution(generator);
+            }
         }
 
         if (result_nullable) {
@@ -122,8 +127,8 @@ struct UniformImpl {
     }
 };
 
-using UniformIntImpl = UniformImpl<TYPE_BIGINT, std::uniform_int_distribution<int64_t>>;
-using UniformDoubleImpl = UniformImpl<TYPE_DOUBLE, std::uniform_real_distribution<double>>;
+using UniformIntImpl = UniformImpl<TYPE_BIGINT>;
+using UniformDoubleImpl = UniformImpl<TYPE_DOUBLE>;
 
 template <typename Impl>
 class FunctionUniform : public IFunction {
