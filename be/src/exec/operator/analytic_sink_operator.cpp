@@ -223,6 +223,7 @@ Status AnalyticSinkLocalState::close(RuntimeState* state, Status exec_status) {
     }
 
     _destroy_agg_status();
+    _frame_arena.clear(true);
     _fn_place_ptr = nullptr;
     _result_window_columns.clear();
     _agg_input_columns.clear();
@@ -248,14 +249,15 @@ bool AnalyticSinkLocalState::_get_next_for_sliding_rows(int64_t current_block_ro
         }
         if (_support_incremental_calculate) {
             _execute_for_function<true>(_partition_by_pose.start, _partition_by_pose.end,
-                                        current_row_start, current_row_end);
+                                        current_row_start, current_row_end,
+                                        _shared_state->agg_arena_pool);
         } else {
             _reset_agg_status();
             // Eg: rows between unbounded preceding and 10 preceding
             // Make sure range_start <= range_end
             current_row_start = std::min(current_row_start, current_row_end);
             _execute_for_function(_partition_by_pose.start, _partition_by_pose.end,
-                                  current_row_start, current_row_end);
+                                  current_row_start, current_row_end, _frame_arena);
         }
 
         int64_t pos = current_pos_in_block();
@@ -289,7 +291,7 @@ bool AnalyticSinkLocalState::_get_next_for_unbounded_rows(int64_t current_block_
                         ? _partition_by_pose.start
                         : current_row_end - 1;
         _execute_for_function(_partition_by_pose.start, _partition_by_pose.end, current_row_start,
-                              current_row_end);
+                              current_row_end, _shared_state->agg_arena_pool);
         int64_t pos = current_pos_in_block();
         _insert_result_info(pos, pos + 1);
         _current_row_position++;
@@ -305,7 +307,8 @@ bool AnalyticSinkLocalState::_get_next_for_partition(int64_t current_block_rows,
                                                      int64_t current_block_base_pos) {
     if (_current_row_position == _partition_by_pose.start) {
         _execute_for_function(_partition_by_pose.start, _partition_by_pose.end,
-                              _partition_by_pose.start, _partition_by_pose.end);
+                              _partition_by_pose.start, _partition_by_pose.end,
+                              _shared_state->agg_arena_pool);
     }
 
     // the end pos maybe after multis blocks, but should output by batch size and should not exceed partition end
@@ -334,7 +337,8 @@ bool AnalyticSinkLocalState::_get_next_for_unbounded_range(int64_t current_block
     while (_current_row_position < _order_by_pose.end) {
         if (_current_row_position == _order_by_pose.start) {
             _execute_for_function(_partition_by_pose.start, _partition_by_pose.end,
-                                  _order_by_pose.start, _order_by_pose.end);
+                                  _order_by_pose.start, _order_by_pose.end,
+                                  _shared_state->agg_arena_pool);
         }
         auto previous_window_frame_width = _current_row_position - current_block_base_pos;
         auto current_window_frame_width = _order_by_pose.end - current_block_base_pos;
@@ -371,7 +375,7 @@ bool AnalyticSinkLocalState::_get_next_for_range_between(int64_t current_block_r
                     _current_row_position, _order_by_pose.end, _partition_by_pose.end);
         }
         _execute_for_function(_partition_by_pose.start, _partition_by_pose.end,
-                              _order_by_pose.start, _order_by_pose.end);
+                              _order_by_pose.start, _order_by_pose.end, _frame_arena);
         int64_t pos = current_pos_in_block();
         _insert_result_info(pos, pos + 1);
         _current_row_position++;
@@ -423,7 +427,8 @@ Status AnalyticSinkLocalState::_execute_impl(RuntimeState* state) {
 
 template <bool incremental>
 void AnalyticSinkLocalState::_execute_for_function(int64_t partition_start, int64_t partition_end,
-                                                   int64_t frame_start, int64_t frame_end) {
+                                                   int64_t frame_start, int64_t frame_end,
+                                                   Arena& arena) {
     // here is the core function, should not add timer
     for (size_t i = 0; i < _agg_functions_size; ++i) {
         std::vector<const IColumn*> agg_columns;
@@ -433,15 +438,13 @@ void AnalyticSinkLocalState::_execute_for_function(int64_t partition_start, int6
         if constexpr (incremental) {
             _agg_functions[i]->execute_function_with_incremental(
                     partition_start, partition_end, frame_start, frame_end,
-                    _fn_place_ptr + _offsets_of_aggregate_states[i], agg_columns.data(),
-                    _shared_state->agg_arena_pool, false, false, false, &_use_null_result[i],
-                    &_could_use_previous_result[i]);
+                    _fn_place_ptr + _offsets_of_aggregate_states[i], agg_columns.data(), arena,
+                    false, false, false, &_use_null_result[i], &_could_use_previous_result[i]);
         } else {
             _agg_functions[i]->add_range_single_place(
                     partition_start, partition_end, frame_start, frame_end,
-                    _fn_place_ptr + _offsets_of_aggregate_states[i], agg_columns.data(),
-                    _shared_state->agg_arena_pool, &(_use_null_result[i]),
-                    &_could_use_previous_result[i]);
+                    _fn_place_ptr + _offsets_of_aggregate_states[i], agg_columns.data(), arena,
+                    &(_use_null_result[i]), &_could_use_previous_result[i]);
         }
     }
 }
@@ -1626,6 +1629,11 @@ void AnalyticSinkLocalState::_reset_agg_status() {
     for (size_t i = 0; i < _agg_functions_size; ++i) {
         _agg_functions[i]->reset(_fn_place_ptr + _offsets_of_aggregate_states[i]);
     }
+    // Reset every function before releasing shared frame data, including nested states.
+    // Reuse the last chunk for small frames, but do not pin a large outlier for later rows.
+    // For example, a 128-row frame of 2 KiB keys can reuse a single chunk after warm-up.
+    constexpr size_t max_reusable_bytes = 4 * 1024 * 1024;
+    _frame_arena.clear(_frame_arena.size() > max_reusable_bytes);
 }
 
 void AnalyticSinkLocalState::_create_agg_status() {
