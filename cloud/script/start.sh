@@ -172,6 +172,27 @@ export UBSAN_OPTIONS=suppressions=${DORIS_HOME}/conf/ubsan_suppr.conf
 ## detect_container_overflow=0, https://github.com/google/sanitizers/issues/193
 export ASAN_OPTIONS=symbolize=1:abort_on_error=1:disable_coredump=0:unmap_shadow_on_exit=1:detect_container_overflow=0:check_malloc_usable_size=0:${ASAN_OPTIONS}
 export UBSAN_OPTIONS=print_stacktrace=1:${UBSAN_OPTIONS}
+TSAN_SUPPR_OPT=""
+if [[ -f "${DORIS_HOME}/conf/tsan_suppr.conf" ]]; then
+    TSAN_SUPPR_OPT=":suppressions=${DORIS_HOME}/conf/tsan_suppr.conf"
+fi
+MSAN_SYM_OPT=""
+if ! command -v llvm-symbolizer >/dev/null 2>&1; then
+    for _msan_sym in \
+        /var/local/ldb-toolchain/bin/llvm-symbolizer \
+        /var/local/ldb-toolchain/tmp/gentoo/llvm/bin/llvm-symbolizer \
+        /usr/bin/llvm-symbolizer \
+        /usr/local/bin/llvm-symbolizer \
+        /usr/bin/addr2line; do
+        if [[ -x "${_msan_sym}" ]]; then
+            MSAN_SYM_OPT=":external_symbolizer_path=${_msan_sym}"
+            break
+        fi
+    done
+    unset _msan_sym
+fi
+export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=0:exitcode=0:poison_in_dtor=1${MSAN_SYM_OPT}}"
+export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=0:exitcode=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000${TSAN_SUPPR_OPT}}"
 
 # to enable dump jeprof heap stats prodigally, change `prof_active:false` to `prof_active:true` or curl http://be_host:be_webport/jeheap/prof/true
 # to control the dump interval change `lg_prof_interval` to a specific value, it is pow/exponent of 2 in size of bytes, default 34 means 2 ** 34 = 16GB
@@ -187,8 +208,9 @@ mkdir -p "${DORIS_HOME}/log"
 echo "$(date +'%F %T') start with args: $*"
 out_file=${DORIS_HOME}/log/${process_name}.out
 if [[ "${RUN_DAEMON}" -eq 1 ]]; then
-    # append 10 blank lines to ensure the following tail -n10 works correctly
+    # append 10 blank lines to ensure the following tail check works cleanly
     printf "\n\n\n\n\n\n\n\n\n\n" >>"${out_file}"
+    start_line=$(($(wc -l <"${out_file}") + 1))
     echo "$(date +'%F %T') start with args: $*" >>"${out_file}"
     if [[ "$(uname -s)" == 'Darwin' ]]; then
         # System nohup strips DYLD_* on macOS; pass the value as an env argument.
@@ -196,15 +218,25 @@ if [[ "${RUN_DAEMON}" -eq 1 ]]; then
     else
         nohup "${bin}" "$@" >>"${out_file}" 2>&1 &
     fi
+    child_pid=$!
     echo "wait and check ${role} start successfully" >>"${out_file}"
-    sleep 3
-    tail -n12 "${out_file}" | grep 'successfully started service'
-    ret=$?
-    if [[ ${ret} -ne 0 ]]; then
+    started=0
+    for ((wait_sec = 0; wait_sec < 30; wait_sec++)); do
+        sleep 1
+        if tail -n +"${start_line}" "${out_file}" | grep -q 'successfully started service'; then
+            started=1
+            break
+        fi
+        if ! kill -0 "${child_pid}" >/dev/null 2>&1; then
+            break
+        fi
+    done
+    if [[ "${started}" -ne 1 ]]; then
         echo "${role} may not start successfully please check process log for more details"
+        tail -n 30 "${out_file}"
         exit 1
     fi
-    tail -n12 "${out_file}"
+    tail -n +"${start_line}" "${out_file}" | grep 'successfully started service' | tail -n 1
     exit 0
 elif [[ "${RUN_CONSOLE}" -eq 1 ]]; then
     # stdout for K8S log capture (StdoutLogSink), stderr (startup info + crash stack) to .out file

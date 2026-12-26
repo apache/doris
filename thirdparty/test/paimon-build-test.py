@@ -18,10 +18,12 @@
 
 """Run with python3 thirdparty/test/paimon-build-test.py; no Rust downloads required."""
 
+import hashlib
 import os
 from pathlib import Path
 import re
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -51,114 +53,62 @@ class PaimonBuildTest(unittest.TestCase):
 
     def run_bash(self, script):
         return subprocess.run(["bash", "-ec", script], env=self.env,
-                              cwd=self.work, text=True, capture_output=True)
+                              cwd=str(self.work), universal_newlines=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def check_install(self, system, missing, clean=0, empty=None, expect_rebuild=False, installed_only=False,
-                      build_be=1, compile_bench=0, expect_reuse=False):
-        # Subtests share the fixture directory; a prior rebuild must not mask a later skipped gate.
-        (self.work / "build.log").unlink(missing_ok=True)
-        if missing is not None:
-            (self.work / "installed" / missing).unlink(missing_ok=True)
+    def test_build_sh_prepares_source_and_host_tools(self):
         script = (ROOT / "build.sh").read_text()
-        gate = script[script.index("# build thirdparty libraries if necessary."):
-                      script.index("update_submodule() {")]
-        sentinel = re.search(r"else\n    LAST_THIRDPARTY_LIB='([^']+)'", gate)[1]
-        if system == "Darwin":
-            sentinel = "libbrotlienc.a"
-        files = ["lib/" + sentinel, "lib64/liblance_c.a", "lib64/libpaimon_c.a",
-                 "lib/libavrocpp_s.a", "include/avro/Generic.hh",
-                 "include/paimon_rust/paimon.h"]
-        for name in files:
-            if name != missing:
-                self.write("installed/" + name, "" if name == empty else "complete")
-        # Execute the real installation gate, replacing only the expensive build.
-        if not installed_only:
-            self.executable("build-thirdparty.sh", 'printf "%s\\n" "$*" > "$BUILD_LOG"\n')
-        self.env.update(DORIS_THIRDPARTY=str(self.work), TARGET_SYSTEM=system,
-                        CLEAN=str(clean), PARALLEL="2", BUILD_LOG=str(self.work / "build.log"),
-                        BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench))
+        gate = script[script.index("# Pure-source thirdparty build preparation:"):
+                      script.index("stage_webroot() {")]
+        fake_home = self.work / "doris_home"
+        ext_tp = self.work / "ext_tp"
+        (ext_tp / "src").mkdir(parents=True, exist_ok=True)
+        self.executable("doris_home/thirdparty/download-thirdparty.sh",
+                        'printf "src=%s args=%s\\n" "${DORIS_TP_SOURCE_DIR:-}" "$*" > "$DOWNLOAD_LOG"\n')
+        self.executable("doris_home/thirdparty/build-host-tools.sh",
+                        'printf "tp=%s args=%s\\n" "${DORIS_THIRDPARTY:-}" "$*" > "$HOST_LOG"\n')
+        self.env.update(DORIS_HOME=str(fake_home), DORIS_THIRDPARTY=str(ext_tp),
+                        PARALLEL="4",
+                        DOWNLOAD_LOG=str(self.work / "download.log"),
+                        HOST_LOG=str(self.work / "host.log"))
         result = self.run_bash(gate)
-        rebuild = (missing is not None or expect_rebuild) and not expect_reuse
-        if installed_only and rebuild:
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Refresh the compilation image", result.stderr)
-            self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
-            return
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.work / "build.log").exists(), rebuild)
-        if rebuild:
-            args = (self.work / "build.log").read_text().strip()
-            self.assertEqual(args, "-j 2" + (" --clean" if clean else ""))
-            # A full rebuild also replaces Lance built with the previous Rust version.
-            self.assertFalse((self.work / "installed/lib64/liblance_c.a").exists())
-        else:
-            self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
+        self.assertEqual((self.work / "download.log").read_text().strip(),
+                         f"src={ext_tp}/src args=--ensure")
+        self.assertEqual((self.work / "host.log").read_text().strip(),
+                         f"tp={ext_tp} args=-j 4")
 
-    def test_old_linux_install_rebuilds(self):
-        self.check_install("Linux", "lib64/libpaimon_c.a")
+    def test_env_sh_normalizes_legacy_installed_only_thirdparty(self):
+        env_script = (ROOT / "env.sh").read_text()
+        norm_block = env_script[env_script.index("# set DORIS_THIRDPARTY"):
+                                env_script.index("# set DISABLE_BUILD_AZURE")]
+        fake_home = self.work / "repo"
+        (fake_home / "thirdparty").mkdir(parents=True, exist_ok=True)
 
-    def test_old_macos_install_rebuilds(self):
-        self.check_install("Darwin", "lib64/libpaimon_c.a")
+        # Case 1: Legacy Docker ENV (/var/local/thirdparty) with only installed/ falls back to DORIS_HOME/thirdparty.
+        legacy_tp = self.work / "legacy_tp"
+        (legacy_tp / "installed/lib64").mkdir(parents=True, exist_ok=True)
+        self.env.update(DORIS_HOME=str(fake_home), DORIS_THIRDPARTY=str(legacy_tp))
+        res_legacy = self.run_bash(norm_block + '\nprintf "%s" "$DORIS_THIRDPARTY"')
+        self.assertEqual(res_legacy.returncode, 0, res_legacy.stderr)
+        self.assertEqual(res_legacy.stdout, str(fake_home / "thirdparty"))
 
-    def test_missing_header_rebuilds(self):
-        self.check_install("Linux", "include/paimon_rust/paimon.h")
+        # Case 2: Shared source cache directory containing src/ is preserved.
+        shared_tp = self.work / "shared_tp"
+        (shared_tp / "src").mkdir(parents=True, exist_ok=True)
+        self.env.update(DORIS_HOME=str(fake_home), DORIS_THIRDPARTY=str(shared_tp))
+        res_shared = self.run_bash(norm_block + '\nprintf "%s" "$DORIS_THIRDPARTY"')
+        self.assertEqual(res_shared.returncode, 0, res_shared.stderr)
+        self.assertEqual(res_shared.stdout, str(shared_tp))
 
-    def test_missing_lance_rebuilds(self):
-        self.check_install("Linux", "lib64/liblance_c.a")
-
-    def test_clean_option_is_preserved(self):
-        self.check_install("Linux", "lib64/libpaimon_c.a", clean=1)
-
-    def test_complete_install_is_reused(self):
-        self.check_install("Linux", None)
-
-    def test_missing_avro_artifacts_rebuilds(self):
-        for system in ("Linux", "Darwin"):
-            for artifact in ("lib/libavrocpp_s.a", "include/avro/Generic.hh"):
-                with self.subTest(system=system, artifact=artifact):
-                    self.check_install(system, artifact)
-
-    def test_empty_avro_artifacts_rebuilds(self):
-        for artifact in ("lib/libavrocpp_s.a", "include/avro/Generic.hh"):
-            with self.subTest(artifact=artifact):
-                self.check_install("Linux", None, empty=artifact, expect_rebuild=True)
-
-    def test_installed_only_missing_avro_preserves_dependencies(self):
-        self.check_install("Linux", "lib/libavrocpp_s.a", installed_only=True)
-
-    def test_fe_only_reuses_install_without_native_avro(self):
-        for installed_only in (False, True):
-            for artifact in ("lib/libavrocpp_s.a", "include/avro/Generic.hh"):
-                with self.subTest(installed_only=installed_only, artifact=artifact):
-                    self.check_install("Linux", artifact, installed_only=installed_only,
-                                       build_be=0, expect_reuse=True)
-
-    def test_fe_only_reuses_install_with_empty_native_avro(self):
-        self.check_install("Linux", None, empty="lib/libavrocpp_s.a", expect_reuse=True,
-                           build_be=0, installed_only=True)
-
-    def test_compile_bench_requires_native_avro(self):
-        self.check_install("Linux", "lib/libavrocpp_s.a", build_be=0, compile_bench=1)
-
-    def test_installed_only_image_preserves_dependencies(self):
-        self.check_install("Linux", "lib64/libpaimon_c.a", installed_only=True)
-
-    def test_installed_only_complete_image_is_reused(self):
-        self.check_install("Linux", None, installed_only=True)
-
-    def test_installed_only_interrupted_pair_preserves_dependencies(self):
-        self.write("installed/lib64/.paimon-installing")
-        self.check_install("Linux", None, expect_rebuild=True, installed_only=True)
-
-    def test_incomplete_pair_rebuilds(self):
-        self.write("installed/lib64/.paimon-installing")
-        self.check_install("Linux", None, expect_rebuild=True)
-
-    def test_empty_header_rebuilds(self):
-        self.check_install("Linux", None, empty="include/paimon_rust/paimon.h", expect_rebuild=True)
-
-    def test_empty_archive_rebuilds(self):
-        self.check_install("Linux", None, empty="lib64/libpaimon_c.a", expect_rebuild=True)
+    def test_in_graph_cmake_wires_paimon_lance_and_avro(self):
+        tp_cmake = (ROOT / "thirdparty/CMakeLists.txt").read_text()
+        be_tp_cmake = (ROOT / "be/cmake/thirdparty.cmake").read_text()
+        for module in ("avro", "lance_c", "paimon_rust"):
+            self.assertTrue((ROOT / f"thirdparty/{module}-cmake/CMakeLists.txt").is_file(), module)
+            self.assertIn(module, tp_cmake)
+        for target in ("avrocpp_s", "lance_c", "paimon_c"):
+            self.assertIn(target, be_tp_cmake)
 
     def archive_installer(self):
         script = (ROOT / "thirdparty/build-thirdparty.sh").read_text()
@@ -312,6 +262,61 @@ printf '/* Generated test header */\n' > "$2"
 
     def test_inherited_offline_is_preserved(self):
         self.check_header("OFF", inherited_offline="true", cargo_override=False)
+
+    def test_download_ensure_reunpacks_archive_only_tree_with_no_same_owner(self):
+        tp_dir = self.work / "tp"
+        src_dir = tp_dir / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (tp_dir / "patches/source-build").mkdir(parents=True, exist_ok=True)
+
+        # Create >10 cached tarballs with unpacked directories removed (matching
+        # build-thirdparty.sh cleanup_pkg_source before build.sh runs --ensure).
+        vars_lines = [
+            f'export TP_SOURCE_DIR="{src_dir}"',
+            f'export TP_INSTALL_DIR="{tp_dir / "installed"}"',
+            f'export TP_PATCH_DIR="{tp_dir / "patches"}"',
+        ]
+        pkg_names = ["ZLIB"] + [f"PKG{i}" for i in range(12)]
+        for pkg in pkg_names:
+            src_name = "zlib-1.3.1" if pkg == "ZLIB" else f"{pkg.lower()}-1.0"
+            tar_name = f"{src_name}.tar.gz"
+            stage = self.work / "stage" / src_name
+            stage.mkdir(parents=True, exist_ok=True)
+            (stage / "header.h").write_text(f"/* {pkg} */\n")
+            tar_path = src_dir / tar_name
+            with tarfile.open(str(tar_path), "w:gz") as tf:
+                tf.add(str(stage), arcname=src_name)
+            digest = hashlib.md5(tar_path.read_bytes()).hexdigest()
+            vars_lines.extend([
+                f'{pkg}_DOWNLOAD="https://example.invalid/{tar_name}"',
+                f'{pkg}_NAME="{tar_name}"',
+                f'{pkg}_SOURCE="{src_name}"',
+                f'{pkg}_MD5SUM="{digest}"',
+            ])
+        quoted_pkgs = " ".join(f"'{p}'" for p in pkg_names)
+        vars_lines.append(f"export TP_ARCHIVES=({quoted_pkgs})")
+        (tp_dir / "vars.sh").write_text("\n".join(vars_lines) + "\n")
+
+        tar_log = self.work / "tar.log"
+        real_tar = subprocess.check_output(["bash", "-c", "command -v tar"],
+                                           universal_newlines=True).strip()
+        self.executable("bin/tar", f'printf "%s\\n" "$*" >> "{tar_log}"\nexec "{real_tar}" "$@"\n')
+        self.executable("bin/wget", 'echo "unexpected network download" >&2\nexit 1\n')
+
+        self.env.update(
+            PATH=str(self.work / "bin") + os.pathsep + os.environ["PATH"],
+            TP_DIR=str(tp_dir),
+            DORIS_HOME=str(self.work / "fake_home"),
+        )
+        res = self.run_bash(f'bash "{ROOT / "thirdparty/download-thirdparty.sh"}" --ensure')
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((src_dir / "zlib-1.3.1/header.h").is_file())
+        for i in range(12):
+            self.assertTrue((src_dir / f"pkg{i}-1.0/header.h").is_file())
+        logged_calls = tar_log.read_text().splitlines()
+        self.assertEqual(len(logged_calls), len(pkg_names))
+        for call in logged_calls:
+            self.assertIn("--no-same-owner", call)
 
 
 if __name__ == "__main__":

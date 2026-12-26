@@ -33,6 +33,7 @@
 
 #include "common/cast_set.h"
 #include "common/config.h"
+#include "common/memory_sanitizer.h"
 #include "common/metrics/doris_metrics.h"
 #include "runtime/thread_context.h"
 #include "util/defer_op.h"
@@ -321,6 +322,8 @@ Status JvmLauncher::_create_jvm() {
     JavaVM* created_vms[1] = {nullptr};
     jsize num_vms = 0;
     jint rv = JNI_GetCreatedJavaVMs(created_vms, 1, &num_vms);
+    __msan_unpoison(created_vms, sizeof(created_vms));
+    __msan_unpoison(&num_vms, sizeof(num_vms));
     if (rv != JNI_OK) {
         return Status::JniError("Failed to look up the JVM of this process, code={}", rv);
     }
@@ -361,12 +364,17 @@ Status JvmLauncher::_create_jvm() {
     {
         BeOwnedSignalGuard be_owned_signals;
         res = JNI_CreateJavaVM(&_vm, reinterpret_cast<void**>(&env), &vm_args);
+        __msan_unpoison(&_vm, sizeof(_vm));
+        __msan_unpoison(&env, sizeof(env));
     }
     if (res != JNI_OK) {
         _vm = nullptr;
         // libhdfs may have created one in the window since the look-up above, in which
         // case there is nothing wrong - we just lost the race for who configures it.
-        if (JNI_GetCreatedJavaVMs(created_vms, 1, &num_vms) == JNI_OK && num_vms > 0) {
+        jint get_rv = JNI_GetCreatedJavaVMs(created_vms, 1, &num_vms);
+        __msan_unpoison(created_vms, sizeof(created_vms));
+        __msan_unpoison(&num_vms, sizeof(num_vms));
+        if (get_rv == JNI_OK && num_vms > 0) {
             _vm = created_vms[0];
             LOG(INFO) << "Reuse the JVM another thread created while we were creating ours.";
             return Status::OK();
@@ -555,8 +563,10 @@ JvmLauncher::ScopedVmEnv::~ScopedVmEnv() {
 Status JvmLauncher::_attach_current_thread(JNIEnv** env) {
     JNIEnv* thread_env = nullptr;
     jint rc = _vm->GetEnv(reinterpret_cast<void**>(&thread_env), JNI_VERSION_1_8);
+    __msan_unpoison(&thread_env, sizeof(thread_env));
     if (rc == JNI_EDETACHED) {
         rc = _vm->AttachCurrentThread(reinterpret_cast<void**>(&thread_env), nullptr);
+        __msan_unpoison(&thread_env, sizeof(thread_env));
     }
     if (rc != JNI_OK || thread_env == nullptr) {
         return Status::JniError("Failed to attach the current thread to the JVM, code={}", rc);

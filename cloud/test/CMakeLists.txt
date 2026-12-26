@@ -90,14 +90,18 @@ add_executable(http_encode_key_test http_encode_key_test.cpp)
 
 add_executable(fdb_injection_test fdb_injection_test.cpp)
 
-# This object supplies a process-local getentropy implementation for an ASAN
-# build/runtime glibc mismatch in CloudUT. Keep it test-only and Linux-ASAN-only
+# This object supplies a process-local getentropy implementation for a sanitizer
+# build/runtime glibc mismatch in CloudUT. Keep it test-only and Linux-sanitizer-only
 # so production binaries and non-affected test configurations are unchanged.
 # Cloud is a separate CMake project and does not link the BE glibc-compatibility
 # objects, so the implementation must be attached explicitly here.
-if (OS_LINUX AND CMAKE_BUILD_TYPE STREQUAL "ASAN")
+if (OS_LINUX AND CMAKE_BUILD_TYPE MATCHES "^(ASAN|TSAN|MSAN)$")
     add_library(fdb_getentropy_compat OBJECT fdb_getentropy_compat.c)
     target_compile_options(fdb_getentropy_compat PRIVATE -fPIC)
+endif()
+
+if (CMAKE_BUILD_TYPE MATCHES "^(TSAN|MSAN)$")
+    add_library(cloud_tsan_test_defaults OBJECT tsan_test_defaults.cpp)
 endif()
 
 add_executable(s3_accessor_test s3_accessor_test.cpp)
@@ -119,7 +123,7 @@ add_executable(stopwatch_test stopwatch_test.cpp)
 add_executable(util_test util_test.cpp)
 
 add_executable(thread_name_test thread_name_test.cpp)
-target_link_libraries(thread_name_test gtest_main gtest)
+target_link_libraries(thread_name_test gtest_main gtest ${DORIS_LIBCXX_LINK_LIBS})
 
 add_executable(network_util_test network_util_test.cpp)
 
@@ -289,11 +293,22 @@ if (TARGET fdb_getentropy_compat)
     endforeach()
 endif()
 
+if (TARGET cloud_tsan_test_defaults)
+    get_property(_cloud_ut_targets DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_cloud_ut_tgt IN LISTS _cloud_ut_targets)
+        get_target_property(_cloud_ut_type "${_cloud_ut_tgt}" TYPE)
+        if (_cloud_ut_type STREQUAL "EXECUTABLE")
+            target_sources("${_cloud_ut_tgt}" PRIVATE $<TARGET_OBJECTS:cloud_tsan_test_defaults>)
+        endif()
+    endforeach()
+endif()
+
 install(FILES
     ${BASE_DIR}/script/run_all_tests.sh
     ${BASE_DIR}/conf/fdb.cluster
     ${BASE_DIR}/conf/doris_cloud.conf
     ${BASE_DIR}/conf/lsan_suppr.conf
+    ${BASE_DIR}/conf/tsan_suppr.conf
     ${BASE_DIR}/test/fdb_metric_example.json
     PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
     GROUP_READ GROUP_WRITE GROUP_EXECUTE

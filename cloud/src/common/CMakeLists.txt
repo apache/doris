@@ -46,10 +46,10 @@ endif()
 
 if (USE_JEMALLOC)
     set(COMMON_FILES ${COMMON_FILES}
-        ${BUILD_DIR}/../../be/src/runtime/memory/jemalloc_hook.cpp
+        ${DORIS_REPO_DIR}/be/src/runtime/memory/jemalloc_hook.cpp
     )
 endif()
 
-add_library(Common STATIC
+add_library(CloudCommon STATIC
     ${COMMON_FILES}
     )

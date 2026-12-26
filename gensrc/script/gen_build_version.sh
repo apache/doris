@@ -65,9 +65,6 @@ build_fe_meta_version=0
 unset LANG
 unset LC_CTYPE
 
-date="$(date +"%a, %d %b %Y %H:%M:%S %Z")"
-hostname="$(hostname)"
-
 cwd="$(pwd)"
 
 if [[ -z "${DORIS_HOME}" ]]; then
@@ -76,8 +73,54 @@ if [[ -z "${DORIS_HOME}" ]]; then
     echo "DORIS_HOME: ${DORIS_HOME}"
 fi
 
-if [[ -z "${DORIS_TEST_BINARY_DIR}" ]]; then
-    if [[ -e "${DORIS_HOME}/fe/fe-common/target/generated-sources/build/org/apache/doris/common/Version.java" && -e "${DORIS_HOME}/gensrc/build/gen_cpp/version.h" && -e "${DORIS_HOME}/gensrc/build/gen_cpp/cloud_version.h" ]]; then
+format_epoch_utc() {
+    local epoch="$1"
+    local fmt="$2"
+    if TZ=UTC date -d "@${epoch}" +"${fmt}" 2>/dev/null; then
+        return 0
+    fi
+    TZ=UTC date -r "${epoch}" +"${fmt}"
+}
+
+reproducible_build=0
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]] || [[ "${DORIS_REPRODUCIBLE_BUILD:-}" =~ ^(1|ON|TRUE|on|true)$ ]]; then
+    reproducible_build=1
+fi
+
+if [[ "${reproducible_build}" -eq 1 ]]; then
+    effective_epoch="${SOURCE_DATE_EPOCH:-}"
+    if [[ -z "${effective_epoch}" ]]; then
+        if git -C "${DORIS_HOME}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            effective_epoch="$(git -C "${DORIS_HOME}" log -1 --pretty=format:%ct)"
+        else
+            effective_epoch=0
+        fi
+    fi
+    date="$(format_epoch_utc "${effective_epoch}" "%a, %d %b %Y %H:%M:%S %Z")"
+    cloud_build_time="$(format_epoch_utc "${effective_epoch}" "%Y-%m-%d %H:%M:%S %z")"
+    hostname="reproducible"
+    initiator_user="reproducible"
+else
+    date="$(date +"%a, %d %b %Y %H:%M:%S %Z")"
+    cloud_build_time="$(date +"%Y-%m-%d %H:%M:%S %z")"
+    hostname="$(hostname)"
+    initiator_user="$(whoami)"
+fi
+
+GEN_CPP_DIR="${DORIS_GEN_CPP_DIR:-${DORIS_HOME}/gensrc/build/gen_cpp}"
+GEN_CPP_ONLY="${DORIS_GEN_CPP_ONLY:-0}"
+GEN_JAVA_ONLY="${DORIS_GEN_JAVA_ONLY:-0}"
+
+if [[ -z "${DORIS_TEST_BINARY_DIR}" && "${DORIS_FORCE_GEN_VERSION:-0}" != "1" ]]; then
+    if [[ "${GEN_CPP_ONLY}" == "1" ]]; then
+        if [[ -e "${GEN_CPP_DIR}/version.h" && -e "${GEN_CPP_DIR}/cloud_version.h" ]]; then
+            exit
+        fi
+    elif [[ "${GEN_JAVA_ONLY}" == "1" ]]; then
+        if [[ -e "${DORIS_HOME}/fe/fe-common/target/generated-sources/build/org/apache/doris/common/Version.java" ]]; then
+            exit
+        fi
+    elif [[ -e "${DORIS_HOME}/fe/fe-common/target/generated-sources/build/org/apache/doris/common/Version.java" && -e "${GEN_CPP_DIR}/version.h" && -e "${GEN_CPP_DIR}/cloud_version.h" ]]; then
         exit
     fi
 fi
@@ -101,6 +144,7 @@ build_short_hash="${short_revision}"
 build_time="${date}"
 build_info="${hostname}"
 
+if [[ "${GEN_CPP_ONLY}" != "1" ]]; then
 if [[ -z "${JAVA_HOME}" ]]; then
     java_cmd="$(command -v java)"
 else
@@ -182,8 +226,12 @@ public class Version {
 
 }
 EOF
+fi
 
-GEN_CPP_DIR="${DORIS_HOME}/gensrc/build/gen_cpp"
+if [[ "${GEN_JAVA_ONLY}" == "1" ]]; then
+    exit 0
+fi
+
 mkdir -p "${GEN_CPP_DIR}"
 cat >"${GEN_CPP_DIR}/version.h" <<EOF
 // Licensed to the Apache Software Foundation (ASF) under one
@@ -260,16 +308,22 @@ fi
 
 build_hash=${revision}
 build_short_hash=${short_revision}
-build_time=$(date +"%Y-%m-%d %H:%M:%S %z")
-if [[ -d '.git' ]]; then
-    build_revision_time=$(git log -1 --pretty=format:"%ad")
+build_time="${cloud_build_time}"
+if git -C "${DORIS_HOME}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if [[ "${reproducible_build}" -eq 1 ]]; then
+        build_revision_time="$(TZ=UTC git -C "${DORIS_HOME}" log -1 --date=iso-local --pretty=format:"%ad")"
+    else
+        build_revision_time="$(git -C "${DORIS_HOME}" log -1 --pretty=format:"%ad")"
+    fi
 else
     build_revision_time=${build_time}
 fi
 
-build_initiator="$(whoami)@${hostname}"
+if [[ "${reproducible_build}" -eq 1 ]]; then
+    build_os_version="reproducible"
+fi
+build_initiator="${initiator_user}@${hostname}"
 
-GEN_CPP_DIR="${DORIS_HOME}/gensrc/build/gen_cpp"
 mkdir -p "${GEN_CPP_DIR}"
 cat >"${GEN_CPP_DIR}/cloud_version.h" <<EOF
 // This is a generated file, DO NOT EDIT IT.
