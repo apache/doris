@@ -610,7 +610,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         List<Column> newDistributionColumns = distributionInfo.getDistributionColumns()
                 .stream()
                 .map(Column::getName)
-                .map(this::getBaseColumn)
+                .map(colName -> Preconditions.checkNotNull(
+                        getBaseColumn(colName, true),
+                        "Distribution column %s not found in base schema of table %s", colName, this.name))
                 .map(Column::new)
                 .collect(Collectors.toList());
 
@@ -868,6 +870,35 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return Status.OK;
     }
 
+    private boolean hasInvertedOrAnnIndex() {
+        return hasIndexOfType(IndexType.INVERTED) || hasIndexOfType(IndexType.ANN);
+    }
+
+    public boolean hasSameStorageSchema(OlapTable other) {
+        boolean checkInvertedIndexFormat = hasInvertedOrAnnIndex() || other.hasInvertedOrAnnIndex();
+        if (indexNameToId.size() != other.indexNameToId.size()
+                || getEnableUniqueKeyMergeOnWrite() != other.getEnableUniqueKeyMergeOnWrite()
+                || (checkInvertedIndexFormat
+                        && getInvertedIndexFileStorageFormat() != other.getInvertedIndexFileStorageFormat())) {
+            return false;
+        }
+        for (Map.Entry<String, Long> entry : indexNameToId.entrySet()) {
+            Long otherIdxId = other.indexNameToId.get(entry.getKey());
+            if (otherIdxId == null
+                    || getKeysTypeByIndexId(entry.getValue()) != other.getKeysTypeByIndexId(otherIdxId)
+                    || !Lists.transform(getSchemaByIndexId(entry.getValue(), true), ColumnToThrift::toThrift).equals(
+                    Lists.transform(other.getSchemaByIndexId(otherIdxId, true), ColumnToThrift::toThrift))) {
+                return false;
+            }
+        }
+        List<Column> baseSchema = getBaseSchema(true);
+        List<Column> otherBaseSchema = other.getBaseSchema(true);
+        return getIndexes().stream().collect(Collectors.toMap(
+                        Index::getIndexName, idx -> IndexToThriftConvertor.toThrift(idx, baseSchema)))
+                .equals(other.getIndexes().stream().collect(Collectors.toMap(
+                        Index::getIndexName, idx -> IndexToThriftConvertor.toThrift(idx, otherBaseSchema))));
+    }
+
     /**
      * Set the related properties when is_being_synced properties is true.
      *
@@ -1098,24 +1129,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             colocatePersistInfos.add(info);
         }
 
-        // reset the indexes and update the indexes in materialized index meta too.
+        // Secondary index IDs are table-scoped and embedded in inverted index file names/headers in BE.
+        // Keep upstream index IDs unchanged during restore and propagate them to materialized index metas.
         if (this.indexes != null) {
             List<Index> indexes = this.indexes.getIndexes();
-            for (Index idx : indexes) {
-                long newIdxId;
-                if (Config.restore_reset_index_id) {
-                    newIdxId = env.getNextId();
-                } else {
-                    // The index id from the upstream is used, if restore_reset_index_id is not set.
-                    //
-                    // This is because the index id is used as a part of inverted file name/header
-                    // in BE. During restore, the inverted file is copied from the upstream to the
-                    // downstream. If the index id is changed, it might cause the BE to fail to find
-                    // the inverted files.
-                    newIdxId = idx.getIndexId();
-                }
-                idx.setIndexId(newIdxId);
-            }
             for (Map.Entry<Long, MaterializedIndexMeta> entry : indexIdToMeta.entrySet()) {
                 entry.getValue().setIndexes(indexes);
             }
@@ -2568,8 +2585,6 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             if (!column.isVisible() && !column.isKey()) {
                 continue;
             }
-            Preconditions.checkState(!column.getType().isVariantType(),
-                    "changelog does not support VARIANT column: " + column.getName());
             Preconditions.checkState(!column.isAutoInc(),
                     "changelog does not support AUTO_INCREMENT column: " + column.getName());
             if (column.isKey()) {
@@ -2640,7 +2655,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public Column getBaseColumn(String columnName) {
-        for (Column column : getBaseSchema()) {
+        return getBaseColumn(columnName, Util.showHiddenColumns());
+    }
+
+    public Column getBaseColumn(String columnName, boolean full) {
+        for (Column column : getBaseSchema(full)) {
             if (column.getName().equalsIgnoreCase(columnName)) {
                 return column;
             }

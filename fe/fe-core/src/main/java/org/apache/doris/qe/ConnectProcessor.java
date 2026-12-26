@@ -496,8 +496,8 @@ public abstract class ConnectProcessor {
                 handleQueryException(e, convertedStmt, null, null);
             } else {
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("Nereids parse sql failed. Reason: {}. Statement: \"{}\".",
-                            e.getMessage(), convertedStmt, e);
+                    // Parser diagnostics can contain the full SQL, including credentials.
+                    LOG.debug("Nereids parse sql failed ({})", e.getClass().getSimpleName());
                 }
                 handleQueryException(new AnalysisException(e.getMessage(), e), originStmt, null, null);
             }
@@ -536,9 +536,7 @@ public abstract class ConnectProcessor {
                     throw new org.apache.doris.nereids.exceptions.AnalysisException(e.getMessage(), e);
                 }
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("Retry with original SQL failed. "
-                                    + "Reason: {}. Original Statement: \"{}\". Converted Statement: \"{}\".",
-                            e.getMessage(), originStmt, convertedStmt, e);
+                    LOG.debug("Retry with original SQL failed ({})", e.getClass().getSimpleName());
                 }
                 // Retry failed, return null
                 return null;
@@ -576,7 +574,7 @@ public abstract class ConnectProcessor {
                     throwable.getClass().getSimpleName() + ", msg: " + throwable.getMessage());
         }
         if (LOG.isDebugEnabled()) {
-            LOG.debug("Process one query failed because: {}", throwable.getMessage());
+            LOG.debug("Process one query failed ({})", throwable.getClass().getSimpleName());
         }
         if (parsedStmt == null && VariableMgr.isAuditPolicyRejection(throwable)) {
             auditAfterExec(origStmt, null, statistics, true, null, NeedAuditEncryption::maskSqlForAudit);

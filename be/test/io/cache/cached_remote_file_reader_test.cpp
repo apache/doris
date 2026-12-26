@@ -411,7 +411,7 @@ TEST_F(AsyncCachedRemoteFileReaderTest, builds_consumed_range_writeback_context)
     EXPECT_EQ(writeback->_options.file_size, reader->size());
     EXPECT_EQ(writeback->_options.block_size, 1_mb);
     EXPECT_EQ(writeback->_options.admission_ctx.query_id, query_id);
-    EXPECT_EQ(writeback->_options.admission_ctx.cache_type, FileCacheType::TTL);
+    EXPECT_EQ(writeback->_options.admission_ctx.cache_type, FileCacheType::NORMAL);
     EXPECT_EQ(writeback->_options.admission_ctx.expiration_time, 789);
     EXPECT_EQ(writeback->_options.admission_ctx.tablet_id, 10086);
     EXPECT_TRUE(writeback->_options.admission_ctx.is_warmup);
@@ -2729,12 +2729,12 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest,
     // Disabling new async writes does not invalidate already accepted payloads. A zero query
     // write budget still selects the memory-first remote-only-on-miss planner in this state.
     test::set_config(config::enable_async_file_cache_write, false);
-    RemoteScanCacheWriteLimiter limiter(TUniqueId(), 0);
+    auto limiter = std::make_shared<RemoteScanCacheWriteLimiter>(TUniqueId(), 0);
     for (const auto mode :
          {CacheWriteMode::NO_WRITE, CacheWriteMode::SYNC_WRITE, CacheWriteMode::DEFAULT}) {
         IOContext context;
         if (mode == CacheWriteMode::DEFAULT) {
-            context.remote_scan_cache_write_limiter = &limiter;
+            context.remote_scan_cache_write_limiter = limiter;
             EXPECT_EQ(reader->_resolve_cache_write_mode(&context), CacheWriteMode::SYNC_WRITE);
         } else {
             context.cache_write_mode_override = mode;

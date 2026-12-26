@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 
 import org.apache.fluss.client.metadata.LakeSnapshot;
@@ -117,12 +118,12 @@ public class FlussLakeTableTest {
                 properties -> {
                     RecordingLakeSibling sibling = new RecordingLakeSibling(properties);
                     builtSiblings.add(sibling);
-                    return sibling;
+                    return new SiblingConnector("paimon", sibling);
                 },
                 handle -> {
                     for (RecordingLakeSibling sibling : builtSiblings) {
                         if (sibling.ownsHandle(handle)) {
-                            return sibling;
+                            return new SiblingConnector("paimon", sibling);
                         }
                     }
                     return null;
@@ -384,7 +385,7 @@ public class FlussLakeTableTest {
                     RecordingLakeSibling sibling = new RecordingLakeSibling(properties);
                     sibling.lakeTableExists = false;
                     builtSiblings.add(sibling);
-                    return sibling;
+                    return new SiblingConnector("paimon", sibling);
                 },
                 handle -> null);
 
@@ -423,7 +424,7 @@ public class FlussLakeTableTest {
                     RecordingLakeSibling sibling = new RecordingLakeSibling(properties);
                     sibling.claimsItsOwnHandles = false;
                     builtSiblings.add(sibling);
-                    return sibling;
+                    return new SiblingConnector("paimon", sibling);
                 },
                 handle -> null);
 

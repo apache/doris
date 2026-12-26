@@ -44,6 +44,7 @@ suite("test_build_index_on_added_column", "inverted_index") {
         sql "INSERT INTO build_index_on_added_column VALUES (1, 'historical'), (2, 'historical')"
         sql "ALTER TABLE build_index_on_added_column ADD COLUMN new_text TEXT NULL"
         sql "ALTER TABLE build_index_on_added_column ADD COLUMN default_text STRING NOT NULL DEFAULT 'apple'"
+        sql "ALTER TABLE build_index_on_added_column ADD COLUMN default_int INT NOT NULL DEFAULT '7'"
         sql """
             CREATE INDEX idx_new_text ON build_index_on_added_column(new_text)
             USING INVERTED PROPERTIES("parser" = "english")
@@ -52,6 +53,7 @@ suite("test_build_index_on_added_column", "inverted_index") {
             CREATE INDEX idx_default_text ON build_index_on_added_column(default_text)
             USING INVERTED PROPERTIES("parser" = "english")
         """
+        sql "CREATE INDEX idx_default_int ON build_index_on_added_column(default_int) USING INVERTED"
 
         wait_for_last_col_change_finish("build_index_on_added_column", 60000)
 
@@ -59,12 +61,16 @@ suite("test_build_index_on_added_column", "inverted_index") {
         wait_for_last_build_index_finish("build_index_on_added_column", 60000)
         sql "BUILD INDEX idx_default_text ON build_index_on_added_column"
         wait_for_last_build_index_finish("build_index_on_added_column", 60000)
+        sql "BUILD INDEX idx_default_int ON build_index_on_added_column"
+        wait_for_last_build_index_finish("build_index_on_added_column", 60000)
 
-        sql "INSERT INTO build_index_on_added_column VALUES (3, 'recent', 'searchable', 'banana')"
+        sql "INSERT INTO build_index_on_added_column VALUES (3, 'recent', 'searchable', 'banana', 8)"
 
         "order_qt_${format}_multi_match"("SELECT id FROM build_index_on_added_column WHERE multi_match(new_text, 'any', 'searchable')")
         "order_qt_${format}_search_nullable"("SELECT id FROM build_index_on_added_column WHERE search('new_text:searchable')")
         "order_qt_${format}_search_default"("SELECT id FROM build_index_on_added_column WHERE search('default_text:apple')")
+        // SEARCH() cannot run without the index, unlike a comparison predicate.
+        "order_qt_${format}_search_default_int"("SELECT id FROM build_index_on_added_column WHERE search('default_int:7')")
         "order_qt_${format}_match_default"("SELECT id FROM build_index_on_added_column WHERE default_text MATCH_ANY 'apple'")
         "order_qt_${format}_preserved_index"("SELECT id FROM build_index_on_added_column WHERE search('title:historical')")
 

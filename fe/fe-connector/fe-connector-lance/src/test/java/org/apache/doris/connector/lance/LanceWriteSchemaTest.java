@@ -32,6 +32,22 @@ import java.util.Collections;
 
 class LanceWriteSchemaTest {
     @Test
+    void uuidCreateSchemaKeepsItsExtensionIncludingNestedFields() {
+        ConnectorType uuid = ConnectorType.of("UUID");
+        for (ConnectorType type : Arrays.asList(uuid, ConnectorType.arrayOf(uuid),
+                ConnectorType.mapOf(ConnectorType.of("STRING"), uuid), ConnectorType.structOf(Collections.singletonList("u"), Collections.singletonList(uuid)))) {
+            Field field = LanceWriteSchema.field("value", type, true, null);
+            Assertions.assertEquals(type, LanceTypeMapping.toConnectorType(field));
+            Assertions.assertTrue(LanceWriteSchema.sameType(type, type));
+        }
+        Field field = LanceWriteSchema.field("u", uuid, true, null);
+        Assertions.assertEquals(new ArrowType.FixedSizeBinary(16), field.getType());
+        Assertions.assertEquals("arrow.uuid", field.getMetadata().get("ARROW:extension:name"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> LanceWriteSchema.nullExpression(uuid));
+        Assertions.assertThrows(DorisConnectorException.class, () -> LanceWriteSchema.alterType(uuid));
+    }
+
+    @Test
     void ambiguousMutationNamesAreRejected() {
         ConnectorColumn upper = new ConnectorColumn("Value", ConnectorType.of("INT"), null, true, null);
         ConnectorColumn lower = new ConnectorColumn("value", ConnectorType.of("INT"), null, true, null);

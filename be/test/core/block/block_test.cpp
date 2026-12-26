@@ -67,6 +67,7 @@
 #include "runtime/descriptors.h"
 #include "runtime/runtime_profile.h"
 #include "testutil/column_helper.h"
+#include "testutil/datetime_ut_util.h"
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -854,9 +855,7 @@ TEST(BlockTest, dump_data) {
     auto column_vector_date = ColumnDate::create();
     auto& date_data = column_vector_date->get_data();
     for (int i = 0; i < 1024; ++i) {
-        VecDateTimeValue value;
-        value.from_date_int64(20210501);
-        date_data.push_back(value);
+        date_data.push_back(make_date_v1(2021, 5, 1));
     }
     DataTypePtr date_type(std::make_shared<DataTypeDate>());
     ColumnWithTypeAndName test_date(column_vector_date->get_ptr(), date_type, "test_date");
@@ -864,9 +863,7 @@ TEST(BlockTest, dump_data) {
     auto column_vector_datetime = ColumnDateTime::create();
     auto& datetime_data = column_vector_datetime->get_data();
     for (int i = 0; i < 1024; ++i) {
-        VecDateTimeValue value;
-        value.from_date_int64(20210501080910);
-        datetime_data.push_back(value);
+        datetime_data.push_back(make_datetime_v1(2021, 5, 1, 8, 9, 10));
     }
     DataTypePtr datetime_type(std::make_shared<DataTypeDateTime>());
     ColumnWithTypeAndName test_datetime(column_vector_datetime->get_ptr(), datetime_type,
@@ -1641,6 +1638,20 @@ TEST(BlockTest, ScopedMutableBlockConstructorFailureRestoresBlockColumns) {
     EXPECT_EQ(block.get_by_position(0).column->size(), 2);
     EXPECT_EQ(block.get_by_position(1).column.get(), old_throwing_col.get());
     EXPECT_EQ(block.get_by_position(1).column->size(), 2);
+}
+
+TEST(BlockTest, IteratorRowRefDefaultInitialized) {
+    IteratorRowRef ref;
+    EXPECT_EQ(ref.block, nullptr);
+    EXPECT_EQ(ref.row_pos, -1);
+    EXPECT_FALSE(ref.is_same);
+
+    ref.row_pos = 7;
+    ref.is_same = true;
+    ref.reset();
+    EXPECT_EQ(ref.block, nullptr);
+    EXPECT_EQ(ref.row_pos, -1);
+    EXPECT_FALSE(ref.is_same);
 }
 
 } // namespace doris

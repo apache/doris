@@ -26,6 +26,7 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "exec/operator/operator.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/schema_table_descriptor.h"
 #include "util/string_util.h"
 
 namespace doris {
@@ -246,7 +247,7 @@ Status SchemaScanOperatorX::get_block_impl(RuntimeState* state, Block* block, bo
         while (true) {
             RETURN_IF_CANCELLED(state);
 
-            if (local_state._data_dependency->is_blocked_by()) {
+            if (!local_state._data_dependency->ready()) {
                 break;
             }
             // get all slots from schema table.

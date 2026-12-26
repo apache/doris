@@ -18,7 +18,7 @@
 suite("test_row_ttl_alter", "nonConcurrent") {
     def metas = { table ->
         sql_return_maparray("SHOW TABLETS FROM ${table}").collect { tablet ->
-            def (code, out, err) = curl("GET", tablet.MetaUrl)
+            def (code, out, err) = opsGet(tablet.MetaUrl)
             assertEquals(0, code)
             parseJson(out.trim())
         }

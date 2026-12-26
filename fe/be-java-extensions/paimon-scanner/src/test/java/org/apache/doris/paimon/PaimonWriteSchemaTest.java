@@ -894,6 +894,18 @@ public class PaimonWriteSchemaTest {
     }
 
     @Test
+    public void testOrcFilesWithSparseLevelOverrides() {
+        // Write-only tables do not allocate a compaction tree but still inspect historical formats.
+        Map<String, String> sparse = formatOptions("parquet", "0:avro,2147483646:orc");
+        sparse.put("num-levels", Integer.toString(Integer.MAX_VALUE));
+        Assertions.assertEquals(OrcFiles.SOME, PaimonWriteSchema.orcFiles(sparse));
+        sparse.put("file.format.per.level", "-1:orc,2147483647:orc");
+        Assertions.assertEquals(OrcFiles.NONE, PaimonWriteSchema.orcFiles(sparse));
+        sparse.put("file.format", "orc");
+        Assertions.assertEquals(OrcFiles.ALL, PaimonWriteSchema.orcFiles(sparse));
+    }
+
+    @Test
     public void testBootstrapKeysOfAnOrcTableArePaddedAsTheWrittenKeys() {
         // The global index of a key-dynamic table is bootstrapped from rows of the primary keys that are no partition
         // keys, as the data files give them back, then the partition and the bucket. ORC gives back 'k' for the

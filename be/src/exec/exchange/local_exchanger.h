@@ -20,7 +20,7 @@
 #include <concurrentqueue.h>
 
 #include "exec/operator/operator.h"
-#include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 
 namespace doris {
 template <typename T>

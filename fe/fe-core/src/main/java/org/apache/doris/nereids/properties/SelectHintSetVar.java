@@ -21,6 +21,7 @@ import org.apache.doris.analysis.SetVar;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.VariableMgr;
 
@@ -50,13 +51,17 @@ public class SelectHintSetVar extends SelectHint {
      * @param context statement context
      */
     public void setVarOnceInSql(StatementContext context) {
-        SessionVariable sessionVariable = context.getConnectContext().getSessionVariable();
+        ConnectContext connectContext = context.getConnectContext();
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
         // set temporary session value, and then revert value in the 'finally block' of StmtExecutor#execute
         sessionVariable.setIsSingleSetVar(true);
         for (Map.Entry<String, Optional<String>> kv : getParameters().entrySet()) {
             String key = kv.getKey();
             Optional<String> value = kv.getValue();
             if (value.isPresent()) {
+                if (connectContext.isSessionVarOverridden(key)) {
+                    continue;
+                }
                 try {
                     VariableMgr.setVar(sessionVariable, new SetVar(key, new StringLiteral(value.get())));
                     context.invalidCache(key);

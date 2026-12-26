@@ -27,7 +27,7 @@
 #include "core/block/block.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
 #include "util/stopwatch.hpp"
@@ -48,7 +48,7 @@ void take_a_clock_tick() {
 
 // Stands in for either child: it records what it was asked to prepare, which is all these tests
 // need - the children's own behaviour has its own tests.
-class RecordingChildReader : public format::TableReader {
+class RecordingChildReader : public format::NativeTableReader {
 public:
     Status prepare_split(const format::SplitReadOptions& options) override {
         prepared_ranges.push_back(options.current_range);
@@ -69,10 +69,30 @@ public:
 
     Status close() override {
         take_a_clock_tick();
+        ++close_calls;
+        if (fail_next_close) {
+            fail_next_close = false;
+            return Status::IOError("retry close");
+        }
         closed = true;
         return Status::OK();
     }
 
+    Status abort_split() override {
+        ++abort_calls;
+        return Status::OK();
+    }
+    Status refresh_conjuncts(VExprContextSPtrs conjuncts,
+                             std::optional<uint64_t> digest = std::nullopt, bool complete = false,
+                             std::shared_ptr<const PredicateSnapshot> snapshot = nullptr) override {
+        ++refresh_calls;
+        return NativeTableReader::refresh_conjuncts(std::move(conjuncts), digest, complete,
+                                                    std::move(snapshot));
+    }
+    int abort_calls = 0;
+    int refresh_calls = 0;
+    int close_calls = 0;
+    bool fail_next_close = false;
     std::vector<TFileRangeDesc> prepared_ranges;
     int blocks_served = 0;
     // Rows this child puts into every block it serves, so the wrapper has something to count.
@@ -306,6 +326,41 @@ TEST(FlussHybridReaderTest, ClosesEveryChildItBuilt) {
     ASSERT_TRUE(fixture.reader.close().ok());
     EXPECT_TRUE(fixture.log_child->closed);
     EXPECT_TRUE(fixture.lake_child->closed);
+}
+
+TEST(FlussHybridReaderTest, LazyChildrenReceiveLatestRuntimeAndKeepCumulativeStats) {
+    HybridFixture fixture;
+    ASSERT_TRUE(fixture.open().ok());
+    fixture.reader.set_batch_size(17);
+    ASSERT_TRUE(fixture.prepare("LOG").ok());
+    EXPECT_EQ(fixture.log_child->TEST_batch_size(), 17);
+    fixture.log_child->TEST_set_condition_cache_hit_count(2);
+    ASSERT_TRUE(fixture.reader.refresh_conjuncts({}, 31, true).ok());
+    EXPECT_EQ(fixture.log_child->refresh_calls, 1);
+    fixture.reader.set_batch_size(29);
+    ASSERT_TRUE(fixture.prepare("LAKE").ok());
+    EXPECT_EQ(fixture.lake_child->TEST_batch_size(), 29);
+    EXPECT_EQ(fixture.log_child->TEST_batch_size(), 29);
+    EXPECT_EQ(fixture.lake_child->_condition_cache_digest, 31);
+    fixture.lake_child->TEST_set_condition_cache_hit_count(5);
+    EXPECT_EQ(fixture.reader.condition_cache_hit_count(), 7);
+    ASSERT_TRUE(fixture.reader.abort_split().ok());
+    EXPECT_EQ(fixture.lake_child->abort_calls, 1);
+    EXPECT_EQ(fixture.log_child->abort_calls, 0);
+    ASSERT_TRUE(fixture.reader.close().ok());
+}
+
+TEST(FlussHybridReaderTest, CloseFailureStillClosesOtherChildAndCanBeRetried) {
+    HybridFixture fixture;
+    ASSERT_TRUE(fixture.open().ok());
+    ASSERT_TRUE(fixture.prepare("LOG").ok());
+    ASSERT_TRUE(fixture.prepare("LAKE").ok());
+    fixture.log_child->fail_next_close = true;
+    EXPECT_FALSE(fixture.reader.close().ok());
+    EXPECT_EQ(fixture.log_child->close_calls, 1);
+    EXPECT_TRUE(fixture.lake_child->closed);
+    ASSERT_TRUE(fixture.reader.close().ok());
+    EXPECT_TRUE(fixture.log_child->closed);
 }
 
 } // namespace

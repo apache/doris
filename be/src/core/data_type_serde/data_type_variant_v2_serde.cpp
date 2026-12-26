@@ -350,20 +350,21 @@ void require_variant_arrow_status(const arrow::Status& status) {
     }
 }
 
+bool is_paimon_variant_arrow_type(const arrow::DataType& type) {
+    return type.id() == arrow::Type::STRUCT && type.num_fields() == 2 &&
+           type.field(0)->name() == "value" && type.field(1)->name() == "metadata" &&
+           type.field(0)->type()->id() == arrow::Type::BINARY &&
+           type.field(1)->type()->id() == arrow::Type::BINARY;
+}
+
 Status write_binary_variant_arrow(const IColumn& column, const NullMap* null_map,
                                   arrow::StructBuilder& builder, size_t start, size_t end) {
-    // StructBuilder::type() returns a shared_ptr by value. Keep that owner alive while using the
-    // cast reference; otherwise the reference would dangle as soon as the temporary is destroyed.
     const auto builder_type = builder.type();
-    const auto& struct_type = assert_cast<const arrow::StructType&>(*builder_type);
-    if (struct_type.num_fields() != 2 || struct_type.field(0)->name() != "value" ||
-        struct_type.field(1)->name() != "metadata" ||
-        struct_type.field(0)->type()->id() != arrow::Type::BINARY ||
-        struct_type.field(1)->type()->id() != arrow::Type::BINARY) {
+    if (!is_paimon_variant_arrow_type(*builder_type)) {
         return Status::InvalidArgument(
                 "Binary Variant V2 Arrow type must be "
                 "struct<value: binary, metadata: binary>, got {}",
-                struct_type.ToString());
+                builder_type->ToString());
     }
     auto* value_builder = dynamic_cast<arrow::BinaryBuilder*>(builder.field_builder(0));
     auto* metadata_builder = dynamic_cast<arrow::BinaryBuilder*>(builder.field_builder(1));
@@ -567,7 +568,10 @@ Status DataTypeVariantV2SerDe::read_column_from_arrow(IColumn& column, const arr
         return Status::InvalidArgument("Invalid native Variant Arrow row range [{}, {})", start,
                                        end);
     }
-    if (!is_native_arrow_type(*array->type())) {
+    // Paimon exports value before metadata. Keep Flight's extension type and
+    // write layout unchanged and accept only the two exact binary layouts.
+    const bool paimon_layout = is_paimon_variant_arrow_type(*array->type());
+    if (!paimon_layout && !is_native_arrow_type(*array->type())) {
         return Status::InvalidArgument("Expected native Variant Arrow storage, got {}",
                                        array->type()->ToString());
     }
@@ -584,8 +588,10 @@ Status DataTypeVariantV2SerDe::read_column_from_arrow(IColumn& column, const arr
                                            validation.ToString());
         }
         const auto& storage = assert_cast<const arrow::StructArray&>(*slice);
-        const auto& metadata = assert_cast<const arrow::BinaryArray&>(*storage.field(0));
-        const auto& values = assert_cast<const arrow::BinaryArray&>(*storage.field(1));
+        const auto& metadata =
+                assert_cast<const arrow::BinaryArray&>(*storage.field(paimon_layout ? 1 : 0));
+        const auto& values =
+                assert_cast<const arrow::BinaryArray&>(*storage.field(paimon_layout ? 0 : 1));
         // A driver supplies untrusted bytes. Validate into a temporary batch before mutating
         // the destination, and copy buffers so the column survives Arrow batch release.
         VariantBatchBuilder decoded;

@@ -69,6 +69,7 @@
 #include "core/data_type/data_type_variant.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/data_type/primitive_type_thrift.h"
 #include "core/types.h"
 #include "core/uint128.h"
 #include "storage/olap_common.h"

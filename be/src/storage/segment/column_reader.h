@@ -219,6 +219,9 @@ public:
 
     uint64_t num_rows() const { return _num_rows; }
 
+    // Physical metadata hint, set before cache publication; synthetic/default readers keep zero.
+    uint64_t raw_data_bytes() const { return _raw_data_bytes; }
+
     void set_dict_encoding_type(DictEncodingType type) {
         static_cast<void>(_set_dict_encoding_type_once.call([&] {
             _dict_encoding_type = type;
@@ -296,24 +299,25 @@ private:
     Status _calculate_row_ranges(const std::vector<uint32_t>& page_indexes, RowRanges* row_ranges,
                                  const ColumnIteratorOptions& iter_opts);
 
-    int64_t _meta_length;
-    FieldType _meta_type;
-    FieldType _meta_children_column_type;
-    bool _meta_is_nullable;
+    int64_t _meta_length = 0;
+    FieldType _meta_type = FieldType::OLAP_FIELD_TYPE_NONE;
+    FieldType _meta_children_column_type = FieldType::OLAP_FIELD_TYPE_NONE;
+    bool _meta_is_nullable = false;
     // Iterators can disable caching while other queries seek on the same reader.
-    std::atomic<bool> _use_index_page_cache;
+    std::atomic<bool> _use_index_page_cache = false;
     int _be_exec_version = -1;
 
     PagePointer _meta_dict_page;
-    CompressionTypePB _meta_compression;
+    CompressionTypePB _meta_compression = NO_COMPRESSION;
 
     ColumnReaderOptions _opts;
     AtomicStatus _healthy_status;
-    uint64_t _num_rows;
+    uint64_t _num_rows = 0;
+    uint64_t _raw_data_bytes {0};
 
     io::FileReaderSPtr _file_reader;
 
-    DictEncodingType _dict_encoding_type;
+    DictEncodingType _dict_encoding_type = DictEncodingType::UNKNOWN_DICT_ENCODING;
 
     DataTypePtr _data_type;
 

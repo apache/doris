@@ -28,12 +28,14 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.ConnectorBackendCapabilities;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.datasource.scan.TableFormatType;
 import org.apache.doris.datasource.split.FileSplit;
 import org.apache.doris.datasource.split.FileSplit.FileSplitCreator;
 import org.apache.doris.datasource.split.FileSplitter;
+import org.apache.doris.foundation.format.AvroFileSplitSize;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.SessionVariable;
@@ -95,6 +97,10 @@ public class TVFScanNode extends FileQueryScanNode {
             }
         }
         backendPolicy.init(preferLocations);
+        // A successful schema RPC says nothing about the other possible scan targets.
+        if (getFileFormatType() == TFileFormatType.FORMAT_AVRO && !isFileStreamType()) {
+            ConnectorBackendCapabilities.requireNativeAvro(backendPolicy.getBackends());
+        }
         numNodes = backendPolicy.numBackends();
     }
 
@@ -153,12 +159,20 @@ public class TVFScanNode extends FileQueryScanNode {
 
         boolean formatSplittable = isFormatSplittable();
         long targetFileSplitSize = determineTargetFileSplitSize(fileStatuses);
+        boolean avro = getFileFormatType() == TFileFormatType.FORMAT_AVRO;
 
         for (TBrokerFileStatus fileStatus : fileStatuses) {
             try {
+                // A chunked HTTP body has no HEAD length. Keep it as one open-ended OCF range.
+                if (avro && tableValuedFunction.getTFileType() == TFileType.FILE_HTTP && fileStatus.getSize() < 0) {
+                    splits.add(new FileSplit(LocationPath.of(fileStatus.getPath()), 0, -1, -1,
+                            fileStatus.getModificationTime(), null, null));
+                    continue;
+                }
                 splits.addAll(fileSplitter.splitFile(
                         LocationPath.of(fileStatus.getPath()),
-                        targetFileSplitSize,
+                        avro ? AvroFileSplitSize.bounded(fileStatus.getSize(), targetFileSplitSize)
+                                : targetFileSplitSize,
                         null,
                         fileStatus.getSize(),
                         fileStatus.getModificationTime(),
@@ -217,8 +231,10 @@ public class TVFScanNode extends FileQueryScanNode {
     }
 
     private long determineTargetFileSplitSize(List<TBrokerFileStatus> fileStatuses) throws UserException {
-        if (sessionVariable.getFileSplitSize() > 0) {
-            return selectFeSplitSizeForBe(sessionVariable.getFileSplitSize(), getFileFormatType(),
+        TFileFormatType format = getFileFormatType();
+        long explicitSize = sessionVariable.getFileSplitSize();
+        if (explicitSize > 0 && format != TFileFormatType.FORMAT_AVRO) {
+            return selectFeSplitSizeForBe(explicitSize, format,
                     !isTableLevelCountStarPushdown());
         }
         long result = sessionVariable.getMaxInitialSplitSize();
@@ -231,8 +247,13 @@ public class TVFScanNode extends FileQueryScanNode {
                 exceedInitialThreshold = true;
             }
         }
-        result = exceedInitialThreshold ? sessionVariable.getMaxSplitSize() : result;
-        result = selectFeSplitSizeForBe(result, getFileFormatType(), !isTableLevelCountStarPushdown());
+        if (explicitSize > 0) {
+            // Avro has no BE refinement: honor the FE request and retain its descriptor cap.
+            result = explicitSize;
+        } else if (exceedInitialThreshold) {
+            result = sessionVariable.getMaxSplitSize();
+        }
+        result = selectFeSplitSizeForBe(result, format, !isTableLevelCountStarPushdown());
         // Coarse sizing must not replace the independent non-batch FE memory bound. For example,
         // max_file_split_num=1 still keeps a 2 GiB file whole with the 512 MiB coarse target.
         return applyMaxFileSplitNumLimit(result, totalFileSize);

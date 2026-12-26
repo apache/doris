@@ -17,6 +17,7 @@
 
 // Toggling BE-wide validation affects other loads; serialize this suite.
 suite("ann_delete_group_commit", "nonConcurrent") {
+    sql "set ann_index_max_distance_computations = 0;"
     setBeConfigTemporary([enable_ann_index_empty_array: true, ann_index_build_min_segment_rows: 0]) {
         for (def indexType : ['hnsw', 'ivf', 'ivf_on_disk']) {
             logger.info("ANN load validation: index=${indexType}")

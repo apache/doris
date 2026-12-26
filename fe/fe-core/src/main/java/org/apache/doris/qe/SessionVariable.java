@@ -842,6 +842,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String ENABLE_PAIMON_RUST_READER = "enable_paimon_rust_reader";
     public static final String ENABLE_PAIMON_RUST_WRITER = "enable_paimon_rust_writer";
 
+    public static final String PAIMON_BLOB_MAX_SIZE = "paimon_blob_max_size";
+
     public static final String ENABLE_COUNT_PUSH_DOWN_FOR_EXTERNAL_TABLE = "enable_count_push_down_for_external_table";
 
     public static final String FETCH_ALL_FE_FOR_SYSTEM_TABLE = "fetch_all_fe_for_system_table";
@@ -1038,10 +1040,9 @@ public class SessionVariable implements Serializable, Writable {
     public static final String HNSW_CHECK_RELATIVE_DISTANCE = "hnsw_check_relative_distance";
     public static final String HNSW_BOUNDED_QUEUE = "hnsw_bounded_queue";
     public static final String IVF_NPROBE = "ivf_nprobe";
-    public static final String ANN_INDEX_CANDIDATE_ROWS_THRESHOLD =
-            "ann_index_candidate_rows_threshold";
-    public static final String ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD =
-            "ann_index_candidate_rows_percent_threshold";
+    public static final String IVF_NPROBE_RATIO = "ivf_nprobe_ratio";
+    public static final String ANN_INDEX_MAX_DISTANCE_COMPUTATIONS =
+            "ann_index_max_distance_computations";
 
     public static final String DEBUG_VARIANT_MAX_SUBCOLUMNS_COUNT = "debug_variant_max_subcolumns_count";
 
@@ -1758,7 +1759,9 @@ public class SessionVariable implements Serializable, Writable {
             needForward = true)
     private boolean enableParallelScan = true;
 
-    @VarAttrDef.VarAttr(name = ENABLE_AGGREGATE_FUNCTION_NULL_V2, fuzzy = true, needForward = true)
+    // Accepted for saved sessions and old clients; nullable aggregation always executes V2.
+    @Deprecated
+    @VarAttrDef.VarAttr(name = ENABLE_AGGREGATE_FUNCTION_NULL_V2, flag = VarAttrDef.INVISIBLE)
     private boolean enableAggregateFunctionNullV2 = true;
 
     @VarAttrDef.VarAttr(name = OPTIMIZE_INDEX_SCAN_PARALLELISM,
@@ -3190,6 +3193,12 @@ public class SessionVariable implements Serializable, Writable {
             description = "Prefer the Paimon Rust writer; unsupported writes use JNI")
     private boolean enablePaimonRustWriter = true;
 
+    @VarAttrDef.VarAttr(name = PAIMON_BLOB_MAX_SIZE, needForward = true,
+            checker = "checkPaimonBlobMaxSize",
+            description = "Maximum inline payload size in bytes for one Paimon BLOB value. "
+                    + "Larger values fail the query. Descriptor output is exempt.")
+    private long paimonBlobMaxSize = 10L * 1024 * 1024;
+
     @VarAttrDef.VarAttr(name = ENABLE_COUNT_PUSH_DOWN_FOR_EXTERNAL_TABLE,
             fuzzy = true,
             description = "enable count(*) pushdown optimization for external table")
@@ -3381,15 +3390,18 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = FILE_CACHE_QUERY_LIMIT_PERCENT, needForward = true,
             checker = "checkFileCacheQueryLimitPercent",
             description = "Limit the FILE_CACHE percent that a single query of a user can use "
-                    + "(set by user via session variables, range: 1 to Config.file_cache_query_limit_max_percent).")
+                    + "(-1 follows Config.file_cache_query_limit_max_percent; otherwise range: 1 to "
+                    + "Config.file_cache_query_limit_max_percent).")
     public int fileCacheQueryLimitPercent = -1;
 
     public void checkFileCacheQueryLimitPercent(String fileCacheQueryLimitPercentStr) {
         int fileCacheQueryLimitPct = Integer.valueOf(fileCacheQueryLimitPercentStr);
-        if (fileCacheQueryLimitPct < 1 || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent) {
+        if (fileCacheQueryLimitPct != -1
+                && (fileCacheQueryLimitPct < 1
+                        || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent)) {
             throw new InvalidParameterException(
-                String.format("file_cache_query_limit_percent should be between 1 and %d",
-                Config.file_cache_query_limit_max_percent));
+                    String.format("file_cache_query_limit_percent should be -1 or between 1 and %d",
+                            Config.file_cache_query_limit_max_percent));
         }
     }
 
@@ -3564,7 +3576,7 @@ public class SessionVariable implements Serializable, Writable {
     public long fetchRemoteSchemaTimeoutSeconds = 120;
     // max tablet count for fetch remote schema
     // A negative count gives subList a negative end index.
-    @VarAttrDef.VarAttr(minValue = "0", name = MAX_FETCH_REMOTE_TABLET_COUNT, fuzzy = true)
+    @VarAttrDef.VarAttr(minValue = "0", name = MAX_FETCH_REMOTE_TABLET_COUNT, fuzzy = true, needForward = true)
     public int maxFetchRemoteTabletCount = 512;
 
     @VarAttrDef.VarAttr(
@@ -3794,7 +3806,7 @@ public class SessionVariable implements Serializable, Writable {
     // for getting version is memory operation in master node,
     // but it will slightly increase the pressure on the FE master.
     @VarAttrDef.VarAttr(name = ENABLE_SCHEMA_SCAN_FROM_MASTER_FE, description = "Whether to allow scanning "
-            + "information_schema.tables from the master node")
+            + "information_schema.tables / routine_load_jobs from the master node")
     public boolean enableSchemaScanFromMasterFe = true;
 
     @VarAttrDef.VarAttr(name = SHOW_COLUMN_COMMENT_IN_DESCRIBE, needForward = true,
@@ -3867,34 +3879,25 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(name = IVF_NPROBE, needForward = true,
             checker = "checkIvfNprobe",
-            description = "IVF index nprobe parameter, controls the number of clusters to search")
-    public int ivfNprobe = 32;
+            description = "IVF index absolute nprobe. -1 uses ivf_nprobe_ratio; a positive value overrides it")
+    public int ivfNprobe = -1;
 
-    @VarAttrDef.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_THRESHOLD, needForward = true,
-            checker = "checkAnnIndexCandidateRowsThreshold",
-            description = "Skip ANN index when candidate rows before ANN search are less "
-                    + "than this threshold. 0 disables the absolute row threshold")
-    public long annIndexCandidateRowsThreshold = 0;
+    @VarAttrDef.VarAttr(name = IVF_NPROBE_RATIO, needForward = true,
+            checker = "checkIvfNprobeRatio",
+            description = "Fraction of IVF clusters to probe in each segment when ivf_nprobe is -1, in [0, 1]. "
+                    + "nprobe of a segment = max(1, ceil(ratio * nlist of that segment)).")
+    public double ivfNprobeRatio = 0.05;
 
-    @VarAttrDef.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD, needForward = true,
-            checker = "checkAnnIndexCandidateRowsPercentThreshold",
-            description = "Skip ANN index when candidate row ratio before ANN search is less "
-                    + "than this threshold")
-    public double annIndexCandidateRowsPercentThreshold = 0.3;
+    @VarAttrDef.VarAttr(name = ANN_INDEX_MAX_DISTANCE_COMPUTATIONS, needForward = true,
+            checker = "checkAnnIndexMaxDistanceComputations",
+            description = "Use exact vector evaluation when candidate rows times vector dimension "
+                    + "in a segment is at most this value. 0 disables this fallback.")
+    public long annIndexMaxDistanceComputations = 2_048_000L;
 
-    public void checkAnnIndexCandidateRowsThreshold(String value) {
-        long threshold = Long.parseLong(value);
-        if (threshold < 0) {
+    public void checkAnnIndexMaxDistanceComputations(String value) {
+        if (Long.parseLong(value) < 0) {
             throw new InvalidParameterException(
-                    ANN_INDEX_CANDIDATE_ROWS_THRESHOLD + " should be greater than or equal to 0");
-        }
-    }
-
-    public void checkAnnIndexCandidateRowsPercentThreshold(String value) {
-        double threshold = Double.parseDouble(value);
-        if (Double.isNaN(threshold) || Double.isInfinite(threshold) || threshold < 0 || threshold > 1) {
-            throw new InvalidParameterException(
-                    ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD + " should be between 0 and 1");
+                    ANN_INDEX_MAX_DISTANCE_COMPUTATIONS + " should be greater than or equal to 0");
         }
     }
 
@@ -6093,6 +6096,7 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setEmbedMaxBatchSize(embedMaxBatchSize);
         tResult.setAiContextWindowSize(aiContextWindowSize);
         tResult.setEnablePaimonRustReader(enablePaimonRustReader);
+        tResult.setPaimonBlobMaxSize(paimonBlobMaxSize);
         tResult.setCheckOrcInitSargsSuccess(checkOrcInitSargsSuccess);
 
         tResult.setTruncateCharOrVarcharColumns(truncateCharOrVarcharColumns);
@@ -6112,7 +6116,9 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setCteMaxRecursionDepth(cteMaxRecursionDepth);
         tResult.setEnableParallelScan(enableParallelScan);
         tResult.setEnableLeftSemiDirectReturnOpt(enableLeftSemiDirectReturnOpt);
-        tResult.setEnableAggregateFunctionNullV2(enableAggregateFunctionNullV2);
+        // String is the common codec for old V1-only BEs and old BEs with the V2 switch.
+        // Version 21 ignores this compatibility field and always uses native V2 columns.
+        tResult.setEnableAggregateFunctionNullV2(false);
         tResult.setParallelScanMaxScannersCount(parallelScanMaxScannersCount);
         tResult.setParallelScanMinRowsPerScanner(parallelScanMinRowsPerScanner);
         tResult.setOptimizeIndexScanParallelism(optimizeIndexScanParallelism);
@@ -6192,8 +6198,8 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setHnswCheckRelativeDistance(hnswCheckRelativeDistance);
         tResult.setHnswBoundedQueue(hnswBoundedQueue);
         tResult.setIvfNprobe(ivfNprobe);
-        tResult.setAnnIndexCandidateRowsThreshold(annIndexCandidateRowsThreshold);
-        tResult.setAnnIndexCandidateRowsPercentThreshold(annIndexCandidateRowsPercentThreshold);
+        tResult.setIvfNprobeRatio(ivfNprobeRatio);
+        tResult.setAnnIndexMaxDistanceComputations(annIndexMaxDistanceComputations);
         tResult.setMergeReadSliceSize(mergeReadSliceSizeBytes);
         tResult.setEnableExtendedRegex(enableExtendedRegex);
         tResult.setEnableHyperscanFallback(enableHyperscanFallback);
@@ -6781,6 +6787,14 @@ public class SessionVariable implements Serializable, Writable {
         checkFieldValue(EMBED_MAX_BATCH_SIZE, 1, value);
     }
 
+    public void checkPaimonBlobMaxSize(String value) {
+        long size = Long.parseLong(value);
+        if (size < 1 || size > Integer.MAX_VALUE) {
+            throw new InvalidParameterException(PAIMON_BLOB_MAX_SIZE
+                    + " must be between 1 and " + Integer.MAX_VALUE + " bytes");
+        }
+    }
+
     public void checkAiContextWindowSize(String value) throws Exception {
         checkFieldLongValue(AI_CONTEXT_WINDOW_SIZE, 1, value);
     }
@@ -7182,9 +7196,21 @@ public class SessionVariable implements Serializable, Writable {
 
     public void checkIvfNprobe(String nprobe) {
         int value = Integer.valueOf(nprobe);
-        if (value < 1) {
+        if (value != -1 && value < 1) {
             throw new UnsupportedOperationException(
-                    "ivf_nprobe must be >= 1, got: " + nprobe);
+                    "ivf_nprobe must be -1 or >= 1, got: " + nprobe);
+        }
+    }
+
+    public void checkIvfNprobeRatio(String ratio) {
+        double value;
+        try {
+            value = Double.parseDouble(ratio);
+        } catch (NumberFormatException e) {
+            throw new UnsupportedOperationException("ivf_nprobe_ratio must be a number in [0, 1], got: " + ratio);
+        }
+        if (!(value >= 0.0 && value <= 1.0)) {
+            throw new UnsupportedOperationException("ivf_nprobe_ratio must be in [0, 1], got: " + ratio);
         }
     }
 

@@ -90,21 +90,21 @@ Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
         }
         ancestor.resize(dot);
     }
-    // Without escaped keys the key `a.b` and the path a -> b are stored alike, and the read plan
-    // reads FE's component ['a.b'] through the split path. For example, a stored `a.b.c` gives
-    // `v['a.b']` the value {"c":...}, so the split path must count as a prefix too.
-    const bool has_prefix =
-            reader->has_prefix_path(relative_path, _column_iter_opts.stats,
-                                    &_column_iter_opts.io_ctx) ||
-            (reader->path_encoding() == 0 &&
-             reader->has_prefix_path(PathInData(relative_path.get_path()), _column_iter_opts.stats,
-                                     &_column_iter_opts.io_ctx));
-    *absent = reader->get_subcolumn_meta_by_path(relative_path) == nullptr && !has_prefix &&
-              !reader->exist_in_sparse_column(relative_path) && !in_doc &&
-              !stats->has_nested_group &&
-              !DORIS_TRY(reader->sparse_stats_may_hide_path(
-                      relative_path, _column_iter_opts,
-                      use_rowset_template && _segment->has_rowset_schema()));
+    // Only SEARCH with a writing schema can verify a path beyond the sparse statistics cap.
+    const bool verify_sparse_keys = use_rowset_template && _segment->has_rowset_schema();
+    // Avoid a fallible key-index read when the loaded metadata already rules out absence.
+    if (in_doc || stats->has_nested_group ||
+        (!verify_sparse_keys && reader->is_exceeded_sparse_column_limit()) ||
+        reader->exist_in_sparse_column(relative_path) ||
+        reader->get_subcolumn_meta_by_path(relative_path) != nullptr) {
+        *absent = false;
+        return Status::OK();
+    }
+    bool has_prefix = false;
+    RETURN_IF_ERROR(reader->has_prefix_path(relative_path, &has_prefix, _column_iter_opts.stats,
+                                            &_column_iter_opts.io_ctx));
+    *absent = !has_prefix && !DORIS_TRY(reader->sparse_stats_may_hide_path(
+                                     relative_path, _column_iter_opts, verify_sparse_keys));
     return Status::OK();
 }
 

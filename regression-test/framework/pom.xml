@@ -133,6 +133,10 @@ under the License.
                             <transformers>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>org.apache.doris.regression.RegressionTest</mainClass>
+                                    <!-- Direct java -jar workers need the same Arrow access as run-regression-test.sh. -->
+                                    <manifestEntries>
+                                        <Add-Opens>java.base/java.nio</Add-Opens>
+                                    </manifestEntries>
                                 </transformer>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">

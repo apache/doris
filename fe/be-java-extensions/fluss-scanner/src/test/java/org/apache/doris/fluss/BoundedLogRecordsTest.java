@@ -17,15 +17,28 @@
 
 package org.apache.doris.fluss;
 
+import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.Scan;
+import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
+import org.apache.fluss.exception.FetchException;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.types.DataTypes;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -87,6 +100,86 @@ public class BoundedLogRecordsTest {
             Assertions.assertTrue(records.poll(Duration.ZERO).isEmpty());
             Assertions.assertTrue(records.isFinished());
         }
+    }
+
+    @Test
+    public void initializationErrorReleasesTheRunningFetcher() {
+        AtomicInteger closes = new AtomicInteger();
+        LogScanner scanner = (LogScanner) Proxy.newProxyInstance(LogScanner.class.getClassLoader(),
+                new Class<?>[] {LogScanner.class}, (proxy, method, args) -> {
+                    Assertions.assertEquals("close", method.getName());
+                    closes.incrementAndGet();
+                    return null;
+                });
+        OutOfMemoryError failure = new OutOfMemoryError("injected initialization failure");
+        Assertions.assertSame(failure, Assertions.assertThrows(OutOfMemoryError.class, () ->
+                new BoundedLogRecords(scanner, BUCKET, 0, 1, false, "db.t", offset -> null, () -> {
+                    throw failure;
+                })));
+        Assertions.assertEquals(1, closes.get());
+    }
+
+    @Test
+    public void projectionRetryResumesAfterControlRecordsInTheSamePartition() throws Exception {
+        TableBucket bucket = new TableBucket(7L, 42L, 0);
+        TableDescriptor descriptor = TableDescriptor.builder()
+                .schema(Schema.newBuilder().column("id", DataTypes.INT()).column("extra", DataTypes.INT()).build())
+                .distributedBy(1).build();
+        TableInfo info = TableInfo.of(TablePath.of("db", "t"), 7L, 2, descriptor, "data", 0, 0);
+        AtomicInteger polls = new AtomicInteger();
+        AtomicInteger closes = new AtomicInteger();
+        LogScanner first = (LogScanner) Proxy.newProxyInstance(LogScanner.class.getClassLoader(),
+                new Class<?>[] {LogScanner.class}, (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "subscribe":
+                            Assertions.assertArrayEquals(new Object[] {42L, 0, 5L}, args);
+                            return null;
+                        case "poll":
+                            if (polls.getAndIncrement() == 0) {
+                                ScanRecord row = new ScanRecord(5, 0, ChangeType.INSERT, GenericRow.of(10));
+                                return new ScanRecords(Map.of(bucket, List.of(row)), Map.of(bucket, 8L));
+                            }
+                            throw new FetchException("Unexpected error code INVALID_COLUMN_PROJECTION for bucket");
+                        case "close":
+                            Assertions.assertEquals(1, closes.incrementAndGet());
+                            return null;
+                        default:
+                            throw new AssertionError(method);
+                    }
+                });
+        AtomicLong resumed = new AtomicLong();
+        LogScanner retry = (LogScanner) Proxy.newProxyInstance(LogScanner.class.getClassLoader(),
+                new Class<?>[] {LogScanner.class}, (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "subscribe":
+                            Assertions.assertEquals(1, closes.get());
+                            Assertions.assertArrayEquals(new Object[] {42L, 0, 8L}, args);
+                            resumed.set((long) args[2]);
+                            return null;
+                        case "poll":
+                            ScanRecord row = new ScanRecord(resumed.get(), 0, ChangeType.INSERT, GenericRow.of(2, 20));
+                            return new ScanRecords(Map.of(bucket, List.of(row)));
+                        case "close":
+                            Assertions.assertEquals(2, closes.incrementAndGet());
+                            return null;
+                        default:
+                            throw new AssertionError(method);
+                    }
+                });
+        Scan scan = (Scan) Proxy.newProxyInstance(Scan.class.getClassLoader(), new Class<?>[] {Scan.class},
+                (proxy, method, args) -> {
+                    Assertions.assertEquals("createLogScanner", method.getName());
+                    return retry;
+                });
+        Table table = (Table) Proxy.newProxyInstance(Table.class.getClassLoader(), new Class<?>[] {Table.class},
+                (proxy, method, args) -> method.getName().equals("getTableInfo") ? info : scan);
+        try (BoundedLogRecords records = new BoundedLogRecords(bucket, 5, 9, false, "db.t",
+                offset -> null, System::nanoTime, table, new int[] {1}, first)) {
+            Assertions.assertEquals(10, records.row(records.poll(Duration.ZERO).get(0)).getInt(0));
+            Assertions.assertEquals(20, records.row(records.poll(Duration.ZERO).get(0)).getInt(0));
+            Assertions.assertTrue(records.isFinished());
+        }
+        Assertions.assertEquals(2, closes.get());
     }
 
     private static BoundedLogRecords records(long start, long stop, boolean lakeEnabled,

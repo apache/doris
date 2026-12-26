@@ -17,6 +17,8 @@
 
 #include "storage/index/index_file_reader.h"
 
+#include <fmt/format.h>
+
 #include <memory>
 #include <utility>
 
@@ -402,7 +404,7 @@ Status IndexFileReader::snii_core_metadata(uint64_t index_id, std::string_view s
 }
 
 Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_snii_bkd_index(
-        const TabletIndex* index_meta, const io::IOContext* io_ctx) const {
+        const TabletIndex* index_meta, const io::IOContext* io_ctx, uint32_t doc_id_end) const {
     DCHECK(_storage_format == InvertedIndexStorageFormatPB::SNII);
     std::shared_lock<std::shared_mutex> lock(_mutex);
     if (_snii_segment_reader == nullptr) {
@@ -438,8 +440,15 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
             searcher->null_bitmap_length = blob.length;
         }
     }
-    RETURN_IF_ERROR_RESULT(doris::snii::bkd::BkdReader::open(_snii_segment_reader->reader(),
-                                                             sections, &searcher->reader));
+    // The segment iterator only logs this status before it evaluates the predicate row by row, so
+    // the status names the file to rebuild.
+    if (Status status = doris::snii::bkd::BkdReader::open(_snii_segment_reader->reader(), sections,
+                                                          doc_id_end, &searcher->reader);
+        !status.ok()) {
+        return ResultError(std::move(status.prepend(
+                fmt::format("SNII BKD index {} in {}: ", index_meta->index_id(),
+                            InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)))));
+    }
     return searcher;
 }
 

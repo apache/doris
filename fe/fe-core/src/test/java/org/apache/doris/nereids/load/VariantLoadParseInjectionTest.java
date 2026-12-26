@@ -28,6 +28,7 @@ import org.apache.doris.nereids.load.NereidsLoadTaskInfo.NereidsImportColumnDesc
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ParseToVariant;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.TryParseToVariant;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -87,6 +88,28 @@ public class VariantLoadParseInjectionTest extends TestWithFeService {
             Config.enable_debug_points = originalEnableDebugPoints;
             connectContext.getSessionVariable().defaultEnableTypedPathsToSparse = false;
         }
+    }
+
+    @Test
+    public void explicitAvroVariantParserKeepsTargetPropertyCast() throws Exception {
+        NereidsStreamLoadTask task = new NereidsStreamLoadTask(new TUniqueId(70808L, 1L), 3L,
+                TFileType.FILE_STREAM, TFileFormatType.FORMAT_AVRO, TFileCompressType.PLAIN);
+        task.getColumnExprDescs().descs.add(new NereidsImportColumnDesc("k"));
+        task.getColumnExprDescs().descs.add(new NereidsImportColumnDesc("raw_v"));
+        task.getColumnExprDescs().descs.add(new NereidsImportColumnDesc("v",
+                new ParseToVariant(new UnboundSlot("raw_v"))));
+        LoadFixture fixture = createStreamFamilyFixture("stream/explicit_parser", task, new TUniqueId(70808L, 2L));
+        List<Cast> casts = new ArrayList<>();
+        for (Plan node : fixture.plan.<Plan>collectToList(ignored -> true)) {
+            for (Expression expression : node.getExpressions()) {
+                casts.addAll(expression.<Cast>collectToList(candidate -> candidate instanceof Cast
+                        && ((Cast) candidate).child() instanceof ParseToVariant));
+            }
+        }
+        // The sink preserves column properties with a cast above the parser; BE must bind below it.
+        Assertions.assertFalse(casts.isEmpty(), fixture.evidence());
+        VariantType target = tableTargetVariantType();
+        Assertions.assertTrue(casts.stream().allMatch(cast -> cast.getDataType().equals(target)));
     }
 
     @Test

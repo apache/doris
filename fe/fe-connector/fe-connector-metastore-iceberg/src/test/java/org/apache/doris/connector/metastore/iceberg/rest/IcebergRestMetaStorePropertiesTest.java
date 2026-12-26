@@ -32,6 +32,18 @@ import java.util.Map;
 public class IcebergRestMetaStorePropertiesTest {
 
     @Test
+    public void vendedCredentialMaxAgeMustBePositive() {
+        String key = "iceberg.rest.vended-credentials-max-age-seconds";
+        Assertions.assertEquals(900, IcebergRestMetaStoreProperties.of(Map.of()).getVendedCredentialsMaxAgeSeconds());
+        Assertions.assertEquals(60, IcebergRestMetaStoreProperties.of(Map.of(key, "60"))
+                .getVendedCredentialsMaxAgeSeconds());
+        for (String value : new String[] {"0", "-1", "invalid"}) {
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> IcebergRestMetaStoreProperties.of(Map.of(key, value)).validate());
+        }
+    }
+
+    @Test
     public void formatVersionFenceRequiresExplicitCatalogOptIn() {
         Assertions.assertFalse(IcebergRestMetaStoreProperties.of(Map.of()).isFormatVersionFenceEnabled());
         Assertions.assertFalse(IcebergRestMetaStoreProperties.of(

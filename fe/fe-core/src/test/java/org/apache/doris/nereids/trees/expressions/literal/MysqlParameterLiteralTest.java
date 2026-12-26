@@ -18,17 +18,69 @@
 package org.apache.doris.nereids.trees.expressions.literal;
 
 import org.apache.doris.catalog.MysqlColType;
+import org.apache.doris.common.Config;
 import org.apache.doris.mysql.MysqlSerializer;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
 public class MysqlParameterLiteralTest {
     private static final MysqlColType[] STRING_TYPES = {MysqlColType.MYSQL_TYPE_STRING,
             MysqlColType.MYSQL_TYPE_VARSTRING, MysqlColType.MYSQL_TYPE_VARCHAR};
+
+    @Test
+    public void testBinaryDateKeepsParameterBoundaries() {
+        boolean previous = Config.enable_date_conversion;
+        try {
+            for (boolean convert : new boolean[] {false, true}) {
+                Config.enable_date_conversion = convert;
+                // The first four payload bytes encode 2024-02-29 in little-endian order.
+                for (byte[] payload : new byte[][] {
+                        {},
+                        {(byte) 0xe8, 7, 2, 29},
+                        {(byte) 0xe8, 7, 2, 29, 12, 34, 56},
+                        {(byte) 0xe8, 7, 2, 29, 12, 34, 56, 1, 0, 0, 0}}) {
+                    int len = payload.length;
+                    ByteBuffer data = ByteBuffer.allocate(1 + len + Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+                    data.put((byte) len).put(payload).putInt(42).flip();
+                    Literal date = Literal.getLiteralByMysqlType(MysqlColType.MYSQL_TYPE_DATE, false, data);
+                    Assertions.assertEquals(convert ? DateV2Literal.class : DateLiteral.class, date.getClass());
+                    Assertions.assertEquals(len == 0 ? "0000-01-01" : "2024-02-29", date.getStringValue());
+                    Assertions.assertEquals(1 + len, data.position());
+                    Assertions.assertEquals(42,
+                            Literal.getLiteralByMysqlType(MysqlColType.MYSQL_TYPE_LONG, false, data).getValue());
+                    Assertions.assertFalse(data.hasRemaining());
+                }
+            }
+        } finally {
+            Config.enable_date_conversion = previous;
+        }
+    }
+
+    @Test
+    public void testBinaryDateRejectsInvalidFraming() {
+        Assertions.assertThrows(AnalysisException.class,
+                () -> Literal.getLiteralByMysqlType(MysqlColType.MYSQL_TYPE_DATE, false, ByteBuffer.allocate(0)));
+        for (int len : new int[] {1, 3, 5, 6, 8, 10, 12, 252, 253, 254, 255}) {
+            ByteBuffer data = ByteBuffer.allocate(16).put(0, (byte) len);
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> Literal.getLiteralByMysqlType(MysqlColType.MYSQL_TYPE_DATE, false, data), "length=" + len);
+            Assertions.assertEquals(1, data.position());
+        }
+        for (int len : new int[] {4, 7, 11}) {
+            for (int available = 0; available < len; available++) {
+                ByteBuffer data = ByteBuffer.allocate(1 + available).put(0, (byte) len);
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> Literal.getLiteralByMysqlType(MysqlColType.MYSQL_TYPE_DATE, false, data));
+                Assertions.assertEquals(1, data.position());
+            }
+        }
+    }
 
     @Test
     public void testStringWireTypesPreserveInvalidUtf8() {

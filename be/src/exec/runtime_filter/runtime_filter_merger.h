@@ -56,8 +56,8 @@ public:
                 _received_rf_size_num, _received_sum_size);
     }
 
-    // Keep a private copy of the first input: later merges must not change a producer wrapper
-    // which a local consumer may already be probing. A disabled input disables the result.
+    // Complete broadcast inputs share the first payload; other inputs merge into a private copy.
+    // Neither path modifies producer wrappers which local consumers may already be probing.
     // Returns true only for the call that makes the merger ready.
     Status merge_from(const RuntimeFilter* other, bool* ready) {
         std::unique_lock<std::recursive_mutex> l(_rmtx);
@@ -67,7 +67,29 @@ public:
                     "runtime filter merger input product more than expected, {}", debug_string());
         }
         Status status;
-        if (_wrapper->get_state() == RuntimeFilterWrapper::State::UNINITED) {
+        if (_is_broadcast_join) {
+            const auto input_state = other->_wrapper->get_state();
+            // Skipping merge must not count an unfinished or incompatible producer as an arrival.
+            if (input_state != RuntimeFilterWrapper::State::READY &&
+                input_state != RuntimeFilterWrapper::State::DISABLED) {
+                return Status::InternalError("Cannot merge broadcast runtime filter: {}",
+                                             other->_wrapper->debug_string());
+            }
+            if (input_state == RuntimeFilterWrapper::State::READY && other->type() != type()) {
+                return Status::InternalError(
+                        "Cannot merge broadcast runtime filter type {}, expected {}",
+                        int(other->type()), int(type()));
+            }
+            // Each READY broadcast input covers the whole build side (including NLJ's
+            // replicated build or single Gather stream, broadcast again if re-parallelized).
+            // Keep {5,6} itself, not a clone or a union of identical {5,6} copies. If a later
+            // producer is DISABLED, replace only our pointer: a local scan may still use {5,6}.
+            if (_wrapper->get_state() == RuntimeFilterWrapper::State::UNINITED ||
+                (_wrapper->get_state() == RuntimeFilterWrapper::State::READY &&
+                 input_state == RuntimeFilterWrapper::State::DISABLED)) {
+                _wrapper = other->_wrapper;
+            }
+        } else if (_wrapper->get_state() == RuntimeFilterWrapper::State::UNINITED) {
             // For example, consider a join whose probe side has two scan targets:
             //   SELECT p.k FROM build_table b JOIN
             //     (SELECT k FROM local_probe UNION ALL SELECT k FROM merged_probe) p ON b.k = p.k;
@@ -142,8 +164,11 @@ public:
 
 private:
     RuntimeFilterMerger(const QueryContext* query_ctx, const TRuntimeFilterDesc* desc)
-            : RuntimeFilter(desc), _rf_state(State::WAITING_FOR_PRODUCT) {}
+            : RuntimeFilter(desc),
+              _is_broadcast_join(desc->is_broadcast_join),
+              _rf_state(State::WAITING_FOR_PRODUCT) {}
 
+    const bool _is_broadcast_join;
     std::atomic<State> _rf_state;
 
     int _expected_producer_num = 0;

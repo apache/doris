@@ -855,11 +855,15 @@ public class ThriftHmsClient implements HmsClient {
     // ========== Type conversion ==========
 
     private HmsTableInfo convertTable(Table table) {
+        return toTableInfo(table, typeMappingOptions);
+    }
+
+    public static HmsTableInfo toTableInfo(Table table, HmsTypeMapping.Options typeMappingOptions) {
         StorageDescriptor sd = table.getSd();
         List<ConnectorColumn> columns = convertFieldSchemas(
-                sd != null ? sd.getCols() : Collections.emptyList());
+                sd != null ? sd.getCols() : Collections.emptyList(), false, typeMappingOptions);
         List<FieldSchema> rawPartKeys = table.getPartitionKeys();
-        List<ConnectorColumn> partKeys = convertFieldSchemas(rawPartKeys, true);
+        List<ConnectorColumn> partKeys = convertFieldSchemas(rawPartKeys, true, typeMappingOptions);
         Map<String, String> partitionKeyHiveTypes = rawPartKeys == null
                 ? Collections.emptyMap()
                 : rawPartKeys.stream().collect(Collectors.toMap(FieldSchema::getName, FieldSchema::getType));
@@ -895,12 +899,8 @@ public class ThriftHmsClient implements HmsClient {
         return builder.build();
     }
 
-    private List<ConnectorColumn> convertFieldSchemas(
-            List<FieldSchema> schemas) {
-        return convertFieldSchemas(schemas, false);
-    }
-
-    private List<ConnectorColumn> convertFieldSchemas(List<FieldSchema> schemas, boolean partitionKeys) {
+    private static List<ConnectorColumn> convertFieldSchemas(
+            List<FieldSchema> schemas, boolean partitionKeys, HmsTypeMapping.Options typeMappingOptions) {
         if (schemas == null || schemas.isEmpty()) {
             return Collections.emptyList();
         }
@@ -929,7 +929,9 @@ public class ThriftHmsClient implements HmsClient {
                 sd != null ? sd.getOutputFormat() : null,
                 sd != null && sd.getSerdeInfo() != null
                         ? sd.getSerdeInfo().getSerializationLib() : null,
-                partition.getParameters());
+                partition.getParameters(),
+                // A partition reader schema overrides the table schema even when the files are old.
+                sd != null && sd.getSerdeInfo() != null ? sd.getSerdeInfo().getParameters() : null);
     }
 
     // ========== Pool management ==========
