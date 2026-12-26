@@ -133,7 +133,7 @@ public class IcebergCatalogFactoryTest {
 
     @Test
     public void resolveCatalogImplMapsHadoopToHadoopCatalog() {
-        Assertions.assertEquals("org.apache.iceberg.hadoop.HadoopCatalog",
+        Assertions.assertEquals(DorisHadoopCatalog.class.getName(),
                 IcebergCatalogFactory.resolveCatalogImpl("hadoop"));
     }
 
@@ -941,7 +941,7 @@ public class IcebergCatalogFactoryTest {
         // setting impl, or leaving "type" -> red.
         Map<String, String> opts = IcebergCatalogFactory.buildCatalogProperties(
                 IcebergCatalogProperties.of(props("iceberg.catalog.type", "hadoop", "warehouse", "s3://b/wh", "type", "hadoop")), Optional.empty(), false);
-        Assertions.assertEquals("org.apache.iceberg.hadoop.HadoopCatalog", opts.get("catalog-impl"));
+        Assertions.assertEquals(DorisHadoopCatalog.class.getName(), opts.get("catalog-impl"));
         Assertions.assertNull(opts.get("type"), "the SDK 'type' key must be removed before building");
     }
 
