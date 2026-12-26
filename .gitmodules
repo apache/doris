@@ -24,7 +24,7 @@
 [submodule "doris-faiss"]
 	path = contrib/faiss
 	url = https://github.com/apache/doris-thirdparty.git
-	branch = faiss
+	branch = faiss-1.16.1
 [submodule "doris-openblas"]
 	path = contrib/openblas
 	url = https://github.com/apache/doris-thirdparty.git

@@ -19,6 +19,7 @@
 #include <faiss/IndexHNSW.h>
 #include <faiss/IndexIDMap.h>
 #include <faiss/IndexIVFFlat.h>
+#include <faiss/IndexScalarQuantizer.h>
 #include <faiss/impl/io.h>
 #include <faiss/index_io.h>
 #include <faiss/invlists/PreadInvertedLists.h>
@@ -33,6 +34,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <memory>
@@ -248,6 +250,135 @@ TEST_F(VectorSearchTest, FailedIvfIdReadDoesNotPublishPartialDomain) {
     EXPECT_EQ(reader_ptr->reads, 4);
 }
 
+TEST_F(VectorSearchTest, FailedIvfListReadReturnsIoErrorFromBothSearches) {
+    struct FailingListReader : faiss::RandomAccessReader {
+        void read_at(size_t, void*, size_t) const override {
+            throw Exception(ErrorCode::IO_ERROR, "injected IVF list read failure");
+        }
+    };
+    FaissBuildParameter build;
+    build.dim = 2;
+    build.index_type = FaissBuildParameter::IndexType::IVF_ON_DISK;
+    build.ivf_nlist = 1;
+    FaissVectorIndex index;
+    index.build(build);
+    const float point[] = {1.0F, 2.0F};
+    ASSERT_TRUE(index.train(1, point).ok());
+    ASSERT_TRUE(index.add(1, point).ok());
+
+    auto* ivf = dynamic_cast<faiss::IndexIVF*>(index._index.get());
+    ASSERT_NE(ivf, nullptr);
+    std::vector<faiss::OnDiskOneList> lists(1);
+    lists[0].size = lists[0].capacity = 1;
+    lists[0].offset = 0;
+    auto pread = std::make_unique<faiss::PreadInvertedLists>(1, ivf->code_size, std::move(lists));
+    pread->set_reader(std::make_unique<FailingListReader>());
+    ivf->replace_invlists(pread.release(), true);
+
+    auto allowed = roaring::Roaring::bitmapOf(1, 0);
+    IVFSearchParameters params;
+    params.nprobe = 1;
+    params.rows_of_segment = 1;
+    params.roaring = &allowed;
+    params.is_le_or_lt = true;
+    IndexSearchResult topn;
+    EXPECT_TRUE(index.ann_topn_search(point, 1, params, topn).is<ErrorCode::IO_ERROR>());
+    IndexSearchResult range;
+    EXPECT_TRUE(index.range_search(point, 1.0F, params, range).is<ErrorCode::IO_ERROR>());
+}
+
+TEST_F(VectorSearchTest, ReadsFaiss111Indexes) {
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
+    const std::string fixture = "./be/test/storage/index/ann/test_data/faiss_1_11/indexes";
+    std::ifstream manifest(fixture + ".txt");
+    std::ifstream metadata(fixture + ".faiss", std::ios::binary);
+    std::ifstream payload(fixture + ".ivfdata", std::ios::binary);
+    ASSERT_TRUE(manifest && metadata && payload);
+
+    auto copy_bytes = [](std::ifstream& stream, size_t size, const char* name,
+                         lucene::store::Directory& dir) {
+        std::vector<uint8_t> bytes(size);
+        if (!bytes.empty()) {
+            ASSERT_TRUE(stream.read(reinterpret_cast<char*>(bytes.data()), size));
+        }
+        auto output = std::unique_ptr<lucene::store::IndexOutput>(dir.createOutput(name));
+        if (!bytes.empty()) {
+            output->writeBytes(bytes.data(), cast_set<int32_t>(bytes.size()));
+        }
+        output->close();
+    };
+
+    std::string kind;
+    std::string codec;
+    std::string metric;
+    bool empty;
+    size_t metadata_bytes;
+    size_t payload_bytes;
+    int cases = 0;
+    while (manifest >> kind >> codec >> metric >> empty >> metadata_bytes >> payload_bytes) {
+        const auto name = fmt::format("{}-{}-{}-{}", kind, codec, metric, empty);
+        SCOPED_TRACE(name);
+        ++cases;
+        const bool hnsw = kind == "hnsw" || kind == "hnsw_idmap";
+        const bool on_disk = kind == "ivf_on_disk";
+        const bool l2 = metric == "l2";
+        std::shared_ptr<lucene::store::Directory> dir =
+                std::make_shared<lucene::store::RAMDirectory>();
+        ASSERT_NO_FATAL_FAILURE(copy_bytes(metadata, metadata_bytes, faiss_index_fila_name, *dir));
+        if (on_disk) {
+            ASSERT_NO_FATAL_FAILURE(
+                    copy_bytes(payload, payload_bytes, faiss_ivfdata_file_name, *dir));
+        }
+
+        FaissVectorIndex index;
+        index.set_type(hnsw      ? AnnIndexType::HNSW
+                       : on_disk ? AnnIndexType::IVF_ON_DISK
+                                 : AnnIndexType::IVF);
+        index.set_metric(l2 ? AnnIndexMetric::L2 : AnnIndexMetric::IP);
+        index.set_ivfdata_cache_key_prefix("faiss_1_11_" + name);
+        ASSERT_TRUE(vector_search_utils::load_from_directory(&index, dir).ok());
+        const int rows = empty ? 0 : 32;
+        EXPECT_EQ(index.get_num_rows_in_index(), rows);
+        roaring::Roaring indexed;
+        for (int i = 0; i < rows; ++i) {
+            indexed.add(kind == "hnsw" ? i : 2 * i + 1);
+        }
+        ASSERT_TRUE(index._init_indexed_rows().ok());
+        EXPECT_EQ(*index._indexed_rows, indexed);
+
+        const float query[] = {0.0F, 1.0F, 0.0F, 0.0F};
+        roaring::Roaring allowed;
+        allowed.addRange(0, 64);
+        HNSWSearchParameters hnsw_params;
+        hnsw_params.ef_search = 64;
+        IVFSearchParameters ivf_params;
+        ivf_params.nprobe = 2;
+        IndexSearchParameters& params =
+                hnsw ? static_cast<IndexSearchParameters&>(hnsw_params) : ivf_params;
+        params.roaring = &allowed;
+        params.rows_of_segment = 64;
+        params.is_le_or_lt = l2;
+        IndexSearchResult topn;
+        ASSERT_TRUE(index.ann_topn_search(query, 1, params, topn).ok());
+        ASSERT_EQ(topn.row_ids->size(), empty ? 0 : 1);
+        EXPECT_TRUE(topn.roaring->isSubset(indexed));
+
+        IndexSearchResult range;
+        ASSERT_TRUE(index.range_search(query, l2 ? 100.0F : -100.0F, params, range).ok());
+        if (hnsw && !empty) {
+            // A graph may have unreachable nodes, including PQ graphs built for inner product.
+            EXPECT_FALSE(range.roaring->isEmpty());
+            EXPECT_TRUE(range.roaring->isSubset(indexed));
+        } else {
+            EXPECT_EQ(*range.roaring, indexed);
+        }
+    }
+    EXPECT_EQ(cases, 64);
+    EXPECT_TRUE(manifest.eof());
+    EXPECT_EQ(metadata.peek(), std::ifstream::traits_type::eof());
+    EXPECT_EQ(payload.peek(), std::ifstream::traits_type::eof());
+}
+
 TEST_F(VectorSearchTest, LegacyDenseHnswNeedsNoLabelCollection) {
     FaissBuildParameter build;
     build.dim = 2;
@@ -441,6 +572,69 @@ TEST_F(VectorSearchTest, TestSaveAndLoad) {
             EXPECT_EQ(range_search_result1.distances[i], range_search_result2.distances[i])
                     << "Distance mismatch at index " << i;
         }
+    }
+}
+
+TEST_F(VectorSearchTest, IvfHierarchicalQuantizerThresholdAndReload) {
+    FaissBuildParameter params;
+    params.dim = 2;
+    params.index_type = FaissBuildParameter::IndexType::IVF;
+    params.quantizer = FaissBuildParameter::Quantizer::FLAT;
+    for (int nlist : {256, 257}) {
+        SCOPED_TRACE(nlist);
+        params.ivf_nlist = nlist;
+        FaissVectorIndex index;
+        index.build(params);
+        const auto& ivf = static_cast<const faiss::IndexIVF&>(*index._index);
+        if (nlist == 256) {
+            EXPECT_NE(dynamic_cast<const faiss::IndexScalarQuantizer*>(ivf.quantizer), nullptr);
+        } else {
+            ASSERT_NE(dynamic_cast<const faiss::IndexIVFScalarQuantizer*>(ivf.quantizer), nullptr);
+        }
+    }
+
+    // A small threshold exercises two-level training and reload with a small data set.
+    params.ivf_nlist = 128;
+    std::vector<float> vectors;
+    roaring::Roaring candidates;
+    for (int i = 0; i < params.ivf_nlist; ++i) {
+        vectors.insert(vectors.end(), {static_cast<float>(i), 0.0f});
+        candidates.add(i);
+    }
+
+    test::set_config(config::disable_storage_page_cache, true);
+    for (auto type :
+         {FaissBuildParameter::IndexType::IVF, FaissBuildParameter::IndexType::IVF_ON_DISK}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        test::set_config(config::ann_index_ivf_hierarchical_quantizer_threshold, 16);
+        params.index_type = type;
+        FaissVectorIndex writer;
+        writer.build(params);
+        ASSERT_TRUE(writer.train(params.ivf_nlist, vectors.data()).ok());
+        ASSERT_TRUE(writer.add(params.ivf_nlist, vectors.data()).ok());
+        auto dir = std::make_shared<lucene::store::RAMDirectory>();
+        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+
+        test::set_config(config::ann_index_ivf_hierarchical_quantizer_threshold, 256);
+        FaissVectorIndex reader;
+        reader.set_type(type == FaissBuildParameter::IndexType::IVF ? AnnIndexType::IVF
+                                                                    : AnnIndexType::IVF_ON_DISK);
+        reader.set_ivfdata_cache_key_prefix("ut_hierarchical_quantizer");
+        ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
+        const auto& ivf = static_cast<const faiss::IndexIVF&>(*reader._index);
+        ASSERT_NE(dynamic_cast<const faiss::IndexIVFScalarQuantizer*>(ivf.quantizer), nullptr);
+
+        IVFSearchParameters search;
+        search.nprobe = 1;
+        search.roaring = &candidates;
+        search.rows_of_segment = params.ivf_nlist;
+        IndexSearchResult topn;
+        ASSERT_TRUE(reader.ann_topn_search(vectors.data(), 1, search, topn).ok());
+        EXPECT_EQ(*topn.roaring, roaring::Roaring::bitmapOf(1, 0));
+
+        IndexSearchResult range;
+        ASSERT_TRUE(reader.range_search(vectors.data(), 0.5f, search, range).ok());
+        EXPECT_EQ(*range.roaring, roaring::Roaring::bitmapOf(1, 0));
     }
 }
 
