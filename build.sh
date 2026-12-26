@@ -54,6 +54,8 @@ Usage: $0 <options>
   Optional options:
      [no option]                build all components
      --fe                       build Frontend. Default ON.
+     --parallel-fe              overlap UI and Maven with --be in a combined --fe --be build
+                                (Bash 5.1+, FE_MAVEN_THREADS defaults to 4 in this mode)
      --be                       build Backend. Default ON.
      --meta-tool                build Backend meta tool. Default OFF.
      --file-cache-microbench    build Backend file cache microbench tool. Default OFF.
@@ -260,6 +262,7 @@ if ! OPTS="$(getopt \
     -n "$0" \
     -o '' \
     -l 'fe' \
+    -l 'parallel-fe' \
     -l 'be' \
     -l 'cloud' \
     -l 'broker' \
@@ -291,6 +294,7 @@ eval set -- "${OPTS}"
 
 PARALLEL="$(($(nproc) / 4 + 1))"
 BUILD_FE=0
+PARALLEL_FE=0
 BUILD_BE=0
 BUILD_CLOUD=0
 BUILD_META_TOOL='OFF'
@@ -330,6 +334,10 @@ if [[ "$#" == 1 ]]; then
 else
     while true; do
         case "$1" in
+        --parallel-fe)
+            PARALLEL_FE=1
+            shift
+            ;;
         --fe)
             BUILD_FE=1
             BUILD_HIVE_UDF=1
@@ -470,6 +478,17 @@ fi
 
 if [[ "${HELP}" -eq 1 ]]; then
     usage
+fi
+
+if (( PARALLEL_FE )); then
+    if (( ! BUILD_FE || ! BUILD_BE || COMPILE_BENCH )) || [[ -n "${DORIS_TEST_BINARY_DIR:-}" ]]; then
+        echo "--parallel-fe requires a combined --fe --be build without test or benchmark mode" >&2
+        exit 1
+    fi
+    if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1) )); then
+        echo "--parallel-fe requires Bash 5.1 or newer" >&2
+        exit 1
+    fi
 fi
 
 if [[ "${CLEAN}" -eq 1 && "${BUILD_BE}" -eq 0 && "${BUILD_FE}" -eq 0 && ${BUILD_CLOUD} -eq 0 ]]; then
@@ -802,6 +821,14 @@ fi
 if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
     compile_bench_phase_begin "gensrc"
 fi
+if (( PARALLEL_FE )); then
+    # CMake and Maven both invoke gen_build_version.sh. Generate all three files
+    # before forking so their existence check makes those calls read-only.
+    if (( CLEAN )); then
+        clean_fe
+    fi
+    rm -f "${DORIS_HOME}/fe/fe-common/target/generated-sources/build/org/apache/doris/common/Version.java"
+fi
 bash "${DORIS_HOME}"/generated-source.sh noclean
 if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
     compile_bench_phase_end
@@ -951,162 +978,164 @@ FE_MODULES="$(
     echo "${modules[*]}"
 )"
 
-# Clean and build Backend
-if [[ "${BUILD_BE}" -eq 1 ]]; then
+build_native() {
+    # Clean and build Backend
+    if [[ "${BUILD_BE}" -eq 1 ]]; then
 
-    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-        compile_bench_phase_begin "contrib_submodules"
-    fi
-    update_submodule "contrib/datasketches-cpp" "datasketches-cpp" "https://github.com/apache/datasketches-cpp/archive/refs/heads/master.tar.gz"
-    update_submodule "contrib/apache-orc" "apache-orc" "https://github.com/apache/doris-thirdparty/archive/refs/heads/orc.tar.gz"
-    update_submodule "contrib/clucene" "clucene" "https://github.com/apache/doris-thirdparty/archive/refs/heads/clucene.tar.gz"
-    update_submodule "contrib/openblas" "openblas" "https://github.com/apache/doris-thirdparty/archive/refs/heads/openblas.tar.gz"
-    update_submodule "contrib/faiss" "faiss" "https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
-    update_submodule "contrib/h3" "h3" "https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
-    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-        compile_bench_phase_end
-    fi
-    if [[ -e "${DORIS_HOME}/gensrc/build/gen_cpp/version.h" ]]; then
-        rm -f "${DORIS_HOME}/gensrc/build/gen_cpp/version.h"
-    fi
-    CMAKE_BUILD_TYPE="${BUILD_TYPE:-Release}"
-    echo "Build Backend: ${CMAKE_BUILD_TYPE}"
-    CMAKE_BUILD_DIR="${DORIS_HOME}/be/build_${CMAKE_BUILD_TYPE}"
-    if [[ "${CLEAN}" -eq 1 ]]; then
-        clean_be
-    fi
-    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-        # Dedicated always-cold build dir: no reused objects, no reused CMake
-        # cache, and the developer's normal build dir stays untouched.
-        CMAKE_BUILD_DIR="${COMPILE_BENCH_BUILD_DIR}"
-        echo "Compile-bench: recreating build dir ${CMAKE_BUILD_DIR} from scratch"
-        rm -rf "${CMAKE_BUILD_DIR}"
-    fi
-    MAKE_PROGRAM="$(command -v "${BUILD_SYSTEM}")"
+        if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+            compile_bench_phase_begin "contrib_submodules"
+        fi
+        update_submodule "contrib/datasketches-cpp" "datasketches-cpp" "https://github.com/apache/datasketches-cpp/archive/refs/heads/master.tar.gz"
+        update_submodule "contrib/apache-orc" "apache-orc" "https://github.com/apache/doris-thirdparty/archive/refs/heads/orc.tar.gz"
+        update_submodule "contrib/clucene" "clucene" "https://github.com/apache/doris-thirdparty/archive/refs/heads/clucene.tar.gz"
+        update_submodule "contrib/openblas" "openblas" "https://github.com/apache/doris-thirdparty/archive/refs/heads/openblas.tar.gz"
+        update_submodule "contrib/faiss" "faiss" "https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
+        update_submodule "contrib/h3" "h3" "https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
+        if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+            compile_bench_phase_end
+        fi
+        if (( ! PARALLEL_FE )) && [[ -e "${DORIS_HOME}/gensrc/build/gen_cpp/version.h" ]]; then
+            rm -f "${DORIS_HOME}/gensrc/build/gen_cpp/version.h"
+        fi
+        CMAKE_BUILD_TYPE="${BUILD_TYPE:-Release}"
+        echo "Build Backend: ${CMAKE_BUILD_TYPE}"
+        CMAKE_BUILD_DIR="${DORIS_HOME}/be/build_${CMAKE_BUILD_TYPE}"
+        if [[ "${CLEAN}" -eq 1 ]]; then
+            clean_be
+        fi
+        if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+            # Dedicated always-cold build dir: no reused objects, no reused CMake
+            # cache, and the developer's normal build dir stays untouched.
+            CMAKE_BUILD_DIR="${COMPILE_BENCH_BUILD_DIR}"
+            echo "Compile-bench: recreating build dir ${CMAKE_BUILD_DIR} from scratch"
+            rm -rf "${CMAKE_BUILD_DIR}"
+        fi
+        MAKE_PROGRAM="$(command -v "${BUILD_SYSTEM}")"
 
-    if [[ -z "${BUILD_FS_BENCHMARK}" ]]; then
-        BUILD_FS_BENCHMARK=OFF
+        if [[ -z "${BUILD_FS_BENCHMARK}" ]]; then
+            BUILD_FS_BENCHMARK=OFF
+        fi
+
+        if [[ -z "${BUILD_TASK_EXECUTOR_SIMULATOR}" ]]; then
+            BUILD_TASK_EXECUTOR_SIMULATOR=OFF
+        fi
+
+        if [[ -z "${BUILD_FILE_CACHE_LRU_TOOL}" ]]; then
+            BUILD_FILE_CACHE_LRU_TOOL=OFF
+        fi
+
+        echo "-- Make program: ${MAKE_PROGRAM}"
+        echo "-- Use ccache: ${CMAKE_USE_CCACHE_CXX} and ${CMAKE_USE_CCACHE_C}"
+        echo "-- Extra cxx flags: ${EXTRA_CXX_FLAGS:-}"
+        echo "-- Build fs benchmark tool: ${BUILD_FS_BENCHMARK}"
+        echo "-- Build task executor simulator: ${BUILD_TASK_EXECUTOR_SIMULATOR}"
+        echo "-- Build file cache lru tool: ${BUILD_FILE_CACHE_LRU_TOOL}"
+
+        mkdir -p "${CMAKE_BUILD_DIR}"
+        cd "${CMAKE_BUILD_DIR}"
+        if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+            compile_bench_phase_begin "cmake_configure"
+        fi
+        "${CMAKE_CMD}" -G "${GENERATOR}" \
+            -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}" \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
+            -DENABLE_INJECTION_POINT="${ENABLE_INJECTION_POINT}" \
+            -DMAKE_TEST=OFF \
+            -DBUILD_BENCHMARK="${BUILD_BENCHMARK}" \
+            -DBUILD_FS_BENCHMARK="${BUILD_FS_BENCHMARK}" \
+            -DBUILD_TASK_EXECUTOR_SIMULATOR="${BUILD_TASK_EXECUTOR_SIMULATOR}" \
+            -DBUILD_FILE_CACHE_LRU_TOOL="${BUILD_FILE_CACHE_LRU_TOOL}" \
+            ${CMAKE_USE_CCACHE_CXX:+${CMAKE_USE_CCACHE_CXX}} \
+            ${CMAKE_USE_CCACHE_C:+${CMAKE_USE_CCACHE_C}} \
+            -DUBSAN_IGNORELIST="${UBSAN_IGNORELIST}" \
+            -DUSE_LIBCPP="${USE_LIBCPP}" \
+            -DBUILD_META_TOOL="${BUILD_META_TOOL}" \
+            -DBUILD_FILE_CACHE_MICROBENCH_TOOL="${BUILD_FILE_CACHE_MICROBENCH_TOOL}" \
+            -DBUILD_INDEX_TOOL="${BUILD_INDEX_TOOL}" \
+            -DSTRIP_DEBUG_INFO="${STRIP_DEBUG_INFO}" \
+            -DDORIS_DEV_DEBUG_INFO="${DORIS_DEV_DEBUG_INFO}" \
+            -DDISPLAY_BUILD_TIME="${DISPLAY_BUILD_TIME}" \
+            -DENABLE_PCH="${ENABLE_PCH}" \
+            -DENABLE_UNITY_BUILD="${ENABLE_UNITY_BUILD:-ON}" \
+            -DUSE_JEMALLOC="${USE_JEMALLOC}" \
+            -DUSE_AVX2="${USE_AVX2}" \
+            -DARM_MARCH="${ARM_MARCH}" \
+            -DGLIBC_COMPATIBILITY="${GLIBC_COMPATIBILITY}" \
+            -DEXTRA_CXX_FLAGS="${EXTRA_CXX_FLAGS}" \
+            -DENABLE_CLANG_COVERAGE="${DENABLE_CLANG_COVERAGE}" \
+            -DDORIS_JAVA_HOME="${JAVA_HOME}" \
+            -DBUILD_AZURE="${BUILD_AZURE}" \
+            -DENABLE_DYNAMIC_ARCH="${ENABLE_DYNAMIC_ARCH}" \
+            -DFAISS_ENABLE_GPU="${FAISS_ENABLE_GPU:-OFF}" \
+            "${BE_EXTRA_CMAKE_ARGS[@]}" \
+            "${COMPILE_BENCH_CMAKE_ARGS[@]}" \
+            "${DORIS_HOME}/be"
+
+        if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+            compile_bench_phase_end
+
+            compile_bench_phase_begin "build"
+            set +e
+            "${BUILD_SYSTEM}" -j "${PARALLEL}"
+            compile_bench_build_rc=$?
+            set -e
+            compile_bench_phase_end
+
+            # Generate the timing report even for a failed build, then stop:
+            # install/packaging is out of scope for a compile benchmark.
+            compile_bench_finish "${CMAKE_BUILD_DIR}" "${compile_bench_build_rc}"
+            exit "${compile_bench_build_rc}"
+        fi
+
+        if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
+            "${BUILD_SYSTEM}" -j "${PARALLEL}"
+            "${BUILD_SYSTEM}" install
+        fi
+
+        cd "${DORIS_HOME}"
     fi
 
-    if [[ -z "${BUILD_TASK_EXECUTOR_SIMULATOR}" ]]; then
-        BUILD_TASK_EXECUTOR_SIMULATOR=OFF
-    fi
-
-    if [[ -z "${BUILD_FILE_CACHE_LRU_TOOL}" ]]; then
-        BUILD_FILE_CACHE_LRU_TOOL=OFF
-    fi
-
-    echo "-- Make program: ${MAKE_PROGRAM}"
-    echo "-- Use ccache: ${CMAKE_USE_CCACHE_CXX} and ${CMAKE_USE_CCACHE_C}"
-    echo "-- Extra cxx flags: ${EXTRA_CXX_FLAGS:-}"
-    echo "-- Build fs benchmark tool: ${BUILD_FS_BENCHMARK}"
-    echo "-- Build task executor simulator: ${BUILD_TASK_EXECUTOR_SIMULATOR}"
-    echo "-- Build file cache lru tool: ${BUILD_FILE_CACHE_LRU_TOOL}"
-
-    mkdir -p "${CMAKE_BUILD_DIR}"
-    cd "${CMAKE_BUILD_DIR}"
-    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-        compile_bench_phase_begin "cmake_configure"
-    fi
-    "${CMAKE_CMD}" -G "${GENERATOR}" \
-        -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}" \
-        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-        -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
-        -DENABLE_INJECTION_POINT="${ENABLE_INJECTION_POINT}" \
-        -DMAKE_TEST=OFF \
-        -DBUILD_BENCHMARK="${BUILD_BENCHMARK}" \
-        -DBUILD_FS_BENCHMARK="${BUILD_FS_BENCHMARK}" \
-        -DBUILD_TASK_EXECUTOR_SIMULATOR="${BUILD_TASK_EXECUTOR_SIMULATOR}" \
-        -DBUILD_FILE_CACHE_LRU_TOOL="${BUILD_FILE_CACHE_LRU_TOOL}" \
-        ${CMAKE_USE_CCACHE_CXX:+${CMAKE_USE_CCACHE_CXX}} \
-        ${CMAKE_USE_CCACHE_C:+${CMAKE_USE_CCACHE_C}} \
-        -DUBSAN_IGNORELIST="${UBSAN_IGNORELIST}" \
-        -DUSE_LIBCPP="${USE_LIBCPP}" \
-        -DBUILD_META_TOOL="${BUILD_META_TOOL}" \
-        -DBUILD_FILE_CACHE_MICROBENCH_TOOL="${BUILD_FILE_CACHE_MICROBENCH_TOOL}" \
-        -DBUILD_INDEX_TOOL="${BUILD_INDEX_TOOL}" \
-        -DSTRIP_DEBUG_INFO="${STRIP_DEBUG_INFO}" \
-        -DDORIS_DEV_DEBUG_INFO="${DORIS_DEV_DEBUG_INFO}" \
-        -DDISPLAY_BUILD_TIME="${DISPLAY_BUILD_TIME}" \
-        -DENABLE_PCH="${ENABLE_PCH}" \
-        -DENABLE_UNITY_BUILD="${ENABLE_UNITY_BUILD:-ON}" \
-        -DUSE_JEMALLOC="${USE_JEMALLOC}" \
-        -DUSE_AVX2="${USE_AVX2}" \
-        -DARM_MARCH="${ARM_MARCH}" \
-        -DGLIBC_COMPATIBILITY="${GLIBC_COMPATIBILITY}" \
-        -DEXTRA_CXX_FLAGS="${EXTRA_CXX_FLAGS}" \
-        -DENABLE_CLANG_COVERAGE="${DENABLE_CLANG_COVERAGE}" \
-        -DDORIS_JAVA_HOME="${JAVA_HOME}" \
-        -DBUILD_AZURE="${BUILD_AZURE}" \
-        -DENABLE_DYNAMIC_ARCH="${ENABLE_DYNAMIC_ARCH}" \
-        -DFAISS_ENABLE_GPU="${FAISS_ENABLE_GPU:-OFF}" \
-        "${BE_EXTRA_CMAKE_ARGS[@]}" \
-        "${COMPILE_BENCH_CMAKE_ARGS[@]}" \
-        "${DORIS_HOME}/be"
-
-    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-        compile_bench_phase_end
-
-        compile_bench_phase_begin "build"
-        set +e
-        "${BUILD_SYSTEM}" -j "${PARALLEL}"
-        compile_bench_build_rc=$?
-        set -e
-        compile_bench_phase_end
-
-        # Generate the timing report even for a failed build, then stop:
-        # install/packaging is out of scope for a compile benchmark.
-        compile_bench_finish "${CMAKE_BUILD_DIR}" "${compile_bench_build_rc}"
-        exit "${compile_bench_build_rc}"
-    fi
-
-    if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
+    # Clean and build cloud
+    if [[ "${BUILD_CLOUD}" -eq 1 ]]; then
+        if (( ! PARALLEL_FE )) && [[ -e "${DORIS_HOME}/gensrc/build/gen_cpp/cloud_version.h" ]]; then
+            rm -f "${DORIS_HOME}/gensrc/build/gen_cpp/cloud_version.h"
+        fi
+        CMAKE_BUILD_TYPE="${BUILD_TYPE:-Release}"
+        echo "Build Cloud: ${CMAKE_BUILD_TYPE}"
+        CMAKE_BUILD_DIR="${DORIS_HOME}/cloud/build_${CMAKE_BUILD_TYPE}"
+        if [[ "${CLEAN}" -eq 1 ]]; then
+            rm -rf "${CMAKE_BUILD_DIR}"
+            echo "clean cloud"
+        fi
+        MAKE_PROGRAM="$(command -v "${BUILD_SYSTEM}")"
+        echo "-- Make program: ${MAKE_PROGRAM}"
+        echo "-- Extra cxx flags: ${EXTRA_CXX_FLAGS:-}"
+        mkdir -p "${CMAKE_BUILD_DIR}"
+        cd "${CMAKE_BUILD_DIR}"
+        "${CMAKE_CMD}" -G "${GENERATOR}" \
+            -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}" \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
+            -DENABLE_INJECTION_POINT="${ENABLE_INJECTION_POINT}" \
+            -DMAKE_TEST=OFF \
+            "${CMAKE_USE_CCACHE}" \
+            -DUSE_LIBCPP="${USE_LIBCPP}" \
+            -DENABLE_HDFS_STORAGE_VAULT=${ENABLE_HDFS_STORAGE_VAULT:-ON} \
+            -DSTRIP_DEBUG_INFO="${STRIP_DEBUG_INFO}" \
+            -DUSE_JEMALLOC="${USE_JEMALLOC}" \
+            -DEXTRA_CXX_FLAGS="${EXTRA_CXX_FLAGS}" \
+            -DBUILD_AZURE="${BUILD_AZURE}" \
+            -DBUILD_CHECK_META="${BUILD_CHECK_META:-OFF}" \
+            -DENABLE_DYNAMIC_ARCH="${ENABLE_DYNAMIC_ARCH}" \
+            "${CLOUD_EXTRA_CMAKE_ARGS[@]}" \
+            "${DORIS_HOME}/cloud/"
         "${BUILD_SYSTEM}" -j "${PARALLEL}"
         "${BUILD_SYSTEM}" install
+        cd "${DORIS_HOME}"
+        echo "Build cloud done"
     fi
-
-    cd "${DORIS_HOME}"
-fi
-
-# Clean and build cloud
-if [[ "${BUILD_CLOUD}" -eq 1 ]]; then
-    if [[ -e "${DORIS_HOME}/gensrc/build/gen_cpp/cloud_version.h" ]]; then
-        rm -f "${DORIS_HOME}/gensrc/build/gen_cpp/cloud_version.h"
-    fi
-    CMAKE_BUILD_TYPE="${BUILD_TYPE:-Release}"
-    echo "Build Cloud: ${CMAKE_BUILD_TYPE}"
-    CMAKE_BUILD_DIR="${DORIS_HOME}/cloud/build_${CMAKE_BUILD_TYPE}"
-    if [[ "${CLEAN}" -eq 1 ]]; then
-        rm -rf "${CMAKE_BUILD_DIR}"
-        echo "clean cloud"
-    fi
-    MAKE_PROGRAM="$(command -v "${BUILD_SYSTEM}")"
-    echo "-- Make program: ${MAKE_PROGRAM}"
-    echo "-- Extra cxx flags: ${EXTRA_CXX_FLAGS:-}"
-    mkdir -p "${CMAKE_BUILD_DIR}"
-    cd "${CMAKE_BUILD_DIR}"
-    "${CMAKE_CMD}" -G "${GENERATOR}" \
-        -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}" \
-        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-        -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
-        -DENABLE_INJECTION_POINT="${ENABLE_INJECTION_POINT}" \
-        -DMAKE_TEST=OFF \
-        "${CMAKE_USE_CCACHE}" \
-        -DUSE_LIBCPP="${USE_LIBCPP}" \
-        -DENABLE_HDFS_STORAGE_VAULT=${ENABLE_HDFS_STORAGE_VAULT:-ON} \
-        -DSTRIP_DEBUG_INFO="${STRIP_DEBUG_INFO}" \
-        -DUSE_JEMALLOC="${USE_JEMALLOC}" \
-        -DEXTRA_CXX_FLAGS="${EXTRA_CXX_FLAGS}" \
-        -DBUILD_AZURE="${BUILD_AZURE}" \
-        -DBUILD_CHECK_META="${BUILD_CHECK_META:-OFF}" \
-        -DENABLE_DYNAMIC_ARCH="${ENABLE_DYNAMIC_ARCH}" \
-        "${CLOUD_EXTRA_CMAKE_ARGS[@]}" \
-        "${DORIS_HOME}/cloud/"
-    "${BUILD_SYSTEM}" -j "${PARALLEL}"
-    "${BUILD_SYSTEM}" install
-    cd "${DORIS_HOME}"
-    echo "Build cloud done"
-fi
+}
 
 function build_ui() {
     NPM='npm'
@@ -1130,6 +1159,10 @@ function build_ui() {
         # the same source tree always produces the same static/ payload.
         "${NPM}" ci --legacy-peer-deps
         "${NPM}" run build
+    fi
+    if (( PARALLEL_FE )) && [[ ! -s "${ui_dist}/index.html" ]]; then
+        echo "Missing UI entry point in ${ui_dist}" >&2
+        exit 1
     fi
     echo "ui dist: ${ui_dist}"
     rm -rf "${DORIS_HOME}/fe/fe-core/src/main/resources/static"
@@ -1211,27 +1244,73 @@ function stamp_fe_build_version() {
     done
 }
 
-# FE UI must be built before building FE
-if [[ "${BUILD_FE}" -eq 1 ]]; then
-    if [[ "${BUILD_UI}" -eq 1 ]]; then
-        build_ui
-    fi
-fi
-
-# Clean and build Frontend
-if [[ "${FE_MODULES}" != '' ]]; then
-    echo "Build Frontend Modules: ${FE_MODULES}"
-    cd "${DORIS_HOME}/fe"
-    if [[ "${CLEAN}" -eq 1 ]]; then
-        clean_fe
-    fi
+build_frontend() {
+    # FE UI must be built before building FE
     if [[ "${BUILD_FE}" -eq 1 ]]; then
-        # Consumers must compile against nonconstant fields before their bytecode is cached.
-        rm -f "${DORIS_HOME}/fe/fe-common/target/generated-sources/build/org/apache/doris/common/Version.java"
-        bash "${DORIS_HOME}/gensrc/script/gen_build_version.sh"
+        if [[ "${BUILD_UI}" -eq 1 ]]; then
+            build_ui
+        fi
     fi
-    build_fe_modules
-    cd "${DORIS_HOME}"
+
+    # Clean and build Frontend
+    if [[ "${FE_MODULES}" != '' ]]; then
+        echo "Build Frontend Modules: ${FE_MODULES}"
+        cd "${DORIS_HOME}/fe"
+        if (( CLEAN && ! PARALLEL_FE )); then
+            clean_fe
+        fi
+        if (( BUILD_FE && ! PARALLEL_FE )); then
+            # Consumers must compile against nonconstant fields before their bytecode is cached.
+            rm -f "${DORIS_HOME}/fe/fe-common/target/generated-sources/build/org/apache/doris/common/Version.java"
+            bash "${DORIS_HOME}/gensrc/script/gen_build_version.sh"
+        fi
+        build_fe_modules
+        cd "${DORIS_HOME}"
+    fi
+}
+
+if (( PARALLEL_FE )); then
+    # Give each worker its own process group. A failed build or cancellation
+    # must also stop grandchildren (npm, Maven, Ninja) before leaving the tree.
+    workers=()
+    stop_workers() {
+        local pid
+        for pid in "${workers[@]}"; do
+            kill -TERM -- "-$pid" 2>/dev/null || true
+        done
+        wait || true
+    }
+    trap stop_workers EXIT
+    if [[ "${DORIS_BUILD_PROFILE}" != 1 ]]; then
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+    fi
+    echo "Parallel FE build: Maven threads=${FE_MAVEN_THREADS:-4}, native jobs=${PARALLEL}"
+    set -m
+    (set +m; build_native) &
+    workers+=("$!")
+    (set +m; FE_MAVEN_THREADS="${FE_MAVEN_THREADS:-4}"; build_frontend) &
+    workers+=("$!")
+    # wait -n may find both workers already finished. In that case collect
+    # both statuses explicitly. Never reach packaging after a failed worker.
+    status=0
+    wait -n -p finished || status=$?
+    if [[ -n "${finished:-}" ]] && (( status )); then
+        exit "$status"
+    fi
+    for pid in "${workers[@]}"; do
+        if [[ "$pid" != "${finished:-}" ]]; then
+            wait "$pid"
+        fi
+    done
+    set +m
+    trap - EXIT
+    if [[ "${DORIS_BUILD_PROFILE}" != 1 ]]; then
+        trap - INT TERM
+    fi
+else
+    build_native
+    build_frontend
 fi
 
 # Clean and prepare output dir
