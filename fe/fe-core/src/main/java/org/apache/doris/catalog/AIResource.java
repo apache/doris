@@ -44,8 +44,6 @@ import java.util.Map;
  * 'ai.endpoint' = 'https://api.deepseek.com/chat/completions',
  * 'ai.model_name' = 'deepseek-chat',
  * 'ai.api_key' = 'sk-xxx',
- * 'ai.temperature' = '0.7',
- * 'ai.max_token' = '1024',
  * 'ai.max_retries' = '3',
  * 'ai.retry_delay_second' = '1'
  * );
@@ -78,6 +76,7 @@ public class AIResource extends Resource {
     @Override
     protected void setProperties(ImmutableMap<String, String> newProperties) throws DdlException {
         Preconditions.checkState(newProperties != null);
+        rejectLegacyDimensions(newProperties);
         this.properties = parseProperties(newProperties).toMap();
     }
 
@@ -99,6 +98,7 @@ public class AIResource extends Resource {
 
     @Override
     public void modifyProperties(Map<String, String> properties) throws DdlException {
+        rejectLegacyDimensions(properties);
         writeLock();
         try {
             Map<String, String> changedProperties = new HashMap<>(this.properties);
@@ -136,6 +136,12 @@ public class AIResource extends Resource {
 
     public TAIResource toThrift() {
         return AIResourceProperties.of(properties).toThrift();
+    }
+
+    private static void rejectLegacyDimensions(Map<String, String> properties) throws DdlException {
+        if (properties.containsKey(AIResourceProperties.LEGACY_DIMENSIONS)) {
+            throw new DdlException("ai.dimensions is no longer supported. Set the dimension in EMBED options.");
+        }
     }
 
     private static AIResourceProperties parseProperties(Map<String, String> properties) throws DdlException {

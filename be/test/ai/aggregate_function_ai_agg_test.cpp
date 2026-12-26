@@ -29,12 +29,17 @@
 
 #include "core/arena.h"
 #include "core/column/column_string.h"
+#include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
+#include "core/value/jsonb_value.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
+#include "service/http/ev_http_server.h"
+#include "service/http/http_channel.h"
 #include "service/http/http_client.h"
+#include "service/http/http_handler.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
@@ -217,6 +222,104 @@ TEST_F(AggregateFunctionAIAggTest, serialize_deserialize_test) {
 
     _agg_function->destroy(place1);
     _agg_function->destroy(place2);
+}
+
+TEST(AggregateFunctionAIAggOptionTest, ReadLegacyResourceState) {
+    for (bool with_effort : {false, true}) {
+        auto column = ColumnString::create();
+        BufferWritable out(*column);
+        out.write_binary(std::string("input"));
+        out.write_binary(true);
+        out.write_binary(std::string("summarize"));
+        out.write_binary(std::string("http://localhost/v1/chat/completions"));
+        out.write_binary(std::string("OPENAI"));
+        out.write_binary(std::string("test-model"));
+        out.write_binary(std::string("key"));
+        out.write_binary(0.75);
+        out.write_binary(int64_t {4096});
+        out.write_binary(int32_t {3});
+        out.write_binary(int32_t {2});
+        out.write_binary(std::string("2023-06-01"));
+        out.write_binary(int32_t {768});
+        if (with_effort) {
+            out.write_binary(std::string("high"));
+        }
+        out.commit();
+
+        BufferReadable in(column->get_data_at(0));
+        AggregateFunctionAIAggData state;
+        state.read(in);
+        EXPECT_FALSE(in.has_remaining());
+        EXPECT_EQ("summarize", state.get_task());
+        EXPECT_EQ(3, state._ai_config.max_retries);
+        EXPECT_EQ(2, state._ai_config.retry_delay_second);
+        EXPECT_EQ("2023-06-01", state._ai_config.anthropic_version);
+        EXPECT_TRUE(state._option.empty());
+    }
+}
+
+TEST(AggregateFunctionAIAggOptionTest, MergeAndSerialize) {
+    TQueryOptions options;
+    options.__set_execution_timeout(5);
+    options.__set_ai_context_window_size(4096);
+    TNetworkAddress fe;
+    fe.hostname = "127.0.0.1";
+    fe.port = 9020;
+    auto query = QueryContext::create({}, ExecEnv::GetInstance(), options, fe, true, fe,
+                                      QuerySource::INTERNAL_FRONTEND);
+    TAIResource resource;
+    resource.provider_type = "OPENAI";
+    resource.endpoint = "http://127.0.0.1:1/v1/chat/completions";
+    resource.max_retries = 0;
+    query->set_ai_resources({{"r", resource}});
+    auto text = std::make_shared<DataTypeString>();
+    auto json = std::make_shared<DataTypeJsonb>();
+    auto name = ColumnHelper::create_column<DataTypeString>({"r"});
+    auto input = ColumnHelper::create_column<DataTypeString>({"a", "b"});
+    auto task = ColumnHelper::create_column<DataTypeString>({"summarize"});
+    const std::string value = R"({"temperature":0.25})";
+    JsonBinaryValue binary;
+    ASSERT_TRUE(binary.from_json_string(value).ok());
+    Arena arena;
+    for (bool jsonb : {false, true}) {
+        DataTypes types {text, text, text};
+        if (jsonb) {
+            types.push_back(json);
+        } else {
+            types.push_back(text);
+        }
+        AggregateFunctionAIAgg function(types);
+        function.set_query_context(query.get());
+        auto option = ColumnString::create();
+        option->insert_data(jsonb ? binary.value() : value.data(),
+                            jsonb ? binary.size() : value.size());
+        const IColumn* columns[] = {name.get(), input.get(), task.get(), option.get()};
+        std::vector<char> place(function.size_of_data()), merged(function.size_of_data());
+        function.create(place.data());
+        function.create(merged.data());
+        function.add_batch_single_place(2, place.data(), columns, arena);
+        auto serialized = function.create_serialize_column();
+        function.serialize_without_key_to_column(place.data(), *serialized);
+        function.deserialize_and_merge_from_column(merged.data(), *serialized, arena);
+        auto& state = function.data(merged.data());
+        EXPECT_EQ(value, state._option);
+        EXPECT_EQ("summarize", state.get_task());
+        function.reset(merged.data());
+        EXPECT_TRUE(state._option.empty());
+        auto nullable = make_nullable(types.back());
+        auto nulls = nullable->create_column_const(2, Field());
+        columns[3] = nulls.get();
+        function.add(merged.data(), columns, 0, arena);
+        EXPECT_FALSE(state.inited);
+        EXPECT_TRUE(state._option.empty());
+        if (!jsonb) {
+            auto invalid = ColumnHelper::create_column<DataTypeString>({"[]"});
+            columns[3] = invalid.get();
+            EXPECT_THROW(function.add(merged.data(), columns, 0, arena), Exception);
+        }
+        function.destroy(merged.data());
+        function.destroy(place.data());
+    }
 }
 
 TEST_F(AggregateFunctionAIAggTest, reset_test) {
@@ -522,6 +625,35 @@ TEST_F(AggregateFunctionAIAggTest, mock_resource_send_request_test) {
     std::string result(result_ref.data, result_ref.size);
 
     _agg_function->destroy(place);
+}
+
+TEST_F(AggregateFunctionAIAggTest, EmptyAnthropicContentProducesEmptyString) {
+    class Handler : public HttpHandler {
+    public:
+        void handle(HttpRequest* request) override {
+            HttpChannel::send_reply(request, HttpStatus::OK, R"({"content":[]})");
+        }
+    } handler;
+    EvHttpServer server(0);
+    ASSERT_TRUE(server.register_handler(POST, "/messages", &handler));
+    server.start();
+    TAIResource resource;
+    resource.provider_type = "ANTHROPIC";
+    resource.endpoint = "http://127.0.0.1:" + std::to_string(server.get_real_port()) + "/messages";
+    resource.max_retries = 0;
+    _query_ctx->set_ai_resources({{"r", resource}});
+    auto name = ColumnHelper::create_column<DataTypeString>({"r"});
+    auto text = ColumnHelper::create_column<DataTypeString>({"hello"});
+    auto task = ColumnHelper::create_column<DataTypeString>({"summarize"});
+    const IColumn* columns[] = {name.get(), text.get(), task.get()};
+    auto memory = std::make_unique<char[]>(_agg_function->size_of_data());
+    _agg_function->create(memory.get());
+    _agg_function->add(memory.get(), columns, 0, _arena);
+    ColumnString result;
+    _agg_function->insert_result_into(memory.get(), result);
+    _agg_function->destroy(memory.get());
+    ASSERT_EQ(1, result.size());
+    EXPECT_EQ(0, result.get_data_at(0).size);
 }
 
 TEST_F(AggregateFunctionAIAggTest, openai_responses_preserves_model_output_as_one_result) {

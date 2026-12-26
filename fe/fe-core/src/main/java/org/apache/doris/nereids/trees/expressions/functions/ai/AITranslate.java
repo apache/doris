@@ -19,10 +19,11 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctionParams;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.StringType;
-import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -36,20 +37,16 @@ public class AITranslate extends AIFunction {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(StringType.INSTANCE)
-                    .args(StringType.INSTANCE, StringType.INSTANCE),
-            FunctionSignature.ret(StringType.INSTANCE)
-                    .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT),
-            FunctionSignature.ret(StringType.INSTANCE)
                     .args(StringType.INSTANCE, StringType.INSTANCE, StringType.INSTANCE),
             FunctionSignature.ret(StringType.INSTANCE)
-                    .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT)
+                    .args(StringType.INSTANCE, StringType.INSTANCE, StringType.INSTANCE, JsonType.INSTANCE)
     );
 
     /**
      * constructor with 2 argument.
      */
     public AITranslate(Expression arg0, Expression arg1) {
-        this(new StringLiteral(getResourceName()), arg0, arg1);
+        super("ai_translate", new StringLiteral(getResourceName()), arg0, arg1);
     }
 
     /**
@@ -59,20 +56,23 @@ public class AITranslate extends AIFunction {
         super("ai_translate", arg0, arg1, arg2);
     }
 
-    @Override
-    public AITranslate withChildren(List<Expression> children) {
-        Preconditions.checkArgument(children.size() == 2 || children.size() == 3,
-                "AI_TRANSLATE only accepts 2 or 3 arguments");
-        if (children.size() == 2) {
-            return new AITranslate(new StringLiteral(getResourceName()),
-                    children.get(0), children.get(1));
-        }
-        return new AITranslate(children.get(0), children.get(1), children.get(2));
+    public AITranslate(Expression resource, Expression text, Expression language, Expression option) {
+        super("ai_translate", resource, text, language, option);
+    }
+
+    private AITranslate(ScalarFunctionParams params) {
+        super(params);
     }
 
     @Override
-    public int getMaxArgsNum() {
-        return 3;
+    public AITranslate withChildren(List<Expression> children) {
+        Preconditions.checkArgument(children.size() == arity());
+        return new AITranslate(getFunctionParams(children));
+    }
+
+    @Override
+    public int getCoreArgsNum() {
+        return 2;
     }
 
     @Override

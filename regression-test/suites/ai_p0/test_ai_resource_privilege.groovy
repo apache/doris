@@ -22,6 +22,10 @@ suite("test_ai_resource_privilege", "p0,auth") {
     def adminConnection = context.getConnection()
     def queries = [
         "SELECT AI_GENERATE('${resourceName}', 'input')",
+        "SELECT AI_GENERATE('${resourceName}', 'input', '{}')",
+        "SELECT AI_AGG('${resourceName}', 'input', 'summarize', '{}')",
+        "SELECT EMBED('${resourceName}', 'input', '{}')",
+        "SELECT AI_AGG('${resourceName}', 'input', 'summarize', CAST('{}' AS JSON))",
         "SELECT AI_AGG('${resourceName}', 'input', 'summarize')",
         "SELECT EMBED('${resourceName}', 'input')",
         "SELECT EMBED('${resourceName}', CAST('{\"text\":\"input\"}' AS JSON))",

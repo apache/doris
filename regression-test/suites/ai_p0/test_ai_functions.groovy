@@ -34,8 +34,6 @@ suite("test_ai_functions") {
                 'ai.endpoint' = 'https://api.deepseek.com/chat/completions',
                 'ai.model_name' = 'deepseek-chat',
                 'ai.api_key' = 'sk-xxx',
-                'ai.temperature' = '0.7',
-                'ai.max_token' = '1024',
                 'ai.max_retries' = '2',
                 'ai.retry_delay_second' = '3',
                 'ai.validity_check' = 'false'
@@ -124,8 +122,7 @@ suite("test_ai_functions") {
             'ai.provider_type'='qwen',
             'ai.endpoint'='https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings',
             'ai.model_name' = 'text-embedding-v4',
-            'ai.api_key' = 'sk-xxxx',
-            'ai.dimensions' = '1024'
+            'ai.api_key' = 'sk-xxxx'
         );"""
     
     res = sql """SHOW RESOURCES WHERE NAME = '${embedResourceName}'"""

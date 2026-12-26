@@ -21,6 +21,7 @@
 #include <rapidjson/rapidjson.h>
 
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -66,13 +67,10 @@ struct AIResource {
     std::string provider_type;
     std::string model_name;
     std::string api_key;
-    double temperature;
-    int64_t max_tokens;
     int32_t max_retries;
     int32_t retry_delay_second;
     std::string anthropic_version;
-    int32_t dimensions;
-    std::string effort;
+    int32_t dimensions = -1;
     // Optional provider output constraints for scalar batches; not serialized in AI_AGG state.
     bool enable_structured_output = true;
 
@@ -81,15 +79,13 @@ struct AIResource {
         buf.write_binary(provider_type);
         buf.write_binary(model_name);
         buf.write_binary(api_key);
-        buf.write_binary(temperature);
-        buf.write_binary(max_tokens);
+        // Preserve the positional AI_AGG state layout for older backends.
+        buf.write_binary(double {-1});  // temperature
+        buf.write_binary(int64_t {-1}); // max_tokens
         buf.write_binary(max_retries);
         buf.write_binary(retry_delay_second);
         buf.write_binary(anthropic_version);
-        buf.write_binary(dimensions);
-        if (!effort.empty()) {
-            buf.write_binary(effort);
-        }
+        buf.write_binary(int32_t {-1}); // dimensions
     }
 
     void deserialize(BufferReadable& buf) {
@@ -97,14 +93,18 @@ struct AIResource {
         buf.read_binary(provider_type);
         buf.read_binary(model_name);
         buf.read_binary(api_key);
-        buf.read_binary(temperature);
-        buf.read_binary(max_tokens);
+        double legacy_temperature;
+        int64_t legacy_max_tokens;
+        int32_t legacy_dimensions;
+        buf.read_binary(legacy_temperature);
+        buf.read_binary(legacy_max_tokens);
         buf.read_binary(max_retries);
         buf.read_binary(retry_delay_second);
         buf.read_binary(anthropic_version);
-        buf.read_binary(dimensions);
+        buf.read_binary(legacy_dimensions);
         if (buf.has_remaining()) {
-            buf.read_binary(effort);
+            StringRef legacy_effort;
+            buf.read_binary(legacy_effort);
         }
     }
 
@@ -116,13 +116,10 @@ private:
               provider_type(selected_provider_type),
               model_name(selected_model_name),
               api_key(selected_api_key),
-              temperature(tai.temperature),
-              max_tokens(tai.max_tokens),
               max_retries(tai.max_retries),
               retry_delay_second(tai.retry_delay_second),
               anthropic_version(tai.anthropic_version),
-              dimensions(tai.dimensions),
-              effort(tai.effort),
+              dimensions(tai.__isset.dimensions ? tai.dimensions : -1),
               enable_structured_output(!tai.__isset.enable_structured_output ||
                                        tai.enable_structured_output) {}
 };
@@ -165,26 +162,46 @@ public:
     // Set authentication headers for the HTTP client
     virtual Status set_authentication(HttpClient* client) const = 0;
 
-    virtual void init(const TAIResource& config) { _config = config; }
-    virtual void init(const AIResource& config) {
-        _config.endpoint = config.endpoint;
-        _config.provider_type = config.provider_type;
-        _config.model_name = config.model_name;
-        _config.api_key = config.api_key;
-        _config.temperature = config.temperature;
-        _config.max_tokens = config.max_tokens;
-        _config.max_retries = config.max_retries;
-        _config.retry_delay_second = config.retry_delay_second;
-        _config.anthropic_version = config.anthropic_version;
-        _config.dimensions = config.dimensions;
-        _config.effort = config.effort;
+    /*
+    Example rerank request with an optional result limit
+    {
+        "query": "train",
+        "documents": [
+            "boat",
+            "train"
+        ],
+        "top_n": 1
     }
+    */
+    virtual Status build_rerank_request(const rapidjson::Value& query,
+                                        const rapidjson::Value& documents,
+                                        std::string& request_body,
+                                        const rapidjson::Value* option = nullptr) const {
+        return Status::NotSupported("{} does not support ai_rerank", _config.provider_type);
+    }
+
+    /*
+    Return document indices and scores in the order supplied by the provider.
+    {
+        "results": [
+            {"index": 1, "relevance_score": 0.9}
+        ]
+    }
+    */
+    virtual Status parse_rerank_response(const std::string& response_body, size_t document_count,
+                                         std::vector<std::pair<int32_t, double>>& results) const {
+        return Status::NotSupported("{} does not support ai_rerank", _config.provider_type);
+    }
+
+    virtual void init(const TAIResource& config) { init(AIResource(config)); }
+    virtual void init(const AIResource& config) { _config = config; }
 
     // Build request payload based on input text strings. The format fields in provider
     // examples apply only to structured batches; AI_AGG uses the same transport without them.
     virtual Status build_request_payload(const std::vector<std::string>& inputs,
                                          const char* const system_prompt, std::string& request_body,
-                                         bool structured_batch = false) const {
+                                         bool structured_batch = false,
+                                         const rapidjson::Value* option = nullptr) const {
         return Status::NotSupported("{} don't support text generation", _config.provider_type);
     }
 
@@ -223,11 +240,12 @@ public:
         return Status::OK();
     }
 
-    // Serialize the request while appending the provider's immutable result-format fragment.
+    // Append the provider's default format when the request omits it.
     // RawValue avoids constructing/parsing a schema DOM; nested fields retain siblings like effort.
-    static void append_result_format(const rapidjson::Document& doc, std::string& request_body,
-                                     const char* key, std::string_view fragment,
-                                     const char* parent = nullptr) {
+    static Status append_result_format(rapidjson::Document& doc, std::string& request_body,
+                                       const rapidjson::Value* option, const char* key,
+                                       std::string_view fragment, const char* parent = nullptr) {
+        RETURN_IF_ERROR(add_option_to_request(doc, option, doc.GetAllocator()));
         rapidjson::StringBuffer buffer;
         rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
         auto write_format = [&]() {
@@ -237,7 +255,8 @@ public:
         writer.StartObject();
         for (const auto& member : doc.GetObject()) {
             writer.Key(member.name.GetString(), member.name.GetStringLength());
-            if (parent && member.name == parent) {
+            if (parent && member.name == parent && member.value.IsObject() &&
+                !member.value.HasMember(key)) {
                 writer.StartObject();
                 for (const auto& nested : member.value.GetObject()) {
                     writer.Key(nested.name.GetString(), nested.name.GetStringLength());
@@ -249,7 +268,7 @@ public:
                 member.value.Accept(writer);
             }
         }
-        if (!parent) {
+        if (!parent && !doc.HasMember(key)) {
             write_format();
         } else if (parent && !doc.HasMember(parent)) {
             writer.Key(parent);
@@ -259,6 +278,7 @@ public:
         }
         writer.EndObject();
         request_body.assign(buffer.GetString(), buffer.GetSize());
+        return Status::OK();
     }
 
     // Parse response from AI service and extract generated text results
@@ -269,22 +289,23 @@ public:
     }
 
     virtual Status build_embedding_request(const std::vector<std::string>& inputs,
-                                           std::string& request_body) const {
+                                           std::string& request_body,
+                                           const rapidjson::Value* option = nullptr) const {
         return embed_not_supported_status();
     }
 
     virtual Status build_multimodal_embedding_request(
             const std::vector<MultimodalType>& /*media_types*/,
             const std::vector<std::string>& /*media_urls*/,
-            const std::vector<std::string>& /*media_content_types*/,
-            std::string& /*request_body*/) const {
+            const std::vector<std::string>& /*media_content_types*/, std::string& /*request_body*/,
+            const rapidjson::Value* option = nullptr) const {
         return Status::NotSupported("{} does not support multimodal Embed feature.",
                                     _config.provider_type);
     }
 
     virtual Status build_fused_multimodal_embedding_request(
             const std::vector<std::vector<MultimodalInputItem>>& /*fused_inputs*/,
-            std::string& /*request_body*/) const {
+            std::string& /*request_body*/, const rapidjson::Value* /*option*/ = nullptr) const {
         return Status::NotSupported("{} does not support fused multimodal Embed feature.",
                                     _config.provider_type);
     }
@@ -295,6 +316,147 @@ public:
     }
 
 protected:
+    virtual const char* embedding_dimension_key() const { return "dimensions"; }
+
+    void add_embedding_dimension(rapidjson::Value& request, const rapidjson::Value* option,
+                                 rapidjson::Document::AllocatorType& allocator) const {
+        if (_config.dimensions == -1) {
+            return;
+        }
+        const char* key = embedding_dimension_key();
+        if (key && (!option || !option->HasMember(key))) {
+            request.AddMember(rapidjson::StringRef(key), _config.dimensions, allocator);
+        }
+    }
+
+    static Status add_option_to_request(rapidjson::Value& request, const rapidjson::Value* option,
+                                        rapidjson::Document::AllocatorType& allocator) {
+        if (!option) {
+            return Status::OK();
+        }
+        for (const auto& field : request.GetObject()) {
+            if (option->HasMember(field.name)) {
+                return Status::InvalidArgument("AI option conflicts with request field '{}'",
+                                               field.name.GetString());
+            }
+        }
+        auto fields = deduplicate_option(*option, allocator);
+        for (auto& field : fields.GetObject()) {
+            request.AddMember(field.name, field.value, allocator);
+        }
+        return Status::OK();
+    }
+
+    // Keep the last value of each key, including in objects inside arrays.
+    static rapidjson::Value deduplicate_option(const rapidjson::Value& source,
+                                               rapidjson::Document::AllocatorType& allocator) {
+        rapidjson::Value target(source.GetType());
+        if (source.IsObject()) {
+            for (const auto& member : source.GetObject()) {
+                auto value = deduplicate_option(member.value, allocator);
+                auto found = target.FindMember(member.name);
+                if (found == target.MemberEnd()) {
+                    rapidjson::Value key(member.name, allocator);
+                    target.AddMember(key, value, allocator);
+                } else {
+                    found->value = value;
+                }
+            }
+        } else if (source.IsArray()) {
+            target.Reserve(source.Size(), allocator);
+            for (const auto& item : source.GetArray()) {
+                target.PushBack(deduplicate_option(item, allocator), allocator);
+            }
+        } else {
+            target.CopyFrom(source, allocator);
+        }
+        return target;
+    }
+
+    static Status finish_request(rapidjson::Document& doc, std::string& request_body,
+                                 const rapidjson::Value* option = nullptr) {
+        RETURN_IF_ERROR(add_option_to_request(doc, option, doc.GetAllocator()));
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        doc.Accept(writer);
+        request_body.assign(buffer.GetString(), buffer.GetSize());
+        return Status::OK();
+    }
+
+    Status build_flat_rerank_request(const rapidjson::Value& query,
+                                     const rapidjson::Value& documents,
+                                     const rapidjson::Value* option,
+                                     std::string& request_body) const {
+        /*
+        Merge options such as top_n into the top-level object.
+        {
+            "model": "xxx",
+            "query": "train",
+            "documents": [
+                "boat",
+                "train"
+            ],
+            "top_n": 1
+        }
+        */
+        rapidjson::Document doc(rapidjson::kObjectType);
+        auto& allocator = doc.GetAllocator();
+        if (!_config.model_name.empty()) {
+            doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator),
+                          allocator);
+        }
+        doc.AddMember("query", rapidjson::Value(query, allocator), allocator);
+        doc.AddMember("documents", rapidjson::Value(documents, allocator), allocator);
+        return finish_request(doc, request_body, option);
+    }
+
+    static Status parse_flat_rerank_response(const std::string& response_body,
+                                             size_t document_count,
+                                             std::vector<std::pair<int32_t, double>>& results,
+                                             const char* results_key = "results") {
+        /*{
+            "results": [
+                {
+                    "index": 1,
+                    "relevance_score": 0.9
+                }
+            ]
+        }*/
+        rapidjson::Document doc;
+        doc.Parse(response_body.data(), response_body.size());
+        if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember(results_key) ||
+            !doc[results_key].IsArray()) {
+            return Status::InvalidArgument("Expected ai_rerank array '{}'", results_key);
+        }
+        return parse_rerank_results(doc[results_key], document_count, results);
+    }
+
+    // Each item contains a unique document index and a numeric relevance score.
+    static Status parse_rerank_results(const rapidjson::Value& items, size_t document_count,
+                                       std::vector<std::pair<int32_t, double>>& results) {
+        constexpr auto score_key = "relevance_score";
+        std::vector<bool> seen(document_count);
+        results.clear();
+        results.reserve(items.Size());
+        for (const auto& item : items.GetArray()) {
+            if (!item.IsObject() || !item.HasMember("index") || !item["index"].IsUint() ||
+                !item["index"].IsInt() || item["index"].GetUint() >= document_count) {
+                return Status::InvalidArgument("Invalid ai_rerank result index");
+            }
+            int32_t index = item["index"].GetInt();
+            if (seen[index]) {
+                return Status::InvalidArgument("Duplicate ai_rerank result index: {}", index);
+            }
+            seen[index] = true;
+            if (!item.HasMember(score_key) || !item[score_key].IsNumber() ||
+                !std::isfinite(item[score_key].GetDouble())) {
+                return Status::InvalidArgument("Invalid ai_rerank result {}", score_key);
+            }
+            results.emplace_back(index, item[score_key].GetDouble());
+        }
+        return Status::OK();
+    }
+
     static std::optional<int64_t> usage_count(const rapidjson::Value& object, const char* field,
                                               const char* fallback = nullptr) {
         if (field == nullptr) {
@@ -330,7 +492,7 @@ protected:
                 .total_tokens = usage_count(usage, total)};
     }
 
-    TAIResource _config;
+    AIResource _config {};
 
     Status embed_not_supported_status() const {
         return Status::NotSupported(
@@ -402,21 +564,6 @@ protected:
         return Status::OK();
     }
 
-    // return true if the model support dimension parameter
-    virtual bool supports_dimension_param(const std::string& model_name) const { return false; }
-
-    // Different providers may have different dimension parameter names.
-    virtual std::string get_dimension_param_name() const { return "dimensions"; }
-
-    virtual void add_dimension_params(rapidjson::Value& doc,
-                                      rapidjson::Document::AllocatorType& allocator) const {
-        if (_config.dimensions != -1 && supports_dimension_param(_config.model_name)) {
-            std::string param_name = get_dimension_param_name();
-            rapidjson::Value name(param_name.c_str(), allocator);
-            doc.AddMember(name, _config.dimensions, allocator);
-        }
-    }
-
     // Validates common multimodal embedding request invariants shared by providers.
     Status validate_multimodal_embedding_inputs(
             std::string_view provider_name, const std::vector<MultimodalType>& media_types,
@@ -472,6 +619,34 @@ class VoyageAIAdapter : public AIAdapter {
 public:
     using AIAdapter::AIAdapter;
 
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                std::string& request_body,
+                                const rapidjson::Value* option = nullptr) const override {
+        /*{
+            "model": "rerank-3",
+            "query": "train",
+            "documents": [
+                "boat",
+                "train"
+            ],
+            "top_k": 1
+        }*/
+        return build_flat_rerank_request(query, documents, option, request_body);
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        /*{
+            "data": [
+                {
+                    "index": 1,
+                    "relevance_score": 0.9
+                }
+            ]
+        }*/
+        return parse_flat_rerank_response(body, count, results, "data");
+    }
+
     AIUsage parse_usage(const std::string& response_body) const override {
         return parse_usage_fields(response_body, "usage", nullptr, nullptr, "total_tokens");
     }
@@ -484,7 +659,8 @@ public:
     }
 
     Status build_embedding_request(const std::vector<std::string>& inputs,
-                                   std::string& request_body) const override {
+                                   std::string& request_body,
+                                   const rapidjson::Value* option = nullptr) const override {
         rapidjson::Document doc;
         doc.SetObject();
         auto& allocator = doc.GetAllocator();
@@ -496,37 +672,27 @@ public:
               "xxx",
               ...
             ],
-            "output_dimensions": 512
+            "output_dimension": 512
         }*/
         doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator), allocator);
-        add_dimension_params(doc, allocator);
 
         rapidjson::Value input(rapidjson::kArrayType);
         for (const auto& msg : inputs) {
             input.PushBack(rapidjson::Value(msg.c_str(), allocator), allocator);
         }
         doc.AddMember("input", input, allocator);
-
-        rapidjson::StringBuffer buffer;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-        doc.Accept(writer);
-        request_body = buffer.GetString();
-
-        return Status::OK();
+        add_embedding_dimension(doc, option, allocator);
+        return finish_request(doc, request_body, option);
     }
 
     Status build_multimodal_embedding_request(
             const std::vector<MultimodalType>& media_types,
             const std::vector<std::string>& media_urls,
-            const std::vector<std::string>& /*media_content_types*/,
-            std::string& request_body) const override {
+            const std::vector<std::string>& /*media_content_types*/, std::string& request_body,
+            const rapidjson::Value* option = nullptr) const override {
         RETURN_IF_ERROR(validate_multimodal_embedding_inputs(
                 "VoyageAI", media_types, media_urls,
                 {MultimodalType::IMAGE, MultimodalType::VIDEO, MultimodalType::TEXT}));
-        if (_config.dimensions != -1) {
-            LOG(WARNING) << "VoyageAI multimodal embedding currently ignores dimensions parameter, "
-                         << "model=" << _config.model_name << ", dimensions=" << _config.dimensions;
-        }
 
         rapidjson::Document doc;
         doc.SetObject();
@@ -585,12 +751,7 @@ public:
         }
 
         doc.AddMember("inputs", request_inputs, allocator);
-
-        rapidjson::StringBuffer buffer;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-        doc.Accept(writer);
-        request_body = buffer.GetString();
-        return Status::OK();
+        return finish_request(doc, request_body, option);
     }
 
     Status parse_embedding_response(const std::string& response_body,
@@ -637,14 +798,14 @@ public:
     }
 
 protected:
-    bool supports_dimension_param(const std::string& model_name) const override {
-        static const std::unordered_set<std::string> no_dimension_models = {
-                "voyage-law-2", "voyage-2", "voyage-code-2", "voyage-finance-2",
-                "voyage-multimodal-3"};
-        return !no_dimension_models.contains(model_name);
+    const char* embedding_dimension_key() const override {
+        const auto& model = _config.model_name;
+        if (model == "voyage-law-2" || model == "voyage-2" || model == "voyage-code-2" ||
+            model == "voyage-finance-2" || model == "voyage-multimodal-3") {
+            return nullptr;
+        }
+        return "output_dimension";
     }
-
-    std::string get_dimension_param_name() const override { return "output_dimension"; }
 };
 
 // Local AI adapter for locally hosted models (Ollama, LLaMA, etc.)
@@ -671,34 +832,40 @@ public:
                 .total_tokens = usage_count(usage, "total_tokens")};
     }
 
-    // Local deployments typically don't need authentication
     Status set_authentication(HttpClient* client) const override {
+        if (!_config.api_key.empty()) {
+            client->set_header(HttpHeaders::AUTHORIZATION, "Bearer " + _config.api_key);
+        }
         client->set_content_type("application/json");
         return Status::OK();
     }
 
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                std::string& request_body,
+                                const rapidjson::Value* option = nullptr) const override {
+        return build_flat_rerank_request(query, documents, option, request_body);
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        return parse_flat_rerank_response(body, count, results);
+    }
+
     Status build_request_payload(const std::vector<std::string>& inputs,
                                  const char* const system_prompt, std::string& request_body,
-                                 bool structured_batch = false) const override {
+                                 bool structured_batch = false,
+                                 const rapidjson::Value* option = nullptr) const override {
         rapidjson::Document doc;
         doc.SetObject();
         auto& allocator = doc.GetAllocator();
 
         std::string end_point = _config.endpoint;
         if (end_point.ends_with("chat") || end_point.ends_with("generate")) {
-            RETURN_IF_ERROR(
-                    build_ollama_request(doc, allocator, inputs, system_prompt, request_body));
+            RETURN_IF_ERROR(build_ollama_request(doc, allocator, inputs, system_prompt));
         } else {
-            RETURN_IF_ERROR(
-                    build_default_request(doc, allocator, inputs, system_prompt, request_body));
+            RETURN_IF_ERROR(build_default_request(doc, allocator, inputs, system_prompt));
         }
-
-        rapidjson::StringBuffer buffer;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-        doc.Accept(writer);
-        request_body = buffer.GetString();
-
-        return Status::OK();
+        return finish_request(doc, request_body, option);
     }
 
     Status parse_response(const std::string& response_body, std::vector<std::string>& results,
@@ -769,7 +936,8 @@ public:
     }
 
     Status build_embedding_request(const std::vector<std::string>& inputs,
-                                   std::string& request_body) const override {
+                                   std::string& request_body,
+                                   const rapidjson::Value* option = nullptr) const override {
         rapidjson::Document doc;
         doc.SetObject();
         auto& allocator = doc.GetAllocator();
@@ -779,27 +947,20 @@ public:
                           allocator);
         }
 
-        add_dimension_params(doc, allocator);
-
         rapidjson::Value input(rapidjson::kArrayType);
         for (const auto& msg : inputs) {
             input.PushBack(rapidjson::Value(msg.c_str(), allocator), allocator);
         }
         doc.AddMember("input", input, allocator);
-
-        rapidjson::StringBuffer buffer;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-        doc.Accept(writer);
-        request_body = buffer.GetString();
-
-        return Status::OK();
+        add_embedding_dimension(doc, option, allocator);
+        return finish_request(doc, request_body, option);
     }
 
     Status build_multimodal_embedding_request(
             const std::vector<MultimodalType>& /*media_types*/,
             const std::vector<std::string>& /*media_urls*/,
-            const std::vector<std::string>& /*media_content_types*/,
-            std::string& /*request_body*/) const override {
+            const std::vector<std::string>& /*media_content_types*/, std::string& /*request_body*/,
+            const rapidjson::Value* option = nullptr) const override {
         return Status::NotSupported("{} does not support multimodal Embed feature.",
                                     _config.provider_type);
     }
@@ -852,7 +1013,7 @@ private:
     Status build_ollama_request(rapidjson::Document& doc,
                                 rapidjson::Document::AllocatorType& allocator,
                                 const std::vector<std::string>& inputs,
-                                const char* const system_prompt, std::string& request_body) const {
+                                const char* const system_prompt) const {
         /*
         for endpoints end_with `/chat` like 'http://localhost:11434/api/chat':
         {
@@ -889,16 +1050,6 @@ private:
         doc.AddMember("stream", false, allocator);
         doc.AddMember("think", false, allocator);
 
-        // option section
-        rapidjson::Value options(rapidjson::kObjectType);
-        if (_config.temperature != -1) {
-            options.AddMember("temperature", _config.temperature, allocator);
-        }
-        if (_config.max_tokens != -1) {
-            options.AddMember("max_token", _config.max_tokens, allocator);
-        }
-        doc.AddMember("options", options, allocator);
-
         // prompt section
         if (_config.endpoint.ends_with("chat")) {
             rapidjson::Value messages(rapidjson::kArrayType);
@@ -928,7 +1079,7 @@ private:
     Status build_default_request(rapidjson::Document& doc,
                                  rapidjson::Document::AllocatorType& allocator,
                                  const std::vector<std::string>& inputs,
-                                 const char* const system_prompt, std::string& request_body) const {
+                                 const char* const system_prompt) const {
         /*
         Default format(OpenAI-compatible):
         {
@@ -943,14 +1094,6 @@ private:
         */
 
         doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator), allocator);
-
-        // If 'temperature' and 'max_tokens' are set, add them to the request body.
-        if (_config.temperature != -1) {
-            doc.AddMember("temperature", _config.temperature, allocator);
-        }
-        if (_config.max_tokens != -1) {
-            doc.AddMember("max_tokens", _config.max_tokens, allocator);
-        }
 
         rapidjson::Value messages(rapidjson::kArrayType);
         if (system_prompt && *system_prompt) {
@@ -973,6 +1116,17 @@ private:
 // The OpenAI API format can be reused with some compatible AIs.
 class OpenAIAdapter : public VoyageAIAdapter {
 public:
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                std::string& request_body,
+                                const rapidjson::Value* option = nullptr) const override {
+        return AIAdapter::build_rerank_request(query, documents, request_body, option);
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        return AIAdapter::parse_rerank_response(body, count, results);
+    }
+
     explicit OpenAIAdapter(bool chat_json_schema = true)
             : VoyageAIAdapter(true), _chat_json_schema(chat_json_schema) {}
 
@@ -989,7 +1143,8 @@ public:
 
     Status build_request_payload(const std::vector<std::string>& inputs,
                                  const char* const system_prompt, std::string& request_body,
-                                 bool structured_batch = false) const override {
+                                 bool structured_batch = false,
+                                 const rapidjson::Value* option = nullptr) const override {
         rapidjson::Document doc;
         doc.SetObject();
         auto& allocator = doc.GetAllocator();
@@ -1008,20 +1163,6 @@ public:
             }*/
             doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator),
                           allocator);
-
-            // If 'temperature' and 'max_tokens' are set, add them to the request body.
-            if (_config.temperature != -1) {
-                doc.AddMember("temperature", _config.temperature, allocator);
-            }
-            if (_config.max_tokens != -1) {
-                doc.AddMember("max_output_tokens", _config.max_tokens, allocator);
-            }
-            if (!_config.effort.empty()) {
-                rapidjson::Value reasoning(rapidjson::kObjectType);
-                reasoning.AddMember("effort", rapidjson::Value(_config.effort.c_str(), allocator),
-                                    allocator);
-                doc.AddMember("reasoning", reasoning, allocator);
-            }
 
             // input
             rapidjson::Value input(rapidjson::kArrayType);
@@ -1052,18 +1193,6 @@ public:
             }*/
             doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator),
                           allocator);
-
-            // If 'temperature' and 'max_tokens' are set, add them to the request body.
-            if (_config.temperature != -1) {
-                doc.AddMember("temperature", _config.temperature, allocator);
-            }
-            if (_config.max_tokens != -1) {
-                doc.AddMember("max_tokens", _config.max_tokens, allocator);
-            }
-            if (!_config.effort.empty()) {
-                doc.AddMember("reasoning_effort",
-                              rapidjson::Value(_config.effort.c_str(), allocator), allocator);
-            }
 
             rapidjson::Value messages(rapidjson::kArrayType);
             if (system_prompt && *system_prompt) {
@@ -1110,23 +1239,20 @@ public:
             static constexpr std::string_view chat_format =
                     R"({"type":"json_schema","json_schema":{"name":"ai_batch_result","strict":true,"schema":{"type":"object","properties":{"results":{"type":"array","items":{"type":"string"}}},"required":["results"],"additionalProperties":false}}})";
             if (_config.endpoint.ends_with("responses")) {
-                append_result_format(doc, request_body, "format", responses_format, "text");
+                return append_result_format(doc, request_body, option, "format", responses_format,
+                                            "text");
             } else if (_chat_json_schema) {
-                append_result_format(doc, request_body, "response_format", chat_format);
+                return append_result_format(doc, request_body, option, "response_format",
+                                            chat_format);
             } else {
                 // DeepSeek, Zhipu and Baichuan Chat use JSON mode. Our prompt specifies the
                 // results envelope, which parse_batch_response validates.
                 static constexpr std::string_view json_format = R"({"type":"json_object"})";
-                append_result_format(doc, request_body, "response_format", json_format);
+                return append_result_format(doc, request_body, option, "response_format",
+                                            json_format);
             }
-        } else {
-            rapidjson::StringBuffer buffer;
-            rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-            doc.Accept(writer);
-            request_body.assign(buffer.GetString(), buffer.GetSize());
         }
-
-        return Status::OK();
+        return finish_request(doc, request_body, option);
     }
 
     Status parse_response(const std::string& response_body, std::vector<std::string>& results,
@@ -1287,18 +1413,16 @@ public:
     Status build_multimodal_embedding_request(
             const std::vector<MultimodalType>& /*media_types*/,
             const std::vector<std::string>& /*media_urls*/,
-            const std::vector<std::string>& /*media_content_types*/,
-            std::string& /*request_body*/) const override {
+            const std::vector<std::string>& /*media_content_types*/, std::string& /*request_body*/,
+            const rapidjson::Value* option = nullptr) const override {
         return Status::NotSupported("{} does not support multimodal Embed feature.",
                                     _config.provider_type);
     }
 
 protected:
-    bool supports_dimension_param(const std::string& model_name) const override {
-        return !(model_name == "text-embedding-ada-002");
+    const char* embedding_dimension_key() const override {
+        return _config.model_name == "text-embedding-ada-002" ? nullptr : "dimensions";
     }
-
-    std::string get_dimension_param_name() const override { return "dimensions"; }
 
 private:
     const bool _chat_json_schema;
@@ -1310,7 +1434,8 @@ public:
     DeepSeekAdapter() : OpenAIAdapter(false) {}
 
     Status build_embedding_request(const std::vector<std::string>& inputs,
-                                   std::string& request_body) const override {
+                                   std::string& request_body,
+                                   const rapidjson::Value* option = nullptr) const override {
         return embed_not_supported_status();
     }
 
@@ -1323,7 +1448,8 @@ public:
 class MoonShotAdapter : public OpenAIAdapter {
 public:
     Status build_embedding_request(const std::vector<std::string>& inputs,
-                                   std::string& request_body) const override {
+                                   std::string& request_body,
+                                   const rapidjson::Value* option = nullptr) const override {
         return embed_not_supported_status();
     }
 
@@ -1337,12 +1463,15 @@ class MinimaxAdapter : public OpenAIAdapter {
 public:
     Status build_request_payload(const std::vector<std::string>& inputs,
                                  const char* const system_prompt, std::string& request_body,
-                                 bool structured_batch = false) const override {
-        return OpenAIAdapter::build_request_payload(inputs, system_prompt, request_body, false);
+                                 bool structured_batch = false,
+                                 const rapidjson::Value* option = nullptr) const override {
+        return OpenAIAdapter::build_request_payload(inputs, system_prompt, request_body, false,
+                                                    option);
     }
 
     Status build_embedding_request(const std::vector<std::string>& inputs,
-                                   std::string& request_body) const override {
+                                   std::string& request_body,
+                                   const rapidjson::Value* option = nullptr) const override {
         rapidjson::Document doc;
         doc.SetObject();
         auto& allocator = doc.GetAllocator();
@@ -1359,13 +1488,7 @@ public:
         doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator), allocator);
         doc.AddMember("texts", texts, allocator);
         doc.AddMember("type", rapidjson::Value("db", allocator), allocator);
-
-        rapidjson::StringBuffer buffer;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-        doc.Accept(writer);
-        request_body = buffer.GetString();
-
-        return Status::OK();
+        return finish_request(doc, request_body, option);
     }
 };
 
@@ -1374,19 +1497,134 @@ public:
     // Zhipu Chat accepts JSON mode, but not response_format.type=json_schema.
     ZhipuAdapter() : OpenAIAdapter(false) {}
 
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                std::string& request_body,
+                                const rapidjson::Value* option = nullptr) const override {
+        /*{
+            "model": "rerank",
+            "query": "train",
+            "documents": [
+                "boat",
+                "train"
+            ],
+            "top_n": 1
+        }*/
+        return build_flat_rerank_request(query, documents, option, request_body);
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        /*{
+            "results": [
+                {
+                    "index": 1,
+                    "relevance_score": 0.9
+                }
+            ]
+        }*/
+        return parse_flat_rerank_response(body, count, results);
+    }
+
 protected:
-    bool supports_dimension_param(const std::string& model_name) const override {
-        return !(model_name == "embedding-2");
+    const char* embedding_dimension_key() const override {
+        return _config.model_name == "embedding-2" ? nullptr : "dimensions";
     }
 };
 
 class QwenAdapter : public OpenAIAdapter {
 public:
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                std::string& request_body,
+                                const rapidjson::Value* option = nullptr) const override {
+        /*
+        Compatible API
+        {
+            "model": "qwen3-rerank",
+            "query": "train",
+            "documents": [
+                "boat",
+                "train"
+            ],
+            "top_n": 1
+        }
+
+        DashScope native API
+        {
+            "model": "qwen3-rerank",
+            "input": {
+                "query": "train",
+                "documents": [
+                    "boat",
+                    "train"
+                ]
+            },
+            "parameters": {
+                "top_n": 1
+            }
+        }
+        */
+        auto path =
+                std::string_view(_config.endpoint).substr(0, _config.endpoint.find_first_of("?#"));
+        if (path.find("/compatible-api/") != std::string_view::npos || path.ends_with("/reranks")) {
+            return build_flat_rerank_request(query, documents, option, request_body);
+        }
+        rapidjson::Document doc(rapidjson::kObjectType);
+        auto& allocator = doc.GetAllocator();
+        doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator), allocator);
+        rapidjson::Value input(rapidjson::kObjectType);
+        input.AddMember("query", rapidjson::Value(query, allocator), allocator);
+        input.AddMember("documents", rapidjson::Value(documents, allocator), allocator);
+        doc.AddMember("input", input, allocator);
+        return finish_dashscope_request(doc, request_body, option);
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        rapidjson::Document doc;
+        doc.Parse(body.data(), body.size());
+        if (doc.HasParseError() || !doc.IsObject()) {
+            return Status::InvalidArgument("Invalid Qwen ai_rerank response");
+        }
+        /*
+        DashScope native API
+        {
+            "output": {
+                "results": [
+                    {
+                        "index": 1,
+                        "relevance_score": 0.9
+                    }
+                ]
+            }
+        }
+
+        Compatible API
+        {
+            "results": [
+                {
+                    "index": 1,
+                    "relevance_score": 0.9
+                }
+            ]
+        }
+        */
+        if (doc.HasMember("output") && doc["output"].IsObject()) {
+            const auto& output = doc["output"];
+            if (output.HasMember("results") && output["results"].IsArray()) {
+                return parse_rerank_results(output["results"], count, results);
+            }
+        }
+        if (doc.HasMember("results") && doc["results"].IsArray()) {
+            return parse_rerank_results(doc["results"], count, results);
+        }
+        return Status::InvalidArgument("Expected Qwen ai_rerank results array");
+    }
+
     Status build_multimodal_embedding_request(
             const std::vector<MultimodalType>& media_types,
             const std::vector<std::string>& media_urls,
-            const std::vector<std::string>& /*media_content_types*/,
-            std::string& request_body) const override {
+            const std::vector<std::string>& /*media_content_types*/, std::string& request_body,
+            const rapidjson::Value* option = nullptr) const override {
         RETURN_IF_ERROR(validate_multimodal_embedding_inputs(
                 "QWEN", media_types, media_urls,
                 {MultimodalType::IMAGE, MultimodalType::VIDEO, MultimodalType::TEXT}));
@@ -1414,12 +1652,12 @@ public:
                                                      allocator, false /* reject_duplicate */));
             contents.PushBack(item_obj, allocator);
         }
-        return _finalize_qwen_multimodal_request(doc, contents, request_body);
+        return _finalize_qwen_multimodal_request(doc, contents, request_body, option);
     }
 
     Status build_fused_multimodal_embedding_request(
             const std::vector<std::vector<MultimodalInputItem>>& fused_inputs,
-            std::string& request_body) const override {
+            std::string& request_body, const rapidjson::Value* option = nullptr) const override {
         /*{
             "model": "qwen3-vl-embedding",
             "input": {
@@ -1451,7 +1689,7 @@ public:
             }
             contents.PushBack(item_obj, allocator);
         }
-        return _finalize_qwen_multimodal_request(doc, contents, request_body);
+        return _finalize_qwen_multimodal_request(doc, contents, request_body, option);
     }
 
     Status parse_embedding_response(const std::string& response_body,
@@ -1494,13 +1732,23 @@ public:
     }
 
 protected:
-    bool supports_dimension_param(const std::string& model_name) const override {
-        static const std::unordered_set<std::string> no_dimension_models = {
-                "text-embedding-v1", "text-embedding-v2", "text2vec", "m3e-base", "m3e-small"};
-        return !no_dimension_models.contains(model_name);
+    const char* embedding_dimension_key() const override {
+        const auto& model = _config.model_name;
+        if (model == "text-embedding-v1" || model == "text-embedding-v2" || model == "text2vec" ||
+            model == "m3e-base" || model == "m3e-small") {
+            return nullptr;
+        }
+        return "dimension";
     }
 
-    std::string get_dimension_param_name() const override { return "dimension"; }
+    static Status finish_dashscope_request(rapidjson::Document& doc, std::string& request_body,
+                                           const rapidjson::Value* option) {
+        if (option && !option->ObjectEmpty()) {
+            doc.AddMember("parameters", deduplicate_option(*option, doc.GetAllocator()),
+                          doc.GetAllocator());
+        }
+        return finish_request(doc, request_body);
+    }
 
 private:
     static Status _append_multimodal_field(rapidjson::Value& obj, MultimodalType type,
@@ -1533,35 +1781,43 @@ private:
     }
 
     Status _finalize_qwen_multimodal_request(rapidjson::Document& doc, rapidjson::Value& contents,
-                                             std::string& request_body) const {
+                                             std::string& request_body,
+                                             const rapidjson::Value* option) const {
         auto& allocator = doc.GetAllocator();
         doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator), allocator);
         rapidjson::Value input(rapidjson::kObjectType);
         input.AddMember("contents", contents, allocator);
         doc.AddMember("input", input, allocator);
-        if (_config.dimensions != -1 && supports_dimension_param(_config.model_name)) {
-            rapidjson::Value parameters(rapidjson::kObjectType);
-            std::string param_name = get_dimension_param_name();
-            rapidjson::Value dimension_name(param_name.c_str(), allocator);
-            parameters.AddMember(dimension_name, _config.dimensions, allocator);
+        rapidjson::Value parameters(rapidjson::kObjectType);
+        add_embedding_dimension(parameters, option, allocator);
+        RETURN_IF_ERROR(add_option_to_request(parameters, option, allocator));
+        if (!parameters.ObjectEmpty()) {
             doc.AddMember("parameters", parameters, allocator);
         }
-
-        rapidjson::StringBuffer buffer;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-        doc.Accept(writer);
-        request_body = buffer.GetString();
-        return Status::OK();
+        return finish_request(doc, request_body);
     }
 };
 
 class JinaAdapter : public VoyageAIAdapter {
 public:
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        /*{
+            "results": [
+                {
+                    "index": 1,
+                    "relevance_score": 0.9
+                }
+            ]
+        }*/
+        return parse_flat_rerank_response(body, count, results);
+    }
+
     Status build_multimodal_embedding_request(
             const std::vector<MultimodalType>& media_types,
             const std::vector<std::string>& media_urls,
-            const std::vector<std::string>& /*media_content_types*/,
-            std::string& request_body) const override {
+            const std::vector<std::string>& /*media_content_types*/, std::string& request_body,
+            const rapidjson::Value* option = nullptr) const override {
         RETURN_IF_ERROR(validate_multimodal_embedding_inputs(
                 "JINA", media_types, media_urls,
                 {MultimodalType::IMAGE, MultimodalType::VIDEO, MultimodalType::TEXT}));
@@ -1572,7 +1828,6 @@ public:
 
         /*{
             "model": "jina-embeddings-v4",
-            "task": "text-matching",
             "input": [
               {"image": "<url>"},
               {"video": "<url>"},
@@ -1580,7 +1835,7 @@ public:
             ]
         }*/
         doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator), allocator);
-        doc.AddMember("task", "text-matching", allocator);
+        add_embedding_dimension(doc, option, allocator);
 
         rapidjson::Value input(rapidjson::kArrayType);
         for (size_t i = 0; i < media_urls.size(); ++i) {
@@ -1604,17 +1859,12 @@ public:
             }
             input.PushBack(media_item, allocator);
         }
-        if (_config.dimensions != -1 && supports_dimension_param(_config.model_name)) {
-            doc.AddMember("dimensions", _config.dimensions, allocator);
-        }
         doc.AddMember("input", input, allocator);
-
-        rapidjson::StringBuffer buffer;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-        doc.Accept(writer);
-        request_body = buffer.GetString();
-        return Status::OK();
+        return finish_request(doc, request_body, option);
     }
+
+protected:
+    const char* embedding_dimension_key() const override { return "dimensions"; }
 };
 
 class BaichuanAdapter : public OpenAIAdapter {
@@ -1623,7 +1873,7 @@ public:
     BaichuanAdapter() : OpenAIAdapter(false) {}
 
 protected:
-    bool supports_dimension_param(const std::string& model_name) const override { return false; }
+    const char* embedding_dimension_key() const override { return nullptr; }
 };
 
 // Gemini's embedding format is different from VoyageAI, so it requires a separate adapter
@@ -1644,7 +1894,8 @@ public:
 
     Status build_request_payload(const std::vector<std::string>& inputs,
                                  const char* const system_prompt, std::string& request_body,
-                                 bool structured_batch = false) const override {
+                                 bool structured_batch = false,
+                                 const rapidjson::Value* option = nullptr) const override {
         rapidjson::Document doc;
         doc.SetObject();
         auto& allocator = doc.GetAllocator();
@@ -1701,23 +1952,6 @@ public:
         }
         doc.AddMember("contents", contents, allocator);
 
-        // If 'temperature' and 'max_tokens' are set, add them to the request body.
-        rapidjson::Value generationConfig(rapidjson::kObjectType);
-        if (_config.temperature != -1) {
-            generationConfig.AddMember("temperature", _config.temperature, allocator);
-        }
-        if (_config.max_tokens != -1) {
-            generationConfig.AddMember("maxOutputTokens", _config.max_tokens, allocator);
-        }
-        if (!_config.effort.empty()) {
-            rapidjson::Value thinking_config(rapidjson::kObjectType);
-            thinking_config.AddMember("thinkingLevel",
-                                      rapidjson::Value(_config.effort.c_str(), allocator),
-                                      allocator);
-            generationConfig.AddMember("thinkingConfig", thinking_config, allocator);
-        }
-        doc.AddMember("generationConfig", generationConfig, allocator);
-
         if (structured_batch) {
             // Compile-time JSON fragment: reuse it without building or parsing a schema DOM.
             /* {
@@ -1730,15 +1964,10 @@ public:
             } */
             static constexpr std::string_view format =
                     R"({"text":{"mimeType":"APPLICATION_JSON","schema":{"type":"object","properties":{"results":{"type":"array","items":{"type":"string"}}},"required":["results"],"additionalProperties":false}}})";
-            append_result_format(doc, request_body, "responseFormat", format, "generationConfig");
-        } else {
-            rapidjson::StringBuffer buffer;
-            rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-            doc.Accept(writer);
-            request_body.assign(buffer.GetString(), buffer.GetSize());
+            return append_result_format(doc, request_body, option, "responseFormat", format,
+                                        "generationConfig");
         }
-
-        return Status::OK();
+        return finish_request(doc, request_body, option);
     }
 
     Status parse_response(const std::string& response_body, std::vector<std::string>& results,
@@ -1758,7 +1987,8 @@ public:
             return Status::InternalError("Failed to parse {} response: {}", _config.provider_type,
                                          response_body);
         }
-        if (!doc.HasMember("candidates") || !doc["candidates"].IsArray()) {
+        if (!doc.HasMember("candidates") || !doc["candidates"].IsArray() ||
+            doc["candidates"].Empty()) {
             return Status::InternalError("Invalid {} response format: {}", _config.provider_type,
                                          response_body);
         }
@@ -1783,26 +2013,35 @@ public:
             if (!candidates[i].IsObject() || !candidates[i].HasMember("content") ||
                 !candidates[i]["content"].IsObject() ||
                 !candidates[i]["content"].HasMember("parts") ||
-                !candidates[i]["content"]["parts"].IsArray() ||
-                candidates[i]["content"]["parts"].Empty() ||
-                !candidates[i]["content"]["parts"][0].IsObject() ||
-                !candidates[i]["content"]["parts"][0].HasMember("text") ||
-                !candidates[i]["content"]["parts"][0]["text"].IsString()) {
+                !candidates[i]["content"]["parts"].IsArray()) {
                 return Status::InternalError("Invalid candidate format in {} response",
                                              _config.provider_type);
             }
 
-            RETURN_IF_ERROR(append_parsed_text_result(
-                    std::string_view(
-                            candidates[i]["content"]["parts"][0]["text"].GetString(),
-                            candidates[i]["content"]["parts"][0]["text"].GetStringLength()),
-                    results, expand_batch));
+            std::string text;
+            bool has_text = false;
+            for (const auto& part : candidates[i]["content"]["parts"].GetArray()) {
+                if (!part.IsObject() || (part.HasMember("thought") && part["thought"].IsBool() &&
+                                         part["thought"].GetBool())) {
+                    continue;
+                }
+                if (part.HasMember("text") && part["text"].IsString()) {
+                    has_text = true;
+                    text.append(part["text"].GetString(), part["text"].GetStringLength());
+                }
+            }
+            if (!has_text) {
+                return Status::InternalError("No text in {} response candidate",
+                                             _config.provider_type);
+            }
+            RETURN_IF_ERROR(append_parsed_text_result(text, results, expand_batch));
         }
         return Status::OK();
     }
 
     Status build_embedding_request(const std::vector<std::string>& inputs,
-                                   std::string& request_body) const override {
+                                   std::string& request_body,
+                                   const rapidjson::Value* option = nullptr) const override {
         rapidjson::Document doc;
         doc.SetObject();
         auto& allocator = doc.GetAllocator();
@@ -1844,7 +2083,6 @@ public:
         for (const auto& input : inputs) {
             rapidjson::Value request(rapidjson::kObjectType);
             request.AddMember("model", rapidjson::Value(model_name.c_str(), allocator), allocator);
-            add_dimension_params(request, allocator);
 
             rapidjson::Value content(rapidjson::kObjectType);
             rapidjson::Value parts(rapidjson::kArrayType);
@@ -1853,22 +2091,19 @@ public:
             parts.PushBack(part, allocator);
             content.AddMember("parts", parts, allocator);
             request.AddMember("content", content, allocator);
+            add_embedding_dimension(request, option, allocator);
+            RETURN_IF_ERROR(add_option_to_request(request, option, allocator));
             requests.PushBack(request, allocator);
         }
         doc.AddMember("requests", requests, allocator);
-
-        rapidjson::StringBuffer buffer;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-        doc.Accept(writer);
-        request_body = buffer.GetString();
-
-        return Status::OK();
+        return finish_request(doc, request_body);
     }
 
-    Status build_multimodal_embedding_request(const std::vector<MultimodalType>& media_types,
-                                              const std::vector<std::string>& media_urls,
-                                              const std::vector<std::string>& media_content_types,
-                                              std::string& request_body) const override {
+    Status build_multimodal_embedding_request(
+            const std::vector<MultimodalType>& media_types,
+            const std::vector<std::string>& media_urls,
+            const std::vector<std::string>& media_content_types, std::string& request_body,
+            const rapidjson::Value* option = nullptr) const override {
         RETURN_IF_ERROR(validate_multimodal_embedding_inputs(
                 "Gemini", media_types, media_urls,
                 {MultimodalType::IMAGE, MultimodalType::AUDIO, MultimodalType::VIDEO,
@@ -1915,7 +2150,6 @@ public:
         for (size_t i = 0; i < media_urls.size(); ++i) {
             rapidjson::Value request(rapidjson::kObjectType);
             request.AddMember("model", rapidjson::Value(model_name.c_str(), allocator), allocator);
-            add_dimension_params(request, allocator);
 
             rapidjson::Value content(rapidjson::kObjectType);
             rapidjson::Value parts(rapidjson::kArrayType);
@@ -1944,15 +2178,12 @@ public:
             parts.PushBack(part, allocator);
             content.AddMember("parts", parts, allocator);
             request.AddMember("content", content, allocator);
+            add_embedding_dimension(request, option, allocator);
+            RETURN_IF_ERROR(add_option_to_request(request, option, allocator));
             requests.PushBack(request, allocator);
         }
         doc.AddMember("requests", requests, allocator);
-
-        rapidjson::StringBuffer buffer;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-        doc.Accept(writer);
-        request_body = buffer.GetString();
-        return Status::OK();
+        return finish_request(doc, request_body);
     }
 
     Status parse_embedding_response(const std::string& response_body,
@@ -2005,17 +2236,26 @@ public:
     }
 
 protected:
-    bool supports_dimension_param(const std::string& model_name) const override {
-        static const std::unordered_set<std::string> no_dimension_models = {"models/embedding-001",
-                                                                            "embedding-001"};
-        return !no_dimension_models.contains(model_name);
+    const char* embedding_dimension_key() const override {
+        const auto& model = _config.model_name;
+        return model == "models/embedding-001" || model == "embedding-001" ? nullptr
+                                                                           : "outputDimensionality";
     }
-
-    std::string get_dimension_param_name() const override { return "outputDimensionality"; }
 };
 
 class AnthropicAdapter : public VoyageAIAdapter {
 public:
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                std::string& request_body,
+                                const rapidjson::Value* option = nullptr) const override {
+        return AIAdapter::build_rerank_request(query, documents, request_body, option);
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        return AIAdapter::parse_rerank_response(body, count, results);
+    }
+
     AnthropicAdapter() : VoyageAIAdapter(true) {}
 
     AIUsage parse_usage(const std::string& response_body) const override {
@@ -2032,7 +2272,8 @@ public:
 
     Status build_request_payload(const std::vector<std::string>& inputs,
                                  const char* const system_prompt, std::string& request_body,
-                                 bool structured_batch = false) const override {
+                                 bool structured_batch = false,
+                                 const rapidjson::Value* option = nullptr) const override {
         rapidjson::Document doc;
         doc.SetObject();
         auto& allocator = doc.GetAllocator();
@@ -2048,22 +2289,10 @@ public:
             "temperature": 0.7
         */
 
-        // If 'temperature' and 'max_tokens' are set, add them to the request body.
         doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator), allocator);
-        if (_config.temperature != -1) {
-            doc.AddMember("temperature", _config.temperature, allocator);
-        }
-        if (_config.max_tokens != -1) {
-            doc.AddMember("max_tokens", _config.max_tokens, allocator);
-        } else {
-            // Keep the default value, Anthropic requires this parameter
+        if (!option || !option->HasMember("max_tokens")) {
+            // Anthropic requires max_tokens. Adding a default would conflict with an explicit option.
             doc.AddMember("max_tokens", 2048, allocator);
-        }
-        if (!_config.effort.empty()) {
-            rapidjson::Value output_config(rapidjson::kObjectType);
-            output_config.AddMember("effort", rapidjson::Value(_config.effort.c_str(), allocator),
-                                    allocator);
-            doc.AddMember("output_config", output_config, allocator);
         }
         if (system_prompt && *system_prompt) {
             doc.AddMember("system", rapidjson::Value(system_prompt, allocator), allocator);
@@ -2090,15 +2319,10 @@ public:
             } */
             static constexpr std::string_view format =
                     R"({"type":"json_schema","schema":{"type":"object","properties":{"results":{"type":"array","items":{"type":"string"}}},"required":["results"],"additionalProperties":false}})";
-            append_result_format(doc, request_body, "format", format, "output_config");
-        } else {
-            rapidjson::StringBuffer buffer;
-            rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-            doc.Accept(writer);
-            request_body.assign(buffer.GetString(), buffer.GetSize());
+            return append_result_format(doc, request_body, option, "format", format,
+                                        "output_config");
         }
-
-        return Status::OK();
+        return finish_request(doc, request_body, option);
     }
 
     Status parse_response(const std::string& response_body, std::vector<std::string>& results,
@@ -2171,8 +2395,12 @@ public:
 
     Status build_request_payload(const std::vector<std::string>& inputs,
                                  const char* const system_prompt, std::string& request_body,
-                                 bool structured_batch = false) const override {
-        return Status::OK();
+                                 bool structured_batch = false,
+                                 const rapidjson::Value* option = nullptr) const override {
+        OpenAIAdapter adapter;
+        adapter.init(_config);
+        return adapter.build_request_payload(inputs, system_prompt, request_body, structured_batch,
+                                             option);
     }
 
     Status parse_response(const std::string& response_body, std::vector<std::string>& results,
@@ -2181,25 +2409,29 @@ public:
     }
 
     Status build_embedding_request(const std::vector<std::string>& inputs,
-                                   std::string& request_body) const override {
+                                   std::string& request_body,
+                                   const rapidjson::Value* option = nullptr) const override {
 #ifdef BE_TEST
         auto& embedding_inputs = _embedding_inputs_for_test();
         embedding_inputs.insert(embedding_inputs.end(), inputs.begin(), inputs.end());
 #endif
-        return Status::OK();
+        VoyageAIAdapter adapter;
+        adapter.init(_config);
+        return adapter.build_embedding_request(inputs, request_body, option);
     }
 
     Status build_multimodal_embedding_request(
             const std::vector<MultimodalType>& /*media_types*/,
-            const std::vector<std::string>& /*media_urls*/,
-            const std::vector<std::string>& /*media_content_types*/,
-            std::string& /*request_body*/) const override {
-        return Status::OK();
+            const std::vector<std::string>& media_urls,
+            const std::vector<std::string>& /*media_content_types*/, std::string& request_body,
+            const rapidjson::Value* option = nullptr) const override {
+        return build_embedding_request(media_urls, request_body, option);
     }
 
     Status build_fused_multimodal_embedding_request(
             const std::vector<std::vector<MultimodalInputItem>>& /*fused_inputs*/,
-            std::string& /*request_body*/) const override {
+            std::string& /*request_body*/,
+            const rapidjson::Value* /*option*/ = nullptr) const override {
         return Status::OK();
     }
 
