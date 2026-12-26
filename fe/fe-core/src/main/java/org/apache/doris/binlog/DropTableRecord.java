@@ -35,6 +35,7 @@ public class DropTableRecord {
     private boolean isView = false;
     @SerializedName(value = "rawSql")
     private String rawSql;
+    private transient boolean isTemporary = false;
 
     public DropTableRecord(long commitSeq, DropInfo info) {
         this.commitSeq = commitSeq;
@@ -42,9 +43,14 @@ public class DropTableRecord {
         this.tableId = info.getTableId();
         this.tableName = info.getTableName();
         this.isView = info.isView();
+        this.isTemporary = info.isTemporary();
         this.rawSql = info.isView()
             ? String.format("DROP VIEW IF EXISTS `%s`", this.tableName)
             : String.format("DROP TABLE IF EXISTS `%s`", this.tableName);
+    }
+
+    public boolean isTemporary() {
+        return isTemporary;
     }
 
     public long getCommitSeq() {
