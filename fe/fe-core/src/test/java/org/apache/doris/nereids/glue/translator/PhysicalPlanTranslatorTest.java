@@ -312,7 +312,12 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         distinctB.setUniqueId(2);
         Column sharedVariant = new Column("kv", org.apache.doris.catalog.Type.VARIANT);
         sharedVariant.setUniqueId(3);
+        Column hidden = new Column("hidden", org.apache.doris.catalog.Type.INT);
+        hidden.setUniqueId(4);
+        hidden.setIsVisible(false);
 
+        SlotReference hiddenSlot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                null, hidden, "alias", ImmutableList.of());
         SlotReference distinctSlotA = new SlotReference(StatementScopeIdGenerator.newExprId(), "a",
                 IntegerType.INSTANCE, true, ImmutableList.of(), null, distinctA, null, distinctA);
         SlotReference distinctSlotB = new SlotReference(StatementScopeIdGenerator.newExprId(), "b",
@@ -329,6 +334,10 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
 
         Assertions.assertTrue(PhysicalPlanTranslator.canUseRowStoreForLazySlots(
                 ImmutableList.of(distinctSlotA, distinctSlotB)));
+        Assertions.assertFalse(PhysicalPlanTranslator.canUseRowStoreForLazySlots(
+                ImmutableList.of(hiddenSlot)));
+        Assertions.assertFalse(PhysicalPlanTranslator.canUseRowStoreForLazySlots(
+                ImmutableList.of(distinctSlotA, hiddenSlot)));
         Assertions.assertFalse(PhysicalPlanTranslator.canUseRowStoreForLazySlots(
                 ImmutableList.of(singleVariantSubColumnSlot)));
         Assertions.assertFalse(PhysicalPlanTranslator.canUseRowStoreForLazySlots(
