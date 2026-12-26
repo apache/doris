@@ -25,7 +25,7 @@
     create table {{ table }}
     {{ doris__duplicate_key() }}
     {{ doris__table_comment()}}
-    {{ doris__partition_by() }}
+    {{ doris__partition_by(temporary) }}
     {{ doris__distributed_by() }}
     {{ doris__properties() }} as {{ doris__table_colume_type(sql) }};
 
