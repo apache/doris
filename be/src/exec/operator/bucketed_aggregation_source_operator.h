@@ -106,6 +106,8 @@ private:
     /// Holds AggregateDataPtr entries for the current batch.
     std::vector<AggregateDataPtr> _output_values;
 
+    RuntimeProfile::Counter* _topk_buckets = nullptr;
+    RuntimeProfile::Counter* _topk_candidates = nullptr;
     RuntimeProfile::Counter* _get_results_timer = nullptr;
     RuntimeProfile::Counter* _hash_table_iterate_timer = nullptr;
     RuntimeProfile::Counter* _insert_keys_to_column_timer = nullptr;
@@ -129,6 +131,10 @@ public:
 
     Status get_block_impl(RuntimeState* state, Block* block, bool* eos) override;
 
+    // The enclosing TopN must receive every candidate without filtering.
+    void try_enable_bucket_topk(const TPlanNode& agg, const TPlanNode& sort,
+                                const DescriptorTbl& descs);
+
     bool is_source() const override { return true; }
 
     // The source merges and finalizes the states built by the sink, so it runs the same
@@ -142,6 +148,8 @@ public:
 private:
     friend class BucketedAggLocalState;
 
+    uint32_t _topk_limit = 0;
+    size_t _topk_agg_index = 0;
     bool _needs_finalize;
     std::shared_ptr<BucketedAggSinkOperatorX> _sink_operator;
 };

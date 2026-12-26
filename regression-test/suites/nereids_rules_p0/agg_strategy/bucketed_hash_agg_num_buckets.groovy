@@ -197,6 +197,53 @@ suite("bucketed_hash_agg_num_buckets") {
             assertEquals(reference, order_sql(query))
         }
     }
+    // One bucket spans a full 4096-row finalization slice and a short tail.
+    sql "set batch_size=65535"
+    sql "set bucketed_agg_num_buckets=1"
+    String sliced = """
+        SELECT id, COUNT(*), SUM(numeric_grp), AVG(numeric_grp)
+        FROM bucketed_agg_num_buckets_test WHERE id < 4113 GROUP BY id
+    """
+    sql "set enable_bucketed_hash_agg=false"
+    def expectedSlices = order_sql(sliced)
+    sql "set enable_bucketed_hash_agg=true"
+    explain {
+        sql sliced
+        contains "VBUCKETED AGGREGATE"
+    }
+    assertEquals(expectedSlices, order_sql(sliced))
+
+    // Give the first 32 groups distinct counts from 5 to 36. The OFFSET and
+    // LIMIT boundaries are unambiguous for both inline and stored counts.
+    sql """
+        INSERT INTO bucketed_agg_num_buckets_test
+        SELECT number + 32768, number % 13, number % 11, NULL, 'x', NULL, number, number DIV 32
+        FROM numbers('number'='1024') WHERE number % 32 <= number DIV 32
+    """
+    sql "set bucketed_agg_num_buckets=64"
+    sql "set bucketed_agg_freeze_threshold=1"
+    def rankedCases = [
+        ["COUNT(*) AS c", ""],
+        ["SUM(id), COUNT(*) AS c, AVG(id)", ""],
+        // Filtering out the largest groups must happen before candidate selection.
+        ["COUNT(*) AS c", "HAVING COUNT(*) <= 19"]
+    ]
+    rankedCases.each { aggregates, having ->
+        String ranked = """
+            SELECT freeze_key, ${aggregates}
+            FROM bucketed_agg_num_buckets_test GROUP BY freeze_key
+            ${having}
+            ORDER BY c DESC LIMIT 10 OFFSET 3
+        """
+        sql "set enable_bucketed_hash_agg=false"
+        def expected = sql(ranked)
+        sql "set enable_bucketed_hash_agg=true"
+        explain {
+            sql ranked
+            contains "VBUCKETED AGGREGATE"
+        }
+        assertEquals(expected, sql(ranked))
+    }
     test {
         sql "set bucketed_agg_freeze_threshold=-1"
         exception "bucketed_agg_freeze_threshold must be a non-negative integer"

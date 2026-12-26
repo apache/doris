@@ -17,6 +17,7 @@
 
 #include "exec/operator/bucketed_aggregation_source_operator.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 
@@ -27,7 +28,9 @@
 #include "exec/common/util.hpp"
 #include "exec/operator/bucketed_aggregation_sink_operator.h"
 #include "exec/operator/operator.h"
+#include "exprs/aggregate/aggregate_function_count.h"
 #include "exprs/vectorized_agg_fn.h"
+#include "runtime/descriptors.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "util/debug_points.h"
@@ -155,6 +158,8 @@ Status BucketedAggLocalState::init(RuntimeState* state, LocalStateInfo& info) {
 
     _task_idx = info.task_idx;
 
+    _topk_buckets = ADD_COUNTER(custom_profile(), "BucketTopKBuckets", TUnit::UNIT);
+    _topk_candidates = ADD_COUNTER(custom_profile(), "BucketTopKCandidates", TUnit::UNIT);
     _get_results_timer = ADD_TIMER(custom_profile(), "GetResultsTime");
     _hash_table_iterate_timer = ADD_TIMER(custom_profile(), "HashTableIterateTime");
     _insert_keys_to_column_timer = ADD_TIMER(custom_profile(), "InsertKeysToColumnTime");
@@ -493,10 +498,27 @@ void BucketedAggLocalState::_build_output_block(Block* block, MutableColumns& ke
                 col->insert_value(static_cast<Int64>(reinterpret_cast<UInt64>(values[r])));
             }
         } else {
-            for (size_t i = 0; i < agg_size; ++i) {
-                shared_state.aggregate_evaluators[i]->insert_result_info_vec(
-                        values, shared_state.offsets_of_aggregate_states[i], value_columns[i].get(),
-                        num_rows);
+            // All aggregate states for a group share an allocation. Finish all columns for a
+            // small range while those states are hot, without splitting the downstream block.
+            constexpr uint32_t kFinalizeRows = 4096;
+            auto append_results = [&](const std::vector<AggregateDataPtr>& places, uint32_t rows) {
+                for (size_t i = 0; i < agg_size; ++i) {
+                    shared_state.aggregate_evaluators[i]->insert_result_info_vec(
+                            places, shared_state.offsets_of_aggregate_states[i],
+                            value_columns[i].get(), rows);
+                }
+            };
+            if (agg_size <= 1 || num_rows <= kFinalizeRows) {
+                append_results(values, num_rows);
+            } else {
+                // The vector API reads from index zero. Reuse one pointer buffer for the tail.
+                append_results(values, kFinalizeRows);
+                std::vector<AggregateDataPtr> slice;
+                for (uint32_t start = kFinalizeRows; start < num_rows; start += kFinalizeRows) {
+                    const auto rows = std::min(kFinalizeRows, num_rows - start);
+                    slice.assign(values.begin() + start, values.begin() + start + rows);
+                    append_results(slice, rows);
+                }
             }
         }
 
@@ -565,6 +587,49 @@ void BucketedAggLocalState::_build_output_block(Block* block, MutableColumns& ke
     }
 }
 
+// Keep the keys and state pointers in stable slots. Heap maintenance only moves
+// scores and indices, and a rejected group never needs to materialize its key.
+template <typename Method>
+static uint32_t select_bucket_topk(Method& method, std::vector<AggregateDataPtr>& values,
+                                   uint32_t limit, size_t count_offset, bool inline_count) {
+    struct Candidate {
+        UInt64 count;
+        uint32_t slot;
+    };
+    auto min_heap = [](const Candidate& a, const Candidate& b) { return a.count > b.count; };
+    std::vector<Candidate> heap;
+    heap.reserve(limit);
+    uint32_t rows = 0;
+    for (auto& it = method.begin; it != method.end; ++it) {
+        const auto mapped = it.get_second();
+        if (!mapped) {
+            continue;
+        }
+        const auto count =
+                inline_count
+                        ? reinterpret_cast<UInt64>(mapped)
+                        : reinterpret_cast<const AggregateFunctionCountData*>(mapped + count_offset)
+                                  ->count;
+        uint32_t slot;
+        if (rows < limit) {
+            slot = rows++;
+        } else {
+            // There is no secondary sort key. Any K equal-score winners are valid.
+            if (count <= heap.front().count) {
+                continue;
+            }
+            std::pop_heap(heap.begin(), heap.end(), min_heap);
+            slot = heap.back().slot;
+            heap.pop_back();
+        }
+        method.output_keys[slot] = it.get_first();
+        values[slot] = mapped;
+        heap.push_back({count, slot});
+        std::push_heap(heap.begin(), heap.end(), min_heap);
+    }
+    return rows;
+}
+
 Status BucketedAggLocalState::_output_bucket(RuntimeState* state, Block* block, int bucket,
                                              int merge_target, uint32_t* rows_output) {
     auto& shared_state = *_shared_state;
@@ -572,6 +637,28 @@ Status BucketedAggLocalState::_output_bucket(RuntimeState* state, Block* block, 
 
     auto& bucket_data = *shared_state.per_instance_data[merge_target].bucket_agg_data[bucket];
 
+    const auto& parent = _parent->template cast<BucketedAggSourceOperatorX>();
+    uint32_t topk = 0;
+    size_t count_offset = 0;
+    // Only replayed buckets have the fixed-width, non-null keys and simple
+    // aggregate states accepted by the adaptive sink. Other buckets emit all rows.
+    if (bucket_data.replay_arena && parent._topk_limit > 0 &&
+        static_cast<int>(parent._topk_limit) <= state->batch_size() &&
+        parent._topk_agg_index < shared_state.aggregate_evaluators.size()) {
+        const auto* eval = shared_state.aggregate_evaluators[parent._topk_agg_index];
+        if (!eval->is_merge() && eval->input_exprs_ctxs().empty() && eval->is_simple_count()) {
+            topk = parent._topk_limit;
+            if (!shared_state.use_simple_count) {
+                count_offset = shared_state.offsets_of_aggregate_states[parent._topk_agg_index];
+            }
+        }
+    }
+
+    // A Top-K pass always consumes the entire bucket and fits in one block.
+    if (topk > 0 && _current_output_bucket == bucket) {
+        *rows_output = 0;
+        return Status::OK();
+    }
     return std::visit(
             Overload {[&](std::monostate& arg) -> Status {
                           *rows_output = 0;
@@ -586,7 +673,7 @@ Status BucketedAggLocalState::_output_bucket(RuntimeState* state, Block* block, 
                           auto& it = agg_method.begin;
                           auto& it_end = agg_method.end;
 
-                          uint32_t batch_size = state->batch_size();
+                          uint32_t batch_size = topk > 0 ? topk : state->batch_size();
                           auto table_size = agg_method.hash_table->size();
                           auto alloc_size = std::min(static_cast<size_t>(batch_size),
                                                      static_cast<size_t>(table_size));
@@ -598,14 +685,22 @@ Status BucketedAggLocalState::_output_bucket(RuntimeState* state, Block* block, 
                           uint32_t num_rows = 0;
                           {
                               SCOPED_TIMER(_hash_table_iterate_timer);
-                              while (it != it_end && num_rows < batch_size) {
-                                  auto key = it.get_first();
-                                  auto mapped = it.get_second();
-                                  ++it;
-                                  if (mapped) {
-                                      agg_method.output_keys[num_rows] = key;
-                                      _output_values[num_rows] = mapped;
-                                      ++num_rows;
+                              if (topk > 0) {
+                                  num_rows = select_bucket_topk(agg_method, _output_values, topk,
+                                                                count_offset,
+                                                                shared_state.use_simple_count);
+                                  COUNTER_UPDATE(_topk_buckets, 1);
+                                  COUNTER_UPDATE(_topk_candidates, num_rows);
+                              } else {
+                                  while (it != it_end && num_rows < batch_size) {
+                                      auto key = it.get_first();
+                                      auto mapped = it.get_second();
+                                      ++it;
+                                      if (mapped) {
+                                          agg_method.output_keys[num_rows] = key;
+                                          _output_values[num_rows] = mapped;
+                                          ++num_rows;
+                                      }
                                   }
                               }
                           }
@@ -887,6 +982,42 @@ BucketedAggSourceOperatorX::BucketedAggSourceOperatorX(ObjectPool* pool, const T
                                                        int operator_id, const DescriptorTbl& descs)
         : Base(pool, tnode, operator_id, descs),
           _needs_finalize(tnode.bucketed_agg_node.need_finalize) {}
+
+void BucketedAggSourceOperatorX::try_enable_bucket_topk(const TPlanNode& agg, const TPlanNode& sort,
+                                                        const DescriptorTbl& descs) {
+    constexpr int64_t max_candidates = 4096;
+    if (!_needs_finalize || !agg.bucketed_agg_node.enable_adaptive || agg.limit >= 0 ||
+        !agg.conjuncts.empty() || !agg.vconjunct.nodes.empty() || !agg.projections.empty() ||
+        !agg.intermediate_projections_list.empty() || sort.node_type != TPlanNodeType::SORT_NODE ||
+        !sort.sort_node.use_top_n || sort.sort_node.is_analytic_sort || !sort.conjuncts.empty() ||
+        !sort.vconjunct.nodes.empty() || sort.row_tuples.size() != 1 || sort.limit <= 0 ||
+        sort.limit > max_candidates || sort.sort_node.offset < 0 ||
+        sort.sort_node.offset > max_candidates - sort.limit) {
+        return;
+    }
+    const auto& info = sort.sort_node.sort_info;
+    if (info.ordering_exprs.size() != 1 || info.is_asc_order.size() != 1 ||
+        info.is_asc_order.front() || !info.sort_tuple_slot_exprs.empty()) {
+        return;
+    }
+    const auto& nodes = info.ordering_exprs.front().nodes;
+    if (nodes.size() != 1 || nodes.front().node_type != TExprNodeType::SLOT_REF) {
+        return;
+    }
+    // With no projections, the sort tuple has fresh slot IDs but the same
+    // column order as the aggregate output (keys, then aggregate functions).
+    const auto* tuple = descs.get_tuple_descriptor(sort.row_tuples.front());
+    if (!tuple) {
+        return;
+    }
+    const int column = tuple->get_column_id(nodes.front().slot_ref.slot_id);
+    const size_t keys = agg.bucketed_agg_node.grouping_exprs.size();
+    if (column < 0 || static_cast<size_t>(column) < keys) {
+        return;
+    }
+    _topk_agg_index = static_cast<size_t>(column) - keys;
+    _topk_limit = static_cast<uint32_t>(sort.limit + sort.sort_node.offset);
+}
 
 bool BucketedAggSourceOperatorX::is_blockable(RuntimeState* state) const {
     return Base::is_blockable(state) ||

@@ -932,6 +932,26 @@ Status PipelineFragmentContext::_create_tree_helper(
     // Initialization must be done here. For example, group by expressions in agg will be used to
     // decide if a local shuffle should be planed, so it must be initialized here.
     RETURN_IF_ERROR(op->init(tnode, _runtime_state.get()));
+    // In preorder a unary parent immediately precedes its child. A plain
+    // passthrough local exchange can redistribute the candidates without
+    // changing their values or dropping groups before the final TopN.
+    if (tnode.node_type == TPlanNodeType::BUCKETED_AGGREGATION_NODE && parent != nullptr &&
+        child_idx == 0 && *node_idx > 0 && !cache_op) {
+        int idx = *node_idx - 1;
+        const auto& prev = tnodes[idx];
+        if (idx > 0 && prev.node_type == TPlanNodeType::LOCAL_EXCHANGE_NODE &&
+            prev.num_children == 1 &&
+            prev.local_exchange_node.partition_type == TLocalPartitionType::PASSTHROUGH &&
+            prev.limit < 0 && prev.conjuncts.empty() && prev.vconjunct.nodes.empty() &&
+            prev.projections.empty() && prev.intermediate_projections_list.empty()) {
+            --idx;
+        }
+        const auto& sort = tnodes[idx];
+        if (sort.node_type == TPlanNodeType::SORT_NODE && sort.num_children == 1) {
+            static_cast<BucketedAggSourceOperatorX&>(*op).try_enable_bucket_topk(tnode, sort,
+                                                                                 descs);
+        }
+    }
     // assert(parent != nullptr || (node_idx == 0 && root_expr != nullptr));
     if (parent != nullptr) {
         // add to parent's child(s)
