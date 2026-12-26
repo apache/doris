@@ -49,6 +49,23 @@ public:
               _score_combiner(std::move(score_combiner)) {}
     ~OperatorBooleanWeight() override = default;
 
+    // An OR matches at most the rows of its clauses added up.
+    std::optional<uint64_t> estimated_rows(const QueryExecutionContext& context,
+                                           const std::string& /*binding_key*/) const override {
+        if (_type != OperatorType::OP_OR) {
+            return std::nullopt;
+        }
+        uint64_t rows = 0;
+        for (size_t i = 0; i < _sub_weights.size(); ++i) {
+            const auto clause = _sub_weights[i]->estimated_rows(context, _binding_keys[i]);
+            if (!clause.has_value()) {
+                return std::nullopt;
+            }
+            rows += *clause;
+        }
+        return rows;
+    }
+
     ScorerPtr scorer(const QueryExecutionContext& context) override {
         if (_is_do_nothing_combiner()) {
             return build_three_value_scorer(context);

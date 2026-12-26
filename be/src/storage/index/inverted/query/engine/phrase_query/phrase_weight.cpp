@@ -31,6 +31,7 @@
 #include "common/exception.h"
 #include "storage/index/inverted/common/string_helper.h"
 #include "storage/index/inverted/query/engine/bit_set_query/bit_set_scorer.h"
+#include "storage/index/inverted/query/engine/complete_null_bitmap.h"
 #include "storage/index/inverted/query/engine/const_score_query/const_score_scorer.h"
 #include "storage/index/inverted/query/engine/nullable_scorer.h"
 #include "storage/index/inverted/query/engine/phrase_query/phrase_scorer.h"
@@ -44,8 +45,15 @@
 #include "storage/index/inverted/query/phrase/phrase_verifier.h"
 #include "storage/index/inverted/query/phrase/position_span.h"
 #include "storage/index/inverted/query/spi/postings_cursor.h"
+#include "util/defer_op.h"
 
 namespace doris::segment_v2::inverted_index::query_v2 {
+
+namespace {
+// A phrase read one document at a time intersects the rows asked about with its words'
+// documents while they are fewer than the segment's rows divided by this.
+constexpr uint64_t kFewRows = 8;
+} // namespace
 
 SlotPhraseWeight::SlotPhraseWeight(std::wstring field, index_query::PhraseQueryOptions options,
                                    index_query::ScoringContextPtr<float> similarity,
@@ -85,11 +93,40 @@ bool SlotPhraseWeight::lists_rows(const QueryExecutionContext& ctx,
     return source != nullptr && !_enable_scoring && _lists(*source);
 }
 
+// A phrase matches no more rows than its rarest slot holds.
+std::optional<uint64_t> SlotPhraseWeight::estimated_rows(const QueryExecutionContext& ctx,
+                                                         const std::string& binding_key) const {
+    auto source = lookup_source(_field, ctx, binding_key);
+    if (source == nullptr) {
+        return std::nullopt;
+    }
+    uint64_t rarest = ctx.segment_num_rows;
+    for (const PhraseSlot& slot : _slots()) {
+        if (slot.expand.has_value()) {
+            return std::nullopt;
+        }
+        uint64_t rows = 0;
+        for (const std::string& term : slot.terms) {
+            uint64_t docs = 0;
+            THROW_IF_ERROR(source->doc_freq(term, &docs));
+            rows += docs;
+        }
+        rarest = std::min(rarest, rows);
+    }
+    return rarest;
+}
+
+// A phrase read one document at a time checks positions on each row holding its words.
+bool SlotPhraseWeight::reads_last(const QueryExecutionContext& ctx,
+                                  const std::string& binding_key) const {
+    auto source = lookup_source(_field, ctx, binding_key);
+    return source != nullptr && !_enable_scoring && !_lists(*source);
+}
+
 index_query::TruthSet SlotPhraseWeight::listed_rows(const QueryExecutionContext& ctx,
                                                     const std::string& binding_key,
                                                     const roaring::Roaring* candidates) {
     auto source = _source(ctx, binding_key);
-    DORIS_CHECK(_lists(*source));
     // The scan's candidates narrow the conjunction's for the rows listed; the UNKNOWN rows
     // are the field's among the conjunction's candidates, as the streamed phrase reports them.
     const roaring::Roaring* listed = candidates;
@@ -101,6 +138,35 @@ index_query::TruthSet SlotPhraseWeight::listed_rows(const QueryExecutionContext&
             narrowed = *candidates & *_options.candidates;
             listed = &*narrowed;
         }
+    }
+    if (!_lists(*source)) {
+        // Read one document at a time, the phrase's scorer intersects the rows asked about with
+        // its words' documents before it checks positions, as it does the scan's. That pays
+        // while they are few. Among many, a phrase whose rarest word holds no more rows than
+        // those asked about is read whole and its rows taken among them; a commoner one is
+        // read among them as a scorer is.
+        if (listed == nullptr || listed->cardinality() * kFewRows >= ctx.segment_num_rows) {
+            if (listed != nullptr &&
+                estimated_rows(ctx, binding_key).value_or(ctx.segment_num_rows) >
+                        listed->cardinality()) {
+                return collect_truth_set(scorer(ctx, binding_key), ctx.null_resolver, candidates);
+            }
+            index_query::TruthSet rows =
+                    collect_truth_set(scorer(ctx, binding_key), ctx.null_resolver);
+            if (candidates != nullptr) {
+                rows.true_rows &= *candidates;
+                rows.null_rows &= *candidates;
+            }
+            return rows;
+        }
+        const roaring::Roaring* scan_candidates = _options.candidates;
+        _options.candidates = listed;
+        Defer restore {[&]() { _options.candidates = scan_candidates; }};
+        index_query::TruthSet rows = collect_truth_set(scorer(ctx, binding_key), ctx.null_resolver);
+        if (candidates != nullptr) {
+            rows.null_rows &= *candidates;
+        }
+        return rows;
     }
     index_query::TruthSet result;
     std::vector<uint32_t> matched;
