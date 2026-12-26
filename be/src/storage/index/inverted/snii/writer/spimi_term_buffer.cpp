@@ -41,6 +41,7 @@
 #include "storage/index/inverted/snii/writer/encoded_spill_run.h"
 #include "storage/index/inverted/snii/writer/global_memory_limiter.h"
 #include "storage/index/inverted/snii/writer/posting_external_sort.h"
+#include "storage/index/inverted/snii/writer/snii_build_memory_tracker.h"
 #include "storage/index/inverted/snii/writer/spill_run_codec.h"
 #include "storage/index/inverted/snii/writer/temp_dir.h"
 
@@ -346,8 +347,10 @@ void SpimiTermBuffer::attach_global_limiter(GlobalMemoryLimiter* limiter) {
     // moment. The buffer's total memory needs no reporting here: it already
     // reaches the limiter through the SniiIndexBuild observation tracker that
     // mem_reporter_ feeds.
+    reported_arena_ = pool_.arena_bytes();
+    decided_resident_ = static_cast<int64_t>(resident_bytes());
     global_limiter_->register_buffer(&global_spill_requested_,
-                                     static_cast<int64_t>(pool_.arena_bytes()));
+                                     static_cast<int64_t>(reported_arena_));
 }
 
 void SpimiTermBuffer::report_arena_delta() {
@@ -373,20 +376,24 @@ void SpimiTermBuffer::report_arena_delta() {
     if (mem_reporter_ != nullptr) {
         mem_reporter_->report(now - reported_resident_);
     }
-    // G09: forward the current SPILLABLE arena bytes -- as an ABSOLUTE,
-    // self-healing value -- to the process-wide registry (the victim-selection
-    // key: only the arena is reclaimable by a forced spill; the persistent
-    // vocab/pair structures are not). The delta reported above has already
-    // moved the observation tracker the limiter judges the SUM by, so this
-    // report carries no total of its own. This is the limiter's decision point:
-    // report() flags the largest-arena eligible buffers (possibly this one)
-    // while SNII is over its share. It only ever takes the registry mutex and
-    // flips advisory atomics; no lock is held here while spilling (any spill
-    // this buffer performs happens AFTER this returns, back in
-    // maybe_spill_after_token, on this thread).
-    if (global_limiter_ != nullptr) {
-        global_limiter_->report(&global_spill_requested_,
-                                static_cast<int64_t>(pool_.arena_bytes()));
+    // Report reclaimable arena bytes to the process-wide limiter. It may flag
+    // this buffer for a spill, which the owner thread handles after this call.
+    //
+    // The call takes a process-wide mutex, so it is made only when the decision can
+    // change. The resident total above moves on every new term while the arena moves
+    // one 32 KiB block at a time, so a log column that interns 4000 new terms into one
+    // block would otherwise take that mutex 4000 times to repeat one number, from every
+    // flush thread at once. The limiter keeps the arena, so a moved arena is reported.
+    // Its decision also reads the build bytes, which reporters publish one
+    // kBuildBytesPublishStep at a time, so a resident move of that size is reported too
+    // even inside one arena block: the term slots doubling from 2^17 to 2^18 entries add
+    // 3.5 MiB in one token, which has to be judged then and not at the next block.
+    if (global_limiter_ != nullptr &&
+        (pool_.arena_bytes() != reported_arena_ ||
+         std::abs(now - decided_resident_) >= kBuildBytesPublishStep)) {
+        reported_arena_ = pool_.arena_bytes();
+        decided_resident_ = now;
+        global_limiter_->report(&global_spill_requested_, static_cast<int64_t>(reported_arena_));
     }
     reported_resident_ = now;
 }
