@@ -34,6 +34,7 @@ import org.apache.doris.nereids.trees.plans.commands.insert.ConnectorRewriteExec
 import org.apache.doris.nereids.trees.plans.commands.insert.RewriteTableCommand;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
+import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.VariableMgr;
@@ -139,7 +140,16 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
             taskParsedStmt.setOrigStmt(new OriginStatement(taskLogicalPlan.toString(), 0));
 
             // Step 3: Execute the rewrite write for this group.
-            executeGroup(taskConnectContext, taskLogicalPlan, taskParsedStmt);
+            try {
+                executeGroup(taskConnectContext, taskLogicalPlan, taskParsedStmt);
+            } finally {
+                // Planning can register split shutdown and scope-release callbacks before the sink binds.
+                try {
+                    QeProcessorImpl.INSTANCE.finishQueryCallbacks(taskConnectContext.queryId());
+                } finally {
+                    stmtCtx.closeConnectorStatementScope();
+                }
+            }
 
             if (resultCallback != null) {
                 resultCallback.onTaskCompleted(taskId);
