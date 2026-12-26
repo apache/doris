@@ -16,6 +16,12 @@
 -- under the License.
 
 {% macro doris__create_table_as(temporary, relation, sql) -%}
+    {% if model.config.materialized in ['table', 'incremental'] %}
+      {% set nullability = doris__column_nullability(model.columns) %}
+      {% if nullability and not temporary %}
+        {{ return(doris__build_nullable_table(relation, sql, nullability, false)) }}
+      {% endif %}
+    {% endif %}
     {% set sql_header = config.get('sql_header', none) %}
     {% set table = relation.include(database=False) %}
     {{ sql_header if sql_header is not none }}
@@ -32,6 +38,12 @@
 {%- endmacro %}
 
 {% macro doris__create_unique_table_as(temporary, relation, sql) -%}
+    {% if model.config.materialized in ['table', 'incremental'] %}
+      {% set nullability = doris__column_nullability(model.columns) %}
+      {% if nullability and not temporary %}
+        {{ return(doris__build_nullable_table(relation, sql, nullability, true)) }}
+      {% endif %}
+    {% endif %}
     {% set sql_header = config.get('sql_header', none) %}
     {% set table = relation.include(database=False) %}
     {{ sql_header if sql_header is not none }}
