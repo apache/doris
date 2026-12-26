@@ -27,6 +27,8 @@
 #include <memory>
 #include <random>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 
 #include "common/bvars.h"
 #include "common/config.h"
@@ -226,6 +228,7 @@ int MetaServerInstanceWatcher::start() {
         LOG(INFO) << "instance watcher already started";
         return -2;
     }
+    resource_manager_->enable_instance_tracking();
     running_.store(1);
     instance_watch_thread_ = std::thread(&MetaServerInstanceWatcher::watch_instance_loop, this);
     return 0;
@@ -259,11 +262,10 @@ void MetaServerInstanceWatcher::watch_instance_loop() {
     constexpr int64_t MAX_SLEEP_INTERVAL_MS = 10000; // 10 second
 
     std::string original_value;
-    std::unordered_map<std::string, std::string> instance_kvs_;
 
     int64_t sleep_intervals_ms = MIN_SLEEP_INTERVAL_MS;
     while (running_.load() == 1) {
-        TxnErrorCode err = watch_instance(instance_kvs_, original_value);
+        TxnErrorCode err = watch_instance(original_value);
         if (err != TxnErrorCode::TXN_OK) {
             LOG(WARNING) << "failed to watch instance, err=" << err;
             std::unique_lock l(mtx_);
@@ -276,8 +278,7 @@ void MetaServerInstanceWatcher::watch_instance_loop() {
     LOG(INFO) << "instance watch thread quits";
 }
 
-TxnErrorCode MetaServerInstanceWatcher::watch_instance(
-        std::unordered_map<std::string, std::string>& instance_kvs_, std::string& original_value) {
+TxnErrorCode MetaServerInstanceWatcher::watch_instance(std::string& original_value) {
     std::unique_ptr<Transaction> txn;
     TxnErrorCode err = txn_kv_->create_txn(&txn);
     if (err != TxnErrorCode::TXN_OK) {
@@ -294,7 +295,8 @@ TxnErrorCode MetaServerInstanceWatcher::watch_instance(
     } else if (err == TxnErrorCode::TXN_OK && new_value != original_value) {
         LOG(INFO) << "instance update key changed, old_value=" << hex(original_value)
                   << " new_value=" << hex(new_value);
-        err = scan_and_notify_instance_updates(instance_kvs_);
+        TEST_SYNC_POINT("MetaServerInstanceWatcher::watch_instance:before_scan");
+        err = scan_and_notify_instance_updates();
         if (err != TxnErrorCode::TXN_OK) {
             LOG(WARNING) << "failed to scan and notify instance updates in watch_instance, err="
                          << err;
@@ -303,6 +305,7 @@ TxnErrorCode MetaServerInstanceWatcher::watch_instance(
 
         // The instance update key is changed, update the original value, and continue to watch
         original_value = new_value;
+        TEST_SYNC_POINT("MetaServerInstanceWatcher::watch_instance:after_scan");
         return TxnErrorCode::TXN_OK;
     }
 
@@ -319,8 +322,7 @@ TxnErrorCode MetaServerInstanceWatcher::watch_instance(
     return TxnErrorCode::TXN_OK;
 }
 
-TxnErrorCode MetaServerInstanceWatcher::scan_and_notify_instance_updates(
-        std::unordered_map<std::string, std::string>& instance_kvs_) {
+TxnErrorCode MetaServerInstanceWatcher::scan_and_notify_instance_updates() {
     StopWatch sw;
     DORIS_CLOUD_DEFER {
         g_bvar_ms_scan_instance_update << sw.elapsed_us();
@@ -334,7 +336,7 @@ TxnErrorCode MetaServerInstanceWatcher::scan_and_notify_instance_updates(
     opts.prefetch = true;
     auto it = txn_kv_->full_range_get(begin_key, end_key, opts);
 
-    std::unordered_map<std::string, std::string> new_instance_kvs;
+    std::unordered_map<std::string, std::string> scanned;
     for (auto&& kvp = it->next(); kvp.has_value(); kvp = it->next()) {
         std::string_view key = kvp->first;
         std::string instance_id;
@@ -343,29 +345,25 @@ TxnErrorCode MetaServerInstanceWatcher::scan_and_notify_instance_updates(
                          << hex(kvp->first);
             return TxnErrorCode::TXN_INVALID_DATA;
         }
-        new_instance_kvs.emplace(std::move(instance_id), kvp->second);
+        scanned.emplace(std::move(instance_id), kvp->second);
     }
     if (!it->is_valid()) {
         return it->error_code();
     }
 
-    for (auto&& [id, v] : new_instance_kvs) {
-        auto it = instance_kvs_.find(id);
-        if (it == instance_kvs_.end() || it->second != v) {
-            // New instance or updated instance info, notify resource manager to refresh
-            //
-            // The ResourceManager::refresh_instance() will new txn to get instance info,
-            // in order to avoid refreshing instance info with stale data.
-            auto&& [code, msg] = resource_manager_->refresh_instance(id);
-            if (code != MetaServiceCode::OK) {
-                LOG(WARNING) << "failed to refresh instance in watch_instance, instance_id=" << id
-                             << " code=" << code << " msg=" << msg;
-                return TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
-            }
+    for (const auto& id : resource_manager_->find_stale_instances(scanned)) {
+        // Use a fresh point read: the range snapshot may already be obsolete.
+        TEST_SYNC_POINT_CALLBACK(
+                "MetaServerInstanceWatcher::scan_and_notify_instance_updates:before_refresh", &id);
+        auto [code, msg] = resource_manager_->refresh_instance(id);
+        if (code != MetaServiceCode::OK) {
+            LOG(WARNING) << "failed to refresh instance in watch_instance, instance_id=" << id
+                         << " code=" << code << " msg=" << msg;
+            return TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
         }
+        TEST_SYNC_POINT_CALLBACK(
+                "MetaServerInstanceWatcher::scan_and_notify_instance_updates:after_refresh", &id);
     }
-
-    instance_kvs_.swap(new_instance_kvs);
 
     return TxnErrorCode::TXN_OK;
 }

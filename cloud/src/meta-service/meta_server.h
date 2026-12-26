@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <string>
 
 #include "common/metric.h"
 #include "meta-store/txn_kv.h"
@@ -123,13 +124,9 @@ public:
 private:
     void watch_instance_loop();
 
-    TxnErrorCode watch_instance(std::unordered_map<std::string, std::string>& instance_kvs_,
-                                std::string& original_value);
+    TxnErrorCode watch_instance(std::string& original_value);
 
-    // Scans all instance info and notify resource manager to refresh instance info
-    // if there is any update.
-    TxnErrorCode scan_and_notify_instance_updates(
-            std::unordered_map<std::string, std::string>& instance_kvs_);
+    TxnErrorCode scan_and_notify_instance_updates();
 
     TxnErrorCode trigger_instance_watch();
 
