@@ -34,6 +34,7 @@
 #include "storage/merger.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_writer.h"
+#include "storage/segment/column_writer.h"
 #include "storage/segment/variant/nested_group_provider.h"
 #include "storage/variant/index_storage_variant_test_base.h"
 #include "testutil/mock/mock_slot_ref.h"
@@ -504,6 +505,49 @@ TEST_F(IndexStorageVariantCompactionReadTest, PruneEmptyExtractedPathsAfterMowMe
     ASSERT_TRUE(rows.has_value()) << rows.error();
     EXPECT_EQ(canonical_variant_values(rows->variant_values_by_uid.at(2)),
               canonical_variant_values({R"({"live":1})", R"({"live":2})"}));
+}
+
+TEST_F(IndexStorageVariantCompactionReadTest, KeepSealedValuesBeforeNullTailDuringPruning) {
+    IndexTabletOptions options;
+    options.tablet_id = 120304;
+    VariantColumnSpec variant;
+    variant.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    variant.max_subcolumns_count = 1;
+    options.variant_columns = {variant};
+    ASSERT_TRUE(create_tablet(options).ok());
+
+    // The second rowset stores p in sparse data. Its three values across both rowsets
+    // win the only extracted slot, so compaction must infer its type while writing.
+    IndexRowsetSpec first;
+    first.batches.push_back(IndexBatch::single_variant({R"({"p":1})", R"({"p":2})"}));
+    IndexRowsetSpec second;
+    second.version = 1;
+    second.batches.push_back(IndexBatch::single_variant({R"({"p":3,"q":4})", R"({"q":5})"}, 2));
+    auto inputs = write_rowsets({first, second});
+    ASSERT_TRUE(inputs.has_value()) << inputs.error();
+    auto before = probe_rowset(inputs->back());
+    ASSERT_TRUE(before.has_value()) << before.error();
+    ASSERT_TRUE(has_sparse_path_stat(*before, "p"));
+
+    // Seal p after the third row. The last batch only adds NULL to its active builder.
+    test::set_config(config::enable_ordered_data_compaction, false);
+    test::set_config(config::compaction_batch_size, 1);
+    segment_v2::VariantSubcolumnWriter::set_chunk_values_for_test(3);
+    DEFER({ segment_v2::VariantSubcolumnWriter::set_chunk_values_for_test(0); });
+    auto output = compact_rowsets(IndexCompactionKind::CUMULATIVE, *inputs);
+    ASSERT_TRUE(output.has_value()) << output.error();
+    auto after = probe_rowset(*output);
+    ASSERT_TRUE(after.has_value()) << after.error();
+    ASSERT_EQ(after->num_segments, 1);
+    EXPECT_TRUE(has_variant_layout(*after, 2, "p"));
+
+    IndexReadOptions read;
+    read.collect_variant_values = true;
+    auto rows = read_rowsets({*output}, read);
+    ASSERT_TRUE(rows.has_value()) << rows.error();
+    EXPECT_EQ(canonical_variant_values(rows->variant_values_by_uid.at(2)),
+              canonical_variant_values(
+                      {R"({"p":1})", R"({"p":2})", R"({"p":3,"q":4})", R"({"q":5})"}));
 }
 
 TEST_F(IndexStorageVariantCompactionReadTest, KeepEmptyTypedLeafWhenSparseStatisticsAreCapped) {
