@@ -55,6 +55,8 @@ suite("test_search_score_topn_predicates", "p0,nonConcurrent") {
     sql "set enable_nereids_planner = true"
     sql "set enable_fallback_to_original_planner = false"
     sql "set enable_inverted_index_query_cache = false"
+    // Only the inverted index can evaluate SEARCH, so it must be pushed down.
+    sql "set enable_common_expr_pushdown = true"
 
     qt_single_search """
         SELECT id FROM (
