@@ -167,7 +167,7 @@ suite("test_cloud_drop_and_recover_partition_show_data","p2, nonConcurrent") {
         if (op == 1){
           sql """alter table ${tableName} drop partition p1;"""
         } else if(op == 2){
-          sql """alter table ${tableName} drop partition p19920101000000;"""
+          sql """alter table ${tableName} drop partition p1992;"""
         }
 
         // after drop partition，tablets will changed，need get new tablets
@@ -192,7 +192,7 @@ suite("test_cloud_drop_and_recover_partition_show_data","p2, nonConcurrent") {
         if (op == 1){
           sql """recover partition p1 from ${tableName};"""
         } else if(op == 2){
-          sql """recover partition p19920101000000 from ${tableName};"""
+          sql """recover partition p1992 from ${tableName};"""
         }
         
         sql """admin set frontend config ("catalog_trash_expire_second" = "1")"""

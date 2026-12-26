@@ -81,7 +81,7 @@ public class PartitionExprUtilTest extends TestWithFeService {
 
         // Create 3 historical partitions: 2023-08-01, 02, 03
         String[] days = {"2023-08-01 00:00:00", "2023-08-02 00:00:00", "2023-08-03 00:00:00"};
-        String[] partNames = {"p20230801000000", "p20230802000000", "p20230803000000"};
+        String[] partNames = {"p20230801", "p20230802", "p20230803"};
         for (String day : days) {
             List<List<TNullableStringLiteral>> partitionValues = new ArrayList<>();
             List<TNullableStringLiteral> values = new ArrayList<>();
@@ -139,7 +139,7 @@ public class PartitionExprUtilTest extends TestWithFeService {
             mockedAutoBucket.when(AutoBucketUtils::getBucketsNumByBEDisks).thenReturn(Integer.MAX_VALUE);
 
             // Compute expected bucket by reusing scheduler helpers before creating the new partition (2023-08-04)
-            String newPartName = "p20230804000000";
+            String newPartName = "p20230804";
 
             // Create the new partition (2023-08-04) and verify bucket num
             List<List<TNullableStringLiteral>> partitionValues4 = new ArrayList<>();
@@ -196,7 +196,7 @@ public class PartitionExprUtilTest extends TestWithFeService {
         TCreatePartitionResult result = impl.createPartition(request);
         Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
 
-        Partition p1 = table.getPartition("p20230805000000");
+        Partition p1 = table.getPartition("p20230805");
         Assertions.assertNotNull(p1);
         // Mark the partition as having data (visibleVersion >= 2) to be counted by filterDataPartitions
         table.writeLockOrDdlException();
@@ -220,7 +220,7 @@ public class PartitionExprUtilTest extends TestWithFeService {
         TCreatePartitionResult result2 = impl.createPartition(request2);
         Assertions.assertEquals(TStatusCode.OK, result2.getStatus().getStatusCode());
 
-        Partition p2 = table.getPartition("p20230806000000");
+        Partition p2 = table.getPartition("p20230806");
         Assertions.assertNotNull(p2);
         Assertions.assertEquals(p1.getDistributionInfo().getBucketNum(), p2.getDistributionInfo().getBucketNum());
     }
@@ -258,12 +258,13 @@ public class PartitionExprUtilTest extends TestWithFeService {
 
             TCreatePartitionResult result = impl.createPartition(request);
             Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
-            Assertions.assertNotNull(table.getPartition("p20240615000000"));
+            Assertions.assertNotNull(table.getPartition("p20240615"));
 
             List<String> createTableStmt = new ArrayList<>();
             Env.getDdlStmt(table, createTableStmt, null, null, false, true, -1L);
             Assertions.assertTrue(createTableStmt.get(0).contains(
-                    "PARTITION p20240615000000 VALUES [('2024-06-15 00:00:00.000000+00:00'), ('2024-06-16 00:00:00.000000+00:00'))"));
+                    "PARTITION p20240615 VALUES [('2024-06-15 00:00:00.000000+00:00'), "
+                            + "('2024-06-16 00:00:00.000000+00:00'))"));
         } finally {
             connectContext.getSessionVariable().setTimeZone(originalTimeZone);
         }

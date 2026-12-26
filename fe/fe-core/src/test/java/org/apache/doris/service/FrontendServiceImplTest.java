@@ -107,6 +107,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
@@ -600,7 +601,10 @@ public class FrontendServiceImplTest extends TestWithFeService {
                 + ")\n"
                 + "DUPLICATE KEY(event_day, site_id, city_code)\n"
                 + "AUTO PARTITION BY range (date_trunc( event_day,'day')) (\n"
-                + "\n"
+                + "    PARTITION p20230808000000 VALUES [('2023-08-08'), ('2023-08-09')),\n"
+                + "    PARTITION manual_partition VALUES [('2023-08-09'), ('2023-08-10')),\n"
+                + "    PARTITION p20230810 VALUES [('2023-08-11'), ('2023-08-12')),\n"
+                + "    PARTITION overlapping VALUES [('2023-08-12 12:00:00'), ('2023-08-13 12:00:00'))\n"
                 + ")\n"
                 + "DISTRIBUTED BY HASH(event_day, site_id) BUCKETS 2\n"
                 + "PROPERTIES(\"replication_num\" = \"1\");");
@@ -626,8 +630,34 @@ public class FrontendServiceImplTest extends TestWithFeService {
         TCreatePartitionResult partition = impl.createPartition(request);
 
         Assertions.assertEquals(partition.getStatus().getStatusCode(), TStatusCode.OK);
-        Partition p20230807 = table.getPartition("p20230807000000");
+        Partition p20230807 = table.getPartition("p20230807");
         Assertions.assertNotNull(p20230807);
+        Assertions.assertEquals(p20230807.getId(), partition.getPartitions().get(0).getId());
+
+        int oldLimit = Config.max_auto_partition_num;
+        try {
+            Config.max_auto_partition_num = table.getPartitionNum();
+            TCreatePartitionResult legacyResult = impl.createPartition(
+                    createPartitionRequest(db, table, "2023-08-08 00:00:00", "2023-08-09 00:00:00"));
+            Assertions.assertEquals(TStatusCode.OK, legacyResult.getStatus().getStatusCode());
+            Assertions.assertEquals(Set.of(table.getPartition("p20230808000000").getId(),
+                            table.getPartition("manual_partition").getId()),
+                    legacyResult.getPartitions().stream().map(p -> p.getId()).collect(Collectors.toSet()));
+            Assertions.assertEquals(Config.max_auto_partition_num, table.getPartitionNum());
+        } finally {
+            Config.max_auto_partition_num = oldLimit;
+        }
+        Assertions.assertNull(table.getPartition("p20230808"));
+        Assertions.assertNull(table.getPartition("p20230809"));
+
+        TCreatePartitionResult nameConflict = impl.createPartition(
+                createPartitionRequest(db, table, "2023-08-10 00:00:00"));
+        Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, nameConflict.getStatus().getStatusCode());
+
+        TCreatePartitionResult overlap = impl.createPartition(
+                createPartitionRequest(db, table, "2023-08-12 00:00:00"));
+        Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, overlap.getStatus().getStatusCode());
+        Assertions.assertNull(table.getPartition("p20230812"));
     }
 
     @Test
@@ -760,7 +790,7 @@ public class FrontendServiceImplTest extends TestWithFeService {
         Assertions.assertEquals(1, result.getPartitionsSize());
         Assertions.assertEquals(table.getIndexNumber(), result.getPartitions().get(0).getIndexesSize());
 
-        Partition createdPartition = table.getPartition("p20230809000000");
+        Partition createdPartition = table.getPartition("p20230809");
         Assertions.assertNotNull(createdPartition);
         MaterializedIndex changelogIndex = createdPartition
                 .getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true).stream()
@@ -794,7 +824,7 @@ public class FrontendServiceImplTest extends TestWithFeService {
         Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
         OlapTable table = (OlapTable) db.getTableOrAnalysisException("partition_dropped_before_result_snapshot");
         OlapTable spyTable = Mockito.spy(table);
-        String partitionName = "p20230808000000";
+        String partitionName = "p20230808";
         AtomicBoolean hideResultPartition = new AtomicBoolean(true);
         Mockito.doAnswer(invocation -> {
             Partition partition = (Partition) invocation.callRealMethod();
