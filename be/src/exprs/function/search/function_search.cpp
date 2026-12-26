@@ -508,14 +508,13 @@ Status FunctionSearch::_evaluate_search_param(
     if (dsl_cache != nullptr || coalesce) {
         seg_prefix = extract_segment_prefix(iterators);
         dsl_sig = dsl_cache_signature(search_param, index_query_context.get());
-        // Two renames can bind x.s to a different parent UID in the same segment and
-        // slot. Key both the bitmap and single-flight by the resolved storage name
-        // (e.g. 2.x.s vs 3.x.s). An empty signature still disables sharing.
-        if (!dsl_sig.empty()) {
+        // A mixed SEARCH can reuse the same slots after either the VARIANT or
+        // a scalar column is renamed. Include every resolved storage name in
+        // both the bitmap and single-flight key. Keep scalar-only keys unchanged.
+        if (!dsl_sig.empty() && std::ranges::any_of(search_param.field_bindings, [](const auto& b) {
+                return b.__isset.is_variant_subcolumn && b.is_variant_subcolumn;
+            })) {
             for (const auto& binding : search_param.field_bindings) {
-                if (!binding.__isset.is_variant_subcolumn || !binding.is_variant_subcolumn) {
-                    continue;
-                }
                 // A missing leaf in a multi-field SEARCH has no storage name.
                 auto it = data_type_with_names.find(binding.field_name);
                 if (it == data_type_with_names.end()) {
