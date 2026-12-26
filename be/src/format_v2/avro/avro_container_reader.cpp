@@ -17,6 +17,8 @@
 
 #include "format_v2/avro/avro_container_reader.h"
 
+#include <bzlib.h>
+#include <lzma.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
@@ -257,64 +259,78 @@ void normalize_hive_logical_annotation(rapidjson::Value& schema) {
     }
 }
 
-void normalize_format_logical_types(rapidjson::Value& schema, bool iceberg_compatible,
-                                    bool hive_compatible) {
+void normalize_table_timestamp(rapidjson::Value& schema, SchemaInterpretation dialect) {
+    const auto annotation = schema.FindMember("logicalType");
+    if (annotation == schema.MemberEnd() || !annotation->value.IsString()) {
+        return;
+    }
+    auto& logical = annotation->value;
+    const std::string_view name(logical.GetString(), logical.GetStringLength());
+    if (dialect == SchemaInterpretation::ICEBERG) {
+        // Iceberg defaults a missing adjustment flag to civil time. Its Java reader also
+        // accepts string booleans and treats other values as false.
+        const auto adjusted = schema.FindMember("adjust-to-utc");
+        if (adjusted != schema.MemberEnd() &&
+            ((adjusted->value.IsBool() && adjusted->value.GetBool()) ||
+             (adjusted->value.IsString() &&
+              folded_name(std::string(adjusted->value.GetString(),
+                                      adjusted->value.GetStringLength())) == "true"))) {
+            return;
+        }
+    } else if (dialect != SchemaInterpretation::PAIMON) {
+        return;
+    }
+    // Paimon writes civil TIMESTAMP as timestamp-* and TIMESTAMP_LTZ as local-timestamp-*.
+    // Normalize before inferring the type so projection and decoding agree, even in maps.
+    if (name == "timestamp-millis") {
+        logical.SetString(rapidjson::StringRef("local-timestamp-millis"));
+    } else if (name == "timestamp-micros") {
+        logical.SetString(rapidjson::StringRef("local-timestamp-micros"));
+    } else if (dialect == SchemaInterpretation::ICEBERG && name == "timestamp-nanos") {
+        logical.SetString(rapidjson::StringRef("local-timestamp-nanos"));
+    } else if (dialect == SchemaInterpretation::PAIMON && name == "local-timestamp-millis") {
+        logical.SetString(rapidjson::StringRef("timestamp-millis"));
+    } else if (dialect == SchemaInterpretation::PAIMON && name == "local-timestamp-micros") {
+        logical.SetString(rapidjson::StringRef("timestamp-micros"));
+    }
+}
+
+void normalize_format_logical_types(rapidjson::Value& schema, SchemaInterpretation dialect) {
     // Visit schema positions only: a union/field/item/value may define a timestamp, whereas
     // defaults and custom metadata objects are not schemas and must retain their own contents.
     if (schema.IsArray()) {
         for (auto& branch : schema.GetArray()) {
-            normalize_format_logical_types(branch, iceberg_compatible, hive_compatible);
+            normalize_format_logical_types(branch, dialect);
         }
         return;
     }
     if (!schema.IsObject()) {
         return;
     }
-    if (hive_compatible) {
+    if (dialect == SchemaInterpretation::HIVE) {
         normalize_hive_logical_annotation(schema);
     }
-    const auto map_annotation = schema.FindMember("logicalType");
+    const auto annotation = schema.FindMember("logicalType");
     // The SDK registry is process-wide. A plain Avro ARRAY<int> annotated with Iceberg's map
     // extension must remain ARRAY even after another reader has registered that extension.
-    if (!iceberg_compatible && map_annotation != schema.MemberEnd() &&
-        map_annotation->value.IsString() &&
-        std::string_view(map_annotation->value.GetString(),
-                         map_annotation->value.GetStringLength()) == "map") {
-        schema.RemoveMember(map_annotation);
+    if (dialect != SchemaInterpretation::ICEBERG && dialect != SchemaInterpretation::PAIMON &&
+        annotation != schema.MemberEnd() && annotation->value.IsString() &&
+        std::string_view(annotation->value.GetString(), annotation->value.GetStringLength()) ==
+                "map") {
+        schema.RemoveMember(annotation);
     }
     auto type = schema.FindMember("type");
     if (type == schema.MemberEnd()) {
         return;
     }
     if (!type->value.IsString()) {
-        normalize_format_logical_types(type->value, iceberg_compatible, hive_compatible);
+        normalize_format_logical_types(type->value, dialect);
         return;
     }
     const std::string_view physical_type(type->value.GetString(), type->value.GetStringLength());
-    if (iceberg_compatible && physical_type == "long") {
-        const auto adjusted = schema.FindMember("adjust-to-utc");
-        auto logical = schema.FindMember("logicalType");
-        // Iceberg defaults a missing property to civil time. Its Java reader also accepts
-        // string booleans and treats other values as false; losing this before Avro compilation
-        // would turn epoch 0 into 08:00 in a +08 session and reject civil nanoseconds.
-        const bool is_instant =
-                adjusted != schema.MemberEnd() &&
-                ((adjusted->value.IsBool() && adjusted->value.GetBool()) ||
-                 (adjusted->value.IsString() &&
-                  folded_name(std::string(adjusted->value.GetString(),
-                                          adjusted->value.GetStringLength())) == "true"));
-        if (!is_instant && logical != schema.MemberEnd() && logical->value.IsString()) {
-            const std::string_view name(logical->value.GetString(),
-                                        logical->value.GetStringLength());
-            if (name == "timestamp-millis") {
-                logical->value.SetString(rapidjson::StringRef("local-timestamp-millis"));
-            } else if (name == "timestamp-micros") {
-                logical->value.SetString(rapidjson::StringRef("local-timestamp-micros"));
-            } else if (name == "timestamp-nanos") {
-                logical->value.SetString(rapidjson::StringRef("local-timestamp-nanos"));
-            }
-        }
-    } else if ((physical_type == "record" || physical_type == "error")) {
+    if (physical_type == "long") {
+        normalize_table_timestamp(schema, dialect);
+    } else if (physical_type == "record" || physical_type == "error") {
         const auto fields = schema.FindMember("fields");
         if (fields != schema.MemberEnd() && fields->value.IsArray()) {
             for (auto& field : fields->value.GetArray()) {
@@ -322,8 +338,7 @@ void normalize_format_logical_types(rapidjson::Value& schema, bool iceberg_compa
                 if (field.IsObject()) {
                     auto field_type = field.FindMember("type");
                     if (field_type != field.MemberEnd()) {
-                        normalize_format_logical_types(field_type->value, iceberg_compatible,
-                                                       hive_compatible);
+                        normalize_format_logical_types(field_type->value, dialect);
                     }
                 }
             }
@@ -331,17 +346,16 @@ void normalize_format_logical_types(rapidjson::Value& schema, bool iceberg_compa
     } else if (physical_type == "array" || physical_type == "map") {
         const auto child = schema.FindMember(physical_type == "array" ? "items" : "values");
         if (child != schema.MemberEnd()) {
-            normalize_format_logical_types(child->value, iceberg_compatible, hive_compatible);
+            normalize_format_logical_types(child->value, dialect);
         }
     }
 }
 
 ::avro::ValidSchema compile_physical_schema(
-        const std::string& json, bool hive_validation = false, bool iceberg_compatible = false,
-        const std::unordered_set<std::string>* required_fields = nullptr,
-        bool hive_compatible = false) {
+        const std::string& json, SchemaInterpretation dialect, bool hive_validation = false,
+        const std::unordered_set<std::string>* required_fields = nullptr) {
     auto document = physical_schema_document(json, hive_validation, required_fields);
-    normalize_format_logical_types(document, iceberg_compatible, hive_compatible);
+    normalize_format_logical_types(document, dialect);
     rapidjson::StringBuffer output;
     rapidjson::Writer<rapidjson::StringBuffer> writer(output);
     require(document.Accept(writer), "Cannot serialize Avro physical schema");
@@ -615,7 +629,7 @@ struct AvroContainerReader::Impl {
     Reserve reserve;
     Checkpoint checkpoint;
     Workspace workspace;
-    bool hive_compatible = false;
+    SchemaInterpretation dialect;
     RuntimeProfile::Counter* decompress_time = nullptr;
     ::avro::ValidSchema schema;
     ::avro::ValidSchema projected_schema;
@@ -675,12 +689,12 @@ struct AvroContainerReader::Impl {
 
     Impl(io::FileReaderSPtr input, std::shared_ptr<io::IOContext> context, Reserve allocation,
          Checkpoint reset, Workspace codec_workspace, RuntimeProfile* profile,
-         bool iceberg_compatible, bool hive_semantics)
+         SchemaInterpretation mode)
             : file(std::move(input), std::move(context)),
               reserve(std::move(allocation)),
               checkpoint(std::move(reset)),
               workspace(std::move(codec_workspace)),
-              hive_compatible(hive_semantics) {
+              dialect(mode) {
         if (profile != nullptr) {
             decompress_time = ADD_CHILD_TIMER_WITH_LEVEL(profile, "AvroDecompressTime",
                                                          "AvroDecodeAndMaterializeTime", 1);
@@ -725,8 +739,7 @@ struct AvroContainerReader::Impl {
         // Cover the preprocessing DOM/output and compiler graph before allocating any of them.
         growth(0, found->second.size(), 32);
         schema_charge = found->second.size() * 32;
-        schema = compile_physical_schema(found->second, false, iceberg_compatible, nullptr,
-                                         hive_compatible);
+        schema = compile_physical_schema(found->second, dialect);
     }
 
     void growth(size_t capacity, size_t count, size_t item_size = 1) const {
@@ -905,6 +918,68 @@ struct AvroContainerReader::Impl {
         }
     }
 
+    void decompress_bzip2() {
+        // BZip2's largest block uses 900000 four-byte entries plus decoder state.
+        auto workspace_lease = workspace(4 * 1024 * 1024);
+        bz_stream stream {};
+        require(BZ2_bzDecompressInit(&stream, 0, 0) == BZ_OK,
+                "Cannot initialize Avro BZip2 decoder");
+        std::unique_ptr<bz_stream, decltype(&BZ2_bzDecompressEnd)> cleanup(&stream,
+                                                                           &BZ2_bzDecompressEnd);
+        std::array<uint8_t, 64 * 1024> chunk;
+        size_t offset = 0;
+        while (true) {
+            if (stream.avail_in == 0 && offset < compressed.size()) {
+                const auto length = std::min<size_t>(std::numeric_limits<unsigned>::max(),
+                                                     compressed.size() - offset);
+                stream.next_in = reinterpret_cast<char*>(compressed.data() + offset);
+                stream.avail_in = static_cast<unsigned>(length);
+                offset += length;
+            }
+            stream.next_out = reinterpret_cast<char*>(chunk.data());
+            stream.avail_out = chunk.size();
+            const auto before = stream.avail_in;
+            const int result = BZ2_bzDecompress(&stream);
+            require(result == BZ_OK || result == BZ_STREAM_END, "Invalid Avro BZip2 block");
+            const auto produced = chunk.size() - stream.avail_out;
+            append(chunk.data(), produced);
+            if (result == BZ_STREAM_END) {
+                require(stream.avail_in == 0 && offset == compressed.size(),
+                        "Trailing Avro BZip2 data");
+                return;
+            }
+            require(before != stream.avail_in || produced != 0, "Truncated Avro BZip2 block");
+        }
+    }
+
+    bool decompress_xz(size_t limit) {
+        auto lease = workspace(limit);
+        lzma_stream stream = LZMA_STREAM_INIT;
+        require(lzma_stream_decoder(&stream, limit, 0) == LZMA_OK,
+                "Cannot initialize Avro XZ decoder");
+        std::unique_ptr<lzma_stream, decltype(&lzma_end)> cleanup(&stream, &lzma_end);
+        stream.next_in = compressed.data();
+        stream.avail_in = compressed.size();
+        std::array<uint8_t, 64 * 1024> chunk;
+        while (true) {
+            stream.next_out = chunk.data();
+            stream.avail_out = chunk.size();
+            const auto before = stream.avail_in;
+            const auto result = lzma_code(&stream, LZMA_FINISH);
+            if (result == LZMA_MEMLIMIT_ERROR) {
+                return false;
+            }
+            const auto produced = chunk.size() - stream.avail_out;
+            append(chunk.data(), produced);
+            if (result == LZMA_STREAM_END) {
+                require(stream.avail_in == 0, "Trailing Avro XZ data");
+                return true;
+            }
+            require(result == LZMA_OK && (before != stream.avail_in || produced != 0),
+                    "Invalid or truncated Avro XZ block");
+        }
+    }
+
     void decompress_deflate() {
         if (compressed.empty()) {
             // Avro C++ omits the deflate frame for zero-byte records, even with a positive count.
@@ -956,6 +1031,15 @@ struct AvroContainerReader::Impl {
             decompress_snappy();
         } else if (codec == "zstandard") {
             decompress_zstandard();
+        } else if (codec == "bzip2") {
+            decompress_bzip2();
+        } else if (codec == "xz") {
+            // liblzma 5.0.4 cannot resume a decoder after MEMLIMIT_ERROR. Retry once from
+            // the start for presets above 6, bounded by preset 9's 64 MiB dictionary plus state.
+            if (!decompress_xz(9 * 1024 * 1024)) {
+                uncompressed.clear();
+                require(decompress_xz(65 * 1024 * 1024), "Avro XZ dictionary is too large");
+            }
         } else if (codec == "deflate") {
             decompress_deflate();
         } else {
@@ -1221,11 +1305,10 @@ struct AvroContainerReader::Impl {
 AvroContainerReader::AvroContainerReader(io::FileReaderSPtr file,
                                          std::shared_ptr<io::IOContext> context, Reserve reserve,
                                          Checkpoint checkpoint, Workspace workspace,
-                                         RuntimeProfile* profile, bool iceberg_compatible,
-                                         bool hive_compatible)
+                                         RuntimeProfile* profile, SchemaInterpretation dialect)
         : _impl(std::make_unique<Impl>(std::move(file), std::move(context), std::move(reserve),
                                        std::move(checkpoint), std::move(workspace), profile,
-                                       iceberg_compatible, hive_compatible)) {}
+                                       dialect)) {}
 AvroContainerReader::~AvroContainerReader() = default;
 
 const ::avro::ValidSchema& AvroContainerReader::dataSchema() const {
@@ -1240,9 +1323,8 @@ void AvroContainerReader::validate_read_schema(const std::string& json,
     // Hold admission through compilation AND comparison, including temporary field-name indexes.
     auto workspace =
             _impl->workspace((json.size() + projected_schema.size()) * 32 + _impl->schema_charge);
-    const auto projected =
-            compile_physical_schema(projected_schema.empty() ? json : projected_schema, true, false,
-                                    nullptr, _impl->hive_compatible);
+    const auto projected = compile_physical_schema(
+            projected_schema.empty() ? json : projected_schema, _impl->dialect, true);
     require(projected.root()->type() == ::avro::AVRO_RECORD,
             "Hive Avro projection must be a record");
     std::unordered_set<std::string> required_fields;
@@ -1254,9 +1336,9 @@ void AvroContainerReader::validate_read_schema(const std::string& json,
     // Coercion belongs to the effective reader. Writer-only CHAR annotations do not truncate
     // an HMS STRING ("abcd" remains "abcd"); physical/logical compatibility is checked below.
     const auto reader_schema =
-            projected_schema.empty() ? projected
-                                     : compile_physical_schema(json, true, false, &required_fields,
-                                                               _impl->hive_compatible);
+            projected_schema.empty()
+                    ? projected
+                    : compile_physical_schema(json, _impl->dialect, true, &required_fields);
     // An implicit Hive foo has a NULL default when the writer only has Foo. Folding this
     // boundary would bind the writer value before the normalized slot mapper can see it.
     validate_schema_pair(_impl->schema.root(), reader_schema.root(), 0, false, false);

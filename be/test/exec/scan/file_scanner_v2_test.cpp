@@ -54,6 +54,7 @@
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
@@ -414,6 +415,8 @@ protected:
         bool erase_direct_mapping = false;
         std::string json_parser {};
         bool fe_null_defaults = false;
+        bool nested_variant_type = false;
+        bool nested_array_cast = false;
         bool parser_fallback = false;
         bool try_cast = false;
         bool outer_cast = false;
@@ -471,6 +474,17 @@ protected:
             fallback.__set_nodes({node});
             params.default_value_of_src_slot.emplace(0, std::move(fallback));
         }
+        // The same physical boolean feeds a direct parser and a parser below VARIANT_TYPE.
+        if (options.nested_variant_type) {
+            auto& direct = params.expr_of_dest_slot.at(2);
+            direct.nodes[0] = load_conversion_node(destination_types[0], "parse_to_variant");
+            auto& nested = params.expr_of_dest_slot.at(3);
+            nested = direct;
+            auto outer = load_conversion_node(destination_types[1], "variant_type");
+            outer.fn.__set_arg_types({destination_types[0]->to_thrift()});
+            nested.nodes.insert(nested.nodes.begin(), outer);
+            params.dest_sid_to_src_sid_without_trans.clear();
+        }
         if (options.parser_fallback) {
             auto& expression = params.expr_of_dest_slot.at(2);
             expression.nodes[0].__set_num_children(2);
@@ -504,6 +518,19 @@ protected:
             node.__set_node_type(TExprNodeType::TRY_CAST_EXPR);
             node.__set_is_cast_nullable(true);
             node.__set_opcode(TExprOpcode::TRY_CAST);
+        }
+        if (options.nested_array_cast) {
+            auto& expression = params.expr_of_dest_slot.at(2);
+            auto pop = load_conversion_node(destination_types[0], "array_popback");
+            pop.fn.__set_arg_types({destination_types[0]->to_thrift()});
+            expression.nodes.insert(expression.nodes.begin(), pop);
+            auto filter = expression;
+            auto present =
+                    load_conversion_node(std::make_shared<DataTypeUInt8>(), "is_not_null_pred");
+            present.__set_is_nullable(false);
+            present.fn.__set_arg_types({destination_types[0]->to_thrift()});
+            filter.nodes.insert(filter.nodes.begin(), present);
+            params.__set_pre_filter_exprs_list({filter});
         }
         if (options.outer_cast) {
             auto& expression = params.expr_of_dest_slot.at(2);
@@ -563,6 +590,50 @@ protected:
             RETURN_IF_ERROR(scanner._table_reader->get_block(second_output, &eof));
         }
         return Status::OK();
+    }
+
+    void check_widened_record(const std::string& path, bool widen_to_double, bool added) {
+        DataTypes types {make_nullable(std::make_shared<DataTypeString>()),
+                         widen_to_double ? make_nullable(std::make_shared<DataTypeFloat64>())
+                                         : make_nullable(std::make_shared<DataTypeInt64>())};
+        Strings names {"blob", "n"};
+        if (added) {
+            types.push_back(make_nullable(std::make_shared<DataTypeString>()));
+            names.emplace_back("added");
+        }
+        const auto type = make_nullable(std::make_shared<DataTypeStruct>(types, names));
+        Block output;
+        const auto status = read_load_file(path, type, false, &output, true);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        ASSERT_FALSE(output.get_by_position(0).column->is_null_at(0));
+        const auto fields = (*output.get_by_position(0).column)[0].get<TYPE_STRUCT>();
+        ASSERT_EQ(fields.size(), names.size());
+        EXPECT_EQ(fields[0].get<TYPE_STRING>(), std::string("\xab\0", 2));
+        if (widen_to_double) {
+            EXPECT_EQ(fields[1].get<TYPE_DOUBLE>(), std::numeric_limits<int32_t>::max());
+        } else {
+            EXPECT_EQ(fields[1].get<TYPE_BIGINT>(), std::numeric_limits<int32_t>::max());
+        }
+        if (added) {
+            EXPECT_TRUE(fields[2].is_null());
+        }
+    }
+
+    static void check_cast_array(const Block& output, size_t i, const std::string& expected_bytes) {
+        const auto& column = output.get_by_position(i).column;
+        ASSERT_FALSE(column->is_null_at(0));
+        const auto elements = (*column)[0].get<TYPE_ARRAY>();
+        ASSERT_EQ(elements.size(), i == 0 ? 1 : 2);
+        for (const auto& element : elements) {
+            const auto& fields = element.get<TYPE_STRUCT>();
+            EXPECT_EQ(fields[1].get<TYPE_STRING>(), expected_bytes);
+            if (i == 0) {
+                EXPECT_EQ(fields[0].get<TYPE_DECIMAL64>(), Decimal64(42));
+            } else {
+                EXPECT_EQ(fields[0].get<TYPE_STRING>(), "42");
+            }
+        }
     }
 
     void check_try_cast_binary_view(const std::string& path, const DataTypePtr& type, bool strict,
@@ -1329,17 +1400,193 @@ TEST_F(AvroLoadSourceTest, SafeWideningOfASiblingRetainsNestedBinaryBytes) {
         writer.write(datum);
         writer.close();
     }
-    const auto type = make_nullable(std::make_shared<DataTypeStruct>(
-            DataTypes {make_nullable(std::make_shared<DataTypeString>()),
-                       make_nullable(std::make_shared<DataTypeInt64>())},
-            Strings {"blob", "n"}));
+    for (bool widen_to_double : {false, true}) {
+        for (bool added : {false, true}) {
+            SCOPED_TRACE(widen_to_double);
+            SCOPED_TRACE(added);
+            ASSERT_NO_FATAL_FAILURE(check_widened_record(path, widen_to_double, added));
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, TextCastPreservesNestedBytesWithoutChangingRawAlias) {
+    const auto path = (temp.path() / "complex_cast.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"array","items":{"type":"record","name":"p","fields":[
+        {"name":"blob","type":"bytes"},{"name":"n","type":"int"}]}}},
+        {"name":"payload","type":"string"}]})");
+    const std::vector<uint8_t> bytes {0xab, 0, 34, 39, 92, 44, 125};
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& array = datum.value<::avro::GenericRecord>()
+                              .fieldAt(0)
+                              .value<::avro::GenericArray>()
+                              .value();
+        ::avro::GenericDatum element(schema.root()->leafAt(0)->leafAt(0));
+        auto& record = element.value<::avro::GenericRecord>();
+        record.fieldAt(0).value<std::vector<uint8_t>>() = bytes;
+        record.fieldAt(1).value<int32_t>() = 42;
+        array.push_back(element);
+        array.push_back(element);
+        writer.write(datum);
+        writer.close();
+    }
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    const auto decimal = make_nullable(std::make_shared<DataTypeDecimal64>(10, 0));
+    const auto array_of = [&](const DataTypePtr& number) {
+        return make_nullable(
+                std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeStruct>(
+                        DataTypes {number, text}, Strings {"n", "blob"}))));
+    };
+    for (bool strict : {false, true}) {
+        Block output;
+        const auto status = read_load_destinations(path, {array_of(decimal), array_of(text), text},
+                                                   {.varbinary = true,
+                                                    .strict = strict,
+                                                    .raw_source_position = 2,
+                                                    .nested_array_cast = true,
+                                                    .try_cast = true},
+                                                   &output);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        const std::string expected_bytes(bytes.begin(), bytes.end());
+        for (size_t i = 0; i < 2; ++i) {
+            ASSERT_NO_FATAL_FAILURE(check_cast_array(output, i, expected_bytes));
+        }
+        EXPECT_NE(output.get_by_position(2).column->get_data_at(0).to_string().find(
+                          "0xAB0022275C2C7D"),
+                  std::string::npos);
+    }
+}
+
+TEST_F(AvroLoadSourceTest, ScalarDateAndNonFiniteValuesUseJsonSpelling) {
+    const auto path = (temp.path() / "scalars.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+        "fields":[{"name":"instant","type":{"type":"int","logicalType":"date"}},
+                  {"name":"payload","type":"double"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& record = datum.value<::avro::GenericRecord>();
+        record.fieldAt(0).value<int32_t>() = 0;
+        for (double d :
+             {1.5, std::numeric_limits<double>::quiet_NaN(),
+              std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}) {
+            record.fieldAt(1).value<double>() = d;
+            writer.write(datum);
+        }
+        writer.close();
+    }
+    const auto variant = make_nullable(std::make_shared<DataTypeVariant>());
+    for (const bool strict : {false, true}) {
+        SCOPED_TRACE(strict);
+        Block output;
+        const auto status = read_load_destinations(
+                path, {variant, variant}, {.strict = strict, .fe_null_defaults = true}, &output);
+        ASSERT_TRUE(status.ok()) << status;
+        const std::vector<std::string> expected {"1.5", "NaN", "Infinity", "-Infinity"};
+        ASSERT_EQ(output.rows(), expected.size());
+        for (size_t i = 0; i < output.rows(); ++i) {
+            SCOPED_TRACE(i);
+            const auto& day = output.get_by_position(0).column;
+            const auto& d = output.get_by_position(1).column;
+            ASSERT_FALSE(day->is_null_at(i));
+            ASSERT_FALSE(d->is_null_at(i));
+            EXPECT_EQ(variant->to_string(*day, i), "1970-01-01");
+            EXPECT_EQ(variant->to_string(*d, i), expected[i]);
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, NestedVariantParserRetainsBooleanType) {
+    const auto path = (temp.path() / "bool.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+        "fields":[{"name":"instant","type":"boolean"},{"name":"payload","type":"string"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& record = datum.value<::avro::GenericRecord>();
+        for (bool b : {true, false}) {
+            record.fieldAt(0).value<bool>() = b;
+            writer.write(datum);
+        }
+        writer.close();
+    }
+    const auto variant = make_nullable(std::make_shared<DataTypeVariant>());
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
     Block output;
-    const auto status = read_load_file(path, type, false, &output, true);
+    const auto status =
+            read_load_destinations(path, {variant, text}, {.nested_variant_type = true}, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 2);
+    for (size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(variant->to_string(*output.get_by_position(0).column, i),
+                  i == 0 ? "true" : "false");
+        EXPECT_EQ(text->to_string(*output.get_by_position(1).column, i), "bool");
+    }
+}
+
+TEST_F(AvroLoadSourceTest, ProlepticDatesMatchDorisCalendarBoundaries) {
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+        "fields":[{"name":"instant","type":{"type":"int","logicalType":"date"}},
+                  {"name":"payload","type":"string"}]})");
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    for (auto [day, expected] :
+         std::vector<std::pair<int32_t, std::string>> {{-719528, "0000-01-01"},
+                                                       {-719527, "0000-01-02"},
+                                                       {-719470, "0000-02-28"},
+                                                       {-719469, ""},
+                                                       {-719468, "0000-03-01"},
+                                                       {0, "1970-01-01"},
+                                                       {2932896, "9999-12-31"}}) {
+        SCOPED_TRACE(day);
+        const auto path = (temp.path() / (std::to_string(day) + ".avro")).string();
+        {
+            ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+            ::avro::GenericDatum datum(schema);
+            auto& record = datum.value<::avro::GenericRecord>();
+            record.fieldAt(0).value<int32_t>() = day;
+            writer.write(datum);
+            writer.close();
+        }
+        Block output;
+        const auto status = read_load_file(path, text, false, &output);
+        if (expected.empty()) {
+            EXPECT_FALSE(status.ok());
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(output.rows(), 1);
+            EXPECT_EQ(text->to_string(*output.get_by_position(0).column, 0), expected);
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, TimestampAndUuidAreVariantStrings) {
+    state.set_timezone("UTC");
+    const auto path = (temp.path() / "uuid.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+        "fields":[{"name":"instant","type":{"type":"long","logicalType":"timestamp-micros"}},
+                  {"name":"payload","type":{"type":"string","logicalType":"uuid"}}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& record = datum.value<::avro::GenericRecord>();
+        record.fieldAt(0).value<int64_t>() = 0;
+        record.fieldAt(1).value<std::string>() = "00112233-4455-4677-8899-aabbccddeeff";
+        writer.write(datum);
+        writer.close();
+    }
+    const auto variant = make_nullable(std::make_shared<DataTypeVariant>());
+    Block output;
+    const auto status = read_load_destinations(
+            path, {variant, variant}, {.strict = false, .fe_null_defaults = true}, &output);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_EQ(output.rows(), 1);
-    const auto fields = (*output.get_by_position(0).column)[0].get<TYPE_STRUCT>();
-    EXPECT_EQ(fields[0].get<TYPE_STRING>(), std::string("\xab\0", 2));
-    EXPECT_EQ(fields[1].get<TYPE_BIGINT>(), std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(variant->to_string(*output.get_by_position(0).column, 0),
+              "1970-01-01 00:00:00.000000+00:00");
+    EXPECT_EQ(variant->to_string(*output.get_by_position(1).column, 0),
+              "00112233-4455-4677-8899-aabbccddeeff");
 }
 
 TEST_F(AvroLoadSourceTest, LosslessAvroNumericWideningsPreserveSiblingBytes) {

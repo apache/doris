@@ -333,6 +333,18 @@ public class AppendEvolutionEqualityDelete {
                     .replace("for version as of", "version as of"))
         }
         check_sqls_result_equal "select rid from identity_only order by rid", "select 3 union all select 4 order by 1"
+        spark_iceberg "refresh table demo.${dbName}.identity_binary"
+        def binarySnapshot = spark_iceberg("""select snapshot_id from demo.${dbName}.identity_binary.snapshots
+                where operation = 'append'""")[0][0]
+        check_sqls_result_equal "select rid from identity_binary order by rid", "select 2"
+        check_sqls_result_equal "select rid from identity_binary for version as of ${binarySnapshot} order by rid",
+                "select 1 union all select 2 order by 1"
+        ["select rid from identity_binary order by rid",
+         "select rid, part_key is not null from identity_binary order by rid",
+         "select count(*), count(part_key), sum(rid) from identity_binary"].each { query ->
+            assertSparkDorisResultEquals(spark_iceberg(query.replace("from identity_binary",
+                    "from demo.${dbName}.identity_binary")), sql(query))
+        }
         def compareKeys = {
             identityQueries.eachWithIndex { statement, index ->
                 assertSparkDorisResultEquals(expected[index], sql(statement))

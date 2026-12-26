@@ -4255,25 +4255,27 @@ public class PaimonScanPlanProviderTest {
                     .column("pt", DataTypes.INT())
                     .partitionKeys("pt")
                     .option("bucket", "-1")
-                    .option("file.format", "parquet")
+                    .option("file.format", "avro")
                     .build(), false);
-            Table parquetTable = catalog.getTable(id);
-            BatchWriteBuilder parquetWriteBuilder = parquetTable.newBatchWriteBuilder();
-            try (BatchTableWrite write = parquetWriteBuilder.newWrite()) {
+            Table avroTable = catalog.getTable(id);
+            BatchWriteBuilder avroWriteBuilder = avroTable.newBatchWriteBuilder();
+            try (BatchTableWrite write = avroWriteBuilder.newWrite()) {
                 write.write(GenericRow.of(1, 1));
                 List<CommitMessage> messages = write.prepareCommit();
-                try (BatchTableCommit commit = parquetWriteBuilder.newCommit()) {
+                try (BatchTableCommit commit = avroWriteBuilder.newCommit()) {
                     commit.commit(messages);
                 }
             }
 
-            catalog.alterTable(id, SchemaChange.setOption("file.format", "avro"), false);
+            catalog.alterTable(id, SchemaChange.setOption("file.format", "csv"), false);
+            // CSV must stay on JNI without depending on native Hadoop compression libraries.
+            catalog.alterTable(id, SchemaChange.setOption("file.compression", "none"), false);
             Table mixedTable = catalog.getTable(id);
-            BatchWriteBuilder avroWriteBuilder = mixedTable.newBatchWriteBuilder();
-            try (BatchTableWrite write = avroWriteBuilder.newWrite()) {
+            BatchWriteBuilder csvWriteBuilder = mixedTable.newBatchWriteBuilder();
+            try (BatchTableWrite write = csvWriteBuilder.newWrite()) {
                 write.write(GenericRow.of(2, 2));
                 List<CommitMessage> messages = write.prepareCommit();
-                try (BatchTableCommit commit = avroWriteBuilder.newCommit()) {
+                try (BatchTableCommit commit = csvWriteBuilder.newCommit()) {
                     commit.commit(messages);
                 }
             }
@@ -4281,9 +4283,9 @@ public class PaimonScanPlanProviderTest {
             List<Split> plannedSplits = mixedTable.newReadBuilder().newScan().plan().splits();
             Assertions.assertEquals(2, plannedSplits.size(),
                     "fixture must plan one split for each file format");
-            Assertions.assertEquals("parquet", firstRawFileFormat(plannedSplits.get(0)),
+            Assertions.assertEquals("avro", firstRawFileFormat(plannedSplits.get(0)),
                     "the native split must be first so an unsafe LIMIT 1 would retain only it");
-            Assertions.assertEquals("avro", firstRawFileFormat(plannedSplits.get(1)),
+            Assertions.assertEquals("csv", firstRawFileFormat(plannedSplits.get(1)),
                     "the later split must require the JNI reader");
 
             RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
@@ -4301,13 +4303,28 @@ public class PaimonScanPlanProviderTest {
 
             Assertions.assertEquals(1, ranges.size(),
                     "ignoring native splits must retain the later JNI split despite LIMIT 1");
-            RecordReader<InternalRow> reader = mixedTable.newReadBuilder()
-                    .newRead()
-                    .createReader(deserializeJniSplits(ranges));
             List<Integer> ids = new ArrayList<>();
-            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+            try (RecordReader<InternalRow> reader = mixedTable.newReadBuilder().newRead()
+                    .createReader(deserializeJniSplits(ranges))) {
+                reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+            }
             Assertions.assertEquals(Collections.singletonList(2), ids,
                     "routing after split planning must not turn a non-empty scan into zero rows");
+
+            ConnectorSession session = sessionWithProps(
+                    Collections.singletonMap("enable_external_scan_task_reuse", "true"),
+                    new TestStatementScope());
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList()).build();
+            List<ConnectorScanRange> mixedRanges = provider.planScan(session, request);
+            Assertions.assertSame(mixedRanges, provider.planScan(session, request));
+            Assertions.assertEquals(2, mixedRanges.size());
+            Assertions.assertTrue(mixedRanges.get(0).isNativeReadRange());
+            Assertions.assertEquals("avro", ((PaimonScanRange) mixedRanges.get(0)).getFileFormat());
+            Assertions.assertFalse(mixedRanges.get(1).isNativeReadRange());
+            List<ConnectorScanRange> forced = provider.planScan(
+                    sessionWithProps(Collections.singletonMap("force_jni_scanner", "true")), request);
+            Assertions.assertEquals(2, forced.size());
+            Assertions.assertTrue(forced.stream().noneMatch(ConnectorScanRange::isNativeReadRange));
         }
     }
 
@@ -4663,6 +4680,50 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void fallbackAvroReadsUseTheWritingBranchHistory(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier main = Identifier.create("db", "main");
+            Identifier other = Identifier.create("db", "other");
+            for (Identifier id : Arrays.asList(main, other)) {
+                catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT()).partitionKeys("id").option("file.format", "avro")
+                        .build(), false);
+            }
+            // Schema 1 names the same field differently in the two histories.
+            catalog.alterTable(main, SchemaChange.setOption("test.option", "1"), false);
+            catalog.alterTable(other, SchemaChange.renameColumn("v", "old_v"), false);
+            BatchWriteBuilder writer = catalog.getTable(other).newBatchWriteBuilder();
+            try (BatchTableWrite write = writer.newWrite()) {
+                write.write(GenericRow.of(1, 7));
+                try (BatchTableCommit commit = writer.newCommit()) {
+                    commit.commit(write.prepareCommit());
+                }
+            }
+            catalog.alterTable(other, SchemaChange.renameColumn("old_v", "v"), false);
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = new FallbackReadFileStoreTable((FileStoreTable) catalog.getTable(main),
+                    (FileStoreTable) catalog.getTable(other), true);
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle(
+                    "db", "main", Collections.singletonList("id"), Collections.emptyList());
+            List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Collections.emptyMap()),
+                    ConnectorScanRequest.builder(handle, Collections.singletonList(new PaimonColumnHandle("v", 1)))
+                            .build());
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertFalse(ranges.get(0).isNativeReadRange());
+            List<Integer> values = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = ops.table.newReadBuilder().newRead()
+                    .createReader(deserializeJniSplits(ranges))) {
+                reader.forEachRemaining(row -> values.add(row.getInt(1)));
+            }
+            Assertions.assertEquals(Collections.singletonList(7), values);
+        }
+    }
+
+    @Test
     public void fallbackTimestampRoutingTranslatesIndependentFieldIds(@TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
@@ -4964,6 +5025,31 @@ public class PaimonScanPlanProviderTest {
             long wholeNative = whole.stream().filter(r -> r.getPath().isPresent()).count();
             Assertions.assertEquals(1, wholeNative,
                     "with the default 32MB+ split size the small fixture file stays one native range");
+        }
+    }
+
+    @Test
+    public void avroRangesPreserveDeletionVectorAndBoundPrefixScans() {
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                PaimonCatalogProperties.of(new HashMap<>()), new RecordingPaimonCatalogOps(),
+                new RecordingConnectorContext());
+        RawFile file = new RawFile("oss://bkt/a/part.AVRO", 0L, 101L, 101L, "avro", 0L, 0L);
+        DeletionFile dv = new DeletionFile("oss://bkt/a/index/dv.index", 8L, 16L, 4L);
+        for (long target : new long[] {0, 1, 1024}) {
+            List<PaimonScanRange> ranges = provider.buildNativeRanges(file, dv, "parquet",
+                    Collections.emptyMap(), Collections.emptyMap(), target, 1024, 0);
+            Assertions.assertEquals(target == 1 ? 2 : 1, ranges.size());
+            long offset = 0;
+            for (PaimonScanRange range : ranges) {
+                Assertions.assertEquals(offset, range.getStart());
+                Assertions.assertEquals("avro", range.getFileFormat());
+                Assertions.assertFalse(range.supportsBeSplitRefinement());
+                Assertions.assertNotNull(range.getProperties().get("paimon.deletion_file.path"));
+                Assertions.assertEquals("8", range.getProperties().get("paimon.deletion_file.offset"));
+                Assertions.assertEquals("16", range.getProperties().get("paimon.deletion_file.length"));
+                offset += range.getLength();
+            }
+            Assertions.assertEquals(file.length(), offset);
         }
     }
 

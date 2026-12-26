@@ -193,7 +193,9 @@ Status annotate_paimon_variants(const std::vector<ColumnDefinition>& table_schem
 
 } // namespace
 
-PaimonReader::PaimonReader() : _blob_scan(std::make_unique<PaimonBlobScan>()) {}
+PaimonReader::PaimonReader()
+        : NativeTableReader(FileReadSemantics {.schema = SchemaInterpretation::PAIMON}),
+          _blob_scan(std::make_unique<PaimonBlobScan>()) {}
 
 PaimonReader::~PaimonReader() = default;
 
@@ -283,7 +285,8 @@ Status PaimonReader::customize_file_scan_request(format::FileScanRequest* file_r
     if (_need_metadata_columns()) {
         if (_original_file_path.empty()) {
             return Status::InvalidArgument(
-                    "Paimon metadata columns require a FileScannerV2 native Parquet/ORC split with "
+                    "Paimon metadata columns require a FileScannerV2 native Parquet/ORC/Avro split "
+                    "with "
                     "the original RawFile path");
         }
         RETURN_IF_ERROR(_append_row_position_output_column(file_request));
@@ -450,7 +453,7 @@ Status PaimonHybridReader::prepare_split(const format::SplitReadOptions& options
     }
     auto native_options = options;
     // Legacy FE plans wrap native files in FORMAT_JNI; normalize the child contract so the
-    // physical reader does not overwrite its recovered Parquet/ORC format with that wrapper.
+    // physical reader does not overwrite its recovered physical format with that wrapper.
     RETURN_IF_ERROR(_to_file_format(options.current_range, &native_options.current_split_format));
     return _current_split_reader->prepare_split(native_options);
 }
@@ -575,7 +578,7 @@ Status PaimonHybridReader::_ensure_current_split_reader(const format::SplitReadO
         DCHECK(options.current_split_format == file_format ||
                options.current_split_format == format::FileFormat::JNI);
         DCHECK(file_format == format::FileFormat::PARQUET ||
-               file_format == format::FileFormat::ORC);
+               file_format == format::FileFormat::ORC || file_format == format::FileFormat::AVRO);
         if (_native_reader == nullptr) {
 #ifdef BE_TEST
             if (_test_native_reader_factory) {
@@ -665,11 +668,16 @@ Status PaimonHybridReader::_to_file_format(const TFileRangeDesc& range,
             format_type = TFileFormatType::FORMAT_ORC;
         } else if (params.__isset.file_format && params.file_format == "parquet") {
             format_type = TFileFormatType::FORMAT_PARQUET;
+        } else if (params.__isset.file_format && params.file_format == "avro") {
+            format_type = TFileFormatType::FORMAT_AVRO;
         }
     }
     switch (format_type) {
     case TFileFormatType::FORMAT_PARQUET:
         *file_format = format::FileFormat::PARQUET;
+        return Status::OK();
+    case TFileFormatType::FORMAT_AVRO:
+        *file_format = format::FileFormat::AVRO;
         return Status::OK();
     case TFileFormatType::FORMAT_ORC:
         *file_format = format::FileFormat::ORC;
