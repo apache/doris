@@ -129,6 +129,7 @@ import org.apache.doris.info.PartitionNamesInfo;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.trees.plans.commands.DropCatalogRecycleBinCommand.IdType;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.persist.AlterDatabasePropertyInfo;
@@ -485,6 +486,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
         }
+        String droppedDbName;
         try {
             if (!fullNameToDb.containsKey(dbName)) {
                 if (ifExists) {
@@ -497,6 +499,7 @@ public class InternalCatalog implements CatalogIf<Database> {
 
             // 2. drop tables in db
             Database db = this.fullNameToDb.get(dbName);
+            droppedDbName = db.getFullName();
             db.writeLock();
             long recycleTime = 0;
             try {
@@ -546,15 +549,22 @@ public class InternalCatalog implements CatalogIf<Database> {
 
             // 3. remove db from catalog
             idToDb.remove(db.getId());
-            fullNameToDb.remove(db.getFullName());
-            Env.getCurrentEnv().getFunctionRegistry().dropUdfByDb(db.getFullName());
+            fullNameToDb.remove(droppedDbName);
+            Env.getCurrentEnv().getFunctionRegistry().dropUdfByDb(droppedDbName);
             DropDbInfo info = new DropDbInfo(dbName, force, recycleTime);
             Env.getCurrentEnv().getQueryStats().clear(Env.getCurrentEnv().getCurrentCatalog().getId(), db.getId());
             Env.getCurrentEnv().getDictionaryManager().dropDbDictionaries(dbName);
             Env.getCurrentEnv().getEditLog().logDropDb(info);
+            Env.getCurrentEnv().getSqlCacheManager()
+                    .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, droppedDbName);
+            Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutDatabase(INTERNAL_CATALOG_NAME, droppedDbName);
         } finally {
             unlock();
         }
+        // Every dropped table/view already invalidated dependent MTMV rewrite caches under lock in
+        // unprotectDropTable; only sweep obsolete SQL cache entries after unlock so a concurrent
+        // CREATE DATABASE with the same name cannot have its fresh MTMV plans wiped.
+        Env.getCurrentEnv().sweepSqlCacheAboutDatabase(INTERNAL_CATALOG_NAME, droppedDbName);
 
         LOG.info("finish drop database[{}], is force : {}", dbName, force);
     }
@@ -624,6 +634,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
         }
+        String recoveredDbName;
         db.writeLock();
         List<Table> tableList = db.getTablesOnIdOrder();
         MetaLockUtils.writeLockTables(tableList);
@@ -644,11 +655,21 @@ public class InternalCatalog implements CatalogIf<Database> {
             if (!Strings.isNullOrEmpty(newDbName)) {
                 db.setNameWithLock(newDbName);
             }
-            fullNameToDb.put(db.getFullName(), db);
+            recoveredDbName = db.getFullName();
+            // Advance the destination database revision before exposing the recovered DB so
+            // concurrent queries that resolve it while waiting for table locks observe the
+            // post-recovery revision.
+            Env.getCurrentEnv().getSqlCacheManager()
+                    .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, recoveredDbName);
+            fullNameToDb.put(recoveredDbName, db);
             idToDb.put(db.getId(), db);
             // log
             RecoverInfo recoverInfo = new RecoverInfo(db.getId(), -1L, -1L, newDbName, "", "", "", "");
             Env.getCurrentEnv().getEditLog().logRecoverDb(recoverInfo);
+            // Clear pre-recovery sorted-partition entries before unlocking so fresh ranges
+            // populated by queries after unlock are never discarded by deferred cleanup.
+            Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutDatabase(
+                    INTERNAL_CATALOG_NAME, recoveredDbName);
             db.unmarkDropped();
             registerDbFunctionsToNereids(db);
         } finally {
@@ -656,11 +677,15 @@ public class InternalCatalog implements CatalogIf<Database> {
             db.writeUnlock();
             unlock();
         }
+        Env.getCurrentEnv().sweepSqlCacheAboutDatabase(INTERNAL_CATALOG_NAME, recoveredDbName);
         LOG.info("recover database[{}]", db.getId());
     }
 
     public void recoverTable(String dbName, String tableName, String newTableName, long tableId) throws DdlException {
         Database db = getDbOrDdlException(dbName);
+        long recoveredTableId;
+        boolean shouldSweepSqlCache;
+        FullTableName recoveredFullName;
         db.writeLockOrDdlException();
         try {
             if (Strings.isNullOrEmpty(newTableName)) {
@@ -675,8 +700,18 @@ public class InternalCatalog implements CatalogIf<Database> {
             if (!Env.getCurrentRecycleBin().recoverTable(db, tableName, tableId, newTableName)) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_TABLE, tableName, dbName);
             }
+            String targetTableName = Strings.isNullOrEmpty(newTableName) ? tableName : newTableName;
+            Table recoveredTable = db.getTableNullable(targetTableName);
+            recoveredTableId = recoveredTable == null ? -1L : recoveredTable.getId();
+            shouldSweepSqlCache = recoveredTable == null
+                    || recoveredTable instanceof OlapTable || recoveredTable instanceof View;
+            String canonicalTableName = recoveredTable == null ? targetTableName : recoveredTable.getName();
+            recoveredFullName = new FullTableName(INTERNAL_CATALOG_NAME, db.getFullName(), canonicalTableName);
         } finally {
             db.writeUnlock();
+        }
+        if (shouldSweepSqlCache) {
+            Env.getCurrentEnv().sweepSqlCacheAboutTable(recoveredTableId, recoveredFullName);
         }
     }
 
@@ -819,6 +854,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
         }
+        boolean hadRelations = false;
         try {
             // check if db exists
             db = fullNameToDb.get(dbName);
@@ -832,15 +868,24 @@ public class InternalCatalog implements CatalogIf<Database> {
             // db lock
             db.writeLock();
             try {
+                hadRelations = !db.getTables().isEmpty();
                 // 1. rename db
                 db.setNameWithoutLock(newDbName);
 
-                // 2. add to meta. check again
+                // 2. fence both old and new names BEFORE exposing newDbName so concurrent queries
+                // resolving newDbName while journaling waits observe post-rename revisions.
                 fullNameToDb.remove(dbName);
+                Env.getCurrentEnv().getSqlCacheManager()
+                        .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, dbName);
+                Env.getCurrentEnv().getSqlCacheManager()
+                        .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, newDbName);
                 fullNameToDb.put(newDbName, db);
 
                 DatabaseInfo dbInfo = new DatabaseInfo(dbName, newDbName, -1L, QuotaType.NONE);
                 Env.getCurrentEnv().getEditLog().logDatabaseRename(dbInfo);
+                if (hadRelations) {
+                    Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutDatabase(INTERNAL_CATALOG_NAME, dbName);
+                }
             } finally {
                 // db lock
                 db.writeUnlock();
@@ -848,6 +893,12 @@ public class InternalCatalog implements CatalogIf<Database> {
         } finally {
             // catalog lock
             unlock();
+        }
+        if (hadRelations) {
+            // Rename does not transition dependent MTMVs to SCHEMA_CHANGE, so only sweep SQL
+            // cache here in a single pass across both names; skip full-cache walks for empty DBs.
+            Env.getCurrentEnv().sweepSqlCacheAboutDatabases(
+                    INTERNAL_CATALOG_NAME, Sets.newHashSet(dbName, newDbName));
         }
 
         LOG.info("rename database[{}] to [{}]", dbName, newDbName);
@@ -1731,6 +1782,7 @@ public class InternalCatalog implements CatalogIf<Database> {
 
             // check again
             olapTable = db.getOlapTableOrDdlException(tableName);
+            boolean formalPartitionAdded = false;
             olapTable.writeLockOrDdlException();
             try {
                 olapTable.checkNormalStateForAlter();
@@ -1834,8 +1886,16 @@ public class InternalCatalog implements CatalogIf<Database> {
                     editLogWritten = true;
                     if (isTempPartition) {
                         olapTable.addTempPartition(partition);
-                    } else {
+                    } else if (Config.isCloudMode()) {
+                        // Cloud partition commit retries can succeed without returning table_version, and a
+                        // BE-direct Stream Load can commit into the new partition before its async version
+                        // report reaches the leader. Bump sqlCacheTopologyVersion under the lock so concurrent
+                        // lookups fence immediately, then evict derived caches after releasing the write lock.
                         olapTable.addPartition(partition);
+                        formalPartitionAdded = true;
+                    } else {
+                        olapTable.addEmptyPartition(partition);
+                        formalPartitionAdded = true;
                     }
                     partitionPublished = true;
                     LOG.info("succeed in creating partition[{}], temp: {}", partitionId, isTempPartition);
@@ -1846,6 +1906,10 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
             } finally {
                 olapTable.writeUnlock();
+            }
+            if (formalPartitionAdded) {
+                Env.getCurrentEnv().onTableChanged(olapTable,
+                        Config.isCloudMode() ? Env.ALL_DERIVED_CACHES : Env.PARTITION_TOPOLOGY_CACHES);
             }
         } catch (DdlException e) {
             rollbackPartitionInfoOnCreatePartitionFailure(db, tableName, partitionId, partitionInfoUpdated,
@@ -1949,8 +2013,12 @@ public class InternalCatalog implements CatalogIf<Database> {
             PartitionInfo partitionInfo = olapTable.getPartitionInfo();
             if (info.isTempPartition()) {
                 olapTable.addTempPartition(partition);
-            } else {
+            } else if (Config.isCloudMode()) {
+                // Cloud version sync can install a newer table version before OP_ADD_PARTITION replays,
+                // so cloud replay must bump sqlCacheTopologyVersion to reject stale SQL cache entries.
                 olapTable.addPartition(partition);
+            } else {
+                olapTable.addEmptyPartition(partition);
             }
 
             PartitionItem partitionItem = null;
@@ -2047,8 +2115,9 @@ public class InternalCatalog implements CatalogIf<Database> {
                 olapTable.updateVisibleVersionAndTime(version, versionTime);
             }
         }
-        if (partition != null && !isTempPartition) {
-            Env.getCurrentEnv().onTableChanged(olapTable);
+        if (partition != null) {
+            Env.getCurrentEnv().onTableChanged(olapTable,
+                    isTempPartition ? Env.SQL_ONLY_CACHES : Env.ALL_DERIVED_CACHES);
         }
 
         // Here, we only wait for the EventProcessor to finish processing the event,
@@ -2083,15 +2152,16 @@ public class InternalCatalog implements CatalogIf<Database> {
         try {
             Partition partition = null;
             if (info.isTempPartition()) {
-                olapTable.dropTempPartition(info.getPartitionName(), true);
+                partition = olapTable.dropTempPartition(info.getPartitionName(), true);
             } else {
                 partition = olapTable.dropPartition(info.getDbId(), info.getPartitionName(), info.isForceDrop());
                 if (!info.isForceDrop() && partition != null && info.getRecycleTime() != 0) {
                     Env.getCurrentRecycleBin().setRecycleTimeByIdForReplay(partition.getId(), info.getRecycleTime());
                 }
             }
-            if (partition != null && !info.isTempPartition()) {
-                Env.getCurrentEnv().onTableChanged(olapTable);
+            if (partition != null) {
+                Env.getCurrentEnv().onTableChanged(olapTable,
+                        info.isTempPartition() ? Env.SQL_ONLY_CACHES : Env.ALL_DERIVED_CACHES);
             }
             olapTable.updateVisibleVersionAndTime(info.getVersion(), info.getVersionTime());
             // Replay set new partition loaded flag to true for auto analyze.
