@@ -78,32 +78,50 @@ suite("test_be_compaction_tasks", "p0") {
         assertTrue(backend_ip != null && backend_http_port != null,
                 "Backend address should exist for backend " + backend_id)
 
-        // Step 6: A new partition's visible version reaches BE asynchronously. Trigger tablet reports and
-        // retry only E-2000 until cumulative compaction has visible input rowsets.
+        // Step 6: A partition's visible version reaches the BE asynchronously.
+        def tabletStatus = {
+            def (code, out, err) = be_show_tablet_status(backend_ip, backend_http_port, tablet_id, 5, 2)
+            assertEquals(0, code, "Failed to read tablet ${tablet_id}: ${err}")
+            return parseJson(out.trim())
+        }
         long lastReportTime = 0
-        Awaitility.await().atMost(120, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until {
+        def reportTablet = {
+            long now = System.currentTimeMillis()
+            if (now - lastReportTime >= 5000) {
+                be_report_tablet(backend_ip, backend_http_port.toInteger())
+                lastReportTime = now
+                logger.info("Requested tablet report for ${tablet_id} on backend ${backend_id} at ${now}")
+            }
+        }
+        def beforeTrigger
+        def trigger = {
+            beforeTrigger = tabletStatus()
             def (code, out, err) = be_run_cumulative_compaction(backend_ip, backend_http_port, tablet_id)
             assertEquals(0, code, "Failed to trigger compaction: stdout=${out}, stderr=${err}")
             def triggerResult = parseJson(out.trim())
             String triggerStatus = triggerResult.status.toString()
+            logger.info("Compaction request tablet=${tablet_id} backend=${backend_id} status=${triggerStatus}")
             if (triggerStatus.equalsIgnoreCase("success")) {
                 return true
             }
             assertEquals("E-2000", triggerStatus,
                     "Unexpected compaction response: stdout=${out}, stderr=${err}")
 
-            long now = System.currentTimeMillis()
-            if (now - lastReportTime >= 5000) {
-                be_report_tablet(backend_ip, backend_http_port.toInteger())
-                lastReportTime = now
-            }
+            reportTablet()
             return false
         }
+        Awaitility.await().atMost(120, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until { trigger() }
 
-        // Step 7: Wait for the tracker record itself to reach a terminal state. The HTTP endpoint can return
-        // success after two seconds while compaction is still running.
+        // Step 7: The HTTP handler returns success after two seconds even if preparation
+        // has not finished. A later E-2000 leaves no task in the tracker.
         def fieldResult = []
+        def taskId = null
+        boolean accepted = true
         Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until {
+            if (!accepted) {
+                accepted = trigger()
+                return false
+            }
             fieldResult = sql_return_maparray """
                 SELECT BACKEND_ID, COMPACTION_ID, TABLE_ID, PARTITION_ID, TABLET_ID,
                        COMPACTION_TYPE, STATUS, TRIGGER_METHOD, COMPACTION_SCORE,
@@ -111,17 +129,41 @@ suite("test_be_compaction_tasks", "p0") {
                        INPUT_ROWSETS_COUNT, INPUT_ROW_NUM, INPUT_DATA_SIZE,
                        INPUT_INDEX_SIZE, INPUT_TOTAL_SIZE, INPUT_SEGMENTS_NUM,
                        INPUT_VERSION_RANGE,
-                       OUTPUT_ROW_NUM, OUTPUT_DATA_SIZE, OUTPUT_SEGMENTS_NUM,
+                       OUTPUT_ROW_NUM, OUTPUT_DATA_SIZE, OUTPUT_SEGMENTS_NUM, OUTPUT_VERSION,
                        IS_VERTICAL, STATUS_MSG
                 FROM information_schema.be_compaction_tasks
                 WHERE TABLET_ID = ${tablet_id}
+                  AND BACKEND_ID = ${backend_id}
                   AND COMPACTION_TYPE = 'cumulative'
-                  AND TRIGGER_METHOD = 'MANUAL'
                 ORDER BY COMPACTION_ID DESC
                 LIMIT 1
             """
-            return fieldResult.size() == 1 &&
-                    (fieldResult[0].STATUS.toString() in ["FINISHED", "FAILED"])
+            if (fieldResult.isEmpty()) {
+                def current = tabletStatus()
+                def status = current["last cumulative status"]
+                def failure = current["last cumulative failure time"]
+                logger.info("Tracker poll tablet=${tablet_id} backend=${backend_id} missing, lastId=${taskId} " +
+                        "status=${status} failure=${failure} success=${current['last cumulative success time']} " +
+                        "scheduled=${current['last cumulative schedule time']} rowsets=${current.rowsets.size()}")
+                // A prior refusal can remain visible while the next request is running.
+                def changed = status != beforeTrigger["last cumulative status"] ||
+                        failure != beforeTrigger["last cumulative failure time"]
+                if (taskId == null && changed && status.startsWith("[E-2000]")) {
+                    reportTablet()
+                    accepted = false
+                }
+                return false
+            }
+            def task = fieldResult[0]
+            logger.info("Tracker poll tablet=${tablet_id} backend=${backend_id} id=${task.COMPACTION_ID} " +
+                    "method=${task.TRIGGER_METHOD} status=${task.STATUS} scheduled=${task.SCHEDULED_TIME} " +
+                    "start=${task.START_TIME} end=${task.END_TIME}")
+            if (taskId == null) {
+                taskId = task.COMPACTION_ID
+            } else {
+                assertEquals(taskId, task.COMPACTION_ID, "Compaction changed for tablet ${tablet_id}")
+            }
+            return task.STATUS.toString() in ["FINISHED", "FAILED"]
         }
         logger.info("Field validation result: " + fieldResult)
 
@@ -168,6 +210,14 @@ suite("test_be_compaction_tasks", "p0") {
                 "INPUT_VERSION_RANGE should be non-empty, got: " + record.INPUT_VERSION_RANGE)
         assertTrue(record.COMPACTION_SCORE != null && Long.parseLong(record.COMPACTION_SCORE.toString()) >= 0,
                 "COMPACTION_SCORE should be non-negative")
+
+        // The duplicate-key table has no deletes. Check the recorded merge against the tablet.
+        assertEquals(record.INPUT_ROW_NUM, record.OUTPUT_ROW_NUM)
+        assertEquals(record.INPUT_VERSION_RANGE, record.OUTPUT_VERSION)
+        assertTrue(Long.parseLong(record.OUTPUT_SEGMENTS_NUM.toString()) > 0, "Expected data in the compaction output")
+        def rowsets = tabletStatus().rowsets
+        assertTrue(rowsets.any { it.startsWith("${record.OUTPUT_VERSION} ${record.OUTPUT_SEGMENTS_NUM} DATA ") },
+                "Missing output for compaction ${record.COMPACTION_ID} on tablet ${tablet_id}: ${rowsets}")
 
         // Step 8: TRIGGER_METHOD check - manual triggered should show 'MANUAL'
         assertTrue(record.TRIGGER_METHOD != null && record.TRIGGER_METHOD.toString() == "MANUAL",
