@@ -253,6 +253,15 @@ Status NullBitmapReader::open(Slice framed, NullBitmapReader* out) {
     return Status::OK();
 }
 
+Status NullBitmapReader::check_structure() const {
+    const char* reason = nullptr;
+    if (!roaring::api::roaring_bitmap_internal_validate(&bitmap_->roaring, &reason)) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "null bitmap: malformed roaring container: {}", reason);
+    }
+    return Status::OK();
+}
+
 Status NullBitmapReader::decoded_memory_bytes(Slice framed, uint64_t* out) {
     if (out == nullptr) {
         return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(

@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "common/status.h"
@@ -89,9 +90,25 @@ Status fetch_windowed_prelude(const LogicalIndexReader& idx, const format::DictE
 
 // The dd region codec of window `meta`, as decode_dd_region takes it.
 format::FrqRegionMeta dd_region_meta(const format::WindowMeta& meta);
-// The absolute file offset of a windowed entry's prelude, checked for overflow.
+// The absolute file offset of a windowed entry's prelude, whose .frq span must lie in the posting
+// region.
 Status prelude_abs_offset(const LogicalIndexReader& idx, const format::DictEntry& entry,
                           uint64_t frq_base, uint64_t* out);
+// Checks the window directory of a windowed posting from its prelude alone: the windows tile the
+// dd block and the prx span, their docids rise inside the document domain of `doc_count` rows,
+// and they hold the entry's df documents in all. The prelude checksum leaves the window rows out,
+// so without this check a damaged row count makes a reader list rows the term does not hold.
+Status check_window_directory(const format::FrqPreludeReader& prelude,
+                              const format::DictEntry& entry, uint64_t doc_count);
+// Checks that a flat (slim or inline) posting decoded to the entry's df docids and that the last
+// of them lies in the document domain of `doc_count` rows.
+Status check_flat_docids(std::span<const uint32_t> docids, const format::DictEntry& entry,
+                         uint64_t doc_count);
+// Checks that window w's decoded docids match its directory row: the count, the last docid and,
+// after window 0, a first docid above the base. The decoder keeps docids ascending, so these O(1)
+// checks keep every docid inside the row's range.
+Status check_window_docids(std::span<const uint32_t> docids, const format::WindowMeta& meta,
+                           uint32_t w);
 // The first docid window w can hold: window 0 starts at 0, later windows after their base.
 Status first_docid_in_window(const format::WindowMeta& meta, uint32_t w, uint32_t* first);
 // Whether window w holds every docid of its range, so its docids need no read.

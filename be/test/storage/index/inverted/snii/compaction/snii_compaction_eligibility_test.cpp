@@ -135,7 +135,7 @@ std::unique_ptr<OpenedIndex> open_index(
     opened->file = std::make_unique<BufferFileReader>(std::move(file_bytes));
     const Status open_status = reader::LogicalIndexReader::open(
             opened->file.get(), core_frame.view(), sampled_frame.view(), directory_frame.view(),
-            &opened->reader);
+            /*sections_end=*/opened->file->size(), &opened->reader);
     EXPECT_TRUE(open_status.ok()) << open_status.to_string();
     return opened;
 }
