@@ -987,7 +987,7 @@ public class IcebergConnector implements Connector {
                         ? producingCatalogFileIo : restCatalogFileIO(catalog);
                 tableOwned = catalogFileIO != null
                         ? shouldCloseTableFileIO(flavor, table.io(), catalogFileIO)
-                        : table.io() instanceof VendedS3FileIO
+                        : table.io() instanceof VendedS3FileIO || table.io() instanceof VendedGcsFileIO
                                 || (table.io() instanceof SupportsStorageCredentials
                                 && !((SupportsStorageCredentials) table.io()).credentials().isEmpty());
             }

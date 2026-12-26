@@ -37,12 +37,7 @@ ObjStorageClientBuildResult GcpObjStorageClient::create(const GcpObjStorageConfi
     auto options = make_s3_sdk_config(config.connection, config.region, config.retry_slow_down);
     ObjStorageEndpointInfo endpoint {.endpoint = config.connection.endpoint};
     if (auto* native = std::get_if<GcpNativeObjStorageAuth>(&config.auth)) {
-        GcpCredentialConfig credential {
-                .provider_type = native->source == GcpCredentialSource::ComputeEngine
-                                         ? GcpCredentialProviderType::ComputeEngine
-                                         : GcpCredentialProviderType::Default,
-                .impersonation_service_account =
-                        native->impersonation_service_account.value_or("")};
+        GcpCredentialConfig credential = to_gcp_credential_config(*native);
         auto ca_file = config.connection.ca_cert_file.value_or("");
         auto sdk = std::make_shared<GcpOAuthS3Client>(
                 credential, ca_file, options,

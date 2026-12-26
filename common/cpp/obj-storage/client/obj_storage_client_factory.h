@@ -49,8 +49,18 @@ private:
 
     using ClientCache = std::unordered_map<ObjStorageClientConfig,
                                            std::shared_ptr<ObjStorageClient>, ObjStorageClientHash>;
+    using WeakClientCache =
+            std::unordered_map<ObjStorageClientConfig, std::weak_ptr<ObjStorageClient>,
+                               ObjStorageClientHash>;
+    void prune_expired_vended_clients_locked();
+
     std::mutex _lock;
     std::unordered_map<std::string, ClientCache> _cache;
+    // Short-lived vended-token clients use a separate lock so pruning never blocks static caches.
+    std::mutex _vended_lock;
+    std::unordered_map<std::string, WeakClientCache> _vended_cache;
+    size_t _vended_cache_entries = 0;
+    size_t _next_vended_prune_threshold = 64;
 #ifdef BE_TEST
     std::function<std::shared_ptr<ObjStorageClient>(const ObjStorageClientConfig&)>
             _test_client_creator;
