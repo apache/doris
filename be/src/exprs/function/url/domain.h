@@ -44,6 +44,11 @@ inline StringRef check_and_return_host(const Pos& pos, const Pos& dot_pos,
 ///
 /// @return empty StringRef if the host is not valid (i.e. it does not have dot, or there no symbol after dot).
 inline StringRef get_url_host(const char* data, size_t size) {
+    // Checking for "//" would read past the row for an empty string or a single slash.
+    if (size < 2) {
+        return StringRef {};
+    }
+
     Pos pos = data;
     Pos end = data + size;
 
