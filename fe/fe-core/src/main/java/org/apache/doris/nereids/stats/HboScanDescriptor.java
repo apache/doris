@@ -380,7 +380,7 @@ public class HboScanDescriptor {
         }
         long analyzedRows = tableMeta.getRowCount(indexId);
         return analyzedRows == UNKNOWN ? UNKNOWN
-                : analyzedRows + tableMeta.getBaseIndexDeltaRowCount(table);
+                : Math.max(0, analyzedRows + tableMeta.getBaseIndexDeltaRowCount(table));
     }
 
     /**

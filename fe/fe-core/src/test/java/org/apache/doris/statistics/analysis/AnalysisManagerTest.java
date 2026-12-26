@@ -1267,6 +1267,59 @@ public class AnalysisManagerTest {
     }
 
     @Test
+    public void testPartialTruncateSubtractsRemovedRows() throws Exception {
+        AnalysisManager manager = new AnalysisManager();
+        InternalCatalog catalog = new InternalCatalog();
+        Database db = new Database(20005L, "test_partial_truncate_removed_rows");
+        catalog.unprotectCreateDb(db);
+        OlapTable table = mockOlapTableInReplica(30011L, "t_partial_truncate", db);
+
+        TableStatsMeta record = new TableStatsMeta(table);
+        record.updatedRows.set(4);
+        manager.replayUpdateTableStatsStatus(record);
+
+        try (MockedStatic<Env> envMockedStatic = Mockito.mockStatic(Env.class)) {
+            envMockedStatic.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            manager.updateUpdatedRows(ImmutableMap.of(40001L, 2L), db.getId(), table.getId(), 0L);
+            Assertions.assertEquals(2, record.updatedRows.get());
+            Assertions.assertEquals(2, record.getRowCountWithDeltaRows(table, 10001L));
+
+            manager.replayUpdateRowsRecord(new UpdateRowsEvent(db.getId(), ImmutableMap.of(table.getId(), 1L)));
+            Assertions.assertEquals(3, record.updatedRows.get());
+            Assertions.assertEquals(3, record.getRowCountWithDeltaRows(table, 10001L));
+
+            manager.updateUpdatedRows(ImmutableMap.of(40002L, 5L), db.getId(), 39999L, 0L);
+            Assertions.assertNull(manager.findTableStatsStatus(39999L));
+        }
+    }
+
+    @Test
+    public void testDroppedRowsSubtractFromDelta() throws Exception {
+        AnalysisManager manager = new AnalysisManager();
+        InternalCatalog catalog = new InternalCatalog();
+        Database db = new Database(20006L, "test_dropped_rows");
+        catalog.unprotectCreateDb(db);
+        OlapTable table = mockOlapTableInReplica(30012L, "t_dropped_rows", db);
+
+        TableStatsMeta record = new TableStatsMeta(table);
+        record.updatedRows.set(4);
+        manager.replayUpdateTableStatsStatus(record);
+
+        try (MockedStatic<Env> envMockedStatic = Mockito.mockStatic(Env.class)) {
+            envMockedStatic.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            manager.updateRemovedRows(table.getId(), 2);
+            Assertions.assertEquals(2, record.updatedRows.get());
+            Assertions.assertEquals(2, record.getRowCountWithDeltaRows(table, 10001L));
+
+            manager.updateRemovedRows(table.getId(), 0);
+            Assertions.assertEquals(2, record.updatedRows.get());
+
+            manager.updateRemovedRows(39998L, 5);
+            Assertions.assertNull(manager.findTableStatsStatus(39998L));
+        }
+    }
+
+    @Test
     public void testReportOfRemovedPartitionsIsRecognized() {
         OlapTable table = Mockito.mock(OlapTable.class);
         Mockito.when(table.getPartition(1L)).thenReturn(Mockito.mock(Partition.class));

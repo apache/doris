@@ -384,12 +384,15 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
         if (colToColStatsMeta == null || colToColStatsMeta.isEmpty()) {
             return 0;
         }
-        long maxUpdateRows = 0;
+        long maxUpdateRows = Long.MIN_VALUE;
         String baseIndexName = table.getIndexNameById(table.getBaseIndexId());
         for (Map.Entry<Pair<String, String>, ColStatsMeta> entry : colToColStatsMeta.entrySet()) {
             if (entry.getKey().first.equals(baseIndexName) && entry.getValue().updatedRows > maxUpdateRows) {
                 maxUpdateRows = entry.getValue().updatedRows;
             }
+        }
+        if (maxUpdateRows == Long.MIN_VALUE) {
+            return 0;
         }
         return updatedRows.get() - maxUpdateRows;
     }
@@ -423,7 +426,7 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
             // treats the unknown row count as no information.
             return rowCount;
         }
-        return rowCount + getBaseIndexDeltaRowCount(table);
+        return Math.max(0, rowCount + getBaseIndexDeltaRowCount(table));
     }
 
     public boolean isColumnsStatsEmpty() {
