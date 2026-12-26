@@ -3,6 +3,7 @@
 # PR base: d214faaca89ad7654fb1d85d46cdbce6f3770c95; current PR head: 8a08f171b66a3e01e7ba634bcfc6168a955c7289.
 # Current PR head includes revert c3857f085d3aa522c79ebc92b28b302e2eb8e865 of cache-origin isolation.
 # Rebased from https://github.com/lance-format/lance-c/pull/73.
+# Local fix (apache/doris#71880): batch bounded cached_get slices into capped windows so cached_ranges coalesces adjacent misses.
 diff --git a/Cargo.lock b/Cargo.lock
 index 78812f1330e146db295a14276f90f9e28654f399..466216e0816d2f659d8421f4cd67fc3645f981d0 100644
 --- a/Cargo.lock
@@ -6825,7 +6826,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..f0275014f6fd432edcccf61e3c89d559014c9d62
 --- /dev/null
 +++ b/src/foyer_data_cache.rs
-@@ -0,0 +1,1397 @@
+@@ -0,0 +1,1761 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright The Lance Authors
 +
@@ -6850,9 +6851,9 @@ index 0000000000000000000000000000000000000000..f0275014f6fd432edcccf61e3c89d559
 +use object_store::list::PaginatedListStore;
 +use object_store::path::Path;
 +use object_store::{
-+    Attribute, Attributes, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult,
-+    MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions,
-+    PutPayload, PutResult, RenameOptions, Result,
++    Attribute, Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload,
++    ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions,
++    PutOptions, PutPayload, PutResult, RenameOptions, Result,
 +};
 +
 +use crate::data_cache::{DataCacheFactory, DatasetDataCache, LanceDataCacheStatistics};
@@ -6863,6 +6864,8 @@ index 0000000000000000000000000000000000000000..f0275014f6fd432edcccf61e3c89d559
 +
 +const CACHE_KEY_VERSION: &str = "lance-data-v1";
 +const FOYER_PAGE_SIZE: usize = 4096;
++const MAX_RANGED_GET_WINDOW_BLOCKS: usize = 8;
++const MAX_RANGED_GET_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 +
 +/// Configuration for the optional Foyer data-file cache.
 +#[repr(C)]
@@ -7308,44 +7311,66 @@ index 0000000000000000000000000000000000000000..f0275014f6fd432edcccf61e3c89d559
 +            Bytes::copy_from_slice(&object_size.to_le_bytes()),
 +        );
 +
-+        let range = match options.range.clone() {
-+            Some(requested) => match requested.as_range(object_size) {
-+                Ok(range) if !range.is_empty() => range,
-+                // Preserve the origin's exact error for invalid or empty ranges.
-+                _ => return self.reader.original.get_opts(location, options).await,
-+            },
-+            None => 0..object_size,
++        let (range, window_blocks) = match options.range.clone() {
++            Some(requested) => {
++                let window_blocks = match requested {
++                    GetRange::Bounded(_) | GetRange::Suffix(_) => {
++                        ranged_get_window_blocks(self.reader.cache.read_block_size)
++                    }
++                    // Keep open-ended tail reads lazy (one block at a time) like whole-object GETs.
++                    _ => 1,
++                };
++                match requested.as_range(object_size) {
++                    Ok(range) if !range.is_empty() => (range, window_blocks),
++                    // Preserve the origin's exact error for invalid or empty ranges.
++                    _ => return self.reader.original.get_opts(location, options).await,
++                }
++            }
++            // Keep whole-object streaming lazy so early cancellation downloads at most one block.
++            None => (0..object_size, 1),
 +        };
 +
-+        let reader = self.reader.clone();
-+        let stream_location = location.clone();
-+        let stream_range = range.clone();
-+        let stream = futures::stream::try_unfold(
-+            (reader, stream_location, stream_range),
-+            |(reader, location, remaining)| async move {
-+                if remaining.is_empty() {
-+                    return Ok(None);
-+                }
++        let state = CachedGetStreamState {
++            reader: self.reader.clone(),
++            location: location.clone(),
++            object_size,
++            remaining: range.clone(),
++            buffered: Vec::new().into_iter(),
++            window_blocks,
++        };
++        let stream = futures::stream::try_unfold(state, |mut state| async move {
++            if let Some(chunk) = state.buffered.next() {
++                return Ok(Some((chunk, state)));
++            }
++            if state.remaining.is_empty() {
++                return Ok(None);
++            }
 +
-+                // Yield no more than the remainder of one cache block. The next block is not
-+                // requested until the consumer polls again, so cancellation drops the pending
-+                // range without downloading or retaining the rest of the object.
-+                let block_size = reader.cache.read_block_size as u64;
-+                let bytes_to_boundary = block_size - remaining.start % block_size;
-+                let end = remaining
-+                    .start
-+                    .saturating_add(bytes_to_boundary)
-+                    .min(remaining.end);
-+                let chunk_range = remaining.start..end;
-+                let chunk = reader
-+                    .cached_ranges(&location, std::slice::from_ref(&chunk_range))
-+                    .await?
-+                    .into_iter()
-+                    .next()
-+                    .ok_or_else(|| cache_error(format!("missing get result for {location}")))?;
-+                Ok(Some((chunk, (reader, location, end..remaining.end))))
-+            },
-+        );
++            // For bounded range requests, fetch up to one capped window of block slices together
++            // so cached_ranges can coalesce adjacent cache misses into a single origin request.
++            // Later windows are fetched only on demand when the consumer drains the current one.
++            let block_size = state.reader.cache.read_block_size as u64;
++            let window_ranges =
++                next_window_ranges(&mut state.remaining, block_size, state.window_blocks);
++            let expected_chunks = window_ranges.len();
++            let chunks = state
++                .reader
++                .cached_ranges_with_size(&state.location, &window_ranges, state.object_size)
++                .await?;
++            if chunks.len() != expected_chunks {
++                return Err(cache_error(format!(
++                    "missing get result for {}: expected {expected_chunks} chunks, got {}",
++                    state.location,
++                    chunks.len()
++                )));
++            }
++            state.buffered = chunks.into_iter();
++            let chunk = state
++                .buffered
++                .next()
++                .ok_or_else(|| cache_error(format!("missing get result for {}", state.location)))?;
++            Ok(Some((chunk, state)))
++        });
 +        let payload = GetResultPayload::Stream(Box::pin(stream));
 +        Ok(GetResult {
 +            payload,
@@ -7355,6 +7380,39 @@ index 0000000000000000000000000000000000000000..f0275014f6fd432edcccf61e3c89d559
 +            extensions: Default::default(),
 +        })
 +    }
++}
++
++struct CachedGetStreamState {
++    reader: DataCacheReader,
++    location: Path,
++    object_size: u64,
++    remaining: Range<u64>,
++    buffered: std::vec::IntoIter<Bytes>,
++    window_blocks: usize,
++}
++
++fn ranged_get_window_blocks(read_block_size: usize) -> usize {
++    let max_by_bytes = usize::try_from(MAX_RANGED_GET_WINDOW_BYTES / read_block_size as u64)
++        .unwrap_or(MAX_RANGED_GET_WINDOW_BLOCKS);
++    max_by_bytes.clamp(1, MAX_RANGED_GET_WINDOW_BLOCKS)
++}
++
++fn next_window_ranges(
++    remaining: &mut Range<u64>,
++    block_size: u64,
++    max_blocks: usize,
++) -> Vec<Range<u64>> {
++    let mut slices = Vec::with_capacity(max_blocks);
++    while !remaining.is_empty() && slices.len() < max_blocks {
++        let bytes_to_boundary = block_size - remaining.start % block_size;
++        let end = remaining
++            .start
++            .saturating_add(bytes_to_boundary)
++            .min(remaining.end);
++        slices.push(remaining.start..end);
++        remaining.start = end;
++    }
++    slices
 +}
 +
 +impl DataCacheReader {
@@ -7399,6 +7457,22 @@ index 0000000000000000000000000000000000000000..f0275014f6fd432edcccf61e3c89d559
 +        }
 +
 +        let object_size = self.object_size(location).await?;
++        self.cached_ranges_with_size(location, ranges, object_size)
++            .await
++    }
++
++    async fn cached_ranges_with_size(
++        &self,
++        location: &Path,
++        ranges: &[Range<u64>],
++        object_size: u64,
++    ) -> Result<Vec<Bytes>> {
++        if ranges.is_empty() {
++            return Ok(Vec::new());
++        }
++        if ranges.iter().any(|range| range.start >= range.end) {
++            return self.read_origin_ranges(location, ranges).await;
++        }
 +        if ranges.iter().any(|range| range.start >= object_size) {
 +            // Preserve the origin's exact error for ranges that start at or
 +            // beyond EOF.
@@ -7676,10 +7750,106 @@ index 0000000000000000000000000000000000000000..f0275014f6fd432edcccf61e3c89d559
 +
 +    use futures::StreamExt;
 +    use lance_io::object_store::ChainedWrappingObjectStore;
-+    use object_store::GetRange;
 +    use object_store::memory::InMemory;
 +
 +    use super::*;
++
++    #[derive(Debug)]
++    struct RecordingObjectStore {
++        inner: Arc<dyn ObjectStore>,
++        recorded_get_ranges: Arc<Mutex<Vec<Vec<Range<u64>>>>>,
++        recorded_data_get_opts: Arc<AtomicU64>,
++    }
++
++    impl RecordingObjectStore {
++        fn new(inner: Arc<dyn ObjectStore>) -> Self {
++            Self {
++                inner,
++                recorded_get_ranges: Arc::new(Mutex::new(Vec::new())),
++                recorded_data_get_opts: Arc::new(AtomicU64::new(0)),
++            }
++        }
++
++        fn take_get_ranges(&self) -> Vec<Vec<Range<u64>>> {
++            std::mem::take(&mut *self.recorded_get_ranges.lock().unwrap())
++        }
++
++        fn data_get_opts_count(&self) -> u64 {
++            self.recorded_data_get_opts.load(Ordering::SeqCst)
++        }
++    }
++
++    impl Display for RecordingObjectStore {
++        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
++            write!(f, "RecordingObjectStore({})", self.inner)
++        }
++    }
++
++    #[async_trait]
++    impl ObjectStore for RecordingObjectStore {
++        async fn put_opts(
++            &self,
++            location: &Path,
++            payload: PutPayload,
++            opts: PutOptions,
++        ) -> Result<PutResult> {
++            self.inner.put_opts(location, payload, opts).await
++        }
++
++        async fn put_multipart_opts(
++            &self,
++            location: &Path,
++            opts: PutMultipartOptions,
++        ) -> Result<Box<dyn MultipartUpload>> {
++            self.inner.put_multipart_opts(location, opts).await
++        }
++
++        async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
++            if !options.head {
++                self.recorded_data_get_opts.fetch_add(1, Ordering::SeqCst);
++            }
++            self.inner.get_opts(location, options).await
++        }
++
++        async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
++            self.recorded_get_ranges
++                .lock()
++                .unwrap()
++                .push(ranges.to_vec());
++            self.inner.get_ranges(location, ranges).await
++        }
++
++        fn delete_stream(
++            &self,
++            locations: BoxStream<'static, Result<Path>>,
++        ) -> BoxStream<'static, Result<Path>> {
++            self.inner.delete_stream(locations)
++        }
++
++        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
++            self.inner.list(prefix)
++        }
++
++        fn list_with_offset(
++            &self,
++            prefix: Option<&Path>,
++            offset: &Path,
++        ) -> BoxStream<'static, Result<ObjectMeta>> {
++            self.inner.list_with_offset(prefix, offset)
++        }
++
++        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
++            self.inner.list_with_delimiter(prefix).await
++        }
++
++        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
++            self.inner.copy_opts(from, to, options).await
++        }
++
++        async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
++            self.inner.rename_opts(from, to, options).await
++        }
++    }
 +
 +    fn wrap_for_test(
 +        cache: &FoyerDataCache,
@@ -8221,6 +8391,201 @@ index 0000000000000000000000000000000000000000..f0275014f6fd432edcccf61e3c89d559
 +        assert!(!FoyerDataCache::is_cacheable_data_file(&Path::from(
 +            "dataset/_versions/1.manifest"
 +        )));
++    }
++
++    #[tokio::test]
++    async fn coalesces_contiguous_bounded_get_misses_into_one_origin_request() {
++        let directory = tempfile::tempdir().unwrap();
++        let block_size = 64 * 1024;
++        let total_blocks = 8;
++        let total_len = (total_blocks * block_size) as u64;
++        let cache =
++            FoyerDataCache::try_new(directory.path(), 1024 * 1024, 4 * 1024 * 1024, block_size)
++                .await
++                .unwrap();
++        let in_memory = Arc::new(InMemory::new());
++        let data_path = Path::from("table.lance/data/coalesced.lance");
++        let data = Bytes::from(
++            (0..total_blocks * block_size)
++                .map(|value| (value % 251) as u8)
++                .collect::<Vec<_>>(),
++        );
++        in_memory.put(&data_path, data.clone().into()).await.unwrap();
++        let recording = Arc::new(RecordingObjectStore::new(in_memory));
++
++        let (wrapped, statistics) = wrap_for_test(&cache, recording.clone());
++        let cold = wrapped
++            .get_opts(
++                &data_path,
++                GetOptions {
++                    range: Some(GetRange::Bounded(0..total_len)),
++                    ..Default::default()
++                },
++            )
++            .await
++            .unwrap()
++            .bytes()
++            .await
++            .unwrap();
++        assert_eq!(cold, data);
++        assert_eq!(recording.take_get_ranges(), vec![vec![0..total_len]]);
++        assert_eq!(recording.data_get_opts_count(), 0);
++        assert_eq!(
++            statistics.snapshot(),
++            LanceDataCacheStatistics {
++                bytes_read_from_cache: 0,
++                bytes_read_from_remote: total_len,
++            }
++        );
++
++        let warm = wrapped.get_range(&data_path, 0..total_len).await.unwrap();
++        assert_eq!(warm, data);
++        assert!(recording.take_get_ranges().is_empty());
++        assert_eq!(recording.data_get_opts_count(), 0);
++        assert_eq!(
++            statistics.snapshot(),
++            LanceDataCacheStatistics {
++                bytes_read_from_cache: total_len,
++                bytes_read_from_remote: total_len,
++            }
++        );
++    }
++
++    #[tokio::test]
++    async fn bounded_get_coalesces_misses_around_cached_hit_and_unaligned_eof() {
++        let directory = tempfile::tempdir().unwrap();
++        let block_size = 64 * 1024;
++        let total_len = 5 * block_size + 123;
++        let cache =
++            FoyerDataCache::try_new(directory.path(), 1024 * 1024, 4 * 1024 * 1024, block_size)
++                .await
++                .unwrap();
++        let in_memory = Arc::new(InMemory::new());
++        let data_path = Path::from("table.lance/data/partial_hit.lance");
++        let data = Bytes::from(
++            (0..total_len)
++                .map(|value| (value % 251) as u8)
++                .collect::<Vec<_>>(),
++        );
++        in_memory.put(&data_path, data.clone().into()).await.unwrap();
++        let recording = Arc::new(RecordingObjectStore::new(in_memory));
++
++        let (wrapped, statistics) = wrap_for_test(&cache, recording.clone());
++        let hit_range = (2 * block_size) as u64..(3 * block_size) as u64;
++        assert_eq!(
++            wrapped.get_range(&data_path, hit_range).await.unwrap(),
++            data.slice(2 * block_size..3 * block_size)
++        );
++        let _ = recording.take_get_ranges();
++        let before = statistics.snapshot();
++
++        let actual = wrapped
++            .get_range(&data_path, 1_000..total_len as u64)
++            .await
++            .unwrap();
++        assert_eq!(actual, data.slice(1_000..));
++        assert_eq!(
++            recording.take_get_ranges(),
++            vec![vec![
++                0..(2 * block_size) as u64,
++                (3 * block_size) as u64..total_len as u64,
++            ]]
++        );
++        assert_eq!(recording.data_get_opts_count(), 0);
++        let after = statistics.snapshot();
++        assert_eq!(
++            after.bytes_read_from_cache,
++            before.bytes_read_from_cache + block_size as u64
++        );
++        assert_eq!(
++            after.bytes_read_from_remote,
++            before.bytes_read_from_remote + (total_len - 1_000 - block_size) as u64
++        );
++    }
++
++    #[tokio::test]
++    async fn bounded_get_fetches_windows_on_demand_and_stops_on_drop() {
++        let directory = tempfile::tempdir().unwrap();
++        let block_size = 64 * 1024;
++        let window_blocks = ranged_get_window_blocks(block_size);
++        assert!(window_blocks > 1);
++        let total_blocks = window_blocks + 4;
++        let total_len = (total_blocks * block_size) as u64;
++        let window_bytes = (window_blocks * block_size) as u64;
++        let cache = FoyerDataCache::try_new(
++            directory.path(),
++            2 * 1024 * 1024,
++            8 * 1024 * 1024,
++            block_size,
++        )
++        .await
++        .unwrap();
++        let in_memory = Arc::new(InMemory::new());
++        let first_path = Path::from("table.lance/data/window_drop.lance");
++        let second_path = Path::from("table.lance/data/window_full.lance");
++        let data = Bytes::from(
++            (0..total_blocks * block_size)
++                .map(|value| (value % 251) as u8)
++                .collect::<Vec<_>>(),
++        );
++        in_memory
++            .put(&first_path, data.clone().into())
++            .await
++            .unwrap();
++        in_memory
++            .put(&second_path, data.clone().into())
++            .await
++            .unwrap();
++        let recording = Arc::new(RecordingObjectStore::new(in_memory));
++
++        let (wrapped, statistics) = wrap_for_test(&cache, recording.clone());
++        let result = wrapped
++            .get_opts(
++                &first_path,
++                GetOptions::new().with_range(Some(GetRange::Bounded(0..total_len))),
++            )
++            .await
++            .unwrap();
++        assert!(recording.take_get_ranges().is_empty());
++        assert_eq!(statistics.snapshot(), LanceDataCacheStatistics::default());
++
++        let mut stream = result.into_stream();
++        let first_chunk = stream.next().await.unwrap().unwrap();
++        assert_eq!(first_chunk, data.slice(..block_size));
++        assert_eq!(recording.take_get_ranges(), vec![vec![0..window_bytes]]);
++        assert_eq!(
++            statistics.snapshot(),
++            LanceDataCacheStatistics {
++                bytes_read_from_cache: 0,
++                bytes_read_from_remote: window_bytes,
++            }
++        );
++
++        drop(stream);
++        assert!(recording.take_get_ranges().is_empty());
++        assert_eq!(statistics.snapshot().bytes_read_from_remote, window_bytes);
++
++        let full = wrapped
++            .get_range(&second_path, 0..total_len)
++            .await
++            .unwrap();
++        assert_eq!(full, data);
++        assert_eq!(
++            recording.take_get_ranges(),
++            vec![vec![0..window_bytes], vec![window_bytes..total_len]]
++        );
++        assert_eq!(recording.data_get_opts_count(), 0);
++    }
++
++    #[test]
++    fn ranged_get_window_blocks_respects_block_and_byte_caps() {
++        assert_eq!(ranged_get_window_blocks(4 * 1024), MAX_RANGED_GET_WINDOW_BLOCKS);
++        assert_eq!(ranged_get_window_blocks(64 * 1024), MAX_RANGED_GET_WINDOW_BLOCKS);
++        assert_eq!(ranged_get_window_blocks(1024 * 1024), MAX_RANGED_GET_WINDOW_BLOCKS);
++        assert_eq!(ranged_get_window_blocks(2 * 1024 * 1024), 4);
++        assert_eq!(ranged_get_window_blocks(4 * 1024 * 1024), 2);
++        assert_eq!(ranged_get_window_blocks(8 * 1024 * 1024), 1);
++        assert_eq!(ranged_get_window_blocks(16 * 1024 * 1024), 1);
 +    }
 +}
 diff --git a/src/lib.rs b/src/lib.rs
