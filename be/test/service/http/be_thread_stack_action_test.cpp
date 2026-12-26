@@ -418,6 +418,10 @@ TEST_F(BeThreadStackActionTest, InvalidParamsReturnBadRequest) {
 // Covers best-effort symbolization in FAST mode by repeatedly sampling a stable marker thread until
 // a test frame is visible in the rendered stack.
 TEST_F(BeThreadStackActionTest, BestEffortSymbolizedFrameObserved) {
+#if defined(__ELF__) && !defined(__FreeBSD__)
+    // Build the symbol index for the test binary before the timed HTTP request.
+    ASSERT_NE(SymbolIndex::instance(), nullptr);
+#endif
     ParkedMarkerThread marker;
     marker.start();
 

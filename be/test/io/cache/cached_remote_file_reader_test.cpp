@@ -130,11 +130,6 @@ protected:
         config::enable_read_cache_file_directly = false;
         config::enable_cache_read_from_peer = false;
         config::file_cache_each_block_size = 1_mb;
-        reset_async_reader_cache_factory();
-        // FDCache is process-wide and keyed by cache hash plus offset, while these tests recreate
-        // the same logical file on a different cache path for every case. Reset it together with
-        // FileCacheFactory so one case cannot read an open descriptor retained by another case.
-        ExecEnv::GetInstance()->set_file_cache_open_fd_cache(std::make_unique<io::FDCache>());
     }
 
     void TearDown() override {
@@ -1425,6 +1420,10 @@ TEST_F(BlockFileCacheTest,
     context.query_id = query_id;
     ASSERT_TRUE(
             FileCacheFactory::instance()->create_file_cache(local_cache_base_path, settings).ok());
+
+    auto* cache = FileCacheFactory::instance()->get_by_path(local_cache_base_path);
+    ASSERT_NE(cache, nullptr);
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(*cache));
 
     io::FileReaderOptions opts;
     opts.cache_type = io::cache_type_from_string("file_block_cache");
