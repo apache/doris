@@ -19,11 +19,14 @@ package org.apache.doris.mtmv.ivm.agg;
 
 import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Add;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -35,6 +38,7 @@ import java.util.Set;
  */
 public class IvmAggApplyContext {
     private final Map<String, Expression> finalByColumnName;
+    private final Map<ExprId, Expression> finalByExprId;
     private final LogicalOlapScan rawMvScan;
     private final Map<IvmAggDeltaSlotRef, Slot> applyDeltaSlots;
     private final Expression newGroupCount;
@@ -45,7 +49,17 @@ public class IvmAggApplyContext {
             LogicalOlapScan rawMvScan, Map<IvmAggDeltaSlotRef, Slot> applyDeltaSlots,
             Expression newGroupCount, IvmAggExpressionBuilder expressionBuilder,
             Set<String> visibleColumnNames) {
+        this(finalByColumnName, new HashMap<>(), rawMvScan, applyDeltaSlots, newGroupCount,
+                expressionBuilder, visibleColumnNames);
+    }
+
+    public IvmAggApplyContext(Map<String, Expression> finalByColumnName,
+            Map<ExprId, Expression> finalByExprId,
+            LogicalOlapScan rawMvScan, Map<IvmAggDeltaSlotRef, Slot> applyDeltaSlots,
+            Expression newGroupCount, IvmAggExpressionBuilder expressionBuilder,
+            Set<String> visibleColumnNames) {
         this.finalByColumnName = finalByColumnName;
+        this.finalByExprId = finalByExprId;
         this.rawMvScan = rawMvScan;
         this.applyDeltaSlots = applyDeltaSlots;
         this.newGroupCount = newGroupCount;
@@ -72,10 +86,15 @@ public class IvmAggApplyContext {
      * visible owner (pure hidden state) accept the last writer.
      */
     void putFinalExpression(IvmAggTarget target, String columnName, Expression expression) {
-        boolean isVisibleOwner = columnName.equals(target.getVisibleSlot().getName());
+        boolean isVisibleOwner = columnName.equalsIgnoreCase(target.getVisibleSlot().getName())
+                || (!IvmUtil.isIvmHiddenColumn(target.getValueStateColumnName())
+                        && columnName.equalsIgnoreCase(target.getValueStateColumnName()));
         boolean columnHasVisibleOwner = visibleColumnNames.contains(columnName);
         if (columnHasVisibleOwner && !isVisibleOwner) {
             return;
+        }
+        if (isVisibleOwner) {
+            finalByExprId.put(target.getVisibleSlot().getExprId(), expression);
         }
         finalByColumnName.put(columnName, expression);
     }

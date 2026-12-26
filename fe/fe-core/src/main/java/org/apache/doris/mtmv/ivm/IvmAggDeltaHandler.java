@@ -73,6 +73,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -260,8 +261,10 @@ class IvmAggDeltaHandler {
         }
 
         Set<String> zeroDefaultDeltaOutputNames = collectZeroDefaultDeltaOutputNames(aggMeta);
-        for (Slot slot : deltaAgg.getOutput()) {
-            if (zeroDefaultDeltaOutputNames.contains(slot.getName())) {
+        List<Slot> deltaAggOutputSlots = deltaAgg.getOutput();
+        for (int i = 0; i < deltaAggOutputSlots.size(); i++) {
+            Slot slot = deltaAggOutputSlots.get(i);
+            if (i >= groupKeySize && zeroDefaultDeltaOutputNames.contains(slot.getName())) {
                 topOutputs.add(new Alias(new Coalesce(slot, aggExpressionBuilder.zeroOf(slot.getDataType())),
                         slot.getName()));
             } else {
@@ -348,6 +351,7 @@ class IvmAggDeltaHandler {
         Plan joinInput = aggMeta.isScalarAgg() ? join : buildNetZeroFilter(join, delta, mvGroupCount);
 
         Map<String, Expression> finalByColumnName = new LinkedHashMap<>();
+        Map<ExprId, Expression> finalByExprId = new HashMap<>();
         Expression newGroupCount = aggExpressionBuilder.assertNonNegative(
                 new Add(aggExpressionBuilder.zeroIfNullMvSlot(rawMvScan, aggMeta.getGroupCountSlot().getName()),
                         deltaGroupCount(delta)),
@@ -357,13 +361,16 @@ class IvmAggDeltaHandler {
         // Group keys are emitted from the delta side below, resolved by slot identity, and
         // must not enter the name-keyed map: same-named keys would overwrite each other.
 
-        Set<String> visibleColumnNames = new HashSet<>();
+        Set<String> visibleColumnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             visibleColumnNames.add(target.getVisibleSlot().getName());
+            if (!IvmUtil.isIvmHiddenColumn(target.getValueStateColumnName())) {
+                visibleColumnNames.add(target.getValueStateColumnName());
+            }
         }
         IvmAggApplyContext applyContext = new IvmAggApplyContext(
-                finalByColumnName, rawMvScan, delta.applyDeltaSlots, newGroupCount, aggExpressionBuilder,
-                visibleColumnNames);
+                finalByColumnName, finalByExprId, rawMvScan, delta.applyDeltaSlots, newGroupCount,
+                aggExpressionBuilder, visibleColumnNames);
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             // The same processor that declared the target's delta outputs now merges old MV state and resolved delta
             // slots into the final visible column and any hidden state columns.
@@ -391,7 +398,7 @@ class IvmAggDeltaHandler {
             int groupKeyIndex = groupKeyIndexIn(target, aggMeta);
             Expression expr = groupKeyIndex >= 0
                     ? delta.deltaGroupKeySlots.get(groupKeyIndex)
-                    : finalByColumnName.get(target.getName());
+                    : finalByExprId.getOrDefault(target.getExprId(), finalByColumnName.get(target.getName()));
             if (expr == null) {
                 throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                         "IVM agg delta rewrite missing output expression for column: "
@@ -406,7 +413,7 @@ class IvmAggDeltaHandler {
         for (IvmAggTarget aggTarget : aggMeta.getAggTargets()) {
             for (Slot hiddenSlot : aggTarget.getHiddenStateSlots().values()) {
                 String name = hiddenSlot.getName();
-                if (emittedColumnNames.contains(name)) {
+                if (emittedColumnNames.contains(name) || !IvmUtil.isIvmHiddenColumn(name)) {
                     continue;
                 }
                 Expression expr = finalByColumnName.get(name);
@@ -443,7 +450,7 @@ class IvmAggDeltaHandler {
                 if (mvKey == null) {
                     continue;
                 }
-                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey);
+                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey, rewriteResult);
                 if (deltaKey == null) {
                     continue;
                 }
@@ -623,9 +630,12 @@ class IvmAggDeltaHandler {
      * own delta slot), falling back to the name-keyed lookup for legacy callers whose keys
      * have distinct names.
      */
-    private Slot findDeltaKeyByIdentity(DeltaPlanParts delta, Slot identityKey) {
+    private Slot findDeltaKeyByIdentity(DeltaPlanParts delta, Slot identityKey, IvmRewriteResult rewriteResult) {
+        ExprId originExprId = rewriteResult != null
+                ? rewriteResult.resolveIdentityKeyOrigin(identityKey.getExprId())
+                : identityKey.getExprId();
         for (Slot keySlot : delta.deltaGroupKeySlots) {
-            if (keySlot.getExprId().equals(identityKey.getExprId())) {
+            if (keySlot.getExprId().equals(originExprId)) {
                 return keySlot;
             }
         }
@@ -633,7 +643,16 @@ class IvmAggDeltaHandler {
     }
 
     private Slot findDeltaKeyByName(DeltaPlanParts delta, String name) {
-        Slot direct = delta.groupKeySlotsByName.get(name);
+        Slot direct = null;
+        for (Slot keySlot : delta.deltaGroupKeySlots) {
+            if (keySlot.getName().equals(name)) {
+                if (direct != null) {
+                    throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
+                            "IVM ambiguous identity key match for key name: " + name);
+                }
+                direct = keySlot;
+            }
+        }
         if (direct != null) {
             return direct;
         }
@@ -644,13 +663,13 @@ class IvmAggDeltaHandler {
         // The embedded name was sanitized at the sink (IVM/Doris prefixes and _COL__ stripped,
         // possibly truncated), so the delta group keys must be sanitized the same way to match.
         Slot matched = null;
-        for (Map.Entry<String, Slot> entry : delta.groupKeySlotsByName.entrySet()) {
-            if (IvmUtil.sanitizeIvmKeyName(entry.getKey()).equals(embedded)) {
+        for (Slot keySlot : delta.deltaGroupKeySlots) {
+            if (IvmUtil.sanitizeIvmKeyName(keySlot.getName()).equals(embedded)) {
                 if (matched != null) {
                     throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                             "IVM ambiguous identity key match for embedded key name: " + embedded);
                 }
-                matched = entry.getValue();
+                matched = keySlot;
             }
         }
         return matched;

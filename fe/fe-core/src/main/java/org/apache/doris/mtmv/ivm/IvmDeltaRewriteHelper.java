@@ -19,9 +19,11 @@ package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.rules.analysis.BindSink;
 import org.apache.doris.nereids.trees.copier.DeepCopierContext;
 import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
@@ -31,6 +33,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Substring;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
@@ -46,14 +49,20 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.logical.SupportChangelog;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.coercion.CharacterType;
+import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /**
@@ -199,8 +208,23 @@ public class IvmDeltaRewriteHelper {
      */
     public Plan finalizeQuery(Pair<Plan, List<LogicalProject<?>>> prefixChain,
             IvmDeltaRewriteResult result, IvmIncrRefreshContext ctx) {
-        LogicalProject<?> finalProject = makeDeleteSignProject(result, ctx);
+        return finalizeQuery(prefixChain, result, ctx, Collections.emptyMap());
+    }
+
+    /**
+     * Finalize the rewritten delta plan into the sink query shape using an explicit mapping from MV
+     * physical column names to expressions over {@code prefixChain.first}'s output slots (used when
+     * no BindSink adapter project is present, such as {@code REFRESH ... INCREMENTAL WITH DRY RUN}).
+     */
+    public Plan finalizeQuery(Pair<Plan, List<LogicalProject<?>>> prefixChain,
+            IvmDeltaRewriteResult result, IvmIncrRefreshContext ctx,
+            Map<String, Expression> externalColumnMapping) {
         List<LogicalProject<?>> projects = prefixChain.second;
+        Map<String, Expression> columnMapping = projects.isEmpty()
+                ? externalColumnMapping
+                : extractAdapterColumnMapping(projects.get(projects.size() - 1));
+        LogicalProject<?> finalProject = makeDeleteSignProject(
+                prefixChain.first, result, ctx, columnMapping, projects.isEmpty());
         if (projects.isEmpty()) {
             return finalProject;
         }
@@ -231,13 +255,29 @@ public class IvmDeltaRewriteHelper {
                         && isSinkHiddenColumnPlaceholder(alias));
     }
 
-    private LogicalProject<?> makeDeleteSignProject(IvmDeltaRewriteResult result, IvmIncrRefreshContext ctx) {
+    private Map<String, Expression> extractAdapterColumnMapping(LogicalProject<?> adapterProject) {
+        Map<String, Expression> mapping = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (NamedExpression project : adapterProject.getProjects()) {
+            if (project instanceof Alias) {
+                Alias alias = (Alias) project;
+                if (!isSinkHiddenColumnPlaceholder(alias)) {
+                    mapping.putIfAbsent(alias.getName(), alias.child());
+                }
+            }
+        }
+        return mapping;
+    }
+
+    private LogicalProject<?> makeDeleteSignProject(Plan rootPlan, IvmDeltaRewriteResult result,
+            IvmIncrRefreshContext ctx, Map<String, Expression> columnMapping, boolean applyTargetCoercion) {
+        List<Slot> rootOutputs = rootPlan.getOutput();
         List<Slot> output = result.plan.getOutput();
         List<String> insertedColumns = ctx.getMtmv().getInsertedColumnNames();
         ImmutableList.Builder<NamedExpression> outputs = ImmutableList.builderWithExpectedSize(
                 insertedColumns.size() + 2);
         for (String colName : insertedColumns) {
-            outputs.add(findSlotByName(output, colName));
+            outputs.add(resolveInsertedColumnOutput(
+                    colName, columnMapping.get(colName), rootOutputs, output, ctx, applyTargetCoercion));
         }
         Slot sequenceSlot = findSlotByNameOrNull(output, Column.SEQUENCE_COL);
         outputs.add(sequenceSlot != null ? sequenceSlot
@@ -249,6 +289,86 @@ public class IvmDeltaRewriteHelper {
                         new TinyIntLiteral((byte) 1), new TinyIntLiteral((byte) 0)),
                 Column.DELETE_SIGN));
         return new LogicalProject<>(outputs.build(), result.plan);
+    }
+
+    private NamedExpression resolveInsertedColumnOutput(String colName, Expression sourceExpr,
+            List<Slot> rootOutputs, List<Slot> deltaOutputs, IvmIncrRefreshContext ctx,
+            boolean applyTargetCoercion) {
+        Expression valueExpr;
+        if (sourceExpr == null) {
+            valueExpr = findSlotByName(deltaOutputs, colName);
+        } else if (sourceExpr instanceof Slot) {
+            valueExpr = resolveDeltaSlot((Slot) sourceExpr, rootOutputs, deltaOutputs);
+        } else {
+            Map<Slot, Slot> slotMap = new HashMap<>();
+            for (Slot inputSlot : sourceExpr.getInputSlots()) {
+                slotMap.put(inputSlot, resolveDeltaSlot(inputSlot, rootOutputs, deltaOutputs));
+            }
+            valueExpr = ExpressionUtils.replace(sourceExpr, slotMap);
+        }
+        if (applyTargetCoercion) {
+            Column targetColumn = ctx.getMtmv().getColumn(colName);
+            if (targetColumn != null) {
+                valueExpr = coerceToSinkColumnType(valueExpr, DataType.fromCatalogType(targetColumn.getType()));
+            }
+            if (valueExpr instanceof SlotReference && sourceExpr instanceof SlotReference) {
+                valueExpr = preserveSlotOrigin((SlotReference) valueExpr, (SlotReference) sourceExpr);
+            }
+        }
+        if (valueExpr instanceof Slot && colName.equals(((Slot) valueExpr).getName())) {
+            return (Slot) valueExpr;
+        }
+        return new Alias(valueExpr, colName);
+    }
+
+    private SlotReference preserveSlotOrigin(SlotReference deltaSlot, SlotReference sourceSlot) {
+        if (deltaSlot.getOneLevelColumn().isPresent()
+                || !sourceSlot.getOneLevelColumn().isPresent()
+                || !deltaSlot.getDataType().equals(sourceSlot.getDataType())) {
+            return deltaSlot;
+        }
+        return sourceSlot.withExprId(deltaSlot.getExprId())
+                .withName(deltaSlot.getName())
+                .withNullable(deltaSlot.nullable());
+    }
+
+    /**
+     * Applies the same type coercion and string truncation that {@link BindSink} attaches to a real
+     * INSERT, so dry-run previews match what incremental refresh actually writes to the MV.
+     */
+    Expression coerceToSinkColumnType(Expression expr, DataType targetType) {
+        DataType inputType = expr.getDataType();
+        if (inputType.equals(targetType)) {
+            return expr;
+        }
+        if (inputType.isStringLikeType() && targetType.isStringLikeType()) {
+            int sourceLength = ((CharacterType) inputType).getLen();
+            int targetLength = ((CharacterType) targetType).getLen();
+            if (sourceLength == targetLength) {
+                return TypeCoercionUtils.castIfNotSameType(expr, targetType);
+            } else if (BindSink.truncatesStringOnInsert() && targetLength >= 0
+                    && (sourceLength < 0 || sourceLength > targetLength)) {
+                return new Substring(expr, Literal.of(1), Literal.of(targetLength));
+            } else if (targetType.isStringType()) {
+                return new Cast(expr, StringType.INSTANCE);
+            }
+            return expr;
+        }
+        return TypeCoercionUtils.castIfNotSameType(expr, targetType);
+    }
+
+    private Slot resolveDeltaSlot(Slot sourceSlot, List<Slot> rootOutputs, List<Slot> deltaOutputs) {
+        Slot byExprId = findSlotByExprId(deltaOutputs, sourceSlot);
+        if (byExprId != null) {
+            return byExprId;
+        }
+        for (int i = 0; i < rootOutputs.size() && i < deltaOutputs.size(); i++) {
+            if (rootOutputs.get(i).getExprId().equals(sourceSlot.getExprId())
+                    && deltaOutputs.get(i).getName().equalsIgnoreCase(sourceSlot.getName())) {
+                return deltaOutputs.get(i);
+            }
+        }
+        return findSlotByName(deltaOutputs, sourceSlot.getName());
     }
 
     private LogicalProject<?> attachAdapterProject(LogicalProject<?> adapterProject, LogicalProject<?> finalProject) {

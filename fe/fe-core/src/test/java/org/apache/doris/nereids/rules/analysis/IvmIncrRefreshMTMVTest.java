@@ -32,6 +32,7 @@ import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -53,6 +54,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
+import java.util.Map;
 import java.util.Optional;
 
 class IvmIncrRefreshMTMVTest {
@@ -341,7 +343,8 @@ class IvmIncrRefreshMTMVTest {
 
         @Override
         public Plan generateIncrRefreshPlan(Plan normalizedPlan, IvmRewriteResult rewriteResult,
-                IvmRewriteContext rewriteContext, ConnectContext connectContext) {
+                IvmRewriteContext rewriteContext, ConnectContext connectContext,
+                Map<String, Expression> externalColumnMapping) {
             callCount++;
             this.normalizedPlan = normalizedPlan;
             this.rewriteResult = rewriteResult;
