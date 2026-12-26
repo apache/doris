@@ -152,9 +152,11 @@ TEST_F(LRUQueueTest, SweepCursorMovesPastEntriesThatLeave) {
     queue1->add_front(UInt128Wrapper(6), 0, 1, lock); // f d b
     EXPECT_TRUE(*queue1->sweep_cursor == d);
 
-    // The last entry leaving puts it at the end.
+    // Touching the tail leaves it in place. Only removing it advances the cursor.
     queue1->remove(b, lock); // f d
     queue1->move_to_end(d, lock);
+    EXPECT_TRUE(*queue1->sweep_cursor == d);
+    queue1->remove(d, lock);
     EXPECT_TRUE(*queue1->sweep_cursor == queue1->end());
 
     queue1->clear(lock);
