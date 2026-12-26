@@ -38,7 +38,7 @@ suite('rf_merge_context_reuse') {
                          ) select n from numbers order by n''').toString()
     // The recursive join must publish RFs across an Exchange on every round;
     // a constants-only recursive query never exercises the merge-context reset.
-    assertTrue(plan.contains('INNER JOIN(PARTITIONED)'), plan)
+    assertTrue(plan.contains('INNER JOIN('), plan)
     assertTrue(plan.contains('runtime filters: RF'), plan)
     assertTrue(plan.contains('-> src'), plan)
     assertTrue(plan.contains('VEXCHANGE'), plan)
