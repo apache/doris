@@ -264,6 +264,15 @@ private:
         std::unique_ptr<re2::RE2> re2_ptr = nullptr;
         if (pattern_ref.size) {
             re2_ptr = std::make_unique<re2::RE2>(pattern_ref.to_string_view(), *opts);
+            if (!re2_ptr->ok()) {
+                // Match the per-row pattern paths: one NULL element in each result array.
+                for (size_t row = 0; row < input_rows_count; ++row) {
+                    dest_column_string.insert_default();
+                    dest_nested_null_map->push_back(true);
+                    dest_offsets.push_back(row + 1);
+                }
+                return Status::OK();
+            }
         }
         RegexpSplit RegexpSplit;
         RegexpSplit.init(re2_ptr.get(), limit_value);
