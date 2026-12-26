@@ -265,6 +265,12 @@ public abstract class Replica {
         }
     }
 
+    public synchronized void clearZeroRowCountReport() {
+        if (rowCountReport != null && rowCountReport.rows() == 0) {
+            rowCountReport = null;
+        }
+    }
+
 
     public long getLastFailedVersion() {
         return -1;

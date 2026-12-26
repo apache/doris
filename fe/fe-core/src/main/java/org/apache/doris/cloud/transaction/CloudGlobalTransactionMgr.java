@@ -689,7 +689,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             }
             if (version == 2) {
                 partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true)
-                        .stream().forEach(i -> i.setRowCountReported(false));
+                        .forEach(MaterializedIndex::resetRowCountReportedForFirstLoad);
             }
             partitionVersionMap.put(partition, Pair.of(version, commitTxnResponse.getVersionUpdateTimeMs()));
         }

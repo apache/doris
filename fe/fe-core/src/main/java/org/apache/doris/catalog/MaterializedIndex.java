@@ -86,7 +86,7 @@ public class MaterializedIndex extends MetaObject implements GsonPostProcessable
     @SerializedName(value = "rollupFinishedVersion")
     private long rollupFinishedVersion;
 
-    private boolean rowCountReported = false;
+    private volatile boolean rowCountReported = false;
 
     // Track only the versions counted since the last complete periodic report.
     private transient Set<Long> countedChangelogVersions;
@@ -384,6 +384,17 @@ public class MaterializedIndex extends MetaObject implements GsonPostProcessable
 
     public void setRowCountReported(boolean reported) {
         this.rowCountReported = reported;
+    }
+
+    public void resetRowCountReportedForFirstLoad() {
+        if (!isChangelog) {
+            for (Tablet tablet : getTablets()) {
+                for (Replica replica : tablet.getReplicas()) {
+                    replica.clearZeroRowCountReport();
+                }
+            }
+        }
+        setRowCountReported(false);
     }
 
     public boolean getRowCountReported() {

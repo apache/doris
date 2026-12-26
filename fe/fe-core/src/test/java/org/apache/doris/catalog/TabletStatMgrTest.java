@@ -334,6 +334,89 @@ public class TabletStatMgrTest {
         }
     }
 
+    @Test
+    public void testCloudFirstLoadClearsStaleZeroRowCountReport() throws Exception {
+        InternalCatalog catalog = new InternalCatalog();
+        createTable(catalog);
+        OlapTable table = (OlapTable) catalog.getDbNullable(10L).getTableNullable(20L);
+        MaterializedIndex base = table.getPartition(30L).getBaseIndex();
+        CloudReplica baseReplica = new CloudReplica(100L, -1L, Replica.ReplicaState.NORMAL,
+                1L, 0, 10L, 20L, 30L, 40L, -1L);
+        baseReplica.setStatsIntervalIndex(7);
+        baseReplica.setLastGetTabletStatsTime(System.currentTimeMillis());
+        CloudTablet baseTablet = new CloudTablet(100L);
+        baseTablet.addReplica(baseReplica, true);
+        base.addTablet(baseTablet, null, true);
+
+        TabletInvertedIndex invertedIndex = Mockito.mock(TabletInvertedIndex.class);
+        Mockito.when(invertedIndex.getReplicas(100L)).thenReturn(Collections.singletonList(baseReplica));
+        Mockito.when(invertedIndex.getReplicasByTabletId(100L)).thenReturn(Collections.singletonList(baseReplica));
+        Method aggregate = CloudTabletStatMgr.class.getDeclaredMethod("updateStatInfo", List.class);
+        aggregate.setAccessible(true);
+        Method update = CloudTabletStatMgr.class.getDeclaredMethod("updateTabletStat",
+                GetTabletStatsResponse.class, boolean.class);
+        update.setAccessible(true);
+        List<GetTabletStatsRequest> requests = new ArrayList<>();
+        int oldStatsVersion = Config.cloud_get_tablet_stats_version;
+        Config.cloud_get_tablet_stats_version = 2;
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class);
+                MockedStatic<FrontendOptions> frontend = Mockito.mockStatic(FrontendOptions.class)) {
+            env.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            env.when(Env::getCurrentInvertedIndex).thenReturn(invertedIndex);
+            frontend.when(FrontendOptions::getLocalHostAddressCached).thenReturn("127.0.0.1");
+            CloudTabletStatMgr manager = Mockito.spy(new CloudTabletStatMgr());
+            Mockito.doAnswer(invocation -> {
+                GetTabletStatsRequest request = invocation.getArgument(0);
+                requests.add(request);
+                update.invoke(manager, GetTabletStatsResponse.newBuilder()
+                        .setStatus(MetaServiceResponseStatus.newBuilder().setCode(MetaServiceCode.OK))
+                        .addTabletStats(TabletStatsPB.newBuilder()
+                                .setIdx(TabletIndexPB.newBuilder().setTabletId(100L))
+                                .setNumRows(8L))
+                        .build(), false);
+                return CompletableFuture.completedFuture(null);
+            }).when(manager).submitGetTabletStatsTask(Mockito.any(), Mockito.anyBoolean());
+
+            // Simulate an empty table (version 1) that already reported 0 rows.
+            update.invoke(manager, GetTabletStatsResponse.newBuilder()
+                    .setStatus(MetaServiceResponseStatus.newBuilder().setCode(MetaServiceCode.OK))
+                    .addTabletStats(TabletStatsPB.newBuilder()
+                            .setIdx(TabletIndexPB.newBuilder().setTabletId(100L))
+                            .setNumRows(0L))
+                    .build(), false);
+            aggregate.invoke(manager, Collections.singletonList(10L));
+            Assertions.assertTrue(base.getRowCountReported());
+            Assertions.assertEquals(0L, table.getRowCountForIndex(40L, true));
+
+            // First load commits (version 2): clear stale zero report before marking index unreported.
+            base.resetRowCountReportedForFirstLoad();
+            Assertions.assertFalse(baseReplica.isRowCountReported());
+            Assertions.assertFalse(base.getRowCountReported());
+
+            // An in-flight updateStatInfo before MS refreshes must not re-mark 0 as reported.
+            aggregate.invoke(manager, Collections.singletonList(10L));
+            Assertions.assertFalse(base.getRowCountReported());
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, table.getRowCountForIndex(40L, true));
+
+            // Next mode-2 cycle bypasses backoff (report == null) and fetches the real row count.
+            baseReplica.setStatsIntervalIndex(8);
+            baseReplica.setLastGetTabletStatsTime(System.currentTimeMillis());
+            manager.runAfterCatalogReady();
+            Assertions.assertEquals(1, requests.size());
+            Assertions.assertTrue(base.getRowCountReported());
+            Assertions.assertEquals(8L, table.getRowCountForIndex(40L, true));
+
+            // Positive reports already fetched are preserved if reset runs concurrently.
+            base.resetRowCountReportedForFirstLoad();
+            Assertions.assertTrue(baseReplica.isRowCountReported());
+            aggregate.invoke(manager, Collections.singletonList(10L));
+            Assertions.assertTrue(base.getRowCountReported());
+            Assertions.assertEquals(8L, table.getRowCountForIndex(40L, true));
+        } finally {
+            Config.cloud_get_tablet_stats_version = oldStatsVersion;
+        }
+    }
+
     private MaterializedIndex createTable(InternalCatalog catalog) {
         Database db = new Database(10L, "changelog_periodic_stats");
         catalog.unprotectCreateDb(db);
