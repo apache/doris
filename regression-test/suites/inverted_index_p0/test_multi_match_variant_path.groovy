@@ -43,6 +43,10 @@ suite("test_multi_match_variant_path") {
     ) src"""
     qt_single """SELECT id FROM test_multi_match_variant_path
                  WHERE multi_match(v['x'], 'any', 'alpha beta') ORDER BY id"""
+    qt_folded_path_mode """SELECT id FROM test_multi_match_variant_path
+                           WHERE multi_match(v['x'], concat('a', 'ny'), 'alpha beta') ORDER BY id"""
+    qt_folded_string_mode """SELECT id FROM test_multi_match_variant_path
+                             WHERE multi_match(s, concat('a', 'ny'), 'alpha beta') ORDER BY id"""
     qt_fixed_mode """SELECT id FROM test_multi_match_variant_path
                      WHERE raw_text = 'any' AND s = 'other'
                        AND multi_match(v['x'], s, raw_text, 'alpha beta') ORDER BY id"""

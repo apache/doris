@@ -28,8 +28,14 @@
 -- !constant --
 1
 
+-- !folded_mode_null --
+0
+
 -- !null_query --
 0
+
+-- !folded_mode --
+4
 
 -- !all --
 3

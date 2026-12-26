@@ -50,6 +50,8 @@ suite("test_multi_match_variant") {
                    WHERE s = 'alpha' AND multi_match(v, s, 'any', 'alpha') ORDER BY id"""
     qt_constant """SELECT /*+ SET_VAR(enable_fold_constant_by_be=false) */ id FROM test_multi_match_variant
                    WHERE multi_match(v, 'any', regexp_replace('xalpha', '^x', '')) ORDER BY id"""
+    qt_folded_mode_null """SELECT count(*) FROM test_multi_match_variant
+                           WHERE multi_match(v, s, concat('a', 'ny'), NULL)"""
     qt_null_query """SELECT count(*) FROM test_multi_match_variant WHERE multi_match(v, 'any', NULL)"""
     test {
         sql "EXPLAIN SELECT id FROM test_multi_match_variant WHERE multi_match(v, 'any', s)"
@@ -65,6 +67,8 @@ suite("test_multi_match_variant") {
         (3, parse_to_variant('{"x":"alpha beta"}'), NULL, NULL),
         (4, NULL, 'alpha beta', parse_to_variant('{"y":"alpha beta"}')),
         (5, parse_to_variant('{"alpha":"other"}'), 'other', NULL)"""
+    qt_folded_mode """SELECT id FROM test_multi_match_variant
+                      WHERE v IS NULL AND multi_match(v, s, concat('a', 'ny'), 'alpha') ORDER BY id"""
     qt_all """SELECT id FROM test_multi_match_variant
               WHERE multi_match(v, s, 'all', 'alpha beta') ORDER BY id"""
     qt_roots """SELECT id FROM test_multi_match_variant
@@ -94,9 +98,9 @@ suite("test_multi_match_variant") {
             }
         }
     }
-    for (mode in ["phrase", "phrase_prefix"]) {
+    for (mode in ["'phrase'", "'phrase_prefix'", "concat('ph', 'rase')", "s"]) {
         test {
-            sql "SELECT id FROM test_multi_match_variant WHERE multi_match(v, s, '${mode}', 'alpha')"
+            sql "EXPLAIN SELECT id FROM test_multi_match_variant WHERE multi_match(v, s, ${mode}, 'alpha')"
             exception "multi_match on VARIANT supports only 'any' and 'all'"
         }
     }
