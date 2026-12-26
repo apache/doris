@@ -30,14 +30,17 @@
 #include <utility>
 #include <vector>
 
+#include "common/exception.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/column/column_array.h"
 #include "core/column/column_const.h"
 #include "core/column/column_dummy.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/cow.h"
 #include "core/data_type/data_type.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_string.h"
@@ -47,6 +50,7 @@
 #include "exec/spill/local_spill_data_dir.h"
 #include "exec/spill/spill_data_dir.h"
 #include "exec/spill/spill_file_manager.h"
+#include "exprs/aggregate/aggregate_function_state_union.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "testutil/column_helper.h"
@@ -289,6 +293,7 @@ struct AnalyticSinkOperatorTest : public ::testing::Test {
     void check_ntile_bucket_counts_across_batches(bool force_spill);
     void prepare_spilled_full_partition_sum();
     void prepare_cume_dist_without_partition();
+    void prepare_collect_set_window(bool range);
 
     std::vector<int64_t> _data_vals;
 };
@@ -2496,6 +2501,147 @@ TEST_F(AnalyticSinkOperatorTest, FirstFollowingFrameIncludesPrefixAcrossBlocks) 
     ASSERT_TRUE(source->get_block(state.get(), &result, &eos).ok());
     EXPECT_TRUE(ColumnHelper::block_equal(
             result, ColumnHelper::create_block<DataTypeInt64>({3, 4}, {10, 10})));
+}
+
+void AnalyticSinkOperatorTest::prepare_collect_set_window(bool range) {
+    Initialize(3);
+    const auto type = std::make_shared<DataTypeString>();
+    const auto result = std::make_shared<DataTypeArray>(make_nullable(type));
+    create_operator(true, 2, "collect_set", {type}, result);
+    for (int i = 0; i < 2; ++i) {
+        auto* fn = create_agg_fn(pool, "collect_set", {type}, result, false, true);
+        sink->_agg_functions.push_back(fn);
+        sink->_num_agg_input.push_back(1);
+        sink->_agg_expr_ctxs.push_back(MockSlotRef::create_mock_contexts(i, type));
+        sink->_change_to_nullable_flags.push_back(false);
+        sink->_offsets_of_aggregate_states.push_back(i * fn->size_of_data());
+        sink->_total_size_of_aggregate_states = 2 * fn->size_of_data();
+        sink->_align_aggregate_states = fn->align_of_data();
+    }
+
+    TAnalyticWindow window;
+    window.type = range ? TAnalyticWindowType::RANGE : TAnalyticWindowType::ROWS;
+    TAnalyticWindowBoundary current;
+    current.type = TAnalyticWindowBoundaryType::CURRENT_ROW;
+    window.__set_window_start(current);
+    window.__set_window_end(current);
+    create_window_type(true, true, window);
+    if (range) {
+        const auto key = std::make_shared<DataTypeInt64>();
+        sink->_has_range_window = true;
+        sink->_order_by_eq_expr_ctxs = MockSlotRef::create_mock_contexts(3, key);
+        sink->_range_between_expr_ctxs = {MockSlotRef::create_mock_context(2, key),
+                                          MockSlotRef::create_mock_context(3, key)};
+    }
+    create_local_state();
+}
+
+TEST_F(AnalyticSinkOperatorTest, SlidingRowsReusesSmallFramesAndDropsOversizedChunks) {
+    ASSERT_NO_FATAL_FAILURE(prepare_collect_set_window(false));
+    auto& local = *sink_local_state;
+    auto& frames = local._frame_arena;
+    auto& states = local._shared_state->agg_arena_pool;
+    const auto state_bytes = states.used_size();
+    auto consume = [&](const std::string& value) {
+        Block input {ColumnHelper::create_column_with_name<DataTypeString>({"x"}),
+                     ColumnHelper::create_column_with_name<DataTypeString>({value})};
+        ASSERT_TRUE(sink->sink(state.get(), &input, false).ok());
+        EXPECT_EQ(frames.used_size(), 1 + value.size());
+        EXPECT_EQ(states.used_size(), state_bytes);
+        EXPECT_TRUE(states.contains(local._fn_place_ptr, sink->_total_size_of_aggregate_states));
+    };
+
+    // One initial 4 KiB chunk and a page-rounded second chunk reach the retention limit exactly.
+    constexpr size_t limit = 4 * 1024 * 1024;
+    ASSERT_NO_FATAL_FAILURE(consume(std::string(limit - 4096 - 64, 'a')));
+    EXPECT_EQ(frames.size(), limit);
+    local._reset_agg_status();
+    EXPECT_EQ(frames.used_size(), 0);
+    EXPECT_EQ(frames.size(), limit - 4096);
+    ASSERT_NO_FATAL_FAILURE(consume("small"));
+    EXPECT_EQ(frames.size(), limit - 4096);
+    ASSERT_NO_FATAL_FAILURE(consume(std::string(limit, 'b')));
+    EXPECT_GT(frames.size(), limit);
+    local._reset_agg_status();
+    EXPECT_EQ(frames.size(), 0);
+    EXPECT_EQ(frames.used_size(), 0);
+    ASSERT_NO_FATAL_FAILURE(consume("last"));
+    EXPECT_EQ(frames.size(), 4096);
+    ASSERT_TRUE(local.close(state.get(), Status::OK()).ok());
+    EXPECT_EQ(frames.size(), 0);
+    EXPECT_EQ(frames.used_size(), 0);
+    ASSERT_TRUE(source_local_state->close(state.get()).ok());
+}
+
+TEST_F(AnalyticSinkOperatorTest, RangeRecomputationPreservesMaterializedCollectSets) {
+    ASSERT_NO_FATAL_FAILURE(prepare_collect_set_window(true));
+    auto& local = *sink_local_state;
+    const auto state_bytes = local._shared_state->agg_arena_pool.used_size();
+    // FE does not emit bounded RANGE. Supply lower and upper keys for three singleton frames.
+    Block input {ColumnHelper::create_column_with_name<DataTypeString>({"a", "b", "c"}),
+                 ColumnHelper::create_column_with_name<DataTypeString>({"x", "y", "z"}),
+                 ColumnHelper::create_column_with_name<DataTypeInt64>({0, 1, 2}),
+                 ColumnHelper::create_column_with_name<DataTypeInt64>({1, 2, 3})};
+    ASSERT_TRUE(sink->sink(state.get(), &input, true).ok());
+    EXPECT_EQ(local._shared_state->agg_arena_pool.used_size(), state_bytes);
+    EXPECT_GT(local._frame_arena.size(), 0);
+    EXPECT_EQ(local._frame_arena.used_size(), 0);
+    Block result;
+    bool eos = false;
+    ASSERT_TRUE(source->get_block(state.get(), &result, &eos).ok());
+    ASSERT_TRUE(local.close(state.get(), Status::OK()).ok());
+    EXPECT_EQ(local._frame_arena.size(), 0);
+    ASSERT_EQ(result.rows(), 3);
+    ASSERT_EQ(result.columns(), 6);
+    for (size_t i = 0; i < 2; ++i) {
+        const auto& arrays = assert_cast<const ColumnArray&>(*result.get_by_position(4 + i).column);
+        for (size_t row = 0; row < 3; ++row) {
+            ASSERT_EQ(arrays.size_at(row), 1);
+            EXPECT_EQ(arrays.get_data().get_data_at(row).to_string(),
+                      result.get_by_position(i).column->get_data_at(row).to_string());
+        }
+    }
+    ASSERT_TRUE(source_local_state->close(state.get()).ok());
+}
+
+TEST_F(AnalyticSinkOperatorTest, FailedSecondResetKeepsFrameAliveUntilDestroy) {
+    ASSERT_NO_FATAL_FAILURE(prepare_collect_set_window(false));
+    auto& local = *sink_local_state;
+    Block input {ColumnHelper::create_column_with_name<DataTypeString>({"first"}),
+                 ColumnHelper::create_column_with_name<DataTypeString>({"second"})};
+    ASSERT_TRUE(sink->sink(state.get(), &input, false).ok());
+    ASSERT_EQ(local._frame_arena.used_size(), 11);
+
+    // Wrap only the final reset and destroy. Both states still refer to the shared frame.
+    struct FailReset final : AggregateStateUnion {
+        FailReset(AggregateFunctionPtr fn, const Arena& arena)
+                : AggregateStateUnion(fn, fn->get_argument_types(), fn->get_return_type()),
+                  frames(arena) {}
+        void reset(AggregateDataPtr) const override {
+            EXPECT_EQ(frames.used_size(), 11);
+            throw Exception(ErrorCode::INTERNAL_ERROR, "injected second reset failure");
+        }
+        void destroy(AggregateDataPtr place) const noexcept override {
+            EXPECT_EQ(frames.used_size(), 11);
+            AggregateStateUnion::destroy(place);
+            ++destroys;
+        }
+        const Arena& frames;
+        mutable int destroys = 0;
+    };
+    auto& second = local._agg_functions[1]->_function;
+    auto probe = std::make_shared<FailReset>(second, local._frame_arena);
+    second = probe;
+    EXPECT_THROW(local._reset_agg_status(), Exception);
+    EXPECT_EQ(local._frame_arena.used_size(), 11);
+    const auto failed = Status::InternalError("injected second reset failure");
+    ASSERT_TRUE(local.close(state.get(), failed).ok());
+    ASSERT_TRUE(local.close(state.get(), failed).ok());
+    EXPECT_EQ(probe->destroys, 1);
+    EXPECT_EQ(local._frame_arena.size(), 0);
+    EXPECT_EQ(local._frame_arena.used_size(), 0);
+    EXPECT_EQ(local._fn_place_ptr, nullptr);
+    ASSERT_TRUE(source_local_state->close(state.get()).ok());
 }
 
 TEST_F(AnalyticSinkOperatorTest, SlidingRowsSumRetainsOutgoingRowDuringEviction) {
