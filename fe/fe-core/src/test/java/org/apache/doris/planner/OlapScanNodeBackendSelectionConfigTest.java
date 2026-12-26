@@ -22,6 +22,7 @@ import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.LocalReplica;
 import org.apache.doris.catalog.LocalTablet;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
@@ -336,6 +337,84 @@ class OlapScanNodeBackendSelectionConfigTest {
         }
     }
 
+    @Test
+    void testRecoveryRangeUsesPlannerEstimateWhenReadVersionChanges() throws Exception {
+        Replica replica = replica(1, 11);
+        replica.updateRowCountReport(5, 10);
+        Tablet tablet = new LocalTablet(20L);
+        tablet.addReplica(replica, true);
+        SessionVariable session = new SessionVariable();
+        session.skipMissingVersion = true;
+        OlapScanNode scan = createRecoveryScan(session, tablet);
+        scan.setCardinality(100);
+        Assertions.assertEquals("11", scan.getScanRangeLocations(0).get(0)
+                .getScanRange().getPaloScanRange().getVersion());
+        Assertions.assertEquals(1, scan.getSelectedSplitNum());
+        Assertions.assertEquals(2, scan.getTotalTabletsNum());
+        Assertions.assertEquals(100, scan.getEstimatedScanRows());
+    }
+
+    @Test
+    void testQueryCacheFixesReplicaButReaderStillSkipsMissingVersions() throws Exception {
+        Tablet tablet = new LocalTablet(20L);
+        Replica fixed = replica(1, 10);
+        fixed.updateRowCountReport(4, 9);
+        Replica sibling = replica(2, 10);
+        sibling.updateRowCountReport(101, 10);
+        tablet.addReplica(sibling, true);
+        tablet.addReplica(fixed, true);
+        SessionVariable session = new SessionVariable();
+        session.setEnableQueryCache(true);
+        session.skipMissingVersion = true;
+        OlapScanNode scan = createRecoveryScan(session, tablet);
+        scan.setCardinality(4);
+        TScanRangeLocations range = scan.getScanRangeLocations(0).get(0);
+        Assertions.assertEquals(1, range.getLocations().size());
+        Assertions.assertEquals(1L, range.getLocations().get(0).getBackendId());
+        Assertions.assertTrue(session.toThrift().isSkipMissingVersion());
+        Assertions.assertEquals(101, tablet.getReportedRowCount(10, true));
+        Assertions.assertEquals(4, scan.getEstimatedScanRows());
+    }
+
+    @Test
+    void testSkipBadTabletKeepsSplitCountsAndUsesPlannerEstimate() throws Exception {
+        Tablet first = new LocalTablet(20L);
+        Replica healthy = replica(1, 10);
+        healthy.updateRowCountReport(4, 10);
+        first.addReplica(healthy, true);
+        Tablet second = new LocalTablet(21L);
+        Replica bad = replica(2, 10);
+        bad.updateRowCountReport(100, 10);
+        bad.setBad(true);
+        second.addReplica(bad, true);
+        SessionVariable session = new SessionVariable();
+        session.skipBadTablet = true;
+        OlapScanNode scan = createRecoveryScan(session, first, second);
+        scan.setCardinality(7);
+        Assertions.assertEquals(2, scan.getSelectedSplitNum());
+        Assertions.assertEquals(3, scan.getTotalTabletsNum());
+        Assertions.assertEquals(1, scan.getScanRangeLocations(0).size());
+        Assertions.assertEquals(20L, scan.getScanRangeLocations(0).get(0)
+                .getScanRange().getPaloScanRange().getTabletId());
+        Assertions.assertEquals(7, scan.getEstimatedScanRows());
+
+        // The session option controls fallback even when all selected tablets have reports.
+        OlapScanNode single = createRecoveryScan(session, first);
+        single.setCardinality(7);
+        Assertions.assertEquals(7, single.getEstimatedScanRows());
+    }
+
+    private OlapScanNode createRecoveryScan(SessionVariable session, Tablet... tablets) throws Exception {
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        Mockito.when(context.getSessionVariable()).thenReturn(session);
+        Mockito.when(context.getState()).thenReturn(new QueryState());
+        Mockito.when(context.getStatementContext()).thenReturn(new StatementContext());
+        try (MockedStatic<ConnectContext> mockedContext = Mockito.mockStatic(ConnectContext.class)) {
+            mockedContext.when(ConnectContext::get).thenReturn(context);
+            return createScanNode(List.of(tablets), backend(1, "group_a"), backend(2, "group_b"));
+        }
+    }
+
     private List<TScanRangeLocations> createScanRanges(Replica preferredReplica, Replica cooldownReplica,
             Backend preferredBackend, Backend cooldownBackend) throws Exception {
         Tablet tablet = Mockito.mock(Tablet.class);
@@ -348,6 +427,11 @@ class OlapScanNodeBackendSelectionConfigTest {
     }
 
     private List<TScanRangeLocations> createScanRanges(Tablet tablet,
+            Backend preferredBackend, Backend fallbackBackend) throws Exception {
+        return createScanNode(List.of(tablet), preferredBackend, fallbackBackend).getScanRangeLocations(0);
+    }
+
+    private OlapScanNode createScanNode(List<Tablet> tablets,
             Backend preferredBackend, Backend fallbackBackend) throws Exception {
         OlapTable table = Mockito.mock(OlapTable.class);
         Mockito.when(table.getDistributionColumnNames()).thenReturn(Collections.emptySet());
@@ -366,11 +450,14 @@ class OlapScanNodeBackendSelectionConfigTest {
         Mockito.when(partition.getId()).thenReturn(10L);
         Mockito.when(partition.getVisibleVersion()).thenReturn(10L);
 
+        long bucketCount = (long) (tablets.size() + 1) << Integer.SIZE;
         Deencapsulation.setField(scanNode, "tabletId2BucketInfo",
-                ImmutableMap.of(20L, 1L << Integer.SIZE));
+                ImmutableMap.of(20L, bucketCount, 21L, bucketCount | 1));
+        MaterializedIndex index = new MaterializedIndex();
+        index.appendTablets(ImmutableList.<Tablet>builder().addAll(tablets).add(new LocalTablet(22L)).build());
         Deencapsulation.invoke(scanNode, "addScanRangeLocations",
-                partition, ImmutableList.of(tablet), ImmutableMap.of());
-        return scanNode.getScanRangeLocations(0);
+                partition, index, tablets, ImmutableMap.of());
+        return scanNode;
     }
 
     private Backend backend(long backendId, String group) throws Exception {

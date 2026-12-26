@@ -464,7 +464,10 @@ public class LocalReplica extends Replica {
      * the restored replica version
      */
     @Override
-    public void updateVersionForRestore(long version) {
+    public synchronized void updateVersionForRestore(long version) {
+        // The restored data starts a new version history. A previous report could otherwise
+        // suppress fresh reports with lower versions, or match a reused version.
+        clearRowCountReport();
         this.version = version;
         this.lastSuccessVersion = version;
     }

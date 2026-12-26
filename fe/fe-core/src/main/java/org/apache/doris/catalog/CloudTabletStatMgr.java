@@ -159,11 +159,12 @@ public class CloudTabletStatMgr extends MasterDaemon {
                 index = DEFAULT_INTERVAL_LADDER_MS.length - 1;
             }
             long interval = DEFAULT_INTERVAL_LADDER_MS[index];
-            if (interval == Long.MAX_VALUE
-                    || System.currentTimeMillis() - cloudReplica.getLastGetTabletStatsTime() < interval) {
-                return false;
+            // A delayed unversioned response can republish a pre-load count on any FE.
+            // Keep the last finite retry even if the active-tablet notification was missed.
+            if (interval == Long.MAX_VALUE && report.version() == -1 && !materializedIndex.isChangelog()) {
+                interval = DEFAULT_INTERVAL_LADDER_MS[DEFAULT_INTERVAL_LADDER_MS.length - 2];
             }
-            return true;
+            return System.currentTimeMillis() - cloudReplica.getLastGetTabletStatsTime() >= interval;
         });
         updateStatInfo(dbIds);
     }

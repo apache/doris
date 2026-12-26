@@ -76,6 +76,7 @@ import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.planner.normalize.Normalizer;
 import org.apache.doris.planner.normalize.PartitionRangePredicateNormalizer;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.resource.BackendSelection;
 import org.apache.doris.resource.BackendSelectionManager;
 import org.apache.doris.resource.Tag;
@@ -189,6 +190,8 @@ public class OlapScanNode extends ScanNode {
     private OlapTable olapTable = null;
     private String tableNameInPlan = null;
     private long totalTabletsNum = 0;
+    private final List<TabletSelection> tabletSelections = new ArrayList<>();
+    private boolean recoveryScan;
     private long selectedIndexId = -1;
     // Fragment serialization may follow a DDL. Capture physical columns and final slot mappings together.
     private ScanSchema plannedChangelogSchema;
@@ -308,6 +311,30 @@ public class OlapScanNode extends ScanNode {
 
     public long getTotalTabletsNum() {
         return totalTabletsNum;
+    }
+
+    private record TabletSelection(List<Tablet> tablets, long version, boolean indexReported) {
+    }
+
+    @Override
+    public long getEstimatedScanRows() {
+        // Recovery may skip tablets or versions. Stream scans read an offset range.
+        if (selectedSplitNum == totalTabletsNum || recoveryScan || olapTable instanceof OlapTableWrapper) {
+            return getCardinality();
+        }
+        // Defer the replica walk until pruning is final and a rule or EXPLAIN needs the estimate.
+        // A fully selected partition still contributes its tablets to a mixed scan.
+        long rows = 0;
+        for (TabletSelection selection : tabletSelections) {
+            for (Tablet tablet : selection.tablets()) {
+                long count = tablet.getReportedRowCount(selection.version(), selection.indexReported());
+                if (count == OlapTable.UNKNOWN_ROW_COUNT) {
+                    return getCardinality();
+                }
+                rows += count;
+            }
+        }
+        return hasLimit() ? Math.min(rows, getLimit()) : rows;
     }
 
     public ArrayList<Long> getScanTabletIds() {
@@ -526,7 +553,7 @@ public class OlapScanNode extends ScanNode {
         this.specifiedTabletIds = specifiedTabletIds;
     }
 
-    private void addScanRangeLocations(Partition partition,
+    private void addScanRangeLocations(Partition partition, MaterializedIndex index,
             List<Tablet> tablets, Map<Long, Set<Long>> backendAlivePathHashs) throws UserException {
         long visibleVersion = Partition.PARTITION_INIT_VERSION;
 
@@ -538,6 +565,7 @@ public class OlapScanNode extends ScanNode {
         // for non-cloud mode. for cloud mode see `updateScanRangeVersions`
         maxVersion = Math.max(maxVersion, visibleVersion);
         sqlCachePartitionVersions.put(partition.getId(), visibleVersion);
+        recordTabletSelection(index, tablets, visibleVersion);
 
         int useFixReplica = -1;
         boolean skipMissingVersion = false;
@@ -545,13 +573,14 @@ public class OlapScanNode extends ScanNode {
         ComputeGroup computeGroup = null;
         if (context != null) {
             computeGroup = context.getComputeGroupSafely();
-            useFixReplica = context.getSessionVariable().useFixReplica;
-            if (useFixReplica == -1
-                    && context.getState().isNereids() && context.getSessionVariable().getEnableQueryCache()) {
+            SessionVariable session = context.getSessionVariable();
+            useFixReplica = session.useFixReplica;
+            if (useFixReplica == -1 && context.getState().isNereids() && session.getEnableQueryCache()) {
                 useFixReplica = 0;
             }
-            // if use_fix_replica is set to true, set skip_missing_version to false
-            skipMissingVersion = useFixReplica == -1 && context.getSessionVariable().skipMissingVersion;
+            // Fixed replica selection only masks the FE option. The BE still receives the session value.
+            recoveryScan = session.skipMissingVersion || session.skipBadTablet;
+            skipMissingVersion = useFixReplica == -1 && session.skipMissingVersion;
             if (LOG.isDebugEnabled()) {
                 LOG.debug("query id: {}, partition id:{} visibleVersion: {}",
                         DebugUtil.printId(context.queryId()), partition.getId(), visibleVersion);
@@ -899,6 +928,10 @@ public class OlapScanNode extends ScanNode {
     @Override
     protected void createScanRangeLocations() throws UserException {
         scanRangeLocations = Lists.newArrayList();
+        selectedSplitNum = 0;
+        totalTabletsNum = 0;
+        recoveryScan = false;
+        tabletSelections.clear();
         querySelectionPreferredHitTablets = 0;
         querySelectionFallbackTablets = 0;
         if (selectedPartitionIds.isEmpty()) {
@@ -909,6 +942,9 @@ public class OlapScanNode extends ScanNode {
         long start = System.currentTimeMillis();
         computeSampleTabletIds();
         computeTabletInfo();
+        if (selectedSplitNum == totalTabletsNum) {
+            tabletSelections.clear();
+        }
         if (LOG.isDebugEnabled()) {
             LOG.debug("distribution prune cost: {} ms", (System.currentTimeMillis() - start));
         }
@@ -1100,12 +1136,17 @@ public class OlapScanNode extends ScanNode {
                 }
             }
 
-            totalTabletsNum += selectedTable.getTablets().size();
-            selectedSplitNum += tablets.size();
             Map<Long, Set<Long>> currentBackendAlivePathHashes = isPointQuery
                     ? getBackendAlivePathHashes(allBackends, tablets) : backendAlivePathHashes;
-            addScanRangeLocations(partition, tablets, currentBackendAlivePathHashes);
+            addScanRangeLocations(partition, selectedTable, tablets, currentBackendAlivePathHashes);
         }
+    }
+
+    @VisibleForTesting
+    void recordTabletSelection(MaterializedIndex index, List<Tablet> tablets, long visibleVersion) {
+        totalTabletsNum += index.getTablets().size();
+        selectedSplitNum += tablets.size();
+        tabletSelections.add(new TabletSelection(tablets, visibleVersion, index.getRowCountReported()));
     }
 
     private static Map<Long, Set<Long>> getBackendAlivePathHashes(Collection<Backend> backends) {
@@ -1360,6 +1401,9 @@ public class OlapScanNode extends ScanNode {
         output.append(prefix).append(String.format("cardinality=%s", cardinality))
                 .append(String.format(", avgRowSize=%s", avgRowSize)).append(String.format(", numNodes=%s", numNodes));
         output.append("\n");
+        if (selectedSplitNum < totalTabletsNum) {
+            output.append(prefix).append("estimatedScanRows=").append(getEstimatedScanRows()).append("\n");
+        }
         if (pushDownAggNoGroupingOp != null) {
             output.append(prefix).append("pushAggOp=").append(pushDownAggNoGroupingOp).append("\n");
         }

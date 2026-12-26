@@ -993,9 +993,6 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
 
         // TODO: move all node set cardinality into one place
         if (olapScan.getStats() != null) {
-            // NOTICE: we should not set stats row count
-            //   because it is whole table cardinality and will break block rules.
-            // olapScanNode.setCardinality((long) olapScan.getStats().getRowCount());
             if (context.getSessionVariable() != null && context.getSessionVariable().forbidUnknownColStats) {
                 for (int i = 0; i < slots.size(); i++) {
                     SlotReference slot = (SlotReference) slots.get(i);
@@ -1054,6 +1051,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             dataPartition = new DataPartition(TPartitionType.HASH_PARTITIONED, partitionExprs);
         }
         if (olapScan.getStats() != null) {
+            // Keep the optimizer estimate. SQL block rules use the scan's selected tablets separately.
             olapScanNode.setCardinality((long) olapScan.getStats().getRowCount());
         }
         // TODO: maybe we could have a better way to create fragment

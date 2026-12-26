@@ -34,6 +34,7 @@ import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TTabletStat;
 import org.apache.doris.thrift.TTabletStatResult;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -408,11 +409,13 @@ public class TabletStatMgr extends MasterDaemon {
         }
     }
 
-    private void updateTabletStat(Long beId, TTabletStatResult result) {
+    @VisibleForTesting
+    void updateTabletStat(Long beId, TTabletStatResult result) {
         TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
         if (result.isSetTabletStatList()) {
             for (TTabletStat stat : result.getTabletStatList()) {
-                if (invertedIndex.getTabletMeta(stat.getTabletId()) != null) {
+                TabletMeta meta = invertedIndex.getTabletMeta(stat.getTabletId());
+                if (meta != null) {
                     Replica replica;
                     try {
                         replica = invertedIndex.getReplica(stat.getTabletId(), beId);
@@ -428,8 +431,8 @@ public class TabletStatMgr extends MasterDaemon {
                         replica.setLocalSegmentSize(stat.getLocalSegmentSize());
                         replica.setRemoteInvertedIndexSize(stat.getRemoteIndexSize());
                         replica.setRemoteSegmentSize(stat.getRemoteSegmentSize());
-                        replica.updateRowCountReport(stat.getRowCount(),
-                                stat.isSetVisibleVersion() ? stat.getVisibleVersion() : -1);
+                        long version = stat.isSetVisibleVersion() ? stat.getVisibleVersion() : -1;
+                        replica.updateRowCountReport(stat.getRowCount(), version, meta.isChangelog());
                         replica.setTotalVersionCount(stat.getTotalVersionCount());
                         replica.setVisibleVersionCount(stat.isSetVisibleVersionCount() ? stat.getVisibleVersionCount()
                                 : stat.getTotalVersionCount());
