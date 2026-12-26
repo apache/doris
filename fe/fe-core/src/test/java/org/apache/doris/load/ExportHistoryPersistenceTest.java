@@ -39,10 +39,6 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
-import java.lang.management.LockInfo;
-import java.lang.management.ManagementFactory;
-import java.lang.management.ThreadInfo;
-import java.lang.management.ThreadMXBean;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -551,7 +547,7 @@ public class ExportHistoryPersistenceTest {
     }
 
     @Test
-    public void testPublicCleanerBackfillsOnlyReadyServingMaster() {
+    public void testPublicBackfillRunsOnlyOnReadyServingMaster() {
         int oldTtl = Config.history_job_keep_max_second;
         int oldMax = Config.max_export_history_job_num;
         try {
@@ -584,25 +580,25 @@ public class ExportHistoryPersistenceTest {
                 envStatic.when(Env::getCurrentEnv).thenReturn(current);
                 envStatic.when(Env::getServingEnv).thenReturn(otherServing);
                 envStatic.when(Env::isCheckpointThread).thenReturn(false);
-                mgr.removeOldExportJobs();
+                mgr.backfillMissingFinishTimes();
                 Assertions.assertEquals(-1, missing.getFinishTimeMs());
                 Mockito.verifyNoInteractions(editLog);
 
                 envStatic.when(Env::getServingEnv).thenReturn(current);
                 envStatic.when(Env::isCheckpointThread).thenReturn(true);
-                mgr.removeOldExportJobs();
+                mgr.backfillMissingFinishTimes();
                 Assertions.assertEquals(-1, missing.getFinishTimeMs());
                 Mockito.verifyNoInteractions(editLog);
 
                 envStatic.when(Env::isCheckpointThread).thenReturn(false);
                 Mockito.when(current.isReady()).thenReturn(false);
-                mgr.removeOldExportJobs();
+                mgr.backfillMissingFinishTimes();
                 Assertions.assertEquals(-1, missing.getFinishTimeMs());
                 Mockito.verifyNoInteractions(editLog);
 
                 Mockito.when(current.isReady()).thenReturn(true);
                 Mockito.when(current.isMaster()).thenReturn(false);
-                mgr.removeOldExportJobs();
+                mgr.backfillMissingFinishTimes();
                 Assertions.assertEquals(-1, missing.getFinishTimeMs());
                 Mockito.verifyNoInteractions(editLog);
 
@@ -611,8 +607,9 @@ public class ExportHistoryPersistenceTest {
                 mgr.unprotectAddJob(mature);
                 Mockito.when(current.isMaster()).thenReturn(true);
                 long beforeBackfill = System.currentTimeMillis();
-                mgr.removeOldExportJobs();
+                mgr.backfillMissingFinishTimes();
                 long afterBackfill = System.currentTimeMillis();
+                mgr.removeOldExportJobs();
 
                 long confirmedTime = missing.getFinishTimeMs();
                 Assertions.assertTrue(confirmedTime >= beforeBackfill);
@@ -627,7 +624,7 @@ public class ExportHistoryPersistenceTest {
                 Assertions.assertSame(future, mgr.getJob(43));
                 Assertions.assertSame(active, mgr.getJob(44));
 
-                mgr.removeOldExportJobs();
+                mgr.backfillMissingFinishTimes();
                 Assertions.assertEquals(confirmedTime, missing.getFinishTimeMs());
                 Mockito.verify(editLog, Mockito.times(1))
                         .logExportUpdateState(missing, ExportJobState.CANCELLED);
@@ -640,7 +637,7 @@ public class ExportHistoryPersistenceTest {
     }
 
     @Test
-    public void testPublicCleanerPropagatesJournalFailureBeforeCleanup() {
+    public void testFailedBackfillKeepsTimestampAndAllowsIndependentCleanup() {
         int oldTtl = Config.history_job_keep_max_second;
         int oldMax = Config.max_export_history_job_num;
         try {
@@ -651,14 +648,14 @@ public class ExportHistoryPersistenceTest {
             ExportMgr mgr = new ExportMgr();
             ExportJob missing = job(51, "journal-failure", ExportJobState.CANCELLED, -1);
             ExportJob mature = job(
-                    52, "cleanup-must-not-run", ExportJobState.FINISHED, now - 600_000);
+                    52, "independent-cleanup", ExportJobState.FINISHED, now - 600_000);
             mgr.unprotectAddJob(missing);
             mgr.unprotectAddJob(mature);
 
             Env current = Mockito.mock(Env.class);
             EditLog editLog = Mockito.mock(EditLog.class);
             IllegalStateException journalFailure =
-                    new IllegalStateException("public cleaner journal failure");
+                    new IllegalStateException("backfill journal failure");
             Mockito.when(current.getEditLog()).thenReturn(editLog);
             Mockito.when(current.getExportMgr()).thenReturn(mgr);
             Mockito.when(current.isReady()).thenReturn(true);
@@ -670,18 +667,19 @@ public class ExportHistoryPersistenceTest {
                 envStatic.when(Env::getServingEnv).thenReturn(current);
                 envStatic.when(Env::isCheckpointThread).thenReturn(false);
                 try {
-                    mgr.removeOldExportJobs();
-                    Assertions.fail("the public cleaner must propagate the journal failure");
+                    mgr.backfillMissingFinishTimes();
+                    Assertions.fail("backfill must propagate the journal failure");
                 } catch (IllegalStateException actual) {
                     Assertions.assertSame(journalFailure, actual);
                 }
             }
 
             Mockito.verify(editLog).logExportUpdateState(missing, ExportJobState.CANCELLED);
+            Assertions.assertEquals(-1, missing.getFinishTimeMs());
+            mgr.removeOldExportJobs();
             Assertions.assertSame(missing, mgr.getJob(51));
-            Assertions.assertSame(mature, mgr.getJob(52));
+            Assertions.assertNull(mgr.getJob(52));
             assertLabel(current, "journal-failure", 51L);
-            assertLabel(current, "cleanup-must-not-run", 52L);
         } finally {
             Config.history_job_keep_max_second = oldTtl;
             Config.max_export_history_job_num = oldMax;
@@ -689,8 +687,9 @@ public class ExportHistoryPersistenceTest {
     }
 
     @Test
-    public void testJournalBlocksEligibilityAndFailureStopsCleanup() throws Exception {
-        ExportMgr mgr = new ExportMgr();
+    public void testUncommittedBackfillStaysOutOfImageAndRetention() throws Exception {
+        Env source = new Env(false);
+        ExportMgr mgr = source.getExportMgr();
         ExportJob missing = job(1, "blocked", ExportJobState.CANCELLED, -1);
         mgr.unprotectAddJob(missing);
         Env env = Mockito.mock(Env.class);
@@ -707,37 +706,25 @@ public class ExportHistoryPersistenceTest {
         }).when(editLog).logExportUpdateState(missing, ExportJobState.CANCELLED);
 
         ExecutorService executor = Executors.newFixedThreadPool(2);
-        CountDownLatch eligibilityStarted = new CountDownLatch(1);
-        AtomicReference<Thread> backfillThread = new AtomicReference<>();
-        AtomicReference<Thread> eligibilityThread = new AtomicReference<>();
         Future<?> backfill = null;
-        Future<Boolean> eligibility = null;
+        Future<Image> snapshot = null;
         Throwable failure = null;
         try {
-            backfill = executor.submit(() -> {
-                backfillThread.set(Thread.currentThread());
-                mgr.backfillMissingFinishTimes(env, env, false, NOW);
-            });
+            backfill = executor.submit(() -> mgr.backfillMissingFinishTimes(env, env, false, NOW));
             Assertions.assertTrue(journalEntered.await(10, TimeUnit.SECONDS));
-            eligibility = executor.submit(() -> {
-                eligibilityThread.set(Thread.currentThread());
-                eligibilityStarted.countDown();
-                return missing.isRemovableAt(NOW + 300_000, 0);
-            });
-            Assertions.assertTrue(eligibilityStarted.await(10, TimeUnit.SECONDS));
-            ThreadInfo blocked = awaitBlockedOnMonitor(
-                    eligibilityThread.get(), missing, backfillThread.get());
-            Assertions.assertEquals(Thread.State.BLOCKED, blocked.getThreadState());
-            Assertions.assertFalse(backfill.isDone(), "journal holder must still be blocked in the edit log");
+            snapshot = executor.submit(() -> save(source, 0));
+            Image saved = snapshot.get(10, TimeUnit.SECONDS);
+            Assertions.assertEquals(-1, imageRows(saved).get(0).get("finishTimeMs").getAsLong());
+            Assertions.assertFalse(missing.isRemovableAt(NOW + 300_000, 0));
 
             journalDone.countDown();
             backfill.get(10, TimeUnit.SECONDS);
-            Assertions.assertTrue(eligibility.get(10, TimeUnit.SECONDS));
+            Assertions.assertTrue(missing.isRemovableAt(NOW + 300_000, 0));
         } catch (Throwable t) {
             failure = t;
         } finally {
             ExportHistoryRetentionTest.ConcurrentTestCleanup.finish(
-                    journalDone, executor, failure, backfill, eligibility);
+                    journalDone, executor, failure, backfill, snapshot);
         }
 
         ExportMgr failingMgr = new ExportMgr();
@@ -757,6 +744,7 @@ public class ExportHistoryPersistenceTest {
             Assertions.assertEquals("journal failure", expected.getMessage());
         }
         Assertions.assertSame(failing, failingMgr.getJob(2));
+        Assertions.assertEquals(-1, failing.getFinishTimeMs());
     }
 
     private static byte[] admit(Env env, ExportJob job) throws Exception {
@@ -922,31 +910,6 @@ public class ExportHistoryPersistenceTest {
     @SuppressWarnings("unchecked")
     private static Map<Long, Map<String, Long>> labels(Env env) {
         return Deencapsulation.getField(env.getExportMgr(), "dbTolabelToExportJobId");
-    }
-
-    private static ThreadInfo awaitBlockedOnMonitor(
-            Thread contender, Object monitor, Thread owner) throws InterruptedException {
-        Assertions.assertNotNull(contender);
-        Assertions.assertNotNull(owner);
-        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        ThreadInfo info;
-        while (true) {
-            info = threads.getThreadInfo(contender.getId(), 32);
-            if (info != null && info.getThreadState() == Thread.State.BLOCKED) {
-                LockInfo lock = info.getLockInfo();
-                if (lock != null
-                        && lock.getClassName().equals(monitor.getClass().getName())
-                        && lock.getIdentityHashCode() == System.identityHashCode(monitor)
-                        && info.getLockOwnerId() == owner.getId()) {
-                    return info;
-                }
-            }
-            if (System.nanoTime() >= deadline) {
-                Assertions.fail("eligibility thread never blocked on the target job monitor");
-            }
-            Thread.yield();
-        }
     }
 
     private static void assertImageLabelRepresentative(List<ExportJob> jobs, long expectedId) throws Exception {

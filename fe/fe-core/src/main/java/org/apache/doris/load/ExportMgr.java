@@ -276,15 +276,6 @@ public class ExportMgr {
         labelToJobId.put(job.getLabel(), job.getId());
     }
 
-    public boolean isLabelOwner(ExportJob job) {
-        readLock();
-        try {
-            return unprotectIsLabelOwner(job);
-        } finally {
-            readUnlock();
-        }
-    }
-
     private boolean unprotectIsLabelOwner(ExportJob job) {
         return Long.valueOf(job.getId()).equals(dbTolabelToExportJobId
                 .getOrDefault(job.getDbId(), Collections.emptyMap()).get(job.getLabel()));
@@ -501,7 +492,6 @@ public class ExportMgr {
 
     public void removeOldExportJobs() {
         long currentTimeMs = System.currentTimeMillis();
-        backfillMissingFinishTimes(currentTimeMs);
         writeLock();
         try {
             removeOldExportJobsUnprotected(
@@ -535,9 +525,10 @@ public class ExportMgr {
         }
     }
 
-    private void backfillMissingFinishTimes(long confirmedTimeMs) {
+    public void backfillMissingFinishTimes() {
         Env currentEnv = Env.getCurrentEnv();
-        backfillMissingFinishTimes(currentEnv, Env.getServingEnv(), Env.isCheckpointThread(), confirmedTimeMs);
+        backfillMissingFinishTimes(currentEnv, Env.getServingEnv(), Env.isCheckpointThread(),
+                System.currentTimeMillis());
     }
 
     @VisibleForTesting
@@ -598,22 +589,35 @@ public class ExportMgr {
         return result;
     }
 
-    public List<ExportJob> getJobsForImage(long currentTimeMs) {
+    public List<ExportJob.ImageEntry> snapshotJobsForImage(long currentTimeMs) {
         readLock();
         try {
-            long ttlSeconds = Config.history_job_keep_max_second;
-            int maxCount = Config.max_export_history_job_num;
-            List<ExportJob> jobs = new ArrayList<>(exportIdToJob.values());
-            Set<Long> removedIds = selectJobsToRemove(
-                    jobs, currentTimeMs, ttlSeconds, maxCount).stream()
-                    .map(ExportJob::getId).collect(Collectors.toSet());
-            return jobs.stream().filter(job -> !removedIds.contains(job.getId()))
-                    // Older readers that ignore labelOwner index the last entry for each label.
-                    .sorted(Comparator.comparing(this::unprotectIsLabelOwner))
+            // Capture replayed state and label ownership under the same lock.
+            return unprotectSelectJobsForImage(currentTimeMs).stream()
+                    .map(job -> job.snapshotForImage(unprotectIsLabelOwner(job)))
                     .collect(Collectors.toList());
         } finally {
             readUnlock();
         }
+    }
+
+    @VisibleForTesting
+    List<ExportJob> getJobsForImage(long currentTimeMs) {
+        readLock();
+        try {
+            return unprotectSelectJobsForImage(currentTimeMs);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    private List<ExportJob> unprotectSelectJobsForImage(long currentTimeMs) {
+        List<ExportJob> jobs = new ArrayList<>(exportIdToJob.values());
+        Set<Long> removedIds = selectJobsToRemove(jobs, currentTimeMs, Config.history_job_keep_max_second,
+                Config.max_export_history_job_num).stream().map(ExportJob::getId).collect(Collectors.toSet());
+        return jobs.stream().filter(job -> !removedIds.contains(job.getId()))
+                // Older readers that ignore labelOwner index the last entry for each label.
+                .sorted(Comparator.comparing(this::unprotectIsLabelOwner)).collect(Collectors.toList());
     }
 
     public void replayCreateExportJob(ExportJob job) {

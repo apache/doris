@@ -426,6 +426,7 @@ public class Env {
     private TransientTaskManager transientTaskManager;
 
     private MasterDaemon labelCleaner; // To clean old LabelInfo, ExportJobInfos
+    private MasterDaemon exportHistoryBackfill;
     private MasterDaemon txnCleaner; // To clean aborted or timeout txns
     private Daemon feDiskUpdater;  // Update fe disk info
     private Daemon replayer;
@@ -2122,6 +2123,7 @@ public class Env {
 
         // load and export job label cleaner thread
         labelCleaner.start();
+        exportHistoryBackfill.start();
 
         // domain resolver
         domainResolver.start();
@@ -2888,15 +2890,15 @@ public class Env {
 
     public long saveExportJob(CountingDataOutputStream dos, long checksum) throws IOException {
         long curTime = System.currentTimeMillis();
-        List<ExportJob> jobs = exportMgr.getJobsForImage(curTime);
+        List<ExportJob.ImageEntry> jobs = exportMgr.snapshotJobsForImage(curTime);
         int size = jobs.size();
         checksum ^= size;
         dos.writeInt(size);
-        for (ExportJob job : jobs) {
-            long jobId = job.getId();
+        for (ExportJob.ImageEntry job : jobs) {
+            long jobId = job.jobId();
             checksum ^= jobId;
             dos.writeLong(jobId);
-            job.write(dos, exportMgr.isLabelOwner(job));
+            job.write(dos);
         }
         return checksum;
     }
@@ -3160,6 +3162,12 @@ public class Env {
                 exportMgr.removeOldExportJobs();
                 deleteHandler.removeOldDeleteInfos();
                 loadManager.removeOverLimitLoadJob();
+            }
+        };
+        exportHistoryBackfill = new MasterDaemon("ExportHistoryBackfill", Config.label_clean_interval_second * 1000L) {
+            @Override
+            protected void runAfterCatalogReady() {
+                exportMgr.backfillMissingFinishTimes();
             }
         };
     }
