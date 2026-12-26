@@ -31,6 +31,7 @@
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
 #include "core/field.h"
+#include "util/simd/bits.h"
 
 namespace doris {
 
@@ -113,21 +114,19 @@ struct ColumnView {
     const size_t count;
 
     static ColumnView create(const ColumnPtr& column_ptr) {
-        const auto& [from_data_column, is_const] = unpack_if_const(column_ptr);
+        const auto* constant = check_and_get_column<ColumnConst>(*column_ptr);
+        const IColumn* data = constant ? &constant->get_data_column() : column_ptr.get();
         const NullMap* null_map = nullptr;
-        const IColumn* data = nullptr;
-        if (const auto* nullable_column =
-                    check_and_get_column<ColumnNullable>(from_data_column.get())) {
-            null_map = &nullable_column->get_null_map_data();
-            data = nullable_column->get_nested_column_ptr().get();
-        } else {
-            data = from_data_column.get();
+        if (const auto* nullable = check_and_get_column<ColumnNullable>(*data)) {
+            null_map = &nullable->get_null_map_data();
+            data = &nullable->get_nested_column();
         }
 
-        return ColumnView {.data = ColumnElementView<PType>(*data),
+        ColumnElementView<PType> elements(*data);
+        return ColumnView {.data = elements,
                            .null_map = null_map,
-                           .is_const = is_const,
-                           .count = column_ptr->size()};
+                           .is_const = constant != nullptr,
+                           .count = constant ? constant->size() : elements.size()};
     }
 
     bool is_null_at(size_t idx) const {
@@ -135,6 +134,16 @@ struct ColumnView {
             return (*null_map)[is_const ? 0 : idx];
         }
         return false;
+    }
+
+    bool only_null() const {
+        if (count == 0 || null_map == nullptr) {
+            return false;
+        }
+        if (is_const) {
+            return is_null_at(0);
+        }
+        return !simd::contain_zero(null_map->data(), count);
     }
 
     auto value_at(size_t idx) const { return data.get_element(is_const ? 0 : idx); }

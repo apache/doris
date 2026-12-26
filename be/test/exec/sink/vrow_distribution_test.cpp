@@ -406,33 +406,36 @@ TEST(VRowDistributionTest, GenerateRowsDistributionWhereClauseUInt8ColumnFilters
     auto h = _build_vrow_distribution_harness(ctx, tschema, tpartition, tlocation,
                                               tablet_sink_tuple_id, txn_id);
 
-    auto where_ctx = VExprContext::create_shared(
-            std::make_shared<MockSlotRef>(1, std::make_shared<DataTypeUInt8>()));
-    auto st = where_ctx->prepare(&ctx.state, *h->output_row_desc);
-    ASSERT_TRUE(st.ok()) << st.to_string();
-    st = where_ctx->open(&ctx.state);
-    ASSERT_TRUE(st.ok()) << st.to_string();
-    h->schema->indexes()[0]->where_clause = where_ctx;
+    auto check = [&](const ColumnPtr& filter_col, const DataTypePtr& type) {
+        auto where_ctx = VExprContext::create_shared(std::make_shared<MockSlotRef>(1, type));
+        auto st = where_ctx->prepare(&ctx.state, *h->output_row_desc);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        st = where_ctx->open(&ctx.state);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        h->schema->indexes()[0]->where_clause = where_ctx;
 
-    auto input_block = ColumnHelper::create_block<DataTypeInt32>({1, 25, 2});
-    auto filter_col_mut = ColumnUInt8::create();
-    filter_col_mut->get_data().push_back(1);
-    filter_col_mut->get_data().push_back(0);
-    filter_col_mut->get_data().push_back(1);
-    ColumnPtr filter_col = std::move(filter_col_mut);
-    input_block.insert({filter_col, std::make_shared<DataTypeUInt8>(), "f"});
+        auto input_block = ColumnHelper::create_block<DataTypeInt32>({1, 25, 2});
+        input_block.insert({filter_col, type, "f"});
 
-    std::shared_ptr<Block> converted_block;
-    std::vector<RowPartTabletIds> row_part_tablet_ids;
-    int64_t rows_stat_val = input_block.rows();
-    st = h->row_distribution.generate_rows_distribution(input_block, converted_block,
-                                                        row_part_tablet_ids, rows_stat_val);
-    ASSERT_TRUE(st.ok()) << st.to_string();
+        std::shared_ptr<Block> converted_block;
+        std::vector<RowPartTabletIds> row_part_tablet_ids;
+        int64_t rows_stat_val = input_block.rows();
+        st = h->row_distribution.generate_rows_distribution(input_block, converted_block,
+                                                            row_part_tablet_ids, rows_stat_val);
+        ASSERT_TRUE(st.ok()) << st.to_string();
 
-    ASSERT_EQ(row_part_tablet_ids.size(), 1);
-    ASSERT_EQ(row_part_tablet_ids[0].row_ids.size(), 2);
-    EXPECT_EQ(row_part_tablet_ids[0].row_ids[0], 0);
-    EXPECT_EQ(row_part_tablet_ids[0].row_ids[1], 2);
+        ASSERT_EQ(row_part_tablet_ids.size(), 1);
+        const auto& ids = row_part_tablet_ids[0];
+        ASSERT_EQ(ids.row_ids.size(), 2);
+        EXPECT_EQ(ids.row_ids[0], 0);
+        EXPECT_EQ(ids.row_ids[1], 2);
+        EXPECT_EQ(ids.partition_ids.size(), 2);
+        EXPECT_EQ(ids.tablet_ids.size(), 2);
+    };
+    auto type = std::make_shared<DataTypeUInt8>();
+    check(ColumnHelper::create_column<DataTypeUInt8>({1, 0, 1}), type);
+    check(ColumnHelper::create_nullable_column<DataTypeUInt8>({1, 1, 1}, {0, 1, 0}),
+          make_nullable(type));
 }
 
 TEST(VRowDistributionTest, AutoPartitionMissingValuesBatchingDedupAndCreatePartition) {
