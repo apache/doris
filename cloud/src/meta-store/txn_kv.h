@@ -418,12 +418,19 @@ public:
      * @brief Get the versionstamp used by the transaction.
      * Only available after a successful commit() and when enable_get_versionstamp() was called.
      * @param versionstamp output parameter to store the versionstamp
-     * @return TXN_OK for success, TXN_INVALID_ARGUMENT if not enabled, 
+     * @return TXN_OK for success, TXN_INVALID_ARGUMENT if not enabled,
      *         TXN_KEY_NOT_FOUND if not available
      **/
     virtual TxnErrorCode get_versionstamp(Versionstamp* versionstamp) {
         return TxnErrorCode::TXN_INVALID_ARGUMENT;
     }
+
+    virtual TxnErrorCode get_estimated_range_size_bytes(std::string_view begin,
+                                                        std::string_view end, int64_t* size) = 0;
+
+    virtual TxnErrorCode get_range_split_points(std::string_view begin, std::string_view end,
+                                                int64_t chunk_size,
+                                                std::vector<std::string>* split_points) = 0;
 };
 
 class RangeGetIterator {
@@ -814,6 +821,13 @@ public:
     void enable_get_versionstamp() override;
 
     TxnErrorCode get_versionstamp(Versionstamp* versionstamp) override;
+
+    TxnErrorCode get_estimated_range_size_bytes(std::string_view begin, std::string_view end,
+                                                int64_t* size) override;
+
+    TxnErrorCode get_range_split_points(std::string_view begin, std::string_view end,
+                                        int64_t chunk_size,
+                                        std::vector<std::string>* split_points) override;
 
     TxnErrorCode batch_get(std::vector<std::optional<std::string>>* res,
                            const std::vector<std::string>& keys,

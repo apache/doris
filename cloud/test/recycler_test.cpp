@@ -2548,6 +2548,12 @@ TEST(RecyclerTest, recycle_prepare_rowset_owner_change_skips_delete) {
 
 TEST(RecyclerTest, recycle_prepare_rowsets_cross_abort_batch_boundary) {
     RecyclePrepareRowsetConfigGuard config_guard(false);
+    // Disable range splitting so all 257 keys stay in one scan batch and cross kRowsetBatchGetSize.
+    auto old_enable_recycle_rowsets_by_range = config::enable_recycle_rowsets_by_range;
+    DORIS_CLOUD_DEFER {
+        config::enable_recycle_rowsets_by_range = old_enable_recycle_rowsets_by_range;
+    };
+    config::enable_recycle_rowsets_by_range = false;
 
     auto txn_kv = std::make_shared<MemTxnKv>();
     ASSERT_EQ(txn_kv->init(), 0);
@@ -2848,6 +2854,108 @@ TEST(RecyclerTest, bench_recycle_rowsets) {
     ASSERT_EQ(it->size(), 0);
     check_delete_bitmap_keys_size(txn_kv.get(), tablet_id, 0);
     check_delete_bitmap_file_size(accessor, tablet_id, 0);
+}
+
+TEST(RecyclerTest, scan_and_recycle_by_ranges) {
+    auto old_retention = config::retention_seconds;
+    auto old_pool_size = config::instance_recycler_worker_pool_size;
+    auto old_by_range = config::enable_recycle_rowsets_by_range;
+    auto old_split_num = config::recycle_rowsets_split_range_num;
+    auto old_mark = config::enable_mark_delete_rowset_before_recycle;
+    DORIS_CLOUD_DEFER {
+        config::retention_seconds = old_retention;
+        config::instance_recycler_worker_pool_size = old_pool_size;
+        config::enable_recycle_rowsets_by_range = old_by_range;
+        config::recycle_rowsets_split_range_num = old_split_num;
+        config::enable_mark_delete_rowset_before_recycle = old_mark;
+    };
+
+    config::retention_seconds = 1000;
+    config::instance_recycler_worker_pool_size = 4;
+    config::enable_recycle_rowsets_by_range = true;
+    config::recycle_rowsets_split_range_num = 4;
+    config::enable_mark_delete_rowset_before_recycle = false;
+
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr std::string_view res_id = "scan_and_recycle_by_ranges";
+    auto instance = create_recycler_test_instance(std::string(res_id));
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.begin()->second;
+
+    doris::TabletSchemaCloudPB schema;
+    schema.set_schema_version(1);
+
+    int64_t now = ::time(nullptr);
+    auto put_rowset = [&](int64_t tablet_id, int seq, int64_t creation_time) {
+        auto rs = create_rowset(std::string(res_id), tablet_id, 10001, 2, schema);
+        rs.set_rowset_id_v2(fmt::format("rs_{}_{:04d}", tablet_id, seq));
+        rs.set_creation_time(creation_time);
+        RecycleRowsetPB pb;
+        pb.set_creation_time(creation_time);
+        pb.set_expiration(creation_time);
+        pb.set_tablet_id(tablet_id);
+        pb.set_type(RecycleRowsetPB::COMPACT);
+        pb.mutable_rowset_meta()->CopyFrom(rs);
+        std::string key;
+        recycle_rowset_key({instance_id, tablet_id, rs.rowset_id_v2()}, &key);
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(key, pb.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        for (int s = 0; s < 2; ++s) {
+            ASSERT_EQ(accessor->put_file(segment_path(tablet_id, rs.rowset_id_v2(), s), "data"), 0);
+        }
+    };
+
+    for (int64_t tid = 10001; tid <= 10004; ++tid) {
+        for (int seq = 0; seq < 3; ++seq) {
+            bool unexpired = (tid == 10002 && seq < 2);
+            put_rowset(tid, seq, unexpired ? now + 2000 : now - 2000);
+        }
+    }
+
+    std::string k0;
+    std::string k_end;
+    recycle_rowset_key({instance_id, 0, ""}, &k0);
+    recycle_rowset_key({instance_id, INT64_MAX, ""}, &k_end);
+    auto ranges = recycler.split_scan_ranges(k0, k_end);
+    ASSERT_EQ(ranges.size(), 4);
+    EXPECT_EQ(ranges.front().begin_key, k0);
+    EXPECT_EQ(ranges.back().end_key, k_end);
+    for (size_t i = 0; i + 1 < ranges.size(); ++i) {
+        EXPECT_EQ(ranges[i].end_key, ranges[i + 1].begin_key);
+    }
+
+    auto sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+    sp->set_call_back("memkv::Transaction::get", [](auto&& args) {
+        auto* limit = try_any_cast<int*>(args[0]);
+        *limit = 2;
+    });
+    sp->enable_processing();
+
+    ASSERT_EQ(recycler.recycle_rowsets(), 0);
+
+    sp->clear_all_call_backs();
+    sp->disable_processing();
+
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), 10001), 0);
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), 10002), 2);
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), 10003), 0);
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), 10004), 0);
+
+    std::unique_ptr<ListIterator> list_iter;
+    ASSERT_EQ(accessor->list_directory(tablet_path_prefix(10001), &list_iter), 0);
+    EXPECT_FALSE(list_iter->has_next());
+    ASSERT_EQ(accessor->list_directory(tablet_path_prefix(10002), &list_iter), 0);
+    EXPECT_TRUE(list_iter->has_next());
 }
 
 TEST(RecyclerTest, recycle_tmp_rowsets) {
