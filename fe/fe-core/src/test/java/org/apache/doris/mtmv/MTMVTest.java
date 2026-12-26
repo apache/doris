@@ -71,6 +71,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -1581,6 +1582,36 @@ public class MTMVTest {
         List<AlterMTMV> journaled = Lists.newArrayList();
         withMockedEditLog(journaled, () -> mtmv.alignPartitionStates());
         return journaled;
+    }
+
+    @Test
+    public void testSetNameRekeysUnpartitionedPartitionStates() {
+        MTMV mtmv = buildSerializableMTMV();
+        mtmv.getIvmInfo().setEnableIvm(true);
+        Deencapsulation.setField(mtmv, "name", "mv_old");
+        Map<String, Long> indexNameToId = Deencapsulation.getField(mtmv, "indexNameToId");
+        indexNameToId.put("mv_old", 10L);
+        Deencapsulation.setField(mtmv, "partitionInfo", new SinglePartitionInfo());
+
+        MTMVPartitionState cleanState = new MTMVPartitionState(1L, 1L);
+        mtmv.alterPartitionStates(Collections.singletonMap("mv_old", cleanState));
+
+        // Direct rename: mv_old -> mv_new
+        mtmv.setName("mv_new");
+        Assertions.assertFalse(mtmv.getPartitionStates().containsKey("mv_old"));
+        MTMVPartitionState renamedState = mtmv.getPartitionStates().get("mv_new");
+        Assertions.assertNotNull(renamedState);
+        Assertions.assertEquals(1L, renamedState.getRefreshEpoch());
+        Assertions.assertEquals(1L, renamedState.getLatestEpoch());
+        Assertions.assertFalse(renamedState.isDirty());
+
+        // Chained rename (simulating REPLACE swap via temporary name): mv_new -> mv_tmp -> mv_swapped
+        mtmv.setName("mv_tmp");
+        mtmv.setName("mv_swapped");
+        MTMVPartitionState swappedState = mtmv.getPartitionStates().get("mv_swapped");
+        Assertions.assertNotNull(swappedState);
+        Assertions.assertEquals(1L, swappedState.getRefreshEpoch());
+        Assertions.assertEquals(1L, swappedState.getLatestEpoch());
     }
 
     /** Runs {@code action} against a mocked edit log and collects the payloads it journals. */
