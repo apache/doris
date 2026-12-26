@@ -31,6 +31,7 @@
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_nothing.h"
+#include "exprs/scan_batch_virtual_columns.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vexpr_fwd.h"
@@ -125,6 +126,14 @@ Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* b
     bool column_from_virtual_column_expr = false;
     if (this->_virtual_column_expr != nullptr) {
         if (col_nothing != nullptr) {
+            // FE chooses which expressions share a virtual slot. A short-circuit branch
+            // must evaluate its own rows. It can produce a constant where the full batch
+            // produces a vector, and callers such as TRIM can require a constant.
+            auto* columns = context && !selector ? context->scan_batch_virtual_columns() : nullptr;
+            const bool reuse = columns && columns->matches(block, count);
+            if (reuse && columns->lookup(_column_id, result_column)) {
+                return Status::OK();
+            }
             // Virtual column is not materialized, so we need to materialize it.
             // Note: After executing 'execute', we cannot use the column from line 120 in subsequent code,
             // because the vector might be resized during execution, causing previous references to become invalid.
@@ -132,6 +141,9 @@ Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* b
             RETURN_IF_ERROR(_virtual_column_expr->execute_column(context, block, selector, count,
                                                                  tmp_column));
             result_column = std::move(tmp_column);
+            if (reuse) {
+                columns->store(_column_id, result_column);
+            }
             column_from_virtual_column_expr = true;
 
             VLOG_DEBUG << fmt::format(

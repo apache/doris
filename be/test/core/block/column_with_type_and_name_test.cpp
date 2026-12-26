@@ -19,8 +19,12 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <vector>
+
 #include "core/column/column.h"
 #include "core/column/column_const.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
@@ -103,6 +107,48 @@ TEST(ColumnWithTypeAndNameTest, unnest_nullable_without_null_reuses_nested_colum
             column_with_type_and_name.get_nullable_column_info(), true);
 
     EXPECT_EQ(result.column.get(), nested_column.get());
+}
+
+TEST(ColumnWithTypeAndNameTest, unnest_string_with_shared_null_map_reuses_data) {
+    const std::vector<uint8_t> null_maps[] = {{0, 1}, {1, 1}, {0, 0}};
+    for (const auto& flags : null_maps) {
+        SCOPED_TRACE(::testing::PrintToString(flags));
+        // CONCAT owns the strings but shares its NULL map with a cached argument.
+        auto null_map = ColumnHelper::create_column<DataTypeUInt8>(flags);
+        ColumnWithTypeAndName input {
+                ColumnNullable::create(ColumnHelper::create_column<DataTypeString>({"x", "y"}),
+                                       null_map),
+                make_nullable(std::make_shared<DataTypeString>()), "concat"};
+        const auto& strings = input.get_nullable_column().get_nested_column();
+        const auto* chars = strings.get_data_at(0).data;
+        ASSERT_TRUE(strings.is_exclusive());
+        ASSERT_FALSE(null_map->is_exclusive());
+
+        auto result = input.unnest_nullable(input.get_nullable_column_info(), true);
+        EXPECT_EQ(result.column.get(), &strings);
+        EXPECT_EQ(result.column->get_data_at(0).data, chars);
+        EXPECT_EQ(result.column->get_data_at(0).to_string(), "x");
+        EXPECT_EQ(result.column->get_data_at(1).to_string(), "y");
+        EXPECT_EQ(input.column->is_null_at(0), flags[0]);
+        EXPECT_EQ(input.column->is_null_at(1), flags[1]);
+    }
+}
+
+TEST(ColumnWithTypeAndNameTest, unnest_repeat_counts_with_shared_null_map_defaults_on_copy) {
+    auto null_map = ColumnHelper::create_column<DataTypeUInt8>({false, true});
+    ColumnWithTypeAndName input {
+            ColumnNullable::create(ColumnHelper::create_column<DataTypeInt32>({1, 42}), null_map),
+            make_nullable(std::make_shared<DataTypeInt32>()), "counts"};
+    const auto& counts = input.get_nullable_column().get_nested_column();
+    ASSERT_TRUE(counts.is_exclusive());
+    ASSERT_FALSE(null_map->is_exclusive());
+
+    // REPEAT reads every count, even on NULL rows. Only the copy may be zeroed.
+    auto result = input.unnest_nullable(input.get_nullable_column_info(), true);
+    EXPECT_NE(result.column.get(), &counts);
+    EXPECT_EQ(result.column->get_int(0), 1);
+    EXPECT_EQ(result.column->get_int(1), 0);
+    EXPECT_EQ(counts.get_int(1), 42);
 }
 
 TEST(ColumnWithTypeAndNameTest, unnest_nullable_with_unique_nested_replaces_data_in_place) {

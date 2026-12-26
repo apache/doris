@@ -33,19 +33,22 @@ import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
-import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIGenerate;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Concat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Grouping;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.InnerProductApproximate;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IsIpAddressInRange;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.L2Distance;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.L2DistanceApproximate;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MultiMatch;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MultiMatchAny;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Sleep;
 import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
@@ -961,80 +964,53 @@ public class PushDownVirtualColumnsIntoOlapScanTest implements MemoPatternMatchS
     }
 
     @Test
-    void testOnceUniqueFunction() {
+    void testKeepApproximateDistanceSlots() {
         ConnectContext connectContext = MemoTestUtils.createConnectContext();
         connectContext.getSessionVariable().experimentalEnableVirtualSlotForCse = true;
-
-        LogicalOlapScan olapScan = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(),
-                PlanConstructor.newOlapTable(12345L, "t1", 0));
-        SlotReference id = (SlotReference) olapScan.getOutput().get(0);
-        Random random1 = new Random(new IntegerLiteral(1), new IntegerLiteral(10));
-        Random random2 = new Random(new IntegerLiteral(1), new IntegerLiteral(10));
-        Expression compareExpr = new Add(new Add(random1, random2), id);
-        LogicalFilter<LogicalOlapScan> filter = new LogicalFilter<>(
-                ImmutableSet.of(
-                        new GreaterThan(compareExpr, new IntegerLiteral(5)),
-                        new LessThan(compareExpr, new IntegerLiteral(10))
-                ),
-                olapScan);
-
-        Plan root = PlanChecker.from(connectContext, filter)
-                .applyTopDown(new PushDownVirtualColumnsIntoOlapScan())
-                .getPlan();
-        Assertions.assertInstanceOf(LogicalProject.class, root);
-        LogicalProject<?> project = (LogicalProject<?>) root;
-        Assertions.assertInstanceOf(LogicalFilter.class, project.child());
-        LogicalFilter<?> resFilter = (LogicalFilter<?>) project.child();
-        Assertions.assertInstanceOf(LogicalOlapScan.class, resFilter.child());
-        LogicalOlapScan resScan = (LogicalOlapScan) resFilter.child();
-        Assertions.assertEquals(1, resScan.getVirtualColumns().size());
-        Alias alias = (Alias) resScan.getVirtualColumns().get(0);
-        Assertions.assertEquals(compareExpr, alias.child());
-        Set<Expression> expectConjuncts = ImmutableSet.of(
-                new GreaterThan(alias.toSlot(), new IntegerLiteral(5)),
-                new LessThan(alias.toSlot(), new IntegerLiteral(10))
-        );
-        Assertions.assertEquals(expectConjuncts, resFilter.getConjuncts());
+        LogicalOlapScan scan = PlanConstructor.newLogicalOlapScan(0, "t1", 0);
+        Array vector = new Array(scan.getOutput().get(0));
+        Array query = new Array(new FloatLiteral(0.0f));
+        for (Expression distance : ImmutableList.of(new L2DistanceApproximate(vector, query),
+                new InnerProductApproximate(vector, query))) {
+            LogicalFilter<LogicalOlapScan> filter = new LogicalFilter<>(
+                    ImmutableSet.of(new GreaterThan(distance, new FloatLiteral(0.0f)),
+                            new LessThan(distance, new FloatLiteral(1.0f))), scan);
+            Plan result = PlanChecker.from(connectContext, filter)
+                    .applyTopDown(new PushDownVirtualColumnsIntoOlapScan())
+                    .getPlan();
+            Assertions.assertInstanceOf(LogicalProject.class, result);
+            LogicalOlapScan rewritten = (LogicalOlapScan) result.child(0).child(0);
+            Assertions.assertEquals(1, rewritten.getVirtualColumns().size());
+            Assertions.assertEquals(distance, rewritten.getVirtualColumns().get(0).child(0));
+        }
     }
 
     @Test
-    void testMultipleTimesUniqueFunctions() {
+    void testIndependentFunctionCalls() {
         ConnectContext connectContext = MemoTestUtils.createConnectContext();
         connectContext.getSessionVariable().experimentalEnableVirtualSlotForCse = true;
+        LogicalOlapScan scan = PlanConstructor.newLogicalOlapScan(0, "t1", 0);
+        SlotReference id = (SlotReference) scan.getOutput().get(0);
+        Random first = new Random(new IntegerLiteral(1), new IntegerLiteral(10));
+        Random second = new Random(new IntegerLiteral(1), new IntegerLiteral(10));
+        Sleep sleep = new Sleep(id);
+        AIGenerate generate = new AIGenerate(new StringLiteral("test_resource"),
+                new Cast(id, VarcharType.SYSTEM_DEFAULT));
 
-        LogicalOlapScan olapScan = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(),
-                PlanConstructor.newOlapTable(12345L, "t1", 0));
-        SlotReference id = (SlotReference) olapScan.getOutput().get(0);
-        Random random = new Random(new IntegerLiteral(1), new IntegerLiteral(10));
-        // don't extract virtual column if it contains an unique function which exists multiple times
-        // compareExpr contains  the one same `random` twice, so compareExpr cann't be a virtual column.
-        // but `random()` itself can still be a virtual column.
-        Expression compareExpr = new Add(new Add(random, random), id);
-        LogicalFilter<LogicalOlapScan> filter = new LogicalFilter<>(
-                ImmutableSet.of(
-                        new GreaterThan(compareExpr, new IntegerLiteral(5)),
-                        new LessThan(compareExpr, new IntegerLiteral(10))
-                ),
-                olapScan);
-
-        Plan root = PlanChecker.from(connectContext, filter)
-                .applyTopDown(new PushDownVirtualColumnsIntoOlapScan())
-                .getPlan();
-        Assertions.assertInstanceOf(LogicalProject.class, root);
-        LogicalProject<?> project = (LogicalProject<?>) root;
-        Assertions.assertInstanceOf(LogicalFilter.class, project.child());
-        LogicalFilter<?> resFilter = (LogicalFilter<?>) project.child();
-        Assertions.assertInstanceOf(LogicalOlapScan.class, resFilter.child());
-        LogicalOlapScan resScan = (LogicalOlapScan) resFilter.child();
-        Assertions.assertEquals(1, resScan.getVirtualColumns().size());
-        Alias alias = (Alias) resScan.getVirtualColumns().get(0);
-        Assertions.assertEquals(random, alias.child());
-        Expression newCompareExpr = new Add(new Add(alias.toSlot(), alias.toSlot()), id);
-        Set<Expression> expectConjuncts = ImmutableSet.of(
-                new GreaterThan(newCompareExpr, new IntegerLiteral(5)),
-                new LessThan(newCompareExpr, new IntegerLiteral(10))
-        );
-        Assertions.assertEquals(expectConjuncts, resFilter.getConjuncts());
+        // Cover distinct volatile identities and repeated uses of one identity.
+        // A deterministic wrapper must not hide an independent call.
+        for (Expression expr : ImmutableList.of(new Add(new Add(first, second), id),
+                new Add(new Add(first, first), id), sleep, new Not(sleep),
+                generate, new Concat(generate, new StringLiteral("!")))) {
+            LogicalFilter<LogicalOlapScan> filter = new LogicalFilter<>(
+                    ImmutableSet.of(new IsNull(expr), new EqualTo(expr, expr)), scan);
+            Plan result = PlanChecker.from(connectContext, filter)
+                    .applyTopDown(new PushDownVirtualColumnsIntoOlapScan())
+                    .getPlan();
+            Assertions.assertInstanceOf(LogicalFilter.class, result, expr.toSql());
+            Assertions.assertEquals(filter.getConjuncts(), ((LogicalFilter<?>) result).getConjuncts());
+            Assertions.assertTrue(((LogicalOlapScan) result.child(0)).getVirtualColumns().isEmpty());
+        }
     }
 
     @Test
