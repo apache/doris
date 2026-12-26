@@ -461,6 +461,15 @@ protected:
         }
     }
 
+    // Keep the complete type, including nested fields. deep_clone() supplies the children,
+    // and prepare() and open() initialize the new node's execution state.
+    struct CloneNodeTag {};
+    VExpr(CloneNodeTag, const VExpr& source)
+            : _node_type(source._node_type),
+              _opcode(source._opcode),
+              _data_type(source._data_type),
+              _fn(source._fn) {}
+
     TExprNode clone_texpr_node() const;
 
     /// Simple debug string that provides no expr subclass-specific information

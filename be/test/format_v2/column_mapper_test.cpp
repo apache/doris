@@ -2329,6 +2329,42 @@ TEST(ColumnMapperLocalizeFiltersTest, PartiallyMappedStructRootPredicateStaysAbo
     EXPECT_TRUE(request.conjuncts.empty());
 }
 
+TEST(ColumnMapperLocalizeFiltersTest, ArrayMapRequiresTableStructOrder) {
+    auto items = [](const std::string& first, const std::string& second) {
+        auto element = struct_name_col("element", {name_col(first, make_nullable(i32())),
+                                                   name_col(second, make_nullable(i32()))});
+        element.type = make_nullable(element.type);
+        auto array = array_col("items", -1, element);
+        array.type = make_nullable(array.type);
+        set_name_identifiers(&array, 0);
+        return array;
+    };
+    const auto table = items("a", "b");
+    const auto expected = name_col("expected", make_nullable(str()), 1);
+    for (bool reordered : {false, true}) {
+        const auto file = reordered ? items("b", "a") : table;
+        ASSERT_TRUE(table.type->equals(*file.type));
+        TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME},
+                                 {.independent_predicate_projection = true});
+        ASSERT_TRUE(mapper.create_mapping({table, expected}, {}, {file, expected}).ok());
+
+        // element_at(array_map(e -> try_cast(e AS STRING), items), 1) = expected
+        auto call = std::make_shared<TestFunctionExpr>(
+                "array_map", make_nullable(std::make_shared<DataTypeArray>(expected.type)),
+                TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR);
+        call->add_child(std::make_shared<TestFunctionExpr>(
+                "e -> try_cast(e AS STRING)", expected.type, TExprNodeType::LAMBDA_FUNCTION_EXPR));
+        call->add_child(table_slot(11, 0, table.type, "items"));
+        auto predicate = binary_predicate(TExprOpcode::EQ, array_element_at(call, expected.type, 1),
+                                          table_slot(12, 1, expected.type, "expected"));
+        TableFilter filter {.conjunct = VExprContext::create_shared(predicate),
+                            .global_indices = {GlobalIndex(0), GlobalIndex(1)}};
+        FileScanRequest request;
+        ASSERT_TRUE(mapper.localize_filters({filter}, &request).ok());
+        EXPECT_EQ(request.conjuncts.empty(), reordered);
+    }
+}
+
 TEST_F(ColumnMapperCastTest, NullableFileRootsKeepRequiredPredicatesAboveReader) {
     const auto uuid = make_nullable(std::make_shared<DataTypeUUID>());
     for (auto type : {TYPE_ARRAY, TYPE_MAP, TYPE_UUID}) {
