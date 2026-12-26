@@ -71,6 +71,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/txn/txn_manager.h"
 #include "udf/python/python_env.h"
+#include "udf/python/python_package_manager.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 #include "util/thrift_server.h"
@@ -1180,6 +1181,31 @@ void BaseBackendService::get_python_packages(std::vector<TPythonPackageInfo>& re
     std::vector<std::pair<std::string, std::string>> packages;
     THROW_IF_ERROR(list_installed_packages(version, &packages));
     result = manager.package_infos_to_thrift(packages);
+}
+
+void BaseBackendService::get_specific_python_package_versions(
+        TGetSpecificPythonPackageVersionsResponse& result,
+        const TGetSpecificPythonPackageVersionsRequest& request) {
+    std::vector<std::string> specific_packages;
+    Status status = [&]() -> Status {
+        PythonVersion version;
+        RETURN_IF_ERROR_OR_CATCH_EXCEPTION(
+                PythonVersionManager::instance().get_version(request.runtime_version, &version));
+        RETURN_IF_ERROR_OR_CATCH_EXCEPTION(
+                PythonPackageManager::instance().get_specific_package_versions(
+                        version, request.packages, &specific_packages));
+        return Status::OK();
+    }();
+    if (status.ok()) {
+        result.__set_specific_packages(specific_packages);
+    }
+    TStatus thrift_status = status.to_thrift();
+    if (status.is<ErrorCode::SERVICE_UNAVAILABLE>()) {
+        thrift_status.__set_status_code(TStatusCode::TOO_MANY_TASKS);
+    } else if (status.is<ErrorCode::NOT_INITIALIZED>()) {
+        thrift_status.__set_status_code(TStatusCode::UNINITIALIZED);
+    }
+    result.__set_status(thrift_status);
 }
 
 } // namespace doris

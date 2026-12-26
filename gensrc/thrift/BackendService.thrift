@@ -407,6 +407,16 @@ struct TPythonPackageInfo {
     2: optional string version
 }
 
+struct TGetSpecificPythonPackageVersionsRequest {
+    1: optional string runtime_version
+    2: optional list<string> packages
+}
+
+struct TGetSpecificPythonPackageVersionsResponse {
+    1: optional Status.TStatus status
+    2: optional list<string> specific_packages
+}
+
 service BackendService {
     AgentService.TAgentResult submit_tasks(1:list<AgentService.TAgentTaskRequest> tasks);
 
@@ -457,4 +467,8 @@ service BackendService {
 
     // Get installed pip packages for a specific Python version
     list<TPythonPackageInfo> get_python_packages(1:string python_version);
+
+    // Resolve Python package requirements to exact specific versions for CREATE FUNCTION
+    TGetSpecificPythonPackageVersionsResponse get_specific_python_package_versions(
+            1:TGetSpecificPythonPackageVersionsRequest request);
 }

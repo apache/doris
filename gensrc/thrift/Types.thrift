@@ -452,6 +452,7 @@ struct TFunction {
   19: optional string function_code
   20: optional i32 pool_size = 3
   21: optional i64 auto_suspend = 14400 // idle timeout in seconds; -1 disables suspension
+  22: optional list<string> python_packages
 
   // New FE sends true for Python functions; absent fields preserve the legacy DATETIME mapping.
   // Keep this field id reserved after removing the compatibility option.

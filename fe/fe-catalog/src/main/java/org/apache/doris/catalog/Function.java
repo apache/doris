@@ -25,6 +25,8 @@ import org.apache.doris.persist.gson.GsonUtilsCatalog;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
+import com.google.gson.JsonArray;
 import com.google.gson.annotations.SerializedName;
 import org.apache.commons.io.output.NullOutputStream;
 
@@ -118,6 +120,10 @@ public class Function implements Writable {
     protected int poolSize = 3;
     @SerializedName("as")
     protected long autoSuspend = DEFAULT_AUTO_SUSPEND_SECONDS;
+    @SerializedName("pp")
+    protected List<String> pythonPackages;
+    @SerializedName("rpp")
+    protected List<String> resolvedPythonPackages;
     @SerializedName("fc")
     protected String functionCode;
     @SerializedName("vol")
@@ -183,6 +189,8 @@ public class Function implements Writable {
         this.runtimeVersion = other.runtimeVersion;
         this.poolSize = other.poolSize;
         this.autoSuspend = other.autoSuspend;
+        setPythonPackages(other.getPythonPackages());
+        setResolvedPythonPackages(other.getResolvedPythonPackages());
         this.functionCode = other.functionCode;
         this.volatility = other.getVolatility();
     }
@@ -306,6 +314,29 @@ public class Function implements Writable {
 
     public long getAutoSuspend() {
         return autoSuspend;
+    }
+
+    public List<String> getPythonPackages() {
+        return pythonPackages == null ? ImmutableList.of() : pythonPackages;
+    }
+
+    public List<String> getResolvedPythonPackages() {
+        return resolvedPythonPackages == null ? ImmutableList.of() : resolvedPythonPackages;
+    }
+
+    public void setResolvedPythonPackages(List<String> packages) {
+        this.resolvedPythonPackages = (packages == null || packages.isEmpty()) ? null : ImmutableList.copyOf(packages);
+    }
+
+    public void setPythonPackages(List<String> pythonPackages) {
+        this.pythonPackages = (pythonPackages == null || pythonPackages.isEmpty())
+                ? null : ImmutableList.copyOf(pythonPackages);
+    }
+
+    public String formatPythonPackagesJson() {
+        JsonArray array = new JsonArray();
+        getPythonPackages().forEach(array::add);
+        return array.toString();
     }
 
     public void setAutoSuspend(long autoSuspend) {

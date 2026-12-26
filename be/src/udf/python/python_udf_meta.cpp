@@ -28,12 +28,61 @@
 
 #include "common/status.h"
 #include "format/arrow/arrow_utils.h"
+#include "udf/python/python_env.h"
 #include "util/string_util.h"
 
 namespace doris {
 
 bool PythonUDFMeta::uses_naive_datetime(const TFunction& fn) {
     return fn.__isset.enable_python_udf_arrow_time_v2 && fn.enable_python_udf_arrow_time_v2;
+}
+
+Status PythonUDFMeta::from_thrift(const TFunction& fn, PythonClientType client_type,
+                                  const DataTypes& input_types, const DataTypePtr& return_type,
+                                  const std::string& timezone, PythonUDFMeta* meta,
+                                  PythonVersion* version) {
+    *meta = PythonUDFMeta {};
+    meta->id = fn.id;
+    meta->pool_size = fn.__isset.pool_size ? fn.pool_size : 3;
+    meta->auto_suspend = fn.__isset.auto_suspend ? fn.auto_suspend : DEFAULT_AUTO_SUSPEND_SECONDS;
+    meta->packages = fn.python_packages;
+    meta->name = fn.name.function_name;
+    if (client_type == PythonClientType::UDAF) {
+        if (!fn.__isset.aggregate_fn || !fn.aggregate_fn.__isset.symbol) {
+            return Status::InvalidArgument("Python UDAF symbol is not set");
+        }
+        meta->symbol = fn.aggregate_fn.symbol;
+    } else {
+        meta->symbol = fn.scalar_fn.symbol;
+    }
+
+    if (!fn.function_code.empty()) {
+        meta->type = PythonUDFLoadType::INLINE;
+        meta->location = "inline";
+        meta->inline_code = fn.function_code;
+    } else if (!fn.hdfs_location.empty()) {
+        meta->type = PythonUDFLoadType::MODULE;
+        meta->location = fn.hdfs_location;
+        meta->checksum = fn.checksum;
+    } else {
+        meta->type = PythonUDFLoadType::UNKNOWN;
+        meta->location = "unknown";
+    }
+
+    meta->input_types = input_types;
+    meta->return_type = return_type;
+    meta->client_type = client_type;
+    meta->datetime_naive = uses_naive_datetime(fn);
+    meta->timezone = timezone;
+
+    if (!fn.__isset.runtime_version || fn.runtime_version.empty()) {
+        return Status::InvalidArgument("Python UDF runtime version is not set");
+    }
+    RETURN_IF_ERROR(PythonVersionManager::instance().get_version(fn.runtime_version, version));
+    meta->runtime_version = version->full_version;
+    RETURN_IF_ERROR(meta->check());
+    meta->always_nullable = return_type->is_nullable();
+    return Status::OK();
 }
 
 Status PythonUDFMeta::convert_types_to_schema(const DataTypes& types, const std::string& timezone,

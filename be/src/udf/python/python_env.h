@@ -20,6 +20,7 @@
 #include <gen_cpp/BackendService_types.h>
 
 #include <filesystem>
+#include <memory>
 #include <utility>
 
 #include "common/exception.h"
