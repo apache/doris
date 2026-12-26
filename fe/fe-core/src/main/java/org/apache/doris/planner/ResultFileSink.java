@@ -75,8 +75,11 @@ public class ResultFileSink extends DataSink {
         }
     }
 
-    public void setReturnSingleFileUrl(boolean returnSingleFileUrl) {
-        fileSinkOptions.setReturnSingleFileUrl(returnSingleFileUrl);
+    public void setExportResultOptions(boolean exportTask, int receiverMaxMessageSize) {
+        fileSinkOptions.setReturnSingleFileUrl(exportTask);
+        if (exportTask) {
+            fileSinkOptions.setExportResultMaxMessageSize(receiverMaxMessageSize);
+        }
     }
 
     public OutFileClause getOutFileClause() {

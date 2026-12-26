@@ -61,6 +61,8 @@
 #include "runtime/runtime_state.h"
 #include "util/mysql_row_buffer.h"
 #include "util/s3_uri.h"
+#include "util/string_util.h"
+#include "util/thrift_util.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -310,7 +312,8 @@ Status VFileResultWriter::_send_result() {
     direct_write_to_mysql_result_int(mysql_output, _file_idx);                      // FileNumber
     direct_write_to_mysql_result_int(mysql_output, _written_rows_counter->value()); // TotalRows
     direct_write_to_mysql_result_int(mysql_output, _written_data_bytes->value());   // FileSize
-    const bool single_file_export = _file_opts->return_single_file_url && _file_idx == 1;
+    const bool single_file_export =
+            _file_opts->return_single_file_url.value_or(false) && _file_idx == 1;
     std::string file_url;
     // EXPORT reads the attachment. A second copy in the row can push a long S3
     // destination over the FE's result size limit after the file is written.
@@ -330,16 +333,44 @@ Status VFileResultWriter::_send_result() {
     direct_write_to_mysql_result_string(mysql_output, formatted_write_speed.c_str(),
                                         formatted_write_speed.length()); // WriteSpeedKB
 
-    std::map<std::string, std::string> attach_infos;
-    attach_infos.insert(std::make_pair("FileNumber", std::to_string(_file_idx)));
-    attach_infos.insert(
-            std::make_pair("TotalRows", std::to_string(_written_rows_counter->value())));
-    attach_infos.insert(std::make_pair("FileSize", std::to_string(_written_data_bytes->value())));
-    attach_infos.emplace("URL", single_file_export ? _file_name : file_url);
-    attach_infos.insert(std::make_pair("WriteTimeSec", formatted_write_time));
-    attach_infos.insert(std::make_pair("WriteSpeedKB", formatted_write_speed));
+    // An explicitly ordinary OUTFILE only consumes the row. Older FEs do not set
+    // the option, so retain the attachment they used for EXPORT.
+    if (_file_opts->return_single_file_url.value_or(true)) {
+        std::string result_url = single_file_export ? _file_name : file_url;
+        // The S3 writer resolves bucket and key before opening the file. Keep the
+        // original HTTP authority for path-style clients that infer the endpoint.
+        const auto& destination = _file_opts->file_path;
+        const auto path_style = _file_opts->broker_properties.find("use_path_style");
+        if (single_file_export && _storage_type == TStorageBackendType::S3 &&
+            path_style != _file_opts->broker_properties.end() &&
+            StringCaseEqual {}(path_style->second, "true") && result_url.starts_with("s3://") &&
+            (destination.starts_with("http://") || destination.starts_with("https://"))) {
+            const size_t scheme_end = destination.find("://") + 3;
+            const size_t path_start = destination.find('/', scheme_end);
+            DORIS_CHECK(path_start != std::string::npos);
+            result_url = destination.substr(0, path_start + 1) + result_url.substr(5);
+        }
+        result->result_batch.__set_attached_infos(
+                {{"FileNumber", std::to_string(_file_idx)},
+                 {"TotalRows", std::to_string(_written_rows_counter->value())},
+                 {"FileSize", std::to_string(_written_data_bytes->value())},
+                 {"URL", std::move(result_url)},
+                 {"WriteTimeSec", formatted_write_time},
+                 {"WriteSpeedKB", formatted_write_speed}});
 
-    result->result_batch.__set_attached_infos(attach_infos);
+        // A storage-derived suffix can make the exact URL exceed a small FE
+        // receiver limit even with no duplicate URL in the result row.
+        if (single_file_export && _file_opts->export_result_max_message_size > 0) {
+            ThriftSerializer serializer(false, 1024);
+            uint32_t size = 0;
+            uint8_t* buffer = nullptr;
+            RETURN_IF_ERROR(serializer.serialize(&result->result_batch, &size, &buffer));
+            if (size > static_cast<uint32_t>(_file_opts->export_result_max_message_size)) {
+                _get_file_url(&file_url);
+                result->result_batch.attached_infos.at("URL") = file_url + '*';
+            }
+        }
+    }
     RETURN_NOT_OK_STATUS_WITH_WARN(_sinker->add_batch(_state, result),
                                    "failed to send outfile result");
     return Status::OK();

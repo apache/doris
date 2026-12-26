@@ -409,7 +409,12 @@ class ExportTestHelper {
 
     String pathStyleUri(String prefix) {
         String base = endpoint.contains("://") ? endpoint : "https://${endpoint}"
-        return "${base.replaceAll('/+$', '')}/${bucket}/${prefix}"
+        URI service = URI.create(base)
+        return "${service.scheme}://${service.rawAuthority}/${bucket}/${prefix}"
+    }
+
+    boolean usesPathStyle() {
+        return pathStyle
     }
 
     List<String> keys(String prefix) {

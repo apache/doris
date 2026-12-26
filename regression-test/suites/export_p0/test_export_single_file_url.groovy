@@ -54,9 +54,10 @@ suite("test_export_single_file_url", "p0") {
         def label = "single_file_${UUID.randomUUID().toString().replace('-', '')}"
         def directory = "regression/test_export_single_file_url/${label}/"
         def prefix = helper.uri(directory + "part_")
-        // An HTTP destination must round-trip through the resolved s3:// URL with the
-        // same endpoint settings, including when use_path_style is unset.
+        // A path-style S3 writer retains the authority for endpoint inference.
+        // Other writers report the resolved bucket or container and key.
         def destination = compression == "plain" ? helper.pathStyleUri(directory + "part_") : prefix
+        def reportedPrefix = helper.usesPathStyle() ? destination : prefix
         try {
             sql """EXPORT TABLE test_export_single_file_url TO "${destination}"
                    PROPERTIES("label" = "${label}", "format" = "${format}",
@@ -65,10 +66,10 @@ suite("test_export_single_file_url", "p0") {
             def infos = waitForExport(label)
             def info = infos[0]
             // The rest of the name is the fragment ID and zero-based file number.
-            def filename = info.url.substring(prefix.length())
+            def filename = info.url.substring(reportedPrefix.length())
             order_qt_url_metadata """SELECT '${format}', '${compression}',
                     ${infos.size()}, '${info.fileNumber}', ${info.url.contains("*")},
-                    ${info.url.startsWith(prefix)}, ${info.url.endsWith("_0.${suffix}")},
+                    ${info.url.startsWith(reportedPrefix)}, ${info.url.endsWith("_0.${suffix}")},
                     ${filename ==~ /[0-9a-f]+-[0-9a-f]+_0\..+/}"""
             def readCompression = format.startsWith("csv")
                     ? '"compress_type" = "' + compression + '",' : ""

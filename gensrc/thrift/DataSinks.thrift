@@ -168,6 +168,8 @@ struct TResultFileSinkOptions {
     23: optional i32 file_name_padding
     // Only EXPORT consumes the resolved single-file URL in the result attachment.
     24: optional bool return_single_file_url
+    // The FE's limit for deserializing one export result batch.
+    26: optional i32 export_result_max_message_size
 }
 
 struct TMemoryScratchSink {

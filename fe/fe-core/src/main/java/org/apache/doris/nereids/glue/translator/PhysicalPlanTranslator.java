@@ -822,7 +822,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
 
         // Only EXPORT reads the extra attachment. A long file suffix can otherwise
         // make an ordinary OUTFILE result exceed the receiver's message size limit.
-        resultFileSink.setReturnSingleFileUrl(context.getConnectContext().isExportTask());
+        resultFileSink.setExportResultOptions(context.getConnectContext().isExportTask(),
+                context.getConnectContext().getSessionVariable().getMaxMsgSizeOfResultReceiver());
         sinkFragment.setSink(resultFileSink);
         return sinkFragment;
     }

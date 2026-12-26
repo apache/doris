@@ -253,9 +253,58 @@ TEST_F(VFileResultWriterTest, OutfileOmitsLongSuffixFromResult) {
     ASSERT_GT(writer->_file_name.size(), 512);
     ASSERT_TRUE(writer->_send_result().ok());
     const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
-    EXPECT_EQ(0, batch.attached_infos.count("SingleFileURL"));
-    EXPECT_EQ(batch.attached_infos.at("URL"), mysql_url(batch.rows[0]));
+    EXPECT_FALSE(batch.__isset.attached_infos);
     EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*", mysql_url(batch.rows[0]));
+}
+
+TEST_F(VFileResultWriterTest, LegacyOutfileOptionsKeepAttachment) {
+    RuntimeProfile profile {"VFileResultWriterTest"};
+    _options.return_single_file_url.reset();
+    auto writer = make_writer(TStorageBackendType::BROKER);
+    writer->_state = &_state;
+    writer->_init_profile(&profile);
+    writer->_file_name = writer->_get_next_file_name();
+    ASSERT_TRUE(writer->_send_result().ok());
+    const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
+    ASSERT_TRUE(batch.__isset.attached_infos);
+    EXPECT_EQ(batch.attached_infos.at("URL"), mysql_url(batch.rows[0]));
+}
+
+TEST_F(VFileResultWriterTest, PathStyleExportKeepsEndpointAndResolvedKey) {
+    RuntimeProfile profile {"VFileResultWriterTest"};
+    _options.file_path = "https://objects.example.test:9443/bucket/part_";
+    _options.broker_properties.emplace("use_path_style", "true");
+    auto writer = make_writer(TStorageBackendType::S3);
+    writer->_state = &_state;
+    writer->_init_profile(&profile);
+    writer->_file_name = writer->_get_next_file_name();
+    const auto key = writer->_file_name.substr(
+            std::string_view("https://objects.example.test:9443/").size());
+    writer->_file_name = "s3://" + key;
+    ASSERT_TRUE(writer->_send_result().ok());
+    const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
+    EXPECT_EQ("https://objects.example.test:9443/" + key, batch.attached_infos.at("URL"));
+    EXPECT_TRUE(mysql_url(batch.rows[0]).empty());
+}
+
+TEST_F(VFileResultWriterTest, ExportFallsBackWhenExactSuffixExceedsReceiverLimit) {
+    RuntimeProfile profile {"VFileResultWriterTest"};
+    _options.file_path = "hdfs://namenode/results/part_";
+    _options.file_suffix = std::string(600, 'x');
+    _options.export_result_max_message_size = 512;
+    auto writer = make_writer(TStorageBackendType::HDFS);
+    writer->_state = &_state;
+    writer->_init_profile(&profile);
+    writer->_file_name = writer->_get_next_file_name();
+    ASSERT_GT(writer->_file_name.size(), 512);
+    ASSERT_TRUE(writer->_send_result().ok());
+    auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
+    EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*", batch.attached_infos.at("URL"));
+    EXPECT_TRUE(mysql_url(batch.rows[0]).empty());
+    ThriftSerializer serializer(false, 1024);
+    std::string bytes;
+    ASSERT_TRUE(serializer.serialize(&batch, &bytes).ok());
+    EXPECT_LT(bytes.size(), 512);
 }
 
 TEST_F(VFileResultWriterTest, ZeroAndMultipleFilesKeepWildcard) {
@@ -330,9 +379,7 @@ TEST_F(VFileResultWriterTest, SharedSenderPreservesEverySingleFileUrl) {
         EXPECT_TRUE(batch.__isset.attached_infos);
         EXPECT_EQ(expected_infos[i], batch.attached_infos);
         ASSERT_EQ(1, batch.rows.size());
-        const auto& path = expected_infos[i].at("URL");
-        EXPECT_EQ(path.substr(0, path.size() - std::string_view("0.csv").size()) + "*",
-                  mysql_url(batch.rows[0]));
+        EXPECT_TRUE(mysql_url(batch.rows[0]).empty());
     }
     EXPECT_TRUE(sinker->_result_batch_queue.empty());
     EXPECT_TRUE(sinker->_instance_rows_in_queue.empty());
