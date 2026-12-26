@@ -542,6 +542,48 @@ TEST(VRowDistributionTest, AutoPartitionMissingValuesBatchingDedupAndCreateParti
     doris::DebugPoints::instance()->clear();
 }
 
+// A partition function over constant arguments may return a const column, e.g. date_trunc over a single
+// NULL row of a nullable AUTO RANGE PARTITION column. Finding its partition compares that column with the
+// full columns of the partition keys, so it must be expanded first.
+TEST(VRowDistributionTest, AutoPartitionConstPartitionFunctionResult) {
+    OperatorContext ctx;
+    constexpr int64_t txn_id = 1;
+
+    TOlapTableSchemaParam tschema;
+    TTupleId tablet_sink_tuple_id = 0;
+    int64_t schema_index_id = 0;
+    sink_test_utils::build_desc_tbl_and_schema(ctx, tschema, tablet_sink_tuple_id, schema_index_id,
+                                               false);
+
+    auto tpartition = sink_test_utils::build_partition_param(schema_index_id);
+    tpartition.__set_enable_automatic_partition(true);
+    TExpr const_function;
+    const_function.nodes = {sink_test_utils::make_int_literal(25)};
+    tpartition.__set_partition_function_exprs({const_function});
+    auto tlocation = sink_test_utils::build_location_param();
+
+    auto h = _build_vrow_distribution_harness(ctx, tschema, tpartition, tlocation,
+                                              tablet_sink_tuple_id, txn_id);
+
+    auto input_block = ColumnHelper::create_block<DataTypeInt32>({1, 2});
+    std::shared_ptr<Block> converted_block;
+    std::vector<RowPartTabletIds> row_part_tablet_ids;
+    int64_t rows_stat_val = input_block.rows();
+    auto st = h->row_distribution.generate_rows_distribution(input_block, converted_block,
+                                                             row_part_tablet_ids, rows_stat_val);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+
+    // both rows route by the function's value 25 into partition 2 = [20, 1000), none waits for a new one
+    ASSERT_EQ(row_part_tablet_ids.size(), 1);
+    ASSERT_EQ(row_part_tablet_ids[0].row_ids.size(), 2);
+    EXPECT_EQ(row_part_tablet_ids[0].partition_ids[0], 2);
+    EXPECT_EQ(row_part_tablet_ids[0].partition_ids[1], 2);
+    EXPECT_EQ(row_part_tablet_ids[0].tablet_ids[0], 200);
+    EXPECT_EQ(row_part_tablet_ids[0].tablet_ids[1], 200);
+    ASSERT_TRUE(h->row_distribution._batching_block);
+    EXPECT_EQ(h->row_distribution._batching_block->rows(), 0);
+}
+
 TEST(VRowDistributionTest, ReplaceOverwritingPartitionInjectedRequestDedupAndReplace) {
     OperatorContext ctx;
     constexpr int64_t txn_id = 1;
