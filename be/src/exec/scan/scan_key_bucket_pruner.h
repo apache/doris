@@ -18,12 +18,11 @@
 #pragma once
 
 #include <cstdint>
-#include <memory>
 #include <vector>
 
-namespace doris {
+#include "storage/key_range.h"
 
-struct OlapScanRange;
+namespace doris {
 
 // Groups exact, single-VARCHAR scan keys by the table's HASH distribution bucket.
 // The caller must establish that this is the table's sole non-null storage and
@@ -31,12 +30,12 @@ struct OlapScanRange;
 class ScanKeyBucketPruner {
 public:
     // Returns false for non-point ranges, including ranges coalesced by max_scan_key_num.
-    bool init(const std::vector<std::unique_ptr<OlapScanRange>>& ranges, int32_t bucket_num);
+    bool init(const std::vector<RawKeyRange>& ranges, int32_t bucket_num);
 
-    const std::vector<OlapScanRange*>& ranges_for_bucket(int32_t bucket_seq) const;
+    const std::vector<const RawKeyRange*>& ranges_for_bucket(int32_t bucket_seq) const;
 
 private:
-    std::vector<std::vector<OlapScanRange*>> _bucket_ranges;
+    std::vector<std::vector<const RawKeyRange*>> _bucket_ranges;
 };
 
 } // namespace doris

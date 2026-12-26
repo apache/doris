@@ -29,7 +29,11 @@
 #include <vector>
 
 #include "storage/delete/delete_handler.h"
+#include "storage/olap_scan_common.h"
+#include "storage/rowset/beta_rowset.h"
+#include "storage/rowset/beta_rowset_reader.h"
 #include "storage/rowset/rowset_meta.h"
+#include "storage/rowset/rowset_reader_context.h"
 #include "storage/schema.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
@@ -161,25 +165,314 @@ TEST_F(TabletReaderTest, remove_delete_columns_keeps_unrelated_paths) {
 }
 
 TEST_F(TabletReaderTest, initializes_unbounded_key_ranges) {
-    auto schema = create_schema({{"k1", 10}});
-    OlapTuple upper_key;
-    upper_key.add_field(Field::create_field<TYPE_INT>(10));
-    OlapTuple lower_key;
-    lower_key.add_field(Field::create_field<TYPE_INT>(20));
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    for (const auto& [name, uid] :
+         std::vector<std::pair<std::string, int32_t>> {{"k1", 10}, {"k2", 11}}) {
+        auto* col = schema_pb.add_column();
+        col->set_unique_id(uid);
+        col->set_name(name);
+        col->set_type("INT");
+        col->set_is_key(true);
+        col->set_is_nullable(false);
+    }
+    auto two_key_schema = std::make_shared<TabletSchema>();
+    two_key_schema->init_from_pb(schema_pb);
 
-    TabletReader::ReaderParams params;
-    params.start_key.emplace_back(std::nullopt);
-    params.end_key.emplace_back(std::move(upper_key));
-    params.start_key.emplace_back(std::move(lower_key));
-    params.end_key.emplace_back(std::nullopt);
+    auto tuple1 = [](int32_t a) {
+        OlapTuple t;
+        t.add_field(Field::create_field<TYPE_INT>(a));
+        return t;
+    };
+    auto tuple2 = [](int32_t a, int32_t b) {
+        OlapTuple t;
+        t.add_field(Field::create_field<TYPE_INT>(a));
+        t.add_field(Field::create_field<TYPE_INT>(b));
+        return t;
+    };
 
-    TabletReader reader;
-    reader._tablet_schema = std::move(schema);
-    ASSERT_TRUE(reader._init_keys_param(params).ok());
-    EXPECT_FALSE(reader._keys_param.start_keys[0].has_value());
-    EXPECT_TRUE(reader._keys_param.end_keys[0].has_value());
-    EXPECT_TRUE(reader._keys_param.start_keys[1].has_value());
-    EXPECT_FALSE(reader._keys_param.end_keys[1].has_value());
+    // Unbounded single-column ranges preserve per-range inclusivity flags.
+    {
+        RawKeyRange upper_only {.lower = std::nullopt,
+                                .upper = tuple1(10),
+                                .include_lower = false,
+                                .include_upper = true};
+        RawKeyRange lower_only {.lower = tuple1(20),
+                                .upper = std::nullopt,
+                                .include_lower = true,
+                                .include_upper = false};
+        TabletReader::ReaderParams params;
+        params.key_ranges = {&upper_only, &lower_only};
+
+        TabletReader reader;
+        reader._tablet_schema = two_key_schema;
+        ASSERT_TRUE(reader._init_keys_param(params).ok());
+        ASSERT_EQ(reader._bound_key_ranges.size(), 2);
+        EXPECT_FALSE(reader._bound_key_ranges[0].has_lower());
+        EXPECT_TRUE(reader._bound_key_ranges[0].has_upper());
+        EXPECT_FALSE(reader._bound_key_ranges[0].include_lower);
+        EXPECT_TRUE(reader._bound_key_ranges[0].include_upper);
+        EXPECT_TRUE(reader._bound_key_ranges[1].has_lower());
+        EXPECT_FALSE(reader._bound_key_ranges[1].has_upper());
+        EXPECT_TRUE(reader._bound_key_ranges[1].include_lower);
+        EXPECT_FALSE(reader._bound_key_ranges[1].include_upper);
+    }
+
+    // Multiple asymmetric prefix-truncated ranges with matching wider width (2 cols) succeed.
+    {
+        RawKeyRange r0 {.lower = tuple2(1, 10),
+                        .upper = tuple1(1),
+                        .include_lower = false,
+                        .include_upper = true};
+        RawKeyRange r1 {.lower = tuple2(3, 30),
+                        .upper = tuple1(3),
+                        .include_lower = true,
+                        .include_upper = true};
+        TabletReader::ReaderParams params;
+        params.key_ranges = {&r0, &r1};
+
+        TabletReader reader;
+        reader._tablet_schema = two_key_schema;
+        ASSERT_TRUE(reader._init_keys_param(params).ok());
+        ASSERT_EQ(reader._bound_key_ranges.size(), 2);
+        EXPECT_EQ(reader._bound_key_ranges[0].lower->field_count(), 2);
+        EXPECT_EQ(reader._bound_key_ranges[0].upper->field_count(), 1);
+        EXPECT_FALSE(reader._bound_key_ranges[0].include_lower);
+        EXPECT_TRUE(reader._bound_key_ranges[0].include_upper);
+        EXPECT_EQ(reader._bound_key_ranges[1].lower->field_count(), 2);
+        EXPECT_EQ(reader._bound_key_ranges[1].upper->field_count(), 1);
+        EXPECT_TRUE(reader._bound_key_ranges[1].include_lower);
+    }
+
+    // Mismatched wider widths across ranges, empty bounds, and 0-column tuples return INVALID_ARGUMENT.
+    {
+        RawKeyRange one_col {.lower = tuple1(1),
+                             .upper = tuple1(5),
+                             .include_lower = true,
+                             .include_upper = true};
+        RawKeyRange two_col {.lower = tuple2(10, 1),
+                             .upper = tuple2(10, 9),
+                             .include_lower = true,
+                             .include_upper = true};
+        TabletReader::ReaderParams mismatch_params;
+        mismatch_params.key_ranges = {&one_col, &two_col};
+        TabletReader reader;
+        reader._tablet_schema = two_key_schema;
+        EXPECT_TRUE(reader._init_keys_param(mismatch_params).is<ErrorCode::INVALID_ARGUMENT>());
+
+        RawKeyRange no_bounds {};
+        TabletReader::ReaderParams no_bound_params;
+        no_bound_params.key_ranges = {&no_bounds};
+        EXPECT_TRUE(reader._init_keys_param(no_bound_params).is<ErrorCode::INVALID_ARGUMENT>());
+
+        RawKeyRange zero_col {.lower = OlapTuple {}, .upper = std::nullopt};
+        TabletReader::ReaderParams zero_col_params;
+        zero_col_params.key_ranges = {&zero_col};
+        EXPECT_TRUE(reader._init_keys_param(zero_col_params).is<ErrorCode::INVALID_ARGUMENT>());
+    }
+
+    // Empty ([k, k), (k, k], (k, k)) and inverted (lower > upper) ranges return INVALID_ARGUMENT,
+    // while closed point [k, k] and valid asymmetric prefix bounds succeed.
+    {
+        auto check_single = [&](const TabletSchemaSPtr& schema, const RawKeyRange& r) {
+            TabletReader::ReaderParams params;
+            params.key_ranges = {&r};
+            TabletReader reader;
+            reader._tablet_schema = schema;
+            return reader._init_keys_param(params);
+        };
+
+        EXPECT_TRUE(check_single(two_key_schema, RawKeyRange {tuple1(256), tuple1(256), true, true})
+                            .ok());
+        EXPECT_TRUE(
+                check_single(two_key_schema, RawKeyRange {tuple1(256), tuple1(256), true, false})
+                        .is<ErrorCode::INVALID_ARGUMENT>());
+        EXPECT_TRUE(
+                check_single(two_key_schema, RawKeyRange {tuple1(256), tuple1(256), false, true})
+                        .is<ErrorCode::INVALID_ARGUMENT>());
+        EXPECT_TRUE(
+                check_single(two_key_schema, RawKeyRange {tuple1(256), tuple1(256), false, false})
+                        .is<ErrorCode::INVALID_ARGUMENT>());
+        EXPECT_TRUE(check_single(two_key_schema, RawKeyRange {tuple1(512), tuple1(256), true, true})
+                            .is<ErrorCode::INVALID_ARGUMENT>());
+
+        EXPECT_TRUE(
+                check_single(two_key_schema, RawKeyRange {tuple2(1, 10), tuple1(1), true, false})
+                        .is<ErrorCode::INVALID_ARGUMENT>());
+        EXPECT_TRUE(
+                check_single(two_key_schema, RawKeyRange {tuple1(1), tuple2(1, 10), false, true})
+                        .is<ErrorCode::INVALID_ARGUMENT>());
+        EXPECT_TRUE(check_single(two_key_schema, RawKeyRange {tuple1(1), tuple2(1, 10), true, true})
+                            .ok());
+
+        auto make_str_schema = [](const std::string& type, int32_t len) {
+            TabletSchemaPB pb;
+            pb.set_keys_type(KeysType::DUP_KEYS);
+            auto* col = pb.add_column();
+            col->set_unique_id(10);
+            col->set_name("s");
+            col->set_type(type);
+            col->set_length(len);
+            col->set_index_length(len);
+            col->set_is_key(true);
+            col->set_is_nullable(false);
+            auto s = std::make_shared<TabletSchema>();
+            s->init_from_pb(pb);
+            return s;
+        };
+        auto str_tuple = []<PrimitiveType P>(std::string v) {
+            OlapTuple t;
+            t.add_field(Field::create_field<P>(std::move(v)));
+            return t;
+        };
+
+        auto varchar_schema = make_str_schema("VARCHAR", 8);
+        EXPECT_TRUE(
+                check_single(varchar_schema, RawKeyRange {str_tuple.operator()<TYPE_VARCHAR>("a"),
+                                                          str_tuple.operator()<TYPE_VARCHAR>(
+                                                                  std::string("a\x01", 2)),
+                                                          false, true})
+                        .ok());
+        EXPECT_TRUE(check_single(varchar_schema,
+                                 RawKeyRange {str_tuple.operator()<TYPE_VARCHAR>(
+                                                      std::string("a\x02", 2)),
+                                              str_tuple.operator()<TYPE_VARCHAR>("a"), true, true})
+                            .is<ErrorCode::INVALID_ARGUMENT>());
+
+        auto char_schema = make_str_schema("CHAR", 4);
+        EXPECT_TRUE(check_single(char_schema, RawKeyRange {str_tuple.operator()<TYPE_CHAR>("a"),
+                                                           str_tuple.operator()<TYPE_CHAR>(
+                                                                   std::string("a\0", 2)),
+                                                           true, false})
+                            .ok());
+        EXPECT_TRUE(check_single(char_schema, RawKeyRange {str_tuple.operator()<TYPE_CHAR>("a"),
+                                                           str_tuple.operator()<TYPE_CHAR>(
+                                                                   std::string("a\0", 2)),
+                                                           false, false})
+                            .ok());
+        EXPECT_TRUE(check_single(char_schema,
+                                 RawKeyRange {str_tuple.operator()<TYPE_CHAR>("a"),
+                                              str_tuple.operator()<TYPE_CHAR>("a"), true, false})
+                            .is<ErrorCode::INVALID_ARGUMENT>());
+
+        TabletSchemaPB date_pb;
+        date_pb.set_keys_type(DUP_KEYS);
+        date_pb.set_num_short_key_columns(1);
+        auto* date_col = date_pb.add_column();
+        date_col->set_unique_id(1);
+        date_col->set_name("dt");
+        date_col->set_type("DATE");
+        date_col->set_length(3);
+        date_col->set_index_length(3);
+        date_col->set_is_key(true);
+        date_col->set_is_nullable(false);
+        auto date_schema = std::make_shared<TabletSchema>();
+        date_schema->init_from_pb(date_pb);
+
+        VecDateTimeValue dt_hi;
+        dt_hi.unchecked_set_time(2024, 2, 1, 0, 0, 0);
+        dt_hi.cast_to_date();
+        ColumnValueRange<TYPE_DATE> dt_range("dt", false, -1, -1);
+        static_cast<void>(dt_range.add_range(SQLFilterOp::FILTER_LESS_OR_EQUAL, dt_hi));
+        OlapScanKeys scan_keys;
+        scan_keys.set_is_convertible(false);
+        bool exact_value = true;
+        bool eos = false;
+        bool should_break = false;
+        ASSERT_TRUE(scan_keys.extend_scan_key<TYPE_DATE>(dt_range, 48, &exact_value, &eos,
+                                                         &should_break));
+        ASSERT_EQ(scan_keys.key_ranges().size(), 1);
+        EXPECT_TRUE(check_single(date_schema, scan_keys.key_ranges()[0]).ok());
+    }
+}
+
+TEST_F(TabletReaderTest, beta_rowset_reader_hashes_key_ranges_without_mutating_shared_digest) {
+    auto schema = create_schema({{"k1", 10}, {"v1", 12}});
+    auto read_schema = std::make_shared<ReadSchema>(schema->columns());
+
+    auto make_empty_rowset = [&](int64_t version) {
+        RowsetMetaPB pb;
+        pb.set_rowset_id(0);
+        pb.set_rowset_id_v2(fmt::format("020000000000000{}", version));
+        pb.set_tablet_id(100);
+        pb.set_start_version(version);
+        pb.set_end_version(version);
+        pb.set_num_rows(0);
+        pb.set_num_segments(0);
+        pb.set_segments_overlap_pb(NONOVERLAPPING);
+        schema->to_schema_pb(pb.mutable_tablet_schema());
+        auto meta = std::make_shared<RowsetMeta>();
+        meta->init_from_pb(pb);
+        return std::shared_ptr<BetaRowset>(new BetaRowset(schema, meta, ""));
+    };
+
+    auto rs1 = make_empty_rowset(2);
+    auto rs2 = make_empty_rowset(3);
+
+    auto make_bound = [&](std::optional<int32_t> lo, bool inc_lo, std::optional<int32_t> hi,
+                          bool inc_hi) {
+        BoundKeyRange range;
+        range.include_lower = inc_lo;
+        range.include_upper = inc_hi;
+        if (lo.has_value()) {
+            OlapTuple t;
+            t.add_field(Field::create_field<TYPE_INT>(*lo));
+            EXPECT_TRUE(range.lower.emplace().init(schema, t).ok());
+        }
+        if (hi.has_value()) {
+            OlapTuple t;
+            t.add_field(Field::create_field<TYPE_INT>(*hi));
+            EXPECT_TRUE(range.upper.emplace().init(schema, t).ok());
+        }
+        return range;
+    };
+
+    constexpr uint64_t kBaseDigest = 0x9e3779b97f4a7c15ULL;
+    std::vector<BoundKeyRange> lower_closed;
+    lower_closed.push_back(make_bound(10, true, std::nullopt, false));
+
+    RowsetReaderContext shared_ctx;
+    shared_ctx.read_schema = read_schema;
+    shared_ctx.condition_cache_digest = kBaseDigest;
+    shared_ctx.key_ranges = &lower_closed;
+
+    BetaRowsetReader reader1(rs1);
+    BetaRowsetReader reader2(rs2);
+    std::vector<RowwiseIteratorUPtr> iters1;
+    std::vector<RowwiseIteratorUPtr> iters2;
+    ASSERT_TRUE(reader1.get_segment_iterators(&shared_ctx, &iters1).ok());
+    ASSERT_TRUE(reader2.get_segment_iterators(&shared_ctx, &iters2).ok());
+
+    EXPECT_EQ(shared_ctx.condition_cache_digest, kBaseDigest);
+    EXPECT_NE(reader1._read_options.condition_cache_digest, 0);
+    EXPECT_NE(reader1._read_options.condition_cache_digest, kBaseDigest);
+    EXPECT_EQ(reader1._read_options.condition_cache_digest,
+              reader2._read_options.condition_cache_digest);
+
+    auto compute_digest = [&](std::vector<BoundKeyRange> ranges) {
+        RowsetReaderContext ctx;
+        ctx.read_schema = read_schema;
+        ctx.condition_cache_digest = kBaseDigest;
+        ctx.key_ranges = &ranges;
+        BetaRowsetReader reader(rs1);
+        std::vector<RowwiseIteratorUPtr> iters;
+        EXPECT_TRUE(reader.get_segment_iterators(&ctx, &iters).ok());
+        return reader._read_options.condition_cache_digest;
+    };
+
+    std::vector<BoundKeyRange> upper_closed;
+    upper_closed.push_back(make_bound(std::nullopt, false, 10, true));
+    std::vector<BoundKeyRange> lower_open;
+    lower_open.push_back(make_bound(10, false, std::nullopt, false));
+    std::vector<BoundKeyRange> full_scan;
+
+    const uint64_t d_lower_closed = reader1._read_options.condition_cache_digest;
+    const uint64_t d_upper_closed = compute_digest(std::move(upper_closed));
+    const uint64_t d_lower_open = compute_digest(std::move(lower_open));
+    const uint64_t d_full_scan = compute_digest(std::move(full_scan));
+
+    std::set<uint64_t> distinct {d_lower_closed, d_upper_closed, d_lower_open, d_full_scan};
+    EXPECT_EQ(distinct.size(), 4);
 }
 
 // A delete predicate is bound to the historical column identity, not merely its name. This is

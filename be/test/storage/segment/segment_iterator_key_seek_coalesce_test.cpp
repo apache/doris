@@ -18,10 +18,12 @@
 #include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -51,9 +53,10 @@ namespace doris::segment_v2 {
 
 class SegmentIteratorKeySeekCoalesceTest : public testing::Test {
 protected:
-    Status build_segment(int num_rows = 4096) {
+    Status build_segment(int num_rows = 4096, KeysType keys_type = DUP_KEYS,
+                         bool enable_mow = false) {
         TabletSchemaPB pb;
-        pb.set_keys_type(DUP_KEYS);
+        pb.set_keys_type(keys_type);
         pb.set_sort_type(SortType::LEXICAL);
         pb.set_num_short_key_columns(1);
         pb.set_num_rows_per_row_block(128);
@@ -79,12 +82,16 @@ protected:
         _schema->init_from_pb(pb);
         _schema->set_storage_page_size(4096);
 
+        _segment.reset();
+        UniqueRowsetIdGenerator ids(UniqueId::gen_uid());
+        const RowsetId rowset_id = ids.next_id();
         auto fs = io::global_local_filesystem();
-        auto path = (_dir.path() / "coalesce.dat").string();
+        auto path = (_dir.path() / ("coalesce_" + rowset_id.to_string() + ".dat")).string();
         io::FileWriterPtr file;
         RETURN_IF_ERROR(fs->create_file(path, &file));
         VerticalSegmentWriterOptions options;
         options.num_rows_per_block = 128;
+        options.enable_unique_key_merge_on_write = enable_mow;
         TestVerticalSegmentWriter writer(file.get(), 0, _schema, nullptr, nullptr, options,
                                          nullptr);
         RETURN_IF_ERROR(writer.init());
@@ -104,8 +111,7 @@ protected:
         RETURN_IF_ERROR(writer.finalize_footer(&file_size));
         RETURN_IF_ERROR(file->close());
 
-        UniqueRowsetIdGenerator ids(UniqueId::gen_uid());
-        return Segment::open(fs, path, 100, 0, ids.next_id(), _schema, io::FileReaderOptions {},
+        return Segment::open(fs, path, 100, 0, rowset_id, _schema, io::FileReaderOptions {},
                              &_segment);
     }
 
@@ -148,11 +154,19 @@ TEST_F(SegmentIteratorKeySeekCoalesceTest, CoalescesAdjacentOrderedSeeksIntoSing
     constexpr int count = 512;
     OlapReaderStatistics stats;
     StorageReadOptions options(stats);
-    std::vector<RowCursor> points(count);
+    std::vector<BoundKeyRange> ranges;
+    ranges.reserve(count);
     for (int i = 0; i < count; ++i) {
-        ASSERT_TRUE(init_key(points[i], (first + i) * 2).ok());
-        options.key_ranges.emplace_back(&points[i], true, &points[i], true);
+        RowCursor point;
+        ASSERT_TRUE(init_key(point, (first + i) * 2).ok());
+        BoundKeyRange range;
+        range.lower.emplace(point.clone());
+        range.upper.emplace(std::move(point));
+        range.include_lower = true;
+        range.include_upper = true;
+        ranges.push_back(std::move(range));
     }
+    options.key_ranges = ranges;
 
     auto* sync_point = SyncPoint::get_instance();
     const bool was_enabled = sync_point->get_enable();
@@ -178,7 +192,7 @@ TEST_F(SegmentIteratorKeySeekCoalesceTest, CoalescesAdjacentOrderedSeeksIntoSing
     std::iota(expected.begin(), expected.end(), first);
     ASSERT_TRUE(scan(options, rows).ok());
     EXPECT_EQ(intervals, 1);
-    EXPECT_LT(capacity, points.size());
+    EXPECT_LT(capacity, ranges.size());
     EXPECT_EQ(rows, expected);
     EXPECT_EQ(stats.rows_key_range_filtered, 4096 - count);
 }
@@ -189,10 +203,22 @@ TEST_F(SegmentIteratorKeySeekCoalesceTest, UnionsDisjointUnorderedOverlappingAnd
     constexpr int last = 2048;
     OlapReaderStatistics stats;
     StorageReadOptions options(stats);
-    std::vector<RowCursor> points((last - first) / 2);
-    for (int i = static_cast<int>(points.size()) - 1; i >= 0; --i) {
-        ASSERT_TRUE(init_key(points[i], (first + 2 * i) * 2).ok());
-        options.key_ranges.emplace_back(&points[i], true, &points[i], true);
+    const int num_points = (last - first) / 2;
+    std::vector<BoundKeyRange> ranges;
+    ranges.reserve(num_points + 4);
+    RowCursor dup_point;
+    for (int i = num_points - 1; i >= 0; --i) {
+        RowCursor point;
+        ASSERT_TRUE(init_key(point, (first + 2 * i) * 2).ok());
+        if (i == 0) {
+            dup_point = point.clone();
+        }
+        BoundKeyRange range;
+        range.lower.emplace(point.clone());
+        range.upper.emplace(std::move(point));
+        range.include_lower = true;
+        range.include_upper = true;
+        ranges.push_back(std::move(range));
     }
     // Reverse-ordered alternating points, a duplicate, a bridging half-open interval,
     // an empty half-open interval, and a point seek landing between existing keys.
@@ -202,10 +228,19 @@ TEST_F(SegmentIteratorKeySeekCoalesceTest, UnionsDisjointUnorderedOverlappingAnd
     ASSERT_TRUE(init_key(lower, (first + 1) * 2).ok());
     ASSERT_TRUE(init_key(upper, (first + 4) * 2).ok());
     ASSERT_TRUE(init_key(missing, (first + 1) * 2 + 1).ok());
-    options.key_ranges.emplace_back(&points.front(), true, &points.front(), true);
-    options.key_ranges.emplace_back(&lower, true, &upper, false);
-    options.key_ranges.emplace_back(&upper, true, &upper, false);
-    options.key_ranges.emplace_back(&missing, true, &missing, true);
+    auto push_range = [&](RowCursor lo, bool inc_lo, RowCursor hi, bool inc_hi) {
+        BoundKeyRange range;
+        range.lower.emplace(std::move(lo));
+        range.upper.emplace(std::move(hi));
+        range.include_lower = inc_lo;
+        range.include_upper = inc_hi;
+        ranges.push_back(std::move(range));
+    };
+    push_range(dup_point.clone(), true, std::move(dup_point), true);
+    push_range(std::move(lower), true, upper.clone(), false);
+    push_range(upper.clone(), true, std::move(upper), false);
+    push_range(missing.clone(), true, std::move(missing), true);
+    options.key_ranges = ranges;
 
     std::vector<int32_t> expected;
     for (int id = first; id < last; ++id) {
@@ -226,11 +261,12 @@ TEST_F(SegmentIteratorKeySeekCoalesceTest, SingleRangeAndAllEmptySeeks) {
     {
         OlapReaderStatistics stats;
         StorageReadOptions options(stats);
-        RowCursor lo;
-        RowCursor hi;
-        ASSERT_TRUE(init_key(lo, 1024 * 2).ok());
-        ASSERT_TRUE(init_key(hi, 2048 * 2).ok());
-        options.key_ranges.emplace_back(&lo, true, &hi, false);
+        BoundKeyRange range;
+        ASSERT_TRUE(init_key(range.lower.emplace(), 1024 * 2).ok());
+        ASSERT_TRUE(init_key(range.upper.emplace(), 2048 * 2).ok());
+        range.include_lower = true;
+        range.include_upper = false;
+        options.key_ranges = std::span<const BoundKeyRange>(&range, 1);
         std::vector<int32_t> rows;
         std::vector<int32_t> expected(1024);
         std::iota(expected.begin(), expected.end(), 1024);
@@ -243,16 +279,43 @@ TEST_F(SegmentIteratorKeySeekCoalesceTest, SingleRangeAndAllEmptySeeks) {
     {
         OlapReaderStatistics stats;
         StorageReadOptions options(stats);
-        RowCursor missing1;
-        RowCursor missing2;
-        ASSERT_TRUE(init_key(missing1, 1001).ok());
-        ASSERT_TRUE(init_key(missing2, 2001).ok());
-        options.key_ranges.emplace_back(&missing1, true, &missing1, true);
-        options.key_ranges.emplace_back(&missing2, true, &missing2, true);
+        std::array<BoundKeyRange, 2> ranges;
+        ASSERT_TRUE(init_key(ranges[0].lower.emplace(), 1001).ok());
+        ranges[0].upper.emplace(ranges[0].lower->clone());
+        ranges[0].include_lower = true;
+        ranges[0].include_upper = true;
+        ASSERT_TRUE(init_key(ranges[1].lower.emplace(), 2001).ok());
+        ranges[1].upper.emplace(ranges[1].lower->clone());
+        ranges[1].include_lower = true;
+        ranges[1].include_upper = true;
+        options.key_ranges = ranges;
         std::vector<int32_t> rows;
         ASSERT_TRUE(scan(options, rows).ok());
         EXPECT_TRUE(rows.empty());
         EXPECT_EQ(stats.rows_key_range_filtered, 4096);
+    }
+}
+
+TEST_F(SegmentIteratorKeySeekCoalesceTest, UnboundedRanges) {
+    for (bool is_mow : {false, true}) {
+        SCOPED_TRACE(is_mow ? "UNIQUE_KEYS MoW PK index" : "DUP_KEYS short-key index");
+        ASSERT_TRUE(build_segment(4096, is_mow ? UNIQUE_KEYS : DUP_KEYS, is_mow).ok());
+        // Open-ended (-inf, 4] U [4093*2, +inf) selects [0, 1, 2, 4093, 4094, 4095].
+        OlapReaderStatistics stats;
+        StorageReadOptions options(stats);
+        options.enable_unique_key_merge_on_write = is_mow;
+        std::array<BoundKeyRange, 2> ranges;
+        ASSERT_TRUE(init_key(ranges[0].upper.emplace(), 4).ok());
+        ranges[0].include_upper = true;
+        ASSERT_TRUE(init_key(ranges[1].lower.emplace(), 4093 * 2).ok());
+        ranges[1].include_lower = true;
+        options.key_ranges = ranges;
+        std::vector<int32_t> rows;
+        ASSERT_TRUE(scan(options, rows).ok());
+        if (is_mow) {
+            EXPECT_NE(_segment->get_primary_key_index(), nullptr);
+        }
+        EXPECT_EQ(rows, (std::vector<int32_t> {0, 1, 2, 4093, 4094, 4095}));
     }
 }
 

@@ -25,7 +25,7 @@
 #include "common/status.h"
 #include "io/io_common.h"
 #include "storage/iterators.h"
-#include "storage/olap_tuple.h"
+#include "storage/key_range.h"
 #include "storage/rowset/rowset_fwd.h"
 #include "storage/simple_rowid_conversion.h"
 #include "storage/tablet/tablet_fwd.h"
@@ -50,12 +50,7 @@ using VerticalCompactionProgressCallback =
 
 class Merger {
 public:
-    struct KeyRange {
-        std::optional<OlapTuple> lower_key;
-        std::optional<OlapTuple> upper_key;
-        bool lower_inclusive = false;
-        bool upper_inclusive = false;
-    };
+    using KeyRange = RawKeyRange;
 
     struct Statistics {
         int64_t cloud_local_read_time = 0;

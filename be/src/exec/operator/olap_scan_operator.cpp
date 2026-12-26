@@ -737,17 +737,6 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
         _output_column_ids.emplace(uid);
     }
 
-    // Step 3: convert accumulated scan key pairs into OlapScanRange objects.
-    // Each OlapScanRange carries real begin/end OlapTuples with has_lower_bound = true.
-    RETURN_IF_ERROR(_scan_keys.get_key_range(&_cond_ranges));
-    // If no key predicates were pushed down, _cond_ranges is empty.
-    // Create a single default-constructed OlapScanRange (has_lower_bound = false)
-    // to represent a full table scan.  Consumers detect this and skip pushing
-    // key range to the tablet reader.
-    if (_cond_ranges.empty()) {
-        _cond_ranges.emplace_back(new doris::OlapScanRange());
-    }
-
     // Filter out tablets whose partitions or buckets have been pruned by runtime filters.
     //
     // TODO(rf-partition-prune): this happens after OlapScanLocalState::init()
@@ -795,19 +784,24 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
         }
     }
 
-    // Keep the full-scan placeholder in the fallback list. An empty routed list
-    // means this tablet has no matching keys and must not create a scanner.
-    std::vector<OlapScanRange*> key_ranges;
-    for (auto& range : _cond_ranges) {
-        key_ranges.push_back(range.get());
+    // A nullptr entry in tablet_key_ranges means ScanKeyBucketPruner routed no keys to that
+    // bucket, so the tablet is skipped without creating a scanner. A non-null pointer to an
+    // empty vector represents a full table scan (no key predicates). Ranges are owned by
+    // _scan_keys, which outlives all scanners.
+    const auto& scan_key_ranges = _scan_keys.key_ranges();
+    std::vector<const RawKeyRange*> key_ranges;
+    key_ranges.reserve(scan_key_ranges.size());
+    for (const auto& range : scan_key_ranges) {
+        key_ranges.push_back(&range);
     }
-    std::vector<const std::vector<OlapScanRange*>*> tablet_key_ranges(_tablets.size(), &key_ranges);
+    std::vector<const std::vector<const RawKeyRange*>*> tablet_key_ranges(_tablets.size(),
+                                                                          &key_ranges);
     ScanKeyBucketPruner bucket_pruner;
     if (p._olap_scan_node.__isset.enable_scan_key_bucket_prune &&
         p._olap_scan_node.enable_scan_key_bucket_prune) {
         const int32_t bucket_num = _scan_ranges.front()->bucket_num;
         DORIS_CHECK_GT(bucket_num, 0);
-        if (bucket_pruner.init(_cond_ranges, bucket_num)) {
+        if (bucket_pruner.init(scan_key_ranges, bucket_num)) {
             int64_t routed_ranges = 0;
             for (size_t i = 0; i < _scan_ranges.size(); ++i) {
                 const auto& range = *_scan_ranges[i];
@@ -815,8 +809,9 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                 DORIS_CHECK_EQ(range.bucket_num, bucket_num);
                 DORIS_CHECK_GE(range.bucket_seq, 0);
                 DORIS_CHECK_LT(range.bucket_seq, bucket_num);
-                tablet_key_ranges[i] = &bucket_pruner.ranges_for_bucket(range.bucket_seq);
-                routed_ranges += tablet_key_ranges[i]->size();
+                const auto& routed = bucket_pruner.ranges_for_bucket(range.bucket_seq);
+                routed_ranges += routed.size();
+                tablet_key_ranges[i] = routed.empty() ? nullptr : &routed;
             }
             COUNTER_SET(
                     ADD_COUNTER(custom_profile(), "ScanKeyRangesBeforeBucketPrune", TUnit::UNIT),
@@ -894,7 +889,8 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
 
     int scanners_per_tablet = std::max(1, 64 / (int)_scan_ranges.size());
     for (size_t scan_range_idx = 0; scan_range_idx < _scan_ranges.size(); scan_range_idx++) {
-        if (tablet_key_ranges[scan_range_idx]->empty()) {
+        const auto* ranges = tablet_key_ranges[scan_range_idx];
+        if (ranges == nullptr) {
             continue;
         }
         const auto& palo_scan_range = *_scan_ranges[scan_range_idx];
@@ -917,7 +913,6 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
         int64_t version = 0;
         std::from_chars(palo_scan_range.version.data(),
                         palo_scan_range.version.data() + palo_scan_range.version.size(), version);
-        const auto* ranges = tablet_key_ranges[scan_range_idx];
         int size_based_scanners_per_tablet = 1;
 
         if (config::doris_scan_range_max_mb > 0) {
@@ -929,13 +924,10 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                 std::max(1, (int)ranges->size() /
                                     std::min(scanners_per_tablet, size_based_scanners_per_tablet));
         int64_t num_ranges = ranges->size();
-        for (int64_t i = 0; i < num_ranges;) {
-            std::vector<doris::OlapScanRange*> scanner_ranges;
-            scanner_ranges.push_back((*ranges)[i]);
-            ++i;
-            for (int64_t j = 1; i < num_ranges && j < ranges_per_scanner &&
-                                (*ranges)[i]->end_include == (*ranges)[i - 1]->end_include;
-                 ++j, ++i) {
+        int64_t i = 0;
+        do {
+            std::vector<const RawKeyRange*> scanner_ranges;
+            for (int64_t j = 0; i < num_ranges && j < ranges_per_scanner; ++j, ++i) {
                 scanner_ranges.push_back((*ranges)[i]);
             }
 
@@ -948,7 +940,7 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                     this, OlapScanner::Params {
                                   state(),
                                   _scanner_profile.get(),
-                                  scanner_ranges,
+                                  std::move(scanner_ranges),
                                   _tablets[scan_range_idx].tablet,
                                   version,
                                   _read_sources[scan_range_idx],
@@ -969,7 +961,7 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                                   nullptr,
                           });
             scanners->push_back(std::move(scanner));
-        }
+        } while (i < num_ranges);
     }
     _tablets.clear();
     _read_sources.clear();
@@ -1325,9 +1317,9 @@ inline std::string push_down_agg_to_string(const TPushAggOp::type& op) {
 ///     k1: fixed_values = {1, 2}
 ///     k2: fixed_values = {10}
 ///   After extend_scan_key(k1):
-///     _begin_scan_keys = [(1), (2)]        _end_scan_keys = [(1), (2)]
+///     _key_ranges = [[(1), (1)], [(2), (2)]]
 ///   After extend_scan_key(k2):
-///     _begin_scan_keys = [(1,10), (2,10)]  _end_scan_keys = [(1,10), (2,10)]
+///     _key_ranges = [[(1,10), (1,10)], [(2,10), (2,10)]]
 ///
 /// Loop terminates when:
 ///   - A key column has no predicate (break)
@@ -1335,7 +1327,7 @@ inline std::string push_down_agg_to_string(const TPushAggOp::type& op) {
 ///   - The ColumnValueRange is provably empty (eos)
 ///   - The fixed-value set exceeds max_scan_key_num (should_break or fall back to range)
 ///
-/// At the end, _scan_keys.get_key_range() converts these into OlapScanRange objects.
+/// At the end, _scan_keys.key_ranges() exposes the unified RawKeyRange list.
 Status OlapScanLocalState::_build_key_ranges_and_filters() {
     auto& p = _parent->cast<OlapScanOperatorX>();
     if (p._push_down_agg_type == TPushAggOp::NONE ||
@@ -1374,25 +1366,22 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
             bool is_fixed_value_range = false;
 
             RETURN_IF_ERROR(std::visit(
-                    [&](auto&& range) {
-                        // make a copy or range and pass to extend_scan_key, keep the range unchanged
-                        // because extend_scan_key method may change the first parameter.
-                        // but the original range may be converted to olap filters, if it's not a exact_range.
-                        auto temp_range = range;
+                    [&](const auto& range) {
                         if (range.get_fixed_value_size() <= p._max_pushdown_conditions_per_column) {
-                            RETURN_IF_ERROR(
-                                    _scan_keys.extend_scan_key(temp_range, p._max_scan_key_num,
-                                                               &exact_range, &eos, &should_break));
+                            RETURN_IF_ERROR(_scan_keys.extend_scan_key(
+                                    range, p._max_scan_key_num, &exact_range, &eos, &should_break));
                             if (exact_range) {
                                 key_to_erase = iter->first;
                                 is_fixed_value_range = range.is_fixed_value_range();
                             }
                         } else {
-                            // if exceed max_pushdown_conditions_per_column, use whole_value_rang instead
-                            // and will not erase from _slot_id_to_value_range, it must be not exact_range
-                            temp_range.set_whole_value_range();
+                            // Exceeded max_pushdown_conditions_per_column: pass a whole range
+                            // without copying the fixed value set, and do not erase predicates.
+                            std::decay_t<decltype(range)> whole_range(
+                                    range.column_name(), range.is_nullable_col(), range.precision(),
+                                    range.scale());
                             RETURN_IF_ERROR(
-                                    _scan_keys.extend_scan_key(temp_range, p._max_scan_key_num,
+                                    _scan_keys.extend_scan_key(whole_range, p._max_scan_key_num,
                                                                &exact_range, &eos, &should_break));
                         }
                         return Status::OK();

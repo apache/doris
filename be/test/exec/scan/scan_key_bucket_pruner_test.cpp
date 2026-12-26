@@ -20,17 +20,20 @@
 #include <gtest/gtest.h>
 
 #include "core/column/column_string.h"
-#include "storage/olap_utils.h"
+#include "storage/key_range.h"
 
 namespace doris {
 namespace {
 
-std::unique_ptr<OlapScanRange> varchar_point(const std::string& value) {
-    auto range = std::make_unique<OlapScanRange>();
-    range->has_lower_bound = range->has_upper_bound = true;
-    range->begin_scan_range.add_field(Field::create_field<TYPE_VARCHAR>(value));
-    range->end_scan_range.add_field(Field::create_field<TYPE_VARCHAR>(value));
-    return range;
+RawKeyRange varchar_point(const std::string& value) {
+    OlapTuple tuple;
+    tuple.add_field(Field::create_field<TYPE_VARCHAR>(value));
+    return RawKeyRange {
+            .lower = tuple,
+            .upper = tuple,
+            .include_lower = true,
+            .include_upper = true,
+    };
 }
 
 } // namespace
@@ -41,7 +44,8 @@ TEST(ScanKeyBucketPrunerTest, MatchesDistributionHashAndPreservesRangeIdentity) 
     // Python zlib.crc32(bytes) % 128, independent of the routing implementation.
     const std::vector<uint32_t> expected_buckets {0, 67, 76, 113, 55};
     auto column = ColumnString::create();
-    std::vector<std::unique_ptr<OlapScanRange>> ranges;
+    std::vector<RawKeyRange> ranges;
+    ranges.reserve(values.size());
     for (const auto& value : values) {
         ranges.push_back(varchar_point(value));
         column->insert_data(value.data(), value.size());
@@ -60,55 +64,56 @@ TEST(ScanKeyBucketPrunerTest, MatchesDistributionHashAndPreservesRangeIdentity) 
         EXPECT_EQ(hashes[i] % 128, expected_buckets[i]);
         const auto& routed = pruner.ranges_for_bucket(expected_buckets[i]);
         ASSERT_EQ(routed.size(), 1);
-        EXPECT_EQ(routed.front(), ranges[i].get());
+        EXPECT_EQ(routed.front(), &ranges[i]);
     }
     EXPECT_TRUE(pruner.ranges_for_bucket(1).empty());
 }
 
 TEST(ScanKeyBucketPrunerTest, KeepsDuplicatesAndBucketLocalOrder) {
-    std::vector<std::unique_ptr<OlapScanRange>> ranges;
+    std::vector<RawKeyRange> ranges;
     ranges.push_back(varchar_point("a"));
     ranges.push_back(varchar_point("a"));
     ScanKeyBucketPruner pruner;
     ASSERT_TRUE(pruner.init(ranges, 128));
     EXPECT_EQ(pruner.ranges_for_bucket(67),
-              (std::vector<OlapScanRange*> {ranges[0].get(), ranges[1].get()}));
+              (std::vector<const RawKeyRange*> {&ranges[0], &ranges[1]}));
 }
 
 TEST(ScanKeyBucketPrunerTest, RejectsIntervalsAndUnsupportedKeys) {
     ScanKeyBucketPruner pruner;
-    std::vector<std::unique_ptr<OlapScanRange>> ranges;
+    std::vector<RawKeyRange> ranges;
+    EXPECT_FALSE(pruner.init(ranges, 128));
     ranges.push_back(varchar_point("a"));
-    auto check_fallback = [&](std::unique_ptr<OlapScanRange> range) {
+    auto check_fallback = [&](RawKeyRange range) {
         ASSERT_TRUE(pruner.init(ranges, 128));
         ranges.push_back(std::move(range));
         EXPECT_FALSE(pruner.init(ranges, 128));
         ranges.pop_back();
     };
-    check_fallback(std::make_unique<OlapScanRange>());
+    check_fallback(RawKeyRange {});
     auto range = varchar_point("b");
-    range->end_scan_range.get_field(0) = Field::create_field<TYPE_VARCHAR>("z");
+    range.upper->get_field(0) = Field::create_field<TYPE_VARCHAR>("z");
     check_fallback(std::move(range));
     range = varchar_point("b");
-    range->begin_include = false;
+    range.include_lower = false;
     check_fallback(std::move(range));
     range = varchar_point("b");
-    range->end_include = false;
+    range.include_upper = false;
     check_fallback(std::move(range));
     range = varchar_point("b");
-    range->has_upper_bound = false;
+    range.upper.reset();
     check_fallback(std::move(range));
     range = varchar_point("b");
-    range->begin_scan_range.add_null();
-    range->end_scan_range.add_null();
+    range.lower->add_null();
+    range.upper->add_null();
     check_fallback(std::move(range));
     range = varchar_point("b");
-    range->begin_scan_range.get_field(0) = Field(TYPE_NULL);
-    range->end_scan_range.get_field(0) = Field(TYPE_NULL);
+    range.lower->get_field(0) = Field(TYPE_NULL);
+    range.upper->get_field(0) = Field(TYPE_NULL);
     check_fallback(std::move(range));
     range = varchar_point("b");
-    range->begin_scan_range.get_field(0) = Field::create_field<TYPE_INT>(1);
-    range->end_scan_range.get_field(0) = Field::create_field<TYPE_INT>(1);
+    range.lower->get_field(0) = Field::create_field<TYPE_INT>(1);
+    range.upper->get_field(0) = Field::create_field<TYPE_INT>(1);
     check_fallback(std::move(range));
 }
 

@@ -93,42 +93,6 @@ Status TabletReader::_capture_rs_readers(const ReaderParams& read_params) {
                                      _tablet->tablet_id());
     }
 
-    bool eof = false;
-    bool is_lower_key_included = _keys_param.start_key_include;
-    bool is_upper_key_included = _keys_param.end_key_include;
-
-    DORIS_CHECK_EQ(_keys_param.start_keys.size(), _keys_param.end_keys.size());
-    for (int i = 0; i < _keys_param.start_keys.size(); ++i) {
-        const auto& start_key = _keys_param.start_keys[i];
-        const auto& end_key = _keys_param.end_keys[i];
-        if (start_key.has_value() && end_key.has_value()) {
-            if (!is_lower_key_included) {
-                if (compare_row_key(*start_key, *end_key) >= 0) {
-                    VLOG_NOTICE << "return EOF when lower key not include"
-                                << ", start_key=" << start_key->to_string()
-                                << ", end_key=" << end_key->to_string();
-                    eof = true;
-                    break;
-                }
-            } else {
-                if (compare_row_key(*start_key, *end_key) > 0) {
-                    VLOG_NOTICE << "return EOF when lower key include="
-                                << ", start_key=" << start_key->to_string()
-                                << ", end_key=" << end_key->to_string();
-                    eof = true;
-                    break;
-                }
-            }
-        }
-
-        _is_lower_keys_included.push_back(is_lower_key_included);
-        _is_upper_keys_included.push_back(is_upper_key_included);
-    }
-
-    if (eof) {
-        return Status::EndOfFile("reach end of scan range. tablet={}", _tablet->tablet_id());
-    }
-
     bool need_ordered_result = true;
     if (read_params.reader_type == ReaderType::READER_QUERY) {
         if (_tablet_schema->keys_type() == DUP_KEYS) {
@@ -173,10 +137,7 @@ Status TabletReader::_capture_rs_readers(const ReaderParams& read_params) {
             !_orderby_key_columns.empty() ? &_orderby_key_columns : nullptr;
     _reader_context.predicates = &_col_predicates;
     _reader_context.value_predicates = &_value_col_predicates;
-    _reader_context.lower_bound_keys = &_keys_param.start_keys;
-    _reader_context.is_lower_keys_included = &_is_lower_keys_included;
-    _reader_context.upper_bound_keys = &_keys_param.end_keys;
-    _reader_context.is_upper_keys_included = &_is_upper_keys_included;
+    _reader_context.key_ranges = &_bound_key_ranges;
     _reader_context.delete_handler = &_delete_handler;
     _reader_context.stats = &_stats;
     _reader_context.use_page_cache = read_params.use_page_cache;
@@ -265,81 +226,66 @@ Status TabletReader::_init_params(const ReaderParams& read_params) {
 
 Status TabletReader::_init_keys_param(const ReaderParams& read_params) {
     SCOPED_RAW_TIMER(&_stats.tablet_reader_init_keys_param_timer_ns);
-    if (read_params.start_key.size() != read_params.end_key.size()) {
-        return Status::Error<INVALID_ARGUMENT>(
-                "The number of start keys does not equal the number of end keys: {} vs {}",
-                read_params.start_key.size(), read_params.end_key.size());
-    }
-    if (read_params.start_key.empty()) {
+    _bound_key_ranges.clear();
+    if (read_params.key_ranges.empty()) {
         return Status::OK();
     }
 
-    _keys_param.start_key_include = read_params.start_key_include;
-    _keys_param.end_key_include = read_params.end_key_include;
-
-    size_t start_key_size = read_params.start_key.size();
-    std::vector<std::optional<RowCursor>>(start_key_size).swap(_keys_param.start_keys);
-
-    const OlapTuple* first_key =
-            read_params.start_key.front().has_value() ? &*read_params.start_key.front()
-            : read_params.end_key.front().has_value() ? &*read_params.end_key.front()
-                                                      : nullptr;
-    if (first_key == nullptr) {
-        return Status::Error<INVALID_ARGUMENT>("A key range must have at least one bound");
-    }
-    size_t scan_key_size = first_key->size();
-    if (scan_key_size > _tablet_schema->num_columns()) {
-        return Status::Error<INVALID_ARGUMENT>(
-                "Input param are invalid. Column count is bigger than num_columns of schema. "
-                "column_count={}, schema.num_columns={}",
-                scan_key_size, _tablet_schema->num_columns());
-    }
-
-    for (size_t i = 0; i < start_key_size; ++i) {
-        if (!read_params.start_key[i].has_value()) {
-            continue;
-        }
-        if (read_params.start_key[i]->size() != scan_key_size) {
-            return Status::Error<INVALID_ARGUMENT>(
-                    "The start_key.at({}).size={}, not equals the scan_key_size={}", i,
-                    read_params.start_key[i]->size(), scan_key_size);
-        }
-
-        auto& start_key = _keys_param.start_keys[i].emplace();
-        Status res = start_key.init(_tablet_schema, *read_params.start_key[i]);
-        if (!res.ok()) {
-            LOG(WARNING) << "fail to init row cursor. res = " << res;
-            return res;
-        }
-    }
-
-    size_t end_key_size = read_params.end_key.size();
-    std::vector<std::optional<RowCursor>>(end_key_size).swap(_keys_param.end_keys);
-    for (size_t i = 0; i < end_key_size; ++i) {
-        if (!read_params.end_key[i].has_value()) {
-            continue;
-        }
-        if (read_params.end_key[i]->size() != scan_key_size) {
-            return Status::Error<INVALID_ARGUMENT>(
-                    "The end_key.at({}).size={}, not equals the scan_key_size={}", i,
-                    read_params.end_key[i]->size(), scan_key_size);
-        }
-
-        auto& end_key = _keys_param.end_keys[i].emplace();
-        Status res = end_key.init(_tablet_schema, *read_params.end_key[i]);
-        if (!res.ok()) {
-            LOG(WARNING) << "fail to init row cursor. res = " << res;
-            return res;
-        }
-    }
-
-    for (size_t i = 0; i < start_key_size; ++i) {
-        if (!_keys_param.start_keys[i].has_value() && !_keys_param.end_keys[i].has_value()) {
+    _bound_key_ranges.reserve(read_params.key_ranges.size());
+    size_t expected_wider_cols = 0;
+    for (size_t i = 0; i < read_params.key_ranges.size(); ++i) {
+        DORIS_CHECK(read_params.key_ranges[i] != nullptr);
+        const auto& raw = *read_params.key_ranges[i];
+        if (!raw.has_lower() && !raw.has_upper()) {
             return Status::Error<INVALID_ARGUMENT>("Key range {} has no bounds", i);
         }
-    }
 
-    //TODO:check the valid of start_key and end_key.(eg. start_key <= end_key)
+        BoundKeyRange bound;
+        bound.include_lower = raw.include_lower;
+        bound.include_upper = raw.include_upper;
+        auto bind_side = [&](const std::optional<OlapTuple>& src,
+                             std::optional<RowCursor>& dst) -> Status {
+            if (!src.has_value()) {
+                return Status::OK();
+            }
+            if (src->size() == 0 || src->size() > _tablet_schema->num_columns()) {
+                return Status::Error<INVALID_ARGUMENT>(
+                        "Input param are invalid. Column count must be in [1, num_columns]. "
+                        "column_count={}, schema.num_columns={}",
+                        src->size(), _tablet_schema->num_columns());
+            }
+            RETURN_IF_ERROR(dst.emplace().init(_tablet_schema, *src));
+            return Status::OK();
+        };
+        RETURN_IF_ERROR(bind_side(raw.lower, bound.lower));
+        RETURN_IF_ERROR(bind_side(raw.upper, bound.upper));
+        const size_t wider_cols = std::max(raw.has_lower() ? raw.lower->size() : size_t {0},
+                                           raw.has_upper() ? raw.upper->size() : size_t {0});
+        if (i == 0) {
+            expected_wider_cols = wider_cols;
+        } else if (wider_cols != expected_wider_cols) {
+            return Status::Error<INVALID_ARGUMENT>(
+                    "Key range {} wider bound column count {} does not match first range {}", i,
+                    wider_cols, expected_wider_cols);
+        }
+        if (bound.has_lower() && bound.has_upper()) {
+            const size_t lower_cols = bound.lower->field_count();
+            const size_t upper_cols = bound.upper->field_count();
+            const int cmp = compare_row_key(*bound.lower, *bound.upper);
+            // Shorter bound is a prefix: inclusive shorter bound spans the entire prefix,
+            // while exclusive shorter bound skips past or stops before the entire prefix.
+            const bool invalid =
+                    cmp > 0 || (cmp == 0 && (lower_cols == upper_cols
+                                                     ? !(bound.include_lower && bound.include_upper)
+                                             : lower_cols > upper_cols ? !bound.include_upper
+                                                                       : !bound.include_lower));
+            if (invalid) {
+                return Status::Error<INVALID_ARGUMENT>("Key range {} is empty or inverted: {}", i,
+                                                       key_range_debug_string(raw));
+            }
+        }
+        _bound_key_ranges.push_back(std::move(bound));
+    }
 
     return Status::OK();
 }

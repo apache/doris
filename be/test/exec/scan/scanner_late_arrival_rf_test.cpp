@@ -985,8 +985,8 @@ TEST_F(ScannerLateArrivalRfTest, parallel_scanner_factory_preserves_bucket_ident
     scan_range->__set_bucket_num(bucket_num);
     scan_ranges.push_back(std::move(scan_range));
     auto profile = std::make_shared<RuntimeProfile>("parallel scanner bucket identity");
-    const std::vector<OlapScanRange*> key_ranges;
-    const std::vector<const std::vector<OlapScanRange*>*> tablet_key_ranges(1, &key_ranges);
+    const std::vector<const RawKeyRange*> key_ranges;
+    const std::vector<const std::vector<const RawKeyRange*>*> tablet_key_ranges(1, &key_ranges);
     ParallelScannerBuilder builder(local_state.get(), tablets, read_sources, scan_ranges, profile,
                                    tablet_key_ranges, state, -1, true, true);
 
@@ -1005,8 +1005,7 @@ TEST_F(ScannerLateArrivalRfTest, empty_bucket_keys_skip_loading_and_both_scanner
     auto scan_range = std::make_unique<TPaloScanRange>();
     scan_range->__set_tablet_id(20);
     scan_ranges.push_back(std::move(scan_range));
-    const std::vector<OlapScanRange*> empty_keys;
-    const std::vector<const std::vector<OlapScanRange*>*> tablet_key_ranges(1, &empty_keys);
+    const std::vector<const std::vector<const RawKeyRange*>*> tablet_key_ranges(1, nullptr);
     auto profile = std::make_shared<RuntimeProfile>("empty bucket");
     for (bool per_segment : {false, true}) {
         ParallelScannerBuilder builder(nullptr, tablets, read_sources, scan_ranges, profile,
@@ -1035,11 +1034,11 @@ TEST_F(ScannerLateArrivalRfTest, high_cardinality_ineligible_parallel_builder_re
         scan_range->__set_tablet_id(tablet_id);
         scan_ranges.push_back(std::move(scan_range));
     }
-    std::vector<OlapScanRange*> key_ranges;
+    std::vector<const RawKeyRange*> key_ranges;
     std::shared_ptr<RuntimeProfile> profile;
 
-    const std::vector<const std::vector<OlapScanRange*>*> tablet_key_ranges(scan_range_count,
-                                                                            &key_ranges);
+    const std::vector<const std::vector<const RawKeyRange*>*> tablet_key_ranges(scan_range_count,
+                                                                                &key_ranges);
     ParallelScannerBuilder builder(nullptr, tablets, read_sources, scan_ranges, profile,
                                    tablet_key_ranges, nullptr, -1, true, true);
 

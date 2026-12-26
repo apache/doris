@@ -74,7 +74,7 @@ namespace {
 
 Status set_key_range(TabletReader::ReaderParams* reader_params, const TabletSchema& tablet_schema,
                      const Merger::KeyRange& range) {
-    DORIS_CHECK(range.lower_key.has_value() || range.upper_key.has_value());
+    DORIS_CHECK(range.has_lower() || range.has_upper());
     if (tablet_schema.sort_type() == SortType::ZORDER ||
         !tablet_schema.cluster_key_uids().empty()) {
         return Status::Error<ErrorCode::INVALID_ARGUMENT>(
@@ -90,12 +90,9 @@ Status set_key_range(TabletReader::ReaderParams* reader_params, const TabletSche
         }
         return Status::OK();
     };
-    RETURN_IF_ERROR(validate_bound(range.lower_key));
-    RETURN_IF_ERROR(validate_bound(range.upper_key));
-    reader_params->start_key.push_back(range.lower_key);
-    reader_params->end_key.push_back(range.upper_key);
-    reader_params->start_key_include = range.lower_inclusive;
-    reader_params->end_key_include = range.upper_inclusive;
+    RETURN_IF_ERROR(validate_bound(range.lower));
+    RETURN_IF_ERROR(validate_bound(range.upper));
+    reader_params->key_ranges.push_back(&range);
     return Status::OK();
 }
 
