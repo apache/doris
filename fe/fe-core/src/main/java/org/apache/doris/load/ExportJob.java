@@ -54,6 +54,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
@@ -66,6 +67,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.gson.JsonObject;
 import com.google.gson.annotations.SerializedName;
 import lombok.Data;
 import org.apache.commons.lang3.StringUtils;
@@ -85,6 +87,7 @@ import java.util.stream.Collectors;
 
 @Data
 public class ExportJob implements Writable {
+    public static final long MIN_HISTORY_RETENTION_MS = 5 * 60 * 1000L;
     private static final Logger LOG = LogManager.getLogger(ExportJob.class);
 
     private static final String BROKER_PROPERTY_PREFIXES = "broker.";
@@ -96,6 +99,9 @@ public class ExportJob implements Writable {
     private long id;
     @SerializedName("label")
     private String label;
+    // Null means legacy metadata without explicit label ownership. Guarded by the ExportMgr lock.
+    @SerializedName("labelOwner")
+    private Boolean labelOwner;
     @SerializedName("dbId")
     private long dbId;
     @SerializedName("tableId")
@@ -113,7 +119,7 @@ public class ExportJob implements Writable {
     @SerializedName("tableName")
     private TableNameInfo tableName;
     @SerializedName("state")
-    private ExportJobState state;
+    private volatile ExportJobState state;
     @SerializedName("createTimeMs")
     private long createTimeMs;
     @SerializedName("qualifiedUser")
@@ -135,7 +141,9 @@ public class ExportJob implements Writable {
     @SerializedName("startTimeMs")
     private long startTimeMs;
     @SerializedName("finishTimeMs")
-    private long finishTimeMs;
+    private volatile long finishTimeMs;
+    // Only the thread writing a terminal journal entry can see its proposed timestamp.
+    private transient long pendingFinishTimeMs;
     @SerializedName("failMsg")
     private ExportFailMsg failMsg;
     @SerializedName("outfileInfo")
@@ -566,16 +574,17 @@ public class ExportJob implements Writable {
 
     private void cancelExportJobUnprotected(ExportFailMsg.CancelType type, String msg) {
         setExportJobState(ExportJobState.CANCELLED);
-        finishTimeMs = System.currentTimeMillis();
+        long completedAt = System.currentTimeMillis();
         failMsg = new ExportFailMsg(type, msg);
         jobExecutorList.clear();
         selectStmtPerParallel.clear();
         allOutfileInfo.clear();
         partitionToVersion.clear();
         if (FeConstants.runningUnitTest) {
+            finishTimeMs = completedAt;
             return;
         }
-        Env.getCurrentEnv().getEditLog().logExportUpdateState(this, ExportJobState.CANCELLED);
+        logFinishTime(Env.getCurrentEnv().getEditLog(), completedAt);
         LOG.info("cancel export job {}", id);
     }
 
@@ -618,14 +627,14 @@ public class ExportJob implements Writable {
     private void finishExportJobUnprotected() {
         progress = 100;
         setExportJobState(ExportJobState.FINISHED);
-        finishTimeMs = System.currentTimeMillis();
+        long completedAt = System.currentTimeMillis();
         outfileInfo = GsonUtils.GSON.toJson(allOutfileInfo);
         // Clear the jobExecutorList to release memory.
         jobExecutorList.clear();
         selectStmtPerParallel.clear();
         allOutfileInfo.clear();
         partitionToVersion.clear();
-        Env.getCurrentEnv().getEditLog().logExportUpdateState(this, ExportJobState.FINISHED);
+        logFinishTime(Env.getCurrentEnv().getEditLog(), completedAt);
         LOG.info("finish export job {}", id);
     }
 
@@ -674,8 +683,45 @@ public class ExportJob implements Writable {
     }
 
     public boolean isExpired(long curTime) {
-        return (curTime - createTimeMs) / 1000 > Config.history_job_keep_max_second
-                && (state == ExportJobState.CANCELLED || state == ExportJobState.FINISHED);
+        return isRemovableAt(curTime, Config.history_job_keep_max_second);
+    }
+
+    public boolean isRemovableAt(long curTime, long ttlSeconds) {
+        long completion = finishTimeMs;
+        ExportJobState currentState = state;
+        if (currentState != ExportJobState.CANCELLED && currentState != ExportJobState.FINISHED) {
+            return false;
+        }
+        if (completion <= 0 || completion > curTime) {
+            return false;
+        }
+        long configuredRetentionMs = ttlSeconds > Long.MAX_VALUE / 1000L
+                ? Long.MAX_VALUE : ttlSeconds * 1000L;
+        long retentionMs = Math.max(MIN_HISTORY_RETENTION_MS, configuredRetentionMs);
+        return curTime - completion >= retentionMs;
+    }
+
+    public synchronized boolean backfillFinishTime(long confirmedTimeMs, EditLog editLog) {
+        if ((state != ExportJobState.CANCELLED && state != ExportJobState.FINISHED)
+                || finishTimeMs > 0) {
+            return false;
+        }
+        logFinishTime(editLog, confirmedTimeMs);
+        return true;
+    }
+
+    private void logFinishTime(EditLog editLog, long completion) {
+        pendingFinishTimeMs = completion;
+        try {
+            editLog.logExportUpdateState(this, state);
+            finishTimeMs = completion;
+        } finally {
+            pendingFinishTimeMs = 0;
+        }
+    }
+
+    long getFinishTimeForJournal() {
+        return pendingFinishTimeMs > 0 ? pendingFinishTimeMs : finishTimeMs;
     }
 
     public String getWhereStr() {
@@ -714,6 +760,31 @@ public class ExportJob implements Writable {
     public void write(DataOutput out) throws IOException {
         String json = GsonUtils.GSON.toJson(this);
         Text.writeString(out, json);
+    }
+
+    ImageEntry snapshotForImage(boolean isLabelOwner) {
+        long completion = finishTimeMs;
+        return new ImageEntry(this, isLabelOwner, state, startTimeMs, completion, failMsg, outfileInfo, progress);
+    }
+
+    public record ImageEntry(ExportJob job, boolean labelOwner, ExportJobState state, long startTimeMs,
+                             long finishTimeMs, ExportFailMsg failMsg, String outfileInfo, int progress) {
+        public long jobId() {
+            return job.getId();
+        }
+
+        public void write(DataOutput out) throws IOException {
+            // Use the state captured with label ownership for fields that replay can change.
+            JsonObject json = GsonUtils.GSON.toJsonTree(job).getAsJsonObject();
+            json.addProperty("labelOwner", labelOwner);
+            json.addProperty("state", state.name());
+            json.addProperty("startTimeMs", startTimeMs);
+            json.addProperty("finishTimeMs", finishTimeMs);
+            json.add("failMsg", GsonUtils.GSON.toJsonTree(failMsg));
+            json.addProperty("outfileInfo", outfileInfo);
+            json.addProperty("progress", progress);
+            Text.writeString(out, GsonUtils.GSON.toJson(json));
+        }
     }
 
     @Override

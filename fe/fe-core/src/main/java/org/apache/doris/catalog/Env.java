@@ -139,7 +139,6 @@ import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.journal.bdbje.Timestamp;
 import org.apache.doris.load.DeleteHandler;
 import org.apache.doris.load.ExportJob;
-import org.apache.doris.load.ExportJobState;
 import org.apache.doris.load.ExportMgr;
 import org.apache.doris.load.GroupCommitManager;
 import org.apache.doris.load.StreamLoadRecordMgr;
@@ -430,6 +429,7 @@ public class Env {
     private TransientTaskManager transientTaskManager;
 
     private MasterDaemon labelCleaner; // To clean old LabelInfo, ExportJobInfos
+    private MasterDaemon exportHistoryBackfill;
     private MasterDaemon txnCleaner; // To clean aborted or timeout txns
     private Daemon feDiskUpdater;  // Update fe disk info
     private Daemon replayer;
@@ -2150,6 +2150,7 @@ public class Env {
 
         // load and export job label cleaner thread
         labelCleaner.start();
+        exportHistoryBackfill.start();
 
         // domain resolver
         domainResolver.start();
@@ -2532,6 +2533,7 @@ public class Env {
 
     public long loadExportJob(DataInputStream dis, long checksum) throws IOException, DdlException {
         long curTime = System.currentTimeMillis();
+        long ttlSeconds = Config.history_job_keep_max_second;
         long newChecksum = checksum;
         int size = dis.readInt();
         newChecksum = checksum ^ size;
@@ -2540,7 +2542,7 @@ public class Env {
             newChecksum ^= jobId;
             ExportJob job = ExportJob.read(dis);
             job.cancelReplayedExportJob();
-            if (!job.isExpired(curTime)) {
+            if (!job.isRemovableAt(curTime, ttlSeconds)) {
                 exportMgr.unprotectAddJob(job);
             }
         }
@@ -2920,23 +2922,12 @@ public class Env {
 
     public long saveExportJob(CountingDataOutputStream dos, long checksum) throws IOException {
         long curTime = System.currentTimeMillis();
-        List<ExportJob> jobs = exportMgr.getJobs().stream().filter(t -> !t.isExpired(curTime))
-                .collect(Collectors.toList());
-        if (jobs.size() > Config.max_export_history_job_num) {
-            jobs.sort(Comparator.comparingLong(ExportJob::getCreateTimeMs));
-            Iterator<ExportJob> iterator = jobs.iterator();
-            while (jobs.size() > Config.max_export_history_job_num && iterator.hasNext()) {
-                ExportJob job = iterator.next();
-                if (job.getState() == ExportJobState.FINISHED || job.getState() == ExportJobState.CANCELLED) {
-                    iterator.remove();
-                }
-            }
-        }
+        List<ExportJob.ImageEntry> jobs = exportMgr.snapshotJobsForImage(curTime);
         int size = jobs.size();
         checksum ^= size;
         dos.writeInt(size);
-        for (ExportJob job : jobs) {
-            long jobId = job.getId();
+        for (ExportJob.ImageEntry job : jobs) {
+            long jobId = job.jobId();
             checksum ^= jobId;
             dos.writeLong(jobId);
             job.write(dos);
@@ -3203,6 +3194,12 @@ public class Env {
                 exportMgr.removeOldExportJobs();
                 deleteHandler.removeOldDeleteInfos();
                 loadManager.removeOverLimitLoadJob();
+            }
+        };
+        exportHistoryBackfill = new MasterDaemon("ExportHistoryBackfill", Config.label_clean_interval_second * 1000L) {
+            @Override
+            protected void runAfterCatalogReady() {
+                exportMgr.backfillMissingFinishTimes();
             }
         };
     }
