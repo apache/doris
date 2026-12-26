@@ -383,6 +383,10 @@ public class HadoopHudiJniScanner extends JniScanner {
         properties.setProperty("columns.types", Joiner.on(",").join(hudiColumnTypes));
         properties.setProperty("serialization.lib", this.serde);
         properties.setProperty("hive.io.file.read.all.columns", "false");
+        // Hudi 1.1.0's file group reader casts FIXED(16) UUID values to HiveDecimalWritable when
+        // the file and Hive schemas give the same FIXED type different leaf names; keep the
+        // legacy reader path that Hudi 1.0.2 used.
+        properties.setProperty("hoodie.file.group.reader.enabled", "false");
         fsOptionsProps.forEach(properties::setProperty);
         return properties;
     }
