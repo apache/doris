@@ -24,6 +24,7 @@
 
 #include "core/column/column_decimal.h"
 #include "core/column/column_nothing.h"
+#include "core/column/column_nullable.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
@@ -1061,6 +1062,127 @@ TEST_F(SchemaUtilTest, TestCastColumnWithExecuteFailure) {
     EXPECT_EQ(result->size(), 2);
     // TODO(lihangyu): ARRAY<IPv4> -> JSONB, the result will throw exception
     // EXPECT_EQ(result->get_data_at(0).size, 26);
+}
+
+TEST_F(SchemaUtilTest, CastNullFreeLeafReusesTypedColumn) {
+    auto leaf = ColumnNullable::create(ColumnInt32::create(2, 42), ColumnUInt8::create(2, 0));
+    ColumnPtr result;
+    ASSERT_TRUE(variant_util::cast_column(
+                        {leaf->get_ptr(), make_nullable(std::make_shared<DataTypeInt32>()), ""},
+                        make_nullable(std::make_shared<DataTypeVariantV2>()), &result)
+                        .ok());
+    const auto& output = assert_cast<const ColumnNullable&>(*result);
+    const auto& variant = assert_cast<const ColumnVariantV2&>(output.get_nested_column());
+    EXPECT_EQ(&variant.typed_column(), leaf.get());
+
+    auto detached = IColumn::mutate(std::move(result));
+    auto& nullable = assert_cast<ColumnNullable&>(*detached);
+    nullable.get_null_map_data()[0] = 1;
+    const auto& typed = assert_cast<const ColumnVariantV2&>(nullable.get_nested_column());
+    EXPECT_FALSE(typed.typed_column().has_null());
+}
+
+TEST_F(SchemaUtilTest, CastMaterializedStringReusesSqlNullMap) {
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto values = ColumnString::create();
+    values->insert_data("abc", 3);
+    auto leaf = ColumnNullable::create(std::move(values), ColumnUInt8::create(1, 0));
+    leaf->insert_default();
+    const ColumnNullable& input = *leaf;
+    ColumnPtr variant;
+    ASSERT_TRUE(
+            variant_util::cast_column({leaf->get_ptr(), string_type, ""}, variant_type, &variant)
+                    .ok());
+    const auto& wrapped = assert_cast<const ColumnNullable&>(*variant);
+    EXPECT_EQ(&wrapped.get_null_map_column(), &input.get_null_map_column());
+
+    ColumnPtr result;
+    ASSERT_TRUE(variant_util::cast_column({variant, variant_type, ""}, string_type, &result).ok());
+    const auto& output = assert_cast<const ColumnNullable&>(*result);
+    EXPECT_EQ(&output.get_nested_column(), &input.get_nested_column());
+    EXPECT_EQ(output.get_null_map_data(), input.get_null_map_data());
+
+    auto detached = IColumn::mutate(std::move(variant));
+    assert_cast<ColumnNullable&>(*detached).get_null_map_data()[0] = 1;
+    EXPECT_EQ(input.get_null_map_data()[0], 0);
+}
+
+static void check_filtered_materialized_string(const ColumnPtr& filtered, size_t discarded_size) {
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    ColumnPtr result;
+    ASSERT_TRUE(variant_util::cast_column({filtered, variant_type, ""}, string_type, &result).ok());
+    const auto& output = assert_cast<const ColumnNullable&>(*result);
+    ASSERT_EQ(output.get_null_map_data(), (NullMap {0, 1}));
+    const auto& values = assert_cast<const ColumnString&>(output.get_nested_column());
+    const auto& wrapped = assert_cast<const ColumnNullable&>(*filtered);
+    const auto& v2 = assert_cast<const ColumnVariantV2&>(wrapped.get_nested_column());
+    const auto& typed = assert_cast<const ColumnNullable&>(v2.typed_column());
+    EXPECT_FALSE(typed.has_null());
+    EXPECT_EQ(&values, &typed.get_nested_column());
+    EXPECT_EQ(values.get_data_at(0).to_string(), "ok");
+    EXPECT_EQ(values.get_data_at(1).size, 0);
+    EXPECT_LT(values.get_chars().capacity(), discarded_size);
+}
+
+TEST_F(SchemaUtilTest, FilteredMaterializedStringReleasesDiscardedBytes) {
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    const std::string large(256 * 1024, 'x');
+    auto strings = ColumnString::create();
+    strings->insert_data(large.data(), large.size());
+    strings->insert_data("ok", 2);
+    auto leaf = ColumnNullable::create(std::move(strings), ColumnUInt8::create(2, 0));
+    leaf->insert_default();
+
+    ColumnPtr variant;
+    ASSERT_TRUE(
+            variant_util::cast_column({leaf->get_ptr(), string_type, ""}, variant_type, &variant)
+                    .ok());
+    const IColumn::Filter keep {0, 1, 1};
+    ASSERT_NO_FATAL_FAILURE(
+            check_filtered_materialized_string(variant->filter(keep, 2), large.size()));
+    auto detached = IColumn::mutate(std::move(variant));
+    ASSERT_EQ(detached->filter(keep), 2);
+    ASSERT_NO_FATAL_FAILURE(check_filtered_materialized_string(detached->get_ptr(), large.size()));
+    const ColumnNullable& input = *leaf;
+    ASSERT_EQ(input.get_null_map_data(), (NullMap {0, 0, 1}));
+    EXPECT_EQ(input.get_nested_column().get_data_at(0).size, large.size());
+}
+
+TEST_F(SchemaUtilTest, CastMaterializedScalarLeavesToVariant) {
+    const auto target = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto check_leaf = [&](const DataTypePtr& type, StringRef value) {
+        auto nested = type->create_column();
+        ASSERT_TRUE(type->from_string(value, nested.get()).ok()) << type->get_name();
+        const auto* payload = nested.get();
+        auto leaf = ColumnNullable::create(std::move(nested), ColumnUInt8::create(1, 0));
+        leaf->insert_default();
+        ColumnPtr result;
+        ASSERT_TRUE(variant_util::cast_column({leaf->get_ptr(), make_nullable(type), ""}, target,
+                                              &result)
+                            .ok());
+        const auto& output = assert_cast<const ColumnNullable&>(*result);
+        const auto& variant = assert_cast<const ColumnVariantV2&>(output.get_nested_column());
+        const auto& inner = assert_cast<const ColumnNullable&>(variant.typed_column());
+        EXPECT_EQ(&inner.get_nested_column(), payload);
+        EXPECT_EQ(inner.get_null_map_data(), (NullMap {0, 0}));
+        EXPECT_EQ(output.get_null_map_data(), (NullMap {0, 1}));
+        // Hashing and encoding can visit the default payload even under an outer SQL NULL.
+        variant.validate_typed_rows();
+        uint64_t hashes[2] {};
+        variant.update_hashes_with_value(hashes, output.get_null_map_data().data());
+        std::vector<char> encoded(variant.serialize_size_at(1));
+        EXPECT_EQ(variant.serialize_impl(encoded.data(), 1), encoded.size());
+    };
+    check_leaf(std::make_shared<DataTypeString>(), StringRef("中文abc"));
+    check_leaf(std::make_shared<DataTypeDateV2>(), StringRef("2024-02-29"));
+    check_leaf(std::make_shared<DataTypeDateTimeV2>(6), StringRef("9999-12-31 23:59:59.999999"));
+    check_leaf(std::make_shared<DataTypeDecimal32>(9, 2), StringRef("-9999999.99"));
+    check_leaf(std::make_shared<DataTypeDecimal64>(18, 3), StringRef("999999999999999.999"));
+    check_leaf(std::make_shared<DataTypeDecimal128>(38, 6),
+               StringRef("99999999999999999999999999999999.999999"));
 }
 
 TEST_F(SchemaUtilTest, TestCastColumnPropagatesVariantV2Failure) {
