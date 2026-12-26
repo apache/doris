@@ -220,7 +220,15 @@ public:
         TimeInterval interval;
         get_interval_value(delta, interval);
         InputValueType v = t;
-        if (!v.template date_add_interval<UnionType>(interval)) {
+        // All fields have the same sign. Bound each by the full calendar span before
+        // scaling and summing them: 307445734561825860 minutes plus 16 seconds wraps to zero.
+        constexpr uint64_t hour_span = static_cast<uint64_t>(DATE_MAX_DAYNR) * 24;
+        constexpr uint64_t minute_span = hour_span * 60;
+        constexpr uint64_t second_span = minute_span * 60;
+        if (interval.day >= DATE_MAX_DAYNR || interval.hour >= hour_span ||
+            interval.minute >= minute_span || interval.second >= second_span ||
+            interval.microsecond >= second_span * 1000000 ||
+            !v.template date_add_interval<UnionType>(interval)) {
             throw_out_of_bound_date_string(get_time_unit_name(UnionType), t, delta);
         }
         return v;
