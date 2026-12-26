@@ -21,6 +21,7 @@
 #include <fmt/format.h>
 #include <glob.h>
 #include <glog/logging.h>
+#include <openssl/evp.h>
 #include <openssl/md5.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -340,9 +341,13 @@ Status LocalFileSystem::md5sum_impl(const Path& file, std::string* md5sum) {
     size_t file_len = statbuf.st_size;
     void* buf = mmap(nullptr, file_len, PROT_READ, MAP_SHARED, fd, 0);
 
-    unsigned char result[MD5_DIGEST_LENGTH];
-    MD5((unsigned char*)buf, file_len, result);
+    unsigned char result[MD5_DIGEST_LENGTH] = {0};
+    int ret = EVP_Digest(buf, file_len, result, nullptr, EVP_md5(), nullptr);
     munmap(buf, file_len);
+    if (ret != 1) {
+        close(fd);
+        return Status::InternalError("failed to compute md5sum for file {}", file.native());
+    }
 
     std::stringstream ss;
     for (int32_t i = 0; i < MD5_DIGEST_LENGTH; i++) {

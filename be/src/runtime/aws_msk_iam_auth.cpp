@@ -24,8 +24,8 @@
 #include <aws/identity-management/auth/STSAssumeRoleCredentialsProvider.h>
 #include <aws/sts/STSClient.h>
 #include <aws/sts/model/AssumeRoleRequest.h>
+#include <openssl/evp.h>
 #include <openssl/hmac.h>
-#include <openssl/sha.h>
 
 #include <algorithm>
 #include <chrono>
@@ -34,6 +34,7 @@
 
 #include "common/logging.h"
 #include "cpp/obj-storage/auth/aws/aws_credential_provider.h"
+#include "util/sha.h"
 
 namespace doris {
 
@@ -223,6 +224,9 @@ Status AwsMskIamAuth::generate_token(const std::string& broker_hostname, std::st
     std::string method = "GET";
     std::string uri = "/";
     std::string payload_hash = _sha256("");
+    if (payload_hash.empty()) {
+        return Status::InternalError("Failed to hash MSK payload");
+    }
 
     std::string canonical_request = method + "\n" + uri + "\n" + canonical_query_string + "\n" +
                                     canonical_headers + "\n" + signed_headers + "\n" + payload_hash;
@@ -230,6 +234,9 @@ Status AwsMskIamAuth::generate_token(const std::string& broker_hostname, std::st
     // Build the string to sign
     std::string algorithm = "AWS4-HMAC-SHA256";
     std::string canonical_request_hash = _sha256(canonical_request);
+    if (canonical_request_hash.empty()) {
+        return Status::InternalError("Failed to hash MSK canonical request");
+    }
     std::string string_to_sign =
             algorithm + "\n" + timestamp + "\n" + credential_scope + "\n" + canonical_request_hash;
 
@@ -340,14 +347,9 @@ std::string AwsMskIamAuth::_hmac_sha256(const std::string& key, const std::strin
 }
 
 std::string AwsMskIamAuth::_sha256(const std::string& data) {
-    unsigned char hash[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char*>(data.c_str()), data.length(), hash);
-
-    std::stringstream ss;
-    for (unsigned char i : hash) {
-        ss << std::hex << std::setw(2) << std::setfill('0') << (int)i;
-    }
-    return ss.str();
+    SHA256Digest digest;
+    digest.reset(data.data(), data.size());
+    return std::string(digest.digest());
 }
 
 std::string AwsMskIamAuth::_get_timestamp() {

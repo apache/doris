@@ -44,13 +44,25 @@ void md5_to_hex(const unsigned char* digest, char* out) {
 }
 
 #ifndef __AVX2__
-void md5_hex_batch_serial(const unsigned char* const inputs[], const size_t lengths[],
+bool md5_hex_batch_serial(const unsigned char* const inputs[], const size_t lengths[],
                           char* outputs, size_t count) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!ctx) {
+        return false;
+    }
+
     for (size_t i = 0; i < count; ++i) {
-        unsigned char digest[MD5_DIGEST_LENGTH];
-        MD5(lengths[i] == 0 ? &MD5_DUMMY_INPUT : inputs[i], lengths[i], digest);
+        unsigned char digest[MD5_DIGEST_LENGTH] = {0};
+        unsigned int len = 0;
+        if (EVP_DigestInit_ex(ctx.get(), i == 0 ? EVP_md5() : nullptr, nullptr) != 1 ||
+            EVP_DigestUpdate(ctx.get(), lengths[i] == 0 ? &MD5_DUMMY_INPUT : inputs[i],
+                             lengths[i]) != 1 ||
+            EVP_DigestFinal_ex(ctx.get(), digest, &len) != 1 || len != MD5_DIGEST_LENGTH) {
+            return false;
+        }
         md5_to_hex(digest, outputs + i * MD5_HEX_LENGTH);
     }
+    return true;
 }
 #endif
 
@@ -326,7 +338,7 @@ uint32_t extract_lane(typename Ops::Vec v, size_t lane) {
 }
 
 template <typename Ops>
-void md5_multi_buffer_compute(const unsigned char* const inputs[], const size_t lengths[],
+bool md5_multi_buffer_compute(const unsigned char* const inputs[], const size_t lengths[],
                               unsigned char* outputs, size_t count) {
     constexpr size_t N = Ops::LANES;
     using Vec = typename Ops::Vec;
@@ -343,9 +355,12 @@ void md5_multi_buffer_compute(const unsigned char* const inputs[], const size_t 
     }
     if (Ops::prefer_serial(total_blocks, max_blocks)) {
         for (size_t i = 0; i < count; ++i) {
-            MD5(inputs[i], lengths[i], outputs + i * MD5_DIGEST_LENGTH);
+            if (EVP_Digest(inputs[i], lengths[i], outputs + i * MD5_DIGEST_LENGTH, nullptr,
+                           EVP_md5(), nullptr) != 1) {
+                return false;
+            }
         }
-        return;
+        return true;
     }
     for (size_t i = count; i < 2 * N; ++i) {
         num_blocks[i] = 1;
@@ -418,10 +433,11 @@ void md5_multi_buffer_compute(const unsigned char* const inputs[], const size_t 
             }
         }
     }
+    return true;
 }
 
 template <typename Ops>
-void md5_binary_batch(const unsigned char* const inputs[], const size_t lengths[],
+bool md5_binary_batch(const unsigned char* const inputs[], const size_t lengths[],
                       unsigned char* outputs, size_t count) {
     constexpr size_t BATCH = 2 * Ops::LANES;
     for (size_t base = 0; base < count; base += BATCH) {
@@ -436,9 +452,12 @@ void md5_binary_batch(const unsigned char* const inputs[], const size_t lengths[
             batch_inputs[i] = &MD5_DUMMY_INPUT;
             batch_lengths[i] = 0;
         }
-        md5_multi_buffer_compute<Ops>(batch_inputs, batch_lengths,
-                                      outputs + base * MD5_DIGEST_LENGTH, batch);
+        if (!md5_multi_buffer_compute<Ops>(batch_inputs, batch_lengths,
+                                           outputs + base * MD5_DIGEST_LENGTH, batch)) {
+            return false;
+        }
     }
+    return true;
 }
 
 #endif
@@ -446,44 +465,74 @@ void md5_binary_batch(const unsigned char* const inputs[], const size_t lengths[
 } // namespace
 
 Md5Digest::Md5Digest() {
-    MD5_Init(&_md5_ctx);
+    reset();
+}
+
+void Md5Digest::reset() {
+    _hex.clear();
+    const EVP_MD* method = nullptr;
+    if (!_md5_ctx) {
+        _md5_ctx.reset(EVP_MD_CTX_new());
+        if (!_md5_ctx) {
+            return;
+        }
+        method = EVP_md5();
+    }
+    if (EVP_DigestInit_ex(_md5_ctx.get(), method, nullptr) != 1) {
+        _md5_ctx.reset();
+    }
 }
 
 void Md5Digest::update(const void* data, size_t length) {
-    MD5_Update(&_md5_ctx, data, length);
+    if (!_md5_ctx) {
+        return;
+    }
+    if (EVP_DigestUpdate(_md5_ctx.get(), data, length) != 1) {
+        _md5_ctx.reset();
+    }
 }
 
-void Md5Digest::digest() {
+bool Md5Digest::digest() {
+    if (!_md5_ctx) {
+        return false;
+    }
     unsigned char buf[MD5_DIGEST_LENGTH];
-    MD5_Final(buf, &_md5_ctx);
+    unsigned int len = 0;
+    if (EVP_DigestFinal_ex(_md5_ctx.get(), buf, &len) != 1 || len != MD5_DIGEST_LENGTH) {
+        _md5_ctx.reset();
+        return false;
+    }
 
     char hex_buf[MD5_HEX_LENGTH];
     md5_to_hex(buf, hex_buf);
     _hex.assign(hex_buf, MD5_HEX_LENGTH);
+    return true;
 }
 
-void md5_hex_batch(const unsigned char* const inputs[], const size_t lengths[], char* outputs,
+bool md5_hex_batch(const unsigned char* const inputs[], const size_t lengths[], char* outputs,
                    size_t count) {
     if (count == 0) {
-        return;
+        return true;
     }
 
 #if defined(__aarch64__) && !defined(__AVX2__)
     // A partial NEON vector cannot amortize the two-group setup and digest allocation.
     if (count < NativeMD5Ops::LANES) {
-        md5_hex_batch_serial(inputs, lengths, outputs, count);
-        return;
+        return md5_hex_batch_serial(inputs, lengths, outputs, count);
     }
 #endif
 
 #if defined(__AVX2__) || defined(__aarch64__)
     std::vector<unsigned char> digests(count * MD5_DIGEST_LENGTH);
-    md5_binary_batch<NativeMD5Ops>(inputs, lengths, digests.data(), count);
+    if (!md5_binary_batch<NativeMD5Ops>(inputs, lengths, digests.data(), count)) {
+        return false;
+    }
     for (size_t i = 0; i < count; ++i) {
         md5_to_hex(digests.data() + i * MD5_DIGEST_LENGTH, outputs + i * MD5_HEX_LENGTH);
     }
+    return true;
 #else
-    md5_hex_batch_serial(inputs, lengths, outputs, count);
+    return md5_hex_batch_serial(inputs, lengths, outputs, count);
 #endif
 }
 

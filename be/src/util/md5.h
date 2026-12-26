@@ -17,9 +17,11 @@
 
 #pragma once
 
+#include <openssl/evp.h>
 #include <openssl/md5.h>
 #include <stddef.h>
 
+#include <memory>
 #include <string>
 
 namespace doris {
@@ -30,17 +32,21 @@ class Md5Digest {
 public:
     Md5Digest();
 
+    // Start another message using the same context. Errors are reported by digest().
+    void reset();
     void update(const void* data, size_t length);
-    void digest();
+    // Finalize once per message. On failure, returns false and leaves hex() empty.
+    bool digest();
 
     const std::string& hex() const { return _hex; }
 
 private:
-    MD5_CTX _md5_ctx;
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> _md5_ctx {nullptr, EVP_MD_CTX_free};
     std::string _hex;
 };
 
-void md5_hex_batch(const unsigned char* const inputs[], const size_t lengths[], char* outputs,
+// Returns false on failure. Discard the entire output in that case.
+bool md5_hex_batch(const unsigned char* const inputs[], const size_t lengths[], char* outputs,
                    size_t count);
 
 } // namespace doris

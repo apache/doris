@@ -83,11 +83,11 @@ public:
         }
 
         if (check_and_get_column<ColumnString>(argument_columns[0].get())) {
-            vector_execute<ColumnString>(block, input_rows_count, argument_columns, is_const,
-                                         res_data, res_offset);
+            RETURN_IF_ERROR(vector_execute<ColumnString>(block, input_rows_count, argument_columns,
+                                                         is_const, res_data, res_offset));
         } else if (check_and_get_column<ColumnVarbinary>(argument_columns[0].get())) {
-            vector_execute<ColumnVarbinary>(block, input_rows_count, argument_columns, is_const,
-                                            res_data, res_offset);
+            RETURN_IF_ERROR(vector_execute<ColumnVarbinary>(
+                    block, input_rows_count, argument_columns, is_const, res_data, res_offset));
         } else {
             return Status::RuntimeError("Illegal column {} of argument of function {}",
                                         argument_columns[0]->get_name(), get_name());
@@ -99,21 +99,24 @@ public:
 
 private:
     template <typename ColumnType>
-    void vector_execute(Block& block, size_t input_rows_count,
-                        const std::vector<ColumnPtr>& argument_columns,
-                        const std::vector<uint8_t>& is_const, ColumnString::Chars& res_data,
-                        ColumnString::Offsets& res_offset) const {
+    Status vector_execute(Block& block, size_t input_rows_count,
+                          const std::vector<ColumnPtr>& argument_columns,
+                          const std::vector<uint8_t>& is_const, ColumnString::Chars& res_data,
+                          ColumnString::Offsets& res_offset) const {
         if constexpr (std::is_same_v<Impl, MD5Sum>) {
             if (argument_columns.size() == 1) {
                 const auto* col = assert_cast<const ColumnType*>(argument_columns[0].get());
-                vector_execute_single_md5(col, input_rows_count, is_const[0], res_data, res_offset);
-                return;
+                return vector_execute_single_md5(col, input_rows_count, is_const[0], res_data,
+                                                 res_offset);
             }
         }
 
         using ObjectData = typename Impl::ObjectData;
+        ObjectData digest;
         for (size_t i = 0; i < input_rows_count; ++i) {
-            ObjectData digest;
+            if (i > 0) {
+                digest.reset();
+            }
             for (size_t j = 0; j < argument_columns.size(); ++j) {
                 const auto* col = assert_cast<const ColumnType*>(argument_columns[j].get());
                 StringRef data_ref = col->get_data_at(is_const[j] ? 0 : i);
@@ -123,22 +126,25 @@ private:
                 digest.update(data_ref.data, data_ref.size);
             }
             digest.digest();
-            StringOP::push_value_string(std::string_view(digest.hex().c_str(), digest.hex().size()),
-                                        i, res_data, res_offset);
+            if (digest.hex().empty()) {
+                return Status::InternalError("{} calculation failed", Impl::name);
+            }
+            StringOP::push_value_string(digest.hex(), i, res_data, res_offset);
         }
+        return Status::OK();
     }
 
     template <typename ColumnType>
-    void vector_execute_single_md5(const ColumnType* col, size_t input_rows_count, bool is_const,
-                                   ColumnString::Chars& res_data,
-                                   ColumnString::Offsets& res_offset) const {
+    Status vector_execute_single_md5(const ColumnType* col, size_t input_rows_count, bool is_const,
+                                     ColumnString::Chars& res_data,
+                                     ColumnString::Offsets& res_offset) const {
         ColumnString::check_chars_length(input_rows_count * MD5_HEX_LENGTH, input_rows_count);
         res_data.resize(input_rows_count * MD5_HEX_LENGTH);
         for (size_t i = 0; i < input_rows_count; ++i) {
             res_offset[i] = (i + 1) * MD5_HEX_LENGTH;
         }
         if (input_rows_count == 0) {
-            return;
+            return Status::OK();
         }
 
         if (is_const) {
@@ -146,11 +152,13 @@ private:
             const unsigned char* input = reinterpret_cast<const unsigned char*>(data_ref.data);
             size_t length = data_ref.size;
             char digest[MD5_HEX_LENGTH];
-            md5_hex_batch(&input, &length, digest, 1);
+            if (!md5_hex_batch(&input, &length, digest, 1)) {
+                return Status::InternalError("MD5 calculation failed");
+            }
             for (size_t i = 0; i < input_rows_count; ++i) {
                 std::memcpy(res_data.data() + i * MD5_HEX_LENGTH, digest, MD5_HEX_LENGTH);
             }
-            return;
+            return Status::OK();
         }
 
         std::vector<const unsigned char*> inputs(input_rows_count);
@@ -160,8 +168,11 @@ private:
             inputs[i] = reinterpret_cast<const unsigned char*>(data_ref.data);
             lengths[i] = data_ref.size;
         }
-        md5_hex_batch(inputs.data(), lengths.data(), reinterpret_cast<char*>(res_data.data()),
-                      input_rows_count);
+        if (!md5_hex_batch(inputs.data(), lengths.data(), reinterpret_cast<char*>(res_data.data()),
+                           input_rows_count)) {
+            return Status::InternalError("MD5 calculation failed");
+        }
+        return Status::OK();
     }
 };
 
@@ -187,9 +198,9 @@ public:
         auto& res_offset = res_col->get_offsets();
         res_offset.resize(input_rows_count);
         if (const auto* str_col = check_and_get_column<ColumnString>(data_col.get())) {
-            vector_execute(str_col, input_rows_count, res_data, res_offset);
+            RETURN_IF_ERROR(vector_execute(str_col, input_rows_count, res_data, res_offset));
         } else if (const auto* vb_col = check_and_get_column<ColumnVarbinary>(data_col.get())) {
-            vector_execute(vb_col, input_rows_count, res_data, res_offset);
+            RETURN_IF_ERROR(vector_execute(vb_col, input_rows_count, res_data, res_offset));
         } else {
             return Status::RuntimeError("Illegal column {} of argument of function {}",
                                         data_col->get_name(), get_name());
@@ -201,16 +212,20 @@ public:
 
 private:
     template <typename ColumnType>
-    void vector_execute(const ColumnType* col, size_t input_rows_count,
-                        ColumnString::Chars& res_data, ColumnString::Offsets& res_offset) const {
+    Status vector_execute(const ColumnType* col, size_t input_rows_count,
+                          ColumnString::Chars& res_data, ColumnString::Offsets& res_offset) const {
         SHA1Digest digest;
         for (size_t i = 0; i < input_rows_count; ++i) {
             StringRef data_ref = col->get_data_at(i);
             digest.reset(data_ref.data, data_ref.size);
             std::string_view ans = digest.digest();
+            if (ans.empty()) {
+                return Status::InternalError("SHA calculation failed");
+            }
 
             StringOP::push_value_string(ans, i, res_data, res_offset);
         }
+        return Status::OK();
     }
 };
 
@@ -281,17 +296,17 @@ public:
         res_offset.resize(input_rows_count);
 
         if (digest_length == 224) {
-            execute_base<SHA224Digest>(data_col, data_const, input_rows_count, res_data,
-                                       res_offset);
+            RETURN_IF_ERROR(execute_base<SHA224Digest>(data_col, data_const, input_rows_count,
+                                                       res_data, res_offset));
         } else if (digest_length == 256) {
-            execute_base<SHA256Digest>(data_col, data_const, input_rows_count, res_data,
-                                       res_offset);
+            RETURN_IF_ERROR(execute_base<SHA256Digest>(data_col, data_const, input_rows_count,
+                                                       res_data, res_offset));
         } else if (digest_length == 384) {
-            execute_base<SHA384Digest>(data_col, data_const, input_rows_count, res_data,
-                                       res_offset);
+            RETURN_IF_ERROR(execute_base<SHA384Digest>(data_col, data_const, input_rows_count,
+                                                       res_data, res_offset));
         } else if (digest_length == 512) {
-            execute_base<SHA512Digest>(data_col, data_const, input_rows_count, res_data,
-                                       res_offset);
+            RETURN_IF_ERROR(execute_base<SHA512Digest>(data_col, data_const, input_rows_count,
+                                                       res_data, res_offset));
         } else {
             return Status::InvalidArgument(
                     "sha2's digest length only support 224/256/384/512 but meet {}", digest_length);
@@ -307,12 +322,12 @@ public:
 
 private:
     template <typename T>
-    void execute_base(const ColumnPtr& data_col, bool data_const, int input_rows_count,
-                      ColumnString::Chars& res_data, ColumnString::Offsets& res_offset) const {
+    Status execute_base(const ColumnPtr& data_col, bool data_const, int input_rows_count,
+                        ColumnString::Chars& res_data, ColumnString::Offsets& res_offset) const {
         if (const auto* str_col = check_and_get_column<ColumnString>(data_col.get())) {
-            vector_execute<T>(str_col, data_const, input_rows_count, res_data, res_offset);
+            return vector_execute<T>(str_col, data_const, input_rows_count, res_data, res_offset);
         } else if (const auto* vb_col = check_and_get_column<ColumnVarbinary>(data_col.get())) {
-            vector_execute<T>(vb_col, data_const, input_rows_count, res_data, res_offset);
+            return vector_execute<T>(vb_col, data_const, input_rows_count, res_data, res_offset);
         } else {
             throw Exception(ErrorCode::RUNTIME_ERROR,
                             "Illegal column {} of argument of function {}", data_col->get_name(),
@@ -321,16 +336,20 @@ private:
     }
 
     template <typename DigestType, typename ColumnType>
-    void vector_execute(const ColumnType* col, bool data_const, size_t input_rows_count,
-                        ColumnString::Chars& res_data, ColumnString::Offsets& res_offset) const {
+    Status vector_execute(const ColumnType* col, bool data_const, size_t input_rows_count,
+                          ColumnString::Chars& res_data, ColumnString::Offsets& res_offset) const {
         DigestType digest;
         for (size_t i = 0; i < input_rows_count; ++i) {
             StringRef data_ref = col->get_data_at(index_check_const(i, data_const));
             digest.reset(data_ref.data, data_ref.size);
             std::string_view ans = digest.digest();
+            if (ans.empty()) {
+                return Status::InternalError("SHA calculation failed");
+            }
 
             StringOP::push_value_string(ans, i, res_data, res_offset);
         }
+        return Status::OK();
     }
 };
 

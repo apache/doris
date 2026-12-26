@@ -77,7 +77,10 @@ std::string hex_encode(std::string_view value) {
 
 std::string sha256_hex(std::string_view value) {
     std::array<unsigned char, SHA256_DIGEST_LENGTH> digest {};
-    SHA256(reinterpret_cast<const unsigned char*>(value.data()), value.size(), digest.data());
+    if (SHA256(reinterpret_cast<const unsigned char*>(value.data()), value.size(), digest.data()) ==
+        nullptr) {
+        return {};
+    }
     return hex_encode(
             std::string_view(reinterpret_cast<const char*>(digest.data()), digest.size()));
 }
@@ -174,8 +177,12 @@ GcsV4SignedUrlResult build_gcs_v4_signed_url(const GcsV4SignedUrlOptions& option
     const std::string canonical_request =
             fmt::format("GET\n{}\n{}\nhost:{}\n\n{}\nUNSIGNED-PAYLOAD", canonical_uri,
                         canonical_query, endpoint.authority, SIGNED_HEADERS);
+    const auto request_hash = sha256_hex(canonical_request);
+    if (request_hash.empty()) {
+        return {.error = "Failed to compute SHA256 for GCS canonical request"};
+    }
     const std::string string_to_sign = fmt::format("{}\n{}\n{}\n{}", SIGNING_ALGORITHM, timestamp,
-                                                   credential_scope, sha256_hex(canonical_request));
+                                                   credential_scope, request_hash);
 
     auto sign_result = sign_blob(string_to_sign);
     if (!sign_result.ok()) {

@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <unordered_map>
@@ -65,10 +66,12 @@ bool is_sha256_hex(std::string_view value) {
            });
 }
 
-Sha256Bytes sha256_bytes(std::string_view input) {
+std::optional<Sha256Bytes> sha256_bytes(std::string_view input) {
     Sha256Bytes digest;
-    SHA256(reinterpret_cast<const unsigned char*>(input.data()), input.size(),
-           reinterpret_cast<unsigned char*>(digest.data()));
+    if (SHA256(reinterpret_cast<const unsigned char*>(input.data()), input.size(),
+               reinterpret_cast<unsigned char*>(digest.data())) == nullptr) {
+        return std::nullopt;
+    }
     return digest;
 }
 
@@ -93,7 +96,7 @@ void project_column(const segment_v2::ColumnMetaPB& input, segment_v2::ColumnMet
     }
 }
 
-Sha256Bytes physical_segment_set_digest(const RowsetMeta& rowset) {
+std::optional<Sha256Bytes> physical_segment_set_digest(const RowsetMeta& rowset) {
     std::string input;
     put_length_prefixed_slice(&input, Slice(rowset.rowset_id().to_string()));
     put_length_prefixed_slice(&input, Slice(rowset.resource_id()));
@@ -108,9 +111,11 @@ Sha256Bytes physical_segment_set_digest(const RowsetMeta& rowset) {
 std::string_view validated_rowset_digest(const RowsetMeta& rowset) {
     const auto& fingerprint = rowset.variant_desc_fingerprint();
     if (fingerprint.layout_digest().size() != SHA256_DIGEST_LENGTH ||
-        fingerprint.segment_set_digest().size() != SHA256_DIGEST_LENGTH ||
-        !std::ranges::equal(fingerprint.segment_set_digest(),
-                            physical_segment_set_digest(rowset))) {
+        fingerprint.segment_set_digest().size() != SHA256_DIGEST_LENGTH) {
+        return {};
+    }
+    const auto actual = physical_segment_set_digest(rowset);
+    if (!actual || !std::ranges::equal(fingerprint.segment_set_digest(), *actual)) {
         return {};
     }
     return fingerprint.layout_digest();
@@ -221,11 +226,17 @@ void set_rowset_desc_fingerprint(RowsetMeta& rowset,
     for (auto layout : layouts) {
         input.append(layout);
     }
-    auto* fingerprint = rowset.mutable_variant_desc_fingerprint();
     const auto layout_digest = sha256_bytes(input);
-    fingerprint->set_layout_digest(layout_digest.data(), layout_digest.size());
+    if (!layout_digest) {
+        return;
+    }
     const auto segment_set_digest = physical_segment_set_digest(rowset);
-    fingerprint->set_segment_set_digest(segment_set_digest.data(), segment_set_digest.size());
+    if (!segment_set_digest) {
+        return;
+    }
+    auto* fingerprint = rowset.mutable_variant_desc_fingerprint();
+    fingerprint->set_layout_digest(layout_digest->data(), layout_digest->size());
+    fingerprint->set_segment_set_digest(segment_set_digest->data(), segment_set_digest->size());
 }
 
 static Status read_rowset_desc_schemas(const RowsetSharedPtr& rs,

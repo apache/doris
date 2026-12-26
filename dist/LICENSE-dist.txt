@@ -1440,6 +1440,7 @@ This projects includes binary packages with the following licenses (BE part):
 ====================================================================================
 
 The Apache Software License, Version 2.0
+    * openssl: 3.5.10
     * thrift: 0.13
     * flatbuffers: 2.0.0
     * brpc: 1.1.0
@@ -1481,7 +1482,6 @@ LGPL -- licenes/LICENSE-LGPL.txt
 
 Other dependencies:
     * libevent: 2.1.12 -- licenses/LICENSE-libevent.txt
-    * openssl: 1.1.1s -- licenses/LICENSE-openssl.txt
     * gflag: 2.2.2 -- licenses/LICENSE-gflag.txt
     * glog: 0.4.0 -- licenses/LICENSE-glog.txt
     * gtest: 1.11.0 -- licenses/LICENSE-gtest.txt
