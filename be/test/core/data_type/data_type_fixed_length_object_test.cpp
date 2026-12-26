@@ -21,7 +21,9 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <iostream>
+#include <vector>
 
 #include "agent/be_exec_version_manager.h"
 #include "core/assert_cast.h"
@@ -147,6 +149,36 @@ TEST_P(DataTypeFixedLengthObjectTest, SerializeDeserializeTest) {
     }
     helper->serialize_deserialize_assert(fixed_length_cols, {datatype_fixed_length});
     std::cout << "finish serialize deserialize test" << std::endl;
+}
+
+TEST(FixedLengthPackedStateTest, StreamVByteIgnoresReusedBytesPastLastRow) {
+    DataTypeFixedLengthObject type;
+    constexpr int version = USE_PACKED_AGGREGATE_STATES_VERSION;
+    // At 17 bytes per row, 15 rows take the raw path. The next four exercise
+    // the codec with 0, 3, 2 and 1 unused bytes in its last word.
+    for (size_t rows : {15, 16, 17, 18, 19}) {
+        SCOPED_TRACE(rows);
+        auto col = ColumnFixedLengthObject::create(17);
+        auto encode = [&](uint8_t poison) {
+            col->resize(rows + 1);
+            std::memset(col->get_data().data(), poison, col->byte_size());
+            col->resize(rows);
+            std::memset(col->get_data().data(), 0x42, col->byte_size());
+            std::vector<char> buf(type.get_uncompressed_serialized_bytes(*col, version));
+            auto* end = type.serialize(*col, buf.data(), version);
+            buf.resize(end - buf.data());
+            return buf;
+        };
+        const auto bytes = encode(0xaa);
+        EXPECT_EQ(bytes, encode(0x55));
+        auto restored = type.create_column();
+        EXPECT_EQ(type.deserialize(bytes.data(), &restored, version) - bytes.data(), bytes.size());
+        const auto& decoded = assert_cast<const ColumnFixedLengthObject&>(*restored);
+        ASSERT_EQ(decoded.item_size(), 17);
+        ASSERT_EQ(decoded.size(), rows);
+        EXPECT_EQ(std::memcmp(col->get_data().data(), decoded.get_data().data(), col->byte_size()),
+                  0);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Params, DataTypeFixedLengthObjectTest, ::testing::Values(0, 1, 31, 1024));

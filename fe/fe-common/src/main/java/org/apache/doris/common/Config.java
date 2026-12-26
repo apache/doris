@@ -2147,9 +2147,11 @@ public class Config extends ConfigBase {
     // Unary requests with the old V2 flag can still use native columns below version 21.
     // Version 21 unifies the native protocol for unary and variadic nullable aggregation.
     public static final int UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION = 21;
+    // Older backends index intermediate MIN/MAX/ANY and AVG columns by the aligned state size.
+    public static final int PACKED_AGGREGATE_STATES_MIN_BE_EXEC_VERSION = 22;
 
     @ConfField(mutable = false)
-    public static int max_be_exec_version = UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION;
+    public static int max_be_exec_version = PACKED_AGGREGATE_STATES_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.
