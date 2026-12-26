@@ -52,7 +52,7 @@ under the License.
             <groupId>org.apache.hive</groupId>
             <artifactId>hive-exec</artifactId>
             <version>${hive.version}</version>
-            <!-- The core artifact contains the UDF API without Hive's bundled old libraries. -->
+            <!-- Generic UDFs remain in hive-exec. Hive 4 moved the base classes to hive-udf. -->
             <classifier>core</classifier>
             <scope>provided</scope>
             <exclusions>
@@ -103,6 +103,15 @@ under the License.
                     <groupId>log4j</groupId>
                     <artifactId>log4j</artifactId>
                 </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.hive</groupId>
+            <artifactId>hive-udf</artifactId>
+            <version>${hive.version}</version>
+            <scope>provided</scope>
+            <exclusions>
+                <exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion>
             </exclusions>
         </dependency>
         <dependency>

@@ -324,24 +324,43 @@ under the License.
     <build>
         <finalName>doris-fe-connector-hudi</finalName>
         <plugins>
+            <!-- Incremental package retains classes removed by a Hive upgrade. Clear only the
+                 unpacked Parquet package and force unpack even if its Maven marker survives. -->
+            <plugin>
+                <artifactId>maven-clean-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>clear-hive-parquet-before-unpack</id>
+                        <phase>generate-resources</phase>
+                        <goals><goal>clean</goal></goals>
+                        <configuration>
+                            <excludeDefaultDirectories>true</excludeDefaultDirectories>
+                            <filesets>
+                                <fileset>
+                                    <directory>${project.build.outputDirectory}/org/apache/hadoop/hive/ql/io/parquet</directory>
+                                </fileset>
+                            </filesets>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <!-- The other half of the hierarchy hadoop-mapreduce-client-core above completes.
                  hudi-hadoop-mr's org.apache.hudi.hadoop.HoodieParquetInputFormatBase extends hive's
                  org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat, which extends
                  org.apache.hadoop.mapred.FileInputFormat - the OLD mapred API, in the same jar as the
-                 new one. So bundling mapreduce-client-core child-first moves mapred.FileInputFormat
-                 into the child while MapredParquetInputFormat stays in the parent (hive-exec is
-                 fe-core's; the slim fe-connector-hms-hive-shade is metastore + common + storage-api and
-                 carries no ql/io/parquet), splitting the subclass from the superclass the incremental
-                 read path declares:
+                 new one. Keep the Parquet input format and its Hive interfaces together. The HMS
+                 shade relocates the vector interfaces and ParquetRecordReaderWrapper, which Hudi
+                 needs under their original names. Loading the subclass from the parent and its
+                 superclass from the child breaks incremental reads:
 
                    VerifyError: Bad return type ... HoodieInputFormatUtils.getInputFormat ...
                    'HoodieParquetRealtimeInputFormat' is not assignable to
                    'org/apache/hadoop/mapred/FileInputFormat' (from method signature)
 
-                 Unpacked rather than declared as a dependency because only this one package is wanted:
+                 Unpacked rather than declared as a dependency because only this hierarchy is wanted:
                  the whole hive-exec:core jar in lib/ would put every hive ql class child-first, shadowing
-                 the slim shade the other connectors share. 156 classes, ~230KB, landing in this module's
-                 own jar - which the assembly already ships into lib/. Same unpack-a-subset shape as
+                 the slim shade the other connectors share. The Parquet classes land in this module's
+                 own jar, which the assembly already ships into lib/. Same unpack-a-subset shape as
                  be-java-extensions/hive-apache-shade. -->
             <plugin>
                 <artifactId>maven-dependency-plugin</artifactId>
@@ -360,7 +379,15 @@ under the License.
                                     <version>${hive.version}</version>
                                     <classifier>core</classifier>
                                     <type>jar</type>
-                                    <includes>org/apache/hadoop/hive/ql/io/parquet/**</includes>
+                                    <overWrite>true</overWrite>
+                                    <includes>
+                                        org/apache/hadoop/hive/ql/io/parquet/**,
+                                        org/apache/hadoop/hive/ql/io/InputFormatChecker.class,
+                                        org/apache/hadoop/hive/ql/io/LlapCacheOnlyInputFormatInterface.class,
+                                        org/apache/hadoop/hive/ql/io/StatsProvidingRecordReader.class,
+                                        org/apache/hadoop/hive/ql/exec/vector/VectorizedInputFormatInterface.class,
+                                        org/apache/hadoop/hive/ql/exec/vector/VectorizedSupport*.class
+                                    </includes>
                                     <outputDirectory>${project.build.outputDirectory}</outputDirectory>
                                 </artifactItem>
                             </artifactItems>

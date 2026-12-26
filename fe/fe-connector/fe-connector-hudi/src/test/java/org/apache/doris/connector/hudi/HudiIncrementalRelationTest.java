@@ -19,7 +19,11 @@ package org.apache.doris.connector.hudi;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.table.timeline.TimelineUtils.HollowCommitHandling;
+import org.apache.hudi.hadoop.realtime.HoodieParquetRealtimeInputFormat;
+import org.apache.hudi.hadoop.utils.HoodieInputFormatUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -44,6 +48,13 @@ import java.util.function.UnaryOperator;
  * they do NOT prove file selection or the axis resolution.
  */
 public class HudiIncrementalRelationTest {
+
+    @Test
+    public void mergeOnReadParquetInputFormatLinks() {
+        // The JVM verifies this hierarchy when MORIncrementalRelation first calls HoodieInputFormatUtils.
+        Assertions.assertInstanceOf(HoodieParquetRealtimeInputFormat.class,
+                HoodieInputFormatUtils.getInputFormat(HoodieFileFormat.PARQUET, true, new Configuration(false)));
+    }
 
     // ── meta-fields fail-loud (ported from INC-1 deferral; byte-for-byte message) ────────────────────────────
 
