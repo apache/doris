@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <boost/iterator/iterator_facade.hpp>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,7 @@
 #include "core/column/column_complex.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_number.h"
 #include "core/types.h"
@@ -61,7 +63,8 @@ struct AggregateFunctionBitmapUnionOp {
         }
     }
 
-    static void add_batch(BitmapValue& res, std::vector<const BitmapValue*>& data, bool& is_first) {
+    static void add_batch(BitmapValue& res, std::span<const BitmapValue* const> data,
+                          bool& is_first) {
         res.fastunion(data);
         // after fastunion, res myabe have many datas, so is_first should be false
         // then call add function will not reset res
@@ -132,7 +135,9 @@ struct AggregateFunctionBitmapData {
         Op::add(value, data, is_first);
     }
 
-    void add_batch(std::vector<const BitmapValue*>& data) { Op::add_batch(value, data, is_first); }
+    void add_batch(std::span<const BitmapValue* const> data) {
+        Op::add_batch(value, data, is_first);
+    }
 
     void merge(const BitmapValue& data) { Op::merge(value, data, is_first); }
 
@@ -282,7 +287,7 @@ public:
         if constexpr (std::is_same_v<Op, AggregateFunctionBitmapUnionOp>) {
             const auto& column =
                     assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(*columns[0]);
-            std::vector<const BitmapValue*> values;
+            DorisVector<const BitmapValue*> values;
             for (auto row : rows) {
                 values.push_back(&(column.get_data()[row]));
             }
@@ -296,7 +301,7 @@ public:
         if constexpr (std::is_same_v<Op, AggregateFunctionBitmapUnionOp>) {
             const auto& column =
                     assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(*columns[0]);
-            std::vector<const BitmapValue*> values;
+            DorisVector<const BitmapValue*> values;
             for (size_t i = batch_begin; i <= batch_end; ++i) {
                 values.push_back(&(column.get_data()[i]));
             }
@@ -389,7 +394,7 @@ public:
                     assert_cast<const ColumnNullable&, TypeCheckOnRelease::DISABLE>(*columns[0]);
             const auto& column = assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(
                     nullable_column.get_nested_column());
-            std::vector<const BitmapValue*> values;
+            DorisVector<const BitmapValue*> values;
             for (auto row : rows) {
                 if (!nullable_column.is_null_at(row)) {
                     values.push_back(&(column.get_data()[row]));
@@ -399,7 +404,7 @@ public:
         } else if constexpr (std::is_same_v<ColVecType, ColumnBitmap>) {
             const auto& column =
                     assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(*columns[0]);
-            std::vector<const BitmapValue*> values;
+            DorisVector<const BitmapValue*> values;
             for (auto row : rows) {
                 values.push_back(&(column.get_data()[row]));
             }
@@ -425,7 +430,7 @@ public:
             auto add_batch_lambda = [&](const IColumn& data_column, const NullMap* null_map) {
                 const auto& column =
                         assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(data_column);
-                std::vector<const BitmapValue*> values;
+                DorisVector<const BitmapValue*> values;
                 for (size_t i = 0; i < batch_size; ++i) {
                     if constexpr (arg_is_nullable) {
                         if ((*null_map)[i]) {

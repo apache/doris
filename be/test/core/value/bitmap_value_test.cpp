@@ -19,22 +19,241 @@
 
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
+#include <roaring/memory.h>
 #include <roaring/roaring.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gtest/gtest.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "testutil/test_config.h"
 #include "util/bitmap_intersect.h"
 #include "util/coding.h"
+#include "util/defer_op.h"
 #include "util/url_coding.h"
 
 namespace doris {
 using roaring::Roaring;
+
+TEST(BitmapMemoryTest, TracksSparseContainersWithinOneMapEntry) {
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-growth");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    {
+        BitmapValue bitmap;
+        for (uint64_t i = 0; i < 64; ++i) {
+            bitmap.add(i);
+        }
+        memory.flush_untracked_mem();
+        const auto initial = tracker->consumption();
+        EXPECT_GT(initial, 0);
+        // Keep the high 32 bits fixed. Only the inner Roaring directory and its
+        // array containers grow, even after the outer map is tracked.
+        for (uint64_t i = 1; i <= 1024; ++i) {
+            bitmap.add(i << 16);
+        }
+        memory.flush_untracked_mem();
+        EXPECT_EQ(bitmap.cardinality(), 1088);
+        EXPECT_GT(tracker->consumption(), initial + 2048);
+    }
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+DORIS_TEST_CONFIG(BitmapMemoryTest, PromotionSharingAndLastRelease) {
+    config::enable_set_in_bitmap_value = true;
+}
+
+TEST(BitmapMemoryTest, PromotionSharingAndLastRelease) {
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-owner");
+    auto other = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-other");
+    BitmapValue moved;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        BitmapValue value;
+        for (uint64_t i = 0; i < 32; ++i) {
+            value.add(i);
+        }
+        memory.flush_untracked_mem();
+        EXPECT_EQ(value.get_type_code(), BitmapTypeCode::SET);
+        EXPECT_EQ(owner->consumption(), 0);
+        value.add(32);
+        memory.flush_untracked_mem();
+        const auto promoted = owner->consumption();
+        ASSERT_GT(promoted, 0);
+        value.add(32);
+        BitmapValue shared = value;
+        memory.flush_untracked_mem();
+        EXPECT_EQ(owner->consumption(), promoted);
+        {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(other);
+            shared.add(uint64_t {1} << 40);
+            memory.flush_untracked_mem();
+            EXPECT_GT(other->consumption(), 0);
+            EXPECT_EQ(shared.cardinality(), 34);
+            EXPECT_EQ(value.cardinality(), 33);
+            shared.reset();
+        }
+        EXPECT_EQ(other->consumption(), 0);
+        moved = std::move(value);
+        memory.flush_untracked_mem();
+        EXPECT_EQ(owner->consumption(), promoted);
+    }
+    std::jthread worker([last = std::move(moved), other]() mutable {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(other);
+        last.reset();
+    });
+    worker.join();
+    EXPECT_EQ(owner->consumption(), 0);
+    EXPECT_EQ(other->consumption(), 0);
+}
+
+TEST(BitmapMemoryTest, MapNodesAndUnrelatedRoaring) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-nodes");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    Roaring unrelated;
+    for (uint32_t i = 0; i < 1024; ++i) {
+        unrelated.add(i << 16);
+    }
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+    detail::Roaring64Map map;
+    for (uint64_t i = 0; i < 256; ++i) {
+        map.add(i << 32);
+    }
+    memory.flush_untracked_mem();
+    EXPECT_GT(tracker->consumption(), 256 * sizeof(Roaring));
+    EXPECT_EQ(map.cardinality(), 256);
+    map.clear();
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(BitmapMemoryTest, BulkUnionOptimizeAndRead) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-union");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    {
+        std::vector<uint32_t> dense(8192);
+        std::iota(dense.begin(), dense.end(), 0);
+        BitmapValue left;
+        left.add_many(dense.data(), dense.size());
+        memory.flush_untracked_mem();
+        // Crossing 4096 entries promotes the array to an aligned bitset.
+        EXPECT_GE(tracker->consumption(), 8192);
+        BitmapValue right;
+        for (uint64_t i = 1; i <= 128; ++i) {
+            right.add(i << 32);
+        }
+        memory.flush_untracked_mem();
+        auto inputs = tracker->consumption();
+        BitmapValue result;
+        result.fastunion({&left, &right});
+        EXPECT_EQ(result.cardinality(), dense.size() + 128);
+        memory.flush_untracked_mem();
+        EXPECT_GT(tracker->consumption(), inputs);
+        std::vector<char> buffer(result.getSizeInBytes());
+        result.write_to(buffer.data());
+        result.reset();
+        memory.flush_untracked_mem();
+        EXPECT_EQ(tracker->consumption(), inputs);
+        ASSERT_TRUE(result.deserialize(buffer.data()));
+        memory.flush_untracked_mem();
+        EXPECT_GT(tracker->consumption(), inputs);
+        EXPECT_EQ(result.cardinality(), dense.size() + 128);
+        result -= right;
+        result ^= left;
+        EXPECT_EQ(result.cardinality(), 0);
+    }
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(BitmapMemoryTest, RoaringReallocAlignmentAndNestedScope) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-hooks");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    detail::RoaringMemory allocations;
+    void* ptr;
+    {
+        detail::RoaringMemory::Scope scope(allocations);
+        ptr = roaring_calloc(4, 64);
+        ASSERT_NE(ptr, nullptr);
+        EXPECT_EQ(*static_cast<uint8_t*>(ptr), 0);
+        {
+            detail::RoaringMemory::Scope nested(allocations);
+            void* aligned = roaring_aligned_malloc(64, 8192);
+            ASSERT_NE(aligned, nullptr);
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(aligned) % 64, 0);
+            roaring_aligned_free(aligned);
+            nested.flush();
+        }
+        ptr = roaring_realloc(ptr, 16384);
+        ASSERT_NE(ptr, nullptr);
+        scope.flush();
+    }
+    memory.flush_untracked_mem();
+    EXPECT_GE(tracker->consumption(), 16384);
+    {
+        detail::RoaringMemory::Scope scope(allocations);
+        EXPECT_EQ(roaring_realloc(ptr, 0), nullptr);
+        scope.flush();
+    }
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(BitmapMemoryTest, ConsumesAndReturnsReservation) {
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-reserved");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    constexpr int64_t budget = 256 * 1024;
+    ASSERT_TRUE(memory.try_reserve(budget).ok());
+    Defer release([&] { memory.shrink_reserved(); });
+    BitmapValue value;
+    for (uint64_t i = 0; i < 512; ++i) {
+        value.add(i << 16);
+    }
+    EXPECT_LT(memory.reserved_mem(), budget - 1024);
+    EXPECT_EQ(tracker->consumption(), budget);
+    value.reset();
+    EXPECT_EQ(memory.reserved_mem(), budget);
+}
+
+TEST(BitmapMemoryTest, LimitOnInnerGrowthUnwindsCleanly) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-limit");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    BitmapValue value;
+    for (uint64_t i = 0; i < 64; ++i) {
+        value.add(i);
+    }
+    memory.flush_untracked_mem();
+    tracker->set_limit(tracker->consumption() + 1);
+    tracker->set_enable_check_limit(true);
+    {
+        ++enable_thread_catch_bad_alloc;
+        Defer restore([&] { --enable_thread_catch_bad_alloc; });
+        // The high 32 bits already exist. addBulk is noexcept, so report the
+        // query limit only after CRoaring has returned to the caller.
+        uint64_t next = 1ULL << 16;
+        EXPECT_THROW(value.add_many(&next, 1), Exception);
+    }
+    value.reset();
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
 
 TEST(BitmapValueTest, BitmapTypeCode_validate) {
     EXPECT_EQ(BitmapTypeCode::validate(BitmapTypeCode::TYPE_MAX + 1).code(), ErrorCode::CORRUPTION);

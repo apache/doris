@@ -35,6 +35,8 @@
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 
 const int agg_test_batch_size = 10;
 
@@ -245,6 +247,44 @@ TEST(AggBitmapTest, bitmap_union_count_test) {
     agg_function->insert_result_into(place, ans);
     EXPECT_EQ(ans.get_element(0), 6);
     agg_function->destroy(place);
+}
+
+TEST(AggBitmapTest, BitmapUnionCountAccountsBatchState) {
+    auto type = std::make_shared<DataTypeBitMap>();
+    auto input = type->create_column();
+    constexpr int count = 4096;
+    std::vector<int> rows(count);
+    for (int i = 0; i < count; ++i) {
+        rows[i] = i;
+        // Singletons have no external allocation. Each contributes a different
+        // low-word container to the same 32-bit result bitmap.
+        assert_cast<ColumnBitmap&>(*input).insert_value(BitmapValue(uint64_t(i) << 16));
+    }
+
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_bitmap(factory);
+    auto function = factory.get("bitmap_union_count", {type}, nullptr, false, -1);
+    function->set_version(3);
+    auto state = std::make_unique<char[]>(function->size_of_data());
+    Arena arena;
+    const IColumn* columns[] = {input.get()};
+    ColumnInt64 result;
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-aggregate");
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        function->create(state.get());
+        function->add_many(state.get(), columns, rows, arena);
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_GT(tracker->consumption(), count * 2);
+        // Feed the same rows through the ungrouped fast path. Only the
+        // distinct values should survive the union.
+        function->add_batch_single_place(count, state.get(), columns, arena);
+    }
+    function->insert_result_into(state.get(), result);
+    EXPECT_EQ(result.get_element(0), count);
+    function->destroy(state.get());
+    EXPECT_EQ(tracker->consumption(), 0);
 }
 
 template <PrimitiveType T>
