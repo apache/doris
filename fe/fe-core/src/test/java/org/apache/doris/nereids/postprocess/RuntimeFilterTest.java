@@ -45,8 +45,10 @@ import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.Subtract;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIFilter;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.PartitionTopnPhase;
@@ -72,6 +74,7 @@ import org.apache.doris.nereids.types.GeographyType;
 import org.apache.doris.nereids.types.GeometryType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VariantType;
@@ -908,6 +911,22 @@ public class RuntimeFilterTest extends SSBTestBase {
     }
 
     @Test
+    public void testJoinFilterStopsAtNondeterministicAliasAboveAggregate() {
+        PhysicalPlan grouped = planAfterPostProcess(
+                "SELECT lo_custkey, count(*) FROM lineorder GROUP BY lo_custkey");
+        Alias alias = new Alias(new Cast(new AIFilter(new StringLiteral("resource"),
+                new Cast(grouped.getOutput().get(0), StringType.INSTANCE)), IntegerType.INSTANCE), "p");
+        PhysicalProject<?> project = new PhysicalProject<>(List.of(alias), null, grouped);
+        RuntimeFilterContext context = new RuntimeFilterContext(connectContext.getSessionVariable(),
+                RuntimeFilterId.createGenerator());
+        PushDownContext pushDown = PushDownContext.createPushDownContext(context, newHashJoinBuilder(false),
+                new SlotReference("source_key", IntegerType.INSTANCE), alias.toSlot(), TRuntimeFilterType.IN,
+                false, 1, 0);
+        Assertions.assertFalse(new RuntimeFilterPushDownVisitor().pushDown(project, pushDown));
+        Assertions.assertTrue(context.getNereidsRuntimeFilter().isEmpty());
+    }
+
+    @Test
     public void testFunctionExprAllowedOnNumericType() {
         // abs() on numeric columns should still generate RF
         String sql = "SELECT * FROM lineorder JOIN customer"
@@ -1367,6 +1386,30 @@ public class RuntimeFilterTest extends SSBTestBase {
         RuntimeFilterContext context = planner.getCascadesContext().getRuntimeFilterContext();
         List<RuntimeFilter> filters = context.getNereidsRuntimeFilter();
         Assertions.assertEquals(0, filters.size());
+    }
+
+    @Test
+    public void testDecoupledRuntimeFilterWithProjectedSource() {
+        boolean oldDecoupled = connectContext.getSessionVariable().enableDecoupledRuntimeFilter;
+        long oldMinRows = connectContext.getSessionVariable().minDecoupledRfTargetRows;
+        connectContext.getSessionVariable().enableDecoupledRuntimeFilter = true;
+        connectContext.getSessionVariable().minDecoupledRfTargetRows = 0;
+        try {
+            String sql = "select * from (select %s as p from lineorder "
+                    + "join [broadcast] customer on lo_custkey = c_custkey where c_region = 'ASIA') t "
+                    + "join [broadcast] supplier on p = s_suppkey where s_region = 'ASIA'";
+            List<RuntimeFilter> deterministic = getRuntimeFilters(String.format(sql, "c_custkey + 1")).get();
+            Assertions.assertTrue(deterministic.stream().anyMatch(rf -> rf.getExprOrder() == -1
+                    && rf.getTargetSlot().getName().equals("s_suppkey")));
+
+            List<RuntimeFilter> nondeterministic = getRuntimeFilters(String.format(sql,
+                    "cast(rand() * c_custkey as int)")).get();
+            Assertions.assertTrue(nondeterministic.stream().noneMatch(rf -> rf.getExprOrder() == -1),
+                    () -> "Unexpected decoupled filter: " + nondeterministic);
+        } finally {
+            connectContext.getSessionVariable().enableDecoupledRuntimeFilter = oldDecoupled;
+            connectContext.getSessionVariable().minDecoupledRfTargetRows = oldMinRows;
+        }
     }
 
     @Test
