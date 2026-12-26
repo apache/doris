@@ -80,6 +80,40 @@ TEST(RegexpJitTest, CompareCapturesWithRe2) {
 }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__AARCH64EL__))
+TEST(RegexpJitTest, OptionalLiteralAndWildcardMatchOneCodePoint) {
+    re2::RE2::Options options;
+    options.set_dot_nl(true);
+    // SQL string unescaping turns the ClickBench prefix into www plus a dot.
+    const re2::RE2 re(R"(^https?://(?:www.)?([^/]+)/.*$)", options);
+    ASSERT_TRUE(re.ok());
+    const auto matcher = RegexpJitMatcher::compile(re);
+    ASSERT_NE(matcher, nullptr);
+    for (const auto* input :
+         {"https://www.example.org/a", "http://wwwXexample.org/z", "https://wwwéhost/a",
+          "https://www点例子/a", "https://www😀host/a", "https://www\nhost/\n",
+          "https://www/host/z", "https://www./", "https://www😀/", "https://www/a", "https://www",
+          "http://foo/", "https:///a", "other", ""}) {
+        ASSERT_NO_FATAL_FAILURE(expect_same_capture(*matcher, re, input));
+    }
+    ASSERT_NO_FATAL_FAILURE(
+            expect_same_capture(*matcher, re, std::string("http://www\0host/", 16)));
+}
+
+TEST(RegexpJitTest, OptionalWildcardRestoresPositionAndCapture) {
+    re2::RE2::Options options;
+    options.set_dot_nl(true);
+    const re2::RE2 re(R"(^(?:pre.)?([^:]+):end$)", options);
+    ASSERT_TRUE(re.ok());
+    const auto matcher = RegexpJitMatcher::compile(re);
+    ASSERT_NE(matcher, nullptr);
+    for (const auto* input : {"pre:end", "preA:end", "preé:end", "pre界text:end", "prex:y:end",
+                              "pre", "preyabc:end", "foo:end", "pre\nzzz:end"}) {
+        ASSERT_NO_FATAL_FAILURE(expect_same_capture(*matcher, re, input));
+    }
+    // Without dot-all the wildcard does not accept newline.
+    EXPECT_EQ(RegexpJitMatcher::compile(re2::RE2(R"(^(?:pre.)?([^:]+):end$)")), nullptr);
+}
+
 TEST(RegexpJitTest, CompareCapturesAcrossTwoDelimiterScans) {
     const re2::RE2 re(R"(^a?(a?)[^:]+:[^/]+/z$)");
     ASSERT_TRUE(re.ok());
@@ -106,7 +140,8 @@ TEST(RegexpJitTest, RejectUnsupportedPatterns) {
     re2::RE2::Options options;
     options.set_dot_nl(true);
     for (const char* pattern : {"([^/]+)/.*", "(?m)^([^/]+)/.*$", "^([^/]+)x.*$", "^([^/]{2})/.*$",
-                                "^([^/]+?)/.*$", "^([^/]+)/(.+)$"}) {
+                                "^([^/]+?)/.*$", "^([^/]+)/(.+)$", "^(?:pre..)?([^/]+)/.*$",
+                                "^(?:pre.x)?([^/]+)/.*$", "^(?:(?i:pre).)?([^/]+)/.*$"}) {
         SCOPED_TRACE(pattern);
         const re2::RE2 re(pattern, options);
         ASSERT_TRUE(re.ok());

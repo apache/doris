@@ -27,7 +27,15 @@ class RE2;
 
 namespace doris::regexp_jit {
 
-enum class OpKind { LITERAL, OPTIONAL_LITERAL, CAPTURE_BEGIN, CAPTURE_END, UNTIL_DELIMITER, TAIL };
+enum class OpKind {
+    LITERAL,
+    OPTIONAL_LITERAL,
+    OPTIONAL_LITERAL_THEN_ANY,
+    CAPTURE_BEGIN,
+    CAPTURE_END,
+    UNTIL_DELIMITER,
+    TAIL
+};
 
 struct MatcherOp {
     OpKind kind;

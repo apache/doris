@@ -83,12 +83,22 @@ bool lower_node(re2::Regexp* node, int depth, int& optionals, std::vector<Matche
         if (optional && ++optionals > MAX_OPTIONALS) {
             return false;
         }
+        auto kind = optional ? OpKind::OPTIONAL_LITERAL : OpKind::LITERAL;
+        auto* prefix = optional ? node->sub()[0] : node;
+        // Keep the literal and the trailing wildcard in the same optional
+        // branch. RE2 represents a dot that excludes newline as a character
+        // class, which is not eligible for this operation.
+        if (optional && prefix->op() == re2::kRegexpConcat && prefix->nsub() == 2 &&
+            !has_unsupported_flags(prefix) && prefix->sub()[1]->op() == re2::kRegexpAnyChar &&
+            !has_unsupported_flags(prefix->sub()[1])) {
+            kind = OpKind::OPTIONAL_LITERAL_THEN_ANY;
+            prefix = prefix->sub()[0];
+        }
         std::string literal;
-        if (!read_literal(optional ? node->sub()[0] : node, literal)) {
+        if (!read_literal(prefix, literal)) {
             return false;
         }
-        program.push_back({.kind = optional ? OpKind::OPTIONAL_LITERAL : OpKind::LITERAL,
-                           .literal = std::move(literal)});
+        program.push_back({.kind = kind, .literal = std::move(literal)});
         return true;
     }
     case re2::kRegexpPlus: {

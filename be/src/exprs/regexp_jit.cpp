@@ -91,6 +91,21 @@ private:
         return _builder.CreateAdd(pos, size);
     }
 
+    llvm::Value* match_any_char(llvm::Value* pos, llvm::BasicBlock* fail) {
+        require(_builder.CreateICmpULT(pos, _size), fail);
+        // Like scan_until and TAIL, the matcher assumes valid UTF-8. At a
+        // code point boundary the leading byte determines the entire width.
+        auto* lead = _builder.CreateLoad(_builder.getInt8Ty(), input_at(pos));
+        llvm::Value* width = _builder.getInt64(1);
+        constexpr uint8_t thresholds[] = {0xc0, 0xe0, 0xf0};
+        for (auto threshold : thresholds) {
+            auto* extra = _builder.CreateICmpUGE(lead, _builder.getInt8(threshold));
+            width = _builder.CreateAdd(width, _builder.CreateZExt(extra, _builder.getInt64Ty()));
+        }
+        require(_builder.CreateICmpUGE(_builder.CreateSub(_size, pos), width), fail);
+        return _builder.CreateAdd(pos, width);
+    }
+
     llvm::Value* scan_until(uint8_t delimiter, llvm::Value* pos) {
         auto* entry = _builder.GetInsertBlock();
         auto* loop = block("scan");
@@ -156,11 +171,15 @@ private:
             case OpKind::LITERAL:
                 pos = match_literal(op.literal, pos, fail);
                 break;
-            case OpKind::OPTIONAL_LITERAL: {
+            case OpKind::OPTIONAL_LITERAL:
+            case OpKind::OPTIONAL_LITERAL_THEN_ANY: {
                 // A matching optional prefix can still prevent the rest from
                 // matching. For example https://www./ must capture "www.".
                 auto* retry = block("skip_optional");
                 auto* next = match_literal(op.literal, pos, retry);
+                if (op.kind == OpKind::OPTIONAL_LITERAL_THEN_ANY) {
+                    next = match_any_char(next, retry);
+                }
                 emit_from(index + 1, next, capture_begin, capture_end, retry);
                 _builder.SetInsertPoint(retry);
                 break;
