@@ -94,8 +94,8 @@ private:
                                     const TLanceFileDesc& split_params) const;
     Status _configure_full_text_search(LanceScanner* scanner,
                                        const TLanceFileDesc& split_params) const;
-    // Collect the cumulative statistics owned by this dataset handle. The Lance-C API returns an
-    // absolute snapshot, so this method replaces rather than increments the profile counters.
+    // Collect the cumulative statistics owned by this dataset handle once when closing it,
+    // accumulating into profile counters that may be shared by multiple LanceTableReader instances.
     void _collect_data_cache_statistics();
     // Keep lance-c's anonymous statistics typedef out of this header. _open_scanner installs the
     // strongly typed C callback adapter before forwarding the borrowed value here.
