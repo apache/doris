@@ -252,10 +252,17 @@ if [[ "${JEMALLOC_HOOK}" -eq 1 ]]; then
         rm -rf "${JEMALLOC_TEST_BUILD_DIR}"
     fi
     "${CMAKE_CMD}" -S "${DORIS_HOME}/be/test/jemalloc_hook" \
-        -B "${JEMALLOC_TEST_BUILD_DIR}" -G "${GENERATOR}"
+        -B "${JEMALLOC_TEST_BUILD_DIR}" -G "${GENERATOR}" \
+        -DJEMALLOC_BUILD_JOBS="${PARALLEL}" \
+        ${CMAKE_USE_CCACHE_CXX:+${CMAKE_USE_CCACHE_CXX}} \
+        ${CMAKE_USE_CCACHE_C:+${CMAKE_USE_CCACHE_C}}
     "${CMAKE_CMD}" --build "${JEMALLOC_TEST_BUILD_DIR}" --parallel "${PARALLEL}"
     if [[ "${RUN}" -eq 1 ]]; then
-        "${JEMALLOC_TEST_BUILD_DIR}/jemalloc_hook_test" "${FILTER:---gtest_filter=*}" \
+        # Explicit narenas keeps percpu enabled under taskset. jemalloc raises it to
+        # the number of CPUs in the affinity mask, even when CPU IDs are sparse.
+        hook_conf="percpu_arena:percpu,narenas:1,oversize_threshold:67108864,prof:true,prof_active:false,lg_prof_sample:0"
+        "${CMAKE_CMD}" -E env MALLOC_CONF="${hook_conf}" JEMALLOC_CONF="${hook_conf}" \
+            "${JEMALLOC_TEST_BUILD_DIR}/jemalloc_hook_test" "${FILTER:---gtest_filter=*}" \
             "--gtest_output=xml:${JEMALLOC_TEST_BUILD_DIR}/gtest_output/jemalloc_hook_test.xml"
     fi
     exit 0
