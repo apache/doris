@@ -18,13 +18,16 @@
 package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.trees.copier.DeepCopierContext;
 import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -46,6 +49,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.logical.SupportChangelog;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 
@@ -233,22 +237,44 @@ public class IvmDeltaRewriteHelper {
 
     private LogicalProject<?> makeDeleteSignProject(IvmDeltaRewriteResult result, IvmIncrRefreshContext ctx) {
         List<Slot> output = result.plan.getOutput();
-        List<String> insertedColumns = ctx.getMtmv().getInsertedColumnNames();
+        MTMV mtmv = ctx.getMtmv();
+        List<String> insertedColumns = mtmv.getInsertedColumnNames();
+        Expression isDeleteRow = new LessThan(result.dmlFactorSlot, new TinyIntLiteral((byte) 0));
         ImmutableList.Builder<NamedExpression> outputs = ImmutableList.builderWithExpectedSize(
                 insertedColumns.size() + 2);
         for (String colName : insertedColumns) {
-            outputs.add(findSlotByName(output, colName));
+            Slot slot = findSlotByName(output, colName);
+            outputs.add(guardDeleteRowNotNullColumn(slot, mtmv.getColumn(colName), isDeleteRow));
         }
         Slot sequenceSlot = findSlotByNameOrNull(output, Column.SEQUENCE_COL);
         outputs.add(sequenceSlot != null ? sequenceSlot
                 : new Alias(IvmUtil.getCommonHiddenSlotDefault(Column.SEQUENCE_COL,
-                        DataType.fromCatalogType(ctx.getMtmv().getColumn(Column.SEQUENCE_COL).getType())),
+                        DataType.fromCatalogType(mtmv.getColumn(Column.SEQUENCE_COL).getType())),
                         Column.SEQUENCE_COL));
         outputs.add(new Alias(
-                new If(new LessThan(result.dmlFactorSlot, new TinyIntLiteral((byte) 0)),
-                        new TinyIntLiteral((byte) 1), new TinyIntLiteral((byte) 0)),
+                new If(isDeleteRow, new TinyIntLiteral((byte) 1), new TinyIntLiteral((byte) 0)),
                 Column.DELETE_SIGN));
         return new LogicalProject<>(outputs.build(), result.plan);
+    }
+
+    /**
+     * When a grouped aggregate MV deletes an emptied group, its delete-sign row
+     * ({@code __DORIS_DELETE_SIGN__ = 1}) may produce NULL for non-key NOT NULL value columns
+     * (e.g., MIN/MAX/AVG or expressions over them). BE strict mode rejects NULL values for NOT NULL
+     * columns even on delete-sign rows. Guard only delete-sign rows ({@code dml_factor < 0}) on
+     * non-key NOT NULL columns whose upstream slot is nullable, leaving non-delete rows and key
+     * columns untouched so real NULL bugs are never masked.
+     */
+    private NamedExpression guardDeleteRowNotNullColumn(Slot slot, Column targetCol, Expression isDeleteRow) {
+        if (targetCol == null || targetCol.isKey() || targetCol.isAllowNull() || !slot.nullable()) {
+            return slot;
+        }
+        Optional<Expression> placeholder = slot.getDataType().zeroValue();
+        if (!placeholder.isPresent()) {
+            return slot;
+        }
+        Expression typedPlaceholder = TypeCoercionUtils.castIfNotMatchType(placeholder.get(), slot.getDataType());
+        return new Alias(new If(new And(isDeleteRow, new IsNull(slot)), typedPlaceholder, slot), slot.getName());
     }
 
     private LogicalProject<?> attachAdapterProject(LogicalProject<?> adapterProject, LogicalProject<?> finalProject) {

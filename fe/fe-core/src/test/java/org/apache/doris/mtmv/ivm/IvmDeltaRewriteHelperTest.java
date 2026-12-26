@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PrimitiveType;
@@ -30,12 +31,17 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.catalog.stream.StreamReadMode;
+import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
@@ -45,13 +51,19 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.TinyIntType;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -299,6 +311,90 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         } finally {
             ConnectContext.remove();
         }
+    }
+
+    @Test
+    void testFinalizeQueryGuardsNotNullNonKeyColumnsOnDeleteRows() {
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Column keyCol = new Column("k", Type.INT, true, AggregateType.NONE, false, null, "");
+        Column maxIntCol = new Column("mx", Type.INT, false, AggregateType.NONE, false, null, "");
+        Column minStrCol = new Column("mn", ScalarType.createVarcharType(32), false, AggregateType.NONE, false,
+                null, "");
+        Column maxDtCol = new Column("md", ScalarType.createDatetimeV2Type(3), false, AggregateType.NONE, false,
+                null, "");
+        Column avgCol = new Column("av", Type.DOUBLE, false, AggregateType.NONE, false, null, "");
+        Column nonNullSlotCol = new Column("cnt", Type.BIGINT, false, AggregateType.NONE, false, null, "");
+        Column nullableCol = new Column("opt_mx", Type.INT, false, AggregateType.NONE, true, null, "");
+
+        Mockito.when(mtmv.getInsertedColumnNames()).thenReturn(
+                ImmutableList.of("k", "mx", "mn", "md", "av", "cnt", "opt_mx"));
+        Mockito.when(mtmv.getColumn("k")).thenReturn(keyCol);
+        Mockito.when(mtmv.getColumn("mx")).thenReturn(maxIntCol);
+        Mockito.when(mtmv.getColumn("mn")).thenReturn(minStrCol);
+        Mockito.when(mtmv.getColumn("md")).thenReturn(maxDtCol);
+        Mockito.when(mtmv.getColumn("av")).thenReturn(avgCol);
+        Mockito.when(mtmv.getColumn("cnt")).thenReturn(nonNullSlotCol);
+        Mockito.when(mtmv.getColumn("opt_mx")).thenReturn(nullableCol);
+
+        Slot keySlot = new SlotReference("k", IntegerType.INSTANCE, true);
+        Slot maxIntSlot = new SlotReference("mx", IntegerType.INSTANCE, true);
+        Slot minStrSlot = new SlotReference("mn", VarcharType.createVarcharType(32), true);
+        Slot maxDtSlot = new SlotReference("md", DateTimeV2Type.of(3), true);
+        Slot avgSlot = new SlotReference("av", DoubleType.INSTANCE, true);
+        Slot nonNullSlot = new SlotReference("cnt", BigIntType.INSTANCE, false);
+        Slot nullableSlot = new SlotReference("opt_mx", IntegerType.INSTANCE, true);
+        Slot dmlFactorSlot = new SlotReference(Column.IVM_DML_FACTOR_COL, TinyIntType.INSTANCE, false);
+        Slot sequenceSlot = new SlotReference(Column.SEQUENCE_COL, BigIntType.INSTANCE, false);
+
+        LogicalEmptyRelation source = new LogicalEmptyRelation(new RelationId(201), ImmutableList.of(
+                keySlot, maxIntSlot, minStrSlot, maxDtSlot, avgSlot, nonNullSlot, nullableSlot,
+                dmlFactorSlot, sequenceSlot));
+        IvmDeltaRewriteResult deltaResult = new IvmDeltaRewriteResult(source, dmlFactorSlot, sequenceSlot, 0);
+        IvmIncrRefreshContext ctx = new IvmIncrRefreshContext(mtmv, newConnectContext(), null, false);
+
+        LogicalProject<?> finalProject = (LogicalProject<?>) helper.finalizeQuery(
+                Pair.of(source, ImmutableList.of()), deltaResult, ctx);
+
+        // Key column, already non-null slot, and nullable target column must stay unwrapped.
+        Assertions.assertSame(keySlot, findProjectExpr(finalProject, "k"));
+        Assertions.assertSame(nonNullSlot, findProjectExpr(finalProject, "cnt"));
+        Assertions.assertSame(nullableSlot, findProjectExpr(finalProject, "opt_mx"));
+
+        // Non-key NOT NULL target columns with nullable upstream slots must be guarded only when
+        // both dml_factor < 0 and slot IS NULL, preserving original slots on live rows.
+        java.util.Map<String, Slot> guardedSlots = new java.util.LinkedHashMap<>();
+        guardedSlots.put("mx", maxIntSlot);
+        guardedSlots.put("mn", minStrSlot);
+        guardedSlots.put("md", maxDtSlot);
+        guardedSlots.put("av", avgSlot);
+        for (java.util.Map.Entry<String, Slot> entry : guardedSlots.entrySet()) {
+            String col = entry.getKey();
+            Slot origSlot = entry.getValue();
+            Expression expr = findAliasChild(finalProject, col);
+            Assertions.assertInstanceOf(If.class, expr, "expected If guard for " + col);
+            If ifExpr = (If) expr;
+            Assertions.assertInstanceOf(And.class, ifExpr.child(0));
+            And cond = (And) ifExpr.child(0);
+            Assertions.assertInstanceOf(LessThan.class, cond.child(0));
+            LessThan lt = (LessThan) cond.child(0);
+            Assertions.assertSame(dmlFactorSlot, lt.child(0));
+            Assertions.assertEquals(new TinyIntLiteral((byte) 0), lt.child(1));
+            Assertions.assertInstanceOf(IsNull.class, cond.child(1));
+            Assertions.assertSame(origSlot, cond.child(1).child(0));
+            Assertions.assertFalse(ifExpr.child(1).nullable(), "placeholder must be non-null for " + col);
+            Assertions.assertEquals(origSlot.getDataType(), ifExpr.child(1).getDataType());
+            Assertions.assertSame(origSlot, ifExpr.child(2),
+                    "non-delete and non-null branch must forward original slot for " + col);
+        }
+    }
+
+    private NamedExpression findProjectExpr(LogicalProject<?> project, String name) {
+        for (NamedExpression expression : project.getProjects()) {
+            if (expression.getName().equals(name)) {
+                return expression;
+            }
+        }
+        throw new AssertionError("missing project for " + name);
     }
 
     private LogicalOlapScan buildScanWithHiddenColumns() {
