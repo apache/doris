@@ -268,7 +268,11 @@ public class RestBaseController extends BaseController {
         response.setHeader("Content-type", "application/octet-stream");
         response.addHeader("Content-Disposition", "attachment;fileName=" + imageFile.getName());
         response.setHeader(MetaHelper.X_IMAGE_SIZE, imageFile.length() + "");
-        response.setHeader(MetaHelper.X_IMAGE_MD5, DigestUtils.md5Hex(new FileInputStream(imageFile)));
+        String imageMd5;
+        try (FileInputStream fis = new FileInputStream(imageFile)) {
+            imageMd5 = DigestUtils.md5Hex(fis);
+        }
+        response.setHeader(MetaHelper.X_IMAGE_MD5, imageMd5);
         getFile(request, response, imageFile, imageFile.getName());
     }
 
