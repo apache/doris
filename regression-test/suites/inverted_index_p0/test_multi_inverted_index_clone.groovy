@@ -21,6 +21,7 @@ import org.awaitility.Awaitility
 
 suite("test_multi_inverted_index_clone", "p0,nonConcurrent") {
     if (isCloudMode()) {
+        logger.info("Skip test_multi_inverted_index_clone because cloud tablets have no local replica to clone")
         return
     }
 

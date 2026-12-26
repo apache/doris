@@ -17,6 +17,10 @@
 
 suite("test_backup_restore_reset_index_id", "backup_restore,nonConcurrent") {
     String suiteName = "test_backup_restore_reset_index_id"
+    if (isCloudMode()) {
+        logger.info("Skip ${suiteName} because BACKUP SNAPSHOT is unsupported in cloud mode")
+        return
+    }
     String dbName = "${suiteName}_db"
     String repoName = "${suiteName}_repo_" + UUID.randomUUID().toString().replace("-", "")
     String snapshotName = "${suiteName}_snapshot"
