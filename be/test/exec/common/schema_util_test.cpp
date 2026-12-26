@@ -1108,6 +1108,49 @@ TEST_F(SchemaUtilTest, CastMaterializedStringReusesSqlNullMap) {
     EXPECT_EQ(input.get_null_map_data()[0], 0);
 }
 
+static void check_filtered_materialized_string(const ColumnPtr& filtered, size_t discarded_size) {
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    ColumnPtr result;
+    ASSERT_TRUE(variant_util::cast_column({filtered, variant_type, ""}, string_type, &result).ok());
+    const auto& output = assert_cast<const ColumnNullable&>(*result);
+    ASSERT_EQ(output.get_null_map_data(), (NullMap {0, 1}));
+    const auto& values = assert_cast<const ColumnString&>(output.get_nested_column());
+    const auto& wrapped = assert_cast<const ColumnNullable&>(*filtered);
+    const auto& v2 = assert_cast<const ColumnVariantV2&>(wrapped.get_nested_column());
+    const auto& typed = assert_cast<const ColumnNullable&>(v2.typed_column());
+    EXPECT_FALSE(typed.has_null());
+    EXPECT_EQ(&values, &typed.get_nested_column());
+    EXPECT_EQ(values.get_data_at(0).to_string(), "ok");
+    EXPECT_EQ(values.get_data_at(1).size, 0);
+    EXPECT_LT(values.get_chars().capacity(), discarded_size);
+}
+
+TEST_F(SchemaUtilTest, FilteredMaterializedStringReleasesDiscardedBytes) {
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    const std::string large(256 * 1024, 'x');
+    auto strings = ColumnString::create();
+    strings->insert_data(large.data(), large.size());
+    strings->insert_data("ok", 2);
+    auto leaf = ColumnNullable::create(std::move(strings), ColumnUInt8::create(2, 0));
+    leaf->insert_default();
+
+    ColumnPtr variant;
+    ASSERT_TRUE(
+            variant_util::cast_column({leaf->get_ptr(), string_type, ""}, variant_type, &variant)
+                    .ok());
+    const IColumn::Filter keep {0, 1, 1};
+    ASSERT_NO_FATAL_FAILURE(
+            check_filtered_materialized_string(variant->filter(keep, 2), large.size()));
+    auto detached = IColumn::mutate(std::move(variant));
+    ASSERT_EQ(detached->filter(keep), 2);
+    ASSERT_NO_FATAL_FAILURE(check_filtered_materialized_string(detached->get_ptr(), large.size()));
+    const ColumnNullable& input = *leaf;
+    ASSERT_EQ(input.get_null_map_data(), (NullMap {0, 0, 1}));
+    EXPECT_EQ(input.get_nested_column().get_data_at(0).size, large.size());
+}
+
 TEST_F(SchemaUtilTest, CastMaterializedScalarLeavesToVariant) {
     const auto target = make_nullable(std::make_shared<DataTypeVariantV2>());
     auto check_leaf = [&](const DataTypePtr& type, StringRef value) {
