@@ -1149,6 +1149,21 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_subpaths(
         else {
             DataTypePtr data_type;
             get_least_supertype_jsonb(find_data_types->second, &data_type);
+            // Numeric promotion would erase the distinction between true and 1.
+            if (parent_column->variant_serialize_type() ==
+                        VariantSerializeTypePB::VARIANT_SERIALIZE_V2 &&
+                parent_indexes.empty() && find_data_types->second.size() > 1) {
+                const auto primitive = [](const DataTypePtr& type) {
+                    return remove_nullable(get_base_type_of_array(type))->get_primitive_type();
+                };
+                const auto result = primitive(data_type);
+                if (result != TYPE_BOOLEAN && is_number(result) &&
+                    std::ranges::any_of(find_data_types->second, [&](const auto& t) {
+                        return primitive(t) == TYPE_BOOLEAN;
+                    })) {
+                    data_type = make_nullable(std::make_shared<DataTypeJsonb>());
+                }
+            }
             TabletColumn sub_column =
                     get_column_by_type(data_type, column_name,
                                        ExtraInfo {.unique_id = -1,

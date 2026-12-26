@@ -1663,7 +1663,22 @@ TabletIndexes VariantColumnReader::find_subcolumn_tablet_indexes(const TabletCol
 void VariantColumnReader::get_subcolumns_types(
         std::unordered_map<PathInData, DataTypes, PathInData::Hash>* subcolumns_types) const {
     std::shared_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
+    const auto& root = _tablet_schema->column_by_uid(_root_unique_id);
+    const bool skip_empty =
+            root.variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V2 &&
+            !root.variant_enable_doc_mode() && !root.variant_enable_nested_group() &&
+            _tablet_schema->inverted_indexs(_root_unique_id).empty();
     for (const auto& subcolumn_reader : *_subcolumns_meta_info) {
+        // Old compacted segments can contain all-NULL extracted leaves. Missing stats
+        // are not proof of emptiness.
+        const auto& path = subcolumn_reader->path;
+        if (skip_empty && !path.get_is_typed() && !path.has_nested_part()) {
+            const auto& counts = _statistics->subcolumns_non_null_size;
+            auto it = counts.find(path.get_path());
+            if (it != counts.end() && it->second == 0) {
+                continue;
+            }
+        }
         auto& path_types = (*subcolumns_types)[subcolumn_reader->path];
         path_types.push_back(subcolumn_reader->data.file_column_type);
     }

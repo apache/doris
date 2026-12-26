@@ -697,16 +697,8 @@ bool VariantSubcolumnWriter::can_prune_empty_path() const {
                 _chunks, [](const auto& chunk) { return chunk.builder->non_null_rows() != 0; })) {
         return false;
     }
-    if (_opts.need_inverted_index ||
-        !variant_writer_helpers::can_prune_empty_subcolumn(_opts.rowset_ctx, *get_column())) {
-        return false;
-    }
-    // finalize() can inherit a subpath index after choosing the physical type.
-    // A values index belongs only to the root and never indexes this leaf.
-    const auto indexes =
-            _opts.rowset_ctx->tablet_schema->inverted_indexs(get_column()->parent_unique_id());
-    return std::ranges::all_of(indexes,
-                               [](const auto* index) { return index->is_variant_values_index(); });
+    return !_opts.need_inverted_index &&
+           variant_writer_helpers::can_prune_empty_subcolumn(_opts.rowset_ctx, *get_column());
 }
 
 bool VariantSubcolumnWriter::is_finalized() const {

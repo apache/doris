@@ -55,11 +55,16 @@ bool can_prune_empty_subcolumn(const RowsetWriterContext* ctx, const TabletColum
     }
     const auto& paths = *ctx->variant_compaction_paths;
     const auto it = paths.find(column.parent_unique_id());
-    if (it == paths.end() || it->second.may_have_capped_sparse_stats) {
+    // At the sparse stats limit an empty p.x can still signal hidden children of p.
+    // A direct child of the root has no such intermediate ancestor.
+    if (it == paths.end() || (it->second.may_have_capped_sparse_stats &&
+                              column.path_info_ptr()->get_parts().size() != 2)) {
         return false;
     }
     const auto& parent = ctx->tablet_schema->column_by_uid(column.parent_unique_id());
-    return !parent.variant_enable_doc_mode() && !parent.variant_enable_nested_group();
+    return parent.variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V2 &&
+           !parent.variant_enable_doc_mode() && !parent.variant_enable_nested_group() &&
+           ctx->tablet_schema->inverted_indexs(parent.unique_id()).empty();
 }
 
 Status append_missing_rows(ColumnWriter* writer, size_t rows) {
