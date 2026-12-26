@@ -117,22 +117,17 @@ public:
         if (_disabled) {
             return nullptr;
         }
-        const std::span fields(_fields.data(), _field_count);
-        size_t hash;
-        uint32_t tag;
         if (_int_keys) {
             if (_fields[0].nulls && _fields[0].nulls[row]) {
                 return &_null_slot;
             }
-            tag = static_cast<uint32_t>(_int_keys->get_data()[row]);
-            hash = int_hash64(tag);
-        } else {
-            hash = PartitionRouteHash {fields}(row);
-            tag = static_cast<uint32_t>(hash);
+            return _probe_int(static_cast<uint32_t>(_int_keys->get_data()[row]));
         }
-        // The tag is the entire non-null INT key. Tuple hashes only filter candidates.
+        const std::span fields(_fields.data(), _field_count);
+        const size_t hash = PartitionRouteHash {fields}(row);
+        const auto tag = static_cast<uint32_t>(hash);
         auto matches = [&](const Slot& slot) {
-            return slot.tag == tag && (_int_keys || PartitionRouteEqual {fields}(slot.row, row));
+            return slot.tag == tag && PartitionRouteEqual {fields}(slot.row, row);
         };
         for (size_t i = 0; i < MAX_PROBES; ++i) {
             auto& slot = _slots[(hash + i) % _slots.size()];
@@ -156,14 +151,50 @@ public:
     }
 
 private:
+    // An INT tag is the entire key. Keep all keys up to the default writer limit
+    // instead of letting colliding hot keys evict each other. The index is at most
+    // half full, so even a miss at capacity can stop at an empty entry.
+    Slot* _probe_int(uint32_t key) {
+        const size_t hash = int_hash64(key);
+        // An odd stride visits every bucket in a power-of-two index, even when
+        // many keys share their low hash bits.
+        const size_t step = (hash / _int_index.size()) | 1;
+        size_t pos = hash % _int_index.size();
+        while (auto index = _int_index[pos]) {
+            auto& slot = _slots[index - 1];
+            if (slot.tag == key) {
+                return &slot;
+            }
+            pos = (pos + step) % _int_index.size();
+        }
+        if (_int_count == _slots.size()) {
+            // A higher writer limit can expose more keys. Keep their reuse best-effort
+            // without displacing any of the first CAPACITY distinct INTs.
+            auto& overflow = _overflow[(hash / _slots.size()) % _overflow.size()];
+            if (overflow.tag != key) {
+                overflow = {.tag = key};
+            }
+            return &overflow;
+        }
+        auto& slot = _slots[_int_count];
+        slot.tag = key;
+        _int_index[pos] = ++_int_count;
+        return &slot;
+    }
+
     // Fixed storage independent of block size and writer limits.
     static constexpr size_t MAX_PROBES = 8;
-    std::array<Slot, 128> _slots;
+    static constexpr size_t CAPACITY = 128;
+    static_assert(CAPACITY <= UINT8_MAX && (CAPACITY & (CAPACITY - 1)) == 0);
+    std::array<Slot, CAPACITY> _slots;
+    // One-based slot numbers, zero means empty. Only used for a single INT field.
+    std::array<uint8_t, 2 * CAPACITY> _int_index {};
     std::array<Slot, 8> _overflow;
     Slot _null_slot;
     std::array<PartitionRouteField, 8> _fields {};
     size_t _field_count = 0;
     const ColumnInt32* _int_keys = nullptr;
+    uint8_t _int_count = 0;
     bool _disabled = false;
 };
 
