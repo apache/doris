@@ -529,6 +529,7 @@ void CloudStorageEngine::_refresh_storage_vault_info_thread_callback() {
 void CloudStorageEngine::_vacuum_stale_rowsets_thread_callback() {
     while (!_stop_background_threads_latch.wait_for(
             std::chrono::seconds(config::vacuum_stale_rowsets_interval_s))) {
+        _tablet_mgr->vacuum_dropped_rowsets(_stop_background_threads_latch);
         _tablet_mgr->vacuum_stale_rowsets(_stop_background_threads_latch);
     }
 }

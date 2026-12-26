@@ -790,13 +790,19 @@ void CloudTablet::clear_cache() {
 }
 
 std::vector<RecycledRowsets> CloudTablet::recycle_cached_data(
-        const std::vector<RowsetSharedPtr>& rowsets) {
+        const std::vector<RowsetSharedPtr>& rowsets, std::vector<RowsetSharedPtr>* deferred) {
     std::vector<RecycledRowsets> recycled_rowsets;
     for (const auto& rs : rowsets) {
-        // rowsets and tablet._rs_version_map each hold a rowset shared_ptr, so at this point, the reference count of the shared_ptr is at least 2.
+        // The tablet and snapshot each own a reference. A query or compaction may
+        // still need the cache when DROP removes the tablet from the vacuum scan.
         if (rs.use_count() > 2) {
-            LOG(WARNING) << "Rowset " << rs->rowset_id().to_string() << " has " << rs.use_count()
-                         << " references. File Cache won't be recycled when query is using it.";
+            if (deferred) {
+                deferred->push_back(rs);
+            } else {
+                LOG(WARNING) << "Rowset " << rs->rowset_id().to_string() << " has "
+                             << rs.use_count()
+                             << " references. File Cache won't be recycled when query is using it.";
+            }
             continue;
         }
         rs->clear_cache();
