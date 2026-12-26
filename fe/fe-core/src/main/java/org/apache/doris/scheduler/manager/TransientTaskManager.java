@@ -70,10 +70,10 @@ public class TransientTaskManager {
         return taskId;
     }
 
-    public void cancelMemoryTask(Long taskId) throws JobException {
-        TransientTaskExecutor transientTaskExecutor = taskExecutorMap.remove(taskId);
-        if (transientTaskExecutor != null) {
-            transientTaskExecutor.cancel();
+    public void cancelMemoryTask(TransientTaskExecutor executor) throws JobException {
+        // An export can cancel a task whose registration was rejected due to a duplicate ID.
+        if (taskExecutorMap.remove(executor.getId(), executor)) {
+            executor.cancel();
         }
     }
 

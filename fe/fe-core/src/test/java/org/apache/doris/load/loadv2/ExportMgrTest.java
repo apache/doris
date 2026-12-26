@@ -288,6 +288,36 @@ public class ExportMgrTest {
         assertPublicationFailureCancelsExport(1);
     }
 
+    @Test
+    public void testDuplicateTaskRejectionPreservesOtherExport() throws Exception {
+        TransientTaskManager manager = new TransientTaskManager();
+        TaskDisruptor disruptor = Mockito.mock(TaskDisruptor.class);
+        Deencapsulation.setField(manager, "disruptor", disruptor);
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getTransientTaskManager()).thenReturn(manager);
+        Mockito.when(env.getEditLog()).thenReturn(Mockito.mock(EditLog.class));
+        long taskId = 42L;
+        ExportTaskExecutor active = Mockito.mock(ExportTaskExecutor.class);
+        Mockito.when(active.getId()).thenReturn(taskId);
+        manager.addMemoryTask(active);
+
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+            ExportTaskExecutor duplicate = Mockito.mock(ExportTaskExecutor.class);
+            Mockito.when(duplicate.getId()).thenReturn(taskId);
+            ExportJob job = makeExportJob(100, "duplicate_task_id");
+            Deencapsulation.setField(job, "jobExecutorList", new ArrayList<>(List.of(duplicate)));
+
+            exportMgr.addExportJobAndRegisterTask(job);
+
+            Assertions.assertEquals(ExportJobState.CANCELLED, job.getState());
+            Assertions.assertTrue(job.getFailMsg().getMsg().contains("Duplicate transient task id"));
+            Assertions.assertSame(active, manager.getMemoryTaskExecutor(taskId));
+            Mockito.verify(active, Mockito.never()).cancel();
+            Mockito.verify(disruptor).tryPublishTask(taskId);
+        }
+    }
+
     private void assertPublicationFailureCancelsExport(int acceptedCount) throws Exception {
         TransientTaskManager manager = new TransientTaskManager();
         TaskDisruptor disruptor = Mockito.mock(TaskDisruptor.class);

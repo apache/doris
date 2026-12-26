@@ -138,7 +138,7 @@ public class TransientTaskManagerTest {
                 }
                 manager.addMemoryTask(task);
                 if (id == 3) {
-                    manager.cancelMemoryTask(id);
+                    manager.cancelMemoryTask(task);
                 }
                 TaskEvent event = new TaskEvent();
                 event.setId(id);

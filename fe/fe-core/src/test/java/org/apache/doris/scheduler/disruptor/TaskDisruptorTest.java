@@ -227,7 +227,40 @@ public class TaskDisruptorTest {
         Assertions.assertThrows(JobException.class, () -> scheduler.tryPublishTask(2L));
         Assertions.assertEquals(0L, ring.getCursor());
         Assertions.assertEquals(1L, ring.get(0).getId());
+        Mockito.verify(raw).shutdown(5, TimeUnit.SECONDS);
         Mockito.verify(raw, Mockito.never()).halt();
+    }
+
+    @Test
+    public void workerFinishesBacklogAfterDrainTimeout() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch finished = new CountDownLatch(2);
+        AtomicIntegerArray counts = new AtomicIntegerArray(2);
+        try (Fixture fixture = new Fixture(event -> {
+            int id = event.getId().intValue();
+            if (id == 0) {
+                entered.countDown();
+                Assertions.assertTrue(release.await(15, TimeUnit.SECONDS));
+            }
+            counts.incrementAndGet(id);
+            finished.countDown();
+        })) {
+            try {
+                fixture.scheduler.tryPublishTask(0L);
+                Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+                fixture.scheduler.tryPublishTask(1L);
+                fixture.scheduler.close();
+                Assertions.assertThrows(JobException.class, () -> fixture.scheduler.tryPublishTask(2L));
+                Assertions.assertEquals(2L, finished.getCount());
+            } finally {
+                release.countDown();
+            }
+            Assertions.assertTrue(finished.await(5, TimeUnit.SECONDS));
+            fixture.scheduler.close();
+            Assertions.assertEquals(1, counts.get(0));
+            Assertions.assertEquals(1, counts.get(1));
+        }
     }
 
     @Test
