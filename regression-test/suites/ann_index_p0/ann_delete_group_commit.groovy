@@ -91,6 +91,19 @@ suite("ann_delete_group_commit", "nonConcurrent") {
                     }
                 }
                 setBeConfigTemporary([enable_ann_index_empty_array: false]) {
+                    // Dense ANN indexes must accept a delete even though live [] writes fail.
+                    sql "SET group_commit = off_mode"
+                    sql "INSERT INTO ann_delete_group_commit VALUES (90, [1,2,3], [1,2], 90)"
+                    def closest = {
+                        sql("""SELECT id FROM ann_delete_group_commit
+                               ORDER BY l2_distance_approximate(Vec, [1,2,3]) LIMIT 1""")[0][0]
+                    }
+                    assertEquals(90, closest())
+                    sql "DELETE FROM ann_delete_group_commit WHERE id = 90"
+                    assertTrue(sql("SELECT id FROM ann_delete_group_commit WHERE id = 90").isEmpty())
+                    sql "DELETE FROM ann_delete_group_commit WHERE id = 90"
+                    assertEquals(4, closest())
+
                     for (def mode : ['async_mode', 'sync_mode', 'off_mode']) {
                         loadRows(mode, '120\t[]\t[1,2]\t1\n', false,
                                  'enable_ann_index_empty_array=true')
