@@ -21,17 +21,22 @@ import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
+import org.apache.doris.catalog.BrokerMgr;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FsBroker;
 import org.apache.doris.catalog.FunctionGenTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.FileFormatConstants;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
 import org.apache.doris.datasource.split.FileSplit;
+import org.apache.doris.datasource.split.SplitAssignment;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
@@ -51,8 +56,11 @@ import org.apache.doris.thrift.TFileScanSlotInfo;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPushAggOp;
+import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
+import com.google.common.collect.ArrayListMultimap;
+import com.google.common.collect.Multimap;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TSerializer;
 import org.junit.jupiter.api.Assertions;
@@ -68,6 +76,12 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class FileQueryScanNodeTest {
     private static final long MB = 1024L * 1024L;
@@ -106,6 +120,15 @@ public class FileQueryScanNodeTest {
 
         void setApplyColumnDefaultsOnRead(boolean applyColumnDefaultsOnRead) {
             this.applyColumnDefaultsOnRead = applyColumnDefaultsOnRead;
+        }
+
+        void stopSplitAssignment() {
+            if (splitAssignment != null) {
+                for (Long sourceId : splitAssignment.getSources()) {
+                    Env.getCurrentEnv().getSplitSourceManager().removeSplitSource(sourceId);
+                }
+                splitAssignment.stop();
+            }
         }
 
         @Override
@@ -679,6 +702,289 @@ public class FileQueryScanNodeTest {
                 .getRequiredSlots().get(0).getDefaultValueExpr();
         Assertions.assertEquals(TExprNodeType.NULL_LITERAL,
                 missingColumnExpr.getNodes().get(0).getNodeType());
+    }
+
+    private static FileSplit newTestFileSplit(String uri, TFileType overrideLocationType) {
+        FileSplit split = new FileSplit(LocationPath.of(uri), 0L, 4 * MB, 4 * MB, 0L, new String[0],
+                Collections.emptyList());
+        Deencapsulation.setField(split, "locationType", overrideLocationType);
+        return split;
+    }
+
+    private static FsBroker newAliveBroker(String host, int port) {
+        FsBroker broker = new FsBroker(host, port);
+        broker.isAlive = true;
+        return broker;
+    }
+
+    private static Backend newTestBackend(long id, String host, int bePort) {
+        Backend backend = new Backend(id, host, 9050);
+        backend.setBePort(bePort);
+        return backend;
+    }
+
+    private static Method getSplitToScanRangeMethod() throws Exception {
+        Method method = FileQueryScanNode.class.getDeclaredMethod("splitToScanRange",
+                Backend.class, Map.class, Split.class, List.class, boolean.class);
+        method.setAccessible(true);
+        return method;
+    }
+
+    @Test
+    public void testSplitToScanRangeBatchModeDoesNotMutateSharedParams() throws Exception {
+        Method splitToScanRange = getSplitToScanRangeMethod();
+        TestFileQueryScanNode node = new TestFileQueryScanNode(new SessionVariable()) {
+            @Override
+            public boolean isBatchMode() {
+                return true;
+            }
+        };
+        node.params = new TFileScanRangeParams();
+        node.params.setFormatType(TFileFormatType.FORMAT_ORC);
+
+        Map<String, String> locationProps = Map.of("fs.defaultFS", "hdfs://nn:8020", "broker.key", "broker.val");
+        List<FileSplit> splits = Arrays.asList(
+                newTestFileSplit("hdfs://nn:8020/path/a.orc", TFileType.FILE_HDFS),
+                newTestFileSplit("s3://bucket/path/b.orc", TFileType.FILE_S3),
+                newTestFileSplit("hdfs://nn:8020/path/c.orc", TFileType.FILE_BROKER));
+        Backend backend = newTestBackend(1L, "127.0.0.1", 9060);
+
+        BrokerMgr originalBrokerMgr = Env.getCurrentEnv().getBrokerMgr();
+        BrokerMgr brokerMgr = Mockito.mock(BrokerMgr.class);
+        Mockito.when(brokerMgr.getAllBrokers()).thenAnswer(inv -> new ArrayList<>(Arrays.asList(
+                newAliveBroker("127.0.0.1", 8000),
+                newAliveBroker("127.0.0.2", 8000))));
+
+        ExecutorService pool = null;
+        try {
+            Deencapsulation.setField(Env.getCurrentEnv(), "brokerMgr", brokerMgr);
+            pool = Executors.newFixedThreadPool(splits.size());
+            CountDownLatch ready = new CountDownLatch(splits.size());
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<TScanRangeLocations>> futures = new ArrayList<>();
+            for (FileSplit split : splits) {
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    Assertions.assertTrue(start.await(5, TimeUnit.SECONDS));
+                    return (TScanRangeLocations) splitToScanRange.invoke(
+                            node, backend, locationProps, split, Collections.emptyList(), true);
+                }));
+            }
+            Assertions.assertTrue(ready.await(5, TimeUnit.SECONDS));
+            start.countDown();
+            for (Future<TScanRangeLocations> future : futures) {
+                TScanRangeLocations locations = future.get(10, TimeUnit.SECONDS);
+                Assertions.assertNotNull(locations);
+                Assertions.assertEquals(1, locations.getScanRange().getExtScanRange().getFileScanRange()
+                        .getRanges().size());
+                Assertions.assertEquals(1, locations.getLocations().size());
+                Assertions.assertEquals(1L, locations.getLocations().get(0).getBackendId());
+            }
+        } finally {
+            if (pool != null) {
+                pool.shutdownNow();
+                pool.awaitTermination(5, TimeUnit.SECONDS);
+            }
+            Deencapsulation.setField(Env.getCurrentEnv(), "brokerMgr", originalBrokerMgr);
+        }
+
+        Assertions.assertFalse(node.params.isSetHdfsParams());
+        Assertions.assertFalse(node.params.isSetFileType());
+        Assertions.assertFalse(node.params.isSetProperties());
+        Assertions.assertFalse(node.params.isSetBrokerAddresses());
+        Mockito.verifyNoInteractions(brokerMgr);
+    }
+
+    @Test
+    public void testSplitToScanRangeNonBatchModePopulatesSharedParams() throws Exception {
+        Method splitToScanRange = getSplitToScanRangeMethod();
+        Backend backend = newTestBackend(1L, "127.0.0.1", 9060);
+        Map<String, String> hdfsProps = Map.of("fs.defaultFS", "hdfs://nn:8020");
+        Map<String, String> s3Props = Map.of("s3.endpoint", "s3.us-east-1.amazonaws.com");
+
+        TestFileQueryScanNode hdfsNode = new TestFileQueryScanNode(new SessionVariable());
+        hdfsNode.params = new TFileScanRangeParams();
+        hdfsNode.params.setFormatType(TFileFormatType.FORMAT_ORC);
+        FileSplit hdfsSplit = newTestFileSplit("hdfs://nn:8020/path/data.orc", TFileType.FILE_HDFS);
+        splitToScanRange.invoke(hdfsNode, backend, hdfsProps, hdfsSplit, Collections.emptyList(), true);
+        Assertions.assertTrue(hdfsNode.params.isSetHdfsParams());
+        Assertions.assertTrue(hdfsNode.params.isSetFileType());
+        Assertions.assertEquals(TFileType.FILE_HDFS, hdfsNode.params.getFileType());
+
+        TestFileQueryScanNode s3Node = new TestFileQueryScanNode(new SessionVariable());
+        s3Node.params = new TFileScanRangeParams();
+        s3Node.params.setFormatType(TFileFormatType.FORMAT_ORC);
+        FileSplit s3Split = newTestFileSplit("s3://bucket/path/data.orc", TFileType.FILE_S3);
+        splitToScanRange.invoke(s3Node, backend, s3Props, s3Split, Collections.emptyList(), true);
+        Assertions.assertTrue(s3Node.params.isSetProperties());
+        Assertions.assertEquals("s3.us-east-1.amazonaws.com",
+                s3Node.params.getProperties().get("s3.endpoint"));
+        Assertions.assertTrue(s3Node.params.isSetFileType());
+        Assertions.assertEquals(TFileType.FILE_S3, s3Node.params.getFileType());
+
+        Map<String, String> brokerProps = Map.of("fs.defaultFS", "hdfs://nn:8020", "broker.key", "broker.val");
+        BrokerMgr originalBrokerMgr = Env.getCurrentEnv().getBrokerMgr();
+        BrokerMgr brokerMgr = Mockito.mock(BrokerMgr.class);
+        Mockito.when(brokerMgr.getAllBrokers()).thenAnswer(inv -> new ArrayList<>(Arrays.asList(
+                newAliveBroker("127.0.0.1", 8000),
+                newAliveBroker("127.0.0.2", 8000))));
+        Deencapsulation.setField(Env.getCurrentEnv(), "brokerMgr", brokerMgr);
+        try {
+            TestFileQueryScanNode brokerNode = new TestFileQueryScanNode(new SessionVariable());
+            brokerNode.params = new TFileScanRangeParams();
+            brokerNode.params.setFormatType(TFileFormatType.FORMAT_ORC);
+            FileSplit brokerSplit = newTestFileSplit("hdfs://nn:8020/path/data.orc", TFileType.FILE_BROKER);
+            splitToScanRange.invoke(brokerNode, backend, brokerProps, brokerSplit, Collections.emptyList(), true);
+            Assertions.assertTrue(brokerNode.params.isSetHdfsParams());
+            Assertions.assertTrue(brokerNode.params.isSetProperties());
+            Assertions.assertEquals("broker.val", brokerNode.params.getProperties().get("broker.key"));
+            Assertions.assertTrue(brokerNode.params.isSetBrokerAddresses());
+            Assertions.assertEquals(2, brokerNode.params.getBrokerAddresses().size());
+            Assertions.assertTrue(brokerNode.params.isSetFileType());
+            Assertions.assertEquals(TFileType.FILE_BROKER, brokerNode.params.getFileType());
+        } finally {
+            Deencapsulation.setField(Env.getCurrentEnv(), "brokerMgr", originalBrokerMgr);
+        }
+    }
+
+    @Test
+    public void testBatchModeCreateScanRangeLocationsPopulatesSharedParamsOnce() throws Exception {
+        SessionVariable sv = new SessionVariable();
+        sv.setEnableFileCache(false);
+        Backend backend1 = newTestBackend(1L, "127.0.0.1", 9060);
+        Backend backend2 = newTestBackend(2L, "127.0.0.2", 9060);
+        List<Backend> backends = Arrays.asList(backend1, backend2);
+        FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+        Mockito.when(policy.numBackends()).thenReturn(backends.size());
+        Mockito.when(policy.getBackends()).thenReturn(backends);
+        Mockito.when(policy.computeScanRangeAssignment(Mockito.anyList())).thenAnswer(invocation -> {
+            List<Split> batch = invocation.getArgument(0);
+            Multimap<Backend, Split> assigned = ArrayListMultimap.create();
+            for (int i = 0; i < batch.size(); i++) {
+                assigned.put(backends.get(i % backends.size()), batch.get(i));
+            }
+            return assigned;
+        });
+
+        BrokerMgr originalBrokerMgr = Env.getCurrentEnv().getBrokerMgr();
+        BrokerMgr brokerMgr = Mockito.mock(BrokerMgr.class);
+        Mockito.when(brokerMgr.getAllBrokers()).thenAnswer(inv -> new ArrayList<>(Arrays.asList(
+                newAliveBroker("127.0.0.1", 8000),
+                newAliveBroker("127.0.0.2", 8000))));
+        ConnectContext previous = ConnectContext.get();
+        List<Thread> producerThreads = new ArrayList<>();
+        TestFileQueryScanNode node = null;
+        try {
+            Deencapsulation.setField(Env.getCurrentEnv(), "brokerMgr", brokerMgr);
+
+            ConnectContext context = Mockito.mock(ConnectContext.class);
+            Mockito.when(context.getSessionVariable()).thenReturn(sv);
+            Mockito.when(context.getExecTimeoutS()).thenReturn(60);
+            Mockito.doCallRealMethod().when(context).setThreadLocalInfo();
+            context.setThreadLocalInfo();
+
+            Map<String, String> locationProps = Map.of("fs.defaultFS", "hdfs://nn:8020", "broker.key", "broker.val");
+            int producerCount = 2;
+            int splitsPerProducer = 2;
+            CountDownLatch producersReady = new CountDownLatch(producerCount);
+            CountDownLatch producersStart = new CountDownLatch(1);
+            CountDownLatch firstBatchDone = new CountDownLatch(1);
+            AtomicReference<Throwable> producerError = new AtomicReference<>();
+
+            node = new TestFileQueryScanNode(sv) {
+                @Override
+                public boolean isBatchMode() {
+                    return true;
+                }
+
+                @Override
+                protected Map<String, String> getLocationProperties() {
+                    return locationProps;
+                }
+
+                @Override
+                public int numApproximateSplits() {
+                    return producerCount * splitsPerProducer;
+                }
+
+                @Override
+                public void startSplit(int numBackends) {
+                    SplitAssignment assignment = this.splitAssignment;
+                    for (int p = 0; p < producerCount; p++) {
+                        final int producerId = p;
+                        Thread worker = new Thread(() -> {
+                            try {
+                                producersReady.countDown();
+                                if (!producersStart.await(5, TimeUnit.SECONDS)) {
+                                    throw new AssertionError("Timed out waiting for producersStart");
+                                }
+                                List<Split> batch = new ArrayList<>();
+                                for (int i = 0; i < splitsPerProducer; i++) {
+                                    batch.add(newTestFileSplit(
+                                            "hdfs://nn:8020/path/p" + producerId + "_f" + i + ".orc",
+                                            TFileType.FILE_BROKER));
+                                }
+                                assignment.addToQueue(batch);
+                            } catch (Throwable t) {
+                                producerError.compareAndSet(null, t);
+                            } finally {
+                                firstBatchDone.countDown();
+                            }
+                        }, "test-split-producer-" + p);
+                        producerThreads.add(worker);
+                        worker.start();
+                    }
+                    try {
+                        Assertions.assertTrue(producersReady.await(5, TimeUnit.SECONDS));
+                        producersStart.countDown();
+                        Assertions.assertTrue(firstBatchDone.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        producerError.compareAndSet(null, e);
+                    }
+                }
+            };
+            Deencapsulation.setField(node, "backendPolicy", policy);
+            node.getTupleDescriptor().setTable(table);
+            node.params = new TFileScanRangeParams();
+
+            node.createScanRangeLocations();
+            for (Thread worker : producerThreads) {
+                worker.join(10_000L);
+                Assertions.assertFalse(worker.isAlive(), "Producer thread did not terminate");
+            }
+            Assertions.assertNull(producerError.get());
+
+            Assertions.assertTrue(node.params.isSetHdfsParams());
+            Assertions.assertTrue(node.params.isSetProperties());
+            Assertions.assertEquals("broker.val", node.params.getProperties().get("broker.key"));
+            Assertions.assertTrue(node.params.isSetFileType());
+            Assertions.assertEquals(TFileType.FILE_BROKER, node.params.getFileType());
+            Assertions.assertTrue(node.params.isSetBrokerAddresses());
+            Assertions.assertEquals(2, node.params.getBrokerAddresses().size());
+            Mockito.verify(brokerMgr, Mockito.times(1)).getAllBrokers();
+
+            byte[] serialized = new TSerializer().serialize(node.params);
+            TFileScanRangeParams decoded = new TFileScanRangeParams();
+            new TDeserializer().deserialize(decoded, serialized);
+            Assertions.assertEquals(2, decoded.getBrokerAddresses().size());
+            Assertions.assertEquals(TFileType.FILE_BROKER, decoded.getFileType());
+            Assertions.assertEquals("broker.val", decoded.getProperties().get("broker.key"));
+        } finally {
+            if (node != null) {
+                node.stopSplitAssignment();
+            }
+            for (Thread worker : producerThreads) {
+                worker.interrupt();
+                worker.join(5_000L);
+            }
+            Deencapsulation.setField(Env.getCurrentEnv(), "brokerMgr", originalBrokerMgr);
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
     }
 
 }
