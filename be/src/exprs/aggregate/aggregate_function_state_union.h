@@ -28,8 +28,8 @@ const static std::string AGG_UNION_SUFFIX = "_union";
 class AggregateStateUnion : public AggregateFunctionNonFinalBase,
                             public IAggregateFunctionHelper<AggregateStateUnion> {
 public:
-    AggregateStateUnion(AggregateFunctionPtr function, const DataTypes& argument_types_,
-                        DataTypePtr return_type)
+    AggregateStateUnion(AggregateFunctionPtr function, DataTypePtr return_type,
+                        const DataTypes& argument_types_)
             : IAggregateFunctionHelper(argument_types_),
               _function(std::move(function)),
               _return_type(std::move(return_type)) {}
@@ -42,7 +42,7 @@ public:
         if (function == nullptr) {
             return nullptr;
         }
-        return std::make_shared<AggregateStateUnion>(function, argument_types_, return_type);
+        return std::make_shared<AggregateStateUnion>(function, return_type, argument_types_);
     }
 
     void set_version(const int version_) override {

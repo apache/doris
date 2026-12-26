@@ -30,6 +30,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
@@ -37,6 +38,7 @@
 #include "core/data_type/data_type_string.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/aggregate/aggregate_function_sort.h"
+#include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_agg_fn_evaluator.h"
@@ -165,6 +167,61 @@ void add_group_concat_rows(const IAggregateFunction& function, AggregateDataPtr 
 }
 
 } // namespace
+
+TEST(AggFnEvaluatorTest, NullableStateMerge) {
+    const auto version = BeExecVersionManager::get_newest_version();
+    RuntimeState state;
+    state._query_options.__set_be_exec_version(version);
+    const auto value = std::make_shared<DataTypeInt64>();
+    const auto input =
+            std::make_shared<DataTypeAggState>(DataTypes {value}, true, "sum", version, value);
+    TSlotDescriptor desc;
+    desc.slotType = value->to_thrift();
+    SlotDescriptor slot(desc);
+    TExprNode node;
+    node.fn.binary_type = TFunctionBinaryType::AGG_STATE;
+    node.fn.name.function_name = "sum_merge";
+    node.fn.ret_type = value->to_thrift();
+
+    // An old plan expecting a non-null result cannot represent an all-missing group.
+    node.__set_is_nullable(false);
+    AggFnEvaluator old_plan(node, false, false);
+    old_plan._real_argument_types = {make_nullable(input)};
+    EXPECT_FALSE(old_plan.prepare(&state, RowDescriptor(), &slot, &slot).ok());
+    node.__set_is_nullable(true);
+    AggFnEvaluator evaluator(node, false, false);
+    evaluator._real_argument_types = {make_nullable(input)};
+    ASSERT_TRUE(evaluator.prepare(&state, RowDescriptor(), &slot, &slot).ok());
+
+    // Give the masked row a real payload. Accidentally reading it would add 7.
+    auto nested = input->get_nested_function();
+    auto states = nested->create_serialize_column();
+    auto values = ColumnInt64::create();
+    values->insert_value(7);
+    values->insert_value(0);
+    const IColumn* operands[] = {values.get()};
+    Arena arena;
+    for (size_t i = 0; i < 2; ++i) {
+        AggregateFunctionGuard source(nested.get());
+        nested->add(source.data(), operands, i, arena);
+        nested->serialize_without_key_to_column(source.data(), *states);
+    }
+    auto nulls = ColumnUInt8::create();
+    nulls->insert_value(1);
+    nulls->insert_value(0);
+    auto column = ColumnNullable::create(std::move(states), std::move(nulls));
+    const IColumn* columns[] = {column.get()};
+    const auto& merge = evaluator._function;
+    AggregateFunctionGuard group(merge.get());
+    auto result = merge->get_return_type()->create_column();
+    merge->add_batch_single_place(1, group.data(), columns, arena);
+    merge->insert_result_into(group.data(), *result);
+    ASSERT_TRUE(result->is_null_at(0));
+    merge->add(group.data(), columns, 1, arena);
+    merge->insert_result_into(group.data(), *result);
+    ASSERT_FALSE(result->is_null_at(1));
+    EXPECT_EQ(assert_cast<const ColumnNullable&>(*result).get_nested_column().get_int(1), 0);
+}
 
 TEST(AggFnEvaluatorTest, test_single) {
     ObjectPool pool;
