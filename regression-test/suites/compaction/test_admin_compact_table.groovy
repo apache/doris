@@ -73,20 +73,29 @@ suite("test_admin_compact_table", "p0") {
 
     def EPOCH_TIME = "1970-01-01 08:00:00.000"
 
-    // Poll until BOTH `last_<type>_success_time` is updated AND the rowset count
-    // has decreased (i.e. the compaction actually merged something). Success time
-    // alone can be updated before the new rowset is installed, so we require both
-    // to avoid race-y assertions downstream.
-    def waitCompaction = { String type, int beforeCount, int timeoutSec = 60 ->
-        def deadline = System.currentTimeMillis() + timeoutSec * 1000L
+    // A success timestamp can be set before the output is installed. Require
+    // an OK status and fewer data rowsets as well.
+    def waitCompaction = { String type, int beforeCount, Closure retryCumulative = null ->
+        def deadline = System.currentTimeMillis() + 60_000L
+        def lastFailure = EPOCH_TIME
         def last
         while (System.currentTimeMillis() < deadline) {
             last = showTabletCompaction()
             def success = last["last ${type} success time"]
             def timeUpdated = success != null && success != EPOCH_TIME
             def merged = countDataRowsets(last) < beforeCount
-            if (timeUpdated && merged) {
+            if (timeUpdated && merged && last["last ${type} status"] == "[OK]") {
                 return last
+            }
+            // The BE can see the rowsets before it receives their visible versions.
+            // An E-2000 rejection schedules no work. Retry once per new rejection.
+            if (retryCumulative != null && last["last cumulative status"].startsWith("[E-2000]")) {
+                def failure = last["last cumulative failure time"]
+                if (failure != lastFailure) {
+                    lastFailure = failure
+                    logger.info("Retrying cumulative compaction after E-2000 at ${failure}")
+                    retryCumulative()
+                }
             }
             sleep(500)
         }
@@ -106,8 +115,11 @@ suite("test_admin_compact_table", "p0") {
     assertEquals(EPOCH_TIME, beforeCumu["last cumulative success time"])
 
     // ---------- case 1: cumulative ----------
-    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) WHERE type = 'cumulative'"
-    def afterCumu = waitCompaction("cumulative", rowsetsBeforeCumu)
+    def triggerCumulative = {
+        sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) WHERE type = 'cumulative'"
+    }
+    triggerCumulative()
+    def afterCumu = waitCompaction("cumulative", rowsetsBeforeCumu, triggerCumulative)
     assertNotEquals(EPOCH_TIME, afterCumu["last cumulative success time"])
     assertEquals("[OK]", afterCumu["last cumulative status"])
     assertTrue(countDataRowsets(afterCumu) < rowsetsBeforeCumu,
