@@ -45,3 +45,12 @@
 4	11	16	4418	-24598	-24598
 4	14	19	2	\N	\N
 
+-- !test_bind_order_by_alias_equal_ignoring_case --
+-2	2
+
+-- !test_bind_order_by_alone_alias_equal_ignoring_case --
+-2
+
+-- !test_bind_order_by_column_of_the_same_name --
+2	10
+
