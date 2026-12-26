@@ -23,7 +23,10 @@ suite("test_variant_values_path_score") {
         sql "DROP TABLE IF EXISTS test_variant_values_path_score"
         sql """
             CREATE TABLE test_variant_values_path_score (
-                id INT, v VARIANT, ${indexes.join(", ")}
+                id INT, v VARIANT<PROPERTIES(
+                    "variant_max_subcolumns_count"="2",
+                    "variant_doc_materialization_min_rows"="0"
+                )>, ${indexes.join(", ")}
             ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES("replication_num"="1", "inverted_index_storage_format"="SNII")
         """
