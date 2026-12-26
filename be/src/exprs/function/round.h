@@ -20,7 +20,9 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstddef>
+#include <limits>
 #include <memory>
 
 #include "common/exception.h"
@@ -302,7 +304,7 @@ public:
         return roundWithMode<tie_breaking_mode>(val, mode);
     }
 
-    static VectorType prepare(size_t scale) { return load1(scale); }
+    static VectorType prepare(T scale) { return load1(scale); }
 };
 
 /** Implementation of low-level round-off functions for floating-point values.
@@ -312,28 +314,108 @@ template <typename T, RoundingMode rounding_mode, ScaleMode scale_mode,
 class FloatRoundingComputation : public BaseFloatRoundingComputation<T, tie_breaking_mode> {
     using Base = BaseFloatRoundingComputation<T, tie_breaking_mode>;
 
+    static T round_negative(T value, T scale) {
+        if constexpr (rounding_mode != RoundingMode::Round) {
+            // For |value| < scale the directed result is zero or one unit.
+            // Return it directly: subtracting a tiny value from the unit can
+            // lose precision, and ceil(-1e-300, -308) must preserve negative zero.
+            if (std::abs(value) < scale) {
+                if constexpr (rounding_mode == RoundingMode::Floor) {
+                    return value < 0 ? -scale : std::copysign(T(0), value);
+                } else if constexpr (rounding_mode == RoundingMode::Ceil) {
+                    return value > 0 ? scale : std::copysign(T(0), value);
+                } else {
+                    return std::copysign(T(0), value);
+                }
+            }
+        }
+        // Dividing 3.323069989462296e35 by 1e20 creates a false .5 tie;
+        // even long double loses the side of the tie for 3.3230699894625745e35.
+        // remainder selects the nearest even multiple without rounding a quotient.
+        auto remainder = std::remainder(value, scale);
+        if constexpr (rounding_mode == RoundingMode::Round) {
+            if constexpr (tie_breaking_mode == TieBreakingMode::Auto) {
+                // A genuine tie such as 2.5e20 at scale -20 rounds away from zero.
+                if (std::abs(remainder) == scale / 2) {
+                    remainder = -std::copysign(remainder, value);
+                }
+            }
+        } else {
+            const bool down = rounding_mode == RoundingMode::Floor ||
+                              (rounding_mode == RoundingMode::Trunc && value > 0);
+            const bool up = rounding_mode == RoundingMode::Ceil ||
+                            (rounding_mode == RoundingMode::Trunc && value < 0);
+            // Move from the nearest multiple to the directed one when necessary.
+            // Here |value| >= scale, so the adjusted remainder (smaller than scale)
+            // is still exact: both inputs are multiples of the scale's binary ULP.
+            if ((down && remainder < 0) || (up && remainder > 0)) {
+                remainder -= std::copysign(scale, remainder);
+            }
+        }
+        // Subtract once, rounding only the final result. Preserve signed zero.
+        return std::copysign(value - remainder, value);
+    }
+
 public:
     static inline void compute(const T* __restrict in, const typename Base::VectorType& scale,
                                T* __restrict out) {
         auto val = Base::load(in);
-
-        if (scale_mode == ScaleMode::Positive) {
+        if (!std::isfinite(val)) {
+            Base::store(out, val);
+            return;
+        }
+        if constexpr (scale_mode == ScaleMode::Positive) {
+            // Check the unit before multiplication loses precision. For example,
+            // 0.00018014398509481986 * 1e20 rounds to exactly 2^54, bypassing a strict
+            // product cutoff although the unit is below half the input's inward spacing.
+            const auto half_ulp = std::abs(val - std::nextafter(val, T(0))) / 2;
+            if (!std::isfinite(scale) || T(1) / scale < half_ulp) {
+                Base::store(out, val);
+                return;
+            }
             val = Base::multiply(val, scale);
-        } else if (scale_mode == ScaleMode::Negative) {
-            val = Base::divide(val, scale);
+        } else if constexpr (scale_mode == ScaleMode::Negative) {
+            if (!std::isfinite(scale)) {
+                // For example, round(1, -309) is zero. Directed rounding may exceed DOUBLE.
+                if ((rounding_mode == RoundingMode::Ceil && val > 0) ||
+                    (rounding_mode == RoundingMode::Floor && val < 0)) {
+                    throw Exception(ErrorCode::ARITHMETIC_OVERFLOW_ERRROR,
+                                    "Arithmetic overflow in floating rounding result");
+                }
+                Base::store(out, std::copysign(T(0), val));
+                return;
+            }
+            // All modes preserve the input when one decimal unit is below half its
+            // inward spacing, e.g. 9.999999999999999e39 at scale -20. Skip the remainder
+            // computation in this regime. The inward spacing stays finite at DOUBLE_MAX.
+            const auto half_ulp = std::abs(val - std::nextafter(val, T(0))) / 2;
+            if (scale < half_ulp) {
+                Base::store(out, val);
+                return;
+            }
+            val = round_negative(val, scale);
+            // For example, ceil(1.7e308, -308) needs 2e308, which DOUBLE cannot store.
+            if (!std::isfinite(val)) {
+                throw Exception(ErrorCode::ARITHMETIC_OVERFLOW_ERRROR,
+                                "Arithmetic overflow in floating rounding result");
+            }
+            Base::store(out, val);
+            return;
         }
 
         val = Base::template apply<rounding_mode>(val);
 
         if (scale_mode == ScaleMode::Positive) {
             val = Base::divide(val, scale);
-        } else if (scale_mode == ScaleMode::Negative) {
-            val = Base::multiply(val, scale);
         }
 
         Base::store(out, val);
     }
 };
+
+// Exact decimal arithmetic is shared across modes and kept out of this header.
+float round_floating(float value, Int32 precision, RoundingMode mode, TieBreakingMode ties);
+double round_floating(double value, Int32 precision, RoundingMode mode, TieBreakingMode ties);
 
 /** Implementing high-level rounding functions.
   */
@@ -350,7 +432,17 @@ private:
     using Container = typename ColumnType::Container;
 
 public:
-    static NO_INLINE void apply(const Container& in, size_t scale, Container& out) {
+    static void apply_extreme_scale(const Container& in, Int32 precision, Container& out) {
+        for (size_t i = 0; i < in.size(); ++i) {
+            out[i] = round_floating(in[i], precision, rounding_mode, tie_breaking_mode);
+        }
+    }
+
+    static void apply_extreme_scale(const T& in, Int32 precision, T& out) {
+        out = round_floating(in, precision, rounding_mode, tie_breaking_mode);
+    }
+
+    static NO_INLINE void apply(const Container& in, T scale, Container& out) {
         auto mm_scale = Op::prepare(scale);
 
         const size_t data_count = std::tuple_size<Data>();
@@ -379,7 +471,7 @@ public:
         }
     }
 
-    static NO_INLINE void apply(const T& in, size_t scale, T& out) {
+    static NO_INLINE void apply(const T& in, T scale, T& out) {
         auto mm_scale = Op::prepare(scale);
         Op::compute(&in, mm_scale, &out);
     }
@@ -476,6 +568,21 @@ struct Dispatcher {
                     FloatRoundingImpl<T, rounding_mode, scale_mode, tie_breaking_mode>,
                     IntegerRoundingImpl<T, rounding_mode, scale_mode, tie_breaking_mode>>>;
 
+    template <ScaleMode scale_mode, typename Input, typename Output>
+    static void apply_scaled(const Input& in, Int32 exponent, Output& out) {
+        if constexpr (is_float_or_double(T) || T == TYPE_TIMEV2) {
+            // Beyond the integer power table, use the decimal precision itself.
+            // A rounded factor or product can select the wrong multiple, e.g.
+            // ceil(DOUBLE_MAX's fourth predecessor, -293) can falsely overflow.
+            if (exponent > 19) {
+                FunctionRoundingImpl<scale_mode>::apply_extreme_scale(
+                        in, scale_mode == ScaleMode::Negative ? -exponent : exponent, out);
+                return;
+            }
+        }
+        FunctionRoundingImpl<scale_mode>::apply(in, int_exp10(exponent), out);
+    }
+
     // scale_arg: scale for function computation
     // result_scale: scale for result decimal, this scale is got from planner
     static ColumnPtr apply_vec_const(const IColumn* col_general, const Int16 scale_arg,
@@ -493,13 +600,9 @@ struct Dispatcher {
                     size_t scale = 1;
                     FunctionRoundingImpl<ScaleMode::Zero>::apply(col->get_data(), scale, vec_res);
                 } else if (scale_arg > 0) {
-                    size_t scale = int_exp10(scale_arg);
-                    FunctionRoundingImpl<ScaleMode::Positive>::apply(col->get_data(), scale,
-                                                                     vec_res);
+                    apply_scaled<ScaleMode::Positive>(col->get_data(), scale_arg, vec_res);
                 } else {
-                    size_t scale = int_exp10(-scale_arg);
-                    FunctionRoundingImpl<ScaleMode::Negative>::apply(col->get_data(), scale,
-                                                                     vec_res);
+                    apply_scaled<ScaleMode::Negative>(col->get_data(), -scale_arg, vec_res);
                 }
             }
 
@@ -564,13 +667,9 @@ struct Dispatcher {
                     FunctionRoundingImpl<ScaleMode::Zero>::apply(col->get_data()[i], scale,
                                                                  vec_res[i]);
                 } else if (scale_arg > 0) {
-                    size_t scale = int_exp10(scale_arg);
-                    FunctionRoundingImpl<ScaleMode::Positive>::apply(col->get_data()[i], scale,
-                                                                     vec_res[i]);
+                    apply_scaled<ScaleMode::Positive>(col->get_data()[i], scale_arg, vec_res[i]);
                 } else {
-                    size_t scale = int_exp10(-scale_arg);
-                    FunctionRoundingImpl<ScaleMode::Negative>::apply(col->get_data()[i], scale,
-                                                                     vec_res[i]);
+                    apply_scaled<ScaleMode::Negative>(col->get_data()[i], -scale_arg, vec_res[i]);
                 }
             }
             return col_res;
@@ -670,13 +769,10 @@ struct Dispatcher {
                     size_t scale = 1;
                     FunctionRoundingImpl<ScaleMode::Zero>::apply(general_val, scale, vec_res[i]);
                 } else if (scale_arg > 0) {
-                    size_t scale = int_exp10(col_scale_i32.get_data()[i]);
-                    FunctionRoundingImpl<ScaleMode::Positive>::apply(general_val, scale,
-                                                                     vec_res[i]);
+                    apply_scaled<ScaleMode::Positive>(general_val, scale_arg, vec_res[i]);
                 } else {
-                    size_t scale = int_exp10(-col_scale_i32.get_data()[i]);
-                    FunctionRoundingImpl<ScaleMode::Negative>::apply(general_val, scale,
-                                                                     vec_res[i]);
+                    apply_scaled<ScaleMode::Negative>(general_val, -col_scale_i32.get_data()[i],
+                                                      vec_res[i]);
                 }
             }
 

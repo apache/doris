@@ -36,6 +36,24 @@ import java.math.BigDecimal;
 public class NumericArithmeticTest {
 
     @Test
+    public void testDoubleRoundingUsesBinaryValue() {
+        Assertions.assertEquals(9.99999999999999e34,
+                ((DoubleLiteral) NumericArithmetic.floor(new DoubleLiteral(1e35), new IntegerLiteral(-20))).getValue());
+        Assertions.assertEquals(3.051757812500016e-05,
+                ((DoubleLiteral) NumericArithmetic.round(new DoubleLiteral(3.051757812500016e-05),
+                        new IntegerLiteral(20))).getValue());
+        Assertions.assertEquals(4.8929891602228e-296,
+                ((DoubleLiteral) NumericArithmetic.ceil(new DoubleLiteral(4.8929891602228e-296),
+                        new IntegerLiteral(310))).getValue());
+        Assertions.assertEquals(0.0,
+                ((DoubleLiteral) NumericArithmetic.round(new DoubleLiteral(Double.MIN_VALUE),
+                        new IntegerLiteral(323))).getValue());
+        Assertions.assertEquals(Double.doubleToRawLongBits(-0.0),
+                Double.doubleToRawLongBits(((DoubleLiteral) NumericArithmetic.ceil(new DoubleLiteral(-1e-300),
+                        new IntegerLiteral(-308))).getValue()));
+    }
+
+    @Test
     public void testDecimalV3Abs() {
         DecimalV3Literal decimalV3Literal = new DecimalV3Literal(
                 DecimalV3Type.createDecimalV3Type(10, 0), new BigDecimal(1));
