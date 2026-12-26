@@ -21,10 +21,10 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.statistics.StatisticConstants;
 import org.apache.doris.statistics.model.Histogram;
 import org.apache.doris.statistics.repository.ResultRow;
+import org.apache.doris.statistics.util.InternalSqlTemplate;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import org.apache.commons.collections4.CollectionUtils;
-import org.apache.commons.text.StringSubstitutor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -48,11 +48,11 @@ public class HistogramCacheLoader extends BasicAsyncCacheLoader<StatisticsCacheK
         Map<String, String> params = new HashMap<>();
         params.put("tblId", String.valueOf(key.tableId));
         params.put("idxId", String.valueOf(key.idxId));
-        params.put("colId", String.valueOf(key.colName));
+        params.put("colId", StatisticsUtil.escapeSQL(String.valueOf(key.colName)));
 
         List<ResultRow> histogramResult =
-                StatisticsUtil.execStatisticQuery(new StringSubstitutor(params)
-                        .replace(QUERY_HISTOGRAM_STATISTICS));
+                StatisticsUtil.execStatisticQuery(
+                        InternalSqlTemplate.replaceSqlTemplate(QUERY_HISTOGRAM_STATISTICS, params));
         try {
             histogramStatistics = StatisticsUtil.deserializeToHistogramStatistics(histogramResult);
         } catch (Exception e) {

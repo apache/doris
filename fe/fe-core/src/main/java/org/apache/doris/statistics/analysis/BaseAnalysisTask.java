@@ -41,6 +41,7 @@ import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.statistics.util.DBObjects;
+import org.apache.doris.statistics.util.InternalSqlTemplate;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.thrift.TStatusCode;
 
@@ -50,12 +51,12 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
-import org.apache.commons.text.StringSubstitutor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.text.MessageFormat;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -509,7 +510,7 @@ public abstract class BaseAnalysisTask {
 
         // 2. Get stats of each partition
         Map<String, String> params = buildSqlParams();
-        params.put("dataSizeFunction", getDataSizeFunction(col, false));
+        params.put("dataSizeFunction", resolveSqlFragment(getDataSizeFunction(col, false), params));
         boolean isAllPartitions = info.partitionNames.isEmpty();
         Set<String> partitionNames = isAllPartitions ? tbl.getPartitionNames() : info.partitionNames;
         List<String> sqls = Lists.newArrayList();
@@ -565,8 +566,7 @@ public abstract class BaseAnalysisTask {
             }
             params.put("partName", StatisticsUtil.quote(StatisticsUtil.escapeSQL(part)));
             params.put("partitionInfo", getPartitionInfo(part));
-            StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
-            sqls.add(stringSubstitutor.replace(PARTITION_ANALYZE_TEMPLATE));
+            sqls.add(InternalSqlTemplate.replaceSqlTemplate(PARTITION_ANALYZE_TEMPLATE, params));
             count++;
             partNames.add(part);
             // 3. insert partition in batch
@@ -611,8 +611,7 @@ public abstract class BaseAnalysisTask {
                 params = buildSqlParams();
                 params.put("min", castToNumeric("min"));
                 params.put("max", castToNumeric("max"));
-                StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
-                runQuery(stringSubstitutor.replace(MERGE_PARTITION_TEMPLATE));
+                runQuery(InternalSqlTemplate.replaceSqlTemplate(MERGE_PARTITION_TEMPLATE, params));
             } else {
                 job.taskDoneWithoutData(this);
             }
@@ -633,6 +632,20 @@ public abstract class BaseAnalysisTask {
 
     protected String getPartitionInfo(String partitionName) {
         return "";
+    }
+
+    protected static String resolveSqlFragment(String fragment, Map<String, String> params) {
+        Map<String, String> fragmentParams = new HashMap<>(4);
+        if (params.containsKey("colName")) {
+            fragmentParams.put("colName", params.get("colName"));
+        }
+        if (params.containsKey("scaleFactor")) {
+            fragmentParams.put("scaleFactor", params.get("scaleFactor"));
+        }
+        if (params.containsKey("type")) {
+            fragmentParams.put("type", params.get("type"));
+        }
+        return InternalSqlTemplate.replaceSqlTemplate(fragment, fragmentParams);
     }
 
     protected Map<String, String> buildSqlParams() {
