@@ -280,14 +280,16 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
         }
         CascadesContext subqueryContext = CascadesContext.newContextWithCteContext(
                 cascadesContext, expr.getQueryPlan(), cascadesContext.getCteContext(), null);
-        // don't use `getScope()` because we only need `getScope().getOuterScope()` and `getScope().getSlots()`
-        // otherwise unexpected errors may occur
-        Scope subqueryScope = new Scope(getScope().getOuterScope(),
-                getScope().getSlots(), getScope().getAsteriskSlots());
+        Scope subqueryScope = newSubqueryScope();
         subqueryContext.setOuterScope(subqueryScope);
         subqueryContext.newAnalyzer().analyze();
         return new AnalyzedResult((LogicalPlan) subqueryContext.getRewritePlan(),
                 subqueryScope.getCorrelatedSlots());
+    }
+
+    protected Scope newSubqueryScope() {
+        // Each subquery collects its own correlated slots.
+        return new Scope(getScope().getOuterScope(), getScope().getSlots(), getScope().getAsteriskSlots());
     }
 
     public Scope getScope() {
