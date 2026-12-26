@@ -136,6 +136,8 @@ import org.apache.doris.persist.DatabaseInfo;
 import org.apache.doris.persist.DropDbInfo;
 import org.apache.doris.persist.DropInfo;
 import org.apache.doris.persist.DropPartitionInfo;
+import org.apache.doris.persist.EditLog.EditLogItem;
+import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.PartitionPersistInfo;
 import org.apache.doris.persist.RecoverInfo;
 import org.apache.doris.persist.ReplicaPersistInfo;
@@ -479,6 +481,9 @@ public class InternalCatalog implements CatalogIf<Database> {
         LOG.info("begin drop database[{}], is force : {}", dbName, force);
 
         List<Function> forceDroppedFunctions = Collections.emptyList();
+        List<BaseTableInfo> droppedOlapTableInfos = Collections.emptyList();
+        EditLogItem dropDbEdit;
+        List<EditLogItem> mtmvInvalidationEdits;
         // 1. check if database exists
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
@@ -534,6 +539,15 @@ public class InternalCatalog implements CatalogIf<Database> {
                     if (force) {
                         forceDroppedFunctions = db.getFunctions();
                     }
+                    // Snapshot BaseTableInfo for OlapTables before db is removed from catalog, because
+                    // Table.getDatabase() resolves via fullNameToDb and returns null after dropDb removes it.
+                    List<BaseTableInfo> olapTableInfos = new ArrayList<>();
+                    for (Table table : tableList) {
+                        if (table instanceof OlapTable) {
+                            olapTableInfos.add(new BaseTableInfo(table));
+                        }
+                    }
+                    droppedOlapTableInfos = olapTableInfos;
                     unprotectDropDb(db, force, false, 0);
                 } finally {
                     MetaLockUtils.writeUnlockTables(tableList);
@@ -552,11 +566,18 @@ public class InternalCatalog implements CatalogIf<Database> {
             DropDbInfo info = new DropDbInfo(dbName, force, recycleTime);
             Env.getCurrentEnv().getQueryStats().clear(Env.getCurrentEnv().getCurrentCatalog().getId(), db.getId());
             Env.getCurrentEnv().getDictionaryManager().dropDbDictionaries(dbName);
-            Env.getCurrentEnv().getEditLog().logDropDb(info);
+            dropDbEdit = Env.getCurrentEnv().getEditLog().submitEdit(OperationType.OP_DROP_DB, info);
+            // Invalidate dependent MVs before releasing the catalog lock so a concurrent CREATE/RECOVER
+            // DATABASE reusing the same db/table name cannot be falsely invalidated by name-based matching.
+            mtmvInvalidationEdits = Env.getCurrentEnv().getMtmvService().dropTablesAsync(droppedOlapTableInfos);
         } finally {
             unlock();
         }
 
+        dropDbEdit.await();
+        for (EditLogItem edit : mtmvInvalidationEdits) {
+            edit.await();
+        }
         FunctionUtil.submitCleanUdfCacheTasks(forceDroppedFunctions);
         LOG.info("finish drop database[{}], is force : {}", dbName, force);
     }
@@ -1015,7 +1036,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             table.writeUnlock();
         }
         if (table instanceof OlapTable) {
-            Env.getCurrentEnv().getMtmvService().dropTable(table);
+            Env.getCurrentEnv().getMtmvService().dropTable(new BaseTableInfo(table));
         }
         if (Config.isCloudMode()) {
             ((CloudGlobalTransactionMgr) Env.getCurrentGlobalTransactionMgr()).afterDropTable(db.getId(),

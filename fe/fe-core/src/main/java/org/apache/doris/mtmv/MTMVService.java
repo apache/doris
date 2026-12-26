@@ -19,7 +19,6 @@ package org.apache.doris.mtmv;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
-import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
@@ -38,12 +37,16 @@ import org.apache.doris.nereids.trees.plans.commands.info.CancelMTMVTaskInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.PauseMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.ResumeMTMVInfo;
+import org.apache.doris.persist.EditLog.EditLogItem;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -120,12 +123,34 @@ public class MTMVService implements EventListener {
         }
     }
 
-    public void dropTable(Table table) {
-        Objects.requireNonNull(table, "table can not be null");
-        LOG.info("dropTable, tableName: {}", table.getName());
+    public void dropTable(BaseTableInfo baseTableInfo) {
+        Objects.requireNonNull(baseTableInfo, "baseTableInfo can not be null");
+        LOG.info("dropTable, table: {}", baseTableInfo);
         for (MTMVHookService mtmvHookService : hooks.values()) {
-            mtmvHookService.dropTable(table);
+            mtmvHookService.dropTable(baseTableInfo);
         }
+    }
+
+    public List<EditLogItem> dropTablesAsync(Collection<BaseTableInfo> baseTableInfos) {
+        Objects.requireNonNull(baseTableInfos, "baseTableInfos can not be null");
+        if (baseTableInfos.isEmpty()) {
+            return Collections.emptyList();
+        }
+        LOG.info("dropTablesAsync, tableCount: {}", baseTableInfos.size());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("dropTablesAsync, tables: {}", baseTableInfos);
+        }
+        List<EditLogItem> edits = Collections.emptyList();
+        for (MTMVHookService mtmvHookService : hooks.values()) {
+            if (mtmvHookService == relationManager) {
+                edits = relationManager.dropTablesAsync(baseTableInfos);
+            } else {
+                for (BaseTableInfo baseTableInfo : baseTableInfos) {
+                    mtmvHookService.dropTable(baseTableInfo);
+                }
+            }
+        }
+        return edits;
     }
 
     public void alterTable(BaseTableInfo oldTableInfo, Optional<BaseTableInfo> newTableInfo, boolean isReplace,

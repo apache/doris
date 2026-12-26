@@ -33,6 +33,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
@@ -269,5 +271,50 @@ public class MTMVRelationManagerTest {
 
         Mockito.verify(mtmv).invalidateWholeMv(Mockito.anyString());
         Mockito.verify(editLogItem).await();
+    }
+
+    @Test
+    public void testDropTableInvalidatesDependentMtmv() {
+        MTMVRelationManager manager = new MTMVRelationManager();
+        manager.refreshMTMVCache(new MTMVRelation(Sets.newHashSet(t3), Sets.newHashSet(t3),
+                Sets.newHashSet(t3), Sets.newHashSet(), Sets.newHashSet()), mv1);
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        EditLogItem editLogItem = Mockito.mock(EditLogItem.class);
+        Mockito.when(mtmv.invalidateWholeMv(Mockito.anyString())).thenReturn(editLogItem);
+        try (MockedStatic<MTMVUtil> util = Mockito.mockStatic(MTMVUtil.class)) {
+            util.when(() -> MTMVUtil.getTable(mv1)).thenReturn(mtmv);
+
+            manager.dropTable(t3);
+        }
+
+        ArgumentCaptor<String> detail = ArgumentCaptor.forClass(String.class);
+        Mockito.verify(mtmv, Mockito.times(1)).invalidateWholeMv(detail.capture());
+        Assertions.assertTrue(detail.getValue().startsWith("The base table has been deleted:"),
+                detail.getValue());
+        Mockito.verify(editLogItem, Mockito.times(1)).await();
+    }
+
+    @Test
+    public void testDropTablesAsyncDeduplicatesDependentMtmv() {
+        MTMVRelationManager manager = new MTMVRelationManager();
+        manager.refreshMTMVCache(new MTMVRelation(Sets.newHashSet(t3, t4), Sets.newHashSet(t3, t4),
+                Sets.newHashSet(t3, t4), Sets.newHashSet(), Sets.newHashSet()), mv2);
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        EditLogItem editLogItem = Mockito.mock(EditLogItem.class);
+        Mockito.when(mtmv.invalidateWholeMv(Mockito.anyString())).thenReturn(editLogItem);
+        List<EditLogItem> edits;
+        try (MockedStatic<MTMVUtil> util = Mockito.mockStatic(MTMVUtil.class)) {
+            util.when(() -> MTMVUtil.getTable(mv2)).thenReturn(mtmv);
+
+            edits = manager.dropTablesAsync(Arrays.asList(t3, t4));
+        }
+
+        Assertions.assertEquals(1, edits.size());
+        Assertions.assertSame(editLogItem, edits.get(0));
+        ArgumentCaptor<String> detail = ArgumentCaptor.forClass(String.class);
+        Mockito.verify(mtmv, Mockito.times(1)).invalidateWholeMv(detail.capture());
+        Assertions.assertTrue(detail.getValue().startsWith("The base table has been deleted:"),
+                detail.getValue());
+        Mockito.verify(editLogItem, Mockito.never()).await();
     }
 }
