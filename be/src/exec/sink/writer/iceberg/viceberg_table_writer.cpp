@@ -17,8 +17,6 @@
 
 #include "exec/sink/writer/iceberg/viceberg_table_writer.h"
 
-#include <parallel_hashmap/phmap.h>
-
 #include <algorithm>
 #include <boost/uuid/string_generator.hpp>
 
@@ -34,6 +32,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "exec/sink/writer/iceberg/iceberg_partition_path.h"
+#include "exec/sink/writer/iceberg/iceberg_partition_route.h"
 #include "exec/sink/writer/iceberg/iceberg_write_validator.h"
 #include "exec/sink/writer/iceberg/partition_transformers.h"
 #include "exec/sink/writer/iceberg/viceberg_partition_writer.h"
@@ -581,39 +580,20 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                                                                                      0));
             }
         }
-        // A single transformed integer (including NULL) determines the writer key.
-        // Resolve the first row normally so limits and rollover still apply once per block.
-        const ColumnInt32* keys = nullptr;
-        const UInt8* nulls = nullptr;
-        if (transformed_block.columns() == 1) {
-            const auto* column = transformed_block.get_by_position(0).column.get();
-            if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
-                nulls = nullable->get_null_map_data().data();
-                column = &nullable->get_nested_column();
-            }
-            keys = check_and_get_column<ColumnInt32>(column);
-        }
-        // The index points to lists in writer_positions, not their backing arrays.
-        // A map rehash or list growth does not move the list objects.
-        phmap::flat_hash_map<std::optional<Int32>, IColumn::Permutation*> positions_by_key;
-        if (keys) {
-            positions_by_key.reserve(std::min(output_block.rows(), _partitions_to_writers.size()));
-        }
+        iceberg::PartitionRouteCache routes(transformed_block);
         for (int i = 0; i < output_block.rows(); ++i) {
-            std::optional<Int32> key;
-            if (keys) {
-                if (!nulls || !nulls[i]) {
-                    key = keys->get_data()[i];
-                }
-                if (auto it = positions_by_key.find(key); it != positions_by_key.end()) {
-                    try {
-                        it->second->push_back(i);
-                    } catch (const doris::Exception& e) {
-                        return e.to_status();
-                    }
+            iceberg::PartitionRouteCache::Slot* slot;
+            try {
+                slot = routes.probe(i);
+                if (slot && slot->positions) {
+                    slot->positions->push_back(i);
                     continue;
                 }
+            } catch (const doris::Exception& e) {
+                return e.to_status();
             }
+            // Misses and uncached rows still use the canonical partition key. Different
+            // raw values (e.g. NaNs) can resolve to the same pending writer.
             std::optional<IcebergPartitionData> partition_data;
             try {
                 partition_data = _get_partition_data(&transformed_block, i);
@@ -650,8 +630,8 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                     if (!inserted) {
                         pos->second.push_back(i);
                     }
-                    if (keys) {
-                        positions_by_key.emplace(key, &pos->second);
+                    if (slot) {
+                        slot->positions = &pos->second;
                     }
                 } catch (const doris::Exception& e) {
                     return e.to_status();
