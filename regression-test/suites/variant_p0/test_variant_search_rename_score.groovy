@@ -17,6 +17,7 @@
 
 suite("test_variant_search_rename_score", "p0") {
     sql "SET enable_sql_cache = false"
+    sql "SET enable_condition_cache = false"
     sql "SET enable_parallel_scan = false"
     sql "SET enable_match_without_inverted_index = false"
     if (getFeConfig("enable_debug_points").toBoolean()) {
@@ -56,11 +57,19 @@ suite("test_variant_search_rename_score", "p0") {
             }
         }
         sql """INSERT INTO ${tableName} VALUES
-            (1, parse_to_variant('{"s":"hit"}')),
+            (1, parse_to_variant('{"s":"hit","x":7}')),
             (2, parse_to_variant('{"s":"other"}')),
             (3, parse_to_variant('{"s":"other"}'))"""
         check("v", "hit", [1], 3)
         sql "ALTER TABLE ${tableName} RENAME COLUMN v mixedRoot"
+        if (format != "SNII") {
+            // A CLucene term frequency gives the number of hits but not their row IDs.
+            // Both matches lack x. Reading rows 1 and 2 would count row 1's x instead.
+            sql "SET enable_inverted_index_query_cache = false"
+            assertEquals([[2L, 0L]], sql("""SELECT COUNT(*), COUNT(mixedRoot['x'])
+                FROM ${tableName} WHERE mixedRoot['s'] MATCH_ANY 'other'"""))
+            sql "SET enable_inverted_index_query_cache = true"
+        }
         check("mixedRoot", "hit", [1], 3)
         sql """INSERT INTO ${tableName} VALUES (4, parse_to_variant('{"s":"hit"}'))"""
         check("mixedRoot", "hit", [1, 4], 4)
@@ -101,5 +110,36 @@ suite("test_variant_search_rename_score", "p0") {
         sql "ALTER TABLE ${reuse} RENAME COLUMN x y"
         sql "ALTER TABLE ${reuse} RENAME COLUMN b x"
         checkBinding("id", "other")
+
+        // The VARIANT path stays fixed while the scalar binding reuses x's slot.
+        sql "DROP TABLE IF EXISTS ${reuse}"
+        sql """CREATE TABLE ${reuse} (
+            id INT, v ${col}, c ${col}, a STRING, b STRING,
+            INDEX idx_v(v) USING INVERTED PROPERTIES("parser"="english"),
+            INDEX idx_a(a) USING INVERTED PROPERTIES("parser"="english"),
+            INDEX idx_b(b) USING INVERTED PROPERTIES("parser"="english")
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES("replication_num"="1", "inverted_index_storage_format"="${format}",
+                   "disable_auto_compaction"="true", "light_schema_change"="true")"""
+        sql """INSERT INTO ${reuse} VALUES
+            (1, parse_to_variant('{"s":"hit"}'), parse_to_variant('{"k":"ok"}'), 'hit', 'other')"""
+        sql "ALTER TABLE ${reuse} RENAME COLUMN v payload"
+        sql "ALTER TABLE ${reuse} RENAME COLUMN a x"
+        def mixed = "FROM ${reuse} WHERE SEARCH('payload.s:hit AND x:hit')"
+        2.times { assertEquals([1], sql("SELECT id,c['k'] ${mixed}").collect { it[0] }) }
+        sql "ALTER TABLE ${reuse} RENAME COLUMN x y"
+        sql "ALTER TABLE ${reuse} RENAME COLUMN b x"
+        assertEquals([], sql("SELECT id ${mixed}"))
+
+        // SEARCH resolves the predicate, but OR can retain a row with a NULL field.
+        sql """INSERT INTO ${reuse} (id, payload, x) VALUES
+            (2, parse_to_variant('{"s":"hit","other":"ok"}'), NULL),
+            (3, parse_to_variant('{"other":"hit"}'), 'third')"""
+        assertEquals([[2L, 1L]], sql("""SELECT COUNT(*), COUNT(x) FROM ${reuse}
+            WHERE SEARCH('payload.s:hit OR x:other')"""))
+        assertEquals([[3L, 2L]], sql("""SELECT COUNT(*), COUNT(payload['s']) FROM ${reuse}
+            WHERE SEARCH('payload.s:hit OR payload.other:hit')"""))
+        assertEquals([[1L, 0L]], sql("""SELECT COUNT(*), COUNT(payload['s']) FROM ${reuse}
+            WHERE SEARCH('payload.s:nomatch OR payload.other:hit')"""))
     }
 }

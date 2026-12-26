@@ -34,6 +34,9 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
     sql """INSERT INTO ${tbl} VALUES
         (1, parse_to_variant('{"label_Key":"hit","label_key":"other"}')),
         (2, parse_to_variant('{"label_Key":"other","label_key":"hit"}'))"""
+    // COUNT(*) includes both rows. The absent field is NULL in each one.
+    assertEquals([[2L, 0L]], sql("""SELECT COUNT(*), COUNT(mixedRoot['label_missing'])
+        FROM ${tbl} WHERE SEARCH('NOT mixedRoot.label_missing:hit')"""))
     ["label_Key": 1, "label_key": 2].each { key, id ->
         def pred = """SEARCH('mixedRoot.${key}:hit', '{"mode":"lucene"}')"""
         assertEquals([[id]], sql("SELECT id FROM ${tbl} WHERE ${pred}"))
