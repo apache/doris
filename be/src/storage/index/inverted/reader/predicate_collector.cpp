@@ -238,6 +238,8 @@ ScoringIndexCandidates resolve_text_scoring_index_candidates(const TabletSchemaS
     candidates.field_type = FieldType::OLAP_FIELD_TYPE_STRING;
     const auto parent_indexes = tablet_schema->inverted_indexs(column.parent_unique_id());
     for (const auto* index : parent_indexes) {
+        // A root values index declared first can win an analyzer tie by index ID,
+        // but it has no postings for individual paths such as v.s.
         if (index->is_variant_values_index() || !index->field_pattern().empty()) {
             continue;
         }
