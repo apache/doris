@@ -111,7 +111,8 @@ Status IndexedColumnReader::load_index_page(const PagePointerPB& pp, PageHandle*
     BlockCompressionCodec* local_compress_codec;
     RETURN_IF_ERROR(get_block_compression_codec(_meta.compression(), &local_compress_codec));
     RETURN_IF_ERROR(read_page(PagePointer(pp), handle, &body, &footer, INDEX_PAGE,
-                              local_compress_codec, false, index_load_stats, io_ctx));
+                              local_compress_codec, false, _use_page_cache, index_load_stats,
+                              io_ctx));
     RETURN_IF_ERROR(reader->parse(body, footer.index_page_footer()));
     _mem_size += body.get_size();
     return Status::OK();
@@ -120,7 +121,7 @@ Status IndexedColumnReader::load_index_page(const PagePointerPB& pp, PageHandle*
 Status IndexedColumnReader::read_page(const PagePointer& pp, PageHandle* handle, Slice* body,
                                       PageFooterPB* footer, PageTypePB type,
                                       BlockCompressionCodec* codec, bool pre_decode,
-                                      OlapReaderStatistics* stats,
+                                      bool use_page_cache, OlapReaderStatistics* stats,
                                       const io::IOContext* io_ctx) const {
     OlapReaderStatistics tmp_stats;
     OlapReaderStatistics* stats_ptr = stats != nullptr ? stats : &tmp_stats;
@@ -128,7 +129,7 @@ Status IndexedColumnReader::read_page(const PagePointer& pp, PageHandle* handle,
     page_io_ctx.is_index_data = true;
     page_io_ctx.file_cache_stats = &stats_ptr->file_cache_stats;
     PageReadOptions opts(page_io_ctx);
-    opts.use_page_cache = _use_page_cache;
+    opts.use_page_cache = use_page_cache;
     opts.kept_in_memory = _kept_in_memory;
     opts.pre_decode = pre_decode;
     opts.type = type;
@@ -164,7 +165,7 @@ Status IndexedColumnIterator::_read_data_page(const PagePointer& pp) {
     Slice body;
     PageFooterPB footer;
     RETURN_IF_ERROR(_reader->read_page(pp, &handle, &body, &footer, DATA_PAGE, _compress_codec,
-                                       true, _stats, _io_ctx));
+                                       true, _use_page_cache, _stats, _io_ctx));
     // parse data page
     // note that page_index is not used in IndexedColumnIterator, so we pass 0
     PageDecoderOptions opts;

@@ -31,6 +31,7 @@ struct FileReadAheadResources;
 }
 namespace segment_v2 {
 class ColumnReader;
+struct ColumnIteratorOptions;
 
 std::function<bool(const io::FileRange&)> make_storage_page_cache_probe(
         const io::FileReaderSPtr& file_reader);
@@ -39,8 +40,8 @@ std::function<bool(const io::FileRange&)> make_storage_page_cache_probe(
 /// source readers; completion never calls back into this controller or its column window.
 class ColumnReadAheadController {
 public:
-    ColumnReadAheadController(std::shared_ptr<ColumnReader> reader, OlapReaderStatistics* stats,
-                              std::shared_ptr<const io::FileReadAheadResources> resources);
+    ColumnReadAheadController(std::shared_ptr<ColumnReader> reader,
+                              const ColumnIteratorOptions& opts);
     ~ColumnReadAheadController();
 
     Status prepare(const ColumnReadAheadHint& hint);
@@ -53,6 +54,7 @@ private:
     Status _submit_pages(const std::vector<ColumnReadAheadPage>& misses);
 
     const std::shared_ptr<ColumnReader> _reader;
+    const bool _use_page_cache;
     OlapReaderStatistics* const _stats;
     const std::shared_ptr<const io::FileReadAheadResources> _resources;
     std::unique_ptr<ColumnReadAhead> _window;

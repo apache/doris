@@ -199,7 +199,8 @@ Status SegmentPrefetcher::init(std::shared_ptr<ColumnReader> column_reader,
     _is_forward = !read_options.read_orderby_key_reverse;
     _path = column_reader->_file_reader->path().filename().native();
 
-    RETURN_IF_ERROR(column_reader->get_ordinal_index_reader(ordinal_index, read_options.stats));
+    RETURN_IF_ERROR(column_reader->get_ordinal_index_reader(
+            ordinal_index, read_options.use_page_cache, read_options.stats));
     return Status::OK();
 }
 
