@@ -59,6 +59,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -443,12 +444,14 @@ class IvmAggDeltaHandler {
                 if (mvKey == null) {
                     continue;
                 }
-                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey);
+                Slot sourceKey = rewriteResult.getIdentityKeySourceSlot(identityKey);
+                Slot deltaKey = findDeltaKeyByIdentity(delta, sourceKey);
                 if (deltaKey == null) {
                     continue;
                 }
                 addedMvSlots.add(mvKey.getExprId());
-                conjuncts.add(new NullSafeEqual(mvKey, deltaKey));
+                conjuncts.add(new NullSafeEqual(mvKey,
+                        TypeCoercionUtils.castIfNotSameType(deltaKey, mvKey.getDataType())));
             }
         }
         // When an aggregate MV defines explicit KEY, PARTITION BY, or HASH distribution columns,
@@ -483,7 +486,8 @@ class IvmAggDeltaHandler {
         // Row-id may be NULL (single key used directly as largeint), so match with null-safe
         // equality: a NULL row-id matches the MV row of the NULL-key group.
         if (addedMvSlots.add(mvRowId.getExprId())) {
-            conjuncts.add(new NullSafeEqual(mvRowId, delta.rowIdSlot));
+            conjuncts.add(new NullSafeEqual(mvRowId,
+                    TypeCoercionUtils.castIfNotSameType(delta.rowIdSlot, mvRowId.getDataType())));
         }
         return conjuncts.build();
     }
