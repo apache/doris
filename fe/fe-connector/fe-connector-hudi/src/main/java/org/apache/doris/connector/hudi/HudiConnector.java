@@ -87,6 +87,7 @@ public class HudiConnector implements Connector {
     private final Map<String, String> properties;
     private final ConnectorContext context;
     private final CatalogMetaCache metaCache;
+    private final HudiFileSystemViewCache fsViewCache;
     private volatile HmsClient hmsClient;
 
     // HMS and storage deliberately have separate authenticators: hive.metastore.username must affect set_ugi
@@ -192,6 +193,12 @@ public class HudiConnector implements Connector {
         this.properties = props.getRaw();
         this.context = context;
         this.metaCache = CatalogMetaCache.managed(context.getCatalogId(), "hudi", this.properties);
+        try {
+            this.fsViewCache = new HudiFileSystemViewCache(metaCache, props);
+        } catch (RuntimeException | Error e) {
+            metaCache.close();
+            throw e;
+        }
     }
 
     @Override
@@ -272,21 +279,21 @@ public class HudiConnector implements Connector {
      */
     @Override
     public ConnectorScanPlanProvider getScanPlanProvider() {
-        return new HudiScanPlanProvider(properties, context, metaClientExecutor(false));
+        return new HudiScanPlanProvider(properties, context, metaClientExecutor(false), fsViewCache);
     }
 
     /**
-     * REFRESH TABLE hook: invalidate this table's cached HMS metadata (table info +
-     * partition names) so the next query re-reads it live. Reads the client field WITHOUT building it
-     * (getOrCreateClient would force a real client just to flush an empty cache; a never-queried catalog has no
-     * cache to flush). hudi is a leaf sibling (no siblings of its own) holding no file/partition-view caches, so
-     * the metastore flush is the only layer. The hive gateway forwards REFRESH to this sibling via
-     * {@code forEachBuiltSibling}, so this override is what makes REFRESH reach the sibling's own client
-     * (fe-core routes REFRESH TABLE to {@code connector.invalidateTable} for a plugin-driven catalog).
+     * The same owner invalidates HMS metadata and cached filesystem views.
      */
     @Override
     public void invalidateTable(String dbName, String tableName) {
         metaCache.invalidateTable(dbName, tableName);
+    }
+
+    @Override
+    public void invalidatePartition(String dbName, String tableName, List<String> partitionNames) {
+        // An HMS partition refresh need not advance Hudi's timeline. The view is scoped to the table.
+        invalidateTable(dbName, tableName);
     }
 
     /**
@@ -298,7 +305,7 @@ public class HudiConnector implements Connector {
     }
 
     /**
-     * REFRESH CATALOG hook: invalidate this catalog's entire HMS metadata cache.
+     * REFRESH CATALOG hook: invalidate HMS metadata and filesystem views.
      */
     @Override
     public void invalidateAll() {
@@ -645,18 +652,20 @@ public class HudiConnector implements Connector {
      * (ALTER CATALOG) and when the catalog is dropped, and those are the only two moments at which
      * a scope can be given up - see the note on {@link #FS_SCOPES}.
      *
-     * <p>The scope goes first, the metadata cache second and the HMS client last, so that a throwing
-     * {@code HmsClient.close()} cannot strand a filesystem scope for the life of the FE. None of the
-     * steps depends on another.
+     * <p>Retire cached Hudi views before scheduling filesystem cleanup. Always release the scope
+     * even if a view fails to close.
      */
     @Override
     public void close() throws IOException {
-        releaseFileSystemScope();
-        metaCache.close();
-        HmsClient c = hmsClient;
-        if (c != null) {
-            c.close();
-            hmsClient = null;
+        try {
+            metaCache.close();
+        } finally {
+            releaseFileSystemScope();
+            HmsClient c = hmsClient;
+            if (c != null) {
+                c.close();
+                hmsClient = null;
+            }
         }
     }
 }
