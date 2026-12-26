@@ -30,6 +30,7 @@ import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Preconditions;
@@ -105,7 +106,7 @@ public class MultiMatch extends ScalarFunction
             }
         }
         if (hasRoot) {
-            Expression arg = getArgument(arity() - 2);
+            Expression arg = ExpressionUtils.foldConstantArgument(getArgument(arity() - 2));
             String mode = arg instanceof Literal ? ((Literal) arg).getStringValue() : null;
             if (!"any".equals(mode) && !"all".equals(mode) && !isUnboundMode(mode)) {
                 throw new AnalysisException("multi_match on VARIANT supports only 'any' and 'all'");
