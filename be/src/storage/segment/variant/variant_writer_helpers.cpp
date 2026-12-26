@@ -53,12 +53,10 @@ bool can_prune_empty_subcolumn(const RowsetWriterContext* ctx, const TabletColum
         ctx == nullptr || !ctx->variant_compaction_paths) {
         return false;
     }
-    const auto& paths = *ctx->variant_compaction_paths;
-    const auto it = paths.find(column.parent_unique_id());
-    // At the sparse stats limit an empty p.x can still signal hidden children of p.
-    // A direct child of the root has no such intermediate ancestor.
-    if (it == paths.end() || (it->second.may_have_capped_sparse_stats &&
-                              column.path_info_ptr()->get_parts().size() != 2)) {
+    // An empty p.x may be the only evidence of children of p when a later
+    // compaction caps sparse statistics. Only prune direct children of the root.
+    if (column.path_info_ptr()->get_parts().size() != 2 ||
+        !ctx->variant_compaction_paths->contains(column.parent_unique_id())) {
         return false;
     }
     const auto& parent = ctx->tablet_schema->column_by_uid(column.parent_unique_id());

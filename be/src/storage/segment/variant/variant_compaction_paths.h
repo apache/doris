@@ -38,9 +38,6 @@ struct VariantCompactionPaths {
     PathSet sub_path_set;
     // paths left to the sparse column
     PathSet sparse_path_set;
-    // A missing leaf can force a scan of every sparse bucket if the reader cannot
-    // prove absence. Vertical compaction can finish leaves before the sparse group.
-    bool may_have_capped_sparse_stats = false;
 };
 
 // Parent variant column unique id -> that column's layout. Shared, and read-only once built: a
