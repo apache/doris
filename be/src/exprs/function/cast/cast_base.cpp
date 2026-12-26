@@ -27,6 +27,7 @@
 #include "core/column/column_struct.h"
 #include "runtime/runtime_state.h"
 #include "util/jsonb_writer.h"
+#include "util/simd/bits.h"
 namespace doris::CastWrapper {
 
 bool has_masked_row(const NullMap::value_type* null_map, size_t rows) {
@@ -312,11 +313,15 @@ Status cast_from_string_to_complex_type(RuntimeState* state,
             assert_cast<const DataTypeString::ColumnType*>(source_column.column.get());
 
     auto to_type = target_column.type;
-    auto to_serde = remove_nullable(to_type)->get_serde();
-
     // string to complex type is always nullable
     MutableColumnPtr to_column = make_nullable(to_type)->create_column();
     auto& nullable_col_to = assert_cast<ColumnNullable&>(*to_column);
+    if (null_map != nullptr && !simd::contain_zero(null_map, input_rows_count)) {
+        nullable_col_to.insert_many_defaults(input_rows_count);
+        target_column.column = std::move(to_column);
+        return Status::OK();
+    }
+    auto to_serde = remove_nullable(to_type)->get_serde();
     auto& nested_column = nullable_col_to.get_nested_column();
 
     DataTypeSerDe::FormatOptions options;
@@ -352,11 +357,15 @@ Status cast_from_string_to_complex_type_strict_mode(RuntimeState* state,
             assert_cast<const DataTypeString::ColumnType*>(source_column.column.get());
 
     auto to_type = target_column.type;
-    auto to_serde = remove_nullable(to_type)->get_serde();
-
     // string to complex type is always nullable
     MutableColumnPtr to_column = make_nullable(to_type)->create_column();
     auto& nullable_col_to = assert_cast<ColumnNullable&>(*to_column);
+    if (null_map != nullptr && !simd::contain_zero(null_map, input_rows_count)) {
+        nullable_col_to.insert_many_defaults(input_rows_count);
+        target_column.column = std::move(to_column);
+        return Status::OK();
+    }
+    auto to_serde = remove_nullable(to_type)->get_serde();
     auto& nested_column = nullable_col_to.get_nested_column();
 
     DataTypeSerDe::FormatOptions options;

@@ -1488,4 +1488,156 @@ TEST(JsonReaderTest, SimdjsonJsonbSubtreesAndOverlappingPaths) {
               std::string(expected.value(), expected.size()));
 }
 
+TEST(JsonReaderTest, LazyDefaultFillSparseWideSchemaPreservesValuesAndMissingMasks) {
+    ObjectPool pool;
+    constexpr int kNumCols = 64;
+    auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots;
+    std::vector<int32_t> requested_ids;
+    slots.reserve(kNumCols);
+    requested_ids.reserve(kNumCols);
+    for (int i = 0; i < kNumCols; ++i) {
+        auto type = (i % 2 == 0) ? int_type : str_type;
+        slots.push_back(make_test_slot(&pool, i, i, type, "c" + std::to_string(i)));
+        requested_ids.push_back(i);
+    }
+
+    const std::string content = R"({"c0":10,"c1":"v0","c10":100})"
+                                "\n"
+                                R"({"c0":20,"c0":999,"c20":200})"
+                                "\n"
+                                "not-valid-json\n"
+                                R"({"c2":202,"c0":30})"
+                                "\n"
+                                R"({"c0":40,"c1":null,"c10":400})"
+                                "\n"
+                                R"({"c1":"v4","c0":50})"
+                                "\n";
+
+    auto result = read_once("lazy_sparse_wide.jsonl", content, json_scan_params(), slots,
+                            requested_ids, /*read_twice=*/true, /*is_hive_table=*/false,
+                            /*reject_invalid_rows=*/true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    ASSERT_EQ(result.rows, 5);
+    EXPECT_EQ(result.rejected_rows, 1);
+    EXPECT_TRUE(result.second_status.ok());
+    EXPECT_TRUE(result.second_eof);
+
+    // c0: always present (duplicate key on row 1 keeps first value 20).
+    const auto& c0 = *result.block.get_by_position(0).column;
+    ASSERT_EQ(c0.size(), 5);
+    EXPECT_FALSE(result.missing_fields.contains(LocalColumnId(0)));
+    for (size_t row = 0; row < 5; ++row) {
+        EXPECT_FALSE(nullable_is_null_at(c0, row));
+        EXPECT_EQ(nullable_int_at(c0, row), static_cast<int32_t>((row + 1) * 10));
+    }
+
+    // c1: present, missing, missing, explicit null, present.
+    const auto& c1 = *result.block.get_by_position(1).column;
+    ASSERT_EQ(c1.size(), 5);
+    EXPECT_FALSE(nullable_is_null_at(c1, 0));
+    EXPECT_EQ(nullable_string_at(c1, 0), "v0");
+    EXPECT_TRUE(nullable_is_null_at(c1, 1));
+    EXPECT_TRUE(nullable_is_null_at(c1, 2));
+    EXPECT_TRUE(nullable_is_null_at(c1, 3));
+    EXPECT_FALSE(nullable_is_null_at(c1, 4));
+    EXPECT_EQ(nullable_string_at(c1, 4), "v4");
+    EXPECT_EQ(result.missing_fields.at(LocalColumnId(1)), (std::vector<uint8_t> {0, 1, 1, 0, 0}));
+
+    // c2: missing, missing, present, missing, missing.
+    const auto& c2 = *result.block.get_by_position(2).column;
+    ASSERT_EQ(c2.size(), 5);
+    EXPECT_TRUE(nullable_is_null_at(c2, 0));
+    EXPECT_TRUE(nullable_is_null_at(c2, 1));
+    EXPECT_FALSE(nullable_is_null_at(c2, 2));
+    EXPECT_EQ(nullable_int_at(c2, 2), 202);
+    EXPECT_TRUE(nullable_is_null_at(c2, 3));
+    EXPECT_TRUE(nullable_is_null_at(c2, 4));
+    EXPECT_EQ(result.missing_fields.at(LocalColumnId(2)), (std::vector<uint8_t> {1, 1, 0, 1, 1}));
+
+    // c63: never present in any row.
+    const auto& c63 = *result.block.get_by_position(63).column;
+    ASSERT_EQ(c63.size(), 5);
+    for (size_t row = 0; row < 5; ++row) {
+        EXPECT_TRUE(nullable_is_null_at(c63, row));
+    }
+    EXPECT_EQ(result.missing_fields.at(LocalColumnId(63)), (std::vector<uint8_t> {1, 1, 1, 1, 1}));
+}
+
+TEST(JsonReaderTest, LazyDefaultFillHiveDuplicateKeyAndIgnoreMalformed) {
+    ObjectPool pool;
+    auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, int_type, "id"),
+                                        make_test_slot(&pool, 1, 1, str_type, "name"),
+                                        make_test_slot(&pool, 2, 2, str_type, "extra")};
+
+    const std::string content = R"({"id":1})"
+                                "\n"
+                                "malformed-line\n"
+                                R"({"ID":2,"name":"first","NAME":"last"})"
+                                "\n";
+
+    auto result = read_once("lazy_hive_malformed.jsonl", content,
+                            json_scan_params(true, false, "", "", /*ignore_malformed=*/true), slots,
+                            {0, 1, 2}, /*read_twice=*/true, /*is_hive_table=*/true,
+                            /*reject_invalid_rows=*/false);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    ASSERT_EQ(result.rows, 3);
+    EXPECT_TRUE(result.second_status.ok());
+    EXPECT_TRUE(result.second_eof);
+
+    const auto& id_col = *result.block.get_by_position(0).column;
+    const auto& name_col = *result.block.get_by_position(1).column;
+    const auto& extra_col = *result.block.get_by_position(2).column;
+
+    EXPECT_EQ(nullable_int_at(id_col, 0), 1);
+    EXPECT_TRUE(nullable_is_null_at(name_col, 0));
+    EXPECT_TRUE(nullable_is_null_at(extra_col, 0));
+
+    EXPECT_TRUE(nullable_is_null_at(id_col, 1));
+    EXPECT_TRUE(nullable_is_null_at(name_col, 1));
+    EXPECT_TRUE(nullable_is_null_at(extra_col, 1));
+
+    EXPECT_EQ(nullable_int_at(id_col, 2), 2);
+    EXPECT_FALSE(nullable_is_null_at(name_col, 2));
+    EXPECT_EQ(nullable_string_at(name_col, 2), "last");
+    EXPECT_TRUE(nullable_is_null_at(extra_col, 2));
+}
+
+TEST(JsonReaderTest, LazyDefaultFillMixedNullableAndRequiredColumnsRollback) {
+    ObjectPool pool;
+    std::vector<SlotDescriptor*> slots {
+            make_test_slot(&pool, 0, 0, std::make_shared<DataTypeString>(), "req"),
+            make_test_slot(&pool, 1, 1, make_nullable(std::make_shared<DataTypeInt32>()), "opt0"),
+            make_test_slot(&pool, 2, 2, make_nullable(std::make_shared<DataTypeString>()), "opt1")};
+
+    const std::string content = R"({"req":"r0","opt0":10})"
+                                "\n"
+                                R"({"opt0":20,"opt1":"dropped"})"
+                                "\n"
+                                R"({"req":"r2","opt1":"y"})"
+                                "\n";
+
+    auto result = read_once("lazy_mixed_required.jsonl", content, json_scan_params(), slots,
+                            {0, 1, 2}, /*read_twice=*/true, /*is_hive_table=*/false,
+                            /*reject_invalid_rows=*/true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    ASSERT_EQ(result.rows, 2);
+    EXPECT_EQ(result.rejected_rows, 1);
+
+    const auto& req_col = *result.block.get_by_position(0).column;
+    const auto& opt0_col = *result.block.get_by_position(1).column;
+    const auto& opt1_col = *result.block.get_by_position(2).column;
+    EXPECT_EQ(string_at(req_col, 0), "r0");
+    EXPECT_EQ(string_at(req_col, 1), "r2");
+    EXPECT_EQ(nullable_int_at(opt0_col, 0), 10);
+    EXPECT_TRUE(nullable_is_null_at(opt0_col, 1));
+    EXPECT_TRUE(nullable_is_null_at(opt1_col, 0));
+    EXPECT_EQ(nullable_string_at(opt1_col, 1), "y");
+    EXPECT_EQ(result.missing_fields.at(LocalColumnId(1)), (std::vector<uint8_t> {0, 1}));
+    EXPECT_EQ(result.missing_fields.at(LocalColumnId(2)), (std::vector<uint8_t> {1, 0}));
+}
+
 } // namespace doris::format::json
