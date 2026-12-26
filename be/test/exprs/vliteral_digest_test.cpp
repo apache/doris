@@ -178,6 +178,68 @@ TEST(VLiteralDigestTest, SupportedContainersKeepDistinctDigests) {
     EXPECT_NE(struct_literal->get_digest(42), 0);
 }
 
+TEST(VLiteralDigestTest, ArrayNullPositionsAndZeroHaveDistinctDigests) {
+    auto array_type =
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt32>()));
+    auto seven = Field::create_field<TYPE_INT>(7);
+    auto zero = Field::create_field<TYPE_INT>(0);
+    auto digest = [&](Array values) {
+        return VLiteral::create_shared(array_type,
+                                       Field::create_field<TYPE_ARRAY>(std::move(values)))
+                ->get_digest(42);
+    };
+
+    const auto null_last = digest(Array {seven, Field()});
+    const auto null_first = digest(Array {Field(), seven});
+    const auto zero_first = digest(Array {zero, seven});
+    EXPECT_NE(null_last, null_first);
+    EXPECT_NE(null_last, zero_first);
+    EXPECT_NE(null_first, zero_first);
+}
+
+TEST(VLiteralDigestTest, NestedArrayBoundariesHaveDistinctDigests) {
+    auto array_type = std::make_shared<DataTypeArray>(std::make_shared<DataTypeInt32>());
+    auto nested_type = std::make_shared<DataTypeArray>(array_type);
+    auto one = Field::create_field<TYPE_INT>(1);
+    auto two = Field::create_field<TYPE_INT>(2);
+    auto digest = [&](Array values) {
+        return VLiteral::create_shared(nested_type,
+                                       Field::create_field<TYPE_ARRAY>(std::move(values)))
+                ->get_digest(42);
+    };
+
+    EXPECT_NE(digest(Array {Field::create_field<TYPE_ARRAY>(Array {one}),
+                            Field::create_field<TYPE_ARRAY>(Array {two})}),
+              digest(Array {Field::create_field<TYPE_ARRAY>(Array {one, two})}));
+}
+
+TEST(VLiteralDigestTest, MapBoundariesInArraysHaveDistinctDigests) {
+    auto int_type = std::make_shared<DataTypeInt32>();
+    auto array_type =
+            std::make_shared<DataTypeArray>(std::make_shared<DataTypeMap>(int_type, int_type));
+    auto make_map = [](Array keys, Array values) {
+        return Field::create_field<TYPE_MAP>(
+                Map {Field::create_field<TYPE_ARRAY>(std::move(keys)),
+                     Field::create_field<TYPE_ARRAY>(std::move(values))});
+    };
+    auto digest = [&](Array values) {
+        return VLiteral::create_shared(array_type,
+                                       Field::create_field<TYPE_ARRAY>(std::move(values)))
+                ->get_digest(42);
+    };
+
+    auto one = Field::create_field<TYPE_INT>(1);
+    auto two = Field::create_field<TYPE_INT>(2);
+    auto three = Field::create_field<TYPE_INT>(3);
+    auto four = Field::create_field<TYPE_INT>(4);
+    auto five = Field::create_field<TYPE_INT>(5);
+    auto six = Field::create_field<TYPE_INT>(6);
+    EXPECT_NE(digest(Array {make_map(Array {one}, Array {two}),
+                            make_map(Array {three, five}, Array {four, six})}),
+              digest(Array {make_map(Array {one, two}, Array {three, five}),
+                            make_map(Array {four}, Array {six})}));
+}
+
 TEST(VLiteralDigestTest, ScalarValuesKeepDistinctStableDigests) {
     auto int_type = std::make_shared<DataTypeInt32>();
     auto one = VLiteral::create_shared(int_type, Field::create_field<TYPE_INT>(1));
