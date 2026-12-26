@@ -65,6 +65,67 @@ public:
     using SetType = std::set<CppType, doris::Less<CppType>>;
     using IteratorType = typename SetType::iterator;
 
+private:
+    // A CppType wrapper. A string type has no largest value, so its maximum is tracked by a flag
+    // instead, and the operators below sort that flag above every concrete byte sequence.
+    class RangeValue {
+    public:
+        RangeValue() = default;
+        RangeValue(const CppType& value) : _value(value) {}
+
+        static RangeValue type_max(const CppType& sentinel) {
+            RangeValue max(sentinel);
+            max._is_type_max = is_string_type(primitive_type);
+            return max;
+        }
+
+        bool is_type_max() const { return _is_type_max; }
+
+        const CppType& value() const { return _value; }
+
+        RangeValue& operator++() {
+            ++_value;
+            return *this;
+        }
+
+        RangeValue& operator--() {
+            --_value;
+            return *this;
+        }
+
+        friend bool operator<(const RangeValue& lhs, const RangeValue& rhs) {
+            if (rhs._is_type_max) {
+                return !lhs._is_type_max;
+            }
+            if (lhs._is_type_max) {
+                return false;
+            }
+            return Compare::less(lhs._value, rhs._value);
+        }
+
+        friend bool operator>(const RangeValue& lhs, const RangeValue& rhs) { return rhs < lhs; }
+
+        friend bool operator<=(const RangeValue& lhs, const RangeValue& rhs) {
+            return !(rhs < lhs);
+        }
+
+        friend bool operator>=(const RangeValue& lhs, const RangeValue& rhs) {
+            return !(lhs < rhs);
+        }
+
+        friend bool operator==(const RangeValue& lhs, const RangeValue& rhs) {
+            if (lhs._is_type_max || rhs._is_type_max) {
+                return lhs._is_type_max == rhs._is_type_max;
+            }
+            return Compare::equal(lhs._value, rhs._value);
+        }
+
+    private:
+        CppType _value;
+        bool _is_type_max = false;
+    };
+
+public:
     ColumnValueRange();
 
     ColumnValueRange(std::string col_name);
@@ -81,7 +142,7 @@ public:
     // should remove fixed value after add fixed value
     void remove_fixed_value(const CppType& value);
 
-    Status add_range(SQLFilterOp op, CppType value);
+    Status add_range(SQLFilterOp op, RangeValue value);
 
     bool is_fixed_value_range() const;
 
@@ -116,13 +177,13 @@ public:
 
     const SetType& get_fixed_value_set() const { return _fixed_values; }
 
-    CppType get_range_max_value() const { return _high_value; }
+    const CppType& get_range_max_value() const { return _high_value.value(); }
 
-    CppType get_range_min_value() const { return _low_value; }
+    const CppType& get_range_min_value() const { return _low_value.value(); }
 
-    const CppType* get_range_max_value_ptr() const { return &_high_value; }
+    const CppType* get_range_max_value_ptr() const { return &_high_value.value(); }
 
-    const CppType* get_range_min_value_ptr() const { return &_low_value; }
+    const CppType* get_range_min_value_ptr() const { return &_low_value.value(); }
 
     SQLFilterOp get_range_high_op() const { return _high_op; }
 
@@ -131,6 +192,8 @@ public:
     bool is_low_value_minimum() const { return Compare::equal(_low_value, TYPE_MIN); }
 
     bool is_high_value_maximum() const { return Compare::equal(_high_value, TYPE_MAX); }
+
+    bool is_scan_key_convertible() const { return !_high_value.is_type_max(); }
 
     bool is_begin_include() const { return _low_op == FILTER_LARGER_OR_EQUAL; }
 
@@ -210,16 +273,16 @@ protected:
     bool is_in_range(const CppType& value);
 
 private:
-    ColumnValueRange(std::string col_name, const CppType& min, const CppType& max,
-                     bool is_nullable_col, bool contain_null, int precision, int scale);
+    const static RangeValue TYPE_MIN; // Column type's min value
+    const static RangeValue TYPE_MAX; // Column type's max value
 
-    const static CppType TYPE_MIN; // Column type's min value
-    const static CppType TYPE_MAX; // Column type's max value
+    ColumnValueRange(std::string col_name, const RangeValue& min, const RangeValue& max,
+                     bool is_nullable_col, bool contain_null, int precision, int scale);
 
     std::string _column_name;
     PrimitiveType _column_type; // Column type (eg: TINYINT,SMALLINT,INT,BIGINT)
-    CppType _low_value;         // Column's low value, closed interval at left
-    CppType _high_value;        // Column's high value, open interval at right
+    RangeValue _low_value;      // Column's low value, closed interval at left
+    RangeValue _high_value;     // Column's high value, open interval at right
     SQLFilterOp _low_op;
     SQLFilterOp _high_op;
     SetType _fixed_values; // Column's fixed int value
@@ -245,13 +308,13 @@ private:
             primitive_type == PrimitiveType::TYPE_DECIMAL256;
 };
 template <>
-const typename ColumnValueRange<TYPE_FLOAT>::CppType ColumnValueRange<TYPE_FLOAT>::TYPE_MIN;
+const typename ColumnValueRange<TYPE_FLOAT>::RangeValue ColumnValueRange<TYPE_FLOAT>::TYPE_MIN;
 template <>
-const typename ColumnValueRange<TYPE_FLOAT>::CppType ColumnValueRange<TYPE_FLOAT>::TYPE_MAX;
+const typename ColumnValueRange<TYPE_FLOAT>::RangeValue ColumnValueRange<TYPE_FLOAT>::TYPE_MAX;
 template <>
-const typename ColumnValueRange<TYPE_DOUBLE>::CppType ColumnValueRange<TYPE_DOUBLE>::TYPE_MIN;
+const typename ColumnValueRange<TYPE_DOUBLE>::RangeValue ColumnValueRange<TYPE_DOUBLE>::TYPE_MIN;
 template <>
-const typename ColumnValueRange<TYPE_DOUBLE>::CppType ColumnValueRange<TYPE_DOUBLE>::TYPE_MAX;
+const typename ColumnValueRange<TYPE_DOUBLE>::RangeValue ColumnValueRange<TYPE_DOUBLE>::TYPE_MAX;
 
 /// OlapScanKeys accumulates multi-column prefix scan keys from per-column ColumnValueRange
 /// constraints, and converts them into OlapScanRange objects for the storage layer.
@@ -317,7 +380,9 @@ public:
 
         for (int i = 0; i < _begin_scan_keys.size(); ++i) {
             ss << "ScanKey=" << (_begin_include ? "[" : "(") << _begin_scan_keys[i].debug_string()
-               << " : " << _end_scan_keys[i].debug_string() << (_end_include ? "]" : ")");
+               << " : "
+               << (_end_scan_keys[i].size() == 0 ? "+inf" : _end_scan_keys[i].debug_string())
+               << (_end_include ? "]" : ")");
         }
         return ss.str();
     }
@@ -352,21 +417,22 @@ using ColumnValueRangeType = std::variant<
         ColumnValueRange<TYPE_DECIMAL256>>;
 
 template <PrimitiveType primitive_type>
-const typename ColumnValueRange<primitive_type>::CppType
+const typename ColumnValueRange<primitive_type>::RangeValue
         ColumnValueRange<primitive_type>::TYPE_MIN =
                 type_limit<typename ColumnValueRange<primitive_type>::CppType>::min();
 template <PrimitiveType primitive_type>
-const typename ColumnValueRange<primitive_type>::CppType
+const typename ColumnValueRange<primitive_type>::RangeValue
         ColumnValueRange<primitive_type>::TYPE_MAX =
-                type_limit<typename ColumnValueRange<primitive_type>::CppType>::max();
+                ColumnValueRange<primitive_type>::RangeValue::type_max(
+                        type_limit<typename ColumnValueRange<primitive_type>::CppType>::max());
 
 template <PrimitiveType primitive_type>
 ColumnValueRange<primitive_type>::ColumnValueRange()
         : _column_type(INVALID_TYPE), _precision(-1), _scale(-1) {}
 
 template <PrimitiveType primitive_type>
-ColumnValueRange<primitive_type>::ColumnValueRange(std::string col_name, const CppType& min,
-                                                   const CppType& max, bool is_nullable_col,
+ColumnValueRange<primitive_type>::ColumnValueRange(std::string col_name, const RangeValue& min,
+                                                   const RangeValue& max, bool is_nullable_col,
                                                    bool contain_null, int precision, int scale)
         : _column_name(std::move(col_name)),
           _column_type(primitive_type),
@@ -603,7 +669,7 @@ void ColumnValueRange<primitive_type>::convert_to_range_value() {
 }
 
 template <PrimitiveType primitive_type>
-Status ColumnValueRange<primitive_type>::add_range(SQLFilterOp op, const CppType value) {
+Status ColumnValueRange<primitive_type>::add_range(SQLFilterOp op, RangeValue value) {
     if (INVALID_TYPE == _column_type) {
         return Status::InternalError("AddRange failed, Invalid type");
     }
@@ -612,7 +678,7 @@ Status ColumnValueRange<primitive_type>::add_range(SQLFilterOp op, const CppType
     _contain_null = false;
 
     if (is_fixed_value_range()) {
-        std::pair<IteratorType, IteratorType> bound_pair = _fixed_values.equal_range(value);
+        std::pair<IteratorType, IteratorType> bound_pair = _fixed_values.equal_range(value.value());
 
         switch (op) {
         case FILTER_LARGER: {
@@ -626,7 +692,7 @@ Status ColumnValueRange<primitive_type>::add_range(SQLFilterOp op, const CppType
         }
 
         case FILTER_LESS: {
-            if (bound_pair.first == _fixed_values.find(value)) {
+            if (bound_pair.first == _fixed_values.find(value.value())) {
                 _fixed_values.erase(bound_pair.first, _fixed_values.end());
             } else {
                 _fixed_values.erase(bound_pair.second, _fixed_values.end());
@@ -694,7 +760,7 @@ Status ColumnValueRange<primitive_type>::add_range(SQLFilterOp op, const CppType
 
         if (FILTER_LARGER_OR_EQUAL == _low_op && FILTER_LESS_OR_EQUAL == _high_op &&
             Compare::equal(_high_value, _low_value)) {
-            RETURN_IF_ERROR(add_fixed_value(_high_value));
+            RETURN_IF_ERROR(add_fixed_value(_high_value.value()));
             _high_value = TYPE_MIN;
             _low_value = TYPE_MAX;
         }
@@ -705,15 +771,16 @@ Status ColumnValueRange<primitive_type>::add_range(SQLFilterOp op, const CppType
 
 template <PrimitiveType primitive_type>
 bool ColumnValueRange<primitive_type>::is_in_range(const CppType& value) {
+    const RangeValue rv(value);
     switch (_high_op) {
     case FILTER_LESS: {
         switch (_low_op) {
         case FILTER_LARGER: {
-            return Compare::less(value, _high_value) && Compare::greater(value, _low_value);
+            return Compare::less(rv, _high_value) && Compare::greater(rv, _low_value);
         }
 
         case FILTER_LARGER_OR_EQUAL: {
-            return Compare::less(value, _high_value) && Compare::greater_equal(value, _low_value);
+            return Compare::less(rv, _high_value) && Compare::greater_equal(rv, _low_value);
         }
 
         default: {
@@ -727,12 +794,11 @@ bool ColumnValueRange<primitive_type>::is_in_range(const CppType& value) {
     case FILTER_LESS_OR_EQUAL: {
         switch (_low_op) {
         case FILTER_LARGER: {
-            return Compare::less_equal(value, _high_value) && Compare::greater(value, _low_value);
+            return Compare::less_equal(rv, _high_value) && Compare::greater(rv, _low_value);
         }
 
         case FILTER_LARGER_OR_EQUAL: {
-            return Compare::less_equal(value, _high_value) &&
-                   Compare::greater_equal(value, _low_value);
+            return Compare::less_equal(rv, _high_value) && Compare::greater_equal(rv, _low_value);
         }
 
         default: {
@@ -802,7 +868,9 @@ void ColumnValueRange<primitive_type>::intersection(ColumnValueRange<primitive_t
                 set_contain_null(true);
             }
         } else {
-            static_cast<void>(add_range(range._high_op, range._high_value));
+            if (!range._high_value.is_type_max()) {
+                static_cast<void>(add_range(range._high_op, range._high_value));
+            }
             static_cast<void>(add_range(range._low_op, range._low_value));
         }
     }
@@ -992,6 +1060,41 @@ Status OlapScanKeys::extend_scan_key(ColumnValueRange<primitive_type>& range,
         // Fixed values are always closed intervals (begin == end, point lookup).
         _begin_include = true;
         _end_include = true;
+    } else if (!range.is_scan_key_convertible()) {
+        // String column with no finite upper bound (+inf).
+        // Do not write the 1-byte 0xff sentinel into _end_scan_keys:
+        //   - For a whole range (no predicate), stop extending without emitting a dummy bound.
+        //   - For the first key column, emit lower with an empty end OlapTuple (+inf).
+        //   - After a fixed prefix, append lower and keep _end_scan_keys truncated to the prefix
+        //     with _end_include = true so it denotes (prefix, +inf).
+        *exact_value = false;
+        if (range.is_whole_value_range()) {
+            *should_break = true;
+            return Status::OK();
+        }
+        _has_range_value = true;
+        _begin_include = range.contain_null() ? true : range.is_begin_include();
+        if (_begin_scan_keys.empty()) {
+            _begin_scan_keys.emplace_back();
+            if (range.contain_null()) {
+                _begin_scan_keys.back().add_null();
+            } else {
+                _begin_scan_keys.back().add_field(
+                        Field::create_field<primitive_type>(range.get_range_min_value()));
+            }
+            _end_scan_keys.emplace_back();
+            _end_include = false;
+        } else {
+            for (int i = 0; i < _begin_scan_keys.size(); ++i) {
+                if (range.contain_null()) {
+                    _begin_scan_keys[i].add_null();
+                } else {
+                    _begin_scan_keys[i].add_field(
+                            Field::create_field<primitive_type>(range.get_range_min_value()));
+                }
+            }
+            _end_include = true;
+        }
     } else {
         // ---- 5b. Scope range (> / >= / < / <=): append min to begin, max to end. ----
         // After this, no more columns can be appended (_has_range_value = true),
