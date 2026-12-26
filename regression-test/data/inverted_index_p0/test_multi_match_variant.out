@@ -45,6 +45,10 @@
 3
 4
 
+-- !unfolded --
+1
+3
+
 -- !prepared_any --
 1
 2
@@ -52,4 +56,17 @@
 
 -- !prepared_all --
 3
+
+-- !before_false --
+2
+
+-- !string_false --
+2
+
+-- !before_true --
+1
+2
+
+-- !string_true --
+2
 

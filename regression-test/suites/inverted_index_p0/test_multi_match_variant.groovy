@@ -51,6 +51,14 @@ suite("test_multi_match_variant") {
     qt_constant """SELECT /*+ SET_VAR(enable_fold_constant_by_be=false) */ id FROM test_multi_match_variant
                    WHERE multi_match(v, 'any', regexp_replace('xalpha', '^x', '')) ORDER BY id"""
     qt_null_query """SELECT count(*) FROM test_multi_match_variant WHERE multi_match(v, 'any', NULL)"""
+    test {
+        sql "EXPLAIN SELECT id FROM test_multi_match_variant WHERE multi_match(v, 'any', s)"
+        exception "multi_match on VARIANT requires a constant query"
+    }
+    test {
+        sql "SELECT id FROM test_multi_match_variant WHERE multi_match(v, 'alpha', 'any', 'alpha')"
+        exception "multi_match requires indexed search columns"
+    }
 
     // For 'all', both terms must occur in one column. Rows 1 and 2 split them across columns.
     sql """INSERT INTO test_multi_match_variant (id, v, s, w) VALUES
@@ -63,6 +71,9 @@ suite("test_multi_match_variant") {
                 WHERE multi_match(v, w, 'all', 'alpha beta') ORDER BY id"""
     qt_any """SELECT id FROM test_multi_match_variant
               WHERE multi_match(v, s, 'any', 'alpha beta') ORDER BY id"""
+    qt_unfolded """SELECT /*+ SET_VAR(enable_fold_constant_by_be=false) */ id
+                   FROM test_multi_match_variant WHERE multi_match(v, 'any',
+                       substring('alpha', cast(map_size(map('x', 1)) AS INT), 5)) ORDER BY id"""
     String url = getServerPrepareJdbcUrl(context.config.jdbcUrl, context.dbName) +
             "&emulateUnsupportedPstmts=false"
     connect(context.config.jdbcUser, context.config.jdbcPassword, url) {
@@ -105,5 +116,66 @@ suite("test_multi_match_variant") {
     test {
         sql "SELECT id FROM test_multi_match_variant WHERE multi_match(CAST(v AS STRING), s, 'any', 'alpha')"
         exception "multi_match requires a direct VARIANT column"
+    }
+
+    // An earlier transaction keeps the old reader alive after a light DROP and ADD.
+    // Switching lower_case in either direction would lose a hit or add a spurious one.
+    sql "SET enable_add_index_for_new_data=true"
+    sql "SET enable_sql_cache=false"
+    sql "SET enable_query_cache=false"
+    sql "SET enable_condition_cache=false"
+    for (boolean lower : [false, true]) {
+        String table = "test_multi_match_replace_${lower}"
+        String replacement = lower ? "vo" : "vn"
+        sql "DROP TABLE IF EXISTS ${table}"
+        sql """CREATE TABLE ${table} (id INT, v VARIANT, s STRING,
+                INDEX vo(v) USING INVERTED PROPERTIES(
+                    "variant_index_scope"="values", "parser"="english", "lower_case"="${lower}"),
+                INDEX si(s) USING INVERTED PROPERTIES("parser"="english"))
+                DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES("replication_num"="1", "inverted_index_storage_format"="SNII",
+                           "disable_auto_compaction"="true")"""
+        sql """INSERT INTO ${table} VALUES
+                (1, parse_to_variant('{"x":"HELLO"}'), 'other'),
+                (2, parse_to_variant('{"x":"other"}'), 'hello')"""
+        quickTest("before_${lower}",
+                "SELECT id FROM ${table} WHERE multi_match(v, s, 'any', 'hello') ORDER BY id")
+        def job = {
+            sql_return_maparray("SHOW BUILD INDEX WHERE TableName='${table}' ORDER BY JobId DESC LIMIT 1")
+                    .find()
+        }
+        def rejectStaleIndex = {
+            for (cols in ["v", "v, s", "s, v"]) {
+                test {
+                    sql "SELECT id FROM ${table} WHERE multi_match(${cols}, 'any', 'hello')"
+                    exception "multi_match with VARIANT requires an inverted index on every search column"
+                }
+            }
+        }
+        def jobId
+        context.config.getConnectionByDbName(context.dbName).withCloseable { conn ->
+            conn.createStatement().withCloseable { stmt ->
+                stmt.execute("BEGIN")
+                try {
+                    stmt.execute("INSERT INTO ${table}(id, s) VALUES (3, 'other')")
+                    sql "DROP INDEX vo ON ${table}"
+                    awaitUntil(60, 0.2) { job()?.State == "WAITING_TXN" }
+                    jobId = job().JobId
+                    sql """ALTER TABLE ${table} ADD INDEX ${replacement}(v) USING INVERTED PROPERTIES(
+                           "variant_index_scope"="values", "parser"="english", "lower_case"="${!lower}")"""
+                    rejectStaleIndex()
+                    quickTest("string_${lower}",
+                            "SELECT id FROM ${table} WHERE multi_match(s, 'any', 'hello') ORDER BY id")
+                    def waiting = job()
+                    assertEquals(jobId, waiting.JobId)
+                    assertEquals("WAITING_TXN", waiting.State)
+                } finally {
+                    stmt.execute("ROLLBACK")
+                }
+            }
+        }
+        awaitUntil(120) { job()?.State == "FINISHED" }
+        assertEquals(jobId, job().JobId)
+        rejectStaleIndex()
     }
 }

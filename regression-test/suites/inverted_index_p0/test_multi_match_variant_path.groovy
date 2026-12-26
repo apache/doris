@@ -43,6 +43,13 @@ suite("test_multi_match_variant_path") {
     ) src"""
     qt_single """SELECT id FROM test_multi_match_variant_path
                  WHERE multi_match(v['x'], 'any', 'alpha beta') ORDER BY id"""
+    qt_unfolded """SELECT /*+ SET_VAR(enable_fold_constant_by_be=false) */ id
+                   FROM test_multi_match_variant_path WHERE multi_match(v['x'], 'any',
+                       substring('alpha', cast(map_size(map('x', 1)) AS INT), 5)) ORDER BY id"""
+    test {
+        sql "EXPLAIN SELECT id FROM test_multi_match_variant_path WHERE multi_match(v['x'], 'any', s)"
+        exception "multi_match requires a constant mode and query"
+    }
     qt_any """SELECT id FROM test_multi_match_variant_path
               WHERE multi_match(v['x'], s, 'any', 'alpha beta') ORDER BY id"""
     qt_all """SELECT id FROM test_multi_match_variant_path
