@@ -18,6 +18,19 @@
 -- !single --
 1
 
+-- !root_alias --
+1
+2
+
+-- !equality --
+2
+
+-- !constant --
+1
+
+-- !null_query --
+0
+
 -- !all --
 3
 4
@@ -31,4 +44,12 @@
 2
 3
 4
+
+-- !prepared_any --
+1
+2
+3
+
+-- !prepared_all --
+3
 

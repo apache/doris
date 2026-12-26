@@ -28,9 +28,9 @@ suite("test_multi_match_variant") {
         ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES("replication_num"="1", "inverted_index_storage_format"="SNII")
     """
-    sql """INSERT INTO test_multi_match_variant (id, v, s, t) VALUES
-        (1, parse_to_variant('{"x":"alpha"}'), 'beta', 'alpha'),
-        (2, parse_to_variant('{"x":"beta"}'), 'alpha', 'beta')"""
+    sql """INSERT INTO test_multi_match_variant (id, v, s, t, raw_text) VALUES
+        (1, parse_to_variant('{"x":"alpha"}'), 'beta', 'alpha', 'beta'),
+        (2, parse_to_variant('{"x":"beta"}'), 'alpha', 'beta', 'alpha')"""
 
     // Each column contributes a different row. Skipping either one loses a hit.
     qt_strings """SELECT id FROM test_multi_match_variant
@@ -44,6 +44,14 @@ suite("test_multi_match_variant") {
     qt_single """SELECT id FROM test_multi_match_variant
                  WHERE multi_match(v, 'any', 'alpha') ORDER BY id"""
 
+    qt_root_alias """SELECT id FROM (SELECT id, v AS r, s FROM test_multi_match_variant) p
+                     WHERE multi_match(r, s, 'any', 'alpha') ORDER BY id"""
+    qt_equality """SELECT id FROM test_multi_match_variant
+                   WHERE s = 'alpha' AND multi_match(v, s, 'any', 'alpha') ORDER BY id"""
+    qt_constant """SELECT /*+ SET_VAR(enable_fold_constant_by_be=false) */ id FROM test_multi_match_variant
+                   WHERE multi_match(v, 'any', regexp_replace('xalpha', '^x', '')) ORDER BY id"""
+    qt_null_query """SELECT count(*) FROM test_multi_match_variant WHERE multi_match(v, 'any', NULL)"""
+
     // For 'all', both terms must occur in one column. Rows 1 and 2 split them across columns.
     sql """INSERT INTO test_multi_match_variant (id, v, s, w) VALUES
         (3, parse_to_variant('{"x":"alpha beta"}'), NULL, NULL),
@@ -55,6 +63,26 @@ suite("test_multi_match_variant") {
                 WHERE multi_match(v, w, 'all', 'alpha beta') ORDER BY id"""
     qt_any """SELECT id FROM test_multi_match_variant
               WHERE multi_match(v, s, 'any', 'alpha beta') ORDER BY id"""
+    String url = getServerPrepareJdbcUrl(context.config.jdbcUrl, context.dbName) +
+            "&emulateUnsupportedPstmts=false"
+    connect(context.config.jdbcUser, context.config.jdbcPassword, url) {
+        prepareStatement("""SELECT id FROM test_multi_match_variant
+                            WHERE multi_match(v, ?, ?) ORDER BY id""").withCloseable { stmt ->
+            assertEquals(com.mysql.cj.jdbc.ServerPreparedStatement, stmt.class)
+            stmt.setString(1, "any")
+            stmt.setString(2, "alpha beta")
+            qe_prepared_any stmt
+            stmt.setString(1, "all")
+            qe_prepared_all stmt
+            stmt.setString(1, "phrase")
+            try {
+                stmt.executeQuery()
+                throw new AssertionError("Expected unsupported mode for a VARIANT root")
+            } catch (java.sql.SQLException e) {
+                assertTrue(e.message.contains("multi_match on VARIANT supports only 'any' and 'all'"))
+            }
+        }
+    }
     for (mode in ["phrase", "phrase_prefix"]) {
         test {
             sql "SELECT id FROM test_multi_match_variant WHERE multi_match(v, s, '${mode}', 'alpha')"
@@ -63,6 +91,11 @@ suite("test_multi_match_variant") {
     }
     test {
         sql "SELECT id FROM test_multi_match_variant WHERE multi_match(plain, s, 'any', 'alpha')"
+        exception "multi_match requires a values index"
+    }
+    test {
+        sql """SELECT id FROM (SELECT id, plain AS r, s FROM test_multi_match_variant) p
+               WHERE multi_match(r, s, 'any', 'alpha')"""
         exception "multi_match requires a values index"
     }
     test {

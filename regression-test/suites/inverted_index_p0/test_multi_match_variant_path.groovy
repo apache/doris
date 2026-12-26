@@ -30,10 +30,12 @@ suite("test_multi_match_variant_path") {
             INDEX sp(sparse_v) USING INVERTED PROPERTIES("parser"="english"),
             INDEX si(s) USING INVERTED PROPERTIES("parser"="english")
         ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
-        PROPERTIES("replication_num"="1", "inverted_index_storage_format"="SNII")
+        PROPERTIES("replication_num"="1", "inverted_index_storage_format"="SNII",
+                   "disable_auto_compaction"="true")
     """
     // Row 3 matches only y. Row 4 splits the terms between x and s.
-    sql """INSERT INTO test_multi_match_variant_path SELECT id, doc, doc, doc, body, body FROM (
+    sql """INSERT INTO test_multi_match_variant_path SELECT id, doc,
+        parse_to_variant(IF(id = 3, '{"x":"alpha beta"}', '{"x":"other"}')), doc, body, body FROM (
         SELECT 1 id, parse_to_variant('{"x":"alpha beta","y":"other"}') doc, 'other' body
         UNION ALL SELECT 2, parse_to_variant('{"x":"other","y":"other"}'), 'alpha beta'
         UNION ALL SELECT 3, parse_to_variant('{"x":"other","y":"alpha beta"}'), 'other'
@@ -45,10 +47,15 @@ suite("test_multi_match_variant_path") {
               WHERE multi_match(v['x'], s, 'any', 'alpha beta') ORDER BY id"""
     qt_all """SELECT id FROM test_multi_match_variant_path
               WHERE multi_match(s, v['x'], 'all', 'alpha beta') ORDER BY id"""
+    qt_path_phrase """SELECT id FROM test_multi_match_variant_path
+                      WHERE multi_match(v['x'], s, 'phrase', 'alpha beta') ORDER BY id"""
     qt_paths """SELECT id FROM test_multi_match_variant_path
                 WHERE multi_match(v['x'], v['y'], 'all', 'alpha beta') ORDER BY id"""
+    qt_path_alias """SELECT id FROM (SELECT id, v['x'] AS x, s FROM test_multi_match_variant_path) p
+                     WHERE multi_match(x, s, 'any', 'alpha beta') ORDER BY id"""
+    // Rows 1 and 4 match only the path. Row 3 matches only the other root.
     qt_root_path """SELECT id FROM test_multi_match_variant_path
-                    WHERE multi_match(v, v['x'], 'any', 'alpha beta') ORDER BY id"""
+                    WHERE multi_match(values_only, v['x'], 'any', 'alpha beta') ORDER BY id"""
 
     // A values index cannot answer a path query. Neither side may be silently dropped.
     for (cols in ["values_only['x'], s", "s, values_only['x']", "v['x'], raw_text"]) {
@@ -61,4 +68,14 @@ suite("test_multi_match_variant_path") {
         sql "SELECT id FROM test_multi_match_variant_path WHERE multi_match(sparse_v['x'], s, 'all', 'alpha beta')"
         exception "multi_match requires a materialized string path"
     }
+
+    // The second rowset has no x. Only s can contribute row 5.
+    sql """INSERT INTO test_multi_match_variant_path (id, v, s)
+           VALUES (5, parse_to_variant('{"y":"other"}'), 'alpha')"""
+    qt_absent_path """SELECT id FROM test_multi_match_variant_path
+                      WHERE multi_match(v['x'], s, 'any', 'alpha') ORDER BY id"""
+    qt_absent_only """SELECT id FROM test_multi_match_variant_path
+                      WHERE multi_match(v['x'], 'any', 'alpha') ORDER BY id"""
+    qt_not_absent """SELECT id FROM test_multi_match_variant_path
+                     WHERE NOT multi_match(v['missing'], 'any', 'alpha') ORDER BY id"""
 }
