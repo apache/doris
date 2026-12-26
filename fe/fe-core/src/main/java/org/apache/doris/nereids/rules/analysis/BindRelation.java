@@ -495,6 +495,12 @@ public class BindRelation extends OneAnalysisRuleFactory {
             switch (table.getType()) {
                 case OLAP:
                 case MATERIALIZED_VIEW:
+                    // Time travel is not supported on internal tables in this branch. Refuse the clause instead of
+                    // silently scanning the current visible version (#72124).
+                    if (unboundRelation.getTableSnapshot().isPresent()) {
+                        throw new AnalysisException("FOR VERSION AS OF / FOR TIME AS OF is not supported on "
+                                + "internal table " + table.getName());
+                    }
                     return makeOlapScan((OlapTable) table, unboundRelation, qualifierWithoutTableName, cascadesContext);
                 case VIEW:
                     View view = (View) table;
