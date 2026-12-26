@@ -5564,6 +5564,10 @@ public class SessionVariable implements Serializable, Writable {
         return enableShortCircuitQuery;
     }
 
+    public void setEnableShortCircuitQuery(boolean enableShortCircuitQuery) {
+        this.enableShortCircuitQuery = enableShortCircuitQuery;
+    }
+
     public boolean checkOverflowForDecimal() {
         return checkOverflowForDecimal;
     }
