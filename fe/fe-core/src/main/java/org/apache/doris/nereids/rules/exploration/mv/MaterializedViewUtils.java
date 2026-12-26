@@ -447,6 +447,42 @@ public class MaterializedViewUtils {
     }
 
     /**
+     * Narrow nullable outputs of a union branch to match non-nullable {@code targetOutputs} while
+     * keeping distinct ExprIds from {@code targetOutputs}. Non-nullable slots targeting nullable
+     * union outputs are preserved as bare slots because BE union sinks accept widening directly
+     * without losing scan-level runtime or TopN filter pushdown.
+     */
+    public static Plan normalizeUnionChildNullability(Plan childPlan, List<Slot> targetOutputs) {
+        List<Slot> childOutputs = childPlan.getOutput();
+        if (childOutputs.size() != targetOutputs.size()) {
+            return null;
+        }
+        Set<ExprId> targetExprIds = new HashSet<>(targetOutputs.size());
+        for (Slot targetSlot : targetOutputs) {
+            targetExprIds.add(targetSlot.getExprId());
+        }
+        boolean needProject = false;
+        List<NamedExpression> normalizedProjects = new ArrayList<>(childOutputs.size());
+        for (int i = 0; i < childOutputs.size(); i++) {
+            Slot childSlot = childOutputs.get(i);
+            Slot targetSlot = targetOutputs.get(i);
+            if (childSlot.nullable() && !targetSlot.nullable()) {
+                needProject = true;
+                normalizedProjects.add(new Alias(NonNullable.fromOptimizer(childSlot), childSlot.getName()));
+            } else if (targetExprIds.contains(childSlot.getExprId())) {
+                needProject = true;
+                normalizedProjects.add(new Alias(childSlot, childSlot.getName()));
+            } else {
+                normalizedProjects.add(childSlot);
+            }
+        }
+        if (!needProject) {
+            return childPlan;
+        }
+        return new LogicalProject<>(normalizedProjects, childPlan);
+    }
+
+    /**
      * Normalize expression such as nullable property and output slot id when plan is on the top of tree
      */
     public static Plan normalizeSinkExpressions(Plan rewrittenPlan, Plan originPlan) {
@@ -603,7 +639,8 @@ public class MaterializedViewUtils {
             }
             Expression inner = rewrittenSlot.nullable() == originSlot.nullable()
                     ? rewrittenSlot
-                    : (originSlot.nullable() ? new Nullable(rewrittenSlot) : new NonNullable(rewrittenSlot));
+                    : (originSlot.nullable()
+                            ? new Nullable(rewrittenSlot) : NonNullable.fromOptimizer(rewrittenSlot));
             alignedOutputs.add(new Alias(originSlot.getExprId(), inner, originSlot.getName()));
         }
         if (rewrittenPlan instanceof LogicalSink) {
@@ -696,7 +733,7 @@ public class MaterializedViewUtils {
             // If the slot is at null generate side, the nullable maybe different between query and view
             // So need to force to consistent.
             innerExpression = sourceExpression.nullable()
-                    ? new Nullable(replacedExpression) : new NonNullable(replacedExpression);
+                    ? new Nullable(replacedExpression) : NonNullable.fromOptimizer(replacedExpression);
         }
         return new Alias(sourceExpression.getExprId(), innerExpression, sourceExpression.getName());
     }

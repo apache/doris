@@ -22,6 +22,7 @@ import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -33,6 +34,7 @@ import org.apache.doris.nereids.types.IntegerType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -230,6 +232,106 @@ public class MaterializedViewUtilsAlignTest {
         Assertions.assertSame(child, normalized.child(0));
         assertSinkOutputsResolvable(normalized);
         assertSinkOutputExpressionsResolvable(normalized);
+    }
+
+    @Test
+    public void testNormalizeUnionChildNullabilityNarrowsOnlyNullableToNonNullWithFreshExprId() {
+        ExprId targetNonNullId = new ExprId(100);
+        ExprId targetNullableId = new ExprId(101);
+        ExprId targetMatchingId = new ExprId(102);
+        List<Slot> targetOutputs = ImmutableList.of(
+                new SlotReference(targetNonNullId, "marker", IntegerType.INSTANCE, false, ImmutableList.of()),
+                new SlotReference(targetNullableId, "opt_col", IntegerType.INSTANCE, true, ImmutableList.of()),
+                new SlotReference(targetMatchingId, "same_col", IntegerType.INSTANCE, false, ImmutableList.of()));
+
+        ExprId childNullableId = new ExprId(200);
+        ExprId childNonNullId = new ExprId(201);
+        ExprId childMatchingId = new ExprId(202);
+        SlotReference childNullable = new SlotReference(
+                childNullableId, "dim_marker", IntegerType.INSTANCE, true, ImmutableList.of());
+        SlotReference childNonNull = new SlotReference(
+                childNonNullId, "opt_col", IntegerType.INSTANCE, false, ImmutableList.of());
+        SlotReference childMatching = new SlotReference(
+                childMatchingId, "same_col", IntegerType.INSTANCE, false, ImmutableList.of());
+        Plan childPlan = project(childNullable, childNonNull, childMatching);
+
+        Plan normalized = MaterializedViewUtils.normalizeUnionChildNullability(childPlan, targetOutputs);
+
+        Assertions.assertNotNull(normalized);
+        Assertions.assertTrue(normalized instanceof LogicalProject);
+        LogicalProject<?> project = (LogicalProject<?>) normalized;
+        Assertions.assertEquals(3, project.getProjects().size());
+        Assertions.assertFalse(project.getOutput().get(0).nullable());
+        Assertions.assertFalse(project.getOutput().get(1).nullable());
+        Assertions.assertFalse(project.getOutput().get(2).nullable());
+
+        Assertions.assertTrue(project.getProjects().get(0) instanceof Alias);
+        Alias narrowedAlias = (Alias) project.getProjects().get(0);
+        Assertions.assertTrue(narrowedAlias.child() instanceof NonNullable);
+        Assertions.assertEquals(childNullable, ((NonNullable) narrowedAlias.child()).child());
+        Set<ExprId> existingIds = ImmutableSet.of(
+                targetNonNullId, targetNullableId, targetMatchingId,
+                childNullableId, childNonNullId, childMatchingId);
+        Assertions.assertFalse(existingIds.contains(narrowedAlias.getExprId()));
+
+        // Safe widening (non-nullable child to nullable union output) preserves the bare slot.
+        Assertions.assertEquals(childNonNull, project.getProjects().get(1));
+        Assertions.assertEquals(childNonNullId, project.getOutput().get(1).getExprId());
+
+        Assertions.assertEquals(childMatching, project.getProjects().get(2));
+        Assertions.assertEquals(childMatchingId, project.getOutput().get(2).getExprId());
+    }
+
+    @Test
+    public void testNormalizeUnionChildNullabilityNoOpWhenAlignedOrSafeWideningOnly() {
+        List<Slot> targetOutputs = ImmutableList.of(
+                new SlotReference(new ExprId(100), "marker", IntegerType.INSTANCE, false, ImmutableList.of()),
+                new SlotReference(new ExprId(101), "opt_col", IntegerType.INSTANCE, true, ImmutableList.of()));
+        Plan childPlan = project(
+                new SlotReference(new ExprId(200), "marker", IntegerType.INSTANCE, false, ImmutableList.of()),
+                new SlotReference(new ExprId(201), "opt_col", IntegerType.INSTANCE, false, ImmutableList.of()));
+
+        Plan normalized = MaterializedViewUtils.normalizeUnionChildNullability(childPlan, targetOutputs);
+
+        Assertions.assertSame(childPlan, normalized);
+    }
+
+    @Test
+    public void testNormalizeUnionChildNullabilityRealiasesCollidingExprId() {
+        ExprId collidingId = new ExprId(100);
+        ExprId nonCollidingId = new ExprId(201);
+        List<Slot> targetOutputs = ImmutableList.of(
+                new SlotReference(collidingId, "fk", IntegerType.INSTANCE, false, ImmutableList.of()),
+                new SlotReference(new ExprId(101), "other", IntegerType.INSTANCE, false, ImmutableList.of()));
+        SlotReference collidingChild = new SlotReference(
+                collidingId, "fk", IntegerType.INSTANCE, false, ImmutableList.of());
+        SlotReference nonCollidingChild = new SlotReference(
+                nonCollidingId, "other", IntegerType.INSTANCE, false, ImmutableList.of());
+        Plan childPlan = project(collidingChild, nonCollidingChild);
+
+        Plan normalized = MaterializedViewUtils.normalizeUnionChildNullability(childPlan, targetOutputs);
+
+        Assertions.assertNotNull(normalized);
+        Assertions.assertTrue(normalized instanceof LogicalProject);
+        LogicalProject<?> project = (LogicalProject<?>) normalized;
+        Assertions.assertTrue(project.getProjects().get(0) instanceof Alias);
+        Alias realiased = (Alias) project.getProjects().get(0);
+        Assertions.assertEquals(collidingChild, realiased.child());
+        Assertions.assertNotEquals(collidingId, realiased.getExprId());
+        Assertions.assertFalse(project.getOutput().get(0).nullable());
+        Assertions.assertEquals(nonCollidingChild, project.getProjects().get(1));
+        Assertions.assertEquals(nonCollidingId, project.getOutput().get(1).getExprId());
+    }
+
+    @Test
+    public void testNormalizeUnionChildNullabilityReturnsNullOnSizeMismatch() {
+        List<Slot> targetOutputs = ImmutableList.of(
+                new SlotReference(new ExprId(100), "c1", IntegerType.INSTANCE, false, ImmutableList.of()),
+                new SlotReference(new ExprId(101), "c2", IntegerType.INSTANCE, false, ImmutableList.of()));
+        Plan childPlan = project(
+                new SlotReference(new ExprId(200), "c1", IntegerType.INSTANCE, true, ImmutableList.of()));
+
+        Assertions.assertNull(MaterializedViewUtils.normalizeUnionChildNullability(childPlan, targetOutputs));
     }
 
     private static void assertSinkOutputsResolvable(Plan sinkPlan) {

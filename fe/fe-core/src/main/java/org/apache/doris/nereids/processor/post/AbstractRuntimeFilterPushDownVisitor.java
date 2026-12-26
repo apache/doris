@@ -17,12 +17,16 @@
 
 package org.apache.doris.nereids.processor.post;
 
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalAssertNumRows;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashAggregate;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterializeOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLimit;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPartitionTopN;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRepeat;
@@ -30,6 +34,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalStorageLayerAggrega
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 
+import java.util.Map;
 import java.util.Set;
 
 /** Applies the shared runtime filter pushdown rules before dispatching to each physical operator. */
@@ -81,5 +86,48 @@ abstract class AbstractRuntimeFilterPushDownVisitor<C> extends PlanVisitor<Boole
     @Override
     public Boolean visitPhysicalStorageLayerAggregate(PhysicalStorageLayerAggregate aggregate, C context) {
         return pushDown(aggregate.getRelation(), context);
+    }
+
+    /**
+     * Unwraps NonNullable nodes that are safe to strip for scan-level filter pushdown:
+     * non-nullable children (always a no-op) and optimizer-inserted NonNullable wrappers
+     * (where upstream predicates/constraints already guarantee no NULL rows survive).
+     * User-written NonNullable over a nullable expression is kept intact so callers reject it.
+     */
+    static Expression unwrapSafeNonNullable(Expression expr) {
+        return expr.rewriteUp(e -> {
+            if (e instanceof NonNullable) {
+                NonNullable nonNullable = (NonNullable) e;
+                if (!nonNullable.child().nullable() || nonNullable.isFromOptimizer()) {
+                    return nonNullable.child();
+                }
+            }
+            return e;
+        });
+    }
+
+    /**
+     * Returns true if {@code relation} is a PhysicalOlapScan (directly or via lazy materialization)
+     * whose virtual columns map any input slot of {@code probeExpr} to an expression containing
+     * {@link NonNullable}.
+     */
+    static boolean referencesNonNullableVirtualColumn(PhysicalRelation relation, Expression probeExpr) {
+        if (relation instanceof PhysicalLazyMaterializeOlapScan) {
+            relation = ((PhysicalLazyMaterializeOlapScan) relation).getScan();
+        }
+        if (!(relation instanceof PhysicalOlapScan)) {
+            return false;
+        }
+        Map<ExprId, Expression> virtualColumnMap = ((PhysicalOlapScan) relation).getSlotToVirtualColumnMap();
+        if (virtualColumnMap.isEmpty()) {
+            return false;
+        }
+        for (Slot slot : probeExpr.getInputSlots()) {
+            Expression virtualExpr = virtualColumnMap.get(slot.getExprId());
+            if (virtualExpr != null && virtualExpr.containsType(NonNullable.class)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

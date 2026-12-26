@@ -412,7 +412,23 @@ public abstract class AbstractMaterializedViewRule implements ExplorationRuleFac
                         continue;
                     }
                     if (planAndNeedAddFilterPair.value()) {
-                        List<Plan> children = Lists.newArrayList(rewrittenPlan, planAndNeedAddFilterPair.key());
+                        Plan mvBranch = MaterializedViewUtils.normalizeUnionChildNullability(
+                                rewrittenPlan, queryPlan.getOutput());
+                        Plan baseBranch = MaterializedViewUtils.normalizeUnionChildNullability(
+                                planAndNeedAddFilterPair.key(), queryPlan.getOutput());
+                        if (mvBranch == null || baseBranch == null) {
+                            List<Slot> mvBranchOutput = rewrittenPlan.getOutput();
+                            List<Slot> baseBranchOutput = planAndNeedAddFilterPair.key().getOutput();
+                            materializationContext.recordFailReason(queryStructInfo,
+                                    "RewrittenPlan output size is different with target group when union rewrite",
+                                    () -> String.format("mvBranch output is %s, baseBranch output is %s, "
+                                                    + "origin output is %s",
+                                            mvBranchOutput,
+                                            baseBranchOutput,
+                                            queryPlan.getOutput()));
+                            continue;
+                        }
+                        List<Plan> children = Lists.newArrayList(mvBranch, baseBranch);
                         // Union query materialized view and source table
                         rewrittenPlan = new LogicalUnion(Qualifier.ALL,
                                 queryPlan.getOutput().stream().map(NamedExpression.class::cast)
