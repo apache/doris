@@ -65,8 +65,7 @@ public:
     // for non-parallel sink, use query_id. but for parallel sink, use instance id.
     Status create_sender(const TUniqueId& unique_id, int buffer_size,
                          std::shared_ptr<ResultBlockBufferBase>* sender, RuntimeState* state,
-                         bool arrow_flight, std::shared_ptr<arrow::Schema> schema = nullptr,
-                         const VExprContextSPtrs& output_exprs = {});
+                         bool arrow_flight, std::shared_ptr<arrow::Schema> schema = nullptr);
 
     template <typename ResultBlockBufferType>
     Status find_buffer(const TUniqueId& unique_id, std::shared_ptr<ResultBlockBufferType>& buffer);

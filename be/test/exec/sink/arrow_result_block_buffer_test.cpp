@@ -35,9 +35,8 @@
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/column/column_complex.h"
+#include "core/column/column_const.h"
 #include "core/column/column_string.h"
-#include "core/data_type/data_type_array.h"
-#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
 #include "core/value/quantile_state.h"
@@ -395,34 +394,61 @@ public:
     }
 };
 
-static void drain_quantile_after_query(ArrowFlightResultBlockBuffer& buffer,
-                                       MockRuntimeState& state,
-                                       const std::shared_ptr<GetArrowResultBatchCtx>& ctx,
-                                       const std::weak_ptr<ResourceContext>& resource) {
-    ASSERT_EQ(1, buffer._result_batch_queue.size());
-    state._query_ctx = nullptr;
-    state._query_ctx_uptr.reset();
-    EXPECT_FALSE(resource.expired());
-    ASSERT_TRUE(buffer.get_batch(ctx).ok());
-}
-
 static VExprContextSPtrs flight_output(const DataTypePtr& type) {
     return {VExprContext::create_shared(VSlotRef::create_shared(0, 0, -1, type, "v"))};
 }
 
-TEST_F(ArrowResultBlockBufferTest, OrdinaryResultsKeepSeparateLimiter) {
+TEST_F(ArrowResultBlockBufferTest, EmptySenderDoesNotRetainQueryResources) {
     MockRuntimeState state;
-    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16,
-                                        flight_output(std::make_shared<DataTypeString>()));
-    EXPECT_NE(state.get_query_ctx()->query_mem_tracker(), buffer.mem_tracker());
+    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16);
+    std::weak_ptr<ResourceContext> resource = state.get_query_ctx()->resource_ctx();
+    buffer.set_dependency(TUniqueId(), Dependency::create_shared(0, 0, "empty", true));
+    bool closed = false;
+    ASSERT_TRUE(buffer.close(TUniqueId(), Status::OK(), 0, closed).ok());
+    ASSERT_TRUE(closed);
+    state._query_ctx = nullptr;
+    state._query_ctx_uptr.reset();
+    EXPECT_TRUE(resource.expired());
 }
 
-TEST_F(ArrowResultBlockBufferTest, NestedStateUsesQueryTrackerBeforeFirstBatch) {
+TEST_F(ArrowResultBlockBufferTest, CountsMaterializedConstantBytes) {
+    ScopedInitThreadContext context;
     MockRuntimeState state;
-    auto type = std::make_shared<DataTypeArray>(
-            make_nullable(std::make_shared<DataTypeQuantileState>()));
-    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16, flight_output(type));
-    EXPECT_EQ(state.get_query_ctx()->query_mem_tracker(), buffer.mem_tracker());
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    EXPECT_NE(state.get_query_ctx()->query_mem_tracker(), buffer->mem_tracker());
+    auto type = std::make_shared<DataTypeString>();
+    auto exprs = flight_output(type);
+    auto column = ColumnString::create();
+    column->insert_data("constant", 8);
+    Block input;
+    input.insert({ColumnConst::create(std::move(column), 128), type, "s"});
+    RuntimeProfile profile("writer");
+    VArrowFlightResultWriter writer(buffer, exprs, &profile);
+    ASSERT_TRUE(writer.init(&state).ok());
+    ASSERT_TRUE(writer.write(&state, input).ok());
+    ASSERT_EQ(1, buffer->_result_batch_queue.size());
+    const auto& sent = buffer->_result_batch_queue.front();
+    ASSERT_EQ(128, sent->rows());
+    EXPECT_GT(sent->bytes(), input.bytes());
+    EXPECT_EQ(sent->bytes(), writer._bytes_sent);
+    buffer->cancel(Status::Cancelled("end"));
+}
+
+static Block flight_digest_input() {
+    QuantileState value;
+    for (int i = 0; i < 4096; ++i) {
+        value.add_value(i);
+    }
+    auto column = ColumnQuantileState::create();
+    column->insert_value(value);
+    column->insert_value(std::move(value));
+    Block input;
+    input.insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+    return input;
+}
+
+DORIS_TEST_CONFIG(ArrowResultBlockBufferTest, StopDrainsUnreadDigestsWhileSenderIsAlive) {
+    config::mem_tracker_consume_min_size_bytes = 1;
 }
 
 TEST_F(ArrowResultBlockBufferTest, StopDrainsUnreadDigestsWhileSenderIsAlive) {
@@ -431,68 +457,89 @@ TEST_F(ArrowResultBlockBufferTest, StopDrainsUnreadDigestsWhileSenderIsAlive) {
     ResultBufferMgr manager;
     std::shared_ptr<ResultBlockBufferBase> sender;
     auto exprs = flight_output(std::make_shared<DataTypeQuantileState>());
-    ASSERT_TRUE(manager.create_sender(TUniqueId(), 16, &sender, &state, true, nullptr, exprs).ok());
-    ASSERT_EQ(state.get_query_ctx()->query_mem_tracker(), sender->mem_tracker());
+    ASSERT_TRUE(manager.create_sender(TUniqueId(), 16, &sender, &state, true).ok());
     auto buffer = std::static_pointer_cast<ArrowFlightResultBlockBuffer>(sender);
-    auto input = Block::create_shared();
-    auto column = ColumnQuantileState::create();
-    QuantileState value;
-    for (int i = 0; i < 4096; ++i) {
-        value.add_value(i);
-    }
-    column->insert_value(std::move(value));
-    input->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
-    ASSERT_TRUE(buffer->add_batch(&state, input).ok());
+    RuntimeProfile profile("writer");
+    VArrowFlightResultWriter writer(sender, exprs, &profile);
+    ASSERT_TRUE(writer.init(&state).ok());
+    auto input = flight_digest_input();
+    auto tracker = sender->mem_tracker();
+    const auto initial = tracker->consumption();
+    ASSERT_TRUE(writer.write(&state, input).ok());
     ASSERT_EQ(1, buffer->_result_batch_queue.size());
+    EXPECT_GT(tracker->consumption(), initial);
     manager.stop();
     EXPECT_TRUE(buffer->_result_batch_queue.empty());
-    EXPECT_FALSE(buffer->add_batch(&state, input).ok());
-    EXPECT_FALSE(
-            manager.create_sender(TUniqueId(), 16, &sender, &state, true, nullptr, exprs).ok());
-    EXPECT_TRUE(buffer->mem_tracker()->_address_sanitizers.empty());
-    EXPECT_TRUE(buffer->mem_tracker()->_error_address_sanitizers.empty());
+    EXPECT_EQ(initial, tracker->consumption());
+    EXPECT_FALSE(writer.write(&state, input).ok());
+    EXPECT_EQ(initial, tracker->consumption());
+    EXPECT_FALSE(manager.create_sender(TUniqueId(), 16, &sender, &state, true).ok());
 }
 
 static void check_quantile_flight_fetch(bool waiter_first) {
     MockRuntimeState state;
-    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16,
-                                        flight_output(std::make_shared<DataTypeQuantileState>()));
-    ASSERT_EQ(state.get_query_ctx()->query_mem_tracker(), buffer.mem_tracker());
+    auto exprs = flight_output(std::make_shared<DataTypeQuantileState>());
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    auto tracker = buffer->mem_tracker();
+    EXPECT_NE(state.get_query_ctx()->query_mem_tracker(), tracker);
+    const auto initial = tracker->consumption();
     std::weak_ptr<ResourceContext> resource = state.get_query_ctx()->resource_ctx();
     PFetchArrowDataResult result;
     int calls = 0;
     MockClosure done([&] { ++calls; });
-    auto ctx = GetArrowResultBatchCtx::create_shared(&result, &done);
-    auto input = Block::create_shared();
-    auto column = ColumnQuantileState::create();
-    QuantileState value;
-    for (int i = 0; i < 4096; ++i) {
-        value.add_value(i);
+    auto ctx = MockGetArrowResultBatchCtx::create_shared(
+            [] { ADD_FAILURE(); }, [] { ADD_FAILURE(); },
+            [&] {
+                EXPECT_EQ(tracker.get(),
+                          thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker());
+            },
+            &result, &done);
+    std::weak_ptr<void> source;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(state.get_query_ctx()->query_mem_tracker());
+        RuntimeProfile profile("writer");
+        VArrowFlightResultWriter writer(buffer, exprs, &profile);
+        ASSERT_TRUE(writer.init(&state).ok());
+        auto input = flight_digest_input();
+        source = assert_cast<const ColumnQuantileState&>(*input.get_by_position(0).column)
+                         .get_element(0)
+                         ._tdigest_ptr;
+        if (waiter_first) {
+            ASSERT_TRUE(buffer->get_batch(ctx).ok());
+        }
+        ASSERT_TRUE(writer.write(&state, input).ok());
+        if (!waiter_first) {
+            ASSERT_EQ(1, buffer->_result_batch_queue.size());
+            const auto& batch = *buffer->_result_batch_queue.front();
+            const auto& col =
+                    assert_cast<const ColumnQuantileState&>(*batch.get_by_position(0).column);
+            EXPECT_NE(source.lock(), col.get_element(0)._tdigest_ptr);
+            EXPECT_EQ(col.get_element(0)._tdigest_ptr, col.get_element(1)._tdigest_ptr);
+            EXPECT_GT(tracker->consumption() - initial, batch.bytes());
+        }
     }
-    std::weak_ptr<void> source = value._tdigest_ptr;
-    column->insert_value(std::move(value));
-    input->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
-    if (waiter_first) {
-        ASSERT_TRUE(buffer.get_batch(ctx).ok());
-    }
-    ASSERT_TRUE(buffer.add_batch(&state, input).ok());
-    input.reset();
     EXPECT_TRUE(source.expired());
     if (!waiter_first) {
-        drain_quantile_after_query(buffer, state, ctx, resource);
+        state._query_ctx = nullptr;
+        state._query_ctx_uptr.reset();
+        EXPECT_TRUE(resource.expired());
+        ASSERT_TRUE(buffer->get_batch(ctx).ok());
     }
     EXPECT_EQ(1, calls);
     EXPECT_TRUE(result.has_block());
-    EXPECT_TRUE(buffer._result_batch_queue.empty());
-    buffer.cancel(Status::Cancelled("end"));
-    EXPECT_TRUE(buffer.mem_tracker()->_address_sanitizers.empty());
-    EXPECT_TRUE(buffer.mem_tracker()->_error_address_sanitizers.empty());
+    EXPECT_TRUE(buffer->_result_batch_queue.empty());
+    EXPECT_EQ(initial, tracker->consumption());
+    buffer->cancel(Status::Cancelled("end"));
+}
+
+DORIS_TEST_CONFIG(ArrowResultBlockBufferTest, QueuedDigestIsIndependentOfProducer) {
+    config::mem_tracker_consume_min_size_bytes = 1;
 }
 
 TEST_F(ArrowResultBlockBufferTest, QueuedDigestIsIndependentOfProducer) {
     ScopedInitThreadContext context;
-    check_quantile_flight_fetch(false);
-    check_quantile_flight_fetch(true);
+    ASSERT_NO_FATAL_FAILURE(check_quantile_flight_fetch(false));
+    ASSERT_NO_FATAL_FAILURE(check_quantile_flight_fetch(true));
 }
 
 TEST_F(ArrowResultBlockBufferTest, SerializeFailureCompletesFetchWaiter) {

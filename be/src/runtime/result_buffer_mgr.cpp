@@ -90,8 +90,7 @@ Status ResultBufferMgr::init() {
 Status ResultBufferMgr::create_sender(const TUniqueId& unique_id, int buffer_size,
                                       std::shared_ptr<ResultBlockBufferBase>* sender,
                                       RuntimeState* state, bool arrow_flight,
-                                      std::shared_ptr<arrow::Schema> schema,
-                                      const VExprContextSPtrs& output_exprs) {
+                                      std::shared_ptr<arrow::Schema> schema) {
     {
         std::shared_lock<std::shared_mutex> rlock(_buffer_map_lock);
         auto iter = _buffer_map.find(unique_id);
@@ -106,7 +105,7 @@ Status ResultBufferMgr::create_sender(const TUniqueId& unique_id, int buffer_siz
 
     if (arrow_flight) {
         control_block = std::make_shared<ArrowFlightResultBlockBuffer>(unique_id, state, schema,
-                                                                       buffer_size, output_exprs);
+                                                                       buffer_size);
     } else {
         control_block = std::make_shared<MySQLResultBlockBuffer>(unique_id, state, buffer_size);
     }

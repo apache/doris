@@ -282,17 +282,15 @@ Status MemTable::insert(const Block* input_block, const TabletAddRowsPayload& ro
 
     auto num_rows = row_idxs.size();
     size_t cursor_in_mutableblock = _input_mutable_block.rows();
-    // The input is charged to the producer, while this table releases memory
-    // under its own write tracker and consumer, possibly on a flush worker.
-    // Drop borrowed cells before returning an error while the input is still alive.
-    auto append = [&]() -> Status {
-        RETURN_IF_ERROR(_input_mutable_block.add_rows(input_block, row_idxs.data(),
-                                                      row_idxs.data() + num_rows, &_column_offset));
-        RETURN_IF_CATCH_EXCEPTION(
-                QuantileState::detach_digests(_input_mutable_block, cursor_in_mutableblock));
-        return Status::OK();
-    };
-    auto st = append();
+    // A failed append may have updated offsets without inserting the corresponding
+    // data. Let MemTableWriter discard the failed table without truncating its columns.
+    RETURN_IF_ERROR(_input_mutable_block.add_rows(input_block, row_idxs.data(),
+                                                  row_idxs.data() + num_rows, &_column_offset));
+
+    // Only a complete append has a valid row boundary for dropping borrowed digests.
+    Status st;
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+            QuantileState::detach_digests(_input_mutable_block, cursor_in_mutableblock), st);
     if (!st.ok()) {
         for (auto& column : _input_mutable_block.mutable_columns()) {
             if (column->size() > cursor_in_mutableblock) {

@@ -25,7 +25,6 @@
 // IWYU pragma: no_include <bits/chrono.h>
 #include <chrono> // IWYU pragma: keep
 #include <limits>
-#include <optional>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -34,11 +33,9 @@
 #include "arrow/type_fwd.h"
 #include "common/config.h"
 #include "core/block/block.h"
-#include "core/value/quantile_state.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/sink/writer/varrow_flight_result_writer.h"
 #include "exec/sink/writer/vmysql_result_writer.h"
-#include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "util/thrift_util.h"
@@ -47,7 +44,7 @@ namespace doris {
 
 template <typename ResultCtxType>
 ResultBlockBuffer<ResultCtxType>::ResultBlockBuffer(TUniqueId id, RuntimeState* state,
-                                                    int buffer_size, bool track_quantiles)
+                                                    int buffer_size)
         : _fragment_id(std::move(id)),
           _is_close(false),
           _batch_size(state->batch_size()),
@@ -55,17 +52,6 @@ ResultBlockBuffer<ResultCtxType>::ResultBlockBuffer(TUniqueId id, RuntimeState* 
           _be_exec_version(state->be_exec_version()),
           _fragment_transmission_compression_type(state->fragement_transmission_compression_type()),
           _buffer_limit(buffer_size) {
-    // A Flight reader can fetch its tracker before the first result arrives.
-    // Choose it once from the output types, even if the first batch is all NULL.
-    if (track_quantiles) {
-        if (auto* query = state->get_query_ctx()) {
-            // Keep the query's accounting live for queued Flight blocks without
-            // keeping its execution state or fragment graph alive.
-            _result_resource = query->resource_ctx();
-            _mem_tracker = query->query_mem_tracker();
-            return;
-        }
-    }
     _mem_tracker = MemTrackerLimiter::create_shared(
             MemTrackerLimiter::Type::QUERY,
             fmt::format("ResultBlockBuffer#FragmentInstanceId={}", print_id(_fragment_id)));
@@ -196,59 +182,68 @@ Status ResultBlockBuffer<ResultCtxType>::get_batch(std::shared_ptr<ResultCtxType
     return Status::OK();
 }
 
-// Keep the producer's columns alive through detachment, including on OOM.
-// The caller has already released the queue lock and attached the result tracker.
-static Status prepare_flight_batch(const Block& input, std::shared_ptr<Block>& owned) {
-    RETURN_IF_CATCH_EXCEPTION({
-        MutableBlock batch(input.clone_empty());
-        RETURN_IF_ERROR(batch.merge_ignore_overflow(input));
-        QuantileState::detach_digests(batch, 0);
-        owned = Block::create_shared();
-        owned->swap(batch.to_block());
-        return QuantileState::prepare_for_serialization(*owned);
-    });
-}
-
 template <typename ResultCtxType>
 Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
-                                                   std::shared_ptr<InBlockType>& input) {
-    std::optional<SwitchThreadMemTrackerLimiter> result_tracker;
-    std::shared_ptr<InBlockType> owned;
+                                                   std::shared_ptr<InBlockType>& result) {
     std::unique_lock<std::mutex> l(_lock);
-    RETURN_IF_ERROR(_status);
 
-    if constexpr (std::is_same_v<InBlockType, Block>) {
-        // An already waiting Flight RPC can consume the producer's block and
-        // reservation directly. Compression can wait for GC, so leave the RPC
-        // cancellable and recheck it after dropping the lock.
-        if (_result_resource && !_waiting_rpc.empty()) {
-            l.unlock();
-            auto st = QuantileState::prepare_for_serialization(*input);
-            if (!st.ok()) {
-                cancel(st);
-                return st;
-            }
-            l.lock();
-            RETURN_IF_ERROR(_status);
-        }
-        // Ordinary Flight results keep their standalone limiter, including
-        // when an RPC is waiting. Only quantile output can borrow the producer.
-        if (!_result_resource || _waiting_rpc.empty()) {
-            l.unlock();
-            result_tracker.emplace(_mem_tracker);
-            auto st = prepare_flight_batch(*input, owned);
-            if (!st.ok()) {
-                cancel(st);
-                return st;
-            }
-            l.lock();
-            RETURN_IF_ERROR(_status);
-        }
+    if (!_status.ok()) {
+        return _status;
     }
-    auto& result = owned ? owned : input;
 
     if (_waiting_rpc.empty()) {
-        _enqueue_batch(state, result);
+        auto sz = 0;
+        auto num_rows = 0;
+        size_t batch_size = 0;
+        if constexpr (std::is_same_v<InBlockType, Block>) {
+            num_rows = cast_set<int>(result->rows());
+            batch_size = result->bytes();
+        } else if constexpr (std::is_same_v<InBlockType, TFetchDataResult>) {
+            num_rows = cast_set<int>(result->result_batch.rows.size());
+            for (const auto& row : result->result_batch.rows) {
+                batch_size += row.size();
+            }
+        }
+        if (!_result_batch_queue.empty()) {
+            if constexpr (std::is_same_v<InBlockType, Block>) {
+                sz = cast_set<int>(_result_batch_queue.back()->rows());
+            } else if constexpr (std::is_same_v<InBlockType, TFetchDataResult>) {
+                sz = cast_set<int>(_result_batch_queue.back()->result_batch.rows.size());
+            }
+            if (sz + num_rows < _buffer_limit &&
+                (batch_size + _last_batch_bytes) <= config::thrift_max_message_size) {
+                if constexpr (std::is_same_v<InBlockType, Block>) {
+                    auto last_block = _result_batch_queue.back();
+                    auto mutable_columns_guard = last_block->mutate_columns_scoped();
+                    auto& mutable_columns = mutable_columns_guard.mutable_columns();
+                    for (size_t i = 0; i < last_block->columns(); i++) {
+                        mutable_columns[i]->insert_range_from(*result->get_by_position(i).column, 0,
+                                                              num_rows);
+                    }
+                } else {
+                    std::vector<std::string>& back_rows =
+                            _result_batch_queue.back()->result_batch.rows;
+                    std::vector<std::string>& result_rows = result->result_batch.rows;
+                    back_rows.insert(back_rows.end(), std::make_move_iterator(result_rows.begin()),
+                                     std::make_move_iterator(result_rows.end()));
+                }
+                _last_batch_bytes += batch_size;
+            } else {
+                _instance_rows_in_queue.emplace_back();
+                _result_batch_queue.push_back(std::move(result));
+                _last_batch_bytes = batch_size;
+                _arrow_data_arrival
+                        .notify_one(); // Only valid for get_arrow_batch(std::shared_ptr<Block>,)
+            }
+        } else {
+            _instance_rows_in_queue.emplace_back();
+            _result_batch_queue.push_back(std::move(result));
+            _last_batch_bytes = batch_size;
+            _arrow_data_arrival
+                    .notify_one(); // Only valid for get_arrow_batch(std::shared_ptr<Block>,)
+        }
+        _instance_rows[state->fragment_instance_id()] += num_rows;
+        _instance_rows_in_queue.back()[state->fragment_instance_id()] += num_rows;
     } else {
         auto ctx = _waiting_rpc.front();
         _waiting_rpc.pop_front();
@@ -258,61 +253,6 @@ Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
 
     _update_dependency();
     return Status::OK();
-}
-
-template <typename ResultCtxType>
-void ResultBlockBuffer<ResultCtxType>::_enqueue_batch(RuntimeState* state,
-                                                      std::shared_ptr<InBlockType>& result) {
-    auto sz = 0;
-    auto num_rows = 0;
-    size_t batch_size = 0;
-    if constexpr (std::is_same_v<InBlockType, Block>) {
-        num_rows = cast_set<int>(result->rows());
-        batch_size = result->bytes();
-    } else if constexpr (std::is_same_v<InBlockType, TFetchDataResult>) {
-        num_rows = cast_set<int>(result->result_batch.rows.size());
-        for (const auto& row : result->result_batch.rows) {
-            batch_size += row.size();
-        }
-    }
-    if (!_result_batch_queue.empty()) {
-        if constexpr (std::is_same_v<InBlockType, Block>) {
-            sz = cast_set<int>(_result_batch_queue.back()->rows());
-        } else if constexpr (std::is_same_v<InBlockType, TFetchDataResult>) {
-            sz = cast_set<int>(_result_batch_queue.back()->result_batch.rows.size());
-        }
-        if (sz + num_rows < _buffer_limit &&
-            (batch_size + _last_batch_bytes) <= config::thrift_max_message_size) {
-            if constexpr (std::is_same_v<InBlockType, Block>) {
-                auto last_block = _result_batch_queue.back();
-                auto mutable_columns_guard = last_block->mutate_columns_scoped();
-                auto& mutable_columns = mutable_columns_guard.mutable_columns();
-                for (size_t i = 0; i < last_block->columns(); i++) {
-                    mutable_columns[i]->insert_range_from(*result->get_by_position(i).column, 0,
-                                                          num_rows);
-                }
-            } else {
-                std::vector<std::string>& back_rows = _result_batch_queue.back()->result_batch.rows;
-                std::vector<std::string>& result_rows = result->result_batch.rows;
-                back_rows.insert(back_rows.end(), std::make_move_iterator(result_rows.begin()),
-                                 std::make_move_iterator(result_rows.end()));
-            }
-            _last_batch_bytes += batch_size;
-        } else {
-            _instance_rows_in_queue.emplace_back();
-            _result_batch_queue.push_back(std::move(result));
-            _last_batch_bytes = batch_size;
-            _arrow_data_arrival
-                    .notify_one(); // Only valid for get_arrow_batch(std::shared_ptr<Block>,)
-        }
-    } else {
-        _instance_rows_in_queue.emplace_back();
-        _result_batch_queue.push_back(std::move(result));
-        _last_batch_bytes = batch_size;
-        _arrow_data_arrival.notify_one(); // Only valid for get_arrow_batch(std::shared_ptr<Block>,)
-    }
-    _instance_rows[state->fragment_instance_id()] += num_rows;
-    _instance_rows_in_queue.back()[state->fragment_instance_id()] += num_rows;
 }
 
 template class ResultBlockBuffer<GetArrowResultBatchCtx>;

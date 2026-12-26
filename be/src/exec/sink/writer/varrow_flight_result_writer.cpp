@@ -21,16 +21,11 @@
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gen_cpp/internal_service.pb.h>
 
-#include <algorithm>
 #include <utility>
 
 #include "common/cast_set.h"
 #include "core/block/block.h"
-#include "core/data_type/data_type_array.h"
-#include "core/data_type/data_type_map.h"
-#include "core/data_type/data_type_nullable.h"
-#include "core/data_type/data_type_struct.h"
-#include "exprs/vexpr.h"
+#include "core/value/quantile_state.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/query_context.h"
 #include "runtime/result_block_buffer.h"
@@ -113,33 +108,10 @@ Status ArrowFlightResultBlockBuffer::get_schema(std::shared_ptr<arrow::Schema>* 
                                              print_id(_fragment_id), _status));
 }
 
-// Arrow maps QUANTILE_STATE, HLL and ordinary binary values to the same
-// storage type. Inspect the Doris expressions before the sender is published.
-static bool contains_quantile_state(const DataTypePtr& type) {
-    const auto nested = remove_nullable(type);
-    if (const auto* array = typeid_cast<const DataTypeArray*>(nested.get())) {
-        return contains_quantile_state(array->get_nested_type());
-    }
-    if (const auto* map = typeid_cast<const DataTypeMap*>(nested.get())) {
-        return contains_quantile_state(map->get_key_type()) ||
-               contains_quantile_state(map->get_value_type());
-    }
-    if (const auto* tuple = typeid_cast<const DataTypeStruct*>(nested.get())) {
-        return std::ranges::any_of(tuple->get_elements(), contains_quantile_state);
-    }
-    return nested->get_primitive_type() == TYPE_QUANTILE_STATE;
-}
-
 ArrowFlightResultBlockBuffer::ArrowFlightResultBlockBuffer(TUniqueId id, RuntimeState* state,
                                                            std::shared_ptr<arrow::Schema> schema,
-                                                           int buffer_size,
-                                                           const VExprContextSPtrs& output_exprs)
-        : ResultBlockBuffer<GetArrowResultBatchCtx>(
-                  id, state, buffer_size,
-                  std::ranges::any_of(output_exprs,
-                                      [](const auto& expr) {
-                                          return contains_quantile_state(expr->root()->data_type());
-                                      })),
+                                                           int buffer_size)
+        : ResultBlockBuffer<GetArrowResultBatchCtx>(id, state, buffer_size),
           _arrow_schema(std::move(schema)),
           _profile("ResultBlockBuffer " + print_id(_fragment_id)),
           _timezone_obj(state->timezone_obj()),
@@ -232,6 +204,19 @@ void VArrowFlightResultWriter::_init_profile() {
     _bytes_sent_counter = ADD_COUNTER(_parent_profile, "BytesSent", TUnit::BYTES);
 }
 
+// Copy each distinct digest under the result tracker while the producer still
+// owns the originals. Finish compression before add_batch takes the queue lock.
+static Status prepare_flight_batch(const Block& input, std::shared_ptr<Block>& owned) {
+    RETURN_IF_CATCH_EXCEPTION({
+        MutableBlock batch(input.clone_empty());
+        RETURN_IF_ERROR(batch.merge_ignore_overflow(input));
+        QuantileState::detach_digests(batch, 0);
+        owned = Block::create_shared();
+        owned->swap(batch.to_block());
+        return QuantileState::prepare_for_serialization(*owned);
+    });
+}
+
 Status VArrowFlightResultWriter::write(RuntimeState* state, Block& input_block) {
     SCOPED_TIMER(_append_row_batch_timer);
     Status status = Status::OK();
@@ -251,19 +236,28 @@ Status VArrowFlightResultWriter::write(RuntimeState* state, Block& input_block) 
         return Status::OK();
     }
 
-    auto output_block = Block::create_shared();
-    output_block->swap(block);
-    auto num_rows = output_block->rows();
-    uint64_t bytes_sent = output_block->bytes();
     {
-        SCOPED_TIMER(_result_send_timer);
-        status = _sinker->add_batch(state, output_block);
-    }
-    if (status.ok()) {
-        _written_rows += num_rows;
-        _bytes_sent += bytes_sent;
-    } else {
-        LOG(WARNING) << "append result batch to sink failed.";
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_sinker->mem_tracker());
+        std::shared_ptr<Block> output_block;
+        status = prepare_flight_batch(block, output_block);
+        if (!status.ok()) {
+            _sinker->cancel(status);
+            return status;
+        }
+
+        auto num_rows = output_block->rows();
+        // arrow::RecordBatch without `nbytes()` in C++
+        uint64_t bytes_sent = output_block->bytes();
+        {
+            SCOPED_TIMER(_result_send_timer);
+            status = _sinker->add_batch(state, output_block);
+            if (status.ok()) {
+                _written_rows += num_rows;
+                _bytes_sent += bytes_sent;
+            } else {
+                LOG(WARNING) << "append result batch to sink failed.";
+            }
+        }
     }
     return status;
 }

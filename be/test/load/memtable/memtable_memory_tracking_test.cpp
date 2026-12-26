@@ -24,6 +24,7 @@
 
 #include "common/config.h"
 #include "core/column/column_complex.h"
+#include "core/column/column_string.h"
 #include "core/value/quantile_state.h"
 #include "exprs/aggregate/aggregate_function_min_max.h"
 #include "load/delta_writer/delta_writer_context.h"
@@ -208,6 +209,21 @@ TEST(QuantileMemTableTest, SharesOnlyWithinOneDestinationBatch) {
     ASSERT_TRUE(first->insert(&input, rows).ok());
     ASSERT_TRUE(second->insert(&input, rows).ok());
     verify_quantile_destinations(source, std::move(first), std::move(second), load);
+
+    // The columns fit a second append. Only copying the 4096 pending samples
+    // exceeds the remaining write budget. Keep the first batch intact.
+    auto table = make_table(3);
+    ASSERT_TRUE(table->insert(&input, rows).ok());
+    const auto refs = source._tdigest_ptr.use_count();
+    const auto write = load->write_tracker();
+    const auto limit = write->limit();
+    write->set_limit(write->consumption() + 16 * 1024);
+    auto st = table->insert(&input, rows);
+    write->set_limit(limit);
+    ASSERT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, st.code()) << st;
+    EXPECT_EQ(2, table->_input_mutable_block.rows());
+    EXPECT_EQ(2, table->_input_mutable_block.get_column_by_position(1)->size());
+    EXPECT_EQ(refs, source._tdigest_ptr.use_count());
 }
 
 TEST_P(MemTableMemoryTrackingTest, BatchedAllocationDiagnostics) {
@@ -503,7 +519,7 @@ protected:
         EXPECT_EQ(_writer->_flush_token->get_stats().flush_finish_count.load(), 0);
     }
 
-    void init_string_writer() {
+    void init_string_writer(size_t value_size = 1024) {
         TabletSchemaPB schema_pb;
         schema_pb.set_keys_type(AGG_KEYS);
         testutil::add_column_pb(&schema_pb, 0, "k", "INT", true, false);
@@ -519,7 +535,7 @@ protected:
         auto columns = _input.mutate_columns_scoped();
         int32_t key = 1;
         columns.mutable_columns()[0]->insert_data(reinterpret_cast<const char*>(&key), 0);
-        const std::string value(1024, 'v');
+        const std::string value(value_size, 'v');
         columns.mutable_columns()[1]->insert_data(value.data(), value.size());
         columns.mutable_columns()[2]->insert_data(value.data(), value.size());
         _rows.row_idxs = {0};
@@ -621,6 +637,31 @@ TEST_P(MemTableWriterAllocationFailureTest, RepackFailureDiscardsMemTableBeforeP
 
 INSTANTIATE_TEST_SUITE_P(MemoryAndOtherErrors, MemTableWriterAllocationFailureTest,
                          testing::Values(ErrorCode::MEM_ALLOC_FAILED, ErrorCode::INTERNAL_ERROR));
+
+TEST_F(MemTableWriterFailureTest, PartialStringAppendDiscardsTableWithoutTruncatingColumns) {
+    ASSERT_NO_FATAL_FAILURE(init_string_writer(3072));
+    ASSERT_TRUE(_writer->write(&_input, _rows).ok());
+    auto failed = _writer->_mem_table;
+    auto tracker = failed->mem_tracker();
+    auto write = failed->resource_ctx()->memory_context()->mem_tracker()->write_tracker();
+    const auto& strings = assert_cast<const ColumnString&>(
+            *failed->_input_mutable_block.get_column_by_position(1));
+    // A second append fits the offsets but must grow the chars buffer.
+    const size_t bytes = strings.get_chars().size();
+    ASSERT_LT(strings.get_chars().capacity(), 2 * bytes);
+    ASSERT_GE(strings.get_offsets().capacity(), 2 * strings.size());
+    const auto limit = write->limit();
+    write->set_limit(write->consumption() + 1);
+    auto st = _writer->write(&_input, _rows);
+    write->set_limit(limit);
+    ASSERT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, st.code()) << st;
+    EXPECT_NE(failed, _writer->_mem_table);
+    EXPECT_EQ(2, strings.get_offsets().size());
+    EXPECT_EQ(bytes, strings.get_chars().size());
+    failed.reset();
+    EXPECT_EQ(0, tracker->consumption());
+    check_pressure_flush();
+}
 
 TEST_F(MemTableWriterFailureTest, FirstStringAddFailureDestroysAllConstructedStates) {
     using First = TestStringMinData<false, true>;
