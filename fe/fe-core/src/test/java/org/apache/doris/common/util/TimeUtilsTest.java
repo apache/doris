@@ -261,7 +261,9 @@ public class TimeUtilsTest {
         result = TimeUtils.convertStringToDateTimeV2("1899-12-31 23:59:59.000", 3);
         Assertions.assertEquals(133687385164611584L, result);
         result = TimeUtils.convertStringToDateTimeV2("9999-12-31 23:59:59.123456", 6);
-        Assertions.assertEquals(703674213003812984L, result);
+        Assertions.assertEquals(TimeUtils.convertToDateTimeV2(9999, 12, 31, 23, 59, 59, 123456), result);
+        result = TimeUtils.convertStringToDateTimeV2("2024-03-01 12:34:56.000001", 6);
+        Assertions.assertEquals(TimeUtils.convertToDateTimeV2(2024, 3, 1, 12, 34, 56, 1), result);
 
         ExceptionChecker.expectThrows(DateTimeParseException.class,
                 () -> TimeUtils.convertStringToDateTimeV2("2021-1-1", 0));
