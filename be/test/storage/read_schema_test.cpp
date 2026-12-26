@@ -82,7 +82,7 @@ TabletSchemaSPtr create_changelog_schema_with_colliding_names() {
             14, changelog::build_before_column_name(changelog::build_before_column_name("v"))));
     for (const auto& [uid, name] :
          {std::pair {15, CHANGELOG_TSO_COL}, std::pair {16, CHANGELOG_LSN_COL},
-          std::pair {17, CHANGELOG_OP_COL}}) {
+          std::pair {17, CHANGELOG_OP_COL}, std::pair {18, CHANGELOG_PREV_COMMIT_TSO_COL}}) {
         auto column = create_int_column(uid, name);
         column->set_type(FieldType::OLAP_FIELD_TYPE_BIGINT);
         column->set_length(sizeof(int64_t));
