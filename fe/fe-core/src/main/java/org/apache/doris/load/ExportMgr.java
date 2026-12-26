@@ -17,8 +17,11 @@
 
 package org.apache.doris.load;
 
+import org.apache.doris.analysis.BrokerDesc;
+import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.InternalBucketProtection;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.CaseSensibility;
@@ -117,13 +120,13 @@ public class ExportMgr {
         try {
             // delete existing files
             if (Boolean.parseBoolean(job.getDeleteExistingFiles())) {
-                // Concrete filesystems only accept their native schemes; normalize legacy
-                // compatibility schemes (e.g. cos:// with s3.* properties) before crossing
-                // the plugin boundary.
-                String exportPath = job.getBrokerDesc().getFileLocation(job.getExportPath());
-                try (org.apache.doris.filesystem.FileSystem fs =
-                        FileSystemFactory.getFileSystem(job.getBrokerDesc())) {
-                    fs.delete(Location.of(FileSystemUtil.extractParentDirectory(exportPath)), true);
+                BrokerDesc broker = job.getBrokerDesc();
+                String directory = FileSystemUtil.extractParentDirectory(broker.getFileLocation(job.getExportPath()));
+                if (broker.getStorageType() == StorageType.S3) {
+                    InternalBucketProtection.checkAccess(broker.getStorageAdapter(), directory);
+                }
+                try (org.apache.doris.filesystem.FileSystem fs = FileSystemFactory.getFileSystem(broker)) {
+                    fs.delete(Location.of(directory), true);
                 } catch (java.io.IOException e) {
                     throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
                 }

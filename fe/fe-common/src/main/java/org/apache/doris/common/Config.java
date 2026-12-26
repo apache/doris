@@ -3557,6 +3557,10 @@ public class Config extends ConfigBase {
     @ConfField
     public static int cloud_cluster_check_interval_second = 10;
 
+    @ConfField(description = "In cloud mode, block direct access to internal object storage endpoints and buckets "
+            + "from S3 and HTTP TVFs, OUTFILE and EXPORT. Enabled by default. Requires a restart.")
+    public static boolean enable_internal_bucket_protection = true;
+
     @ConfField
     public static String cloud_sql_server_cluster_name = "RESERVED_CLUSTER_NAME_FOR_SQL_SERVER";
 

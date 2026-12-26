@@ -19,6 +19,7 @@ package org.apache.doris.tablefunction;
 
 import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.StorageBackend.StorageType;
+import org.apache.doris.catalog.InternalBucketProtection;
 import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.datasource.storage.StorageAdapter;
@@ -82,6 +83,7 @@ public class HttpTableValuedFunction extends ExternalFileTableValuedFunction {
     }
 
     private TBrokerFileStatus getHttpFileStatus(String fileUrl) throws Exception {
+        InternalBucketProtection.checkHttpAccess(fileUrl);
         try {
             SecurityChecker.getInstance().startSSRFChecking(fileUrl);
             return new TBrokerFileStatus(fileUrl, false,

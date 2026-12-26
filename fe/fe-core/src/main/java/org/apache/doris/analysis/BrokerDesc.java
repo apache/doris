@@ -18,6 +18,7 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.analysis.StorageBackend.StorageType;
+import org.apache.doris.catalog.InternalBucketProtection;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
@@ -141,12 +142,18 @@ public class BrokerDesc extends StorageDesc implements Writable {
                 throw new AnalysisException("HDFS export destinations require a remote Hadoop filesystem URI");
             }
         }
-        // BE parses HTTP(S) paths as path-style, while FE defaults to virtual-hosted parsing.
-        // Preserve the path spelling expected by each writer.
-        if (type == StorageType.S3
-                && !StringUtils.startsWithIgnoreCase(location, "http://")
-                && !StringUtils.startsWithIgnoreCase(location, "https://")) {
-            return getFileLocation(location);
+        if (type == StorageType.S3) {
+            boolean http = StringUtils.startsWithIgnoreCase(location, "http://")
+                    || StringUtils.startsWithIgnoreCase(location, "https://");
+
+            // HTTP(S) only needs parsing for the access check.
+            if (http && !InternalBucketProtection.enabled()) {
+                return location;
+            }
+
+            String destination = getFileLocation(location);
+            InternalBucketProtection.checkAccess(storageAdapter, destination);
+            return http ? location : destination;
         }
         return location;
     }

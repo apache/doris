@@ -41,6 +41,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 
@@ -66,6 +67,8 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
                 return;
             }
             long start = System.currentTimeMillis();
+            Consumer<Cloud.InstanceInfoPB> refreshBuckets =
+                    Env.getCurrentEnv().getStorageVaultMgr().getInternalBuckets().beginRefresh();
             Cloud.GetInstanceResponse response = cloudSystemInfoService.getCloudInstance();
             if (!isResponseValid(response)) {
                 return;
@@ -85,6 +88,9 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
             }
             cloudSystemInfoService.setInstanceStatus(instance.getStatus());
             syncStorageVault(instance);
+            if (response.hasInstance()) {
+                refreshBuckets.accept(instance);
+            }
             processVirtualClusters(instance.getClustersList());
             // Add a log message to indicate that this thread is operating normally.
             LOG.info("finished to cloud instance checker. cost: {} ms",

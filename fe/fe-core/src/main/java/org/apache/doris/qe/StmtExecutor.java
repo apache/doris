@@ -34,6 +34,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.FsBroker;
+import org.apache.doris.catalog.InternalBucketProtection;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
@@ -2146,6 +2147,10 @@ public class StmtExecutor {
         // Concrete filesystems only accept their native schemes; normalize legacy compatibility
         // schemes (e.g. cos:// with s3.* properties) before crossing the plugin boundary.
         String filePath = execution.getFileLocation(outFileClause.getFilePath());
+        String directory = FileSystemUtil.extractParentDirectory(filePath);
+        if (execution.getStorageType() == StorageType.S3) {
+            InternalBucketProtection.checkAccess(execution.getStorageAdapter(), directory);
+        }
         try (org.apache.doris.filesystem.FileSystem fs =
                 FileSystemFactory.getFileSystem(execution)) {
             // Recheck cancellation before deleting output that the query can no longer replace.
@@ -2153,7 +2158,7 @@ public class StmtExecutor {
             if (cancelReason != null) {
                 throw new UserException(cancelReason.getErrorMsg());
             }
-            fs.delete(Location.of(FileSystemUtil.extractParentDirectory(filePath)), true);
+            fs.delete(Location.of(directory), true);
         } catch (java.io.IOException e) {
             throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
         }

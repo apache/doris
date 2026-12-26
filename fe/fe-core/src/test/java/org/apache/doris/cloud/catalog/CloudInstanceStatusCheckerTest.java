@@ -19,6 +19,7 @@ package org.apache.doris.cloud.catalog;
 
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.InternalBucketProtection;
 import org.apache.doris.catalog.StorageVaultMgr;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.cloud.CacheHotspotManager;
@@ -27,6 +28,7 @@ import org.apache.doris.cloud.OnTablesFilter.TableFilterRule;
 import org.apache.doris.cloud.OnTablesFilter.TableFilterRule.RuleType;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
@@ -77,7 +79,7 @@ public class CloudInstanceStatusCheckerTest {
         AtomicLong nextId = new AtomicLong(10000L);
         Mockito.when(cloudEnv.getNextId()).thenAnswer(invocation -> nextId.incrementAndGet());
         Mockito.when(cloudEnv.getEditLog()).thenReturn(Mockito.mock(EditLog.class));
-        Mockito.when(cloudEnv.getStorageVaultMgr()).thenReturn(Mockito.mock(StorageVaultMgr.class));
+        Mockito.when(cloudEnv.getStorageVaultMgr()).thenReturn(new StorageVaultMgr(cloudSystemInfoService));
         Mockito.when(cloudEnv.getCacheHotspotMgr()).thenReturn(cacheHotspotManager);
         Mockito.when(cloudEnv.isMaster()).thenReturn(false);
 
@@ -93,6 +95,21 @@ public class CloudInstanceStatusCheckerTest {
             mockedEnv.close();
         }
         Config.cloud_unique_id = originalCloudUniqueId;
+    }
+
+    @Test
+    public void testRefreshLegacyBucketsWithoutNamedVaultsOnFollower() throws Exception {
+        Cloud.GetInstanceResponse response = Cloud.GetInstanceResponse.newBuilder()
+                .setStatus(Cloud.MetaServiceResponseStatus.newBuilder().setCode(Cloud.MetaServiceCode.OK))
+                .setInstance(Cloud.InstanceInfoPB.newBuilder().addObjInfo(Cloud.ObjectStoreInfoPB.newBuilder()
+                        .setEndpoint("store.example.com").setBucket("internal"))).build();
+        Mockito.doReturn(response).when(cloudSystemInfoService).getCloudInstance();
+        new CloudInstanceStatusChecker(cloudSystemInfoService).runAfterCatalogReady();
+
+        InternalBucketProtection.checkHttpAccess("https://store.example.com/external/file");
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> InternalBucketProtection.checkHttpAccess("https://store.example.com/internal/file"));
+        Assertions.assertTrue(error.getMessage().contains("Direct access to an internal storage bucket"));
     }
 
     @Test
