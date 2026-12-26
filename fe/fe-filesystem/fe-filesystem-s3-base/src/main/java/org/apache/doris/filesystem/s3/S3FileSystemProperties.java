@@ -34,8 +34,11 @@ import lombok.Getter;
 import org.apache.commons.lang3.StringUtils;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -70,6 +73,12 @@ public final class S3FileSystemProperties
     public static final String DEFAULT_REQUEST_TIMEOUT_MS = "3000";
     public static final String DEFAULT_CONNECTION_TIMEOUT_MS = "1000";
     public static final String DEFAULT_CREDENTIALS_PROVIDER_TYPE = "DEFAULT";
+
+    private static final Set<String> CREDENTIAL_KEYS = Set.of(ACCESS_KEY, SECRET_KEY, SESSION_TOKEN);
+
+    private enum CredentialSource {
+        STORAGE, GLUE, REST
+    }
 
     private static final Pattern[] ENDPOINT_PATTERNS = new Pattern[] {
             Pattern.compile(
@@ -121,8 +130,9 @@ public final class S3FileSystemProperties
     private String secretKey = "";
 
     @Getter
+    // Raw provider options reach Iceberg too; the Glue token must survive the S3 fallback.
     @ConnectorProperty(names = {SESSION_TOKEN, "AWS_TOKEN", "session_token",
-            "aws.glue.session-token",
+            "aws.glue.session-token", "client.credentials-provider.glue.session_token", "glue.session_token",
             "s3.session-token", "iceberg.rest.session-token"},
             required = false,
             sensitive = true,
@@ -196,8 +206,9 @@ public final class S3FileSystemProperties
 
     private S3FileSystemProperties(Map<String, String> rawProperties) {
         this.rawProperties = Collections.unmodifiableMap(new HashMap<>(rawProperties));
-        this.matchedProperties = Collections.unmodifiableMap(collectMatchedProperties(rawProperties));
-        ConnectorPropertiesUtils.bindConnectorProperties(this, rawProperties);
+        Map<String, String> bindingProperties = selectCredentialSource(rawProperties);
+        this.matchedProperties = Collections.unmodifiableMap(collectMatchedProperties(bindingProperties));
+        ConnectorPropertiesUtils.bindConnectorProperties(this, bindingProperties);
         normalizeForLegacyS3Compatibility();
     }
 
@@ -211,11 +222,7 @@ public final class S3FileSystemProperties
     @Override
     public void validate() {
         S3CompatSignals.rejectNativeGcpCredentials(rawProperties);
-        new ParamRules()
-                .requireTogether(new String[] {accessKey, secretKey},
-                        "s3.access_key and s3.secret_key must be set together")
-                .requireAllIfPresent(sessionToken, new String[] {accessKey, secretKey},
-                        "s3.session_token requires s3.access_key and s3.secret_key")
+        credentialRules()
                 .requireAllIfPresent(externalId, new String[] {roleArn},
                         "s3.external_id must be used together with s3.role_arn")
                 .check(this::hasUnsupportedCredentialsProviderType,
@@ -345,6 +352,20 @@ public final class S3FileSystemProperties
         return Collections.unmodifiableMap(cfg);
     }
 
+    /** Checks credential presence at DDL time without requiring a particular storage endpoint or provider. */
+    public static void validateCredentialTuple(Map<String, String> properties) {
+        // ALTER must reject the same source-resolved tuple before publishing it, not on the next lazy rebuild.
+        new S3FileSystemProperties(properties).credentialRules().validate("Invalid S3 filesystem properties");
+    }
+
+    private ParamRules credentialRules() {
+        return new ParamRules()
+                .requireTogether(new String[] {accessKey, secretKey},
+                        "s3.access_key and s3.secret_key must be set together")
+                .requireAllIfPresent(sessionToken, new String[] {accessKey, secretKey},
+                        "s3.session_token requires s3.access_key and s3.secret_key");
+    }
+
     public S3CredentialsProviderType getCredentialsProviderType() {
         return S3CredentialsProviderType.fromString(credentialsProviderType);
     }
@@ -375,6 +396,40 @@ public final class S3FileSystemProperties
         } catch (IllegalArgumentException e) {
             return true;
         }
+    }
+
+    private static Map<String, String> selectCredentialSource(Map<String, String> rawProperties) {
+        List<String> aliases = new ArrayList<>();
+        for (Field field : ConnectorPropertiesUtils.getConnectorProperties(S3FileSystemProperties.class)) {
+            ConnectorProperty property = field.getAnnotation(ConnectorProperty.class);
+            if (CREDENTIAL_KEYS.contains(property.names()[0])) {
+                Collections.addAll(aliases, property.names());
+            }
+        }
+        // A token belongs to its key pair: metadata aliases must not complete a partial storage tuple.
+        CredentialSource source = aliases.stream()
+                .filter(alias -> StringUtils.isNotBlank(rawProperties.get(alias)))
+                .map(S3FileSystemProperties::credentialSource)
+                .min(Comparator.naturalOrder())
+                .orElse(CredentialSource.STORAGE);
+        Map<String, String> selected = new HashMap<>(rawProperties);
+        for (String alias : aliases) {
+            if (credentialSource(alias) != source) {
+                selected.remove(alias);
+            }
+        }
+        return selected;
+    }
+
+    private static CredentialSource credentialSource(String alias) {
+        if (alias.startsWith("glue.") || alias.startsWith("aws.glue.")
+                || alias.startsWith("client.credentials-provider.glue.")) {
+            return CredentialSource.GLUE;
+        }
+        if (alias.startsWith("iceberg.rest.")) {
+            return CredentialSource.REST;
+        }
+        return CredentialSource.STORAGE;
     }
 
     private static Map<String, String> collectMatchedProperties(Map<String, String> rawProperties) {

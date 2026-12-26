@@ -40,6 +40,7 @@ import org.apache.doris.filesystem.properties.BackendStorageKind;
 import org.apache.doris.filesystem.properties.BackendStorageProperties;
 import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.filesystem.properties.StorageProperties;
+import org.apache.doris.filesystem.s3.S3FileSystemProperties;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TExprNode;
@@ -83,6 +84,7 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
@@ -1559,6 +1561,35 @@ public class IcebergWritePlanProviderTest {
                 "vended-only key must be present in the write sink's hadoop_config (H-1 overlay)");
         Assertions.assertEquals("us-east-1", sink.getHadoopConfig().get("AWS_REGION"),
                 "static-only key must remain alongside the vended overlay");
+    }
+
+    @Test
+    void writeSinkConvertsOneRenewedSessionDespiteOldAliases() {
+        assertWriteSession("s3://bucket/table/data", "new");
+        assertWriteSession("s3://bucket/external/data", "old");
+    }
+
+    private void assertWriteSession(String location, String expected) {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
+        table.updateProperties().set(TableProperties.WRITE_DATA_LOCATION, location).commit();
+        Map<String, String> options = Map.of("s3.endpoint", "https://storage.example.invalid",
+                "client.region", "us-east-1", "s3.access_key", "old-id", "s3.secret_key", "old-secret",
+                "s3.session_token", "old-token");
+        Map<String, String> session = Map.of("s3.access-key-id", "new-id", "s3.secret-access-key", "new-secret",
+                "s3.session-token", "new-token");
+        RecordingConnectorContext ctx = new RecordingConnectorContext();
+        ctx.vendConverter = raw -> S3FileSystemProperties.of(raw).toMap();
+        S3FileIO original = new S3FileIO();
+        original.initialize(options);
+        try (FileIO io = new VendedS3FileIO(original, "s3://bucket/table", options, () -> session)) {
+            Table wrapped = new BaseTable(new IcebergAuthenticatedTableOperations(
+                    ((HasTableOperations) table).operations(), io), table.name());
+            Map<String, String> config = planSink(wrapped, ctx,
+                    new WriteHandle(new IcebergTableHandle("db1", "t2")), restVendedProps()).getHadoopConfig();
+            Assertions.assertEquals(expected + "-id", config.get("AWS_ACCESS_KEY"));
+            Assertions.assertEquals(expected + "-secret", config.get("AWS_SECRET_KEY"));
+            Assertions.assertEquals(expected + "-token", config.get("AWS_TOKEN"));
+        }
     }
 
     private static Map<String, String> restVendedProps() {

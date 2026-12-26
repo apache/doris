@@ -14,22 +14,22 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-import java.util.concurrent.ThreadLocalRandom
 suite("test_s3tables_insert_overwrite", "p2,external") {
-    // disable this test by default, glue + s3table is recommended
-    def run_test = false;
-    if (!run_test) {
-        return;
+    // Native S3 Tables requires a dedicated test namespace, independent of the Glue REST suites.
+    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableNativeS3TablesTest"))) {
+        logger.info("SKIP native S3 Tables writes (enableNativeS3TablesTest is off)")
+        return
     }
+    // The provisioned namespace is shared. Clean up only tables created by this run.
+    String suffix = UUID.randomUUID().toString().replace("-", "")
+    List<String> createdTables = []
     def format_compressions = ["parquet_zstd", "orc_zlib"]
 
-    def q01 = { String format_compression, String catalog_name ->
+    def q01 = { String format_compression ->
         def parts = format_compression.split("_")
         def format = parts[0]
         def compression = parts[1]
-        def all_types_table = "iceberg_overwrite_all_types_${format_compression}_master"
-        def all_types_partition_table = "iceberg_overwrite_types_par_${format_compression}_master_2"
-        sql """ DROP TABLE IF EXISTS `${all_types_table}`; """
+        def all_types_table = "all_types_${format_compression}_${suffix}"
         sql """
         CREATE TABLE `${all_types_table}`(
           `boolean_col` boolean,
@@ -87,6 +87,7 @@ suite("test_s3tables_insert_overwrite", "p2,external") {
             "write-format"=${format}
           )
         """
+        createdTables.add(all_types_table)
 
         sql """
         INSERT OVERWRITE table ${all_types_table}
@@ -320,16 +321,13 @@ suite("test_s3tables_insert_overwrite", "p2,external") {
         order_qt_q03 """ select * from ${all_types_table};
         """
 
-        sql """ DROP TABLE ${all_types_table}; """
     }
 
-    def q03 = { String format_compression, String catalog_name ->
+    def q03 = { String format_compression ->
         def parts = format_compression.split("_")
         def format = parts[0]
         def compression = parts[1]
-        def all_types_table = "iceberg_overwrite_all_types_${format_compression}_master"
-        def all_types_partition_table = "iceberg_overwrite_types_par_${format_compression}_master_"+ThreadLocalRandom.current().nextInt(1000)
-        sql """ DROP TABLE IF EXISTS `${all_types_partition_table}`; """
+        def all_types_partition_table = "partition_types_${format_compression}_${suffix}"
         sql """
         CREATE TABLE `${all_types_partition_table}`(
           `boolean_col` boolean,
@@ -388,6 +386,7 @@ suite("test_s3tables_insert_overwrite", "p2,external") {
             "write-format"=${format}
           );
         """
+        createdTables.add(all_types_partition_table)
 
         sql """
         INSERT OVERWRITE TABLE ${all_types_partition_table}
@@ -622,34 +621,27 @@ suite("test_s3tables_insert_overwrite", "p2,external") {
         order_qt_q03 """ select * from ${all_types_partition_table};
         """
 
-        sql """ DROP TABLE ${all_types_partition_table}; """
     }
 
-    String enabled = context.config.otherConfigs.get("enableExternalIcebergTest")
-    if (enabled == null || !enabled.equalsIgnoreCase("true")) {
-        logger.info("disable iceberg test")
-        return
-    }
-
-    String catalog_name = "test_s3tables_insert_overwrite"
-    String props = context.config.otherConfigs.get("icebergS3TablesCatalog")
-    sql """drop catalog if exists ${catalog_name};"""
-    sql """
-        create catalog ${catalog_name} properties (
-            ${props}
-        );
-    """
-
-    sql """ switch ${catalog_name};"""
-    sql """ use my_namespace;""" 
+    // Use a provisioned catalog so the framework never logs credential-bearing CREATE statements.
+    String catalog_name = requireConf("icebergNativeS3TablesCatalogName")
+    String namespace = requireConf("icebergS3TablesNamespace")
+    assertTrue(catalog_name ==~ /[a-zA-Z_][a-zA-Z_0-9]*/)
+    assertTrue(namespace ==~ /[a-z0-9_]+/)
+    sql "switch ${catalog_name}"
+    assertTrue(sql("show catalog ${catalog_name}").any {
+        it[0].equalsIgnoreCase("iceberg.catalog.type") && it[1].equalsIgnoreCase("s3tables")
+    })
+    sql "use `${namespace}`"
     sql """ set enable_fallback_to_original_planner=false """
 
     try {
         for (String format_compression in format_compressions) {
             logger.info("Process format_compression " + format_compression)
-            q01(format_compression, catalog_name)
-            q03(format_compression, catalog_name)
+            q01(format_compression)
+            q03(format_compression)
         }
     } finally {
+        createdTables.reverseEach { table -> sql "drop table if exists ${table}" }
     }
 }

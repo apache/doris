@@ -64,4 +64,29 @@ suite("iceberg_schema_change_with_branch_tag", "p0,external") {
     qt_select_branch2 """ select * from test_schema_change_with_branch_tag@branch(test_branch) """
     qt_select_tag """ select * from test_schema_change_with_branch_tag FOR VERSION AS OF 'test_tag' """
     qt_select_tag2 """ select * from test_schema_change_with_branch_tag@tag(test_tag) """
+
+    // A tag pins its schema, while a branch on the same manifest follows the current field IDs.
+    String history = "test_schema_change_with_branch_tag"
+    sql "set enable_sql_cache=false"
+    sql "alter table ${history} rename column id retained_id"
+    sql "alter table ${history} add column id int"
+    sql "insert into ${history} (retained_id, id) values (4, 44)"
+    String joined = """
+        select m.retained_id, m.id, b.retained_id, b.id, t.id
+        from ${history} m
+        left join ${history}@branch(test_branch) b on m.retained_id=b.retained_id
+        left join ${history}@tag(test_tag) t on m.retained_id=t.id
+        order by m.retained_id
+    """
+    def expected = [[1, null, 1, null, 1], [2, null, 2, null, 2], [3, null, 3, null, 3],
+                    [4, 44, null, null, null]]
+    assertEquals(expected, sql(joined))
+    spark_iceberg """alter table demo.test_db.${history} set tblproperties
+        ('schema.name-mapping.default'='[{"field-id":1,"names":["id"]},{"field-id":3,"names":["retained_id"]}]')"""
+    sql "refresh table ${history}"
+    2.times {
+        assertEquals(expected, sql(joined))
+        assertEquals([[4]], sql("select retained_id from ${history} where id=44"))
+        assertEquals([[2]], sql("select count(*) from ${history}\$snapshots").collect { [it[0] as int] })
+    }
 }

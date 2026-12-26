@@ -101,6 +101,12 @@ suite("test_fluss_lake_only", "p0,external") {
     // lake_log got four rows before the tiering service was stopped and two
     // after. Reading the lake alone must return the first four: a $lake that
     // quietly fell back to the fluss read would return all six.
+    checkPaimonReaders { check ->
+        check("select id,name from lake_log\$lake order by id",
+                [[1,"lake1"],[2,"lake2"],[3,"lake3"],[4,"lake4"]])
+        check("select id from lake_log\$lake where id>4", [])
+        check("select count(*),sum(id) from lake_log\$lake where id>=3", [[2,7]])
+    }
     order_qt_lake_rows """select id, name, price from lake_log\$lake"""
 
     // --- the lake table is this table's columns and no others ----------------

@@ -2096,7 +2096,9 @@ TEST(ColumnMapperConstantTest, ByFieldIdDoesNotTreatSameNameDifferentIdAsRowLine
             field_id_col("_last_updated_sequence_number", 101, make_nullable(i64()), 1),
     };
 
-    TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    // The ID check must distinguish physical V2 fields even when lineage recognition is active.
+    TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID,
+                              .enable_row_lineage_virtual_columns = true});
     ASSERT_TRUE(mapper.create_mapping(table_schema, {}, file_schema).ok());
 
     ASSERT_EQ(mapper.mappings().size(), 2);
@@ -2108,6 +2110,55 @@ TEST(ColumnMapperConstantTest, ByFieldIdDoesNotTreatSameNameDifferentIdAsRowLine
                    "_last_updated_sequence_number", make_nullable(i64()), make_nullable(i64()));
     EXPECT_EQ(mapper.mappings()[1].virtual_column_type, TableVirtualColumnType::INVALID);
     EXPECT_EQ(mapper.mappings()[1].filter_conversion, FilterConversionType::COPY_DIRECTLY);
+}
+
+TEST(ColumnMapperConstantTest, CurrentPartitionValuesWinOverCyclicFileAliases) {
+    auto first = field_id_col("p", 2, i32());
+    auto second = field_id_col("q", 3, i32());
+    first.is_partition_key = second.is_partition_key = true;
+    first.has_name_mapping = second.has_name_mapping = true;
+    first.name_mapping = {"q"};
+    second.name_mapping = {"p"};
+    std::map<std::string, Field> values {{"p", Field::create_field<TYPE_INT>(7)},
+                                         {"q", Field::create_field<TYPE_INT>(13)}};
+    EXPECT_EQ(find_partition_value(second, values), &values.at("q"));
+    EXPECT_EQ(find_partition_value(first, values), &values.at("p"));
+    // An older spec may omit q entirely. Its value must come from field 3 in that file.
+    values.erase("q");
+    EXPECT_EQ(find_partition_value(second, values), nullptr);
+    TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(
+            mapper.create_mapping({second, first}, values, {field_id_col("p", 3, i32(), 0)}).ok());
+    ASSERT_EQ(mapper.mappings().size(), 2);
+    EXPECT_EQ(mapper.mappings()[0].file_local_id, 0);
+    expect_constant(mapper, mapper.mappings()[1], 1, i32());
+}
+
+TEST(ColumnMapperConstantTest, FileAliasesCannotProvideSplitConstants) {
+    auto target = field_id_col("target", 9, i32());
+    target.is_partition_key = true;
+    target.has_name_mapping = true;
+    target.name_mapping = {"other"};
+    const std::map<std::string, Field> values {{"other", Field::create_field<TYPE_INT>(43)}};
+    EXPECT_EQ(find_partition_value(target, values), nullptr);
+    TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper.create_mapping({target}, values, {field_id_col("old", 9, i32(), 0)}).ok());
+    ASSERT_EQ(mapper.mappings().size(), 1);
+    EXPECT_EQ(mapper.mappings()[0].file_local_id, 0);
+    EXPECT_FALSE(mapper.mappings()[0].constant_index.has_value());
+    target.is_partition_key = false;
+    EXPECT_EQ(find_partition_value(target, values), nullptr);
+}
+
+TEST(ColumnMapperCreateMappingTest, ExplicitAliasesUseExactPhysicalSpelling) {
+    auto target = field_id_col("target", 9, i32());
+    target.has_name_mapping = true;
+    target.name_mapping = {"Code"};
+    const std::vector<ColumnDefinition> file {name_col("code", i32(), 0),
+                                              name_id_col("code", "Code", i32(), 1)};
+    EXPECT_EQ(find_column_by_name(target, file), &file[1]);
+    target.name_mapping.clear();
+    EXPECT_EQ(find_column_by_name(target, file), nullptr);
 }
 
 TEST(ColumnMapperConstantTest, PartitionAliasResolvesRenamedValue) {

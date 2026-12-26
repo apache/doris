@@ -238,6 +238,14 @@ class FetchRemoteTabletSchemaUtilTest {
             Assertions.assertTrue(result.stream().filter(entry -> entry.tablet() != narrow)
                     .allMatch(entry -> wide.contains(entry.tablet()) && entry.visibleVersion() == 2L));
 
+            SessionVariable sender = new SessionVariable();
+            sender.maxFetchRemoteTabletCount = 4;
+            session.setForwardedSessionVariables(sender.getForwardVariables());
+            List<PartitionTablets> smallPartitions = List.of(
+                    new PartitionTablets(widePartition, wide.subList(0, 4), 2L), partitions.get(1));
+            Assertions.assertEquals(sampleByPartition ? 3 : 4,
+                    FetchRemoteTabletSchemaUtil.sampleTablets(smallPartitions, sampleByPartition).size());
+
             session.maxFetchRemoteTabletCount = 1;
             List<VersionedTablet> single = FetchRemoteTabletSchemaUtil.sampleTablets(partitions, sampleByPartition);
             Assertions.assertEquals(1, single.size());

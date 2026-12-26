@@ -87,6 +87,19 @@ final class PaimonSchemaPin {
         }
     }
 
+    static String historyGeneration(Map<String, String> options) {
+        // IDs can be reused after DROP/CREATE. Keep cached history scoped to the same
+        // immutable schema and snapshot files that were validated for this statement.
+        String schema = options.get(PREFIX + "schema");
+        String snapshot = options.get(PREFIX + "snapshot");
+        if (!"data".equals(options.get(PREFIX + "shape")) || schema == null
+                || !options.containsKey(PREFIX + "schema-id")
+                || (options.containsKey(PREFIX + "snapshot-id") && snapshot == null)) {
+            return null;
+        }
+        return schema + ":" + snapshot;
+    }
+
     // Only internal file coordinates participate. They include schema and snapshot digests,
     // branch shape and fallback history. Map iteration order must not affect a cross-FE fetch.
     static String fingerprint(Map<String, String> coordinates) {

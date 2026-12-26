@@ -21,6 +21,7 @@
 #include <gen_cpp/types.pb.h>
 
 #include <algorithm>
+#include <type_traits>
 
 #include "common/config.h"
 #include "common/status.h"
@@ -329,19 +330,37 @@ Status DataTypeArraySerDe::write_column_to_arrow(const IColumn& column, const Nu
 
 namespace {
 
-template <typename WriteNested>
+template <typename Builder = arrow::ListBuilder, typename WriteNested>
 Status write_array_column_to_target(const IColumn& column, const NullMap* null_map,
                                     arrow::ArrayBuilder* array_builder, int64_t start, int64_t end,
                                     WriteNested&& write_nested) {
     const auto& array_column = assert_cast<const ColumnArray&>(column);
     const auto& offsets = array_column.get_offsets();
     const auto& nested_data = array_column.get_data();
-    auto& builder = assert_cast<arrow::ListBuilder&>(*array_builder);
+    auto& builder = assert_cast<Builder&>(*array_builder);
     auto* nested_builder = builder.value_builder();
+    size_t dimension = 0;
+    if constexpr (std::is_same_v<Builder, arrow::FixedSizeListBuilder>) {
+        dimension = assert_cast<const arrow::FixedSizeListType&>(*builder.type()).list_size();
+    }
     for (int64_t array_idx = start; array_idx < end; ++array_idx) {
         if (null_map != nullptr && (*null_map)[array_idx]) {
             RETURN_IF_ERROR(checkArrowStatus(builder.AppendNull(), column, *array_builder));
             continue;
+        }
+        // FixedSizeList has no per-row offsets. One short vector would shift all
+        // subsequent rows. AppendNull above already reserves the full child width.
+        if constexpr (std::is_same_v<Builder, arrow::FixedSizeListBuilder>) {
+            const auto actual = offsets[array_idx] - offsets[array_idx - 1];
+            if (actual != dimension) {
+                return Status::InvalidArgument(
+                        "Paimon vector dimension mismatch: expected {}, got {}", dimension, actual);
+            }
+            // Java rejects a null element when materializing a vector, even if its Arrow
+            // child field is nullable. Null parents above do not expose their children.
+            if (nested_data.has_null(offsets[array_idx - 1], offsets[array_idx])) {
+                return Status::InvalidArgument("Paimon vector cannot contain a null element");
+            }
         }
         RETURN_IF_ERROR(checkArrowStatus(builder.Append(), column, *array_builder));
         RETURN_IF_ERROR(write_nested(nested_data, nested_builder, offsets[array_idx - 1],
@@ -357,22 +376,24 @@ Status DataTypeArraySerDe::write_column_to_paimon_arrow(
         const NullMap* null_map, const std::shared_ptr<arrow::Field>& field,
         arrow::ArrayBuilder* array_builder, int64_t start, int64_t end,
         const cctz::time_zone& ctz) const {
-    // Reject an incompatible target before casting its nested schema or builder.
-    if (field->type()->id() != arrow::Type::LIST ||
-        array_builder->type()->id() != arrow::Type::LIST) {
-        return Status::InvalidArgument("Paimon array writer requires an Arrow list field");
+    const auto id = field->type()->id();
+    if ((id != arrow::Type::LIST && id != arrow::Type::FIXED_SIZE_LIST) ||
+        !field->type()->Equals(*array_builder->type())) {
+        return Status::InvalidArgument("Paimon array writer requires a matching Arrow list field");
     }
     const auto& array_type = assert_cast<const DataTypeArray&>(*type);
-    const auto& list_type = assert_cast<const arrow::ListType&>(*field->type());
-    const auto& nested_field = list_type.value_field();
-    return write_array_column_to_target(
-            column, null_map, array_builder, start, end,
-            [&](const IColumn& nested_data, arrow::ArrayBuilder* nested_builder,
-                int64_t nested_start, int64_t nested_end) {
-                return nested_serde->write_column_to_paimon_arrow(
-                        array_type.get_nested_type(), nested_data, nullptr, nested_field,
-                        nested_builder, nested_start, nested_end, ctz);
-            });
+    const auto& nested_field = field->type()->field(0);
+    auto write_nested = [&](const IColumn& nested_data, arrow::ArrayBuilder* nested_builder,
+                            int64_t nested_start, int64_t nested_end) {
+        return nested_serde->write_column_to_paimon_arrow(array_type.get_nested_type(), nested_data,
+                                                          nullptr, nested_field, nested_builder,
+                                                          nested_start, nested_end, ctz);
+    };
+    if (id == arrow::Type::FIXED_SIZE_LIST) {
+        return write_array_column_to_target<arrow::FixedSizeListBuilder>(
+                column, null_map, array_builder, start, end, write_nested);
+    }
+    return write_array_column_to_target(column, null_map, array_builder, start, end, write_nested);
 }
 
 Status DataTypeArraySerDe::write_column_to_iceberg_arrow(

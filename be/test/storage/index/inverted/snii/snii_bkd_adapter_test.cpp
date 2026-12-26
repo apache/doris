@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -50,6 +51,7 @@
 #include "storage/index/inverted/snii/staged_file_probe.h"
 #include "storage/index/inverted/snii/writer/snii_build_memory_tracker.h"
 #include "storage/key_coder.h"
+#include "storage/segment/column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 
 namespace doris::segment_v2 {
@@ -204,7 +206,8 @@ void open_index(const std::string& prefix, OpenedIndex* out) {
             nulls = &blob;
         }
     }
-    assert_ok(BkdReader::open(out->file.get(), sections, &out->reader));
+    assert_ok(BkdReader::open(out->file.get(), sections, std::numeric_limits<uint32_t>::max(),
+                              &out->reader));
     if (nulls != nullptr && nulls->length > 0) {
         assert_ok(out->file->read_at(nulls->offset, nulls->length, &out->null_bitmap_bytes));
     }
@@ -509,7 +512,7 @@ TEST_F(SniiBkdAdapterTest, ReaderAnswersComparisonPredicates) {
     write_segment(path, _meta, rows);
 
     QueryContextFixture fixture;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
 
     struct Case {
         InvertedIndexQueryType type;
@@ -559,7 +562,7 @@ TEST_F(SniiBkdAdapterTest, ReaderRefusesUnsupportedQueryTypes) {
     write_segment(path, _meta, rows);
 
     QueryContextFixture fixture;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
     auto bitmap = std::make_shared<roaring::Roaring>();
     const Status status = reader->query(fixture.context(), "c1", int64_field(1),
                                         InvertedIndexQueryType::MATCH_ANY_QUERY, bitmap);
@@ -574,7 +577,7 @@ TEST_F(SniiBkdAdapterTest, ReaderReadsTheNullBitmap) {
     write_segment(path, _meta, rows);
 
     QueryContextFixture fixture;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
     InvertedIndexQueryCacheHandle handle;
     assert_ok(reader->read_null_bitmap(fixture.context(), &handle));
     ASSERT_NE(handle.get_bitmap(), nullptr);
@@ -592,7 +595,7 @@ TEST_F(SniiBkdAdapterTest, ReaderEstimatesCardinalityWithinTheDocumentedBound) {
     write_segment(path, _meta, rows);
 
     QueryContextFixture fixture;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
 
     for (const int64_t bound : {-300, -50, 0, 100, 299}) {
         SCOPED_TRACE("less than " + std::to_string(bound));
@@ -622,9 +625,119 @@ TEST_F(SniiBkdAdapterTest, ReaderEstimatesCardinalityWithinTheDocumentedBound) {
 // reader before pushing a numeric comparison down at all).
 TEST_F(SniiBkdAdapterTest, ReaderIdentifiesAsBkd) {
     const std::string path = test_path("read_type");
-    write_segment(path, _meta, sample_rows(100, 10));
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    const std::vector<Row> rows = sample_rows(100, 10);
+    write_segment(path, _meta, rows);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
     EXPECT_EQ(reader->type(), InvertedIndexReaderType::BKD);
+}
+
+// A query that finds the index damaged must fail with INVERTED_INDEX_FILE_CORRUPTED, which makes the
+// segment iterator evaluate the predicate row by row, and must leave no answer in the query cache.
+
+// What one predicate returned, and whether the query cache now holds it.
+struct QueryOutcome {
+    Status status;
+    roaring::Roaring rows;
+    bool cached = false;
+};
+
+QueryOutcome query_snii_bkd(const std::shared_ptr<SniiBkdIndexReader>& reader,
+                            InvertedIndexQueryType type, int64_t value) {
+    QueryContextFixture fixture;
+    auto bitmap = std::make_shared<roaring::Roaring>();
+    QueryOutcome outcome;
+    outcome.status = reader->query(fixture.context(), "c1", int64_field(value), type, bitmap);
+    outcome.rows = *bitmap;
+    // The key SniiBkdIndexReader::query caches under.
+    const InvertedIndexQueryCache::CacheKey key {
+            reader->get_index_file_reader()->get_index_file_cache_key(&reader->get_index_meta()),
+            "c1", type, encode(value)};
+    InvertedIndexQueryCacheHandle handle;
+    outcome.cached = InvertedIndexQueryCache::instance()->lookup(key, &handle);
+    return outcome;
+}
+
+// The status falls back to row-by-row evaluation, names the index file, and nothing was cached.
+void expect_corrupted(const QueryOutcome& outcome, const std::string& path) {
+    const std::string message = outcome.status.to_string();
+    EXPECT_TRUE(outcome.status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << message;
+    EXPECT_NE(message.find(InvertedIndexDescriptor::get_index_file_path_v2(path)),
+              std::string::npos)
+            << message;
+    EXPECT_FALSE(outcome.cached);
+}
+
+// 40 rows that hold 0, 2, ..., 78.
+std::vector<Row> even_rows() {
+    std::vector<Row> rows;
+    for (int64_t i = 0; i < 40; ++i) {
+        rows.push_back(Row {.is_null = false, .value = 2 * i});
+    }
+    return rows;
+}
+
+// An index whose last doc id is not below the column's row count is damaged.
+TEST_F(SniiBkdAdapterTest, DocIdPastTheLastRowFailsTheQuery) {
+    const std::vector<Row> rows = even_rows();
+    const std::string path = test_path("doc_past_end");
+    write_segment(path, _meta, rows);
+    const auto type = InvertedIndexQueryType::EQUAL_QUERY;
+    const int64_t last_value = rows.back().value;
+
+    expect_corrupted(query_snii_bkd(SniiBkdIndexReader::create_shared(
+                                            &_meta, open_file_reader(path), rows.size() - 1),
+                                    type, last_value),
+                     path);
+    const QueryOutcome answered = query_snii_bkd(
+            SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size()), type,
+            last_value);
+    assert_ok(answered.status);
+    EXPECT_TRUE(answered.rows == brute_force(rows, last_value, last_value));
+}
+
+// A column inside a nested array is indexed by element. With 3000 elements in a segment of 3 rows
+// its doc ids go up to 2999, so the segment's row count alone is not a valid bound.
+TEST_F(SniiBkdAdapterTest, ColumnReaderAcceptsMoreDocIdsThanSegmentRows) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("column_reader");
+    write_segment(path, _meta, rows);
+
+    ColumnReader column_reader;
+    column_reader._meta_type = column_reader._type = kFieldType;
+    column_reader._num_rows = rows.size();
+    std::unique_ptr<IndexIterator> iterator;
+    ASSERT_NO_FATAL_FAILURE(assert_ok(
+            column_reader.new_index_iterator(open_file_reader(path), &_meta, "column_reader",
+                                             /*segment_id=*/0, /*rows_of_segment=*/3, &iterator)));
+    ASSERT_NE(iterator, nullptr);
+    auto reader = std::dynamic_pointer_cast<SniiBkdIndexReader>(
+            column_reader._index_readers.at(_meta.index_id()));
+    ASSERT_NE(reader, nullptr);
+    const QueryOutcome outcome =
+            query_snii_bkd(reader, InvertedIndexQueryType::GREATER_EQUAL_QUERY, 0);
+    assert_ok(outcome.status);
+    EXPECT_TRUE(outcome.rows == brute_force(rows, 0, std::numeric_limits<int64_t>::max()));
+}
+
+// BUILD INDEX can index a column that was added after the segment was written. The segment has no
+// pages for it, so a ConstantColumnReader, whose own row count is 0, opens the index.
+TEST_F(SniiBkdAdapterTest, ConstantColumnReaderQueriesAnIndexOfItsDefault) {
+    const std::vector<Row> rows(40, Row {.is_null = false, .value = 7});
+    const std::string path = test_path("constant_column_reader");
+    write_segment(path, _meta, rows);
+
+    ConstantColumnReader column_reader(int64_field(7), kFieldType);
+    std::unique_ptr<IndexIterator> iterator;
+    ASSERT_NO_FATAL_FAILURE(assert_ok(
+            column_reader.new_index_iterator(open_file_reader(path), &_meta, "constant_column",
+                                             /*segment_id=*/0, rows.size(), &iterator)));
+    ASSERT_NE(iterator, nullptr);
+    auto reader = std::dynamic_pointer_cast<SniiBkdIndexReader>(
+            column_reader._index_readers.at(_meta.index_id()));
+    ASSERT_NE(reader, nullptr);
+    const QueryOutcome outcome = query_snii_bkd(reader, InvertedIndexQueryType::EQUAL_QUERY, 7);
+    assert_ok(outcome.status);
+    EXPECT_EQ(outcome.rows.cardinality(), rows.size());
 }
 
 // Check factory routing for supported numeric and unsupported field types.

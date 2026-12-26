@@ -154,10 +154,9 @@ private:
 SegmentIterator::~SegmentIterator() = default;
 
 void SegmentIterator::_init_row_bitmap_by_condition_cache() {
-    // Delete bitmaps vary by read version, but the condition cache key does not.
-    auto delete_bitmap_it = _opts.delete_bitmap.find(segment_id());
-    if (delete_bitmap_it != _opts.delete_bitmap.end() && delete_bitmap_it->second != nullptr &&
-        !delete_bitmap_it->second->isEmpty()) {
+    // Ranked SEARCH can filter deleted matches inside the index, before
+    // _apply_scan_restrictions() can observe which candidates were removed.
+    if (_score_runtime && _opts.delete_bitmap.contains(segment_id())) {
         _opts.condition_cache_digest = 0;
         return;
     }
@@ -948,18 +947,26 @@ Status SegmentIterator::_apply_scan_restrictions() {
     if (_row_bitmap.isEmpty()) {
         return Status::OK();
     }
+    // The digest includes this scanner's range, but the delete bitmap covers the
+    // entire segment. Only deletions inside the range can affect this cache entry.
+    if (!_opts.row_ranges.is_empty()) {
+        _row_bitmap &= RowRanges::ranges_to_roaring(_opts.row_ranges);
+    }
+
     auto delete_bitmap_it = _opts.delete_bitmap.find(segment_id());
     if (delete_bitmap_it != _opts.delete_bitmap.end() && delete_bitmap_it->second != nullptr) {
-        size_t pre_size = _row_bitmap.cardinality();
+        const auto pre_size = _row_bitmap.cardinality();
         _row_bitmap -= *delete_bitmap_it->second;
-        _opts.stats->rows_del_by_bitmap += (pre_size - _row_bitmap.cardinality());
+        const auto deleted_rows = pre_size - _row_bitmap.cardinality();
+        _opts.stats->rows_del_by_bitmap += deleted_rows;
+        // A delete can remove the last match in a granule. Since the key omits the
+        // read version, publishing that negative result would hide it from older readers.
+        if (deleted_rows > 0) {
+            _opts.condition_cache_digest = 0;
+        }
         VLOG_DEBUG << "read on segment: " << segment_id()
                    << ", delete bitmap cardinality: " << delete_bitmap_it->second->cardinality()
                    << ", " << _opts.stats->rows_del_by_bitmap << " rows deleted by bitmap";
-    }
-
-    if (!_opts.row_ranges.is_empty()) {
-        _row_bitmap &= RowRanges::ranges_to_roaring(_opts.row_ranges);
     }
 
     if (!_row_bitmap.isEmpty() &&
@@ -1441,6 +1448,15 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
                                                       _opts.target_cast_type_for_variants, _opts)) {
                 continue;
             }
+            const auto delete_it = _opts.del_predicates_for_zone_map.find(cid);
+            const auto* delete_predicates = delete_it == _opts.del_predicates_for_zone_map.end()
+                                                    ? nullptr
+                                                    : &delete_it->second;
+            // Once the inverted index has resolved every predicate on this column, its
+            // page zone map can only prune more rows for a separate delete predicate.
+            if (!_column_states[cid].need_read_data && delete_predicates == nullptr) {
+                continue;
+            }
             // do not check zonemap if predicate does not support zonemap
             if (!_opts.col_id_to_predicates.at(cid)->support_zonemap()) {
                 VLOG_DEBUG << "skip zonemap for column " << cid;
@@ -1449,10 +1465,7 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
             // get row ranges by zone map of this column,
             RowRanges column_row_ranges = RowRanges::create_single(num_rows());
             RETURN_IF_ERROR(_column_iterators[cid]->get_row_ranges_by_zone_map(
-                    _opts.col_id_to_predicates.at(cid).get(),
-                    _opts.del_predicates_for_zone_map.count(cid) > 0
-                            ? &(_opts.del_predicates_for_zone_map.at(cid))
-                            : nullptr,
+                    _opts.col_id_to_predicates.at(cid).get(), delete_predicates,
                     &column_row_ranges));
             // intersect different columns's row ranges to get final row ranges by zone map
             RowRanges::ranges_intersection(zone_map_row_ranges, column_row_ranges,

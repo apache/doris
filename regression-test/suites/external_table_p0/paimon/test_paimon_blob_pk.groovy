@@ -46,6 +46,19 @@ suite("test_paimon_blob_pk", "p0,external,doris,external_docker,external_docker_
                   to_json(array_sort(map_keys(assets))), ${mapValues}
            from ${relation} order by id"""
     }
+    sql "set paimon_blob_max_size = 10485760"
+    def scalarExpected = sql("select id, note, hex(cast(image as string)) from blob_expected_scalar order by id")
+    def collectionsExpected = sql(collectionQuery("blob_expected_collections", false))
+    checkPaimonReaders { check ->
+        for (String table : ["blob_pk_scalar", "blob_pk_merge"]) {
+            def reader = table == "blob_pk_scalar" ? ["parquet"] : ["jni"]
+            check("select id,note,hex(cast(fl_get_binary(image) as string)) from ${table} order by id",
+                    scalarExpected, reader, reader)
+            check("""select id,note,hex(cast(fl_get_binary(image) as string))
+                    from ${table}@options('blob-as-descriptor'='true') order by id""", scalarExpected)
+        }
+        check(collectionQuery("blob_pk_collections", true), collectionsExpected)
+    }
     for (boolean forceJni : [false, true]) {
         sql "set force_jni_scanner = ${forceJni}"
         sql "set paimon_blob_max_size = 10485760"
@@ -163,5 +176,9 @@ suite("test_paimon_blob_pk", "p0,external,doris,external_docker,external_docker_
                 from ${table}@options('blob-as-descriptor'='true') order by id
             """)
         }
+        // A reader rejected by the size limit must not poison the next scan.
+        sql "set paimon_blob_max_size = 10485760"
+        assertEquals(scalarExpected, sql("""select id,note,hex(cast(fl_get_binary(image) as string))
+                from blob_pk_scalar order by id"""))
     }
 }

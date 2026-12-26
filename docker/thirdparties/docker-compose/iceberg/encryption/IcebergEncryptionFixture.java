@@ -789,13 +789,13 @@ public final class IcebergEncryptionFixture {
             }
             if (path.equals("/rest/v1/namespaces")) {
                 reply(request, 200, JsonUtil.mapper().writeValueAsString(Map.of("namespaces",
-                        List.of(List.of(REST_DB), List.of(DB), List.of(NativeDeleteFixture.DB),
+                        List.of(List.of(REST_DB), List.of(DB), List.of(IcebergV4Fixture.DB), List.of(NativeDeleteFixture.DB),
                                 List.of(EncryptedDvFixture.DB), List.of(EncryptedAvroFixture.DB), List.of(PmeVariantsFixture.DB),
                                 List.of(PmeEvolutionFixture.DB), List.of(KmsRotationFixture.DB)))));
                 return;
             }
             // Both catalog entry points must read the same physical data/delete files and independent keys.
-            for (String database : List.of(REST_DB, DB, NativeDeleteFixture.DB, EncryptedDvFixture.DB, EncryptedAvroFixture.DB,
+            for (String database : List.of(REST_DB, DB, IcebergV4Fixture.DB, NativeDeleteFixture.DB, EncryptedDvFixture.DB, EncryptedAvroFixture.DB,
                     PmeVariantsFixture.DB, PmeEvolutionFixture.DB, KmsRotationFixture.DB)) {
                 String namespace = "/rest/v1/namespaces/" + database;
                 if (path.equals(namespace)) {
