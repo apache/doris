@@ -50,6 +50,7 @@ import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
@@ -662,18 +663,12 @@ public class Memo {
         if (source.equals(destination)) {
             return;
         }
-        List<GroupExpression> needReplaceChild = Lists.newArrayList();
-        for (GroupExpression dstParent : destination.getParentGroupExpressions()) {
-            if (dstParent.getOwnerGroup().equals(source)) {
-                // cycle, we should not merge
-                return;
-            }
+        if (isAncestor(source, destination) || isAncestor(destination, source)) {
+            // Direct or indirect dependency between source and destination would close a cycle.
+            return;
         }
+        List<GroupExpression> needReplaceChild = Lists.newArrayList();
         for (GroupExpression srcParent : source.getParentGroupExpressions()) {
-            if (srcParent.getOwnerGroup().equals(destination)) {
-                // cycle, we should not merge
-                return;
-            }
             Group parentOwnerGroup = srcParent.getOwnerGroup();
             if (parentOwnerGroup.getEnforcers().containsKey(srcParent)) {
                 continue;
@@ -681,6 +676,10 @@ public class Memo {
             needReplaceChild.add(srcParent);
         }
         for (GroupExpression reinsertGroupExpr : needReplaceChild) {
+            // An earlier recursive merge can retire another parent in this snapshot.
+            if (reinsertGroupExpr.isUnused()) {
+                continue;
+            }
             // After change GroupExpression children, hashcode will change, so need to reinsert into map.
             groupExpressions.remove(reinsertGroupExpr);
             reinsertGroupExpr.replaceChild(source, destination);
@@ -688,19 +687,26 @@ public class Memo {
             GroupExpression existGroupExpr = groupExpressions.get(reinsertGroupExpr);
             if (existGroupExpr != null) {
                 Preconditions.checkState(existGroupExpr.getOwnerGroup() != null);
-                // remove reinsertGroupExpr from its owner group to avoid adding it to existGroupExpr.getOwnerGroup()
-                // existGroupExpr.getOwnerGroup() already has this reinsertGroupExpr.
-                reinsertGroupExpr.setUnused(true);
                 if (existGroupExpr.getOwnerGroup().equals(reinsertGroupExpr.getOwnerGroup())) {
                     // reinsertGroupExpr & existGroupExpr are in same Group, so merge them.
-                    if (reinsertGroupExpr.getPlan() instanceof PhysicalPlan) {
-                        reinsertGroupExpr.getOwnerGroup().replaceBestPlanGroupExpr(reinsertGroupExpr, existGroupExpr);
-                    }
-                    // existingGroupExpression merge the state of reinsertGroupExpr
-                    reinsertGroupExpr.mergeTo(existGroupExpr);
+                    mergeDuplicateExpression(reinsertGroupExpr, existGroupExpr);
                 } else {
                     // reinsertGroupExpr & existGroupExpr aren't in same group, need to merge their OwnerGroup.
                     mergeGroup(reinsertGroupExpr.getOwnerGroup(), existGroupExpr.getOwnerGroup(), planTable);
+                    if (!reinsertGroupExpr.isUnused()) {
+                        // A refused owner-group merge can retain equal alternatives in this group,
+                        // even though the global canonical expression belongs to another group.
+                        Group owner = reinsertGroupExpr.getOwnerGroup();
+                        List<GroupExpression> alternatives = reinsertGroupExpr.getPlan() instanceof LogicalPlan
+                                ? owner.getLogicalExpressions() : owner.getPhysicalExpressions();
+                        GroupExpression duplicate = alternatives.stream()
+                                .filter(expression -> expression != reinsertGroupExpr
+                                        && expression.equals(reinsertGroupExpr))
+                                .findFirst().orElse(null);
+                        if (duplicate != null) {
+                            mergeDuplicateExpression(reinsertGroupExpr, duplicate);
+                        }
+                    }
                 }
             } else {
                 groupExpressions.put(reinsertGroupExpr, reinsertGroupExpr);
@@ -720,6 +726,40 @@ public class Memo {
             root = destination;
         }
         groups.remove(source.getGroupId());
+    }
+
+    private static void mergeDuplicateExpression(GroupExpression source, GroupExpression target) {
+        if (source.getPlan() instanceof PhysicalPlan) {
+            source.getOwnerGroup().replaceBestPlanGroupExpr(source, target);
+        }
+        source.mergeTo(target);
+    }
+
+    private boolean isAncestor(Group candidateAncestor, Group node) {
+        if (node.getParentGroupExpressionSet().isEmpty()) {
+            return false;
+        }
+        Set<Group> visited = new HashSet<>();
+        ArrayDeque<Group> pending = new ArrayDeque<>();
+        visited.add(node);
+        pending.add(node);
+        while (!pending.isEmpty()) {
+            Group current = pending.removeLast();
+            for (GroupExpression parentExpr : current.getParentGroupExpressionSet()) {
+                Group parent = parentExpr.getOwnerGroup();
+                // Skip temporary expressions and self-referencing enforcers.
+                if (parent == null || parent.equals(current)) {
+                    continue;
+                }
+                if (parent.equals(candidateAncestor)) {
+                    return true;
+                }
+                if (visited.add(parent)) {
+                    pending.addLast(parent);
+                }
+            }
+        }
+        return false;
     }
 
     private CopyInResult rewriteByExistedPlan(Group targetGroup, Plan existedPlan) {
