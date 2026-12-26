@@ -89,13 +89,11 @@ private:
     // Constants used in searching for URL parts.
     static const StringRef _s_protocol;
     static const StringRef _s_at;
-    static const StringRef _s_slash;
     static const StringRef _s_colon;
     static const StringRef _s_question;
     static const StringRef _s_hash;
     static const StringSearch _s_protocol_search;
     static const StringSearch _s_at_search;
-    static const StringSearch _s_slash_search;
     static const StringSearch _s_colon_search;
     static const StringSearch _s_question_search;
     static const StringSearch _s_hash_search;
