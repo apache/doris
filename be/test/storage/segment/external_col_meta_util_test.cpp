@@ -31,8 +31,14 @@
 #include <vector>
 
 #include "common/exception.h"
+#include "core/column/column_array.h"
+#include "core/column/column_map.h"
+#include "core/column/column_string.h"
+#include "core/data_type/data_type_string.h"
+#include "core/data_type_serde/data_type_serde.h"
 #include "core/field.h"
 #include "cpp/sync_point.h"
+#include "exec/common/variant_util.h"
 #include "exprs/vexpr_context.h"
 #include "gtest/gtest.h"
 #include "io/cache/remote_scan_cache_write_limiter.h"
@@ -45,10 +51,12 @@
 #include "storage/schema.h"
 #include "storage/segment/column_meta_accessor.h"
 #include "storage/segment/column_reader_cache.h"
+#include "storage/segment/column_writer.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/segment/variant/variant_ext_meta_writer.h"
 #include "storage/segment/variant/variant_external_meta_reader.h"
+#include "storage/segment/variant/variant_writer_helpers.h"
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/tablet/tablet_schema_helper.h"
 #include "storage/types.h"
@@ -483,7 +491,6 @@ protected:
 
     void init(uint32_t encoding, int sparse_limit = 2) {
         footer.set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
-        footer.set_num_rows(1);
         auto add_column = [&](const char* path, FieldType type) {
             auto* col = footer.add_columns();
             col->set_type(static_cast<int>(type));
@@ -497,24 +504,16 @@ protected:
         add_column("v1.key0", FieldType::OLAP_FIELD_TYPE_INT)->set_none_null_size(123);
         add_column("v1.parent.branch.child", FieldType::OLAP_FIELD_TYPE_INT)
                 ->set_none_null_size(42);
-        auto* sparse = add_column("v1.__DORIS_VARIANT_SPARSE__", FieldType::OLAP_FIELD_TYPE_MAP);
-        // The sparse reader uses the MAP key row count to detect stored values.
-        for (int child_index = 0; child_index < 2; ++child_index) {
-            auto* child = sparse->add_children_columns();
-            child->set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_STRING));
-            child->set_encoding(PLAIN_ENCODING);
-            child->set_num_rows(1);
-        }
-        auto* lengths = sparse->add_children_columns();
-        lengths->set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT));
-        lengths->set_encoding(BIT_SHUFFLE);
-        lengths->set_num_rows(1);
-        (*sparse->mutable_variant_statistics()->mutable_sparse_column_non_null_size())["a"] = 1;
-
+        TabletColumn root_col;
+        root_col.set_name("v1");
+        root_col.set_unique_id(root_uid);
+        root_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+        root_col.set_variant_max_sparse_column_statistics_size(sparse_limit);
         io::FileWriterPtr fw;
         auto fs = io::global_local_filesystem();
         const auto file_path = dir.path() / "variant.bin";
         ASSERT_TRUE(fs->create_file(file_path, &fw).ok());
+        ASSERT_NO_FATAL_FAILURE(write_sparse_map(root_col, fw.get()));
         ASSERT_TRUE(ExternalColMetaUtil::write_external_column_meta(
                             fw.get(), &footer, CompressionTypePB::LZ4,
                             [&](const std::vector<Slice>& slices) {
@@ -531,11 +530,6 @@ protected:
         io_ctx.query_id = &query_id;
         io_ctx.remote_scan_cache_write_limiter = limiter;
 
-        TabletColumn root_col;
-        root_col.set_name("v1");
-        root_col.set_unique_id(root_uid);
-        root_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
-        root_col.set_variant_max_sparse_column_statistics_size(sparse_limit);
         auto schema = std::make_shared<TabletSchema>();
         schema->append_column(std::move(root_col));
         segment = std::make_shared<Segment>(0, RowsetId {}, schema);
@@ -550,6 +544,36 @@ protected:
         st = segment->get_variant_root_reader(parent, read_opts, &reader);
         ASSERT_TRUE(st.ok()) << st;
         ASSERT_EQ(reader->path_encoding(), encoding);
+    }
+
+    void write_sparse_map(const TabletColumn& root, io::FileWriter* file) {
+        auto sparse_column = variant_util::create_sparse_column(root);
+        ColumnWriterOptions opts;
+        opts.meta = footer.add_columns();
+        opts.compression_type = CompressionTypePB::LZ4;
+        variant_writer_helpers::init_column_meta(opts.meta, footer.columns_size() - 1,
+                                                 sparse_column, opts);
+
+        auto keys = ColumnString::create();
+        keys->insert_data("a", 1);
+        auto text = ColumnString::create();
+        text->insert_data("value", 5);
+        ColumnString::Chars encoded;
+        DataTypeString().get_serde()->write_one_cell_to_binary(*text, encoded, 0);
+        auto values = ColumnString::create();
+        values->insert_data(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+        auto offsets = ColumnArray::ColumnOffsets::create();
+        offsets->insert_value(1);
+        auto map = ColumnMap::create(std::move(keys), std::move(values), std::move(offsets));
+
+        std::unique_ptr<ColumnWriter> writer;
+        ASSERT_TRUE(ColumnWriter::create(opts, &sparse_column, file, &writer).ok());
+        ASSERT_TRUE(writer->init().ok());
+        ASSERT_TRUE(writer->append(*map, 0, 1).ok());
+        ASSERT_TRUE(writer->finish().ok());
+        ASSERT_TRUE(writer->write_data().ok());
+        ASSERT_TRUE(writer->write_ordinal_index().ok());
+        (*opts.meta->mutable_variant_statistics()->mutable_sparse_column_non_null_size())["a"] = 1;
     }
 
     void reset_recording(std::string_view suffix) {
