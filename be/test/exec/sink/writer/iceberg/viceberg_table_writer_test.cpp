@@ -777,69 +777,99 @@ TEST(VIcebergTableWriterTest, GrowRoutesOnlyForKeysInThisBlock) {
     }
 }
 
+static void check_repeated_partition_routes(int width, const std::array<Int32, 18>& keys,
+                                            int expected_lookups, bool append_void = false) {
+    const std::vector<std::vector<Int64>> groups {
+            {0, 1, 17}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9, 11, 15, 16}, {10, 12}, {13, 14}};
+    auto type = std::make_shared<DataTypeInt32>();
+    TDataSink sink;
+    sink.__set_iceberg_table_sink(TIcebergTableSink());
+    VExprContextSPtrs exprs;
+    std::vector<iceberg::PartitionField> fields;
+    fields.reserve(width + append_void);
+    VIcebergTableWriter writer(sink, exprs);
+    std::vector<iceberg::NestedField> columns;
+    columns.emplace_back(false, 1, "id", std::make_unique<iceberg::IntegerType>(), std::nullopt);
+    auto ids = ColumnInt32::create();
+    for (int i = 0; i < keys.size(); ++i) {
+        ids->insert_value(i);
+    }
+    Block block({{std::move(ids), type, "id"}});
+    Block transformed;
+    for (int i = 0; i < width; ++i) {
+        const auto name = fmt::format("p{}", i);
+        columns.emplace_back(false, i + 2, name, std::make_unique<iceberg::IntegerType>(),
+                             std::nullopt);
+        fields.emplace_back(i + 2, 1000 + i, name, "identity");
+        writer._iceberg_partition_columns.emplace_back(
+                fields.back(), TYPE_INT, i + 1, std::vector<size_t> {},
+                std::make_unique<IdentityPartitionColumnTransform>(type));
+        auto data = ColumnInt32::create();
+        for (auto key : keys) {
+            // Only the last field differs. Truncating the key would merge all groups.
+            data->insert_value(i == width - 1 ? key : 0);
+        }
+        block.insert({data->get_ptr(), type, name});
+        transformed.insert({std::move(data), type, name});
+    }
+    if (append_void) {
+        // A v1 spec retains the dropped field, even when its source no longer exists.
+        fields.emplace_back(width + 2, 1000 + width, "dropped", "void");
+        auto string_type = std::make_shared<DataTypeString>();
+        writer._iceberg_partition_columns.emplace_back(
+                fields.back(), TYPE_NULL, -1, std::vector<size_t> {},
+                std::make_unique<VoidPartitionColumnTransform>(string_type));
+        auto null_type = make_nullable(string_type);
+        auto nulls = null_type->create_column();
+        nulls->insert_many_defaults(keys.size());
+        transformed.insert({std::move(nulls), null_type, "dropped"});
+    }
+    writer._schema = std::make_shared<iceberg::Schema>(std::move(columns));
+    iceberg::PartitionRouteCache routes(transformed, writer._iceberg_partition_columns);
+    EXPECT_EQ(width == 1, routes._int_keys != nullptr);
+    EXPECT_EQ(width == 9, routes.probe(0) == nullptr);
+
+    std::vector<std::shared_ptr<CountingRouteWriter>> writers;
+    for (const auto& group : groups) {
+        const auto key = writer._partition_to_writer_key(
+                writer._get_partition_data(&transformed, group.front()));
+        writers.push_back(std::make_shared<CountingRouteWriter>());
+        ASSERT_TRUE(writer._partitions_to_writers.emplace(key, writers.back()).second);
+    }
+    ASSERT_TRUE(writer._write_prepared_block(block).ok());
+    for (size_t i = 0; i < groups.size(); ++i) {
+        EXPECT_EQ(groups[i], writers[i]->ids);
+    }
+    EXPECT_EQ(width == 9 ? 3 : 1, writers.front()->checks);
+    EXPECT_EQ(expected_lookups, writers[8]->checks);
+    EXPECT_EQ(width == 9 ? 2 : 1, writers[9]->checks);
+    EXPECT_EQ(width == 9 ? 2 : 1, writers[10]->checks);
+}
+
 TEST(VIcebergTableWriterTest, ReuseOverflowRoutesAndBypassWideKeysWithoutReplayingRows) {
     // All INT keys start at slot zero. After eight primary entries, 1337 and 1612
     // use different overflow slots. 2203 replaces 1337, which must then be resolved
     // again without losing its earlier rows or disturbing the primary entry for 0.
     const std::array<Int32, 18> keys {0,    0,    170,  422,  568,  577,  1221, 1256, 1282,
                                       1337, 1612, 1337, 1612, 2203, 2203, 1337, 1337, 0};
-    const std::vector<std::vector<Int64>> groups {
-            {0, 1, 17}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9, 11, 15, 16}, {10, 12}, {13, 14}};
-    auto type = std::make_shared<DataTypeInt32>();
-    for (int width : {1, 8, 9}) {
-        SCOPED_TRACE(width);
-        TDataSink sink;
-        sink.__set_iceberg_table_sink(TIcebergTableSink());
-        VExprContextSPtrs exprs;
-        std::vector<iceberg::PartitionField> fields;
-        fields.reserve(width);
-        VIcebergTableWriter writer(sink, exprs);
-        std::vector<iceberg::NestedField> columns;
-        columns.emplace_back(false, 1, "id", std::make_unique<iceberg::IntegerType>(),
-                             std::nullopt);
-        auto ids = ColumnInt32::create();
-        for (int i = 0; i < keys.size(); ++i) {
-            ids->insert_value(i);
-        }
-        Block block({{std::move(ids), type, "id"}});
-        Block transformed;
-        for (int i = 0; i < width; ++i) {
-            const auto name = fmt::format("p{}", i);
-            columns.emplace_back(false, i + 2, name, std::make_unique<iceberg::IntegerType>(),
-                                 std::nullopt);
-            fields.emplace_back(i + 2, 1000 + i, name, "identity");
-            writer._iceberg_partition_columns.emplace_back(
-                    fields.back(), TYPE_INT, i + 1, std::vector<size_t> {},
-                    std::make_unique<IdentityPartitionColumnTransform>(type));
-            auto data = ColumnInt32::create();
-            for (auto key : keys) {
-                // Only the last field differs. Truncating the key would merge all groups.
-                data->insert_value(i == width - 1 ? key : 0);
-            }
-            block.insert({data->get_ptr(), type, name});
-            transformed.insert({std::move(data), type, name});
-        }
-        writer._schema = std::make_shared<iceberg::Schema>(std::move(columns));
-        iceberg::PartitionRouteCache routes(transformed, writer._iceberg_partition_columns);
-        EXPECT_EQ(width == 1, routes._int_keys != nullptr);
-        EXPECT_EQ(width == 9, routes.probe(0) == nullptr);
+    ASSERT_NO_FATAL_FAILURE(check_repeated_partition_routes(1, keys, 2));
+    ASSERT_NO_FATAL_FAILURE(check_repeated_partition_routes(8, keys, 1));
+    ASSERT_NO_FATAL_FAILURE(check_repeated_partition_routes(9, keys, 4));
+}
 
-        std::vector<std::shared_ptr<CountingRouteWriter>> writers;
-        for (const auto& group : groups) {
-            const auto key = writer._partition_to_writer_key(
-                    writer._get_partition_data(&transformed, group.front()));
-            writers.push_back(std::make_shared<CountingRouteWriter>());
-            ASSERT_TRUE(writer._partitions_to_writers.emplace(key, writers.back()).second);
-        }
-        ASSERT_TRUE(writer._write_prepared_block(block).ok());
-        for (size_t i = 0; i < groups.size(); ++i) {
-            EXPECT_EQ(groups[i], writers[i]->ids);
-        }
-        EXPECT_EQ(width == 9 ? 3 : 1, writers.front()->checks);
-        EXPECT_EQ(width == 9 ? 4 : (width == 1 ? 2 : 1), writers[8]->checks);
-        EXPECT_EQ(width == 9 ? 2 : 1, writers[9]->checks);
-        EXPECT_EQ(width == 9 ? 2 : 1, writers[10]->checks);
-    }
+TEST(VIcebergTableWriterTest, ReuseAndReplaceTupleOverflowRoutes) {
+    // For seven INT zeros followed by one of these keys, all tuples start at slot 39.
+    // After eight primary entries, 320 and 439 use backup slots 1 and 2. 469 evicts
+    // 320, so its four rows require exactly two lookups, with the same pending list.
+    const std::array<Int32, 18> keys {19,  19,  21,  110, 142, 148, 199, 239, 264,
+                                      320, 439, 320, 439, 469, 469, 320, 320, 19};
+    ASSERT_NO_FATAL_FAILURE(check_repeated_partition_routes(8, keys, 2));
+}
+
+TEST(VIcebergTableWriterTest, IgnoreRetainedVoidAtRouteWidthLimit) {
+    // The ninth transformed column is void. The first eight still form a cacheable key.
+    const std::array<Int32, 18> keys {0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 8, 9, 10, 10, 8, 8, 0};
+    ASSERT_NO_FATAL_FAILURE(check_repeated_partition_routes(8, keys, 1, true));
 }
 
 TEST(VIcebergTableWriterTest, DifferentNaNEncodingsKeepOnePendingWriter) {
