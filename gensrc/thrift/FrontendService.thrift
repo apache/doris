@@ -432,6 +432,8 @@ struct TMasterOpRequest {
     34: optional set<string> reserved_field_34
     35: optional bool reserved_field_35
     36: optional string connectingFeLocalResourceGroup
+    // Original login name for audit attribution.
+    37: optional string audit_login_user
 
     // selectdb cloud
     1000: optional string cloud_cluster
