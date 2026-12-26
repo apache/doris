@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MurmurHash3128;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -62,6 +63,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
@@ -533,6 +535,34 @@ class IvmPlanSignGeneratorTest extends IvmDeltaTestBase {
 
     private IvmPlanSignature signatureForSinkChild(Plan child) {
         return signatureForSinkChild(child, child.getOutput(), ImmutableSet.of(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
+    void testRowStoreHiddenColumnDoesNotChangeLayoutSignature() {
+        LogicalOlapScan scan = buildMowScan(101L, "t_row_store");
+        LogicalProject<?> project = buildRowIdProject(scan, ImmutableList.of(scan.getOutput().get(0)));
+
+        List<Slot> withoutRowStoreSlots = ImmutableList.copyOf(project.getOutput());
+        IvmPlanSignature sigWithoutRowStore = signatureForSinkChild(
+                project, withoutRowStoreSlots, ImmutableSet.of(Column.IVM_ROW_ID_COL));
+
+        SlotReference rowStoreSlot = new SlotReference(
+                StatementScopeIdGenerator.newExprId(),
+                Column.ROW_STORE_COL, StringType.INSTANCE, false, ImmutableList.of());
+        ImmutableList<NamedExpression> projectWithRowStoreExprs = ImmutableList.<NamedExpression>builder()
+                .addAll(project.getOutput())
+                .add(new Alias(new StringLiteral(""), Column.ROW_STORE_COL))
+                .build();
+        LogicalProject<?> projectWithRowStore = new LogicalProject<>(projectWithRowStoreExprs, project);
+        List<Slot> withRowStoreSlots = ImmutableList.<Slot>builder()
+                .addAll(withoutRowStoreSlots)
+                .add(rowStoreSlot)
+                .build();
+        IvmPlanSignature sigWithRowStore = signatureForSinkChild(
+                projectWithRowStore, withRowStoreSlots, ImmutableSet.of(Column.IVM_ROW_ID_COL));
+
+        Assertions.assertEquals(sigWithoutRowStore.getSha256(), sigWithRowStore.getSha256());
+        Assertions.assertFalse(sigWithRowStore.getCanonicalString().contains(Column.ROW_STORE_COL));
     }
 
     private IvmPlanSignature signatureForSinkChild(Plan child, List<Slot> targetTableSlots, Set<String> keyColNames) {

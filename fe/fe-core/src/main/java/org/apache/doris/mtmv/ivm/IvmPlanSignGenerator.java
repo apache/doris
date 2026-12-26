@@ -89,6 +89,12 @@ public class IvmPlanSignGenerator {
         boolean foundRowIdKey = false;
         for (int i = 0; i < targetTableSlots.size(); i++) {
             Slot targetSlot = targetTableSlots.get(i);
+            // __DORIS_ROW_STORE_COL__ is a physical row-store encoding column added/removed by
+            // ALTER TABLE ... SET ('store_row_column' = ...); it does not affect IVM key layout
+            // or incremental maintenance semantics.
+            if (Column.ROW_STORE_COL.equalsIgnoreCase(targetSlot.getName())) {
+                continue;
+            }
             tableSinkColumns.add(new SinkColumn(targetSlot.getName(), targetSlot.getDataType().toSql()));
             if (keyColumnNames.contains(targetSlot.getName())) {
                 keysToTrace.add(new KeyBinding(targetSlot.getName(), sinkOutputs.get(i)));
