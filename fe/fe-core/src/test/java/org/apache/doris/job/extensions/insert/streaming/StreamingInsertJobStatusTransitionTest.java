@@ -19,6 +19,7 @@ package org.apache.doris.job.extensions.insert.streaming;
 
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.InternalErrorCode;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.job.base.JobExecuteType;
 import org.apache.doris.job.base.JobExecutionConfiguration;
@@ -136,6 +137,12 @@ public class StreamingInsertJobStatusTransitionTest {
         job.updateJobStatus(JobStatus.PENDING);
         job.onManualStatusAltered(JobStatus.PENDING, null);
         Assertions.assertTrue(job.isTolerateSchemaChange());
+    }
+
+    @Test
+    public void testUnavailableSourceValueStopsAutoResume() {
+        FailureReason reason = new FailureReason(TaskFailureRequest.SOURCE_VALUE_UNAVAILABLE + " column 'doc'");
+        Assertions.assertEquals(InternalErrorCode.CANNOT_RESUME_ERR, reason.getCode());
     }
 
     @Test

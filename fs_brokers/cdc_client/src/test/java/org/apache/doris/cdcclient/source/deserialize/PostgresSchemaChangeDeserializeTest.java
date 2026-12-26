@@ -23,9 +23,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.doris.cdcclient.common.Constants;
+import org.apache.doris.cdcclient.exception.CdcClientException;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 
 import org.apache.flink.cdc.connectors.postgres.source.schema.PostgresSchemaRecord;
@@ -414,6 +416,33 @@ class PostgresSchemaChangeDeserializeTest {
         assertTrue(result.getDdls().isEmpty(), "excluded DROP column must not emit DDL");
     }
 
+    @Test
+    void unavailableToastValue_isRejectedUnlessExcluded() throws Exception {
+        String placeholder = "__debezium_unavailable_value";
+        Schema schema =
+                SchemaBuilder.struct()
+                        .name("public.t1.Value")
+                        .field("doc", Schema.OPTIONAL_STRING_SCHEMA)
+                        .field("bin", Schema.OPTIONAL_BYTES_SCHEMA)
+                        .build();
+        PostgresDebeziumJsonDeserializer deserializer = newDeserializer(null);
+
+        SourceRecord textRecord = createDmlRecord(new Struct(schema).put("doc", placeholder));
+        CdcClientException error =
+                assertThrows(
+                        CdcClientException.class,
+                        () -> deserializer.deserialize(CONTEXT, textRecord));
+        assertTrue(error.getMessage().contains("column 'doc' in table public.t1"));
+
+        SourceRecord bytesRecord =
+                createDmlRecord(new Struct(schema).put("bin", placeholder.getBytes()));
+        assertThrows(
+                CdcClientException.class, () -> deserializer.deserialize(CONTEXT, bytesRecord));
+
+        deserializer.excludeColumnsCache = Map.of(TABLE.table(), Set.of("doc"));
+        assertEquals(1, deserializer.deserialize(CONTEXT, textRecord).getRecords().size());
+    }
+
     // ─── helpers ───────────────────────────────────────────────────────────────
 
     private static Column column(String name, String type, boolean optional, String defaultExpr) {
@@ -474,6 +503,14 @@ class PostgresSchemaChangeDeserializeTest {
     }
 
     private SourceRecord createDmlRecord(Schema afterSchema) {
+        Struct after = new Struct(afterSchema);
+        for (org.apache.kafka.connect.data.Field field : afterSchema.fields()) {
+            after.put(field.name(), "v");
+        }
+        return createDmlRecord(after);
+    }
+
+    private SourceRecord createDmlRecord(Struct after) {
         Schema sourceSchema =
                 SchemaBuilder.struct()
                         .name("source")
@@ -483,14 +520,10 @@ class PostgresSchemaChangeDeserializeTest {
         Envelope envelope =
                 Envelope.defineSchema()
                         .withName("public.t1.Envelope")
-                        .withRecord(afterSchema)
+                        .withRecord(after.schema())
                         .withSource(sourceSchema)
                         .build();
 
-        Struct after = new Struct(afterSchema);
-        for (org.apache.kafka.connect.data.Field field : afterSchema.fields()) {
-            after.put(field.name(), "v");
-        }
         Struct source = new Struct(sourceSchema).put("schema", "public").put("table", "t1");
 
         Struct value = new Struct(envelope.schema());
