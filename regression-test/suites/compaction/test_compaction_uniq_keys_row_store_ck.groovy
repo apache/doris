@@ -118,7 +118,6 @@ suite("test_compaction_uniq_keys_row_store_ck", "p0") {
 
         def user = context.config.jdbcUser
         def password = context.config.jdbcPassword
-        def tablets = null
         sql """ DROP TABLE IF EXISTS ${tableName} """
         sql """
             CREATE TABLE IF NOT EXISTS ${tableName} (
@@ -140,7 +139,7 @@ suite("test_compaction_uniq_keys_row_store_ck", "p0") {
                 `min_dwell_time` INT DEFAULT "99999" COMMENT "用户最小停留时间")
             UNIQUE KEY(`user_id`, `date`, `datev2`, `datetimev2_1`, `datetimev2_2`, `city`, `age`, `sex`)
             ORDER BY(`last_visit_date`, `last_update_date`, `city`, `cost`)
-            DISTRIBUTED BY HASH(`user_id`)
+            DISTRIBUTED BY HASH(`user_id`) BUCKETS 1
             PROPERTIES ( "replication_num" = "1",
                     "disable_auto_compaction" = "true",
                     "enable_unique_key_merge_on_write" = "true",
@@ -182,29 +181,35 @@ suite("test_compaction_uniq_keys_row_store_ck", "p0") {
              (4, '2017-10-01', '2017-10-01', '2017-10-01 11:11:11.028', '2017-10-01 11:11:11.018', 'Beijing', 10, 1, NULL, NULL, NULL, NULL, '2020-01-05', 1, 34, 20)
             """
         qt_sql_row_size "select sum(length(__DORIS_ROW_STORE_COL__)) from ${tableName}"
-        //TabletId,ReplicaIdBackendId,SchemaHash,Version,LstSuccessVersion,LstFailedVersion,LstFailedTime,LocalDataSize,RemoteDataSize,RowCount,State,LstConsistencyCheckTime,CheckVersion,VersionCount,QueryHits,PathHash,MetaUrl,CompactionStatus
-        tablets = sql_return_maparray """ show tablets from ${tableName}; """
-
         checkValue()
 
-        // trigger compactions for all tablets in ${tableName}
-        trigger_and_wait_compaction(tableName, "cumulative")
-
-        def replicaNum = get_table_replica_num(tableName)
-        logger.info("get table replica num: " + replicaNum)
-        int rowCount = 0
-        for (def tablet in tablets) {
-            String tablet_id = tablet.TabletId
-            (code, out, err) = curl("GET", tablet.CompactionStatus)
-            logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
-            assertEquals(code, 0)
-            def tabletJson = parseJson(out.trim())
-            assert tabletJson.rowsets instanceof List
-            for (String rowset in (List<String>) tabletJson.rowsets) {
-                rowCount += Integer.parseInt(rowset.split(" ")[1])
-            }
+        def tablets = sql_return_maparray "SHOW TABLETS FROM ${tableName}"
+        assertEquals(get_table_replica_num(tableName), tablets.size())
+        def countSegments = { tablet ->
+            def (statusCode, statusOut, statusErr) = be_show_tablet_status(
+                    backendId_to_backendIP[tablet.BackendId], backendId_to_backendHttpPort[tablet.BackendId],
+                    tablet.TabletId, 5, 1)
+            assertEquals(0, statusCode, statusErr)
+            def rowsets = parseJson(statusOut.trim()).rowsets
+            assert rowsets instanceof List
+            int segments = rowsets.sum(0) { rowset -> rowset.split(" ")[1].toInteger() }
+            logger.info("Tablet ${tablet.TabletId} on BE ${tablet.BackendId}: ${segments} segments, rowsets=${rowsets}")
+            return segments
         }
-        assert (rowCount < 8 * replicaNum)
+
+        // All eight inserts go to one tablet. Its replicas may report the segments
+        // before learning which versions are visible to cumulative compaction.
+        awaitUntil(60, 0.2) {
+            tablets.every { tablet -> countSegments(tablet) == 8 }
+        }
+        trigger_and_wait_compaction(tableName, "cumulative", 300, [] as String[], [],
+                ["e-2000"] as String[])
+
+        for (def tablet in tablets) {
+            int segments = countSegments(tablet)
+            assert segments > 0 && segments < 8 :
+                    "Expected a merge on tablet ${tablet.TabletId}, BE ${tablet.BackendId}, got ${segments} segments"
+        }
         checkValue()
         qt_sql_row_size "select sum(length(__DORIS_ROW_STORE_COL__)) from ${tableName}"
     } finally {
