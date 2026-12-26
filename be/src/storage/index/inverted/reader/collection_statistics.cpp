@@ -486,7 +486,7 @@ VariantScoringIndex physical_variant_index(const CollectInfo& info, const std::s
     index->set_escaped_escaped_index_suffix_path(path, escape_percent);
     auto field = segment_v2::inverted_index::StringHelper::to_wstring(
             std::to_string(index->col_unique_ids()[0]) + "." + path);
-    return {std::move(index), std::move(field)};
+    return {.index = std::move(index), .lucene_field = std::move(field)};
 }
 
 void bind_rowset_indexes(const TabletSchema& query_schema, const TabletSchema& written_schema,
