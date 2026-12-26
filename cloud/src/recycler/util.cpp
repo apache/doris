@@ -72,15 +72,50 @@ int get_all_instances(TxnKv* txn_kv, std::vector<InstanceInfoPB>& res) {
     return 0;
 }
 
+// Returns 0 if instance exists with NORMAL status, 1 if missing or not NORMAL, -1 on error.
+static int check_instance_normal(Transaction* txn, const std::string& instance_id) {
+    std::string inst_key = instance_key({instance_id});
+    std::string inst_val;
+    TxnErrorCode err = txn->get(inst_key, &inst_val);
+    if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
+        LOG(INFO) << "instance not found, instance_id=" << instance_id;
+        return 1;
+    }
+    if (err != TxnErrorCode::TXN_OK) {
+        LOG(WARNING) << "failed to get instance, instance_id=" << instance_id << " err=" << err;
+        return -1;
+    }
+    InstanceInfoPB instance_info;
+    if (!instance_info.ParseFromString(inst_val)) {
+        LOG(WARNING) << "malformed instance info, key=" << hex(inst_key);
+        return -1;
+    }
+    if (instance_info.status() != InstanceInfoPB::NORMAL) {
+        LOG(INFO) << "instance is not NORMAL, instance_id=" << instance_id
+                  << " status=" << instance_info.status();
+        return 1;
+    }
+    return 0;
+}
+
 int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
                                  const std::string& instance_id, const std::string& ip_port,
-                                 int64_t interval_ms) {
+                                 int64_t interval_ms, bool require_normal_instance) {
     std::string val;
     std::unique_ptr<Transaction> txn;
     TxnErrorCode err = txn_kv->create_txn(&txn);
     if (err != TxnErrorCode::TXN_OK) {
         LOG(WARNING) << "failed to create txn";
         return -1;
+    }
+    // For jobs restricted to NORMAL instances (e.g., distributed recycle tasks), check instance
+    // status in the same transaction so a new lease cannot be acquired once the instance is no
+    // longer NORMAL (e.g., deleted or missing).
+    if (require_normal_instance) {
+        int check_ret = check_instance_normal(txn.get(), instance_id);
+        if (check_ret != 0) {
+            return check_ret;
+        }
     }
     err = txn->get(key, &val);
     if (err != TxnErrorCode::TXN_OK && err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
@@ -191,13 +226,22 @@ void finish_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
 }
 
 int lease_instance_recycle_job(TxnKv* txn_kv, std::string_view key, const std::string& instance_id,
-                               const std::string& ip_port) {
+                               const std::string& ip_port, bool require_normal_instance) {
     std::string val;
     std::unique_ptr<Transaction> txn;
     TxnErrorCode err = txn_kv->create_txn(&txn);
     if (err != TxnErrorCode::TXN_OK) {
         LOG(WARNING) << "failed to create txn";
         return -1;
+    }
+    // For jobs restricted to NORMAL instances (e.g., distributed recycle tasks), verify the
+    // instance is still NORMAL in the same transaction; if not, stop renewing and return 1 to
+    // abort the in-flight task so deleted-instance cleanup can proceed.
+    if (require_normal_instance) {
+        int check_ret = check_instance_normal(txn.get(), instance_id);
+        if (check_ret != 0) {
+            return check_ret;
+        }
     }
     err = txn->get(key, &val);
     if (err != TxnErrorCode::TXN_OK) {
