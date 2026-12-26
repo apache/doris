@@ -1892,6 +1892,11 @@ public class IcebergUtils {
                             + " as a location provider. "
                             + "Writing to Iceberg tables with custom location provider is not supported.");
         }
+        return storageLocation(table);
+    }
+
+    static String storageLocation(Table table) {
+        Map<String, String> properties = table.properties();
         String dataLocation = properties.get(TableProperties.WRITE_DATA_LOCATION);
         if (dataLocation == null) {
             dataLocation = Boolean.parseBoolean(properties.get(TableProperties.OBJECT_STORE_ENABLED))

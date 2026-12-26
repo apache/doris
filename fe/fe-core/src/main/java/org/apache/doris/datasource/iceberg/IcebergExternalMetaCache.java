@@ -385,7 +385,7 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
         Table retainedTable = tableValue.getRetainedIcebergTable();
         java.util.Optional<IcebergSnapshotEntryKey> optionalKey =
                 IcebergSnapshotEntryKey.tryCreate(nameMapping, retainedTable);
-        if (!optionalKey.isPresent()) {
+        if (!optionalKey.isPresent() || retainedTable.io() instanceof VendedS3FileIO) {
             boolean isolateForQueries = tableValue.isQueryIsolationPrepared();
             return executeForGeneration(tableValue, nameMapping.getCtlId(),
                     authenticator -> loadSnapshotProjection(
@@ -788,6 +788,17 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
     }
 
     private IcebergTableCacheValue.Lease borrow(NameMapping nameMapping) {
+        CatalogIf<?> catalog = getCatalog(nameMapping.getCtlId());
+        if (catalog instanceof IcebergRestExternalCatalog
+                && ((IcebergRestExternalCatalog) catalog).isVendedCredentialsEnabled()) {
+            // A live REST table carries its session. Re-enter the SDK on the next statement so a
+            // rejected session can be replaced, while retaining one lease throughout this statement.
+            IcebergTableCacheValue value = loadTableCacheValue(nameMapping);
+            IcebergTableCacheValue.Lease lease = value.tryAcquire();
+            value.releaseCacheReference();
+            value.releaseLoaderReference();
+            return java.util.Objects.requireNonNull(lease);
+        }
         MetaCacheEntry<NameMapping, IcebergTableCacheValue> entry = tableEntry.get(nameMapping.getCtlId());
         while (true) {
             IcebergTableCacheValue value = entry.get(nameMapping);
