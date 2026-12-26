@@ -23,6 +23,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -31,6 +36,8 @@
 #include "testutil/test_config.h"
 #include "util/bitmap_intersect.h"
 #include "util/coding.h"
+#include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/url_coding.h"
 
 namespace doris {
@@ -2018,5 +2025,931 @@ TEST(BitmapValueTest, deserialize_consumes_actual_input_size) {
         }
         EXPECT_EQ(cursor, concatenated.size());
     }
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit) {
+    // Each prefix sits in its own heap buffer of exactly that length, so a read past
+    // the limit touches unowned memory and ASAN reports it.
+    auto check_truncated_prefixes = [](const std::string& encoded) {
+        for (size_t len = 0; len < encoded.size(); ++len) {
+            auto prefix = std::make_unique<char[]>(len > 0 ? len : 1);
+            memcpy(prefix.get(), encoded.data(), len);
+            BitmapValue decoded;
+            EXPECT_FALSE(decoded.deserialize(prefix.get(), len)) << "len=" << len;
+            EXPECT_TRUE(decoded.empty());
+        }
+    };
+
+    auto check_round_trip = [&](const BitmapValue& bitmap) {
+        size_t size = bitmap.getSizeInBytes();
+        // Fill the tail with a SINGLE32 type byte so an over-read would parse it.
+        std::string buf(size + 16, static_cast<char>(BitmapTypeCode::SINGLE32));
+        bitmap.write_to(buf.data());
+
+        BitmapValue decoded;
+        EXPECT_TRUE(decoded.deserialize(buf.data(), size));
+        EXPECT_EQ(decoded.cardinality(), bitmap.cardinality());
+        EXPECT_EQ(decoded.to_string(), bitmap.to_string());
+
+        // Bytes after a complete bitmap are ignored.
+        BitmapValue with_tail;
+        EXPECT_TRUE(with_tail.deserialize(buf.data(), size + 1));
+        EXPECT_EQ(with_tail.to_string(), bitmap.to_string());
+        check_truncated_prefixes(buf.substr(0, size));
+    };
+
+    {
+        const char unknown_type[] = {9, 10, 11};
+        BitmapValue decoded;
+        EXPECT_FALSE(decoded.deserialize(unknown_type, sizeof(unknown_type)));
+        EXPECT_TRUE(decoded.empty());
+    }
+
+    {
+        // SET rejects duplicate values. The same payload with distinct values decodes.
+        auto set_payload = [](uint64_t first, uint64_t second) {
+            std::string payload(2 + 2 * sizeof(uint64_t), '\0');
+            payload[0] = BitmapTypeCode::SET;
+            payload[1] = 2;
+            encode_fixed64_le(reinterpret_cast<uint8_t*>(payload.data() + 2), first);
+            encode_fixed64_le(reinterpret_cast<uint8_t*>(payload.data() + 10), second);
+            return payload;
+        };
+        BitmapValue decoded;
+        const std::string duplicated = set_payload(7, 7);
+        EXPECT_FALSE(decoded.deserialize(duplicated.data(), duplicated.size()));
+        EXPECT_TRUE(decoded.empty());
+        const std::string distinct = set_payload(7, 9);
+        EXPECT_TRUE(decoded.deserialize(distinct.data(), distinct.size()));
+        EXPECT_EQ(decoded.to_string(), "7,9");
+    }
+
+    {
+        // The serializer never writes SET_V2, so build it by hand.
+        std::string set_v2(1 + sizeof(uint32_t) + 2 * sizeof(uint64_t), '\0');
+        set_v2[0] = BitmapTypeCode::SET_V2;
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(set_v2.data() + 1), 2U);
+        encode_fixed64_le(reinterpret_cast<uint8_t*>(set_v2.data() + 5), 7ULL);
+        encode_fixed64_le(reinterpret_cast<uint8_t*>(set_v2.data() + 13), (uint64_t(1) << 40));
+
+        BitmapValue decoded;
+        EXPECT_TRUE(decoded.deserialize(set_v2.data(), set_v2.size()));
+        EXPECT_EQ(decoded.to_string(), "7,1099511627776");
+
+        std::string with_trailing_byte = set_v2 + '\0';
+        BitmapValue with_tail;
+        EXPECT_TRUE(with_tail.deserialize(with_trailing_byte.data(), with_trailing_byte.size()));
+        EXPECT_EQ(with_tail.to_string(), "7,1099511627776");
+        check_truncated_prefixes(set_v2);
+    }
+
+    // 33 values: one more than the SET type threshold, so these become BITMAP.
+    std::vector<uint64_t> bits32;
+    std::vector<uint64_t> bits64;
+    for (uint64_t i = 0; i < 33; ++i) {
+        bits32.push_back(i);
+        bits64.push_back(i + (uint64_t(1) << 32) * (i % 2));
+    }
+
+    for (bool enable_set : {false, true}) {
+        test::set_config(config::enable_set_in_bitmap_value, enable_set);
+        for (int16_t version : {int16_t(1), int16_t(2)}) {
+            test::set_config(config::bitmap_serialize_version, version);
+            check_round_trip(BitmapValue());
+            check_round_trip(BitmapValue(52922226));
+            check_round_trip(BitmapValue(uint64_t(1) << 40));
+            check_round_trip(BitmapValue({787843, 213133, 45435}));
+            check_round_trip(BitmapValue(bits32));
+            check_round_trip(BitmapValue(bits64));
+        }
+    }
+}
+
+namespace bitmap_value_test_detail {
+
+static void put_fixed16_le(std::string* dst, uint16_t val) {
+    uint8_t buf[sizeof(val)];
+    encode_fixed16_le(buf, val);
+    dst->append(reinterpret_cast<char*>(buf), sizeof(buf));
+}
+
+// BITMAP32_V2 native tag=1: [type=12 | tag=1 | card | uint32[card]].
+static std::string native_v2_flat_array(const std::vector<uint32_t>& values) {
+    std::string payload(1, static_cast<char>(BitmapTypeCode::BITMAP32_V2));
+    payload.push_back('\x01');
+    put_fixed32_le(&payload, static_cast<uint32_t>(values.size()));
+    for (uint32_t value : values) {
+        put_fixed32_le(&payload, value);
+    }
+    return payload;
+}
+
+// The portable roaring layout without run containers: cookie, container count, a
+// (key, cardinality - 1) pair and an offset per container, then each array container.
+static std::string portable_roaring(
+        const std::vector<std::pair<uint16_t, std::vector<uint16_t>>>& containers) {
+    std::string out;
+    put_fixed32_le(&out, roaring::internal::SERIAL_COOKIE_NO_RUNCONTAINER);
+    put_fixed32_le(&out, static_cast<uint32_t>(containers.size()));
+    for (const auto& [key, values] : containers) {
+        put_fixed16_le(&out, key);
+        put_fixed16_le(&out, static_cast<uint16_t>(values.size() - 1));
+    }
+    auto offset = static_cast<uint32_t>(out.size() + sizeof(uint32_t) * containers.size());
+    for (const auto& container : containers) {
+        put_fixed32_le(&out, offset);
+        offset += static_cast<uint32_t>(sizeof(uint16_t) * container.second.size());
+    }
+    for (const auto& container : containers) {
+        for (uint16_t value : container.second) {
+            put_fixed16_le(&out, value);
+        }
+    }
+    return out;
+}
+
+// One run container under key 0: cookie with the container count, the run-container
+// bitmap, (key, cardinality - 1), then the run count and (start, length - 1) pairs. Fewer
+// than four containers carry no offsets.
+static std::string portable_run_roaring(uint32_t cardinality,
+                                        const std::vector<std::pair<uint16_t, uint16_t>>& runs) {
+    std::string out;
+    put_fixed32_le(&out, roaring::internal::SERIAL_COOKIE);
+    out.push_back('\x01');
+    put_fixed16_le(&out, 0);
+    put_fixed16_le(&out, static_cast<uint16_t>(cardinality - 1));
+    put_fixed16_le(&out, static_cast<uint16_t>(runs.size()));
+    for (const auto& [start, length] : runs) {
+        put_fixed16_le(&out, start);
+        put_fixed16_le(&out, length);
+    }
+    return out;
+}
+
+// One bitset container under key 0 whose header claims `cardinality` values while
+// values 0 to bits - 1 are set.
+static std::string portable_bitset_roaring(uint32_t cardinality, uint32_t bits) {
+    std::string out;
+    put_fixed32_le(&out, roaring::internal::SERIAL_COOKIE_NO_RUNCONTAINER);
+    put_fixed32_le(&out, 1);
+    put_fixed16_le(&out, 0);
+    put_fixed16_le(&out, static_cast<uint16_t>(cardinality - 1));
+    put_fixed32_le(&out, static_cast<uint32_t>(out.size() + sizeof(uint32_t)));
+    std::vector<uint64_t> words(1024, 0);
+    for (uint32_t v = 0; v < bits; ++v) {
+        words[v / 64] |= uint64_t(1) << (v % 64);
+    }
+    for (uint64_t word : words) {
+        put_fixed64_le(&out, word);
+    }
+    return out;
+}
+
+} // namespace bitmap_value_test_detail
+
+TEST(BitmapValueTest, deserialize_with_size_limit_rejects_inconsistent_roaring) {
+    using bitmap_value_test_detail::portable_roaring;
+    auto decode = [](const std::string& payload, bool* ok) {
+        BitmapValue decoded;
+        *ok = decoded.deserialize(payload.data(), payload.size());
+        return decoded.to_string();
+    };
+    auto bitmap32 = [](const std::string& portable) {
+        return std::string(1, BitmapTypeCode::BITMAP32) + portable;
+    };
+    auto bitmap64 = [](const std::vector<std::pair<uint32_t, std::string>>& entries) {
+        // The map size is a varint, and a varint below 128 is one byte.
+        std::string out(1, BitmapTypeCode::BITMAP64);
+        out.push_back(static_cast<char>(entries.size()));
+        for (const auto& [key, portable] : entries) {
+            put_fixed32_le(&out, key);
+            out.append(portable);
+        }
+        return out;
+    };
+    bool ok = false;
+
+    // Each rejected payload has every byte the layout asks for, and differs from the
+    // accepted one only in a key or in the order of values.
+    EXPECT_EQ(decode(bitmap32(portable_roaring({{0, {1}}, {1, {2}}})), &ok), "1,65538");
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(decode(bitmap32(portable_roaring({{0, {1}}, {0, {2}}})), &ok), "");
+    EXPECT_FALSE(ok);
+
+    EXPECT_EQ(decode(bitmap32(portable_roaring({{0, {3, 5}}})), &ok), "3,5");
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(decode(bitmap32(portable_roaring({{0, {5, 3}}})), &ok), "");
+    EXPECT_FALSE(ok);
+
+    const std::string one = portable_roaring({{0, {1}}});
+    const std::string two = portable_roaring({{0, {2}}});
+    EXPECT_EQ(decode(bitmap64({{0, one}, {1, two}}), &ok), "1,4294967298");
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(decode(bitmap64({{0, one}, {0, two}}), &ok), "");
+    EXPECT_FALSE(ok);
+    // Distinct keys are accepted in either order. Signed order differs from unsigned
+    // order only when a key is at least 2^31, which the next payload covers.
+    EXPECT_EQ(decode(bitmap64({{1, one}, {0, two}}), &ok), "2,4294967297");
+    EXPECT_TRUE(ok);
+
+    // Java Roaring64Map writes high keys in signed order, so 2^64-1 (high key
+    // 0xFFFFFFFF) comes before 0..31 (high key 0). Doris's Hive UDF emits that order.
+    std::vector<uint16_t> low_values(32);
+    for (uint16_t value = 0; value < low_values.size(); ++value) {
+        low_values[value] = value;
+    }
+    BitmapValue hive;
+    const std::string hive_payload =
+            bitmap64({{0xFFFFFFFFu, portable_roaring({{0xFFFF, {0xFFFF}}})},
+                      {0, portable_roaring({{0, low_values}})}});
+    EXPECT_TRUE(hive.deserialize(hive_payload.data(), hive_payload.size()));
+    EXPECT_EQ(hive.cardinality(), 33);
+    EXPECT_NE(hive.to_string().find("18446744073709551615"), std::string::npos);
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_checks_run_and_bitset_containers) {
+    using bitmap_value_test_detail::portable_bitset_roaring;
+    using bitmap_value_test_detail::portable_roaring;
+    using bitmap_value_test_detail::portable_run_roaring;
+    auto decode = [](const std::string& portable, bool* ok,
+                     uint8_t type = BitmapTypeCode::BITMAP32) {
+        std::string payload(1, static_cast<char>(type));
+        if (type == BitmapTypeCode::BITMAP32_V2) {
+            payload.push_back('\x02');
+        }
+        payload.append(portable);
+        BitmapValue decoded;
+        *ok = decoded.deserialize(payload.data(), payload.size());
+        return decoded;
+    };
+    bool ok = false;
+
+    EXPECT_EQ(decode(portable_run_roaring(2, {{1, 0}, {3, 0}}), &ok).to_string(), "1,3");
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(decode(portable_run_roaring(5, {{1, 4}}), &ok).to_string(), "1,2,3,4,5");
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(decode(portable_run_roaring(65536, {{0, 65535}}), &ok).cardinality(), 65536);
+    EXPECT_TRUE(ok);
+
+    // No runs, overlapping runs, runs out of order, a run past 65535, and runs that touch
+    // instead of being one run, which writers such as CRoaring never emit.
+    for (const auto& runs : std::vector<std::vector<std::pair<uint16_t, uint16_t>>> {
+                 {}, {{1, 2}, {3, 0}}, {{5, 0}, {1, 0}}, {{65535, 1}}, {{1, 2}, {4, 1}}}) {
+        EXPECT_TRUE(decode(portable_run_roaring(1, runs), &ok).empty());
+        EXPECT_FALSE(ok);
+    }
+
+    // Cardinality mismatch is separate from the adjacent-run case below: the header
+    // claims one member while the two singleton runs name two values.
+    EXPECT_TRUE(decode(portable_run_roaring(1, {{65534, 0}, {65535, 0}}), &ok).empty());
+    EXPECT_FALSE(ok);
+
+    // Correctly counted adjacent pair. The portable format requires sorted,
+    // non-overlapping runs. Compare the bounded and stored readers: bounded
+    // deserialize currently fails CRoaring validate, while stored deserialize
+    // skips that check and keeps both members.
+    {
+        std::string payload(1, static_cast<char>(BitmapTypeCode::BITMAP32));
+        payload.append(portable_run_roaring(2, {{65534, 0}, {65535, 0}}));
+        auto check_members = [](const BitmapValue& decoded) {
+            EXPECT_FALSE(decoded.empty());
+            EXPECT_EQ(decoded.cardinality(), 2);
+            EXPECT_TRUE(decoded.contains(uint64_t {65534}));
+            EXPECT_TRUE(decoded.contains(uint64_t {65535}));
+        };
+
+        BitmapValue bounded;
+        EXPECT_FALSE(bounded.deserialize(payload.data(), payload.size()));
+        EXPECT_TRUE(bounded.empty());
+
+        BitmapValue stored;
+        EXPECT_TRUE(stored.deserialize(payload.data()));
+        check_members(stored);
+    }
+
+    EXPECT_EQ(decode(portable_bitset_roaring(4097, 4097), &ok).cardinality(), 4097);
+    EXPECT_TRUE(ok);
+    EXPECT_TRUE(decode(portable_bitset_roaring(4097, 4096), &ok).empty());
+    EXPECT_FALSE(ok);
+
+    // The V2 layout reads the same portable bytes after its tag.
+    const uint8_t v2 = BitmapTypeCode::BITMAP32_V2;
+    EXPECT_EQ(decode(portable_roaring({{0, {1}}, {1, {2}}}), &ok, v2).to_string(), "1,65538");
+    EXPECT_TRUE(ok);
+    EXPECT_TRUE(decode(portable_roaring({{0, {1}}, {0, {2}}}), &ok, v2).empty());
+    EXPECT_FALSE(ok);
+    EXPECT_TRUE(decode(portable_run_roaring(1, {}), &ok, v2).empty());
+    EXPECT_FALSE(ok);
+}
+
+// The container checks on the bounded path must accept everything BitmapValue writes.
+TEST(BitmapValueTest, deserialize_with_size_limit_accepts_written_containers) {
+    std::vector<uint64_t> bits32;
+    for (uint64_t i = 0; i < 10000; ++i) {
+        bits32.push_back(i);             // a run container after runOptimize
+        bits32.push_back(65536 + 2 * i); // a bitset container
+    }
+    for (uint64_t key = 2; key < 6; ++key) {
+        bits32.push_back(key * 65536 + 7); // array containers, six containers in all
+    }
+    std::vector<uint64_t> bits64 = bits32;
+    for (uint64_t value : bits32) {
+        bits64.push_back(value + (uint64_t(1) << 32));
+    }
+
+    for (int16_t version : {int16_t(1), int16_t(2)}) {
+        test::set_config(config::bitmap_serialize_version, version);
+        for (const auto* bits : {&bits32, &bits64}) {
+            BitmapValue bitmap(*bits);
+            std::string buf(bitmap.getSizeInBytes(), '\0');
+            bitmap.write_to(buf.data());
+            BitmapValue decoded;
+            EXPECT_TRUE(decoded.deserialize(buf.data(), buf.size())) << "version=" << version;
+            EXPECT_EQ(decoded.cardinality(), bits->size());
+            EXPECT_EQ(decoded.to_string(), bitmap.to_string());
+        }
+    }
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_reports_allocation_failure) {
+    using bitmap_value_test_detail::portable_roaring;
+    const std::string payload =
+            std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {1}}});
+    const std::string truncated = payload.substr(0, payload.size() - 1);
+
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add("Roaring64Map.read_roaring.alloc_failed");
+    Defer cleanup {
+            [] { DebugPoints::instance()->remove("Roaring64Map.read_roaring.alloc_failed"); }};
+
+    BitmapValue decoded;
+    try {
+        static_cast<void>(decoded.deserialize(payload.data(), payload.size()));
+        ADD_FAILURE() << "a well-formed payload that fails to load must throw";
+    } catch (const Exception& e) {
+        EXPECT_EQ(e.code(), ErrorCode::MEM_ALLOC_FAILED);
+    }
+    EXPECT_TRUE(decoded.empty());
+    // A malformed payload stays a parse failure.
+    EXPECT_FALSE(decoded.deserialize(truncated.data(), truncated.size()));
+    // The unbounded reader, used for stored bitmaps, does not take this path.
+    EXPECT_TRUE(decoded.deserialize(payload.data()));
+    EXPECT_EQ(decoded.to_string(), "1");
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_reports_copy_allocation_failure) {
+    using bitmap_value_test_detail::portable_roaring;
+    // The loaded bitmap is copied into the map. That copy allocates, and a failure
+    // there is an allocation failure rather than a NULL row.
+    const std::string payload =
+            std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {1}}});
+
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add("Roaring64Map.read.emplace_alloc_failed");
+    Defer cleanup {
+            [] { DebugPoints::instance()->remove("Roaring64Map.read.emplace_alloc_failed"); }};
+
+    BitmapValue decoded;
+    try {
+        static_cast<void>(decoded.deserialize(payload.data(), payload.size()));
+        ADD_FAILURE() << "a copy that fails to allocate must throw";
+    } catch (const Exception& e) {
+        EXPECT_EQ(e.code(), ErrorCode::MEM_ALLOC_FAILED);
+    }
+    EXPECT_TRUE(decoded.empty());
+    EXPECT_TRUE(decoded.deserialize(payload.data()));
+    EXPECT_EQ(decoded.to_string(), "1");
+}
+
+TEST(BitmapValueTest, deserialize_normalizes_empty_payloads_to_empty_type) {
+    using bitmap_value_test_detail::portable_roaring;
+
+    const std::string empty_set = {static_cast<char>(BitmapTypeCode::SET), '\0'};
+
+    std::string empty_set_v2(1 + sizeof(uint32_t), '\0');
+    empty_set_v2[0] = BitmapTypeCode::SET_V2;
+
+    const std::string empty_bitmap64 = {static_cast<char>(BitmapTypeCode::BITMAP64), '\0'};
+
+    const std::string empty_bitmap32 =
+            std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({});
+
+    std::string empty_bitmap32_v2_flat(1 + 1 + sizeof(uint32_t), '\0');
+    empty_bitmap32_v2_flat[0] = BitmapTypeCode::BITMAP32_V2;
+    empty_bitmap32_v2_flat[1] = '\x01'; // native flat-array tag with card=0
+
+    const std::vector<std::string> payloads = {
+            empty_set, empty_set_v2, empty_bitmap64, empty_bitmap32, empty_bitmap32_v2_flat,
+    };
+
+    for (bool enable_set : {false, true}) {
+        test::set_config(config::enable_set_in_bitmap_value, enable_set);
+        for (const std::string& payload : payloads) {
+            BitmapValue bounded;
+            ASSERT_TRUE(bounded.deserialize(payload.data(), payload.size()));
+            EXPECT_TRUE(bounded.empty());
+            EXPECT_EQ(bounded.cardinality(), 0);
+            EXPECT_EQ(bounded.get_type_code(), BitmapTypeCode::EMPTY);
+            bool min_empty = false;
+            bool max_empty = false;
+            EXPECT_EQ(bounded.min(&min_empty), 0);
+            EXPECT_EQ(bounded.max(&max_empty), 0);
+            EXPECT_TRUE(min_empty);
+            EXPECT_TRUE(max_empty);
+
+            // Re-serializing must produce the canonical 1-byte EMPTY encoding.
+            EXPECT_EQ(bounded.getSizeInBytes(), 1);
+            char out = '\x7f';
+            bounded.write_to(&out);
+            EXPECT_EQ(out, static_cast<char>(BitmapTypeCode::EMPTY));
+
+            // deserialize_with_size must still report the original payload byte count.
+            BitmapValue sized;
+            EXPECT_EQ(sized.deserialize_with_size(payload.data()), payload.size());
+            EXPECT_TRUE(sized.empty());
+            EXPECT_EQ(sized.get_type_code(), BitmapTypeCode::EMPTY);
+        }
+    }
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_rejects_duplicate_high_key_before_reading) {
+    using bitmap_value_test_detail::portable_roaring;
+
+    // Build a BITMAP64_V2 payload with two entries:
+    //   1) key=0, native tag=1 (flat array of 1 value), which does not hit the portable
+    //      read_roaring debug point;
+    //   2) key=second_key, native tag=2 (portable roaring), which hits
+    //      Roaring64Map.read_roaring.alloc_failed if read_roaring is reached.
+    auto make_bitmap64_v2 = [](uint32_t second_key) {
+        std::string out(1, BitmapTypeCode::BITMAP64_V2);
+        out.push_back('\x02'); // varint map_size = 2
+        put_fixed32_le(&out, 0);
+        out.push_back('\x01'); // tag=1 flat array
+        put_fixed32_le(&out, 1);
+        put_fixed32_le(&out, 42);
+        put_fixed32_le(&out, second_key);
+        out.push_back('\x02'); // tag=2 portable
+        out.append(portable_roaring({{0, {7}}}));
+        return out;
+    };
+
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add("Roaring64Map.read_roaring.alloc_failed");
+    Defer cleanup {
+            [] { DebugPoints::instance()->remove("Roaring64Map.read_roaring.alloc_failed"); }};
+
+    // Duplicate key=0 must fail fast as malformed input before calling read_roaring.
+    const std::string dup_payload = make_bitmap64_v2(0);
+    BitmapValue decoded;
+    EXPECT_FALSE(decoded.deserialize(dup_payload.data(), dup_payload.size()));
+    EXPECT_TRUE(decoded.empty());
+
+    // Control: distinct key=1 reaches read_roaring and reports MEM_ALLOC_FAILED.
+    const std::string distinct_payload = make_bitmap64_v2(1);
+    try {
+        static_cast<void>(decoded.deserialize(distinct_payload.data(), distinct_payload.size()));
+        ADD_FAILURE()
+                << "distinct second key must reach read_roaring and report allocation failure";
+    } catch (const Exception& e) {
+        EXPECT_EQ(e.code(), ErrorCode::MEM_ALLOC_FAILED);
+    }
+    EXPECT_TRUE(decoded.empty());
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_set_and_large_set_v2_boundaries) {
+    // Bounded SET rejects count > SET_TYPE_THRESHOLD (32) as malformed input rather than throwing.
+    for (uint8_t bad_count : {uint8_t(33), uint8_t(255)}) {
+        std::string payload(2 + sizeof(uint64_t) * bad_count, '\0');
+        payload[0] = BitmapTypeCode::SET;
+        payload[1] = static_cast<char>(bad_count);
+        BitmapValue decoded;
+        EXPECT_FALSE(decoded.deserialize(payload.data(), payload.size()))
+                << "count=" << static_cast<int>(bad_count);
+        EXPECT_TRUE(decoded.empty());
+    }
+
+    // SET_V2 with size > SET_TYPE_THRESHOLD takes the BITMAP allocation path.
+    constexpr uint32_t kLargeSize = 33;
+    std::string large_set_v2(1 + sizeof(uint32_t) + kLargeSize * sizeof(uint64_t), '\0');
+    large_set_v2[0] = BitmapTypeCode::SET_V2;
+    encode_fixed32_le(reinterpret_cast<uint8_t*>(large_set_v2.data() + 1), kLargeSize);
+    for (uint32_t i = 0; i < kLargeSize; ++i) {
+        encode_fixed64_le(
+                reinterpret_cast<uint8_t*>(large_set_v2.data() + 5 + i * sizeof(uint64_t)),
+                uint64_t(i) + (uint64_t(1) << 33));
+    }
+
+    BitmapValue decoded;
+    EXPECT_TRUE(decoded.deserialize(large_set_v2.data(), large_set_v2.size()));
+    EXPECT_EQ(decoded.cardinality(), kLargeSize);
+    EXPECT_TRUE(decoded.contains(uint64_t(1) << 33));
+    EXPECT_TRUE(decoded.contains(uint64_t(32) + (uint64_t(1) << 33)));
+
+    // Unique SET_V2 values need not be sorted. The bounded reader sorts in place
+    // to find duplicates, then addMany still has to keep every member.
+    std::string unsorted_set_v2 = large_set_v2;
+    for (uint32_t i = 0; i < kLargeSize; ++i) {
+        encode_fixed64_le(
+                reinterpret_cast<uint8_t*>(unsorted_set_v2.data() + 5 + i * sizeof(uint64_t)),
+                uint64_t(kLargeSize - 1 - i) + (uint64_t(1) << 33));
+    }
+    BitmapValue unsorted;
+    EXPECT_TRUE(unsorted.deserialize(unsorted_set_v2.data(), unsorted_set_v2.size()));
+    EXPECT_EQ(unsorted.cardinality(), kLargeSize);
+    EXPECT_TRUE(unsorted.contains(uint64_t(1) << 33));
+    EXPECT_TRUE(unsorted.contains(uint64_t(32) + (uint64_t(1) << 33)));
+
+    // Truncated by 1 byte must be rejected.
+    BitmapValue truncated;
+    EXPECT_FALSE(truncated.deserialize(large_set_v2.data(), large_set_v2.size() - 1));
+    EXPECT_TRUE(truncated.empty());
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_rejects_negative_and_oversized_portable_count) {
+    // CRoaring v2.1.2's ra_portable_deserialize_size checks size > (1 << 16) on a signed
+    // int32_t without checking size < 0. Negative counts (0x80000000 / INT32_MIN, 0xFFFFFFFF / -1)
+    // and out-of-range counts (> 65536) must be rejected as malformed input rather than
+    // throwing MEM_ALLOC_FAILED or causing UB.
+    const std::vector<uint32_t> bad_counts = {0x80000000U, 0xFFFFFFFFU, (1U << 16) + 1};
+    for (uint32_t bad_count : bad_counts) {
+        std::string b32(1, BitmapTypeCode::BITMAP32);
+        put_fixed32_le(&b32, roaring::internal::SERIAL_COOKIE_NO_RUNCONTAINER);
+        put_fixed32_le(&b32, bad_count);
+
+        BitmapValue decoded;
+        EXPECT_FALSE(decoded.deserialize(b32.data(), b32.size())) << "BITMAP32 count=" << bad_count;
+        EXPECT_TRUE(decoded.empty());
+
+        std::string b32_v2(1, BitmapTypeCode::BITMAP32_V2);
+        b32_v2.push_back('\x02'); // native portable tag
+        put_fixed32_le(&b32_v2, roaring::internal::SERIAL_COOKIE_NO_RUNCONTAINER);
+        put_fixed32_le(&b32_v2, bad_count);
+
+        EXPECT_FALSE(decoded.deserialize(b32_v2.data(), b32_v2.size()))
+                << "BITMAP32_V2 count=" << bad_count;
+        EXPECT_TRUE(decoded.empty());
+    }
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_rejects_overflowing_roaring64_varint) {
+    using bitmap_value_test_detail::portable_roaring;
+
+    // A 10-byte varint64 whose final byte is > 1 overflows uint64_t because
+    // decode_varint64_ptr shifts it left by 63 bits. Bounded deserialization must reject
+    // these payloads rather than silently truncating map_size to 0 or 1.
+    const std::string overflow_zero(9, '\x80');
+    const std::string overflow_one = std::string(1, '\x81') + std::string(8, '\x80');
+
+    for (char type_code : {BitmapTypeCode::BITMAP64, BitmapTypeCode::BITMAP64_V2}) {
+        std::string payload_zero(1, type_code);
+        payload_zero.append(overflow_zero);
+        payload_zero.push_back('\x02'); // decodes as 0 if bits 1..6 are dropped
+
+        BitmapValue decoded;
+        EXPECT_FALSE(decoded.deserialize(payload_zero.data(), payload_zero.size()));
+        EXPECT_TRUE(decoded.empty());
+
+        std::string payload_one(1, type_code);
+        payload_one.append(overflow_one);
+        payload_one.push_back('\x02'); // decodes as 1 if bits 1..6 are dropped
+        put_fixed32_le(&payload_one, 0);
+        if (type_code == BitmapTypeCode::BITMAP64_V2) {
+            payload_one.push_back('\x02');
+        }
+        payload_one.append(portable_roaring({{0, {1}}}));
+
+        EXPECT_FALSE(decoded.deserialize(payload_one.data(), payload_one.size()));
+        EXPECT_TRUE(decoded.empty());
+    }
+}
+
+TEST(BitmapValueTest, deserialize_unbounded_truncated_roaring64_varint_fails) {
+    // BITMAP64 followed by ten 0x80 bytes: the map-size varint never terminates.
+    // Bounded decode is a bad row. Stored columns use deserialize(src) and ignore
+    // false, so that path throws INTERNAL_ERROR and leaves the value empty.
+    for (char type_code : {BitmapTypeCode::BITMAP64, BitmapTypeCode::BITMAP64_V2}) {
+        std::string payload(1, type_code);
+        payload.append(10, static_cast<char>(0x80));
+
+        BitmapValue bounded;
+        bounded.add(1);
+        EXPECT_FALSE(bounded.deserialize(payload.data(), payload.size()))
+                << "type=" << static_cast<int>(type_code);
+        EXPECT_TRUE(bounded.empty());
+
+        BitmapValue stored;
+        stored.add(1);
+        try {
+            static_cast<void>(stored.deserialize(payload.data()));
+            ADD_FAILURE() << "unbounded decode of a non-terminating map size must throw";
+        } catch (const Exception& e) {
+            EXPECT_EQ(e.code(), ErrorCode::INTERNAL_ERROR) << e.to_string();
+        }
+        EXPECT_TRUE(stored.empty()) << "type=" << static_cast<int>(type_code);
+    }
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_rejects_invalid_native_v2_header) {
+    // Unknown native V2 serialization tags (anything other than 1 or 2) must be rejected.
+    for (uint8_t bad_tag : {uint8_t(0), uint8_t(3), uint8_t(255)}) {
+        std::string payload(1, BitmapTypeCode::BITMAP32_V2);
+        payload.push_back(static_cast<char>(bad_tag));
+        put_fixed32_le(&payload, 0);
+        BitmapValue decoded;
+        EXPECT_FALSE(decoded.deserialize(payload.data(), payload.size()))
+                << "tag=" << static_cast<int>(bad_tag);
+        EXPECT_TRUE(decoded.empty());
+    }
+
+    // Native V2 tag=1 (flat array) with card exceeding available bytes, including UINT32_MAX,
+    // must be rejected without integer overflow.
+    for (uint32_t bad_card : {uint32_t(1), uint32_t(100), std::numeric_limits<uint32_t>::max()}) {
+        std::string payload(1, BitmapTypeCode::BITMAP32_V2);
+        payload.push_back('\x01');
+        put_fixed32_le(&payload, bad_card);
+        BitmapValue decoded;
+        EXPECT_FALSE(decoded.deserialize(payload.data(), payload.size())) << "card=" << bad_card;
+        EXPECT_TRUE(decoded.empty());
+    }
+}
+
+TEST(BitmapValueTest, deserialize_native_v2_flat_array_keeps_duplicate_and_unsorted_values) {
+    using bitmap_value_test_detail::native_v2_flat_array;
+
+    // CRoaring 2.1.2 native tag=1 inserts each uint32 with add_bulk. Duplicate and
+    // unsorted arrays therefore load as a unique sorted set. Bounded deserialize
+    // checks the payload length and skips roaring_bitmap_internal_validate on this
+    // tag; stored deserialize uses the same unbounded native reader.
+    auto check = [](const std::vector<uint32_t>& payload_values,
+                    const std::vector<uint64_t>& expected) {
+        const std::string payload = native_v2_flat_array(payload_values);
+
+        BitmapValue bounded;
+        ASSERT_TRUE(bounded.deserialize(payload.data(), payload.size()));
+        check_bitmap_values(bounded, expected);
+        EXPECT_EQ(bounded.cardinality(), expected.size());
+
+        BitmapValue stored;
+        ASSERT_TRUE(stored.deserialize(payload.data()));
+        check_bitmap_values(stored, expected);
+        EXPECT_EQ(stored.cardinality(), expected.size());
+        EXPECT_EQ(bounded.to_string(), stored.to_string());
+    };
+
+    check({7, 9}, {7, 9});
+    check({7, 7}, {7});
+    check({9, 7}, {7, 9});
+    check({65536, 7}, {7, 65536});
+}
+
+TEST(BitmapValueTest, roaring64map_read_rejects_invalid_type_code) {
+    for (char bad_type : {static_cast<char>(BitmapTypeCode::EMPTY),
+                          static_cast<char>(BitmapTypeCode::SINGLE32), static_cast<char>(9)}) {
+        std::string payload(1, bad_type);
+        payload.push_back('\x00');
+        EXPECT_THROW(static_cast<void>(detail::Roaring64Map::read(payload.data(), nullptr,
+                                                                  payload.size(), true)),
+                     std::runtime_error);
+    }
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_bitmap64_copy_allocation_failure) {
+    using bitmap_value_test_detail::portable_roaring;
+
+    // Multi-entry BITMAP64 exercising the map loop's insert_loaded allocation failure path.
+    std::string payload(1, BitmapTypeCode::BITMAP64);
+    payload.push_back('\x02'); // varint map_size = 2
+    put_fixed32_le(&payload, 0);
+    payload.append(portable_roaring({{0, {1}}}));
+    put_fixed32_le(&payload, 1);
+    payload.append(portable_roaring({{0, {2}}}));
+
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add("Roaring64Map.read.emplace_alloc_failed");
+    Defer cleanup {
+            [] { DebugPoints::instance()->remove("Roaring64Map.read.emplace_alloc_failed"); }};
+
+    BitmapValue decoded;
+    decoded.add(99);
+    try {
+        static_cast<void>(decoded.deserialize(payload.data(), payload.size()));
+        ADD_FAILURE() << "a BITMAP64 copy that fails to allocate must throw";
+    } catch (const Exception& e) {
+        EXPECT_EQ(e.code(), ErrorCode::MEM_ALLOC_FAILED);
+    }
+    EXPECT_TRUE(decoded.empty());
+}
+
+TEST(BitmapValueTest, roaring64map_read_reports_bad_alloc_on_bounded_path) {
+    using bitmap_value_test_detail::portable_roaring;
+
+    const std::string b32_payload =
+            std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {1}}});
+    std::string b64_payload(1, BitmapTypeCode::BITMAP64);
+    b64_payload.push_back('\x01'); // varint map_size = 1
+    put_fixed32_le(&b64_payload, 1);
+    b64_payload.append(portable_roaring({{0, {2}}}));
+
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add("Roaring64Map.read.emplace_bad_alloc");
+    Defer cleanup {[] { DebugPoints::instance()->remove("Roaring64Map.read.emplace_bad_alloc"); }};
+
+    const std::vector<std::string> payloads = {b32_payload, b64_payload};
+    for (const std::string& payload : payloads) {
+        // Direct bounded Roaring64Map::read must translate std::bad_alloc into MEM_ALLOC_FAILED.
+        try {
+            static_cast<void>(
+                    detail::Roaring64Map::read(payload.data(), nullptr, payload.size(), true));
+            ADD_FAILURE() << "bounded Roaring64Map::read must report MEM_ALLOC_FAILED";
+        } catch (const Exception& e) {
+            EXPECT_EQ(e.code(), ErrorCode::MEM_ALLOC_FAILED);
+        }
+
+        // Unbounded Roaring64Map::read keeps propagating std::bad_alloc unchanged.
+        EXPECT_THROW(static_cast<void>(detail::Roaring64Map::read(payload.data())), std::bad_alloc);
+
+        // BitmapValue::deserialize(src, size) resets to EMPTY and propagates MEM_ALLOC_FAILED.
+        BitmapValue decoded;
+        decoded.add(99);
+        try {
+            static_cast<void>(decoded.deserialize(payload.data(), payload.size()));
+            ADD_FAILURE() << "bounded deserialize must report MEM_ALLOC_FAILED";
+        } catch (const Exception& e) {
+            EXPECT_EQ(e.code(), ErrorCode::MEM_ALLOC_FAILED);
+        }
+        EXPECT_TRUE(decoded.empty());
+    }
+}
+
+TEST(BitmapValueTest, deserialize_with_size_rejects_null_src) {
+    // Only the sized reader accepts a null pointer as a malformed row. The unbounded
+    // deserialize(src) used for stored columns must still fault on a null pointer,
+    // because column deserialization ignores the bool and would otherwise keep EMPTY.
+    BitmapValue decoded;
+    decoded.add(1);
+    EXPECT_FALSE(decoded.deserialize(nullptr, 0));
+    EXPECT_TRUE(decoded.empty());
+    EXPECT_FALSE(decoded.deserialize(nullptr, 4));
+    EXPECT_TRUE(decoded.empty());
+}
+
+TEST(BitmapValueTest, deserialize_with_size_max_stays_bounded) {
+    using bitmap_value_test_detail::portable_roaring;
+
+    // deserialize(src, size) always uses the bounded reader, including when size is SIZE_MAX.
+    // A SET count above SET_TYPE_THRESHOLD must return false instead of throwing INTERNAL_ERROR.
+    constexpr uint8_t bad_count = 33;
+    std::string set_payload(2 + sizeof(uint64_t) * bad_count, '\0');
+    set_payload[0] = BitmapTypeCode::SET;
+    set_payload[1] = static_cast<char>(bad_count);
+
+    BitmapValue decoded;
+    EXPECT_FALSE(decoded.deserialize(set_payload.data(), std::numeric_limits<size_t>::max()));
+    EXPECT_TRUE(decoded.empty());
+
+    const char unknown_type[] = {9};
+    EXPECT_FALSE(decoded.deserialize(unknown_type, std::numeric_limits<size_t>::max()));
+    EXPECT_TRUE(decoded.empty());
+
+    // SIZE_MAX must still validate roaring contents (duplicate container key / duplicate
+    // high key), not fall back to the unbounded stored-bitmap path.
+    const std::string dup_container =
+            std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {1}}, {0, {2}}});
+    EXPECT_FALSE(decoded.deserialize(dup_container.data(), std::numeric_limits<size_t>::max()));
+    EXPECT_TRUE(decoded.empty());
+
+    const std::string one = portable_roaring({{0, {1}}});
+    const std::string two = portable_roaring({{0, {2}}});
+    std::string dup_high_key(1, BitmapTypeCode::BITMAP64);
+    dup_high_key.push_back('\x02');
+    put_fixed32_le(&dup_high_key, 0);
+    dup_high_key.append(one);
+    put_fixed32_le(&dup_high_key, 0);
+    dup_high_key.append(two);
+    EXPECT_FALSE(decoded.deserialize(dup_high_key.data(), std::numeric_limits<size_t>::max()));
+    EXPECT_TRUE(decoded.empty());
+}
+
+TEST(BitmapValueTest, roaring64map_three_arg_read_defaults_strict_for_finite_bound) {
+    using bitmap_value_test_detail::portable_roaring;
+
+    // Three-arg read(buf, bytes_read, max_bytes) enables strict when max_bytes is finite.
+    const std::string one = portable_roaring({{0, {1}}});
+    const std::string two = portable_roaring({{0, {2}}});
+    std::string dup_high_key(1, BitmapTypeCode::BITMAP64);
+    dup_high_key.push_back('\x02');
+    put_fixed32_le(&dup_high_key, 0);
+    dup_high_key.append(one);
+    put_fixed32_le(&dup_high_key, 0);
+    dup_high_key.append(two);
+
+    EXPECT_THROW(static_cast<void>(detail::Roaring64Map::read(dup_high_key.data(), nullptr,
+                                                              dup_high_key.size())),
+                 std::runtime_error);
+
+    const std::string bad_portable =
+            std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {5, 3}}});
+    EXPECT_THROW(static_cast<void>(detail::Roaring64Map::read(bad_portable.data(), nullptr,
+                                                              bad_portable.size())),
+                 std::runtime_error);
+
+    // Unbounded one-arg read keeps propagating std::bad_alloc (not MEM_ALLOC_FAILED).
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add("Roaring64Map.read.emplace_bad_alloc");
+    Defer cleanup {[] { DebugPoints::instance()->remove("Roaring64Map.read.emplace_bad_alloc"); }};
+    const std::string ok_payload =
+            std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {1}}});
+    EXPECT_THROW(static_cast<void>(detail::Roaring64Map::read(ok_payload.data())), std::bad_alloc);
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_rejects_huge_map_size_without_entries) {
+    // A syntactically valid 10-byte varint for UINT64_MAX (nine 0xFF bytes + 0x01) must not
+    // spin for 2^64 iterations. With no map entries after the varint, the first key read
+    // fails immediately as truncated input.
+    for (char type_code : {static_cast<char>(BitmapTypeCode::BITMAP64),
+                           static_cast<char>(BitmapTypeCode::BITMAP64_V2)}) {
+        std::string payload(1, type_code);
+        payload.append(9, static_cast<char>(0xFF));
+        payload.push_back(static_cast<char>(0x01));
+
+        BitmapValue decoded;
+        EXPECT_FALSE(decoded.deserialize(payload.data(), payload.size()))
+                << "type=" << static_cast<int>(type_code);
+        EXPECT_TRUE(decoded.empty());
+    }
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_rejects_duplicate_set_v2) {
+    auto set_v2 = [](const std::vector<uint64_t>& values) {
+        std::string payload(1 + sizeof(uint32_t) + values.size() * sizeof(uint64_t), '\0');
+        payload[0] = BitmapTypeCode::SET_V2;
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(payload.data() + 1),
+                          static_cast<uint32_t>(values.size()));
+        for (size_t i = 0; i < values.size(); ++i) {
+            encode_fixed64_le(reinterpret_cast<uint8_t*>(payload.data() + 5 + i * sizeof(uint64_t)),
+                              values[i]);
+        }
+        return payload;
+    };
+
+    // Two copies of 7, and 33 values whose last repeats the first so the bitmap path
+    // (size > 32, or enable_set_in_bitmap_value off) sees a duplicate too.
+    const std::string pair = set_v2({7, 7});
+    std::vector<uint64_t> large(33);
+    for (uint32_t i = 0; i < 32; ++i) {
+        large[i] = i;
+    }
+    large[32] = 0;
+    const std::string large_dup = set_v2(large);
+
+    for (bool enable_set : {false, true}) {
+        test::set_config(config::enable_set_in_bitmap_value, enable_set);
+        BitmapValue bounded;
+        EXPECT_FALSE(bounded.deserialize(pair.data(), pair.size())) << "enable_set=" << enable_set;
+        EXPECT_TRUE(bounded.empty());
+        EXPECT_FALSE(bounded.deserialize(large_dup.data(), large_dup.size()))
+                << "enable_set=" << enable_set;
+        EXPECT_TRUE(bounded.empty());
+
+        // The stored-column reader still merges duplicates.
+        BitmapValue stored;
+        EXPECT_TRUE(stored.deserialize(pair.data()));
+        EXPECT_EQ(stored.cardinality(), 1);
+        EXPECT_TRUE(stored.contains(7));
+        EXPECT_TRUE(stored.deserialize(large_dup.data()));
+        EXPECT_EQ(stored.cardinality(), 32);
+        EXPECT_TRUE(stored.contains(0));
+        EXPECT_TRUE(stored.contains(31));
+    }
+}
+
+TEST(BitmapValueTest, deserialize_unbounded_keeps_inconsistent_roaring) {
+    using bitmap_value_test_detail::portable_roaring;
+
+    auto check = [](const std::string& payload, const std::string& stored_values) {
+        BitmapValue bounded;
+        EXPECT_FALSE(bounded.deserialize(payload.data(), payload.size()));
+        EXPECT_TRUE(bounded.empty());
+
+        // Stored BITMAP columns call deserialize(src) and skip the strict checks, so a
+        // payload this reader already accepted must still load. Duplicate container keys
+        // stay as CRoaring left them; a repeated 64-bit map key keeps the first roaring.
+        BitmapValue stored;
+        EXPECT_TRUE(stored.deserialize(payload.data()));
+        EXPECT_EQ(stored.to_string(), stored_values);
+    };
+
+    check(std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {1}}, {0, {2}}}), "1,2");
+    check(std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {5, 3}}}), "5,3");
+
+    const std::string one = portable_roaring({{0, {1}}});
+    const std::string two = portable_roaring({{0, {2}}});
+    std::string dup_high_key(1, BitmapTypeCode::BITMAP64);
+    dup_high_key.push_back('\x02');
+    put_fixed32_le(&dup_high_key, 0);
+    dup_high_key.append(one);
+    put_fixed32_le(&dup_high_key, 0);
+    dup_high_key.append(two);
+    check(dup_high_key, "1");
 }
 } // namespace doris
