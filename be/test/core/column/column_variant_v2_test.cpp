@@ -35,6 +35,7 @@
 #include "core/arena.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/block/column_with_type_and_name.h"
 #include "core/column/column_const.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_nullable.h"
@@ -3428,6 +3429,26 @@ TEST(ColumnVariantV2Test, ReplaceNullPayloadsWithCanonicalDefault) {
     EXPECT_EQ(json_at(*typed, 0), "{}");
     EXPECT_EQ(json_at(*typed, 1), "8");
     EXPECT_EQ(json_at(*typed, 2), "{}");
+}
+
+TEST(ColumnVariantV2Test, UnnestNullableReplacesHiddenValuesOnCopy) {
+    auto encoded = ColumnVariantV2::create();
+    insert_encoded_field(*encoded, encode_json("1"));
+    insert_encoded_field(*encoded, encode_json(R"({"hidden":2})"));
+    insert_encoded_field(*encoded, encode_json("3"));
+    ColumnPtr alias = std::move(encoded);
+    auto mask = ColumnUInt8::create(3, 0);
+    mask->get_data()[1] = 1;
+    ColumnWithTypeAndName input {ColumnNullable::create(alias, std::move(mask)),
+                                 make_nullable(std::make_shared<DataTypeVariantV2>()), "v"};
+
+    const auto result = input.unnest_nullable(input.get_nullable_column_info(), true);
+    ASSERT_NE(result.column.get(), alias.get());
+    const auto& sanitized = assert_cast<const ColumnVariantV2&>(*result.column);
+    EXPECT_EQ(json_at(sanitized, 0), "1");
+    EXPECT_EQ(json_at(sanitized, 1), "{}");
+    EXPECT_EQ(json_at(sanitized, 2), "3");
+    EXPECT_EQ(json_at(assert_cast<const ColumnVariantV2&>(*alias), 1), R"({"hidden":2})");
 }
 
 TEST(ColumnVariantV2Test, EncodedPhysicalAndOrderingInterfacesStayUnsupported) {
