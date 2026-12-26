@@ -18,6 +18,7 @@
 #include "io/fs/obj_storage_file_writer.h"
 
 #include <aws/core/http/URI.h>
+#include <bvar/latency_recorder.h>
 #include <bvar/recorder.h>
 #include <bvar/reducer.h>
 #include <bvar/window.h>
@@ -52,6 +53,11 @@ bvar::Adder<uint64_t> s3_file_being_written("s3_file_writer_file_being_written")
 bvar::Adder<uint64_t> s3_file_writer_async_close_queuing("s3_file_writer_async_close_queuing");
 bvar::Adder<uint64_t> s3_file_writer_async_close_processing(
         "s3_file_writer_async_close_processing");
+bvar::Adder<uint64_t> s3_file_writer_compaction_async_close_queuing(
+        "s3_file_writer_compaction_async_close_queuing");
+bvar::Adder<uint64_t> s3_file_writer_compaction_async_close_processing(
+        "s3_file_writer_compaction_async_close_processing");
+bvar::LatencyRecorder s3_compaction_upload_permit_wait_us("s3_compaction_upload_permit_wait_us");
 bvar::IntRecorder s3_file_writer_first_append_to_close_ms_recorder;
 bvar::Window<bvar::IntRecorder> s3_file_writer_first_append_to_close_ms_window(
         "s3_file_writer_first_append_to_close_ms",
@@ -65,6 +71,8 @@ ObjStorageFileWriter::ObjStorageFileWriter(std::shared_ptr<ObjStorageClientHolde
                                   .key = std::move(key),
                                   .sse_enabled = sse_enabled}),
           _used_by_s3_committer(opts ? opts->used_by_s3_committer : false),
+          _background_write(opts != nullptr && opts->background_write &&
+                            config::enable_separate_compaction_s3_upload_pool),
           _obj_client(std::move(client)) {
     s3_file_writer_total << 1;
     s3_file_being_written << 1;
@@ -91,6 +99,23 @@ ObjStorageFileWriter::~ObjStorageFileWriter() {
         s3_bytes_written_total << _bytes_appended;
     }
     s3_file_being_written << -1;
+}
+
+ThreadPool* ObjStorageFileWriter::_upload_thread_pool() const {
+    auto* exec_env = ExecEnv::GetInstance();
+    // Tools and unit tests do not create the compaction pools.
+    if (_background_write && exec_env->compaction_obj_storage_upload_thread_pool() != nullptr) {
+        return exec_env->compaction_obj_storage_upload_thread_pool();
+    }
+    return exec_env->obj_storage_upload_thread_pool();
+}
+
+ThreadPool* ObjStorageFileWriter::_close_thread_pool() const {
+    auto* exec_env = ExecEnv::GetInstance();
+    if (_background_write && exec_env->compaction_non_block_close_thread_pool() != nullptr) {
+        return exec_env->compaction_non_block_close_thread_pool();
+    }
+    return exec_env->non_block_close_thread_pool();
 }
 
 Status ObjStorageFileWriter::_create_multi_upload_request() {
@@ -151,23 +176,26 @@ Status ObjStorageFileWriter::close(bool non_block) {
         _state = State::ASYNC_CLOSING;
         _async_close_pack = std::make_unique<AsyncCloseStatusPack>();
         _async_close_pack->future = _async_close_pack->promise.get_future();
-        s3_file_writer_async_close_queuing << 1;
+        auto* queuing = _background_write ? &s3_file_writer_compaction_async_close_queuing
+                                          : &s3_file_writer_async_close_queuing;
+        auto* processing = _background_write ? &s3_file_writer_compaction_async_close_processing
+                                             : &s3_file_writer_async_close_processing;
+        *queuing << 1;
         Status submit_status = Status::OK();
         DBUG_EXECUTE_IF("S3FileWriter.close.submit_async_close.inject_error", {
             submit_status = Status::IOError("S3FileWriter.close.submit_async_close.inject_error");
         });
         if (submit_status.ok()) {
-            submit_status =
-                    ExecEnv::GetInstance()->non_block_close_thread_pool()->submit_func([&]() {
-                        s3_file_writer_async_close_queuing << -1;
-                        s3_file_writer_async_close_processing << 1;
-                        _st = _close_impl();
-                        _async_close_pack->promise.set_value(_st);
-                        s3_file_writer_async_close_processing << -1;
-                    });
+            submit_status = _close_thread_pool()->submit_func([this, queuing, processing]() {
+                *queuing << -1;
+                *processing << 1;
+                _st = _close_impl();
+                _async_close_pack->promise.set_value(_st);
+                *processing << -1;
+            });
         }
         if (!submit_status.ok()) {
-            s3_file_writer_async_close_queuing << -1;
+            *queuing << -1;
             LOG(WARNING) << "failed to submit async close for "
                          << _obj_storage_path_opts.path.native()
                          << ", fallback to sync close, status=" << submit_status;
@@ -240,6 +268,7 @@ bool ObjStorageFileWriter::_complete_part_task_callback(Status s) {
 Status ObjStorageFileWriter::_build_upload_buffer() {
     auto builder = FileBufferBuilder();
     builder.set_type(BufferType::UPLOAD)
+            .set_upload_thread_pool(_upload_thread_pool())
             .set_upload_callback([part_num = _cur_part_num, this](UploadFileBuffer& buf) {
                 _upload_one_part(part_num, buf);
             })
@@ -267,6 +296,11 @@ Status ObjStorageFileWriter::_build_upload_buffer() {
 }
 
 Status ObjStorageFileWriter::_submit_upload_buffer(const std::shared_ptr<FileBuffer>& buf) {
+    if (_background_write) {
+        int64_t wait_us = 0;
+        buf->set_inflight_permit(UploadBufferInflightLimiter::compaction()->acquire(&wait_us));
+        s3_compaction_upload_permit_wait_us << wait_us;
+    }
     _countdown_event.add_count();
     DBUG_EXECUTE_IF("S3FileWriter.submit_upload_buffer.inject_error", {
         auto st = Status::IOError("S3FileWriter.submit_upload_buffer.inject_error");

@@ -58,6 +58,8 @@ Status DeleteBitmapFileWriter::init() {
     }
     _path = _storage_resource->remote_delete_bitmap_path(_tablet_id, _rowset_id);
     io::FileWriterOptions opts;
+    // Only a load stores its delete bitmap with a txn id; compaction and schema change do not.
+    opts.background_write = _txn_id <= 0;
 
     if (_enable_packed_file) {
         // Create underlying file writer
