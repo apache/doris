@@ -21,6 +21,42 @@
 
 namespace doris {
 
+TEST(IntegerRunSamplingTest, SkipsOnlyEligibleBlocksAndProbesPeriodically) {
+    using Action = IntegerRunSamplingPolicy::Action;
+    IntegerRunSamplingPolicy policy;
+    for (size_t i = 1; i <= 51; ++i) {
+        EXPECT_EQ(Action::IGNORE, policy.next(256));
+        const auto action = policy.next(257);
+        if (i <= 3 || i == 19 || i == 35 || i == 51) {
+            EXPECT_EQ(i <= 3 ? Action::SAMPLE : Action::RETRY, action);
+            policy.observe(false);
+        } else {
+            EXPECT_EQ(Action::SKIP, action);
+        }
+    }
+}
+
+TEST(IntegerRunSamplingTest, HitClearsMissStreakAndRestoresSampling) {
+    using Action = IntegerRunSamplingPolicy::Action;
+    IntegerRunSamplingPolicy policy;
+    for (int i = 0; i < 6; ++i) {
+        EXPECT_EQ(Action::SAMPLE, policy.next(65535));
+        policy.observe(i == 2);
+    }
+    for (int i = 0; i < 15; ++i) {
+        EXPECT_EQ(Action::SKIP, policy.next(4096));
+    }
+    EXPECT_EQ(Action::RETRY, policy.next(4096));
+    policy.observe(true);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(Action::SAMPLE, policy.next(4096));
+        policy.observe(false);
+    }
+    EXPECT_EQ(Action::SKIP, policy.next(4096));
+    IntegerRunSamplingPolicy other;
+    EXPECT_EQ(Action::SAMPLE, other.next(4096));
+}
+
 TEST(AdaptiveBucketPolicyTest, DisabledAndSmallSamplesStayLocal) {
     AdaptiveBucketPolicy disabled;
     disabled.observe(20000, 20000);
