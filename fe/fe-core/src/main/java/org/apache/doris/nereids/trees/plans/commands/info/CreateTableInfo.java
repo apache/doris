@@ -64,6 +64,7 @@ import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
@@ -1234,6 +1235,7 @@ public class CreateTableInfo {
                             + Utils.convertFirstChar(e.getMessage()));
                 }
                 checkExpressionInGeneratedColumn(expr, column, nameToColumnDefinition);
+                Match.checkQueryIsConstant(expr);
                 TypeCoercionUtils.checkCanCastTo(expr.getDataType(), column.getType());
                 ExpressionToExpr translator = new ExpressionToExpr(i, translateMap);
                 Expr e = expr.accept(translator, planTranslatorContext);

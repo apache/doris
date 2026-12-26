@@ -135,6 +135,16 @@ public abstract class Match extends BinaryOperator implements PropagateNullable,
         return analyzer;
     }
 
+    /** BE analyzes the query text of a MATCH once per batch, so the text cannot vary by row. */
+    public static void checkQueryIsConstant(Expression expression) {
+        expression.foreach(expr -> {
+            if (expr instanceof Match && !((Match) expr).right().isConstant()) {
+                throw new AnalysisException("MATCH requires a constant query, but the query varies by row in: "
+                        + ((Match) expr).toSql());
+            }
+        });
+    }
+
     /** A direct VARIANT slot without a subpath, even if its source metadata was lost. */
     public static boolean isVariantRootSlot(Expression input) {
         return input instanceof SlotReference && input.getDataType().isVariantType()

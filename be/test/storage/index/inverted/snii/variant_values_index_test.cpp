@@ -30,6 +30,7 @@
 #include "common/config.h"
 #include "common/exception.h"
 #include "core/assert_cast.h"
+#include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_nullable.h"
@@ -100,7 +101,8 @@ Status execute_scalar_match(const FunctionMatchBase& function, const ColumnPtr& 
     auto text = ColumnString::create();
     text->insert_data(query.data(), query.size());
     block->insert({values, std::make_shared<DataTypeVariantV2>(), "v"});
-    block->insert({std::move(text), std::make_shared<DataTypeString>(), "query"});
+    block->insert({ColumnConst::create(std::move(text), values->size()),
+                   std::make_shared<DataTypeString>(), "query"});
     auto result_type = std::make_shared<DataTypeUInt8>();
     block->insert({result_type->create_column(), result_type, "result"});
     return function.execute(context.get(), *block, {0, 1}, 2, values->size());
@@ -450,7 +452,8 @@ void VariantValuesSegmentTest::check_match(const ColumnPtr& values, const Tablet
             text->insert_data(query.data(), query.size());
             Block block;
             block.insert({values, make_nullable(std::make_shared<DataTypeVariantV2>()), "v"});
-            block.insert({std::move(text), std::make_shared<DataTypeString>(), "query"});
+            block.insert({ColumnConst::create(std::move(text), values->size()),
+                          std::make_shared<DataTypeString>(), "query"});
             auto result_type = make_nullable(std::make_shared<DataTypeUInt8>());
             block.insert({result_type->create_column(), result_type, "result"});
             ASSERT_TRUE(function->execute(context.get(), block, {0, 1}, 2, values->size()).ok());
