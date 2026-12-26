@@ -483,6 +483,7 @@ protected:
 
     void init(uint32_t encoding, int sparse_limit = 2) {
         footer.set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
+        footer.set_num_rows(1);
         auto add_column = [&](const char* path, FieldType type) {
             auto* col = footer.add_columns();
             col->set_type(static_cast<int>(type));
@@ -496,7 +497,18 @@ protected:
         add_column("v1.key0", FieldType::OLAP_FIELD_TYPE_INT)->set_none_null_size(123);
         add_column("v1.parent.branch.child", FieldType::OLAP_FIELD_TYPE_INT)
                 ->set_none_null_size(42);
-        auto* sparse = add_column("v1.__DORIS_VARIANT_SPARSE__", FieldType::OLAP_FIELD_TYPE_STRING);
+        auto* sparse = add_column("v1.__DORIS_VARIANT_SPARSE__", FieldType::OLAP_FIELD_TYPE_MAP);
+        // The sparse reader uses the MAP key row count to detect stored values.
+        for (int child_index = 0; child_index < 2; ++child_index) {
+            auto* child = sparse->add_children_columns();
+            child->set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_STRING));
+            child->set_encoding(PLAIN_ENCODING);
+            child->set_num_rows(1);
+        }
+        auto* lengths = sparse->add_children_columns();
+        lengths->set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT));
+        lengths->set_encoding(BIT_SHUFFLE);
+        lengths->set_num_rows(1);
         (*sparse->mutable_variant_statistics()->mutable_sparse_column_non_null_size())["a"] = 1;
 
         io::FileWriterPtr fw;
