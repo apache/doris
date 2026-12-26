@@ -66,8 +66,6 @@ public:
 
     bool use_default_implementation_for_constants() const override { return false; }
 
-    bool can_reuse_result() const override { return false; }
-
     size_t get_number_of_arguments() const override { return 0; }
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
@@ -260,8 +258,6 @@ public:
     String get_name() const override { return name; }
     size_t get_number_of_arguments() const override { return 1; }
     bool use_default_implementation_for_constants() const override { return false; }
-    // Repeated timestamps still produce distinct UUIDs.
-    bool can_reuse_result() const override { return false; }
     DataTypePtr get_return_type_impl(const DataTypes&) const override {
         return make_nullable(std::make_shared<DataTypeUUID>());
     }

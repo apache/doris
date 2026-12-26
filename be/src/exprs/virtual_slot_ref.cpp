@@ -21,63 +21,23 @@
 #include <glog/logging.h>
 #include <thrift/protocol/TDebugProtocol.h>
 
-#include <algorithm>
 #include <ostream>
 #include <vector>
 
 #include "common/exception.h"
 #include "common/logging.h"
 #include "common/status.h"
-#include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_nothing.h"
+#include "exprs/scan_batch_virtual_columns.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vexpr_fwd.h"
-#include "exprs/virtual_column_cache.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 namespace doris {
-namespace {
-// Check whether an existing virtual slot's definition can share a result within a scan batch.
-// VirtualSlotRef::_init_column_reuse first requires a deterministic, non-blocking definition.
-// This helper then applies the following rules to the entire expression tree.
-//
-// - A nested virtual slot stores its definition outside children(). Use its prepared
-//   can_reuse_column() flag so an ineligible inner slot also disqualifies the outer slot.
-// - Reject MATCH and SEARCH. They can consume inverted-index results prepared for the
-//   current evaluation context.
-// - Each VectorizedFnCall must be a built-in that allows skipping repeated calls.
-//   For example, a + b handles constant columns itself but can share its result.
-//   Reusing sleep(seconds) would skip an observable delay even for a column argument.
-// - All children must pass. Two REGEXP predicates that reference the same slot for
-//   trim(lower(name)) can share the conversion. In trim(my_udf(name)), the UDF makes
-//   the entire definition ineligible even though trim itself passes.
-//
-// Within predicates, reuse requires the same rows in the same order. A branch
-// may need a constant argument that a gathered vector cannot supply. Once all
-// predicates finish, the scan can filter a full result for the output slot.
-bool supports_virtual_column_reuse(const VExpr& expr) {
-    if (expr.is_virtual_slot_ref()) {
-        return assert_cast<const VirtualSlotRef&>(expr).can_reuse_column();
-    }
-    if (expr.node_type() == TExprNodeType::MATCH_PRED ||
-        expr.node_type() == TExprNodeType::SEARCH_EXPR) {
-        return false;
-    }
-    if (const auto* call = dynamic_cast<const VectorizedFnCall*>(&expr)) {
-        if (call->fn().binary_type != TFunctionBinaryType::BUILTIN || !call->can_reuse_result()) {
-            return false;
-        }
-    }
-    return std::ranges::all_of(expr.children(), [](const auto& child) {
-        return supports_virtual_column_reuse(*child);
-    });
-}
-} // namespace
-
 VirtualSlotRef::VirtualSlotRef(const doris::TExprNode& node)
         : VExpr(node),
           _column_id(-1),
@@ -90,12 +50,6 @@ VirtualSlotRef::VirtualSlotRef(const SlotDescriptor* desc)
           _column_id(-1),
           _slot_id(desc->id()),
           _column_name(nullptr) {}
-
-void VirtualSlotRef::_init_column_reuse() {
-    _can_reuse_column = _virtual_column_expr->is_deterministic() &&
-                        !_virtual_column_expr->is_blockable() &&
-                        supports_virtual_column_reuse(*_virtual_column_expr);
-}
 
 Status VirtualSlotRef::prepare(doris::RuntimeState* state, const doris::RowDescriptor& desc,
                                VExprContext* context) {
@@ -139,7 +93,6 @@ Status VirtualSlotRef::prepare(doris::RuntimeState* state, const doris::RowDescr
     _virtual_column_expr = temp_ctx->root();
     // Virtual column expr should do prepare with original context.
     RETURN_IF_ERROR(_virtual_column_expr->prepare(state, desc, context));
-    _init_column_reuse();
     _prepare_finished = true;
     return Status::OK();
 }
@@ -173,10 +126,12 @@ Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* b
     bool column_from_virtual_column_expr = false;
     if (this->_virtual_column_expr != nullptr) {
         if (col_nothing != nullptr) {
-            auto* cache = context ? context->virtual_column_cache() : nullptr;
-            const bool reuse = _can_reuse_column && cache && cache->matches(block, selector, count);
-            if (reuse && cache->lookup(_column_id, selector, count, result_column)) {
-                DCHECK_EQ(result_column->size(), count);
+            // FE chooses which expressions share a virtual slot. A short-circuit branch
+            // must evaluate its own rows. It can produce a constant where the full batch
+            // produces a vector, and callers such as TRIM can require a constant.
+            auto* columns = context && !selector ? context->scan_batch_virtual_columns() : nullptr;
+            const bool reuse = columns && columns->matches(block, count);
+            if (reuse && columns->lookup(_column_id, result_column)) {
                 return Status::OK();
             }
             // Virtual column is not materialized, so we need to materialize it.
@@ -187,7 +142,7 @@ Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* b
                                                                  tmp_column));
             result_column = std::move(tmp_column);
             if (reuse) {
-                cache->store(_column_id, selector, result_column);
+                columns->store(_column_id, result_column);
             }
             column_from_virtual_column_expr = true;
 

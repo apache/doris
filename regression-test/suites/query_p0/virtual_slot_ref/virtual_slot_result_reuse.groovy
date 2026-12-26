@@ -74,7 +74,7 @@ suite("virtual_slot_result_reuse") {
         WHERE id = 4 OR abs(amount + 1) > 4 OR abs(amount + 1) < 3
         ORDER BY id
     """
-    // All non-NULL arguments are zero. The BE test counts calls without timing a delay.
+    // All non-NULL arguments are zero. This checks the planned slot and SQL results only.
     def delay = """
         SELECT id, sleep(CAST(abs(amount) DIV 10 AS INT))
         FROM virtual_slot_result_reuse

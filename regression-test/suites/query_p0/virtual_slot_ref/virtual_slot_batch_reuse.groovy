@@ -153,7 +153,7 @@ suite("virtual_slot_batch_reuse") {
         ORDER BY id
     """
 
-    // Each 12 MB string needs a 16 MiB allocation. One fits and two do not.
+    // The batch can hold two 16 MiB buffers for the two 12 MB strings.
     // Row 1 survives. The filter removes the long strings from row 2.
     sql "drop table if exists virtual_slot_wide_reuse"
     sql """
@@ -168,8 +168,7 @@ suite("virtual_slot_batch_reuse") {
         (1,1,12000000,1,repeat('a',8388609)), (2,12000000,1,2,NULL)
     """
     sql "set enable_reserve_memory=false"
-    sql "set exec_mem_limit='26M'"
-    // The first predicate must release its buffer before the second runs.
+    sql "set exec_mem_limit='64M'"
     qt_two_predicates """
         SELECT repeat('a',n), repeat('b',n) FROM virtual_slot_wide_reuse
         WHERE length(repeat('a',n)) = threshold AND length(repeat('b',n)) = threshold
@@ -182,6 +181,7 @@ suite("virtual_slot_batch_reuse") {
         FROM virtual_slot_wide_reuse WHERE length(repeat('x',n)) = 1 ORDER BY id
     """
 
+    sql "set exec_mem_limit='26M'"
     // ASCII shares the NULL map of s. The filter keeps 97 > 1 and drops
     // 1 <= 2. The string is one byte over 8 MiB, so its buffer needs 16 MiB.
     // A cached reference to the map would force a second 16 MiB allocation.

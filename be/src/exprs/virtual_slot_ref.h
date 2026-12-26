@@ -47,7 +47,6 @@ public:
         column_ids.insert(_column_id);
     }
     std::shared_ptr<VExpr> get_virtual_column_expr() const { return _virtual_column_expr; }
-    bool can_reuse_column() const { return _can_reuse_column; }
 
     Status evaluate_inverted_index(VExprContext* context, uint32_t segment_num_rows) override {
         return _virtual_column_expr->evaluate_inverted_index(context, segment_num_rows);
@@ -124,11 +123,8 @@ public:
 #endif
 
 private:
-    void _init_column_reuse();
-
-    int _column_id; ///< Column ID in the table schema
-    int _slot_id;   ///< Slot ID in the expression context
-    bool _can_reuse_column = false;
+    int _column_id;                              ///< Column ID in the table schema
+    int _slot_id;                                ///< Slot ID in the expression context
     const std::string* _column_name;             ///< Column name for debugging/logging
     const std::string _column_label;             ///< Column label for display purposes
     std::shared_ptr<VExpr> _virtual_column_expr; ///< Underlying virtual expression

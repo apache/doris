@@ -248,12 +248,6 @@ public:
 
     virtual bool is_blockable() const { return false; }
 
-    // Can a caller skip a repeated call on the same input rows? The caller also checks
-    // determinism and the argument expressions. Opt out for per-call effects (sleep),
-    // generated values or results tied to a particular evaluation context.
-    // Handling constant columns inside execute_impl (e.g. add) is independent of reuse.
-    virtual bool can_reuse_result() const { return true; }
-
     virtual ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx,
                                                         const VExprSPtrs& function_arguments) const;
 
@@ -543,8 +537,6 @@ public:
     bool can_push_down_to_index() const override { return function->can_push_down_to_index(); }
 
     bool is_blockable() const override { return function->is_blockable(); }
-
-    bool can_reuse_result() const override { return function->can_reuse_result(); }
 
     ZoneMapFilterResult evaluate_zonemap_filter(
             const ZoneMapEvalContext& ctx, const VExprSPtrs& function_arguments) const override {

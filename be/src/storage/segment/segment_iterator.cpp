@@ -64,9 +64,9 @@
 #include "cpp/sync_point.h"
 #include "exprs/expr_zonemap_filter.h"
 #include "exprs/function/array/function_array_index.h"
+#include "exprs/scan_batch_virtual_columns.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
-#include "exprs/virtual_column_cache.h"
 #include "exprs/virtual_slot_ref.h"
 #include "exprs/vliteral.h"
 #include "exprs/vmatch_predicate.h"
@@ -3548,15 +3548,15 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     // An ANN range search can supply an index distance without a TopN request.
     // A residual predicate computes the distance from the raw vector. Publishing that
     // value or a column derived from it would hide the result of VirtualColumnIterator.
-    std::optional<VirtualColumnCache> cache;
+    std::optional<ScanBatchVirtualColumns> virtual_columns;
     if (!_virtual_column_exprs.empty() && !_score_runtime && !_ann_topn_runtime &&
         !_ann_range_search_executed) {
-        cache.emplace(block, selected_size);
+        virtual_columns.emplace(block, selected_size);
     }
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
-        std::optional<VirtualColumnCache::Scope> scope;
-        if (cache) {
-            scope.emplace(*expr_ctx, *cache);
+        std::optional<ScanBatchVirtualColumns::Scope> scope;
+        if (virtual_columns) {
+            scope.emplace(*expr_ctx, *virtual_columns);
         }
         RETURN_IF_ERROR(expr_ctx->execute_filter(block, filter_data, selected_size, false,
                                                  &can_filter_all));
@@ -3575,21 +3575,22 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
     selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
-    if (cache) {
+    if (virtual_columns) {
         // Compact results and release shared buffers before filtering the input columns.
         // Nested slots require projection order. A read limit can still remove
         // rows from either end of the batch. Neither case can use these results.
         if (selected_size == 0 || _has_nested_virtual_columns ||
             (_opts.read_limit != 0 && _rows_returned + selected_size > _opts.read_limit)) {
-            cache.reset();
+            virtual_columns.reset();
         } else {
-            RETURN_IF_CATCH_EXCEPTION(cache->prepare_output_columns(filter, selected_size));
+            RETURN_IF_CATCH_EXCEPTION(
+                    virtual_columns->prepare_output_columns(filter, selected_size));
         }
     }
     RETURN_IF_CATCH_EXCEPTION(
             Block::filter_block_internal(block, materialized_block_ordinals, filter));
-    if (cache) {
-        cache->publish_columns(*block);
+    if (virtual_columns) {
+        virtual_columns->publish_columns(*block);
     }
     _opts.stats->rows_expr_cond_filtered += original_size - selected_size;
     return Status::OK();
@@ -4059,7 +4060,7 @@ Status SegmentIterator::_materialization_of_virtual_column(Block* block) {
 
             block->replace_by_position(materialized_pos, std::move(result_column));
         }
-        // Both the filter cache and the expression can supply a constant. Expand it only
+        // Both the scan filter and the expression can supply a constant. Expand it only
         // after the filter and the read limit have determined the final number of rows.
         // The output slot requires a concrete column.
         block->replace_by_position_if_const(materialized_pos);

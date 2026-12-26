@@ -92,7 +92,6 @@ public:
                            [](VExprSPtr child) { return child->is_blockable(); });
     }
     bool is_deterministic() const override;
-    bool can_reuse_result() const { return _function->can_reuse_result(); }
     bool is_safe_to_execute_on_selected_rows() const override;
     bool is_constant() const override {
         if (!_function->is_use_default_implementation_for_constants() ||
