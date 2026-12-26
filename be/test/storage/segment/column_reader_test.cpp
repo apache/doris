@@ -1057,6 +1057,32 @@ TEST_F(ColumnReaderTest, VariantSparseStatsRequiresRowsetSchemaAndLiteralPrefix)
     EXPECT_FALSE(reader._has_literal_text_template(PathInData("exact_key")));
     EXPECT_FALSE(reader._has_literal_text_template(PathInData("number_1")));
     EXPECT_FALSE(reader._has_literal_text_template(PathInData("string_nested.leaf")));
+    // Two buckets with the same physical key count. The aggregate reaches
+    // the cap, but each bucket accounts for all its keys below that cap.
+    root.set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+    reader._binary_column_reader = std::make_shared<MultipleSparseColumnReader>();
+    reader._variant_sparse_column_statistics_size = 2;
+    reader._statistics = std::make_unique<VariantStatistics>();
+    for (uint32_t bucket = 0; bucket < 2; ++bucket) {
+        ASSERT_TRUE(reader._binary_column_reader->add_binary_column_reader(map, bucket).ok());
+        VariantStatisticsPB bucket_stats;
+        (*bucket_stats.mutable_sparse_column_non_null_size())[std::to_string(bucket)] = num_keys;
+        reader._statistics->merge_sparse_from_pb(bucket_stats);
+    }
+    const auto pages = stats.total_pages_num;
+    auto covered = reader.sparse_stats_may_hide_path(field, opts, /*use_rowset_template=*/true);
+    ASSERT_TRUE(covered.has_value()) << covered.error();
+    EXPECT_FALSE(*covered);
+    EXPECT_EQ(pages, stats.total_pages_num);
+
+    // A higher cap in a reconstructed schema cannot prove completeness.
+    // Missing occurrences require checking the key column.
+    --reader._statistics->sparse_column_non_null_size.at("0");
+    auto partial = reader.sparse_stats_may_hide_path(field, opts, /*use_rowset_template=*/true);
+    ASSERT_TRUE(partial.has_value()) << partial.error();
+    EXPECT_FALSE(*partial);
+    EXPECT_GT(stats.total_pages_num, pages);
+
     root.set_variant_enable_typed_paths_to_sparse(true);
     EXPECT_FALSE(reader._has_literal_text_template(field));
 }
