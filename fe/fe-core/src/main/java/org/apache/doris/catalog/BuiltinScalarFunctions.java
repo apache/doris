@@ -412,6 +412,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.NotNullOrEmpt
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Now;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullOrEmpty;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NullSafeHash;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Overlay;
@@ -1030,6 +1031,7 @@ public class BuiltinScalarFunctions implements FunctionHelper {
             scalar(Nullable.class, "nullable"),
             scalar(NullIf.class, "nullif"),
             scalar(NullOrEmpty.class, "null_or_empty"),
+            scalar(NullSafeHash.class, "nn_hash"),
             scalar(Nvl.class, "ifnull", "nvl"),
             scalar(Overlay.class, "overlay", "insert"),
             scalar(ParseUrl.class, "parse_url"),

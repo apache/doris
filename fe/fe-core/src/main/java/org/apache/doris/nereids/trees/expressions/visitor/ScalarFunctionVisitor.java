@@ -433,6 +433,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.NotNullOrEmpt
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Now;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullOrEmpty;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NullSafeHash;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Overlay;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ParseDataSize;
@@ -2149,6 +2150,10 @@ public interface ScalarFunctionVisitor<R, C> {
 
     default R visitNullOrEmpty(NullOrEmpty nullOrEmpty, C context) {
         return visitScalarFunction(nullOrEmpty, context);
+    }
+
+    default R visitNullSafeHash(NullSafeHash nullSafeHash, C context) {
+        return visitScalarFunction(nullSafeHash, context);
     }
 
     default R visitNvl(Nvl nvl, C context) {
