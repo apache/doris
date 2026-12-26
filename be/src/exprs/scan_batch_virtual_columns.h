@@ -53,10 +53,7 @@ public:
     bool lookup(int cid, ColumnPtr& result) const;
     void store(int cid, const ColumnPtr& result);
 
-    // After the last predicate, compact results before filtering the input columns.
-    void prepare_output_columns(const IColumn::Filter& filter, size_t survivors);
-
-    // Move results into their placeholders after the input columns have been filtered.
+    // Publish only when projection will see the same complete batch.
     void publish_columns(Block& block);
 
 private:

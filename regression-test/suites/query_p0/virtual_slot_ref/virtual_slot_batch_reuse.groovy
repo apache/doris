@@ -44,47 +44,28 @@ suite("virtual_slot_batch_reuse") {
          '2025-01-01 00:00:00', '/a', ['q'])
     """
 
-    // Temporarily disable the checks below for the batch-dependent functions in #72281.
-    // The filter evaluates two rows. Only the first row survives. With virtual slot reuse,
-    // the projection reads the cached value instead of evaluating that row alone.
-    // Keep the expected results. After each fix, restore its check and verify both CSE settings.
-
-    // TODO(#72376) With a vector IF argument, multiplication returns 0.000001 instead of 0.000000.
-    /*
     def product = "x * IF(f, CAST(0.0001 AS DECIMAL(20,4)), y)"
     qt_decimal """
         SELECT CAST(${product} AS STRING) FROM virtual_slot_batch_reuse
         WHERE ${product} >= 0 ORDER BY id
     """
-    */
 
-    // TODO(#72377) MAP inner_product adds the terms in a different order and returns 0 instead of 1.
-    /*
     def dot = "inner_product(m, CAST(map(1,1,2,1,3,1) AS MAP<INT,FLOAT>))"
     qt_map """
         SELECT ${dot} FROM virtual_slot_batch_reuse WHERE ${dot} > -1 ORDER BY id
     """
-    */
 
-    // TODO(#72379) COALESCE loses the sign of negative zero in the mixed batch.
-    /*
     qt_negative_zero """
         SELECT signbit(coalesce(a,b)) FROM virtual_slot_batch_reuse
         WHERE coalesce(a,b) < threshold ORDER BY id
     """
-    */
 
-    // TODO(#72378) JSON_SEARCH skips the invalid mode for the NULL document.
-    /*
     def len = "length(CAST(json_search(j, mode_arg, 'x') AS STRING))"
     test {
         sql "SELECT ${len} FROM virtual_slot_batch_reuse WHERE ${len} IS NULL ORDER BY id"
         exception "the one_or_all argument bad"
     }
-    */
 
-    // TODO(#72383) The JSON functions skip the invalid path for the NULL document.
-    /*
     def path = "IF(f,'bad','\$')"
     for (def expr : ["json_length(j,${path})", "json_contains(j,j,${path})",
                      "length(json_extract_string(j,${path}))", "size(json_keys(j,${path}))"]) {
@@ -93,42 +74,44 @@ suite("virtual_slot_batch_reuse") {
             exception "Invalid Json Path"
         }
     }
-    */
 
     def pos = "element_at(multi_search_all_positions(IF(f,'abc','xyz'),needles),1)"
-    // TODO(#72393) The vector search returns 1. The one-row search rejects the array column.
-    /*
     test {
         sql "SELECT ${pos} FROM virtual_slot_batch_reuse WHERE ${pos} > 0 ORDER BY id"
         exception "non-constant needles in constant haystack"
     }
-    */
 
-    // TODO(#72389) With limit 1, the vector pattern returns NULL instead of 'ab'.
-    /*
     def part = "element_at(split_by_regexp(payload,IF(f,'[',','),1),1)"
     qt_single_pattern """
         SELECT ${part} FROM virtual_slot_batch_reuse WHERE ${part} IS NULL ORDER BY id
     """
-    */
 
-    // TODO(#72386) CONVERT_TZ skips the invalid time zone for the NULL date.
-    /*
     def zone = "convert_tz(d,IF(f,'BadZone','UTC'),'UTC')"
     test {
         sql "SELECT ${zone} FROM virtual_slot_batch_reuse WHERE ${zone} IS NULL ORDER BY id"
         exception "invalid timezone"
     }
-    */
 
-    // TODO(#72387) XPATH_STRING skips the malformed XML for the empty path.
-    /*
     def xml = "xpath_string(IF(f,'bad','<a>ok</a>'),path_arg)"
     test {
         sql "SELECT ${xml} FROM virtual_slot_batch_reuse WHERE ${xml} IS NULL ORDER BY id"
         exception "failed to parse XML string"
     }
-    */
+
+    // The mixed batch includes a multibyte character. Projection sees three
+    // ASCII rows, whose requested lengths exceed the column size limit.
+    sql "drop table if exists virtual_slot_padding"
+    sql """
+        CREATE TABLE virtual_slot_padding (id INT NOT NULL, s STRING NOT NULL, n INT NOT NULL)
+        DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")
+    """
+    sql "INSERT INTO virtual_slot_padding VALUES (1,'a',0),(2,'b',0),(3,'c',0),(4,'中',1)"
+    for (def pad : ["lpad(s,1500000000,'')", "rpad(s,1500000000,'')"]) {
+        test {
+            sql "SELECT id,${pad} FROM virtual_slot_padding WHERE length(${pad}) = n ORDER BY id"
+            exception "string column length is too large"
+        }
+    }
 
     sql "set short_circuit_evaluation=true"
     // Short-circuit IF builds a vector even for one row. The same search
@@ -153,7 +136,7 @@ suite("virtual_slot_batch_reuse") {
         ORDER BY id
     """
 
-    // The batch can hold two 16 MiB buffers for the two 12 MB strings.
+    // Only one 16 MiB result buffer fits within the query limit.
     // Row 1 survives. The filter removes the long strings from row 2.
     sql "drop table if exists virtual_slot_wide_reuse"
     sql """
@@ -167,8 +150,19 @@ suite("virtual_slot_batch_reuse") {
         INSERT INTO virtual_slot_wide_reuse VALUES
         (1,1,12000000,1,repeat('a',8388609)), (2,12000000,1,2,NULL)
     """
+    sql "drop table if exists virtual_slot_lazy_struct"
+    sql """
+        CREATE TABLE virtual_slot_lazy_struct (
+            id INT NOT NULL, s STRUCT<a:STRING,b:INT> NOT NULL, threshold INT NOT NULL
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql """
+        INSERT INTO virtual_slot_lazy_struct VALUES
+            (1, named_struct('a',repeat('a',8388609),'b',42),1)
+    """
     sql "set enable_reserve_memory=false"
-    sql "set exec_mem_limit='64M'"
+    sql "set exec_mem_limit='26M'"
     qt_two_predicates """
         SELECT repeat('a',n), repeat('b',n) FROM virtual_slot_wide_reuse
         WHERE length(repeat('a',n)) = threshold AND length(repeat('b',n)) = threshold
@@ -181,7 +175,6 @@ suite("virtual_slot_batch_reuse") {
         FROM virtual_slot_wide_reuse WHERE length(repeat('x',n)) = 1 ORDER BY id
     """
 
-    sql "set exec_mem_limit='26M'"
     // ASCII shares the NULL map of s. The filter keeps 97 > 1 and drops
     // 1 <= 2. The string is one byte over 8 MiB, so its buffer needs 16 MiB.
     // A cached reference to the map would force a second 16 MiB allocation.
@@ -197,4 +190,19 @@ suite("virtual_slot_batch_reuse") {
         SELECT ASCII(s), IFNULL(ASCII(s), m) FROM virtual_slot_wide_reuse
         WHERE IFNULL(ASCII(s), m) > threshold ORDER BY id
     """
+
+    // The row survives. Loading b must not clone the 16 MiB buffer of a.
+    sql "set enable_prune_nested_column=true"
+    def lazyFields = """
+        SELECT crc32(element_at(s,'a')), element_at(s,'b') FROM virtual_slot_lazy_struct
+        WHERE ascii(element_at(s,'a')) > threshold ORDER BY id
+    """
+    explain {
+        sql lazyFields
+        verbose true
+        contains "virtualColumn=element_at("
+        contains "predicate access paths: [s.a]"
+        contains "all access paths: [s.a, s.b]"
+    }
+    qt_lazy_fields lazyFields
 }

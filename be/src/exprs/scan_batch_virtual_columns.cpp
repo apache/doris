@@ -50,25 +50,6 @@ void ScanBatchVirtualColumns::store(int cid, const ColumnPtr& result) {
     _columns.emplace(cid, result);
 }
 
-void ScanBatchVirtualColumns::prepare_output_columns(const IColumn::Filter& filter,
-                                                     size_t survivors) {
-    DCHECK_EQ(filter.size(), _rows);
-    DCHECK_GT(survivors, 0);
-    if (survivors == _rows) {
-        return;
-    }
-    for (auto& [cid, column] : _columns) {
-        // ASCII(s) can share the NULL map of s. Filter its small result first
-        // so that the scan can filter s in place.
-        if (column->is_exclusive()) {
-            column->assert_mutable()->filter(filter);
-        } else {
-            column = column->filter(filter, survivors);
-        }
-        DCHECK_EQ(column->size(), survivors);
-    }
-}
-
 void ScanBatchVirtualColumns::publish_columns(Block& block) {
     DCHECK_EQ(_block, &block);
     for (auto& [cid, column] : _columns) {

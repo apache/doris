@@ -496,8 +496,10 @@ static bool contains_virtual_slot_ref(const VExprSPtr& expr) {
 
 void SegmentIterator::_init_virtual_column_exprs() {
     _virtual_column_exprs = _opts.virtual_column_exprs;
-    _has_nested_virtual_columns = std::ranges::any_of(_virtual_column_exprs, [](const auto& entry) {
-        return contains_virtual_slot_ref(entry.second->root());
+    // Nested definitions depend on projection order. Older FEs can also share a
+    // slot containing a blocking call (AI or SLEEP) that must run at each use.
+    _skip_virtual_column_reuse = std::ranges::any_of(_virtual_column_exprs, [](const auto& entry) {
+        return contains_virtual_slot_ref(entry.second->root()) || entry.second->is_blockable();
     });
 }
 
@@ -3548,12 +3550,21 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     // An ANN range search can supply an index distance without a TopN request.
     // A residual predicate computes the distance from the raw vector. Publishing that
     // value or a column derived from it would hide the result of VirtualColumnIterator.
+    // Lazy recovery mutates nested fields. A retained field alias would force
+    // a copy of the field even if every row survives.
     std::optional<ScanBatchVirtualColumns> virtual_columns;
-    if (!_virtual_column_exprs.empty() && !_score_runtime && !_ann_topn_runtime &&
+    if (!_virtual_column_exprs.empty() && !_skip_virtual_column_reuse &&
+        _lazy_pruned_ordinals.empty() && !_score_runtime && !_ann_topn_runtime &&
         !_ann_range_search_executed) {
         virtual_columns.emplace(block, selected_size);
     }
-    for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
+    for (size_t i = 0; i < _common_expr_ctxs_push_down.size(); ++i) {
+        const auto& expr_ctx = _common_expr_ctxs_push_down[i];
+        // Once a predicate drops a row, release its results before the next
+        // predicate allocates another potentially wide column.
+        if (virtual_columns && i != 0 && simd::contain_zero(filter_data, selected_size)) {
+            virtual_columns.reset();
+        }
         std::optional<ScanBatchVirtualColumns::Scope> scope;
         if (virtual_columns) {
             scope.emplace(*expr_ctx, *virtual_columns);
@@ -3575,17 +3586,11 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
     selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
-    if (virtual_columns) {
-        // Compact results and release shared buffers before filtering the input columns.
-        // Nested slots require projection order. A read limit can still remove
-        // rows from either end of the batch. Neither case can use these results.
-        if (selected_size == 0 || _has_nested_virtual_columns ||
-            (_opts.read_limit != 0 && _rows_returned + selected_size > _opts.read_limit)) {
-            virtual_columns.reset();
-        } else {
-            RETURN_IF_CATCH_EXCEPTION(
-                    virtual_columns->prepare_output_columns(filter, selected_size));
-        }
+    // A smaller batch can change constant folding, results and argument validation.
+    // Release aliases before filtering the inputs so each input is compacted once.
+    if (selected_size != original_size ||
+        (_opts.read_limit != 0 && _rows_returned + selected_size > _opts.read_limit)) {
+        virtual_columns.reset();
     }
     RETURN_IF_CATCH_EXCEPTION(
             Block::filter_block_internal(block, materialized_block_ordinals, filter));

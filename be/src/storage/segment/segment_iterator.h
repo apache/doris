@@ -494,7 +494,7 @@ private:
 
     std::shared_ptr<segment_v2::AnnTopNRuntime> _ann_topn_runtime;
     bool _ann_range_search_executed = false;
-    bool _has_nested_virtual_columns = false;
+    bool _skip_virtual_column_reuse = false;
 
     // cid to virtual column expr
     std::map<ColumnId, VExprContextSPtr> _virtual_column_exprs;

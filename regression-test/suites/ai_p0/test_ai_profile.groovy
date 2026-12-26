@@ -34,7 +34,7 @@ suite("test_ai_profile", "p0") {
     }
 
     def requests = new ConcurrentHashMap<String, AtomicInteger>()
-    ["/scalar", "/embed", "/multimodal", "/aggregate", "/missing", "/recursive"].each {
+    ["/scalar", "/embed", "/multimodal", "/aggregate", "/missing", "/recursive", "/independent"].each {
         requests.put(it, new AtomicInteger())
     }
     HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
@@ -58,7 +58,8 @@ suite("test_ai_profile", "p0") {
                     // String functions send a JSON array of inputs in the user message.
                     // Return one result per input even when several rows share a request.
                     def inputs = new JsonSlurper().parseText(request.messages.find { it.role == "user" }.content)
-                    content = JsonOutput.toJson([results: inputs.collect { "ok" }])
+                    String answer = path == "/independent" ? (attempt == 1 ? "pass" : "projected") : "ok"
+                    content = JsonOutput.toJson([results: inputs.collect { answer }])
                 }
                 response = [choices: [[message: [content: content]]]]
                 if (path != "/missing") {
@@ -93,7 +94,8 @@ suite("test_ai_profile", "p0") {
     String aggregateResource = "ai_profile_agg_${suffix}"
     String missingResource = "ai_profile_missing_${suffix}"
     String recursiveResource = "ai_profile_recursive_${suffix}"
-    def resources = [resource, aggregateResource, missingResource, recursiveResource]
+    String independentResource = "ai_profile_independent_${suffix}"
+    def resources = [resource, aggregateResource, missingResource, recursiveResource, independentResource]
     def profileAction = new ProfileAction(context)
 
     // Verify the query summary against both the mock provider and the sum of the
@@ -153,7 +155,7 @@ suite("test_ai_profile", "p0") {
             'ai.max_retries' = '1', 'ai.retry_delay_second' = '0',
             'ai.validity_check' = 'false')"""
         [[name: aggregateResource, path: "/aggregate"], [name: missingResource, path: "/missing"],
-         [name: recursiveResource, path: "/recursive"]].each {
+         [name: recursiveResource, path: "/recursive"], [name: independentResource, path: "/independent"]].each {
             sql """CREATE RESOURCE '${it.name}' PROPERTIES (
                 'type' = 'ai', 'ai.provider_type' = 'OPENAI', 'ai.endpoint' = '${baseUrl}${it.path}',
                 'ai.model_name' = 'profile-test', 'ai.api_key' = 'local-test',
@@ -243,10 +245,25 @@ suite("test_ai_profile", "p0") {
         sql "SELECT AI_GENERATE('${resource}', prompt) FROM test_ai_profile_input ORDER BY id"
         sql "SELECT EMBED('${resource}', prompt) FROM test_ai_profile_input ORDER BY id"
         sql "SELECT AI_AGG('${aggregateResource}', prompt, 'summarize') FROM test_ai_profile_input"
+
+        // Only the first request passes the filter. Projection must issue its own request.
+        sql "SET experimental_enable_virtual_slot_for_cse = true"
+        def generate = "AI_GENERATE('${independentResource}', prompt)"
+        def query = """
+            SELECT ${generate} FROM test_ai_profile_input
+            WHERE id = 1 AND LENGTH(${generate}) = 4 ORDER BY id
+        """
+        qt_independent_requests query
+        assertEquals(2, requests.get("/independent").get())
+        explain {
+            sql query
+            verbose true
+            notContains "virtualColumn=ai_generate("
+        }
     } finally {
         server.stop(0)
         resources.each { try_sql("DROP RESOURCE IF EXISTS '${it}'") }
         ["enable_profile", "profile_level", "parallel_pipeline_task_num", "ai_context_window_size",
-         "embed_max_batch_size", "query_timeout"].each { try_sql("UNSET VARIABLE ${it}") }
+         "embed_max_batch_size", "query_timeout", "experimental_enable_virtual_slot_for_cse"].each { try_sql("UNSET VARIABLE ${it}") }
     }
 }
