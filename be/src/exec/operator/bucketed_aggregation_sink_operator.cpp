@@ -18,12 +18,14 @@
 #include "exec/operator/bucketed_aggregation_sink_operator.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <memory>
 #include <string>
 
 #include "common/status.h"
 #include "core/column/column_vector.h"
+#include "exec/common/hash_table/bucketed_string_key.h"
 #include "exec/common/hash_table/hash.h"
 #include "exec/operator/operator.h"
 #include "exprs/vectorized_agg_fn.h"
@@ -452,6 +454,35 @@ void BucketedAggSinkLocalState::_probe_bucket(int b, Method& agg_method,
     }
 }
 
+// Keep the input string bytes in scan order while routing each probe to its usual bucket.
+template <typename Method, typename Creator, typename NullCreator, typename ResultHandler>
+static void emplace_strings_in_input_order(const std::vector<BucketedAggDataVariants*>& buckets,
+                                           Method& method, typename Method::State& state,
+                                           uint32_t num_rows, Creator& creator,
+                                           NullCreator& null_creator, ResultHandler& on_mapped) {
+    // Resolve the variant once per bucket. The table object stays put when its slots grow.
+    const auto num_buckets = static_cast<int>(buckets.size());
+    DCHECK_LE(num_buckets, BUCKETED_AGG_NUM_BUCKETS);
+    std::array<typename Method::HashMapType*, BUCKETED_AGG_NUM_BUCKETS> tables {};
+    for (int b = 0; b < num_buckets; ++b) {
+        tables[b] = std::get<Method>(buckets[b]->method_variant).hash_table.get();
+    }
+
+    for (uint32_t row = 0; row < num_rows; ++row) {
+        const auto next = row + HASH_MAP_PREFETCH_DIST;
+        if (next < num_rows) {
+            const auto hash = method.hash_values[next];
+            auto* table = tables[BucketedAggSharedState::bucket_index(hash, num_buckets)];
+            table->template prefetch<false>(method.keys[next], hash);
+        }
+        const auto hash = method.hash_values[row];
+        auto* table = tables[BucketedAggSharedState::bucket_index(hash, num_buckets)];
+        auto* mapped =
+                state.lazy_emplace_key(*table, row, method.keys[row], hash, creator, null_creator);
+        on_mapped(row, *mapped);
+    }
+}
+
 void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
                                                          ColumnRawPtrs& key_columns,
                                                          uint32_t num_rows) {
@@ -509,17 +540,27 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                           {
                               SCOPED_TIMER(_hash_table_emplace_timer);
 
+                              auto on_mapped = [&](uint32_t row, auto& mapped) {
+                                  if (use_simple_count) {
+                                      ++reinterpret_cast<UInt64&>(mapped);
+                                  } else {
+                                      places[row] = mapped;
+                                  }
+                              };
+
                               // A single bucket can consume the whole batch without scattering.
                               if (_num_buckets == 1) {
                                   lazy_emplace_batch(agg_method, state, num_rows, creator,
-                                                     creator_for_null_key,
-                                                     [&](uint32_t row, auto& mapped) {
-                                                         if (use_simple_count) {
-                                                             ++reinterpret_cast<UInt64&>(mapped);
-                                                         } else {
-                                                             places[row] = mapped;
-                                                         }
-                                                     });
+                                                     creator_for_null_key, on_mapped);
+                                  COUNTER_UPDATE(_hash_table_input_counter, num_rows);
+                                  return;
+                              }
+
+                              if constexpr (std::is_same_v<typename HashMethodType::Key,
+                                                           BucketedStringKey>) {
+                                  emplace_strings_in_input_order(_bucket_agg_data, agg_method,
+                                                                 state, num_rows, creator,
+                                                                 creator_for_null_key, on_mapped);
                                   COUNTER_UPDATE(_hash_table_input_counter, num_rows);
                                   return;
                               }
@@ -571,11 +612,7 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                                               bucket_ht, row, agg_method.keys[row],
                                               agg_method.hash_values[row], creator,
                                               creator_for_null_key);
-                                      if (use_simple_count) {
-                                          ++reinterpret_cast<UInt64&>(*mapped);
-                                      } else {
-                                          places[row] = *mapped;
-                                      }
+                                      on_mapped(row, *mapped);
                                   }
                               }
                           }

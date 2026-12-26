@@ -640,9 +640,15 @@ Status BucketedAggLocalState::_output_bucket(RuntimeState* state, Block* block, 
     const auto& parent = _parent->template cast<BucketedAggSourceOperatorX>();
     uint32_t topk = 0;
     size_t count_offset = 0;
-    // Only replayed buckets have the fixed-width, non-null keys and simple
-    // aggregate states accepted by the adaptive sink. Other buckets emit all rows.
-    if (bucket_data.replay_arena && parent._topk_limit > 0 &&
+    // This bucket has already absorbed every local table and any deferred rows.
+    // An inline COUNT(*) needs no replay arena. Its keys (including string views)
+    // stay valid until the winners are materialized. Null keys are emitted separately.
+    if (parent._topk_limit > 0 &&
+        (bucket_data.replay_arena ||
+         (shared_state.use_simple_count &&
+          std::ranges::none_of(
+                  shared_state.probe_expr_ctxs,
+                  [](const auto& key) { return key->root()->data_type()->is_nullable(); }))) &&
         static_cast<int>(parent._topk_limit) <= state->batch_size() &&
         parent._topk_agg_index < shared_state.aggregate_evaluators.size()) {
         const auto* eval = shared_state.aggregate_evaluators[parent._topk_agg_index];
@@ -983,13 +989,35 @@ BucketedAggSourceOperatorX::BucketedAggSourceOperatorX(ObjectPool* pool, const T
         : Base(pool, tnode, operator_id, descs),
           _needs_finalize(tnode.bucketed_agg_node.need_finalize) {}
 
+// Projecting direct slots or literals cannot change row multiplicity or require
+// evaluating an expression for a discarded group. The sort key itself must be a slot.
+static bool is_simple_bucket_projection(const TExpr& projection) {
+    if (projection.nodes.size() != 1) {
+        return false;
+    }
+    switch (projection.nodes.front().node_type) {
+    case TExprNodeType::SLOT_REF:
+    case TExprNodeType::INT_LITERAL:
+    case TExprNodeType::LARGE_INT_LITERAL:
+    case TExprNodeType::STRING_LITERAL:
+    case TExprNodeType::BOOL_LITERAL:
+    case TExprNodeType::FLOAT_LITERAL:
+    case TExprNodeType::DECIMAL_LITERAL:
+    case TExprNodeType::DATE_LITERAL:
+    case TExprNodeType::NULL_LITERAL:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void BucketedAggSourceOperatorX::try_enable_bucket_topk(const TPlanNode& agg, const TPlanNode& sort,
                                                         const DescriptorTbl& descs) {
     constexpr int64_t max_candidates = 4096;
-    if (!_needs_finalize || !agg.bucketed_agg_node.enable_adaptive || agg.limit >= 0 ||
-        !agg.conjuncts.empty() || !agg.vconjunct.nodes.empty() || !agg.projections.empty() ||
-        !agg.intermediate_projections_list.empty() || sort.node_type != TPlanNodeType::SORT_NODE ||
-        !sort.sort_node.use_top_n || sort.sort_node.is_analytic_sort || !sort.conjuncts.empty() ||
+    if (!_needs_finalize || agg.limit >= 0 || !agg.conjuncts.empty() ||
+        !agg.vconjunct.nodes.empty() || !agg.intermediate_projections_list.empty() ||
+        sort.node_type != TPlanNodeType::SORT_NODE || !sort.sort_node.use_top_n ||
+        sort.sort_node.is_analytic_sort || !sort.conjuncts.empty() ||
         !sort.vconjunct.nodes.empty() || sort.row_tuples.size() != 1 || sort.limit <= 0 ||
         sort.limit > max_candidates || sort.sort_node.offset < 0 ||
         sort.sort_node.offset > max_candidates - sort.limit) {
@@ -1004,13 +1032,26 @@ void BucketedAggSourceOperatorX::try_enable_bucket_topk(const TPlanNode& agg, co
     if (nodes.size() != 1 || nodes.front().node_type != TExprNodeType::SLOT_REF) {
         return;
     }
-    // With no projections, the sort tuple has fresh slot IDs but the same
-    // column order as the aggregate output (keys, then aggregate functions).
+    // Sort slots are renumbered, but preserve the input column order.
     const auto* tuple = descs.get_tuple_descriptor(sort.row_tuples.front());
     if (!tuple) {
         return;
     }
-    const int column = tuple->get_column_id(nodes.front().slot_ref.slot_id);
+    int column = tuple->get_column_id(nodes.front().slot_ref.slot_id);
+    if (!agg.projections.empty()) {
+        // A constant or a reordered key can move COUNT(*) in the final projection.
+        // Resolve its input slot against the unprojected aggregate tuple.
+        if (column < 0 || static_cast<size_t>(column) >= agg.projections.size() ||
+            !std::ranges::all_of(agg.projections, is_simple_bucket_projection)) {
+            return;
+        }
+        const auto& projected = agg.projections[column].nodes.front();
+        const auto* input = descs.get_tuple_descriptor(agg.bucketed_agg_node.tuple_id);
+        if (!input || projected.node_type != TExprNodeType::SLOT_REF) {
+            return;
+        }
+        column = input->get_column_id(projected.slot_ref.slot_id);
+    }
     const size_t keys = agg.bucketed_agg_node.grouping_exprs.size();
     if (column < 0 || static_cast<size_t>(column) < keys) {
         return;

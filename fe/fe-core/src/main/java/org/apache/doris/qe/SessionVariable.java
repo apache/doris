@@ -1068,6 +1068,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String BUCKETED_AGG_NUM_BUCKETS = "bucketed_agg_num_buckets";
     public static final String BUCKETED_AGG_MIN_INPUT_ROWS = "bucketed_agg_min_input_rows";
     public static final String BUCKETED_AGG_MAX_GROUP_KEYS = "bucketed_agg_max_group_keys";
+    public static final double DEFAULT_BUCKETED_AGG_HIGH_CARD_THRESHOLD = 0.3;
     public static final String BUCKETED_AGG_HIGH_CARD_THRESHOLD = "bucketed_agg_high_card_threshold";
 
     public static final String MERGE_IO_READ_SLICE_SIZE_BYTES = "merge_io_read_slice_size_bytes";
@@ -3341,8 +3342,9 @@ public class SessionVariable implements Serializable, Writable {
             + "ratio threshold for bucketed hash aggregation without adaptive bucket freezing. "
             + "When any GROUP BY key's NDV "
             + "exceeds input rows * threshold, or aggregation output rows exceed input rows * threshold, "
-            + "bucketed agg is skipped. Range (0, 1.0]. Default 0.3.")
-    public double bucketedAggHighCardThreshold = 0.3;
+            + "bucketed agg is skipped. At the default or higher threshold, a single non-null string "
+            + "key with COUNT(*) may use bucketed aggregation when its NDV is unknown. Default 0.3.")
+    public double bucketedAggHighCardThreshold = DEFAULT_BUCKETED_AGG_HIGH_CARD_THRESHOLD;
 
     @VarAttrDef.VarAttr(name = MERGE_IO_READ_SLICE_SIZE_BYTES, description = "Make the READ_SLICE_SIZE variable "
             + "configurable to reduce the impact caused by read amplification.")
