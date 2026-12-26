@@ -17,6 +17,7 @@
 #pragma once
 
 #include <mutex>
+#include <optional>
 
 #include "agent/be_exec_version_manager.h"
 #include "io/fs/file_reader.h"
@@ -68,11 +69,14 @@ public:
     Status get_column_reader(int32_t col_uid, std::shared_ptr<ColumnReader>* column_reader,
                              OlapReaderStatistics* stats, const io::IOContext* io_ctx = nullptr);
 
-    // Get column reader by column unique id and path(leaf node of variant's subcolumn)
+    // A planner holding the root metadata lock passes the resolved footer ordinal
+    // (-1 for an external leaf, -2 for nested groups only, -3 for an incomplete tree miss).
+    // Callers without a lookup pass nullopt.
+    // Ordinals belong to this cache's segment footer and remain valid across root eviction.
     virtual Status get_path_column_reader(int32_t col_uid, PathInData relative_path,
                                           std::shared_ptr<ColumnReader>* column_reader,
                                           OlapReaderStatistics* stats,
-                                          const SubcolumnColumnMetaInfo::Node* node_hint = nullptr,
+                                          std::optional<int32_t> footer_ordinal = std::nullopt,
                                           const io::IOContext* io_ctx = nullptr);
 
 private:

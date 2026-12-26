@@ -21,8 +21,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <future>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -38,6 +40,7 @@
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
+#include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "storage/index/index_iterator.h"
@@ -586,6 +589,159 @@ protected:
     std::shared_ptr<VariantColumnReader> reader;
 };
 
+TEST_F(VariantExternalMetaReaderTest, ColdVariantPathDoesNotRelockRootMetadata) {
+    // A second lookup would recursively lock the same shared_mutex. Detect it
+    // before locking so the test also fails on reader-preferring platforms.
+    class TrackingReader final : public VariantColumnReader {
+    public:
+        const SubcolumnColumnMetaInfo::Node* get_subcolumn_meta_by_path(
+                const PathInData& path) const override {
+            ADD_FAILURE() << "Repeated metadata lookup for " << path.get_path();
+            return nullptr;
+        }
+    };
+
+    ASSERT_NO_FATAL_FAILURE(init(0));
+    auto footer_sp = std::make_shared<SegmentFooterPB>(footer);
+    ColumnReaderOptions opts;
+    opts.tablet_schema = segment->tablet_schema();
+    ColumnMetaAccessor accessor;
+    ASSERT_TRUE(accessor.init(footer, recording_fr).ok());
+    reader = std::make_shared<TrackingReader>();
+    ASSERT_TRUE(reader->init(opts, &accessor, footer_sp, root_uid, footer.num_rows(), recording_fr,
+                             &reader_stats)
+                        .ok());
+    parent.set_path_info(PathInData("v1.key0"));
+
+    // Use a fresh path cache for each plan, including after the tree is populated.
+    for (auto mode : {ReaderType::READER_QUERY, ReaderType::READER_CHECKSUM}) {
+        if (mode == ReaderType::READER_CHECKSUM) {
+            read_opts.io_ctx.reader_type = mode;
+            read_opts.tablet_has_extracted_variant_columns = true;
+            ASSERT_TRUE(reader->load_external_meta_once(&reader_stats).ok());
+        }
+        ColumnReaderCache cache(&accessor, opts.tablet_schema, recording_fr, footer.num_rows(),
+                                [&](std::shared_ptr<SegmentFooterPB>& out, OlapReaderStatistics*,
+                                    const io::IOContext*) {
+                                    out = footer_sp;
+                                    return Status::OK();
+                                });
+        cache._insert_direct({root_uid, {}}, reader);
+        DataTypePtr type;
+        auto st = reader->infer_data_type_for_path(&type, parent, read_opts, &cache);
+        ASSERT_TRUE(st.ok()) << st;
+        ASSERT_NE(type, nullptr);
+        EXPECT_EQ(type->get_primitive_type(), TYPE_INT);
+        if (mode == ReaderType::READER_CHECKSUM) {
+            parent.set_path_info(PathInData("v1.missing"));
+            ASSERT_TRUE(reader->infer_data_type_for_path(&type, parent, read_opts, &cache).ok());
+            EXPECT_EQ(type->get_primitive_type(), TYPE_VARIANT);
+        }
+    }
+}
+
+TEST_F(VariantExternalMetaReaderTest, CompleteReplacementSkipsMissingPathLookup) {
+    ASSERT_NO_FATAL_FAILURE(init(1));
+    auto* cache = segment->_column_reader_cache.get();
+    cache->_erase_if_same({root_uid, {}}, reader);
+    std::shared_ptr<VariantColumnReader> replacement;
+    ASSERT_TRUE(segment->get_variant_root_reader(parent, read_opts, &replacement).ok());
+    ASSERT_NE(reader, replacement);
+    ASSERT_TRUE(replacement->load_external_meta_once(&reader_stats, &io_ctx).ok());
+    recording_fr->clear_records();
+
+    // Isolate the exact lookup from the planner's prefix probe on the original reader.
+    std::shared_lock lock(reader->_subcolumns_meta_mutex);
+    VariantColumnReader::ReadPlan plan;
+    auto st = reader->_try_build_external_leaf_plan(&plan, root_uid, PathInData("missing"), cache,
+                                                    &reader_stats, &io_ctx);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(plan.leaf_column_reader, nullptr);
+    EXPECT_TRUE(recording_fr->records().empty());
+}
+
+#if defined(__GLIBC__) && defined(_GLIBCXX_USE_PTHREAD_RWLOCK_T) && _GLIBCXX_USE_PTHREAD_RWLOCK_T
+TEST_F(VariantExternalMetaReaderTest, ConcurrentExternalMetaLoadDoesNotDeadlock) {
+    ASSERT_NO_FATAL_FAILURE(init(0));
+    parent.set_path_info(PathInData("v1.key0"));
+
+    const auto previous_death_test_style = ::testing::GTEST_FLAG(death_test_style);
+    Defer restore_death_test_style(
+            [&] { ::testing::GTEST_FLAG(death_test_style) = previous_death_test_style; });
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+
+    // Isolate the watchdog exit so a regression reports a failed test instead of hanging BE UT.
+    ASSERT_EXIT(
+            {
+                // The re-executed child skips fixture teardown on _Exit. Reads use the open fd.
+                std::filesystem::remove_all(dir.path());
+                auto& mutex = reader->_subcolumns_meta_mutex;
+                auto* rwlock = static_cast<pthread_rwlock_t*>(mutex.native_handle());
+                pthread_rwlockattr_t attr;
+                if (pthread_rwlockattr_init(&attr) != 0 ||
+                    pthread_rwlockattr_setkind_np(
+                            &attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP) != 0 ||
+                    pthread_rwlock_destroy(rwlock) != 0 ||
+                    pthread_rwlock_init(rwlock, &attr) != 0) {
+                    std::_Exit(2);
+                }
+                pthread_rwlockattr_destroy(&attr);
+
+                std::atomic<bool> completed {false};
+                std::thread watchdog([&] {
+                    for (int i = 0; i < 1000 && !completed.load(); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    if (!completed.load()) {
+                        fprintf(stderr, "deadlock timeout\n");
+                        std::_Exit(86);
+                    }
+                });
+                std::thread writer;
+                Status writer_status;
+                ColumnReaderCache cache(
+                        segment->_column_meta_accessor.get(), segment->tablet_schema(),
+                        recording_fr, footer.num_rows(),
+                        [&](std::shared_ptr<SegmentFooterPB>& out, OlapReaderStatistics*,
+                            const io::IOContext*) {
+                            out = std::make_shared<SegmentFooterPB>(footer);
+                            writer = std::thread([&] {
+                                SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->orphan_mem_tracker());
+                                OlapReaderStatistics stats;
+                                writer_status = reader->load_external_meta_once(&stats);
+                            });
+                            // The outer read lock is held here. A failed try_lock_shared
+                            // confirms the writer is queued before path creation continues.
+                            std::thread probe([&] {
+                                while (mutex.try_lock_shared()) {
+                                    mutex.unlock_shared();
+                                    std::this_thread::yield();
+                                }
+                            });
+                            probe.join();
+                            fprintf(stderr, "writer queued; new reader blocked\n");
+                            return Status::OK();
+                        });
+                cache._insert_direct({root_uid, {}}, reader);
+                DataTypePtr type;
+                Status read_status =
+                        reader->infer_data_type_for_path(&type, parent, read_opts, &cache);
+                fprintf(stderr, "reader finished %s\n", read_status.to_string().c_str());
+                writer.join();
+                fprintf(stderr, "writer finished %s\n", writer_status.to_string().c_str());
+                completed.store(true);
+                watchdog.join();
+                if (!read_status.ok() || !writer_status.ok() || !type ||
+                    type->get_primitive_type() != TYPE_INT) {
+                    std::_Exit(1);
+                }
+                fprintf(stderr, "both threads finished successfully\n");
+                std::_Exit(0);
+            },
+            ::testing::ExitedWithCode(0), "both threads finished successfully");
+}
+#endif
+
 TEST_F(VariantExternalMetaReaderTest, ExternalReadsPreserveQueryContext) {
     ASSERT_NO_FATAL_FAILURE(init(0));
     VariantExternalMetaReader external;
@@ -716,7 +872,7 @@ TEST_F(VariantExternalMetaReaderTest, EscapedLeafCacheMissReadsOnlyExistingPaths
     std::shared_ptr<ColumnReader> leaf;
     auto lookup = [&](const char* path) {
         return cache->get_path_column_reader(root_uid, PathInData(path), &leaf, &reader_stats,
-                                             nullptr, &io_ctx);
+                                             std::nullopt, &io_ctx);
     };
     EXPECT_TRUE(lookup("missing").is<ErrorCode::NOT_FOUND>());
     EXPECT_TRUE(recording_fr->records().empty());

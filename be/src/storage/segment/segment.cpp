@@ -1183,7 +1183,7 @@ Status Segment::get_column_reader_for_pruning(const TabletColumn& col,
     // leaf reader; callers must skip pruning conservatively instead of interpreting nullptr as a
     // successful reader lookup.
     return _column_reader_cache->get_path_column_reader(path_uid, relative_path, column_reader,
-                                                        read_options.stats, nullptr,
+                                                        read_options.stats, std::nullopt,
                                                         &read_options.io_ctx);
 }
 
