@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.expression;
 
+import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.CastException;
@@ -37,6 +38,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.executable.DateTimeArithmetic;
 import org.apache.doris.nereids.trees.expressions.functions.executable.DateTimeExtractAndTransform;
 import org.apache.doris.nereids.trees.expressions.functions.executable.TimeRoundSeries;
@@ -106,6 +108,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Tan;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Tanh;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.TimeFormat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ToDays;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.TypeOf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UnixTimestamp;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
@@ -130,14 +133,17 @@ import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarBinaryLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.RelationId;
+import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.nereids.types.DecimalV2Type;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TinyIntType;
@@ -155,6 +161,7 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.HashMap;
 import java.util.List;
 
 class FoldConstantTest extends ExpressionRewriteTestHelper {
@@ -1837,6 +1844,107 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
         Expression e1 = parser.parseExpression(actualExpression);
         e1 = new ExpressionNormalization().rewrite(ExpressionAnalyzer.FUNCTION_ANALYZER_RULE.rewrite(e1, context), context);
         Assertions.assertTrue(e1.getDataType() instanceof VarcharType);
+    }
+
+    @Test
+    void testTypeOfRewriteDuringNormalization() {
+        SessionVariable sessionVariable = cascadesContext.getConnectContext().getSessionVariable();
+        boolean originalSkipFoldConstant = sessionVariable.isDebugSkipFoldConstant();
+        boolean originalFoldConstantByBe = sessionVariable.isEnableFoldConstantByBe();
+        boolean originalStrictCast = sessionVariable.enableStrictCast;
+        try {
+            for (boolean skipFoldConstant : new boolean[] {false, true}) {
+                for (boolean foldConstantByBe : new boolean[] {false, true}) {
+                    sessionVariable.setDebugSkipFoldConstant(skipFoldConstant);
+                    sessionVariable.setEnableFoldConstantByBe(foldConstantByBe);
+                    assertTypeOfRewrite("typeof(cast(1 as integer))", "integer");
+                    assertTypeOfRewrite("typeof(cast(null as varchar(10)))", "varchar(10)");
+                    assertTypeOfRewrite("typeof(cast(null as varchar))", "varchar");
+                    assertTypeOfRewrite("typeof(cast(null as varchar(65533)))", "varchar");
+                    assertTypeOfRewrite("typeof(substring('abc', 1, 40000))", "varchar(40000)");
+                    assertTypeOfRewrite("typeof(IA)", "integer");
+                    assertTypeOfRewrite("typeof(NULL)", "unknown");
+                    assertTypeOfRewrite("typeof('')", "varchar(0)");
+                    assertTypeOfRewrite("typeof(170141183460469231731687303715884105727)", "largeint");
+                    assertTypeOfRewrite("typeof(cast(null as decimal(12,3)))", "decimal(12,3)");
+                    assertTypeOfRewrite("typeof(cast(null as datetime(0)))", "timestamp(0)");
+                    assertTypeOfRewrite("typeof(cast(null as datetime(6)))", "timestamp(6)");
+                    assertTypeOfRewrite("typeof(cast(null as timestamp_ns))", "timestamp(9)");
+                    assertTypeOfRewrite("typeof(cast(null as timestamptz(3)))", "timestamp(3) with time zone");
+                    assertTypeOfRewrite("typeof(cast(null as time(6)))", "time(6)");
+                    assertTypeOfRewrite("typeof(cast(null as geometry))", "geometry('OGC:CRS84')");
+                    assertTypeOfRewrite("typeof(cast(null as geometry('EPSG:3857')))", "geometry('EPSG:3857')");
+                    assertTypeOfRewrite("typeof(cast(null as geography('EPSG:4326', 'karney')))",
+                            "geography('EPSG:4326', 'karney')");
+                    assertTypeOfRewrite("typeof(cast(null as array<integer>))", "array(integer)");
+                    assertTypeOfRewrite("typeof(named_struct('x\" integer, \"y', cast(1 as int)))",
+                            "row(\"x\"\" integer, \"\"y\" integer)");
+                    assertTypeOfRewrite("typeof(typeof(IA))", "varchar");
+                    // The child is not evaluated to determine its static type.
+                    assertTypeOfRewrite("typeof(IA + 0)", "bigint");
+                }
+            }
+            sessionVariable.enableStrictCast = true;
+            sessionVariable.setDebugSkipFoldConstant(false);
+            sessionVariable.setEnableFoldConstantByBe(false);
+            assertTypeOfRewrite("typeof(cast('not-an-int' as int))", "integer");
+        } finally {
+            sessionVariable.setDebugSkipFoldConstant(originalSkipFoldConstant);
+            sessionVariable.setEnableFoldConstantByBe(originalFoldConstantByBe);
+            sessionVariable.enableStrictCast = originalStrictCast;
+        }
+    }
+
+    @Test
+    void testTypeOfPreservesIndependentComplexTypesAndValidatesCasts() {
+        SlotReference decimalMap = new SlotReference("m_dec",
+                MapType.of(DecimalV3Type.createDecimalV3Type(5, 1), DecimalV3Type.createDecimalV3Type(12, 3)), true);
+        Expression analyzedDecMap = ExpressionAnalyzer.FUNCTION_ANALYZER_RULE.rewrite(
+                new UnboundFunction("typeof", ImmutableList.of(decimalMap)), context);
+        Assertions.assertInstanceOf(TypeOf.class, analyzedDecMap);
+        Assertions.assertSame(decimalMap, analyzedDecMap.child(0));
+        Assertions.assertEquals(new StringLiteral("map(decimal(5,1), decimal(12,3))"),
+                new ExpressionNormalization().rewrite(analyzedDecMap, context));
+
+        SlotReference timeMap = new SlotReference("m_ts",
+                MapType.of(DateTimeV2Type.SYSTEM_DEFAULT, DateTimeV2Type.of(6)), true);
+        Expression analyzedTimeMap = ExpressionAnalyzer.FUNCTION_ANALYZER_RULE.rewrite(
+                new UnboundFunction("typeof", ImmutableList.of(timeMap)), context);
+        Assertions.assertInstanceOf(TypeOf.class, analyzedTimeMap);
+        Assertions.assertSame(timeMap, analyzedTimeMap.child(0));
+        Assertions.assertEquals(new StringLiteral("map(timestamp(0), timestamp(6))"),
+                new ExpressionNormalization().rewrite(analyzedTimeMap, context));
+
+        AnalysisException analyzerEx = Assertions.assertThrows(AnalysisException.class, () ->
+                ExpressionAnalyzer.FUNCTION_ANALYZER_RULE.rewrite(
+                        PARSER.parseExpression("typeof(cast(true as date))"), context));
+        Assertions.assertTrue(analyzerEx.getMessage().contains("cannot cast BOOLEAN to DATE"),
+                analyzerEx.getMessage());
+
+        TypeOf directInvalid = new TypeOf(new Cast(BooleanLiteral.TRUE, DateV2Type.INSTANCE));
+        AnalysisException foldEx = Assertions.assertThrows(AnalysisException.class, () ->
+                FoldConstantRuleOnFE.evaluate(directInvalid, context));
+        Assertions.assertTrue(foldEx.getMessage().contains("cannot cast BOOLEAN to DATEV2"),
+                foldEx.getMessage());
+
+        SlotReference sumStateSlot = new SlotReference("s",
+                new AggStateType("sum", ImmutableList.of(IntegerType.INSTANCE), ImmutableList.of(true), true), true);
+        AggStateType countStateType = new AggStateType("count", ImmutableList.of(), ImmutableList.of(), false);
+        TypeOf invalidAggStateCast = new TypeOf(new Cast(sumStateSlot, countStateType));
+        AnalysisException aggStateEx = Assertions.assertThrows(AnalysisException.class, () ->
+                FoldConstantRuleOnFE.evaluate(invalidAggStateCast, context));
+        Assertions.assertTrue(aggStateEx.getMessage().contains("cannot cast"), aggStateEx.getMessage());
+
+        TypeOf aggChild = new TypeOf(new Sum(new SlotReference("i", IntegerType.INSTANCE, true)));
+        Assertions.assertSame(aggChild, FoldConstantRuleOnFE.evaluate(aggChild, context));
+    }
+
+    private void assertTypeOfRewrite(String sql, String expected) {
+        Expression expression = replaceUnboundSlot(PARSER.parseExpression(sql), new HashMap<>());
+        Expression analyzed = ExpressionAnalyzer.FUNCTION_ANALYZER_RULE.rewrite(expression, context);
+        Assertions.assertTrue(analyzed instanceof TypeOf, sql + ": " + analyzed);
+        Expression normalized = new ExpressionNormalization().rewrite(analyzed, context);
+        Assertions.assertEquals(new StringLiteral(expected), normalized, sql);
     }
 
     @Test
