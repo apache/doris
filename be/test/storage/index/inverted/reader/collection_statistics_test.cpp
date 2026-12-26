@@ -26,6 +26,7 @@
 #include <cmath>
 #include <future>
 #include <memory>
+#include <optional>
 #include <roaring/roaring.hh>
 #include <set>
 #include <string>
@@ -33,6 +34,7 @@
 #include <variant>
 #include <vector>
 
+#include "common/config.h"
 #include "common/exception.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/primitive_type.h"
@@ -72,6 +74,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
@@ -3400,6 +3403,52 @@ TEST_F(CollectionStatisticsTest, SearchTermSelectsOnlyTheRuntimeFullTextIndex) {
     ASSERT_NE(collect_info.index_meta, nullptr);
     EXPECT_EQ(collect_info.index_meta->index_id(), 20);
     EXPECT_EQ(collect_info.logical_scoring_leaves.size(), 1u);
+}
+
+// The writers lowercase for a builtin analyzer unless lower_case is "false". The index properties
+// that FE sends with a scan can leave lower_case out, and the scored terms must still be lowercase.
+TEST_F(CollectionStatisticsTest, SearchLowercasesForBuiltinAnalyzerWithoutLowerCaseProperty) {
+    // Unit tests run from the source root.
+    test::set_config(config::inverted_index_dict_path,
+                     "./contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
+
+    const auto scored_terms = [&](const std::string& analyzer,
+                                  const std::optional<std::string>& lower_case,
+                                  const std::string& clause_type) {
+        auto tablet_schema = std::make_shared<TabletSchema>();
+        TabletColumn column;
+        column.set_unique_id(1);
+        column.set_name("content");
+        column.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+        tablet_schema->append_column(column);
+        TabletIndex index;
+        index._index_id = 10;
+        index._index_type = IndexType::INVERTED;
+        index._col_unique_ids.push_back(1);
+        index._properties["analyzer"] = analyzer;
+        index._properties["support_phrase"] = "true";
+        if (lower_case.has_value()) {
+            index._properties["lower_case"] = *lower_case;
+        }
+        tablet_schema->append_index(std::move(index));
+
+        CollectInfoMap collect_infos;
+        const auto status = stats_->extract_collect_info(runtime_state_.get(),
+                                                         create_search_contexts(clause_type, "APP"),
+                                                         tablet_schema, &collect_infos);
+        EXPECT_TRUE(status.ok()) << status;
+        return collect_infos.empty() ? std::vector<std::string> {}
+                                     : collect_infos.begin()->second.unique_terms;
+    };
+    for (const std::string analyzer : {"chinese", "standard", "english", "unicode", "basic"}) {
+        for (const std::string clause_type : {"TERM", "PHRASE", "ANY", "ALL"}) {
+            SCOPED_TRACE(analyzer + " " + clause_type);
+            EXPECT_EQ(scored_terms(analyzer, std::nullopt, clause_type),
+                      std::vector<std::string>({"app"}));
+            EXPECT_EQ(scored_terms(analyzer, "false", clause_type),
+                      std::vector<std::string>({"APP"}));
+        }
+    }
 }
 
 TEST_F(CollectionStatisticsTest, SearchArrayStringSelectsFulltextLeafIndex) {
