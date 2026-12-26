@@ -172,6 +172,7 @@ under the License.
                         <configuration>
                             <environmentVariables>
                                 <DORIS_HOME>${doris.home}</DORIS_HOME>
+                                <DORIS_GEN_JAVA_ONLY>1</DORIS_GEN_JAVA_ONLY>
                             </environmentVariables>
                             <environmentScript>${doris.home}/env.sh</environmentScript>
                             <executable>make</executable>

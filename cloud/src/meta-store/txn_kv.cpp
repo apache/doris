@@ -44,6 +44,27 @@
 #include "meta-store/keys.h"
 #include "meta-store/txn_kv_error.h"
 
+#if defined(__clang__) && defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+#include <sanitizer/msan_interface.h>
+#define CLOUD_MSAN_UNPOISON(ptr, size) __msan_unpoison((ptr), (size))
+#else
+#define CLOUD_MSAN_UNPOISON(ptr, size) ((void)0)
+#endif
+#else
+#define CLOUD_MSAN_UNPOISON(ptr, size) ((void)0)
+#endif
+
+#if defined(THREAD_SANITIZER) || defined(__SANITIZE_THREAD__) || \
+        (defined(__has_feature) && __has_feature(thread_sanitizer))
+#include <sanitizer/tsan_interface.h>
+#define CLOUD_TSAN_ACQUIRE(addr) __tsan_acquire(addr)
+#define CLOUD_TSAN_RELEASE(addr) __tsan_release(addr)
+#else
+#define CLOUD_TSAN_ACQUIRE(addr) ((void)0)
+#define CLOUD_TSAN_RELEASE(addr) ((void)0)
+#endif
+
 // =============================================================================
 //  FoundationDB implementation of TxnKv
 // =============================================================================
@@ -489,6 +510,7 @@ void Network::stop() {
 
 int Database::init() {
     fdb_error_t err = fdb_create_database(cluster_file_path_.c_str(), &db_);
+    CLOUD_MSAN_UNPOISON(&db_, sizeof(db_));
     if (err) {
         LOG(WARNING) << __PRETTY_FUNCTION__ << " fdb_create_database error: " << fdb_get_error(err)
                      << " conf: " << cluster_file_path_;
@@ -530,6 +552,7 @@ int Database::init() {
 TxnErrorCode Transaction::init() {
     // TODO: process opt
     fdb_error_t err = fdb_database_create_transaction(db_->db(), &txn_);
+    CLOUD_MSAN_UNPOISON(&txn_, sizeof(txn_));
     TEST_SYNC_POINT_CALLBACK("transaction:init:create_transaction_err", &err);
     if (err) {
         LOG(WARNING) << __PRETTY_FUNCTION__
@@ -604,8 +627,12 @@ void Transaction::put(std::string_view key, std::string_view val) {
 static TxnErrorCode bthread_fdb_future_block_until_ready(FDBFuture* fut) {
     bthread::CountdownEvent event;
     static auto callback = [](FDBFuture*, void* event) {
-        ((bthread::CountdownEvent*)event)->signal();
+        CLOUD_TSAN_ACQUIRE(event);
+        static_cast<bthread::CountdownEvent*>(event)->signal();
     };
+    // Prebuilt libfdb_c.so is uninstrumented and publishes the callback argument
+    // to fdb_network_thread through an internal spinlock that TSan cannot see.
+    CLOUD_TSAN_RELEASE(&event);
     auto err = fdb_future_set_callback(fut, callback, &event);
     if (err) [[unlikely]] {
         LOG(WARNING) << "fdb_future_set_callback failed, err=" << fdb_get_error(err);
@@ -656,10 +683,13 @@ TxnErrorCode Transaction::get(std::string_view key, std::string* val, bool snaps
         return cast_as_txn_code(err);
     }
 
-    fdb_bool_t found;
-    const uint8_t* ret;
-    int len;
+    fdb_bool_t found = 0;
+    const uint8_t* ret = nullptr;
+    int len = 0;
     err = fdb_future_get_value(fut, &found, &ret, &len);
+    CLOUD_MSAN_UNPOISON(&found, sizeof(found));
+    CLOUD_MSAN_UNPOISON(&ret, sizeof(ret));
+    CLOUD_MSAN_UNPOISON(&len, sizeof(len));
     num_get_keys_++;
 
     if (err) {
@@ -667,6 +697,9 @@ TxnErrorCode Transaction::get(std::string_view key, std::string* val, bool snaps
                      << " failed to fdb_future_get_value err=" << fdb_get_error(err)
                      << " key=" << hex(key);
         return cast_as_txn_code(err);
+    }
+    if (found && len > 0) {
+        CLOUD_MSAN_UNPOISON(ret, static_cast<size_t>(len));
     }
     get_bytes_ += len + key.size();
 
@@ -907,13 +940,18 @@ TxnErrorCode Transaction::commit() {
             return cast_as_txn_code(err);
         }
 
-        const uint8_t* versionstamp_data;
-        int versionstamp_length;
+        const uint8_t* versionstamp_data = nullptr;
+        int versionstamp_length = 0;
         err = fdb_future_get_key(versionstamp_fut, &versionstamp_data, &versionstamp_length);
+        CLOUD_MSAN_UNPOISON(&versionstamp_data, sizeof(versionstamp_data));
+        CLOUD_MSAN_UNPOISON(&versionstamp_length, sizeof(versionstamp_length));
         if (err) {
             LOG(WARNING) << "get versionstamp key error, code=" << err
                          << " msg=" << fdb_get_error(err);
             return cast_as_txn_code(err);
+        }
+        if (versionstamp_length > 0) {
+            CLOUD_MSAN_UNPOISON(versionstamp_data, static_cast<size_t>(versionstamp_length));
         }
 
         if (versionstamp_length == 10) {
@@ -963,6 +1001,7 @@ TxnErrorCode Transaction::get_read_version(int64_t* version) {
         return cast_as_txn_code(err);
     }
     err = fdb_future_get_int64(fut, version);
+    CLOUD_MSAN_UNPOISON(version, sizeof(*version));
     if (err) {
         LOG(WARNING) << "get read version: " << fdb_get_error(err);
         return cast_as_txn_code(err);
@@ -973,6 +1012,7 @@ TxnErrorCode Transaction::get_read_version(int64_t* version) {
 TxnErrorCode Transaction::get_committed_version(int64_t* version) {
     StopWatch sw;
     auto err = fdb_transaction_get_committed_version(txn_, version);
+    CLOUD_MSAN_UNPOISON(version, sizeof(*version));
     if (err) {
         LOG(WARNING) << "get committed version " << fdb_get_error(err);
         g_bvar_txn_kv_get_committed_version << sw.elapsed_us();
@@ -1012,6 +1052,7 @@ size_t Transaction::approximate_bytes(bool fetch_from_underlying_kv) const {
 
     int64_t size = 0;
     err = fdb_future_get_int64(fut, &size);
+    CLOUD_MSAN_UNPOISON(&size, sizeof(size));
     if (err) {
         LOG(WARNING) << "failed to extract int64 from approximate size future, code=" << err
                      << " msg=" << fdb_get_error(err);
@@ -1142,6 +1183,23 @@ TxnErrorCode Transaction::report_conflicting_range() {
     return TxnErrorCode::TXN_OK;
 }
 
+static void unpoison_fdb_kv_array(const FDBKeyValue* kvs, int kvs_size) {
+    if (kvs == nullptr || kvs_size <= 0) {
+        return;
+    }
+    CLOUD_MSAN_UNPOISON(kvs, static_cast<size_t>(kvs_size) * sizeof(FDBKeyValue));
+    for (int idx = 0; idx < kvs_size; ++idx) {
+        FDBKeyValue kv;
+        std::memcpy(&kv, &kvs[idx], sizeof(FDBKeyValue));
+        if (kv.key != nullptr && kv.key_length > 0) {
+            CLOUD_MSAN_UNPOISON(kv.key, static_cast<size_t>(kv.key_length));
+        }
+        if (kv.value != nullptr && kv.value_length > 0) {
+            CLOUD_MSAN_UNPOISON(kv.value, static_cast<size_t>(kv.value_length));
+        }
+    }
+}
+
 TxnErrorCode RangeGetIterator::init() {
     if (fut_ == nullptr) return TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
     idx_ = 0;
@@ -1149,11 +1207,15 @@ TxnErrorCode RangeGetIterator::init() {
     more_ = false;
     kvs_ = nullptr;
     auto err = fdb_future_get_keyvalue_array(fut_, &kvs_, &kvs_size_, &more_);
+    CLOUD_MSAN_UNPOISON(&kvs_, sizeof(kvs_));
+    CLOUD_MSAN_UNPOISON(&kvs_size_, sizeof(kvs_size_));
+    CLOUD_MSAN_UNPOISON(&more_, sizeof(more_));
     TEST_SYNC_POINT_CALLBACK("range_get_iterator:init:get_keyvalue_array_err", &err);
     if (err) {
         LOG(WARNING) << "fdb_future_get_keyvalue_array failed, err=" << fdb_get_error(err);
         return cast_as_txn_code(err);
     }
+    unpoison_fdb_kv_array(kvs_, kvs_size_);
     return TxnErrorCode::TXN_OK;
 }
 
@@ -1202,10 +1264,13 @@ TxnErrorCode Transaction::batch_get(std::vector<std::optional<std::string>>* res
                              << " key=" << hex(key);
                 return cast_as_txn_code(err);
             }
-            fdb_bool_t found;
-            const uint8_t* ret;
-            int len;
+            fdb_bool_t found = 0;
+            const uint8_t* ret = nullptr;
+            int len = 0;
             err = fdb_future_get_value(future, &found, &ret, &len);
+            CLOUD_MSAN_UNPOISON(&found, sizeof(found));
+            CLOUD_MSAN_UNPOISON(&ret, sizeof(ret));
+            CLOUD_MSAN_UNPOISON(&len, sizeof(len));
             num_get_keys_++;
             if (err) {
                 LOG(WARNING) << __PRETTY_FUNCTION__
@@ -1216,6 +1281,9 @@ TxnErrorCode Transaction::batch_get(std::vector<std::optional<std::string>>* res
             if (!found) {
                 res->push_back(std::nullopt);
                 continue;
+            }
+            if (len > 0) {
+                CLOUD_MSAN_UNPOISON(ret, static_cast<size_t>(len));
             }
             get_bytes_ += len + key.size();
             res->push_back(std::string((char*)ret, len));
@@ -1284,10 +1352,13 @@ TxnErrorCode Transaction::batch_scan(
                 return cast_as_txn_code(err);
             }
 
-            const FDBKeyValue* kvs;
-            int kvs_size;
-            fdb_bool_t more;
+            const FDBKeyValue* kvs = nullptr;
+            int kvs_size = 0;
+            fdb_bool_t more = 0;
             err = fdb_future_get_keyvalue_array(future, &kvs, &kvs_size, &more);
+            CLOUD_MSAN_UNPOISON(&kvs, sizeof(kvs));
+            CLOUD_MSAN_UNPOISON(&kvs_size, sizeof(kvs_size));
+            CLOUD_MSAN_UNPOISON(&more, sizeof(more));
             num_get_keys_++;
 
             if (err) {
@@ -1297,14 +1368,16 @@ TxnErrorCode Transaction::batch_scan(
                              << " end=" << hex(end);
                 return cast_as_txn_code(err);
             }
+            unpoison_fdb_kv_array(kvs, kvs_size);
 
             if (kvs_size == 0) {
                 res->push_back(std::nullopt);
             } else {
-                const FDBKeyValue& kv = kvs[0];
+                FDBKeyValue kv;
+                std::memcpy(&kv, &kvs[0], sizeof(FDBKeyValue));
                 get_bytes_ += kv.value_length + kv.key_length;
-                std::string output_key((char*)kv.key, kv.key_length);
-                std::string output_value((char*)kv.value, kv.value_length);
+                std::string output_key(reinterpret_cast<const char*>(kv.key), kv.key_length);
+                std::string output_value(reinterpret_cast<const char*>(kv.value), kv.value_length);
                 res->emplace_back(std::make_pair(std::move(output_key), std::move(output_value)));
             }
         }

@@ -59,7 +59,99 @@ fi
 
 . "${TP_DIR}/vars.sh"
 
-mkdir -p "${TP_DIR}/src"
+if [[ -n "${DORIS_TP_SOURCE_DIR:-}" ]]; then
+    export TP_SOURCE_DIR="${DORIS_TP_SOURCE_DIR}"
+fi
+
+mkdir -p "${TP_SOURCE_DIR}"
+# Rootless container runtimes map UID 0 without arbitrary subuid chown rights;
+# disable archive UID/GID restoration on both GNU tar (Linux) and bsdtar (macOS).
+TAR_CMD=(tar --no-same-owner)
+UNZIP_CMD="unzip"
+
+apply_source_build_patches() {
+    # Patches needed by the CMake source build (thirdparty/CMakeLists.txt), one
+    # directory per unpacked source: patches/source-build/<SOURCE dir name>/*.patch,
+    # applied in name order. Sources are patched only here, at download time; the
+    # CMake wrappers never modify thirdparty/src. Each patch leaves its own marker,
+    # so adding a patch later applies just that one.
+    local source_build_patch_dir="${TP_PATCH_DIR}/source-build"
+    [[ -d "${source_build_patch_dir}" ]] || return 0
+    local pkg_patch_dir pkg_source_name pkg_source_dir pkg_patch pkg_patch_mark
+    for pkg_patch_dir in "${source_build_patch_dir}"/*/; do
+        [[ -d "${pkg_patch_dir}" ]] || continue
+        pkg_source_name="$(basename "${pkg_patch_dir}")"
+        pkg_source_dir="${TP_SOURCE_DIR}/${pkg_source_name}"
+        # A package of another platform (e.g. vectorscan on x86_64) is not unpacked.
+        [[ -d "${pkg_source_dir}" ]] || continue
+        for pkg_patch in "${pkg_patch_dir}"*.patch; do
+            [[ -f "${pkg_patch}" ]] || continue
+            pkg_patch_mark="${pkg_source_dir}/.source_build_patched_$(basename "${pkg_patch}")"
+            [[ -f "${pkg_patch_mark}" ]] && continue
+            echo "Applying $(basename "${pkg_patch}") to ${pkg_source_name}"
+            (
+                cd "${pkg_source_dir}"
+                patch --batch --forward --fuzz=0 -p1 <"${pkg_patch}"
+            )
+            touch "${pkg_patch_mark}"
+        done
+    done
+}
+
+if [[ $# -eq 1 && "$1" == "--ensure-host-tools" ]]; then
+    missing_host_archives=()
+    for host_pkg in ZLIB PROTOBUF THRIFT GRPC; do
+        src_var="${host_pkg}_SOURCE"
+        src_name="${!src_var:-}"
+        if [[ -n "${src_name}" && ! -d "${TP_SOURCE_DIR}/${src_name}" ]]; then
+            missing_host_archives+=("${host_pkg}")
+        fi
+    done
+    if [[ "${#missing_host_archives[@]}" -gt 0 ]]; then
+        echo "Host codegen sources missing (${missing_host_archives[*]}); syncing via download-thirdparty.sh ..."
+        DORIS_TP_SOURCE_DIR="${TP_SOURCE_DIR}" bash "$0" "${missing_host_archives[@]}"
+    fi
+    apply_source_build_patches
+    exit 0
+fi
+
+if [[ $# -eq 1 && "$1" == "--ensure" ]]; then
+    missing_target_archives=()
+    for tp_pkg in "${TP_ARCHIVES[@]}"; do
+        src_var="${tp_pkg}_SOURCE"
+        name_var="${tp_pkg}_NAME"
+        git_var="${tp_pkg}_GIT_URL"
+        src_val="${!src_var:-}"
+        name_val="${!name_var:-}"
+        if [[ "${tp_pkg}" == "LLVM_PROJECT" ]]; then
+            if [[ -n "${src_val}" ]] && (
+                [[ ! -d "${TP_SOURCE_DIR}/${src_val}/libcxx" ]] ||
+                [[ ! -d "${TP_SOURCE_DIR}/${src_val}/libcxxabi" ]] ||
+                [[ ! -d "${TP_SOURCE_DIR}/${src_val}/openmp" ]]
+            ); then
+                missing_target_archives+=("${tp_pkg}")
+            fi
+        elif [[ -n "${src_val}" ]]; then
+            if [[ ! -d "${TP_SOURCE_DIR}/${src_val}" ]]; then
+                missing_target_archives+=("${tp_pkg}")
+            fi
+        elif [[ -z "${!git_var:-}" && -n "${name_val}" ]]; then
+            if [[ ! -f "${TP_SOURCE_DIR}/${name_val}" ]]; then
+                missing_target_archives+=("${tp_pkg}")
+            fi
+        fi
+    done
+    if [[ "${#missing_target_archives[@]}" -gt 0 ]]; then
+        echo "Thirdparty sources missing (${#missing_target_archives[@]} packages); syncing via download-thirdparty.sh ..."
+        DORIS_TP_SOURCE_DIR="${TP_SOURCE_DIR}" bash "$0" "${missing_target_archives[@]}"
+    fi
+    if [[ -n "${BOOST_SOURCE:-}" && -d "${TP_SOURCE_DIR}/${BOOST_SOURCE}" ]] && \
+        ! grep -q '!defined(__APPLE__)' "${TP_SOURCE_DIR}/${BOOST_SOURCE}/boost/process/detail/config.hpp" 2>/dev/null; then
+        patch -p1 -d "${TP_SOURCE_DIR}/${BOOST_SOURCE}" <"${TP_PATCH_DIR}/boost-1.81.0-mac-sigtimedwait.patch"
+    fi
+    apply_source_build_patches
+    exit 0
+fi
 
 SPEC_ARCHIVES=(
 )
@@ -184,19 +276,19 @@ download_func() {
             fi
             echo "Archive ${FILENAME} will be removed and download again."
             rm -f "${DESC_DIR}/${FILENAME}"
-        else
-            echo "Downloading ${FILENAME} from ${DOWNLOAD_URL} to ${DESC_DIR}"
-            if wget --no-check-certificate -q "${DOWNLOAD_URL}" -O "${DESC_DIR}/${FILENAME}"; then
-                if md5sum_func "${FILENAME}" "${DESC_DIR}" "${MD5SUM}"; then
-                    STATUS=0
-                    echo "Success to download ${FILENAME}"
-                    break
-                fi
-                echo "Archive ${FILENAME} will be removed and download again."
-                rm -f "${DESC_DIR}/${FILENAME}"
-            else
-                echo "Failed to download ${FILENAME}. attemp: ${attemp}"
+        fi
+        echo "Downloading ${FILENAME} from ${DOWNLOAD_URL} to ${DESC_DIR}"
+        if wget --no-check-certificate -q "${DOWNLOAD_URL}" -O "${DESC_DIR}/${FILENAME}"; then
+            if md5sum_func "${FILENAME}" "${DESC_DIR}" "${MD5SUM}"; then
+                STATUS=0
+                echo "Success to download ${FILENAME}"
+                break
             fi
+            echo "Archive ${FILENAME} will be removed and download again."
+            rm -f "${DESC_DIR}/${FILENAME}"
+        else
+            echo "Failed to download ${FILENAME}. attemp: ${attemp}"
+            rm -f "${DESC_DIR}/${FILENAME}"
         fi
     done
 
@@ -269,8 +361,6 @@ echo "===== Checking all thirdpart archives...done"
 
 # unpacking thirdpart archives
 echo "===== Unpacking all thirdparty archives..."
-TAR_CMD="tar"
-UNZIP_CMD="unzip"
 SUFFIX_TGZ="\.(tar\.gz|tgz)$"
 SUFFIX_XZ="\.tar\.xz$"
 SUFFIX_ZIP="\.zip$"
@@ -296,14 +386,21 @@ for TP_ARCH in "${TP_ARCHIVES[@]}"; do
                 # Only the C++ source and release notices are needed for the native dependency.
                 tar_members=("${!SOURCE}/lang/c++" "${!SOURCE}/LICENSE.txt" "${!SOURCE}/NOTICE.txt")
             fi
-            if ! "${TAR_CMD}" xzf "${TP_SOURCE_DIR}/${!NAME}" -C "${TP_SOURCE_DIR}/" "${tar_members[@]}"; then
+            if ! "${TAR_CMD[@]}" -xzf "${TP_SOURCE_DIR}/${!NAME}" -C "${TP_SOURCE_DIR}/" "${tar_members[@]}"; then
                 echo "Failed to untar ${!NAME}"
                 exit 1
             fi
         elif [[ "${!NAME}" =~ ${SUFFIX_XZ} ]]; then
             echo "${TP_SOURCE_DIR}/${!NAME}"
             echo "${TP_SOURCE_DIR}/${!SOURCE}"
-            if ! "${TAR_CMD}" xJf "${TP_SOURCE_DIR}/${!NAME}" -C "${TP_SOURCE_DIR}/"; then
+            xz_members=()
+            if [[ "${TP_ARCH}" == 'LLVM_PROJECT' ]]; then
+                # Only the runtimes are built; the whole tree unpacks to ~1.5 GB.
+                xz_members=("${!SOURCE}/libcxx" "${!SOURCE}/libcxxabi" "${!SOURCE}/libc"
+                    "${!SOURCE}/openmp" "${!SOURCE}/runtimes" "${!SOURCE}/cmake"
+                    "${!SOURCE}/LICENSE.TXT")
+            fi
+            if ! "${TAR_CMD[@]}" -xJf "${TP_SOURCE_DIR}/${!NAME}" -C "${TP_SOURCE_DIR}/" "${xz_members[@]}"; then
                 echo "Failed to untar ${!NAME}"
                 exit 1
             fi
@@ -313,12 +410,19 @@ for TP_ARCH in "${TP_ARCHIVES[@]}"; do
                 exit 1
             fi
         elif [[ "${!NAME}" =~ ${SUFFIX_BZ2} ]]; then
-            if ! "${TAR_CMD}" xf "${TP_SOURCE_DIR}/${!NAME}" -C "${TP_SOURCE_DIR}/"; then
+            if ! "${TAR_CMD[@]}" -xf "${TP_SOURCE_DIR}/${!NAME}" -C "${TP_SOURCE_DIR}/"; then
                 echo "Failed to untar ${!NAME}"
                 exit 1
             fi
         fi
     else
+        if [[ "${TP_ARCH}" == 'LLVM_PROJECT' && ! -d "${TP_SOURCE_DIR}/${!SOURCE}/openmp" ]]; then
+            echo "Unpacking missing ${!SOURCE}/openmp from ${!NAME}..."
+            if ! "${TAR_CMD[@]}" -xJf "${TP_SOURCE_DIR}/${!NAME}" -C "${TP_SOURCE_DIR}/" "${!SOURCE}/openmp"; then
+                echo "Failed to untar ${!SOURCE}/openmp from ${!NAME}"
+                exit 1
+            fi
+        fi
         echo "${!SOURCE} already unpacked."
     fi
 done
@@ -572,16 +676,19 @@ fi
 if [[ " ${TP_ARCHIVES[*]} " =~ " AWS_SDK " ]]; then
     cd "${TP_SOURCE_DIR}/${AWS_SDK_SOURCE}"
     if [[ ! -f "${PATCHED_MARK}" ]]; then
+        # aws-c-common bundles a test fixture with an intentionally invalid UTF-8
+        # filename under tests/resources/; macOS APFS rejects EILSEQ and causes
+        # unzip to prompt "Continue? (y/n/^C)" interactively unless stdin answers y.
         if [[ "${AWS_SDK_SOURCE}" == "aws-sdk-cpp-1.11.119" ]]; then
             if wget --no-check-certificate -q https://doris-thirdparty-repo.bj.bcebos.com/thirdparty/aws-crt-cpp-1.11.119.tar.gz -O aws-crt-cpp-1.11.119.tar.gz; then
-                tar xzf aws-crt-cpp-1.11.119.tar.gz
+                "${TAR_CMD[@]}" -xzf aws-crt-cpp-1.11.119.tar.gz
             else
-                bash ./prefetch_crt_dependency.sh
+                bash ./prefetch_crt_dependency.sh < <(yes 2>/dev/null || true)
             fi
             patch -p1 <"${TP_PATCH_DIR}/aws-sdk-cpp-1.11.119.patch"
             patch -p1 <"${TP_PATCH_DIR}/aws-sdk-cpp-1.11.119-cmake.patch"
         else
-            bash ./prefetch_crt_dependency.sh
+            bash ./prefetch_crt_dependency.sh < <(yes 2>/dev/null || true)
         fi
         touch "${PATCHED_MARK}"
     fi
@@ -779,7 +886,7 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " LANCE_C " ]]; then
     if [[ -f "${foyer_patch_marker}" ]] &&
         [[ "$(cat "${foyer_patch_marker}")" != "${foyer_patch_checksum}" ]]; then
         rm -rf "${TP_SOURCE_DIR}/${LANCE_C_SOURCE}"
-        "${TAR_CMD}" xzf "${TP_SOURCE_DIR}/${LANCE_C_NAME}" -C "${TP_SOURCE_DIR}/"
+        "${TAR_CMD[@]}" -xzf "${TP_SOURCE_DIR}/${LANCE_C_NAME}" -C "${TP_SOURCE_DIR}/"
     fi
     cd "${TP_SOURCE_DIR}/${LANCE_C_SOURCE}"
     if [[ ! -f "${PATCHED_MARK}_foyer" ]]; then
@@ -804,15 +911,14 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " CCTZ " ]] ; then
     echo "Finished patching ${CCTZ_SOURCE}"
 fi
 
-# boost patch to fix sigtimedwait not available on macOS
+# boost patch to fix sigtimedwait not available on macOS (guarded by !defined(__APPLE__),
+# safe on all host OSes so cross-compiling Darwin from Linux shares the same tree)
 if [[ " ${TP_ARCHIVES[*]} " =~ " BOOST " ]]; then
     cd "${TP_SOURCE_DIR}/${BOOST_SOURCE}"
-    if [[ ! -f "${PATCHED_MARK}" ]]; then
-        if [[ "$(uname -s)" == "Darwin" ]]; then
-            patch -p1 <"${TP_PATCH_DIR}/boost-1.81.0-mac-sigtimedwait.patch"
-        fi
-        touch "${PATCHED_MARK}"
+    if ! grep -q '!defined(__APPLE__)' boost/process/detail/config.hpp 2>/dev/null; then
+        patch -p1 <"${TP_PATCH_DIR}/boost-1.81.0-mac-sigtimedwait.patch"
     fi
+    touch "${PATCHED_MARK}"
     cd -
     echo "Finished patching ${BOOST_SOURCE}"
 fi
@@ -843,5 +949,7 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " PARALLEL_HASHMAP " ]]; then
     )
     echo "Finished patching ${PARALLEL_HASHMAP_SOURCE} (AArch64 int128 and ARM NEON)"
 fi
+
+apply_source_build_patches
 
 # vim: ts=4 sw=4 ts=4 tw=100:

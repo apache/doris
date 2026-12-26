@@ -502,7 +502,8 @@ void SystemMetrics::_update_memory_metrics() {
 }
 
 void SystemMetrics::update_allocator_metrics() {
-#if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER) || defined(THREAD_SANITIZER)
+#if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER) || defined(THREAD_SANITIZER) || \
+        defined(MEMORY_SANITIZER)
     LOG(INFO) << "Memory tracking is not available with address sanitizer builds.";
 #elif defined(USE_JEMALLOC)
     _memory_metrics->memory_jemalloc_allocated_bytes->set_value(

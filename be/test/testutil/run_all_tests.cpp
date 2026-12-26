@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 
@@ -47,6 +49,41 @@
 
 #ifdef USE_AZURE
 #include "cpp/obj-storage/client/azure_obj_storage_client.h"
+#endif
+
+#if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER) || \
+        (defined(__has_feature) &&                           \
+         (__has_feature(address_sanitizer) || __has_feature(leak_sanitizer)))
+// Match conf/lsan_suppr.conf when doris_be_test shards run directly without LSAN_OPTIONS.
+extern "C" const char* __lsan_default_suppressions() {
+    return "leak:brpc\n"
+           "leak:libjvm\n"
+           "leak:libzip\n"
+           "leak:*_dl_map_object_deps*\n"
+           "leak:_dl_find_object_update\n";
+}
+#endif
+
+#if defined(THREAD_SANITIZER) || (defined(__has_feature) && __has_feature(thread_sanitizer))
+// Match conf/tsan_suppr.conf and non-halting discovery options when doris_be_test shards
+// run directly in CI containers without TSAN_OPTIONS.
+extern "C" __attribute__((no_sanitize("thread"))) const char* __tsan_default_options() {
+    return "halt_on_error=0:exitcode=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000";
+}
+
+extern "C" __attribute__((no_sanitize("thread"))) const char* __tsan_default_suppressions() {
+    return "race:tzset_internal\n"
+           "race:doris-thirdparty-libevent\n"
+           "race:event_debug_\n"
+           "race:LogFileNumberSize\n"
+           "race:apache::thrift::server::TThreadedServer::drainDeadClients\n"
+           "race:bthread::return_keytable\n"
+           "race:faiss::hnsw_stats\n"
+           "race:faiss::HNSWStats\n"
+           "race:faiss::indexIVF_stats\n"
+           "race:faiss::IndexIVFStats\n"
+           "race:faiss::search_neighbors_to_add\n";
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -132,7 +169,18 @@ int main(int argc, char** argv) {
         const int config_res = doris::test::config_report_exit_code();
         doris::ExecEnv::GetInstance()->destroy_fluss_union_tail_cache();
         doris::ExecEnv::GetInstance()->set_non_block_close_thread_pool(nullptr);
-        return res != 0 ? res : config_res;
+        const int exit_code = res != 0 ? res : config_res;
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+        // brpc spawns detached global background bthreads (GlobalUpdate, PeriodicTaskThread)
+        // that intentionally run until process exit; under MSan poison_in_dtor=1, cxa_atexit
+        // static destruction poisons gflags/glog globals while those threads are still awake.
+        // MSan does not run LeakSanitizer at exit, and gtest has already written XML/stdout.
+        std::fflush(nullptr);
+        std::_Exit(exit_code);
+#endif
+#endif
+        return exit_code;
     } catch (doris::Exception& e) {
         LOG(FATAL) << "Exception: " << e.what();
     } catch (...) {

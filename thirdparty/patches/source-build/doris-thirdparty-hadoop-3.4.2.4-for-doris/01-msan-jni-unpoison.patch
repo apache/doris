@@ -1,0 +1,226 @@
+--- a/hadoop-hdfs-project/hadoop-hdfs-native-client/src/main/native/libhdfs/hdfs.c
++++ b/hadoop-hdfs-project/hadoop-hdfs-native-client/src/main/native/libhdfs/hdfs.c
+@@ -2174,6 +2174,7 @@
+             "hdfsRead: GetByteArrayRegion");
+         return -1;
+     }
++    HDFS_MSAN_UNPOISON(buffer, (size_t)jVal.i);
+     return jVal.i;
+ }
+ 
+@@ -2225,6 +2226,7 @@
+         errno = EINTR;
+         return -1;
+     }
++    HDFS_MSAN_UNPOISON(buffer, (size_t)jVal.i);
+     return jVal.i;
+ }
+ 
+@@ -2306,6 +2308,7 @@
+             "hdfsPread: GetByteArrayRegion");
+         return -1;
+     }
++    HDFS_MSAN_UNPOISON(buffer, (size_t)jVal.i);
+     return jVal.i;
+ }
+ 
+@@ -2360,6 +2363,7 @@
+         errno = EINTR;
+         return -1;
+     }
++    HDFS_MSAN_UNPOISON(buffer, (size_t)jVal.i);
+     return jVal.i;
+ }
+ 
+@@ -2429,6 +2433,9 @@
+                 "hdfsPread: GetByteArrayRegion");
+         return -1;
+     }
++    if (length > 0) {
++        HDFS_MSAN_UNPOISON(buffer, (size_t)length);
++    }
+     return 0;
+ }
+ 
+@@ -2473,6 +2480,9 @@
+                 "preadDirect: FSDataInputStream#read");
+         return -1;
+     }
++    if (length > 0) {
++        HDFS_MSAN_UNPOISON(buffer, (size_t)length);
++    }
+     return 0;
+ }
+ 
+@@ -2985,6 +2995,7 @@
+             "hdfsGetWorkingDirectory: GetStringUTFChars");
+         goto done;
+     }
++    HDFS_MSAN_UNPOISON_STR(jPathChars);
+ 
+     //Copy to user-provided buffer
+     ret = snprintf(buffer, bufferSize, "%s", jPathChars);
+@@ -3539,6 +3550,9 @@
+     if (directStart) {
+         // Handle direct buffers.
+         buffer->ptr = directStart + position;
++        if (buffer->length > 0) {
++            HDFS_MSAN_UNPOISON(buffer->ptr, (size_t)buffer->length);
++        }
+         buffer->direct = 1;
+         ret = 0;
+         goto done;
+@@ -3586,6 +3600,9 @@
+                 "hadoopReadZeroExtractBuffer: GetByteArrayRegion failed: ");
+         goto done;
+     }
++    if (buffer->length > 0) {
++        HDFS_MSAN_UNPOISON(mallocBuf, (size_t)buffer->length);
++    }
+     buffer->ptr = mallocBuf;
+     buffer->direct = 0;
+     ret = 0;
+@@ -3865,6 +3882,7 @@
+                     path, start, length, j, jNumBlockHosts);
+                 goto done;
+             }
++            HDFS_MSAN_UNPOISON_STR(hostName);
+             blockHosts[i][j] = strdup(hostName);
+             (*env)->ReleaseStringUTFChars(env, jHost, hostName);
+             if (!blockHosts[i][j]) {
+@@ -4159,6 +4177,7 @@
+         jthr = getPendingExceptionAndClear(env);
+         goto done;
+     }
++    HDFS_MSAN_UNPOISON_STR(cPathName);
+     fileInfo->mName = strdup(cPathName);
+     (*env)->ReleaseStringUTFChars(env, jPathName, cPathName);
+     jthr = invokeMethod(env, &jVal, INSTANCE, jStat, JC_FILE_STATUS, "getOwner",
+@@ -4172,6 +4191,7 @@
+         jthr = getPendingExceptionAndClear(env);
+         goto done;
+     }
++    HDFS_MSAN_UNPOISON_STR(cUserName);
+     extOffset = getExtendedFileInfoOffset(cUserName);
+     fileInfo->mOwner = malloc(extOffset + sizeof(struct hdfsExtendedFileInfo));
+     if (!fileInfo->mOwner) {
+@@ -4200,6 +4220,7 @@
+         jthr = getPendingExceptionAndClear(env);
+         goto done;
+     }
++    HDFS_MSAN_UNPOISON_STR(cGroupName);
+     fileInfo->mGroup = strdup(cGroupName);
+     (*env)->ReleaseStringUTFChars(env, jGroupName, cGroupName);
+ 
+--- a/hadoop-hdfs-project/hadoop-hdfs-native-client/src/main/native/libhdfs/jni_helper.c
++++ b/hadoop-hdfs-project/hadoop-hdfs-native-client/src/main/native/libhdfs/jni_helper.c
+@@ -95,6 +95,7 @@
+     if (!tmp) {
+         return getPendingExceptionAndClear(env);
+     }
++    HDFS_MSAN_UNPOISON_STR(tmp);
+     *out = strdup(tmp);
+     (*env)->ReleaseStringUTFChars(env, jstr, tmp);
+     return NULL;
+@@ -354,6 +355,7 @@
+         jthr = getPendingExceptionAndClear(env);
+         goto done;
+     }
++    HDFS_MSAN_UNPOISON_STR(cstr);
+     newstr = strdup(cstr);
+     if (newstr == NULL) {
+         jthr = newRuntimeError(env, "classNameOfObject: out of memory");
+@@ -677,6 +679,10 @@
+         fprintf(stderr, "JNI_GetCreatedJavaVMs failed with error: %d\n", rv);
+         return NULL;
+     }
++    HDFS_MSAN_UNPOISON(&noVMs, sizeof(noVMs));
++    for (jint i = 0; i < noVMs && i < VM_BUF_LENGTH; ++i) {
++        HDFS_MSAN_UNPOISON_JVM_PTR(&vmBuf[i]);
++    }
+ 
+     if (noVMs == 0) {
+         //Get the environment variables for initializing the JVM
+@@ -745,6 +751,8 @@
+                     "with error: %d\n", rv);
+             return NULL;
+         }
++        HDFS_MSAN_UNPOISON_JVM_PTR(&vm);
++        HDFS_MSAN_UNPOISON_ENV_PTR(&env);
+ 
+         // We use findClassAndInvokeMethod here because the jclasses in
+         // jclasses.h have not loaded yet
+@@ -764,6 +772,7 @@
+                     "failed with error: %d\n", rv);
+             return NULL;
+         }
++        HDFS_MSAN_UNPOISON_ENV_PTR(&env);
+     }
+ 
+     return env;
+--- a/hadoop-hdfs-project/hadoop-hdfs-native-client/src/main/native/libhdfs/jni_helper.h
++++ b/hadoop-hdfs-project/hadoop-hdfs-native-client/src/main/native/libhdfs/jni_helper.h
+@@ -28,6 +28,45 @@
+ #include <stdarg.h>
+ #include <errno.h>
+ 
++/*
++ * MemorySanitizer boundary: libjvm.so is uninstrumented, so JVM writes into C
++ * out-parameters, byte/char arrays, direct ByteBuffers, and JNI dispatch tables
++ * do not update MSan shadow memory. Unpoison them at the JNI boundary.
++ */
++#if defined(__clang__) && defined(__has_feature)
++#  if __has_feature(memory_sanitizer)
++#    include <sanitizer/msan_interface.h>
++#    define HDFS_MSAN_UNPOISON(p, n) __msan_unpoison((p), (n))
++#    define HDFS_MSAN_UNPOISON_STR(s) __msan_unpoison_string((s))
++static inline void hdfs_msan_unpoison_jvm(JavaVM *vm) {
++    if (vm) {
++        __msan_unpoison(vm, sizeof(*vm));
++        if (*vm) {
++            __msan_unpoison(*vm, sizeof(**vm));
++        }
++    }
++}
++static inline void hdfs_msan_unpoison_env(JNIEnv *env) {
++    if (env) {
++        __msan_unpoison(env, sizeof(*env));
++        if (*env) {
++            __msan_unpoison(*env, sizeof(**env));
++        }
++    }
++}
++#    define HDFS_MSAN_UNPOISON_JVM_PTR(pvm) \
++    do { __msan_unpoison((pvm), sizeof(*(pvm))); hdfs_msan_unpoison_jvm(*(pvm)); } while (0)
++#    define HDFS_MSAN_UNPOISON_ENV_PTR(penv) \
++    do { __msan_unpoison((penv), sizeof(*(penv))); hdfs_msan_unpoison_env(*(penv)); } while (0)
++#  endif
++#endif
++#ifndef HDFS_MSAN_UNPOISON
++#  define HDFS_MSAN_UNPOISON(p, n) ((void)0)
++#  define HDFS_MSAN_UNPOISON_STR(s) ((void)0)
++#  define HDFS_MSAN_UNPOISON_JVM_PTR(pvm) ((void)0)
++#  define HDFS_MSAN_UNPOISON_ENV_PTR(penv) ((void)0)
++#endif
++
+ #ifdef WIN32
+     #define PATH_SEPARATOR ';'
+     #define PATH_SEPARATOR_STR ";"
+--- a/hadoop-hdfs-project/hadoop-hdfs-native-client/src/main/native/libhdfs/os/posix/thread_local_storage.c
++++ b/hadoop-hdfs-project/hadoop-hdfs-native-client/src/main/native/libhdfs/os/posix/thread_local_storage.c
+@@ -65,6 +65,7 @@
+         (*env)->ExceptionClear(env);
+       }
+     } else {
++      HDFS_MSAN_UNPOISON_JVM_PTR(&vm);
+       ret = (*vm)->DetachCurrentThread(vm);
+ 
+       if (ret != JNI_OK) {
+@@ -134,6 +135,7 @@
+     snprintf(id, max, "%s:%ld", UNKNOWN, thr_id);
+     goto done;
+   }
++  HDFS_MSAN_UNPOISON_STR(thr_name_str);
+ 
+   // Treating the jlong as a long *should* be safe
+   snprintf(id, max, "%s:%ld", thr_name_str, thr_id);
