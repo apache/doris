@@ -62,8 +62,11 @@ public class LoadProcessor extends AbstractJobProcessor {
         // only we set is report success, then the backend would report the fragment status,
         // then we can not the fragment is finished, and we can return in the Coordinator::join
         coordinatorContext.queryOptions.setIsReportSuccess(true);
-        // the insert into statement isn't a job
         this.jobId = jobId;
+    }
+
+    // Insert planning can construct a coordinator before the load job is registered.
+    public void initJobProgress() {
         TUniqueId queryId = coordinatorContext.queryId;
         Env.getCurrentEnv().getLoadManager().initJobProgress(
                 jobId, queryId, coordinatorContext.instanceIds.get(),
