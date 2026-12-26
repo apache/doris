@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.StorageConfig
 
-suite("test_file_tvf_s3", "p2") {
+suite("test_file_tvf_s3", "p2,external") {
 
     def export_table_name = "test_file_tvf_s3"
 
@@ -92,12 +92,14 @@ suite("test_file_tvf_s3", "p2") {
      *****************************      TEST COS & COSN    *************************************************
      *******************************************************************************************************/
     try {
-        ak = requireConf("cosAccessKey")
-        sk = requireConf("cosSecretKey")
-        s3_endpoint = requireConf("cosEndpoint")
+        // Select the bucket and its credentials from the same profile.
+        boolean useTxYun = getConf("txYunBucket")?.trim()
+        ak = requireConf(useTxYun ? "txYunAk" : "cosAccessKey")
+        sk = requireConf(useTxYun ? "txYunSk" : "cosSecretKey")
+        s3_endpoint = requireConf(useTxYun ? "txYunEndpoint" : "cosEndpoint")
         String authority = StorageConfig.endpointAuthority(s3_endpoint)
-        region = requireConf("cosRegion")
-        bucket = requireConf("cosBucket");
+        region = requireConf(useTxYun ? "txYunRegion" : "cosRegion")
+        bucket = requireConf(useTxYun ? "txYunBucket" : "cosBucket");
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
@@ -105,9 +107,10 @@ suite("test_file_tvf_s3", "p2") {
         file_s3_tvf("http://${bucket}.${authority}", "", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
         file_s3_tvf("http://${bucket}.${authority}", "", "s3.access_key" , "s3.secret_key", "s3.region", "false");
         file_s3_tvf("http://${bucket}.${authority}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
-        file_s3_tvf("http://${authority}/${bucket}", "", "s3.access_key" , "s3.secret_key", "region", "true");
+        // COS requires the bucket in the host for both HTTP and HTTPS.
+        file_s3_tvf("https://${bucket}.${authority}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
         file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
-        file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "s3.region", "true");
+        file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "s3.region", "false");
         file_s3_tvf("s3://${bucket}", "s3.endpoint", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
         file_s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
         file_s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
@@ -164,9 +167,10 @@ suite("test_file_tvf_s3", "p2") {
         file_s3_tvf("http://${bucket}.${authority}", "", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
         file_s3_tvf("http://${bucket}.${authority}", "", "s3.access_key" , "s3.secret_key", "s3.region", "false");
         file_s3_tvf("http://${bucket}.${authority}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
-        file_s3_tvf("http://${authority}/${bucket}", "", "s3.access_key" , "s3.secret_key", "region", "true");
+        // OBS requires the bucket in the host for both HTTP and HTTPS.
+        file_s3_tvf("https://${bucket}.${authority}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
         file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
-        file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "s3.region", "true");
+        file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "s3.region", "false");
         file_s3_tvf("s3://${bucket}", "s3.endpoint", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
         file_s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
         file_s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
