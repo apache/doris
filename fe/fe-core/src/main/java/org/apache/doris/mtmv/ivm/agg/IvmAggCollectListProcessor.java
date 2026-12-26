@@ -38,7 +38,11 @@ import java.util.List;
 class IvmAggCollectListProcessor extends IvmAggArrayProcessor {
     @Override
     public boolean supportsOriginalFunction(AggregateFunction function) {
-        return function instanceof CollectList && function.children().size() == 1;
+        if (!(function instanceof CollectList) || function.children().size() != 1) {
+            return false;
+        }
+        validateSupportedElementType(function);
+        return true;
     }
 
     @Override

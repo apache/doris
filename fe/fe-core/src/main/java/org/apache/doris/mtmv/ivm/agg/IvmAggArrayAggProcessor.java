@@ -36,7 +36,6 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
-import org.apache.doris.nereids.types.DataType;
 
 import com.google.common.collect.ImmutableList;
 
@@ -76,21 +75,7 @@ class IvmAggArrayAggProcessor extends IvmAggArrayProcessor {
         if (!(function instanceof ArrayAgg)) {
             return false;
         }
-        // The packed delta aggregates struct(dml_factor, elem) per change row, and struct fields
-        // cannot carry JSONB/VARIANT (CreateStruct rejects them). ARRAY_AGG over such element types
-        // is not incrementally maintainable. Throw with the precise reason instead of returning
-        // false: false would surface only the registry's generic "unsupported aggregate for IVM:
-        // array_agg" error, which misleadingly blames the whole function while ARRAY_AGG itself is
-        // supported. This check also runs while CREATE MATERIALIZED VIEW analyzes the query, so the
-        // user sees the exact cause at create time.
-        DataType elemType = function.child(0).getDataType();
-        if (elemType.isJsonType() || elemType.isVariantType()) {
-            throw new IvmException(IvmFailureReason.AGG_UNSUPPORTED,
-                    "IVM: ARRAY_AGG over JSONB/VARIANT element type " + elemType.toSql()
-                            + " is not incrementally maintainable (the delta packs struct(dml_factor,"
-                            + " elem) and struct fields cannot carry JSONB/VARIANT), create the MV"
-                            + " with a COMPLETE refresh instead: " + function.toSql());
-        }
+        validateSupportedElementType(function);
         return true;
     }
 
