@@ -66,6 +66,13 @@ struct LogicalScoringPrefix {
     int32_t max_expansions = kDefaultScoringExpansions;
 };
 
+// Only the physical lookup changes across a VARIANT root rename. For example, an old
+// rowset stores 1.v.s while the CollectInfoMap key stays 1.payload.s.
+struct VariantScoringIndex {
+    std::shared_ptr<const TabletIndex> index;
+    std::wstring lucene_field;
+};
+
 struct CollectInfo {
     // The field as indexed; the key of a CollectInfoMap may also name the index.
     std::wstring lucene_field;
@@ -75,6 +82,8 @@ struct CollectInfo {
     std::vector<LogicalScoringLeaf> logical_scoring_leaves;
     std::shared_ptr<const TabletIndex> owned_index_meta;
     const TabletIndex* index_meta = nullptr;
+    std::string variant_relative_path;
+    VariantScoringIndex rowset_index;
 };
 using CollectInfoMap = std::unordered_map<std::wstring, CollectInfo>;
 
@@ -85,6 +94,7 @@ struct ScoringIndexCandidates {
     std::string index_suffix_path;
     std::vector<const TabletIndex*> index_metas;
     std::vector<std::shared_ptr<const TabletIndex>> owned_index_metas;
+    std::string variant_relative_path;
 };
 
 Result<std::vector<segment_v2::TermInfo>> analyze_plain_query(
