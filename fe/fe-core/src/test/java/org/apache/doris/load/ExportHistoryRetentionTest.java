@@ -280,7 +280,7 @@ public class ExportHistoryRetentionTest {
                 job(12, 1, "same", ExportJobState.FINISHED, NOW - 300_000)), 12L);
         assertLabelRepresentative(Arrays.asList(
                 job(12, 1, "same", ExportJobState.FINISHED, NOW - 300_000),
-                job(11, 1, "same", ExportJobState.CANCELLED, NOW - 400_000)), 12L);
+                job(11, 1, "same", ExportJobState.CANCELLED, NOW - 400_000)), 11L);
 
         ExportMgr replayMgr = new ExportMgr();
         ExportJob replayTarget = job(22, 1, "replay", ExportJobState.CANCELLED, -1);
@@ -290,7 +290,7 @@ public class ExportHistoryRetentionTest {
         replayMgr.replayUpdateJobState(new ExportJobStateTransfer(source, ExportJobState.FINISHED));
         Assertions.assertSame(replayTarget, replayMgr.getJob(22));
         Assertions.assertEquals(ExportJobState.FINISHED, replayTarget.getState());
-        Assertions.assertEquals(Long.valueOf(22), labels(replayMgr).get(1L).get("replay"));
+        Assertions.assertEquals(Long.valueOf(21), labels(replayMgr).get(1L).get("replay"));
     }
 
     private static ExportJob job(

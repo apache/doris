@@ -134,6 +134,9 @@ public class ExportHistoryPersistenceTest {
                 assertLabel(env, "explicit", 10);
                 Image saved = save(env, 0);
                 assertImageOwner(saved, 10L);
+                List<JsonObject> legacyRows = imageRows(saved);
+                legacyRows.forEach(row -> row.remove("labelOwner"));
+                assertLabel(restore(image(legacyRows), 0), "explicit", 10);
                 Env restored = restore(saved, 0);
                 assertLabel(restored, "explicit", 10);
                 Env reordered = restore(image(reversed(imageRows(saved))), 0);
@@ -150,7 +153,7 @@ public class ExportHistoryPersistenceTest {
     }
 
     @Test
-    public void testMissingMarkerKeepsLegacyPreferenceAndStateReplay() throws Exception {
+    public void testMissingMarkerKeepsLegacyImageOrderThroughStateReplay() throws Exception {
         long now = System.currentTimeMillis();
         for (boolean reverse : new boolean[] {false, true}) {
             List<JsonObject> rows = Arrays.asList(
@@ -160,12 +163,12 @@ public class ExportHistoryPersistenceTest {
                 Assertions.assertFalse(row.has("labelOwner"));
             }
             Env env = restore(image(reverse ? reversed(rows) : rows), 0);
-            assertLabel(env, "legacy", 10);
-            // Legacy images cannot recover admission order; retain the existing state preference.
+            long expectedOwner = reverse ? 90L : 10L;
+            assertLabel(env, "legacy", expectedOwner);
             replay(env, journal(OperationType.OP_EXPORT_UPDATE_STATE, new ExportJobStateTransfer(
                     job(90, "legacy", ExportJobState.FINISHED, now), ExportJobState.FINISHED)));
-            assertLabel(env, "legacy", 90);
-            assertImageOwner(save(env, 0), 90L);
+            assertLabel(env, "legacy", expectedOwner);
+            assertImageOwner(save(env, 0), expectedOwner);
         }
     }
 
@@ -405,12 +408,12 @@ public class ExportHistoryPersistenceTest {
     }
 
     @Test
-    public void testEnvImageBothLoadOrdersKeepNonCancelledLabel() throws Exception {
+    public void testMarkerlessImageUsesLastRowForLabel() throws Exception {
         long now = System.currentTimeMillis();
         ExportJob cancelled = job(1, "same", ExportJobState.CANCELLED, now - 100_000);
         ExportJob finished = job(2, "same", ExportJobState.FINISHED, now - 100_000);
         assertImageLabelRepresentative(Arrays.asList(cancelled, finished), 2L);
-        assertImageLabelRepresentative(Arrays.asList(finished, cancelled), 2L);
+        assertImageLabelRepresentative(Arrays.asList(finished, cancelled), 1L);
     }
 
     @Test

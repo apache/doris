@@ -269,26 +269,25 @@ public class ExportMgr {
             if (currentJob != null) {
                 currentJob.setLabelOwner(false);
             }
-            job.setLabelOwner(true);
-        } else if (currentJob != null) {
-            // Only legacy metadata uses the old state preference; it cannot displace an explicit owner.
-            if (currentJob.getLabelOwner() != null
-                    || (job.getState() == ExportJobState.CANCELLED
-                    && currentJob.getState() != ExportJobState.CANCELLED)) {
-                return;
-            }
+        } else if (currentJob != null && Boolean.TRUE.equals(currentJob.getLabelOwner())) {
+            return;
         }
+        // Older images rebuild the label index in file order.
         labelToJobId.put(job.getLabel(), job.getId());
     }
 
     public boolean isLabelOwner(ExportJob job) {
         readLock();
         try {
-            return Long.valueOf(job.getId()).equals(dbTolabelToExportJobId
-                    .getOrDefault(job.getDbId(), Collections.emptyMap()).get(job.getLabel()));
+            return unprotectIsLabelOwner(job);
         } finally {
             readUnlock();
         }
+    }
+
+    private boolean unprotectIsLabelOwner(ExportJob job) {
+        return Long.valueOf(job.getId()).equals(dbTolabelToExportJobId
+                .getOrDefault(job.getDbId(), Collections.emptyMap()).get(job.getLabel()));
     }
 
     public ExportJob getJob(long jobId) {
@@ -502,29 +501,37 @@ public class ExportMgr {
 
     public void removeOldExportJobs() {
         long currentTimeMs = System.currentTimeMillis();
-        long ttlSeconds = Config.history_job_keep_max_second;
-        int maxCount = Config.max_export_history_job_num;
         backfillMissingFinishTimes(currentTimeMs);
-        removeOldExportJobs(currentTimeMs, ttlSeconds, maxCount);
+        writeLock();
+        try {
+            removeOldExportJobsUnprotected(
+                    currentTimeMs, Config.history_job_keep_max_second, Config.max_export_history_job_num);
+        } finally {
+            writeUnlock();
+        }
     }
 
     @VisibleForTesting
     void removeOldExportJobs(long currentTimeMs, long ttlSeconds, int maxCount) {
         writeLock();
         try {
-            List<ExportJob> jobsToRemove = selectJobsToRemove(
-                    new ArrayList<>(exportIdToJob.values()), currentTimeMs, ttlSeconds, maxCount);
-            for (ExportJob job : jobsToRemove) {
-                if (exportIdToJob.remove(job.getId(), job)) {
-                    unprotectRemoveLabel(job);
-                }
-            }
-            if (maxCount >= 0 && exportIdToJob.size() > maxCount) {
-                LOG.warn("export history remains over limit after safe cleanup: current={}, limit={}",
-                        exportIdToJob.size(), maxCount);
-            }
+            removeOldExportJobsUnprotected(currentTimeMs, ttlSeconds, maxCount);
         } finally {
             writeUnlock();
+        }
+    }
+
+    private void removeOldExportJobsUnprotected(long currentTimeMs, long ttlSeconds, int maxCount) {
+        List<ExportJob> jobsToRemove = selectJobsToRemove(
+                new ArrayList<>(exportIdToJob.values()), currentTimeMs, ttlSeconds, maxCount);
+        for (ExportJob job : jobsToRemove) {
+            if (exportIdToJob.remove(job.getId(), job)) {
+                unprotectRemoveLabel(job);
+            }
+        }
+        if (maxCount >= 0 && exportIdToJob.size() > maxCount) {
+            LOG.warn("export history remains over limit after safe cleanup: current={}, limit={}",
+                    exportIdToJob.size(), maxCount);
         }
     }
 
@@ -592,15 +599,17 @@ public class ExportMgr {
     }
 
     public List<ExportJob> getJobsForImage(long currentTimeMs) {
-        long ttlSeconds = Config.history_job_keep_max_second;
-        int maxCount = Config.max_export_history_job_num;
         readLock();
         try {
+            long ttlSeconds = Config.history_job_keep_max_second;
+            int maxCount = Config.max_export_history_job_num;
             List<ExportJob> jobs = new ArrayList<>(exportIdToJob.values());
             Set<Long> removedIds = selectJobsToRemove(
                     jobs, currentTimeMs, ttlSeconds, maxCount).stream()
                     .map(ExportJob::getId).collect(Collectors.toSet());
             return jobs.stream().filter(job -> !removedIds.contains(job.getId()))
+                    // Older readers that ignore labelOwner index the last entry for each label.
+                    .sorted(Comparator.comparing(this::unprotectIsLabelOwner))
                     .collect(Collectors.toList());
         } finally {
             readUnlock();
@@ -632,11 +641,6 @@ public class ExportMgr {
             job.setFinishTimeMs(stateTransfer.getFinishTimeMs());
             job.setFailMsg(stateTransfer.getFailMsg());
             job.setOutfileInfo(stateTransfer.getOutFileInfo());
-            // A late legacy update may refine an existing legacy mapping, never resurrect a removed owner.
-            if (job.getLabelOwner() == null && dbTolabelToExportJobId
-                    .getOrDefault(job.getDbId(), Collections.emptyMap()).containsKey(job.getLabel())) {
-                unprotectRegisterLabel(job);
-            }
         } finally {
             writeUnlock();
         }

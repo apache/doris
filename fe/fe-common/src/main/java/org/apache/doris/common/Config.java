@@ -188,8 +188,8 @@ public class Config extends ConfigBase {
     public static int streaming_label_keep_max_second = 43200; // 12 hour
 
     @ConfField(mutable = true, masterOnly = true, description = "For ALTER jobs, remove the finished job if "
-            + "expired. For EXPORT jobs, retain the job for at least five minutes after its finish time "
-            + "and remove it after this time.")
+            + "expired. For EXPORT jobs, the time-based retention after completion is the greater of "
+            + "this value and five minutes.")
     public static int history_job_keep_max_second = 7 * 24 * 3600; // 7 days
 
     @ConfField(mutable = true, masterOnly = true, description = "For EXPORT jobs, if the number of jobs exceeds "
