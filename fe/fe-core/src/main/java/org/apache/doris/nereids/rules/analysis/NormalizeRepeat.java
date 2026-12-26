@@ -165,14 +165,15 @@ public class NormalizeRepeat extends OneAnalysisRuleFactory {
         List<NamedExpression> normalizedAggOutput = Lists.newArrayList();
         // preserve first occurrence order while deduplicating grouping scalar functions in projection
         Map<GroupingScalarFunction, NamedExpression> groupingFunctions = Maps.newLinkedHashMap();
+        NormalizeAggFuncAndGroupingScalarFunc aggAndGroupingRewriter =
+                new NormalizeAggFuncAndGroupingScalarFunc(argsContext, groupingFunctions);
         for (Expression expr : repeat.getOutputExpressions()) {
-            Expression rewrittenExpr = expr.rewriteDownShortCircuit(
-                    e -> normalizeAggFuncChildrenAndGroupingScalarFunc(argsContext, e, groupingFunctions));
+            Expression rewrittenExpr = expr.accept(aggAndGroupingRewriter, null);
             normalizedAggOutput.add((NamedExpression) rewrittenExpr);
         }
 
         // use groupingExprContext rewrite the normalizedAggOutput
-        normalizedAggOutput = groupingExprContext.normalizeToUseSlotRef(normalizedAggOutput);
+        normalizedAggOutput = normalizeGroupingExprWithoutAggFunc(groupingExprContext, normalizedAggOutput);
 
         Set<SlotReference> aggUsedSlots = ExpressionUtils.collect(
                 normalizedAggOutput, expr -> expr.getClass().equals(SlotReference.class));
@@ -321,23 +322,59 @@ public class NormalizeRepeat extends OneAnalysisRuleFactory {
         return Optional.of(new NormalizeToSlotTriplet(expression, newSlot, originTriplet.pushedExpr));
     }
 
-    private static Expression normalizeAggFuncChildrenAndGroupingScalarFunc(NormalizeToSlotContext context,
-            Expression expr, Map<GroupingScalarFunction, NamedExpression> groupingSetExpressions) {
-        if (expr instanceof AggregateFunction) {
-            AggregateFunction function = (AggregateFunction) expr;
-            List<Expression> normalizedRealExpressions = context.normalizeToUseSlotRef(function.getArguments());
-            function = function.withChildren(normalizedRealExpressions);
-            return function;
-        } else if (expr instanceof GroupingScalarFunction) {
-            GroupingScalarFunction function = (GroupingScalarFunction) expr;
-            List<Expression> normalizedRealExpressions = context.normalizeToUseSlotRef(function.getArguments());
+    /**
+     * Normalize non-constant arguments of non-windowed aggregate functions and replace
+     * grouping scalar functions with virtual slots without treating a window's outer function
+     * as a non-windowed aggregate.
+     */
+    private static class NormalizeAggFuncAndGroupingScalarFunc extends DefaultExpressionRewriter<Void> {
+        private final NormalizeToSlotContext argsContext;
+        private final Map<GroupingScalarFunction, NamedExpression> groupingFunctions;
+
+        private NormalizeAggFuncAndGroupingScalarFunc(NormalizeToSlotContext argsContext,
+                Map<GroupingScalarFunction, NamedExpression> groupingFunctions) {
+            this.argsContext = argsContext;
+            this.groupingFunctions = groupingFunctions;
+        }
+
+        @Override
+        public Expression visitWindow(WindowExpression windowExpression, Void context) {
+            List<Expression> newChildren = new ArrayList<>(windowExpression.arity());
+            boolean hasNewChildren = false;
+            Expression function = windowExpression.getFunction();
+            Expression newFunction = super.visit(function, context);
+            if (newFunction != function) {
+                hasNewChildren = true;
+            }
+            newChildren.add(newFunction);
+            for (int i = 1; i < windowExpression.arity(); i++) {
+                Expression child = windowExpression.child(i);
+                Expression newChild = child.accept(this, context);
+                if (newChild != child) {
+                    hasNewChildren = true;
+                }
+                newChildren.add(newChild);
+            }
+            return hasNewChildren ? windowExpression.withChildren(newChildren) : windowExpression;
+        }
+
+        @Override
+        public Expression visitAggregateFunction(AggregateFunction function, Void context) {
+            List<Expression> normalizedRealExpressions = function.getArguments().stream()
+                    .map(arg -> arg.isConstant() ? arg : argsContext.normalizeToUseSlotRef(arg))
+                    .collect(Collectors.toList());
+            return function.withChildren(normalizedRealExpressions);
+        }
+
+        @Override
+        public Expression visitGroupingScalarFunction(GroupingScalarFunction function, Void context) {
+            List<Expression> normalizedRealExpressions =
+                    argsContext.normalizeToUseSlotRef(function.getArguments());
             function = function.withChildren(normalizedRealExpressions);
             // eliminate GroupingScalarFunction and replace to VirtualSlotReference
-            NamedExpression alias = groupingSetExpressions.computeIfAbsent(function,
+            NamedExpression alias = groupingFunctions.computeIfAbsent(function,
                     f -> new Alias(f, Repeat.generateVirtualSlotName(f)));
             return alias.toSlot();
-        } else {
-            return expr;
         }
     }
 
@@ -439,6 +476,74 @@ public class NormalizeRepeat extends OneAnalysisRuleFactory {
             commonSlotToAliasMap.put(key, alias);
         }
         return commonSlotToAliasMap;
+    }
+
+    private static List<NamedExpression> normalizeGroupingExprWithoutAggFunc(
+            NormalizeToSlotContext groupingExprContext, List<NamedExpression> expressions) {
+        Map<Expression, NormalizeToSlotTriplet> replaceMap = groupingExprContext.getNormalizeToSlotMap();
+        ImmutableList.Builder<NamedExpression> result = ImmutableList.builderWithExpectedSize(expressions.size());
+        for (NamedExpression expr : expressions) {
+            Expression rewriteExpr = expr.accept(NormalizeGroupingExprWithoutAggFunc.INSTANCE, replaceMap);
+            if (rewriteExpr instanceof Alias) {
+                Alias alias = (Alias) rewriteExpr;
+                if (alias.child() instanceof SlotReference
+                        && alias.getExprId().equals(((SlotReference) alias.child()).getExprId())) {
+                    rewriteExpr = alias.child();
+                }
+            }
+            result.add((NamedExpression) rewriteExpr);
+        }
+        return result.build();
+    }
+
+    /**
+     * Rewrite grouping-set expressions in repeat outputs without descending into aggregate functions,
+     * whose non-constant arguments were already normalized by {@code argsContext}.
+     */
+    private static class NormalizeGroupingExprWithoutAggFunc
+            extends DefaultExpressionRewriter<Map<Expression, NormalizeToSlotTriplet>> {
+
+        private static final NormalizeGroupingExprWithoutAggFunc INSTANCE =
+                new NormalizeGroupingExprWithoutAggFunc();
+
+        private NormalizeGroupingExprWithoutAggFunc() {}
+
+        @Override
+        public Expression visit(Expression expr, Map<Expression, NormalizeToSlotTriplet> replaceMap) {
+            NormalizeToSlotTriplet triplet = replaceMap.get(expr);
+            if (triplet != null) {
+                return triplet.remainExpr;
+            }
+            return super.visit(expr, replaceMap);
+        }
+
+        @Override
+        public Expression visitAggregateFunction(AggregateFunction aggregateFunction,
+                Map<Expression, NormalizeToSlotTriplet> replaceMap) {
+            return aggregateFunction;
+        }
+
+        @Override
+        public Expression visitWindow(WindowExpression windowExpression,
+                Map<Expression, NormalizeToSlotTriplet> replaceMap) {
+            List<Expression> newChildren = new ArrayList<>(windowExpression.arity());
+            boolean hasNewChildren = false;
+            Expression function = windowExpression.getFunction();
+            Expression newFunction = super.visit(function, replaceMap);
+            if (newFunction != function) {
+                hasNewChildren = true;
+            }
+            newChildren.add(newFunction);
+            for (int i = 1; i < windowExpression.arity(); i++) {
+                Expression child = windowExpression.child(i);
+                Expression newChild = child.accept(this, replaceMap);
+                if (newChild != child) {
+                    hasNewChildren = true;
+                }
+                newChildren.add(newChild);
+            }
+            return hasNewChildren ? windowExpression.withChildren(newChildren) : windowExpression;
+        }
     }
 
     /**
