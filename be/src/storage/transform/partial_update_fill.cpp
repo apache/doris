@@ -61,6 +61,14 @@ Status probe_and_plan(TransformExecContext& ctx, RowKeyEncoder& key_encoder, Mow
     const TabletSchema& schema = *ctx.tablet_schema;
     PartialUpdateInfo& info = *ctx.partial_update_info;
     const bool have_input_seq_column = (seq_column != nullptr);
+    // A dense ANN writer needs a dimensioned vector even for a delete-sign row.
+    // The empty array synthesized for an omitted vector is not a valid dense entry.
+    const bool read_vectors_on_delete =
+            delete_signs != nullptr && !config::enable_ann_index_empty_array &&
+            schema.has_ann_index() &&
+            std::any_of(info.missing_cids.begin(), info.missing_cids.end(), [&](uint32_t cid) {
+                return schema.ann_index(schema.column(cid)) != nullptr;
+            });
 
     use_default_or_null_flag.reserve(num_rows);
     for (size_t pos = 0; pos < num_rows; ++pos) {
@@ -80,6 +88,9 @@ Status probe_and_plan(TransformExecContext& ctx, RowKeyEncoder& key_encoder, Mow
             RETURN_IF_ERROR(info.handle_new_key(schema, [&]() -> std::string {
                 return block->dump_one_line(pos, cast_set<int>(schema.num_key_columns()));
             }));
+        }
+        if (have_delete_sign && read_vectors_on_delete && out.result == KeyProbeResult::FOUND) {
+            out.use_default_or_null = false;
         }
         has_default_or_nullable |= out.use_default_or_null;
         use_default_or_null_flag.emplace_back(out.use_default_or_null);
