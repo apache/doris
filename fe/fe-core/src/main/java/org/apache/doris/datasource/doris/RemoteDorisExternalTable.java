@@ -20,6 +20,7 @@ package org.apache.doris.datasource.doris;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
@@ -36,8 +37,11 @@ import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 public class RemoteDorisExternalTable extends ExternalTable {
     private static final Logger LOG = LogManager.getLogger(RemoteDorisExternalTable.class);
@@ -46,6 +50,8 @@ public class RemoteDorisExternalTable extends ExternalTable {
     private volatile boolean isSyncOlapTable = false;
     private volatile RemoteOlapTable remoteOlapTable = null;
     private volatile Exception lastException = null;
+    private volatile Set<Long> formalPartitionIds = Collections.emptySet();
+    private volatile long partitionTopologyVersion = -1L;
 
     public RemoteDorisExternalTable(long id, String name, String remoteName,
             RemoteDorisExternalCatalog catalog, ExternalDatabase db) {
@@ -80,11 +86,21 @@ public class RemoteDorisExternalTable extends ExternalTable {
                         olapTable.setCatalog((RemoteDorisExternalCatalog) catalog);
                         olapTable.setDatabase((RemoteDorisExternalDatabase) db);
 
-                        // Remove redundant nested synchronized block
-                        tableId = olapTable.getId();
+                        long remoteTableId = olapTable.getId();
+                        PartitionInfo partitionInfo = olapTable.getPartitionInfo();
+                        Set<Long> newFormalPartitionIds = partitionInfo == null
+                                ? Collections.emptySet()
+                                : new HashSet<>(partitionInfo.getIdToItem(false).keySet());
+                        if (partitionTopologyVersion < 0L || remoteTableId != tableId
+                                || !formalPartitionIds.equals(newFormalPartitionIds)) {
+                            partitionTopologyVersion = RemoteOlapTable.nextPartitionTopologyVersion();
+                            formalPartitionIds = newFormalPartitionIds;
+                        }
+                        tableId = remoteTableId;
                         partitions = Lists.newArrayList(olapTable.getPartitions());
 
                         olapTable.setId(id); // change id in case of possible conflicts
+                        olapTable.setRemoteTopologyVersion(partitionTopologyVersion);
                         olapTable.invalidateBackendsIfNeed();
                         remoteOlapTable = olapTable;
                     } catch (Exception e) {
@@ -109,7 +125,6 @@ public class RemoteDorisExternalTable extends ExternalTable {
                     throw new AnalysisException("interrupted while getting doris olap table", e);
                 }
             }
-
             // If there is a saved exception, throw it with more details
             if (remoteOlapTable == null) {
                 if (lastException != null) {

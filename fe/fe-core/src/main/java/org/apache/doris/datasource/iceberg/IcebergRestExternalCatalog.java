@@ -200,6 +200,11 @@ public class IcebergRestExternalCatalog extends IcebergExternalCatalog implement
      * </ul>
      */
     @Override
+    public boolean usesLiveCaseInsensitiveLookup() {
+        return isIcebergRestUserSessionEnabled();
+    }
+
+    @Override
     public boolean useSessionCatalog(SessionContext ctx) {
         if (!isIcebergRestUserSessionEnabled()) {
             return false;

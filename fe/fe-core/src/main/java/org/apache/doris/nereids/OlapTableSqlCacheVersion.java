@@ -37,6 +37,7 @@ public class OlapTableSqlCacheVersion {
     private final long tableVersion;
     private final long baseIndexId;
     private final long topologyVersion;
+    private final long sqlCacheTopologyVersion;
     private final Map<Long, Pair<Integer, Integer>> schemas;
     private final Map<Long, String> partitionNames = new TreeMap<>();
     // Include empty partitions: pruning can remove their scan nodes before they receive their first rows.
@@ -51,6 +52,7 @@ public class OlapTableSqlCacheVersion {
         this.validatedTableVersion = tableVersion;
         this.baseIndexId = table.getBaseIndexId();
         this.topologyVersion = table.getPartitionTopologyVersion();
+        this.sqlCacheTopologyVersion = table.getSqlCacheTopologyVersion();
         this.schemas = schemaVersions(table);
     }
 
@@ -82,10 +84,14 @@ public class OlapTableSqlCacheVersion {
         }
     }
 
-    private boolean metadataMatches(OlapTable table) {
+    private boolean immediateMetadataMatches(OlapTable table) {
         return table.getBaseIndexId() == baseIndexId
-                && table.getPartitionTopologyVersion() == topologyVersion
+                && table.getSqlCacheTopologyVersion() == sqlCacheTopologyVersion
                 && schemas.equals(schemaVersions(table));
+    }
+
+    private boolean topologyMatches(OlapTable table) {
+        return table.getPartitionTopologyVersion() == topologyVersion;
     }
 
     /** Record the versions actually assigned to the BE scan, before executing the query. */
@@ -100,7 +106,7 @@ public class OlapTableSqlCacheVersion {
         }
         try {
             // Do not attach a newer snapshot to a plan analyzed before a concurrent commit or DDL.
-            if (currentVersion != tableVersion || !metadataMatches(table)) {
+            if (currentVersion != tableVersion || !immediateMetadataMatches(table) || !topologyMatches(table)) {
                 usable = false;
                 return;
             }
@@ -157,11 +163,18 @@ public class OlapTableSqlCacheVersion {
             return false;
         }
         try {
-            if (!metadataMatches(table)) {
+            if (!immediateMetadataMatches(table)) {
                 return false;
             }
+            // Adding a brand-new empty partition bumps only partitionTopologyVersion without changing
+            // sqlCacheTopologyVersion or visible rows, so the cached result remains valid until the table
+            // data version advances. Destructive or non-empty topology changes (drop, recover, replace,
+            // truncate, restore) bump sqlCacheTopologyVersion and fail immediately above.
             if (currentVersion == validatedTableVersion) {
                 return true;
+            }
+            if (!topologyMatches(table)) {
+                return false;
             }
             partitions = new ArrayList<>(partitionVersions.size());
             for (Long id : partitionVersions.keySet()) {
@@ -176,7 +189,7 @@ public class OlapTableSqlCacheVersion {
             return false;
         }
         try {
-            if (!metadataMatches(table)) {
+            if (!immediateMetadataMatches(table) || !topologyMatches(table)) {
                 return false;
             }
             if (Config.isCloudMode()) {

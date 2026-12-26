@@ -93,6 +93,7 @@ public class AddConstraintCommand extends Command implements ForwardWithSync {
         } finally {
             MetaLockUtils.writeUnlockTables(tables);
         }
+        tables.forEach(table -> Env.getCurrentEnv().onTableChanged(table, Env.QUERY_AND_MTMV_CACHES));
     }
 
     private void checkAlterPriv(ConnectContext ctx, TableIf table)

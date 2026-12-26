@@ -88,7 +88,15 @@ public class MTMVRelationManager implements MTMVHookService {
 
     /** Only discard local rewrite plans; replay must not refresh an MV or load external metadata. */
     public void invalidateRewriteCaches(String catalog, String db, String table) {
-        Set<BaseTableInfo> affected = collectAffectedMTMVs(catalog, db, table);
+        invalidateRewriteCaches(catalog, db, table, true);
+    }
+
+    /**
+     * Discard local rewrite plans affected by a table or view change. Callers that just rebuilt
+     * an MTMV's own rewrite plans pass {@code includeSelf = false} so only dependent MVs are evicted.
+     */
+    public void invalidateRewriteCaches(String catalog, String db, String table, boolean includeSelf) {
+        Set<BaseTableInfo> affected = collectAffectedMTMVs(catalog, db, table, includeSelf);
         List<MTMV> targets = Lists.newArrayList();
         for (BaseTableInfo mv : affected) {
             Database database = Env.getCurrentInternalCatalog().getDbNullable(mv.getDbName());
@@ -108,14 +116,14 @@ public class MTMVRelationManager implements MTMVHookService {
         }
     }
 
-    private Set<BaseTableInfo> collectAffectedMTMVs(String catalog, String db, String table) {
+    private Set<BaseTableInfo> collectAffectedMTMVs(String catalog, String db, String table, boolean includeSelf) {
         synchronized (relationLock) {
             Set<BaseTableInfo> affected = Sets.newHashSet();
             if (table != null) {
                 BaseTableInfo base = new BaseTableInfo(catalog, db, table);
                 affected.addAll(getMtmvsByBaseTable(base));
                 affected.addAll(getMtmvsByBaseView(base));
-                if (InternalCatalog.INTERNAL_CATALOG_NAME.equals(catalog)) {
+                if (includeSelf && InternalCatalog.INTERNAL_CATALOG_NAME.equals(catalog)) {
                     affected.add(base);
                 }
             } else {
