@@ -550,7 +550,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, KeepSealedValuesBeforeNullTailDuri
                       {R"({"p":1})", R"({"p":2})", R"({"p":3,"q":4})", R"({"q":5})"}));
 }
 
-TEST_F(IndexStorageVariantCompactionReadTest, KeepEmptyTypedLeafWhenSparseStatisticsAreCapped) {
+TEST_F(IndexStorageVariantCompactionReadTest, PruneEmptyTopLevelLeafWhenSparseStatisticsAreCapped) {
     IndexTabletOptions options;
     options.tablet_id = 120303;
     options.enable_unique_key_merge_on_write = true;
@@ -582,9 +582,8 @@ TEST_F(IndexStorageVariantCompactionReadTest, KeepEmptyTypedLeafWhenSparseStatis
     auto output = probe_rowset(compaction._output_rowset);
     ASSERT_TRUE(output.has_value()) << output.error();
     EXPECT_EQ(output->num_rows, 2);
-    // The only remaining key fills the statistics budget. Without this leaf, reading
-    // label would have to search every sparse bucket to return two NULLs.
-    EXPECT_TRUE(has_variant_layout(*output, 2, "label"));
+    // The remaining key fills the statistics budget, but label has no intermediate parent.
+    EXPECT_FALSE(has_variant_layout(*output, 2, "label"));
 }
 
 TEST_F(IndexStorageVariantCompactionReadTest, MowClusterKeyNativeValuesMergeRemovesDeletedRows) {

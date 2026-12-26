@@ -19,6 +19,7 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
     sql "SET describe_extend_variant_column = true"
     sql "SET enable_sql_cache = false"
     sql "SET enable_query_cache = false"
+    sql "SET group_commit = off_mode"
     def layout = { tag, tbl ->
         quickRunTest(tag, "DESC ${tbl}", true) { row -> [row[0]] }
     }
@@ -26,8 +27,7 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
                           enable_vertical_compact_variant_subcolumns:true,
                           vertical_compaction_num_columns_per_group:1,
                           inverted_index_compaction_enable:true]) {
-        // The typed leaf stays cheap to read even if sparse statistics cannot
-        // prove it absent. A demoted key can fill the budget during compaction.
+        // A top-level leaf can be dropped even when a demoted key fills the stats budget.
         [[0, 1], [0, 100], [1, 1]].each { count, limit ->
             def tbl = "variant_prune_typed_${count}_${limit}"
             sql "DROP TABLE IF EXISTS ${tbl}"
@@ -55,8 +55,55 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
             """)
         }
 
+        // Keep p.x as evidence of children when p.y may be missing from sparse statistics.
+        def nested = "variant_prune_nested"
+        sql "DROP TABLE IF EXISTS ${nested}"
+        sql """CREATE TABLE ${nested} (
+                id INT NOT NULL, seq INT NOT NULL,
+                v VARIANT<PROPERTIES("variant_enable_doc_mode" = "false",
+                    "variant_enable_nested_group" = "false",
+                    "variant_doc_materialization_min_rows" = "2",
+                    "variant_max_subcolumns_count" = "2",
+                    "variant_max_sparse_column_statistics_size" = "1")>
+            ) UNIQUE KEY(id) ORDER BY(seq) DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES("replication_num"="1", "enable_unique_key_merge_on_write"="true",
+                       "disable_auto_compaction"="true")"""
+        sql """INSERT INTO ${nested} VALUES (1,1,parse_to_variant('{"p":{"x":7}}')),
+                                            (2,2,parse_to_variant('{"p":{"x":7}}'))"""
+        sql """INSERT INTO ${nested} VALUES (1,1,parse_to_variant('{"p":1}')),
+                                            (2,2,parse_to_variant('{"p":1}'))"""
+        sql """INSERT INTO ${nested} VALUES (3,3,parse_to_variant('{"a":0,"p":{"y":8}}'))"""
+        trigger_and_wait_compaction(nested, "full", 300)
+        layout("nested_layout", nested)
+        quickTest("nested_rows", "SELECT id, CAST(v['p'] AS STRING) FROM ${nested} ORDER BY id")
+
+        // Reintroduce the same keys with different types after their old string leaves disappear.
+        def tblMixed = "variant_prune_mixed"
+        sql "DROP TABLE IF EXISTS ${tblMixed}"
+        sql """CREATE TABLE ${tblMixed} (
+                id INT NOT NULL, seq INT NOT NULL,
+                v VARIANT<PROPERTIES("variant_enable_doc_mode" = "false",
+                    "variant_enable_nested_group" = "false",
+                    "variant_doc_materialization_min_rows" = "0",
+                    "variant_max_subcolumns_count" = "8")>
+            ) UNIQUE KEY(id) ORDER BY(seq) DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES("replication_num"="1", "enable_unique_key_merge_on_write"="true",
+                       "disable_auto_compaction"="true")"""
+        sql """INSERT INTO ${tblMixed} VALUES (1,1,parse_to_variant('{"b":"old","d":"old"}'))"""
+        sql """INSERT INTO ${tblMixed} VALUES (1,1,parse_to_variant('{"live":1}'))"""
+        trigger_and_wait_compaction(tblMixed, "full", 300)
+        layout("mixed_pruned", tblMixed)
+        sql """INSERT INTO ${tblMixed} SELECT 2,2,CAST(to_json(named_struct(
+               'b', true, 'd', CAST(number+1.2 AS DECIMAL(20,1)))) AS VARIANT)
+               FROM numbers("number"="1")"""
+        sql """INSERT INTO ${tblMixed} SELECT 3,3,CAST(to_json(named_struct(
+               'b', 1, 'd', CAST(number+1.2345 AS DECIMAL(20,4)))) AS VARIANT)
+               FROM numbers("number"="1")"""
+        trigger_and_wait_compaction(tblMixed, "full", 300)
+        quickTest("mixed_rows", "SELECT id, CAST(v AS STRING) FROM ${tblMixed} ORDER BY id")
+
         // 'gone' is extracted in the first segment and sparse in the second.
-        // Its type is inferred late. Only a subpath index needs the empty leaf.
+        // Its type is inferred late. Keep the leaf for either root index scope.
         ["values", "subpath"].each { scope ->
             def tbl = "variant_prune_dynamic_${scope}"
             def props = scope == "values" ? 'PROPERTIES("variant_index_scope"="values","parser"="english")' : ''
