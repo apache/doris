@@ -73,4 +73,28 @@ suite("test_iceberg_write_void_int_routing",
             """
         }
     }
+
+    // A wide partition key must never route on a prefix. Only the ninth field differs.
+    sql """drop table if exists routing_wide_key"""
+    sql """
+        create table routing_wide_key (
+            id int, a int, b int, c int, d int, e int, f int, g int, h int, p int
+        ) partition by list (a, b, c, d, e, f, g, h, p) ()
+        properties ("write.format.default" = "parquet")
+    """
+    sql """
+        insert into routing_wide_key values
+        (1, 1, 2, 3, 4, 5, 6, 7, 8, 7),
+        (2, 1, 2, 3, 4, 5, 6, 7, 8, null),
+        (3, 1, 2, 3, 4, 5, 6, 7, 8, 0),
+        (4, 1, 2, 3, 4, 5, 6, 7, 8, 7),
+        (5, 1, 2, 3, 4, 5, 6, 7, 8, null)
+    """
+    qt_wide_rows """
+        select p, array_sort(collect_list(id)) from routing_wide_key group by p order by p
+    """
+    qt_wide_partitions """
+        select struct_element(`partition`, 'p'), sum(record_count)
+        from routing_wide_key\$files group by 1 order by 1
+    """
 }

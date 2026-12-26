@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "common/config.h"
 #include "common/exception.h"
 #include "core/block/block.h"
 #include "core/column/column_nullable.h"
@@ -53,6 +54,7 @@
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -599,6 +601,17 @@ TEST(VIcebergTableWriterTest, ReuseBigintStringAndCompositeRoutes) {
         for (const auto& field : writer._iceberg_partition_columns) {
             keys.insert(block.get_by_position(field.source_idx()));
         }
+        if (keys.columns() == 2) {
+            // Force a matching tag for ("a", "b") in the slot for ("a", "bc").
+            // A hit must compare the second field as well.
+            iceberg::PartitionRouteCache routes(keys, writer._iceberg_partition_columns);
+            IColumn::Permutation positions {5};
+            auto* slot = routes.probe(3);
+            ASSERT_NE(nullptr, slot);
+            slot->row = 5;
+            slot->positions = &positions;
+            EXPECT_NE(slot, routes.probe(3));
+        }
         std::vector<std::shared_ptr<CountingRouteWriter>> writers;
         for (const auto& group : groups) {
             const auto key = writer._partition_to_writer_key(
@@ -660,7 +673,7 @@ TEST(VIcebergTableWriterTest, CompareLaterRouteFieldsOnHashCollision) {
 }
 
 static void dispatch_with_budget(VIcebergTableWriter& writer, Block& block, int64_t limit,
-                                 Status* result) {
+                                 Status* result, int64_t* peak = nullptr) {
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
                                                     "iceberg-route-growth", limit);
     tracker->set_enable_check_limit(true);
@@ -669,17 +682,24 @@ static void dispatch_with_budget(VIcebergTableWriter& writer, Block& block, int6
     SCOPED_CONSUME_MEM_TRACKER(&probe);
     auto& memory = *thread_context()->thread_mem_tracker_mgr;
     const bool wait_gc = memory.wait_gc();
-    ++enable_thread_catch_bad_alloc;
     Defer restore([&] {
-        --enable_thread_catch_bad_alloc;
         if (wait_gc) {
             memory.enable_wait_gc();
         } else {
             memory.disable_wait_gc();
         }
     });
-    ASSERT_NO_THROW(*result = writer._write_prepared_block(block));
+    // Use the same exception boundary as the pipeline task scheduler.
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(*result = writer._write_prepared_block(block), *result);
+    if (peak) {
+        *peak = probe.peak_consumption();
+    }
     EXPECT_EQ(0, probe.consumption());
+}
+
+DORIS_TEST_CONFIG(VIcebergTableWriterTest, GrowRoutesOnlyForKeysInThisBlock) {
+    // Reproduce the normal batched accounting even if the runner overrides the default.
+    config::mem_tracker_consume_min_size_bytes = 1 << 20;
 }
 
 TEST(VIcebergTableWriterTest, GrowRoutesOnlyForKeysInThisBlock) {
@@ -724,27 +744,97 @@ TEST(VIcebergTableWriterTest, GrowRoutesOnlyForKeysInThisBlock) {
         zeros->insert_many_defaults(128);
         Block one({{std::move(zeros), type, "p"}});
         Status status;
-        // A field allocation failure must precede the first writer lookup.
+        // Even the first required allocation fails. The cache cannot swallow the error.
         ASSERT_NO_FATAL_FAILURE(dispatch_with_budget(writer, one, 1, &status));
-        EXPECT_EQ(ErrorCode::MEM_ALLOC_FAILED, status.code()) << status;
-        EXPECT_EQ(0, writers.front()->checks);
+        EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, status.code()) << status;
+        EXPECT_EQ(1, writers.front()->checks);
+        EXPECT_TRUE(writers.front()->ids.empty());
+        writers.front()->checks = 0;
 
-        // A 128-entry reserve alone costs more than 4 KiB. Only one key is used here.
-        ASSERT_NO_FATAL_FAILURE(dispatch_with_budget(writer, one, 4096, &status));
+        // The row list itself must grow. The scheduler must still translate its failure.
+        ASSERT_NO_FATAL_FAILURE(dispatch_with_budget(writer, one, 128, &status));
+        EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, status.code()) << status;
+        EXPECT_EQ(1, writers.front()->checks);
+        EXPECT_TRUE(writers.front()->ids.empty());
+        writers.front()->checks = 0;
+
+        int64_t peak = 0;
+        ASSERT_NO_FATAL_FAILURE(dispatch_with_budget(writer, one, 4096, &status, &peak));
         ASSERT_TRUE(status.ok()) << status;
+        EXPECT_GT(peak, 0);
+        EXPECT_LE(peak, 4096);
         EXPECT_EQ(1, writers.front()->checks);
         EXPECT_EQ(128, writers.front()->ids.size());
         writers.front()->checks = 0;
         writers.front()->ids.clear();
 
-        // Allow the first route, then fail as more keys arrive. No partial block is written.
-        ASSERT_NO_FATAL_FAILURE(dispatch_with_budget(writer, many, 128, &status));
-        EXPECT_EQ(ErrorCode::MEM_ALLOC_FAILED, status.code()) << status;
-        EXPECT_EQ(1, writers.front()->checks);
-        EXPECT_EQ(0, writers.back()->checks);
-        for (const auto& pending : writers) {
-            EXPECT_TRUE(pending->ids.empty());
+        // 4 KiB of limiter headroom is not a bound on the total size of 128 row lists.
+        ASSERT_NO_FATAL_FAILURE(dispatch_with_budget(writer, many, 4096, &status));
+        ASSERT_TRUE(status.ok()) << status;
+        for (int i = 0; i < 128; ++i) {
+            EXPECT_EQ((std::vector<Int64> {i}), writers[i]->ids);
         }
+    }
+}
+
+TEST(VIcebergTableWriterTest, BypassFullProbesAndWideKeysWithoutReplayingRows) {
+    // Nine INT keys with the same initial slot. Repeat the first key before and after
+    // exhausting the probe window, and revisit the uncached key in between.
+    const std::array<Int32, 13> keys {0, 0, 170, 422, 568, 577, 1221, 1256, 1282, 1337, 0, 1337, 0};
+    const std::vector<std::vector<Int64>> groups {{0, 1, 10, 12}, {2}, {3}, {4}, {5}, {6}, {7}, {8},
+                                                  {9, 11}};
+    auto type = std::make_shared<DataTypeInt32>();
+    for (int width : {1, 8, 9}) {
+        SCOPED_TRACE(width);
+        TDataSink sink;
+        sink.__set_iceberg_table_sink(TIcebergTableSink());
+        VExprContextSPtrs exprs;
+        std::vector<iceberg::PartitionField> fields;
+        fields.reserve(width);
+        VIcebergTableWriter writer(sink, exprs);
+        std::vector<iceberg::NestedField> columns;
+        columns.emplace_back(false, 1, "id", std::make_unique<iceberg::IntegerType>(),
+                             std::nullopt);
+        auto ids = ColumnInt32::create();
+        for (int i = 0; i < keys.size(); ++i) {
+            ids->insert_value(i);
+        }
+        Block block({{std::move(ids), type, "id"}});
+        Block transformed;
+        for (int i = 0; i < width; ++i) {
+            const auto name = fmt::format("p{}", i);
+            columns.emplace_back(false, i + 2, name, std::make_unique<iceberg::IntegerType>(),
+                                 std::nullopt);
+            fields.emplace_back(i + 2, 1000 + i, name, "identity");
+            writer._iceberg_partition_columns.emplace_back(
+                    fields.back(), TYPE_INT, i + 1, std::vector<size_t> {},
+                    std::make_unique<IdentityPartitionColumnTransform>(type));
+            auto data = ColumnInt32::create();
+            for (auto key : keys) {
+                // Only the last field differs. Truncating the key would merge all groups.
+                data->insert_value(i == width - 1 ? key : 0);
+            }
+            block.insert({data->get_ptr(), type, name});
+            transformed.insert({std::move(data), type, name});
+        }
+        writer._schema = std::make_shared<iceberg::Schema>(std::move(columns));
+        iceberg::PartitionRouteCache routes(transformed, writer._iceberg_partition_columns);
+        EXPECT_EQ(width == 1, routes._int_keys != nullptr);
+        EXPECT_EQ(width == 9, routes.probe(0) == nullptr);
+
+        std::vector<std::shared_ptr<CountingRouteWriter>> writers;
+        for (const auto& group : groups) {
+            const auto key = writer._partition_to_writer_key(
+                    writer._get_partition_data(&transformed, group.front()));
+            writers.push_back(std::make_shared<CountingRouteWriter>());
+            ASSERT_TRUE(writer._partitions_to_writers.emplace(key, writers.back()).second);
+        }
+        ASSERT_TRUE(writer._write_prepared_block(block).ok());
+        for (size_t i = 0; i < groups.size(); ++i) {
+            EXPECT_EQ(groups[i], writers[i]->ids);
+        }
+        EXPECT_EQ(width == 9 ? 4 : 1, writers.front()->checks);
+        EXPECT_EQ(width == 8 ? 1 : 2, writers.back()->checks);
     }
 }
 
@@ -841,7 +931,14 @@ TEST(VIcebergTableWriterTest, VoidPartitionFieldNeedsNoSourceColumn) {
     note->insert_many_defaults(category->size());
     Block block({ColumnWithTypeAndName(note->get_ptr(), int_type, "note"),
                  ColumnWithTypeAndName(category->get_ptr(), int_type, "category")});
-    // The void field stays in metadata. Only the nullable category distinguishes routes.
+    // This block also represents the transform output: NULLs for void, then nullable INT.
+    // Row counts alone cannot distinguish the direct lookup from the generic tuple path.
+    iceberg::PartitionRouteCache routes(block, writer._iceberg_partition_columns);
+    const auto& active = assert_cast<const ColumnNullable&>(*category);
+    ASSERT_EQ(&active.get_nested_column(), routes._int_keys);
+    EXPECT_EQ(active.get_null_map_data().data(), routes._fields[0].nulls);
+    EXPECT_EQ(&routes._null_slot, routes.probe(1));
+    EXPECT_NE(&routes._null_slot, routes.probe(2));
     ASSERT_TRUE(writer._write_prepared_block(block).ok());
     EXPECT_EQ(2, seven->rows);
     EXPECT_EQ(3, missing->rows);

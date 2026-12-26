@@ -18,12 +18,19 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string_view>
 
+#include "core/block/block.h"
 #include "core/column/column.h"
+#include "core/column/column_const.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
 #include "core/string_ref.h"
+#include "exec/common/hash_table/hash.h"
 #include "util/hash_util.hpp"
 
 namespace doris::iceberg {
@@ -41,7 +48,7 @@ struct PartitionRouteField {
     }
 };
 
-// The map stores the first row index for each tuple. The fields outlive the map.
+// Tuple keys borrow the first matching row from the transformed block.
 struct PartitionRouteHash {
     std::span<const PartitionRouteField> fields;
 
@@ -69,5 +76,87 @@ struct PartitionRouteEqual {
         });
     }
 };
+
+// Optional index for one dispatch. Never allocate or resize on behalf of the cache.
+// The writer owns the row lists in a node-based map, whose references survive rehash.
+class PartitionRouteCache {
+public:
+    explicit PartitionRouteCache(const Block& transformed, const auto& partitions) {
+        for (size_t i = 0; i < transformed.columns(); ++i) {
+            const auto* column = transformed.get_by_position(i).column.get();
+            // Static and void fields still participate in the canonical writer key.
+            if (partitions[i].source_idx() < 0 || is_column_const(*column)) {
+                continue;
+            }
+            if (_field_count == _fields.size()) {
+                // Never use a prefix of a wide key.
+                _disabled = true;
+                return;
+            }
+            if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
+                _fields[_field_count++] = {&nullable->get_nested_column(),
+                                           nullable->get_null_map_data().data()};
+            } else {
+                _fields[_field_count++] = {column, nullptr};
+            }
+        }
+        if (_field_count == 1) {
+            _int_keys = check_and_get_column<ColumnInt32>(_fields[0].values);
+        }
+    }
+
+    struct Slot {
+        IColumn::Permutation* positions = nullptr;
+        uint32_t row = 0;
+        uint32_t tag = 0;
+    };
+
+    // A null slot means bypass. An empty slot becomes a hit only after the caller
+    // resolves the real writer and records the first row in its list.
+    Slot* probe(uint32_t row) {
+        if (_disabled) {
+            return nullptr;
+        }
+        const std::span fields(_fields.data(), _field_count);
+        size_t hash;
+        uint32_t tag;
+        if (_int_keys) {
+            if (_fields[0].nulls && _fields[0].nulls[row]) {
+                return &_null_slot;
+            }
+            tag = static_cast<uint32_t>(_int_keys->get_data()[row]);
+            hash = int_hash64(tag);
+        } else {
+            hash = PartitionRouteHash {fields}(row);
+            tag = static_cast<uint32_t>(hash);
+        }
+        // Bound work even on a full table. Keep existing hits when a probe runs out.
+        for (size_t i = 0; i < MAX_PROBES; ++i) {
+            auto& slot = _slots[(hash + i) % _slots.size()];
+            if (!slot.positions) {
+                slot.row = row;
+                slot.tag = tag;
+                return &slot;
+            }
+            // The tag is the entire non-null INT key. Tuple hashes only filter candidates.
+            if (slot.tag == tag && (_int_keys || PartitionRouteEqual {fields}(slot.row, row))) {
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
+
+private:
+    // Two KiB of slots on 64-bit builds, independent of block size and writer limits.
+    static constexpr size_t MAX_PROBES = 8;
+    std::array<Slot, 128> _slots;
+    Slot _null_slot;
+    std::array<PartitionRouteField, 8> _fields {};
+    size_t _field_count = 0;
+    const ColumnInt32* _int_keys = nullptr;
+    bool _disabled = false;
+};
+
+static_assert(sizeof(PartitionRouteCache) <= 3 * 1024);
 
 } // namespace doris::iceberg

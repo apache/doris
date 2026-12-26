@@ -42,3 +42,13 @@
 1	\N	\N	orc	p=null/region=null	2
 1	\N	0	orc	p=0/region=null	1
 1	\N	7	orc	p=7/region=null	3
+
+-- !wide_rows --
+\N	[2, 5]
+0	[3]
+7	[1, 4]
+
+-- !wide_partitions --
+\N	2
+0	1
+7	2
