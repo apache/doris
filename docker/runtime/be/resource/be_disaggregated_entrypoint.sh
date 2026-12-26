@@ -342,27 +342,39 @@ add_self_as_backend()
 function first_deploy_start()
 {
     local svc=$1
-    local added_at=
+    local memlist fe_memlist add_result=""
+    local started_at=$SECONDS first_probe=true
+    local waiting_for_visibility=false
+
     while true
     do
+        # SHOW BACKENDS --batch returns BackendId, Host and HeartbeatPort first.
+        # A different port on the same host is a different BE.
         memlist=$(show_backends "$svc") || return 1
-        # check ip exist
-        if grep -Fqw -- "$MY_IP" <<< "$memlist"; then
-            log_stderr "[info] Check myself ($MY_IP:$HEARTBEAT_PORT) exist in FE, start be directly ..."
-            break;
-        fi
-        if grep -Fqw -- "$MY_HOSTNAME" <<< "$memlist"; then
-            log_stderr "[info] Check myself ($MY_HOSTNAME:$HEARTBEAT_PORT) exist in FE, start be directly ..."
-            break;
+        if awk -F '\t' -v ip="$MY_IP" -v host="$MY_HOSTNAME" -v port="$HEARTBEAT_PORT" \
+            -v group="$requested_group" '
+            $2 != "" && ($2 == ip || $2 == host) && $3 == port {
+                # After ADD, reject a conflicting compute group in the Tag column.
+                # Older FEs may omit the group or use its former name.
+                if (group != "" && match($20, /"(compute_group_name|cloud_cluster_name)" *: *"[^"]*"/)) {
+                    split(substr($20, RSTART, RLENGTH), parts, /"/)
+                    if (parts[4] != group) next
+                }
+                found = 1
+            }
+            END { exit !found }
+        ' <<< "$memlist"; then
+            log_stderr "[info] Backend $MY_SELF:$HEARTBEAT_PORT is visible on FE $svc."
+            return 0
         fi
 
-        # An accepted ADD may take several seconds to appear on another FE.
-        # Poll SHOW BACKENDS without submitting the same endpoint twice.
-        if [[ -n $added_at ]]; then
-            if (( SECONDS - added_at >= PROBE_TIMEOUT )); then
-                log_stderr "[error] Timed out waiting for $MY_SELF to appear in SHOW BACKENDS."
-                return 1
-            fi
+        # Bound every retry, including leader and compute group discovery.
+        if [[ $first_probe == false ]] && (( SECONDS - started_at >= PROBE_TIMEOUT )); then
+            log_stderr "[error] Timed out waiting for $MY_SELF:$HEARTBEAT_PORT on FE $svc."
+            return 1
+        fi
+        first_probe=false
+        if [[ $waiting_for_visibility == true ]]; then
             sleep "$PROBE_INTERVAL"
             continue
         fi
@@ -387,8 +399,7 @@ function first_deploy_start()
             # find the right compute group name to register myself.
             log_stderr "find the right compute group name to register myself."
             # use return to check success or not ,if use echo the COMPUTE_GROUP_NAME assign not effect out function.
-            get_compute_group_name $addr
-            if [[ "$?" -ne 0 ]];then
+            if ! get_compute_group_name "$svc"; then
                 log_stderr "use first deploed pod's fqdn find compute group name failed. sleep 2s..."
                 sleep $PROBE_INTERVAL
                 continue
@@ -400,9 +411,15 @@ function first_deploy_start()
             fi
             create_account $leader
             log_stderr "[info] myself ($MY_SELF:$HEARTBEAT_PORT)  not exist in FE and fe have leader register myself into fe."
-            # add self as backend node.
-            add_self_as_backend "$add_sql" || return 1
-            added_at=$SECONDS
+            # The operator may have registered this endpoint in the meta service
+            # before the FE has refreshed its backend list. Poll without issuing
+            # another ADD, but still fail over immediately on unrelated errors.
+            if ! add_self_as_backend "$add_sql" &&
+                    [[ $add_result != *"compute node endpoint has been added"* ]]; then
+                return 1
+            fi
+            requested_group=$COMPUTE_GROUP_NAME
+            waiting_for_visibility=true
         fi
         log_stderr "[info] sleep 2s, next time to check myself in fe..."
         sleep $PROBE_INTERVAL
@@ -413,7 +430,9 @@ function first_deploy_start()
 # `xxx1:port,xxx2:port` as parameter to function.
 function check_and_register()
 {
-    addrs=$1
+    # Retain the requested group when checking a second FE.
+    local requested_group=""
+    local addrs=$1 addr
     local addrArr=(${addrs//,/ })
     for addr in ${addrArr[@]}
     do
