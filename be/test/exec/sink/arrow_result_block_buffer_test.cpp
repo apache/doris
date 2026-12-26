@@ -29,14 +29,20 @@
 
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <string>
 
 #include "common/config.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/column/column_array.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_const.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
 #include "core/value/quantile_state.h"
@@ -445,6 +451,130 @@ static Block flight_digest_input() {
     Block input;
     input.insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
     return input;
+}
+
+TEST_F(ArrowResultBlockBufferTest, NullRowsDoNotKeepHiddenDigests) {
+    ScopedInitThreadContext context;
+    MockRuntimeState state;
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    auto type = make_nullable(std::make_shared<DataTypeQuantileState>());
+    auto exprs = flight_output(type);
+    RuntimeProfile profile("writer");
+    VArrowFlightResultWriter writer(buffer, exprs, &profile);
+    ASSERT_TRUE(writer.init(&state).ok());
+
+    // IF(cond, NULL, q) can mask a non-empty value without touching the underlying column.
+    auto input = flight_digest_input();
+    auto original = input.get_by_position(0).column;
+    auto mask = ColumnUInt8::create(2, 1);
+    mask->get_data()[1] = 0;
+    input.get_by_position(0).column = ColumnNullable::create(original, std::move(mask));
+    input.get_by_position(0).type = type;
+    ASSERT_TRUE(writer.write(&state, input).ok());
+    ASSERT_EQ(1, buffer->_result_batch_queue.size());
+    const auto& result = assert_cast<const ColumnNullable&>(
+            *buffer->_result_batch_queue.front()->get_by_position(0).column);
+    const auto& states = assert_cast<const ColumnQuantileState&>(result.get_nested_column());
+    EXPECT_TRUE(result.is_null_at(0));
+    EXPECT_FALSE(result.is_null_at(1));
+    EXPECT_EQ(nullptr, states.get_element(0)._tdigest_ptr);
+    const auto& source = assert_cast<const ColumnQuantileState&>(*original).get_element(0);
+    EXPECT_NE(nullptr, source._tdigest_ptr);
+    EXPECT_NE(source._tdigest_ptr, states.get_element(1)._tdigest_ptr);
+    EXPECT_DOUBLE_EQ(4095, states.get_element(1).get_value_by_percentile(1));
+    buffer->cancel(Status::Cancelled("end"));
+}
+
+TEST_F(ArrowResultBlockBufferTest, NullArrayResetsOnlyItsOwnDigestRange) {
+    ScopedInitThreadContext context;
+    MockRuntimeState state;
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    auto type = make_nullable(
+            std::make_shared<DataTypeArray>(std::make_shared<DataTypeQuantileState>()));
+    auto exprs = flight_output(type);
+    RuntimeProfile profile("writer");
+    VArrowFlightResultWriter writer(buffer, exprs, &profile);
+    ASSERT_TRUE(writer.init(&state).ok());
+
+    // Two array rows share one holder. The first row and the last element are NULL.
+    auto source = flight_digest_input();
+    const auto& value = assert_cast<const ColumnQuantileState&>(*source.get_by_position(0).column)
+                                .get_element(0);
+    auto values = ColumnQuantileState::create();
+    for (int i = 0; i < 4; ++i) {
+        values->insert_value(value);
+    }
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    offsets->insert_value(2);
+    offsets->insert_value(4);
+    auto elements = ColumnUInt8::create(4, 0);
+    elements->get_data()[3] = 1;
+    auto array = ColumnArray::create(ColumnNullable::create(std::move(values), std::move(elements)),
+                                     std::move(offsets));
+    auto mask = ColumnUInt8::create(2, 0);
+    mask->get_data()[0] = 1;
+    Block input;
+    input.insert({ColumnNullable::create(std::move(array), std::move(mask)), type, "q"});
+    ASSERT_TRUE(writer.write(&state, input).ok());
+    ASSERT_EQ(1, buffer->_result_batch_queue.size());
+    const auto& output = assert_cast<const ColumnNullable&>(
+            *buffer->_result_batch_queue.front()->get_by_position(0).column);
+    const auto& rows = assert_cast<const ColumnArray&>(output.get_nested_column());
+    ASSERT_EQ(2, rows.size_at(0));
+    ASSERT_EQ(2, rows.size_at(1));
+    const auto& items = assert_cast<const ColumnNullable&>(rows.get_data());
+    const auto& states = assert_cast<const ColumnQuantileState&>(items.get_nested_column());
+    EXPECT_TRUE(output.is_null_at(0));
+    EXPECT_TRUE(items.is_null_at(3));
+    for (size_t i : {0, 1, 3}) {
+        EXPECT_EQ(nullptr, states.get_element(i)._tdigest_ptr);
+    }
+    EXPECT_NE(value._tdigest_ptr, states.get_element(2)._tdigest_ptr);
+    EXPECT_DOUBLE_EQ(4095, states.get_element(2).get_value_by_percentile(1));
+    buffer->cancel(Status::Cancelled("end"));
+}
+
+TEST_F(ArrowResultBlockBufferTest, InterruptedStopKeepsPendingSenders) {
+    ScopedInitThreadContext context;
+    MockRuntimeState state;
+    ResultBufferMgr manager;
+    int completed = 0;
+    bool fail = true;
+    for (int i = 0; i < 2; ++i) {
+        TUniqueId id;
+        id.lo = i;
+        std::shared_ptr<ResultBlockBufferBase> sender;
+        ASSERT_TRUE(manager.create_sender(id, 16, &sender, &state, true).ok());
+        auto buffer = std::static_pointer_cast<ArrowFlightResultBlockBuffer>(sender);
+        auto first = MockGetArrowResultBatchCtx::create_shared(
+                [&] { ++completed; }, [] { ADD_FAILURE(); }, [] { ADD_FAILURE(); }, nullptr,
+                nullptr);
+        ASSERT_TRUE(buffer->get_batch(first).ok());
+        auto waiter = MockGetArrowResultBatchCtx::create_shared(
+                [&, id] {
+                    std::shared_ptr<ArrowFlightResultBlockBuffer> found;
+                    EXPECT_FALSE(manager.find_buffer(id, found).ok());
+                    if (fail) {
+                        throw std::bad_alloc();
+                    }
+                    ++completed;
+                },
+                [] { ADD_FAILURE(); }, [] { ADD_FAILURE(); }, nullptr, nullptr);
+        ASSERT_TRUE(buffer->get_batch(waiter).ok());
+    }
+    EXPECT_THROW(manager.stop(), std::bad_alloc);
+    EXPECT_EQ(1, completed);
+    ASSERT_EQ(1, manager._buffer_map.size());
+    ASSERT_EQ(1, manager._arrow_flight_query_buffers.size());
+    const auto& remaining = manager._arrow_flight_query_buffers.begin()->second;
+    ASSERT_EQ(1, remaining.size());
+    EXPECT_TRUE(manager._buffer_map.contains(*remaining.begin()));
+
+    fail = false;
+    manager.stop();
+    EXPECT_EQ(4, completed);
+    EXPECT_TRUE(manager._buffer_map.empty());
+    EXPECT_TRUE(manager._arrow_flight_query_buffers.empty());
 }
 
 DORIS_TEST_CONFIG(ArrowResultBlockBufferTest, StopDrainsUnreadDigestsWhileSenderIsAlive) {

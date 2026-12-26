@@ -29,6 +29,7 @@
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/status.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "exec/pipeline/dependency.h"
 #include "runtime/cluster_info.h"
@@ -95,6 +96,13 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
               << ", add block rows=" << block->rows() << ", use group_commit label=" << label;
     DBUG_EXECUTE_IF("LoadBlockQueue.add_block.block", DBUG_BLOCK);
     if (block->rows() > 0) {
+        const bool needs_wal = write_wal || config::group_commit_wait_replay_wal_finish;
+        // Sizing a pending digest for WAL can allocate. Before this load's first
+        // append it can fail alone. Once it has published rows, keep the existing
+        // group failure path so an incomplete load cannot be committed.
+        if (needs_wal && load_wal_end_offset != nullptr && *load_wal_end_offset == 0) {
+            RETURN_IF_ERROR(QuantileState::prepare_for_serialization(*block));
+        }
         if (!config::group_commit_wait_replay_wal_finish) {
             _block_queue.emplace_back(block);
             _data_bytes += block->bytes();
@@ -107,7 +115,7 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
                        << ". txn_id=" << txn_id << ", label=" << label
                        << ", instance_id=" << load_instance_id << ", load_ids=" << _get_load_ids();
         }
-        if (write_wal || config::group_commit_wait_replay_wal_finish) {
+        if (needs_wal) {
             auto st = _v_wal_writer->write_wal(block.get());
             if (!st.ok()) {
                 WakeupDeps wakeups;

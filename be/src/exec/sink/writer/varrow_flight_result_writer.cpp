@@ -210,7 +210,7 @@ static Status prepare_flight_batch(const Block& input, std::shared_ptr<Block>& o
     RETURN_IF_CATCH_EXCEPTION({
         MutableBlock batch(input.clone_empty());
         RETURN_IF_ERROR(batch.merge_ignore_overflow(input));
-        QuantileState::detach_digests(batch, 0);
+        QuantileState::detach_digests(batch, 0, /*clear_nulls=*/true);
         owned = Block::create_shared();
         owned->swap(batch.to_block());
         return QuantileState::prepare_for_serialization(*owned);

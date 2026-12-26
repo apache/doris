@@ -110,10 +110,11 @@ void ResultBlockBuffer<ResultCtxType>::cancel(const Status& reason) {
         _status = reason;
     }
     _arrow_data_arrival.notify_all();
-    for (auto& ctx : _waiting_rpc) {
-        ctx->on_failure(reason);
+    // A later callback may throw. Do not complete earlier RPCs again on retry.
+    while (!_waiting_rpc.empty()) {
+        _waiting_rpc.front()->on_failure(reason);
+        _waiting_rpc.pop_front();
     }
-    _waiting_rpc.clear();
     _update_dependency();
     _result_batch_queue.clear();
 }

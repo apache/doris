@@ -62,7 +62,8 @@ public:
 
     // The source must remain alive until this finishes. The destination owns
     // its columns and can share copies within the newly appended batch.
-    static void detach_digests(MutableBlock& block, size_t first_row);
+    // Flight can discard physical values hidden by SQL NULLs in its own result.
+    static void detach_digests(MutableBlock& block, size_t first_row, bool clear_nulls = false);
 
     // A compact, independent value for retained window results.
     QuantileState copy_for_result() const;

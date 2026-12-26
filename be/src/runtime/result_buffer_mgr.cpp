@@ -60,23 +60,32 @@ void ResultBufferMgr::stop() {
         _clean_thread->join();
     }
 
-    // A client may abandon its last batch before timeout. Drain it while the
-    // manager can still attach the result tracker. Attaching in a destructor
-    // can grow the thread's tracker stack during an allocation failure.
-    std::vector<std::shared_ptr<ResultBlockBufferBase>> unread;
-    {
-        std::unique_lock lock(_buffer_map_lock);
-        for (const auto& [_, ids] : _arrow_flight_query_buffers) {
-            for (const auto& id : ids) {
-                unread.emplace_back(std::move(_buffer_map.at(id)));
-                _buffer_map.erase(id);
-            }
+    const auto reason = Status::Cancelled("Result buffer manager stopped");
+    for (;;) {
+        // Callbacks may look up another sender. Keep ownership until cancel()
+        // releases the unread batches under their tracker, even if it throws.
+        if (_draining_flight_buffer) {
+            _draining_flight_buffer->cancel(reason);
+            _draining_flight_buffer.reset();
         }
-        _arrow_flight_query_buffers.clear();
-    }
-    // Completion callbacks can look up another sender.
-    for (const auto& buffer : unread) {
-        buffer->cancel(Status::Cancelled("Result buffer manager stopped"));
+
+        std::unique_lock lock(_buffer_map_lock);
+        if (_arrow_flight_query_buffers.empty()) {
+            break;
+        }
+        // Remove one sender from both indexes without allocating a staging vector.
+        auto query = _arrow_flight_query_buffers.begin();
+        auto& ids = query->second;
+        if (!ids.empty()) {
+            auto sender = _buffer_map.find(*ids.begin());
+            DORIS_CHECK(sender != _buffer_map.end());
+            _draining_flight_buffer = std::move(sender->second);
+            _buffer_map.erase(sender);
+            ids.erase(ids.begin());
+        }
+        if (ids.empty()) {
+            _arrow_flight_query_buffers.erase(query);
+        }
     }
 }
 

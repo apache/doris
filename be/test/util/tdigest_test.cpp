@@ -398,6 +398,7 @@ TEST_F(TDigestTest, RetryPreservesOrderOfEqualMeansAfterMergingRuns) {
 
     digest.compress();
     ASSERT_EQ(expected.processed().size(), digest.processed().size());
+    EXPECT_FLOAT_EQ(expected.quantile(0.5F), digest.quantile(0.5F));
     for (size_t i = 0; i < expected.processed().size(); ++i) {
         EXPECT_EQ(expected.processed()[i].mean(), digest.processed()[i].mean());
         EXPECT_EQ(expected.processed()[i].weight(), digest.processed()[i].weight());
