@@ -115,6 +115,12 @@ public:
 
     const SequenceMap& sequence_map() const { return _sequence_map; }
 
+    // The scan's values index for this VARIANT root, or -1 if it has no unique index.
+    int64_t variant_values_index_id(int32_t unique_id) const {
+        auto it = _variant_values_index_ids.find(unique_id);
+        return it == _variant_values_index_ids.end() ? -1 : it->second;
+    }
+
     // Return the matching before-image ordinal for a changelog value column. For example, in
     // [v1, v2, __DORIS_CHANGELOG_BEFORE_v1__, __DORIS_CHANGELOG_BEFORE_v2__], 0 maps to 2 and 1
     // maps to 3. Columns without a before image, including TSO/LSN/OP, map to themselves.
@@ -252,6 +258,7 @@ private:
     int32_t _op_ordinal = -1;
     int32_t _commit_tso_ordinal = -1;
     std::unordered_map<int32_t, int32_t> _uid_to_ordinal;
+    std::unordered_map<int32_t, int64_t> _variant_values_index_ids;
     SequenceMap _sequence_map;
     std::vector<ColumnId> _before_column_ordinals;
     ChangelogValueColumnPairs _changelog_value_column_pairs;
