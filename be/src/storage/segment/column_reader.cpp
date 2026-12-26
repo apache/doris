@@ -38,6 +38,7 @@
 #include "core/binary_cast.hpp"
 #include "core/column/column.h"
 #include "core/column/column_array.h"
+#include "core/column/column_const.h"
 #include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_struct.h"
@@ -3048,6 +3049,47 @@ Status decode_values(MutableColumnPtr& dst, const Decode& decode) {
 }
 
 } // namespace
+
+// The caller has sought to the first row of a contiguous range. Check each
+// page's codes before emitting a single owned value. A mixed range must be
+// decoded normally, including the prefix on pages already visited.
+Status FileColumnIterator::read_string_batch(size_t count, MutableColumnPtr& dst) {
+    const auto first = _current_ordinal;
+    size_t remaining = count;
+    const StringRef* word = nullptr;
+    while (remaining && _page && !_page.has_null && _page.has_remaining()) {
+        auto* decoder = dynamic_cast<BinaryDictPageDecoder*>(_page.data_decoder.get());
+        if (!decoder) {
+            break;
+        }
+        const size_t n = std::min(remaining, _page.remaining());
+        const auto* next = decoder->uniform_word(n);
+        if (!next || (word && *word != *next)) {
+            break;
+        }
+        word = next;
+        remaining -= n;
+        if (remaining == 0) {
+            RETURN_IF_ERROR(_seek_to_pos_in_page(&_page, _page.offset_in_page + n));
+            _current_ordinal = first + count;
+            dst->insert_data(word->size ? word->data : "", word->size);
+            _opts.stats->bytes_read += dst->byte_size() + BitmapSize(count);
+            dst = ColumnConst::create(std::move(dst), count);
+            return Status::OK();
+        }
+        RETURN_IF_ERROR(seek_to_ordinal(first + count - remaining));
+    }
+    if (remaining != count) {
+        RETURN_IF_ERROR(seek_to_ordinal(first));
+    }
+    size_t n = count;
+    bool has_null = false;
+    RETURN_IF_ERROR(next_batch(&n, dst, &has_null));
+    if (n != count) {
+        return Status::InternalError("Expected {} string rows, read {}", count, n);
+    }
+    return Status::OK();
+}
 
 Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) {
     if (!need_to_read()) {

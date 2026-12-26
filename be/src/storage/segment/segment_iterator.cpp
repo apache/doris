@@ -2849,6 +2849,16 @@ Status SegmentIterator::_read_columns_by_index(const std::vector<ColumnId>& read
             } else {
                 RETURN_IF_ERROR(column_iter->seek_to_ordinal(_block_rowids[0]));
             }
+            if (_opts.allow_constant_string_blocks && !_is_need_vec_eval && !_is_need_short_eval &&
+                !_is_need_expr_eval && _schema->num_read_columns() == 1 &&
+                _storage_name_and_type[cid].second->equals(*_schema->data_type(cid)) &&
+                !_opts.read_orderby_key_reverse && !_column_states[cid].has_predicate()) {
+                auto* file = dynamic_cast<FileColumnIterator*>(column_iter);
+                if (file && file->need_to_read() && !file->read_null_map_only()) {
+                    RETURN_IF_ERROR(file->read_string_batch(rows_read, column));
+                    continue;
+                }
+            }
             RETURN_IF_ERROR(column_iter->next_batch(&rows_read, column));
             if (rows_read != nrows_read) {
                 return Status::Error<ErrorCode::INTERNAL_ERROR>("nrows({}) != rows_read({})",

@@ -414,6 +414,49 @@ TEST_F(StreamingAggOperatorTest, test1) {
     { EXPECT_TRUE(local_state->close(state.get()).ok()); }
 }
 
+TEST_F(StreamingAggOperatorTest, uniform_string_groups_share_one_aggregate_state) {
+    auto key_type = std::make_shared<DataTypeString>();
+    auto value_type = std::make_shared<DataTypeInt64>();
+    child_op->set_mock_row_desc(std::make_unique<MockRowDescriptor>(
+            std::vector<DataTypePtr> {value_type, key_type}, &pool));
+    op->_aggregate_evaluators.push_back(
+            create_agg_fn(pool, "sum", {value_type}, value_type, false));
+    op->_pool = &pool;
+    op->_needs_finalize = false;
+    op->set_parallel_tasks(1);
+    ASSERT_TRUE(op->set_child(child_op));
+    ASSERT_TRUE(op->prepare(state.get()).ok());
+    op->_probe_expr_ctxs = MockSlotRef::create_mock_contexts(1, key_type);
+    auto local = std::make_unique<MockStreamingAggLocalState>(state.get(), op.get());
+    LocalStateInfo info {.parent_profile = &profile,
+                         .scan_ranges = {},
+                         .shared_state = nullptr,
+                         .shared_state_map = {},
+                         .task_idx = 0};
+    ASSERT_TRUE(local->init(state.get(), info).ok());
+    local_state = local.get();
+    state->resize_op_id_to_local_state(-100);
+    state->emplace_local_state(op->operator_id(), std::move(local));
+    ASSERT_TRUE(local_state->open(state.get()).ok());
+
+    Block uniform {ColumnHelper::create_column_with_name<DataTypeInt64>({1, 2, 3}),
+                   ColumnHelper::create_column_with_name<DataTypeString>({"aa", "aa", "aa"})};
+    ASSERT_TRUE(op->push(state.get(), &uniform, false).ok());
+    ASSERT_EQ(local_state->_get_hash_table_size(), 1);
+    auto* group = local_state->_places[0];
+    EXPECT_EQ(group, local_state->_places[1]);
+    EXPECT_EQ(group, local_state->_places[2]);
+
+    Block mixed {ColumnHelper::create_column_with_name<DataTypeInt64>({4, 5, 6}),
+                 ColumnHelper::create_column_with_name<DataTypeString>({"a", "aa", "aaa"})};
+    ASSERT_TRUE(op->push(state.get(), &mixed, true).ok());
+    EXPECT_EQ(local_state->_get_hash_table_size(), 3);
+    EXPECT_EQ(group, local_state->_places[1]);
+    EXPECT_NE(group, local_state->_places[0]);
+    EXPECT_NE(group, local_state->_places[2]);
+    EXPECT_TRUE(local_state->close(state.get()).ok());
+}
+
 TEST_F(StreamingAggOperatorTest, memory_limit_pass_through_and_recover) {
     // A real aggregate function so that the pass-through serialization path is exercised.
     op->_aggregate_evaluators.push_back(create_agg_fn(pool, "sum",

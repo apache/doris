@@ -906,6 +906,34 @@ void PipelineFragmentContext::_propagate_local_exchange_num_tasks() {
             << in_degree.size() << " pipelines (cycle in _dag?)";
 }
 
+// A direct single-key COUNT(*) can consume constant blocks without expanding
+// them. Only cross an explicit passthrough with no expressions of its own.
+static bool accepts_string_runs(const std::vector<TPlanNode>& nodes, int scan) {
+    if (scan == 0 || nodes[scan].limit >= 0) {
+        return false;
+    }
+    int parent = scan - 1;
+    if (nodes[parent].node_type == TPlanNodeType::LOCAL_EXCHANGE_NODE) {
+        const auto& exchange = nodes[parent];
+        if (parent == 0 ||
+            exchange.local_exchange_node.partition_type != TLocalPartitionType::PASSTHROUGH ||
+            exchange.limit >= 0 || !exchange.projections.empty() ||
+            !exchange.intermediate_projections_list.empty() || !exchange.conjuncts.empty() ||
+            exchange.__isset.vconjunct) {
+            return false;
+        }
+        --parent;
+    }
+    if (nodes[parent].node_type != TPlanNodeType::BUCKETED_AGGREGATION_NODE) {
+        return false;
+    }
+    const auto& agg = nodes[parent].bucketed_agg_node;
+    return agg.grouping_exprs.size() == 1 && agg.grouping_exprs[0].nodes.size() == 1 &&
+           agg.grouping_exprs[0].nodes[0].node_type == TExprNodeType::SLOT_REF &&
+           agg.aggregate_functions.size() == 1 && agg.aggregate_functions[0].nodes.size() == 1 &&
+           agg.aggregate_functions[0].nodes[0].fn.name.function_name == "count";
+}
+
 Status PipelineFragmentContext::_create_tree_helper(
         ObjectPool* pool, const std::vector<TPlanNode>& tnodes, const DescriptorTbl& descs,
         OperatorPtr parent, int* node_idx, OperatorPtr* root, PipelinePtr& cur_pipe, int child_idx,
@@ -931,6 +959,10 @@ Status PipelineFragmentContext::_create_tree_helper(
     // Initialization must be done here. For example, group by expressions in agg will be used to
     // decide if a local shuffle should be planed, so it must be initialized here.
     RETURN_IF_ERROR(op->init(tnode, _runtime_state.get()));
+    if (tnode.node_type == TPlanNodeType::OLAP_SCAN_NODE && !cache_op &&
+        !_runtime_state->plan_local_shuffle() && accepts_string_runs(tnodes, *node_idx)) {
+        op->cast<OlapScanOperatorX>()._coalesce_string_runs = true;
+    }
     // assert(parent != nullptr || (node_idx == 0 && root_expr != nullptr));
     if (parent != nullptr) {
         // add to parent's child(s)
