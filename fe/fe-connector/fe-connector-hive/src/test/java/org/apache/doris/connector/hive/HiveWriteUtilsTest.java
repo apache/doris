@@ -19,6 +19,7 @@ package org.apache.doris.connector.hive;
 
 import org.apache.doris.thrift.THivePartitionUpdate;
 import org.apache.doris.thrift.TS3MPUPendingUpload;
+import org.apache.doris.thrift.TUpdateMode;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -28,6 +29,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -51,7 +53,7 @@ public class HiveWriteUtilsTest {
         THivePartitionUpdate first = update("p=1", 100L, 10L, "f1", "f2");
         THivePartitionUpdate second = update("p=1", 55L, 5L, "f3");
 
-        List<THivePartitionUpdate> merged = HiveWriteUtils.mergePartitions(Arrays.asList(first, second));
+        List<THivePartitionUpdate> merged = HiveWriteUtils.mergePartitions(Arrays.asList(first, second)).updates();
 
         Assertions.assertEquals(1, merged.size());
         THivePartitionUpdate m = merged.get(0);
@@ -62,11 +64,25 @@ public class HiveWriteUtilsTest {
     }
 
     @Test
+    public void mergePartitionsTracksMixedModesPerPartition() {
+        HiveWriteUtils.MergedPartitions merged = HiveWriteUtils.mergePartitions(List.of(
+                update("p=1", 1, 1, "a").setUpdateMode(TUpdateMode.APPEND),
+                update("p=2", 1, 1, "b").setUpdateMode(TUpdateMode.NEW),
+                update("p=1", 1, 1, "c").setUpdateMode(TUpdateMode.NEW),
+                update("p=1", 1, 1, "d").setUpdateMode(TUpdateMode.NEW),
+                update("p=2", 1, 1, "e").setUpdateMode(TUpdateMode.NEW)));
+
+        Assertions.assertEquals(Set.of("p=1"), merged.mixedModePartitions());
+        Assertions.assertEquals(2, merged.updates().size());
+        Assertions.assertTrue(merged.updates().stream().allMatch(pu -> pu.getUpdateMode() == TUpdateMode.NEW));
+    }
+
+    @Test
     public void mergePartitionsKeepsDistinctNames() {
         List<THivePartitionUpdate> merged = HiveWriteUtils.mergePartitions(Arrays.asList(
                 update("p=1", 10L, 1L, "a"),
                 update("p=2", 20L, 2L, "b"),
-                update("p=1", 30L, 3L, "c")));
+                update("p=1", 30L, 3L, "c"))).updates();
 
         Map<String, THivePartitionUpdate> byName = merged.stream()
                 .collect(Collectors.toMap(THivePartitionUpdate::getName, u -> u));
@@ -84,7 +100,7 @@ public class HiveWriteUtilsTest {
         second.setS3MpuPendingUploads(new ArrayList<>(Arrays.asList(
                 new TS3MPUPendingUpload(), new TS3MPUPendingUpload())));
 
-        List<THivePartitionUpdate> merged = HiveWriteUtils.mergePartitions(Arrays.asList(first, second));
+        List<THivePartitionUpdate> merged = HiveWriteUtils.mergePartitions(Arrays.asList(first, second)).updates();
 
         Assertions.assertEquals(1, merged.size());
         Assertions.assertEquals(3, merged.get(0).getS3MpuPendingUploads().size(),
@@ -96,7 +112,7 @@ public class HiveWriteUtilsTest {
         // Neither update carries pending uploads; the merge must not NPE and just sums files.
         List<THivePartitionUpdate> merged = HiveWriteUtils.mergePartitions(Arrays.asList(
                 update("p=1", 1L, 1L, "a"),
-                update("p=1", 2L, 2L, "b")));
+                update("p=1", 2L, 2L, "b"))).updates();
         Assertions.assertEquals(1, merged.size());
         Assertions.assertEquals(3L, merged.get(0).getFileSize());
     }
@@ -108,7 +124,7 @@ public class HiveWriteUtilsTest {
         current.setS3MpuPendingUploads(new ArrayList<>(Collections.singletonList(
                 new TS3MPUPendingUpload().setUploadId("upload-1"))));
 
-        THivePartitionUpdate merged = HiveWriteUtils.mergePartitions(Arrays.asList(legacy, current)).get(0);
+        THivePartitionUpdate merged = HiveWriteUtils.mergePartitions(Arrays.asList(legacy, current)).updates().get(0);
 
         Assertions.assertNotNull(merged.getS3MpuPendingUploads());
         Assertions.assertEquals(1, merged.getS3MpuPendingUploads().size(),
