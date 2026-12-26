@@ -172,7 +172,8 @@ public class ExecuteCommand extends Command {
         }
         if (hasLiteralBindings && ctx.getSessionVariable().enableGroupCommitFullPrepare) {
             if (preparedStmtCtx.groupCommitPlanner.isPresent()) {
-                OlapGroupCommitInsertExecutor.fastAnalyzeGroupCommit(ctx, prepareCommand);
+                OlapGroupCommitInsertExecutor.fastAnalyzeGroupCommit(
+                        ctx, preparedStmtCtx.groupCommitPlanner.get().getTable());
             } else {
                 OlapGroupCommitInsertExecutor.analyzeGroupCommit(ctx, prepareCommand);
             }

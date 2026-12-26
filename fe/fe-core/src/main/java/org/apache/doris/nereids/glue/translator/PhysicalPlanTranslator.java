@@ -549,7 +549,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             sink = new GroupCommitBlockSink(targetTable, olapTuple,
                     targetTable.getPartitionIds(),
                     partitionExprs, syncMvWhereClauses,
-                    context.getSessionVariable().getGroupCommit(),
+                    context.getSessionVariable().getGroupCommit(targetTable),
                     ConnectContext.get().getSessionVariable().getEnableInsertStrict() ? 0
                             : ConnectContext.get().getSessionVariable().getInsertMaxFilterRatio());
         } else {
