@@ -104,16 +104,18 @@ public class MultiMatch extends ScalarFunction
                 }
             }
         }
-        if (!hasRoot) {
-            return;
+        if (hasRoot) {
+            Expression arg = getArgument(arity() - 2);
+            String mode = arg instanceof Literal ? ((Literal) arg).getStringValue() : null;
+            if (!"any".equals(mode) && !"all".equals(mode) && !isUnboundMode(mode)) {
+                throw new AnalysisException("multi_match on VARIANT supports only 'any' and 'all'");
+            }
         }
-        Expression arg = getArgument(arity() - 2);
-        String mode = arg instanceof Literal ? ((Literal) arg).getStringValue() : null;
-        if (!"any".equals(mode) && !"all".equals(mode) && !isUnboundMode(mode)) {
-            throw new AnalysisException("multi_match on VARIANT supports only 'any' and 'all'");
-        }
-        if (!getArgument(arity() - 1).isConstant()) {
-            throw new AnalysisException("multi_match on VARIANT requires a constant query");
+        // A path can use other modes, but the BE still needs one query term for the whole scan.
+        if ((hasRoot || hasVariantSearchColumn()) && !getArgument(arity() - 1).isConstant()) {
+            throw new AnalysisException(hasRoot
+                    ? "multi_match on VARIANT requires a constant query"
+                    : "multi_match requires a constant mode and query");
         }
     }
 

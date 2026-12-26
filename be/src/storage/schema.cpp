@@ -288,6 +288,20 @@ std::string ReadSchema::read_columns_to_string() const {
 
 Status ReadSchema::init_from_tablet_schema(const TabletSchema& tablet_schema,
                                            bool merge_by_sequence_mapping) {
+    // A DROP followed by a light ADD can leave the same root UID bound to a different
+    // values index in an old rowset. Keep the scan's ID independently of the segment.
+    _variant_values_index_ids.clear();
+    for (const auto& column : _read_columns) {
+        const auto uid = column->unique_id();
+        if (!column->is_variant_type() || column->is_extracted_column() || uid < 0 ||
+            _variant_values_index_ids.contains(uid)) {
+            continue;
+        }
+        const auto indexes = tablet_schema.inverted_indexs(*column);
+        if (indexes.size() == 1 && indexes.front()->index_id() >= 0) {
+            _variant_values_index_ids.emplace(uid, indexes.front()->index_id());
+        }
+    }
     _tablet_has_sequence_map = tablet_schema.has_seq_map();
     _tablet_has_extracted_variant_columns =
             std::ranges::any_of(tablet_schema.columns(),

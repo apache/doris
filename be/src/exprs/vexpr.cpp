@@ -70,9 +70,11 @@
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/ann_topn_runtime.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
+#include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "storage/schema.h"
 #include "storage/segment/column_reader.h"
+#include "storage/segment/segment.h"
 
 namespace doris {
 
@@ -861,6 +863,23 @@ void VExpr::register_function_context(RuntimeState* state, VExprContext* context
     _fn_context_index = context->register_function_context(state, _data_type, arg_types);
 }
 
+// map_size opts out of default constant handling. A literal-only expression such as
+// substring('alpha', cast(map_size(map('x', 1)) as int), 5) can thus lack a cached column.
+// Restrict evaluation without an input block to known row-independent builtins and casts.
+static bool can_evaluate_multi_match_query(const VExprSPtr& expr) {
+    if (expr->is_literal()) {
+        return true;
+    }
+    const auto& fn = expr->fn();
+    const auto& name = fn.name.function_name;
+    const bool supported_builtin = expr->node_type() == TExprNodeType::FUNCTION_CALL &&
+                                   fn.binary_type == TFunctionBinaryType::BUILTIN &&
+                                   (name == "substring" || name == "map_size" || name == "map");
+    return (supported_builtin || expr->node_type() == TExprNodeType::CAST_EXPR) &&
+           !expr->children().empty() &&
+           std::ranges::all_of(expr->children(), can_evaluate_multi_match_query);
+}
+
 Status VExpr::init_function_context(RuntimeState* state, VExprContext* context,
                                     FunctionContext::FunctionStateScope scope,
                                     const FunctionBasePtr& function) const {
@@ -871,6 +890,18 @@ Status VExpr::init_function_context(RuntimeState* state, VExprContext* context,
             std::shared_ptr<ConstantExprResult> const_col;
             RETURN_IF_ERROR(c->get_const_col(context, &const_col));
             constant_cols.push_back(const_col);
+        }
+        // Fill only the missing query term for a VARIANT plan. A cached SQL NULL already
+        // has a column, and neither a search column nor the mode is a query term.
+        if (_fn.name.function_name == "multi_match_variant" && constant_cols.size() >= 3 &&
+            !constant_cols.back()) {
+            const auto& query = _children.back();
+            if (query->is_deterministic() && !query->is_blockable() &&
+                can_evaluate_multi_match_query(query)) {
+                ColumnPtr result;
+                RETURN_IF_ERROR(query->execute_column(context, nullptr, nullptr, 1, result));
+                constant_cols.back() = std::make_shared<ConstantExprResult>(result);
+            }
         }
         fn_ctx->set_constant_cols(constant_cols);
     }
@@ -925,6 +956,30 @@ uint64_t VExpr::get_digest(uint64_t seed) const {
 
 ColumnPtr VExpr::get_result_from_const(size_t count) const {
     return ColumnConst::create(_constant_col->column_ptr(), count);
+}
+
+static bool has_current_values_index(const IndexExecContext& context, int column_id,
+                                     segment_v2::IndexIterator* iter) {
+    const auto& column = *context.read_schema()->column(column_id);
+    // STRING columns and extracted paths use their own indexes, never the root values index.
+    if (!column.is_variant_type() || column.is_extracted_column()) {
+        return true;
+    }
+    const auto expected = context.read_schema()->variant_values_index_id(column.unique_id());
+    auto* inverted = dynamic_cast<segment_v2::InvertedIndexIterator*>(iter);
+    if (expected < 0 || !context.segment() || !inverted) {
+        return false;
+    }
+    // The DROP job may still be waiting for a transaction. Its old reader can use a
+    // different analyzer even when the new index has the same column and name.
+    const auto indexes = context.segment()->tablet_schema()->inverted_indexs(column);
+    if (indexes.size() != 1 || indexes.front()->index_id() != expected) {
+        return false;
+    }
+    // SegmentIterator adds one reader per candidate, so the sole reader must run the query.
+    auto reader = inverted->select_any_reader();
+    return reader.has_value() && *reader &&
+           (*reader)->get_index_id() == static_cast<uint64_t>(expected);
 }
 
 Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBasePtr& function,
@@ -1071,8 +1126,9 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
             auto* column_slot_ref = assert_cast<VSlotRef*>(child.get());
             auto column_id = column_slot_ref->column_id();
             auto* iter = context->get_index_context()->get_inverted_index_iterator(column_id);
-            //column does not have inverted index
-            if (iter == nullptr) {
+            // An obsolete values index must count as missing in the all-columns check below.
+            if (iter == nullptr || (variant_multi_match &&
+                                    !has_current_values_index(*index_context, column_id, iter))) {
                 continue;
             }
             const auto* storage_name_type =
