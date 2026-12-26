@@ -17,11 +17,18 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
+
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Queue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -89,7 +96,7 @@ public class IcebergCommentCacheTest {
             return "b";
         });
         // ttl-second=0 (a vended no-cache catalog) loads live every time -> operator "no meta cache" intent honored
-        // even though the connector built this object. MUTATION: caching despite ttl<=0 -> second=="a" / loads==1.
+        // even though the connector built this object. MUTATION: caching despite ttl=0 -> second=="a" / loads==1.
         Assertions.assertEquals("b", second, "ttl-second=0 must always load live");
         Assertions.assertEquals(2, loads.get());
         Assertions.assertFalse(c.isEnabled());
@@ -97,7 +104,9 @@ public class IcebergCommentCacheTest {
     }
 
     @Test
-    public void negativeTtlDisablesCachingAlwaysLive() {
+    public void noExpirationTtlKeepsTheFirstLoad() {
+        // ttl-second=-1 means no expiration (and no background refresh), like every meta.cache ttl-second.
+        // MUTATION: folding -1 into "disabled" -> the second read loads again -> red.
         AtomicInteger loads = new AtomicInteger();
         IcebergCommentCache c = new IcebergCommentCache(-1, 1000);
         c.getOrLoad(id("db", "t"), () -> {
@@ -108,9 +117,9 @@ public class IcebergCommentCacheTest {
             loads.incrementAndGet();
             return "b";
         });
-        Assertions.assertEquals("b", second, "ttl-second=-1 must always load live");
-        Assertions.assertEquals(2, loads.get());
-        Assertions.assertFalse(c.isEnabled());
+        Assertions.assertEquals("a", second, "ttl-second=-1 keeps the cached comment");
+        Assertions.assertEquals(1, loads.get());
+        Assertions.assertTrue(c.isEnabled());
     }
 
     @Test
@@ -173,5 +182,30 @@ public class IcebergCommentCacheTest {
         Assertions.assertEquals("now a table", ok);
         Assertions.assertEquals(2, loads.get(), "the loader must re-run after a failure (no sticky failure)");
         Assertions.assertEquals(1, c.size());
+    }
+
+    @Test
+    public void dueReadReloadsTheCommentWithTheCatalogLoader() throws Exception {
+        // The connector builds this cache with a catalog-level loader, which a read after FE's refresh interval runs
+        // in the background. MUTATION: no autoRefresh registration for the loader -> nothing queued, the old
+        // comment stays -> red.
+        Queue<Runnable> refreshes = new ArrayDeque<>();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), refreshes::add);
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            IcebergCommentCache c = new IcebergCommentCache(owner, CacheSpec.of(true, 100, 1000),
+                    identifier -> "refreshed comment");
+            c.getOrLoad(id("db", "t"), () -> "sales fact");
+            Thread.sleep(2);
+            Assertions.assertEquals("sales fact", c.getOrLoad(id("db", "t"), () -> "statement"),
+                    "the cached comment serves while its refresh is pending");
+            Assertions.assertEquals(1, refreshes.size());
+            Runnable refresh;
+            while ((refresh = refreshes.poll()) != null) {
+                refresh.run();
+            }
+            Assertions.assertEquals("refreshed comment", c.getOrLoad(id("db", "t"), () -> "statement"));
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
     }
 }

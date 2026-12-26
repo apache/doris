@@ -86,8 +86,11 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
     /** Default target split size: 256 MB. */
     private static final long DEFAULT_TARGET_SPLIT_SIZE = 256 * 1024 * 1024L;
 
-    /** Maximum number of partitions to list from HMS. */
-    private static final int MAX_PARTITIONS = 100000;
+    /**
+     * Lists every partition. The engine's partition view ({@link HiveConnectorMetadata#listPartitions}) asks for the
+     * same, so both read one cached listing instead of two that are reloaded at different times.
+     */
+    private static final int ALL_PARTITIONS = -1;
     private static final int DEFAULT_BATCH_THRESHOLD = 1024;
     private static final int DEFAULT_PARTITION_BATCH_SIZE = 16;
 
@@ -549,7 +552,8 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
             if (partitionNames == null) {
                 scanContext.checkCancelled();
                 partitionNames = hmsClient.listPartitionNames(
-                        handle.getDbName(), handle.getTableName(), MAX_PARTITIONS, scanContext);
+                        handle.getDbName(), handle.getTableName(), ALL_PARTITIONS, scanContext);
+                HiveConnectorMetadata.checkPartitionKeys(handle, partitionNames);
             }
             if (nextPartition == partitionNames.size()) {
                 return false;
@@ -849,10 +853,11 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
 
         // No pruning: list all partitions from HMS
         List<String> partNames = hmsClient.listPartitionNames(
-                handle.getDbName(), handle.getTableName(), MAX_PARTITIONS);
+                handle.getDbName(), handle.getTableName(), ALL_PARTITIONS);
         if (partNames.isEmpty()) {
             return Collections.emptyList();
         }
+        HiveConnectorMetadata.checkPartitionKeys(handle, partNames);
         List<HmsPartitionInfo> hmsPartitions = loadPartitionsWithProfile(
                 handle.getDbName(), handle.getTableName(), partNames);
         return convertPartitions(hmsPartitions, handle, format);

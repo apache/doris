@@ -24,12 +24,14 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
-final class HmsPartitionIdentity {
+/** Parses rendered Hive partition names ({@code k1=v1/k2=v2}) into their keys and values. */
+public final class HmsPartitionIdentity {
 
     private HmsPartitionIdentity() {
     }
 
-    static List<String> keysFromName(String partitionName) {
+    /** The partition keys a rendered partition name carries, in order, unescaped and lower-cased. */
+    public static List<String> keysFromName(String partitionName) {
         return parseParts(partitionName, null, true);
     }
 

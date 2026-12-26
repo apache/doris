@@ -55,7 +55,7 @@ import java.util.stream.Collectors;
  * the whole loader and that log count is the enumeration counter — the SAME proxy
  * {@link PaimonConnectorMetadataPartitionTest} already relies on ({@code ops.log.contains("listPartitions:...")}).
  *
- * <p>Every test uses a DISABLED {@link PaimonLatestSnapshotCache} ({@code ttl-second <= 0}, always-live) so the
+ * <p>Every test uses a DISABLED {@link PaimonLatestSnapshotCache} ({@code ttl-second = 0}, always-live) so the
  * cache-A key's {@code snapshotId} component is driven directly and deterministically by
  * {@code ops.latestSnapshotId}, isolating cache A (the only caching layer under test) — mirroring how the
  * iceberg PERF-06 tests pass the raw partition cache as {@code null} throughout.

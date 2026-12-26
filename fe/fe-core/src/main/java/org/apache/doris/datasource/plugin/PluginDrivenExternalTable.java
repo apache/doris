@@ -1551,9 +1551,8 @@ public class PluginDrivenExternalTable extends ExternalTable {
         List<String> remoteNames = getSchemaCacheValue(snapshot)
                 .map(value -> ((PluginDrivenSchemaCacheValue) value).getPartitionColumnRemoteNames())
                 .orElse(Collections.emptyList());
-        ConnectorTableHandle selectedHandle = handle;
-        List<ConnectorPartitionInfo> partitions =
-                read.execute(() -> metadata.listPartitions(session, selectedHandle, partitionFilter));
+        List<ConnectorPartitionInfo> partitions = listPartitionsInColumnOrder(
+                read, metadata, session, handle, partitionFilter, partitionColumns);
         Map<String, PartitionItem> nameToPartitionItem = Maps.newHashMapWithExpectedSize(partitions.size());
         for (ConnectorPartitionInfo partition : partitions) {
             try {
@@ -1568,6 +1567,52 @@ public class PluginDrivenExternalTable extends ExternalTable {
             }
         }
         return Optional.of(new PartitionView(nameToPartitionItem, filterResult));
+    }
+
+    /**
+     * Lists the partitions of {@code handle}, each with its ordered values, their NULL flags and their types in the
+     * order of {@code partitionColumns}. The callers bind them to those columns by position.
+     *
+     * <p>The connector orders them by the partition keys of the table that it has cached. The columns come from FE's
+     * schema cache, which is reloaded separately. After another engine re-creates a table with the same partition
+     * keys in another order, the two disagree until both have been reloaded. Bound by position, the value of one key
+     * would then be taken for the value of another, and pruning would silently drop partitions that match.</p>
+     */
+    protected List<ConnectorPartitionInfo> listPartitionsInColumnOrder(MetadataRead read, ConnectorMetadata metadata,
+            ConnectorSession session, ConnectorTableHandle handle, Optional<ConnectorExpression> partitionFilter,
+            List<Column> partitionColumns) {
+        List<ConnectorPartitionInfo> partitions =
+                read.execute(() -> metadata.listPartitions(session, handle, partitionFilter));
+        List<String> columnNames = partitionColumns.stream().map(Column::getName).collect(Collectors.toList());
+        return partitions.stream().map(partition -> {
+            List<String> keys = partition.getPartitionValues().keySet().stream()
+                    .map(key -> metadata.fromRemoteColumnName(session, getRemoteDbName(), getRemoteName(), key))
+                    .collect(Collectors.toList());
+            return inColumnOrder(partition, keys, columnNames);
+        }).collect(Collectors.toList());
+    }
+
+    private static ConnectorPartitionInfo inColumnOrder(ConnectorPartitionInfo partition, List<String> keys,
+            List<String> columnNames) {
+        // Only the order is repaired: with other keys, or another number of them, the values stay as they are. The
+        // keys tell the position of a value only when the connector's map lists the values in the same order.
+        if (keys.equals(columnNames) || keys.size() != columnNames.size() || !keys.containsAll(columnNames)
+                || !partition.getOrderedPartitionValues().equals(
+                        new ArrayList<>(partition.getPartitionValues().values()))) {
+            return partition;
+        }
+        List<Integer> positions = columnNames.stream().map(keys::indexOf).collect(Collectors.toList());
+        return new ConnectorPartitionInfo(partition.getPartitionName(), partition.getPartitionValues(),
+                partition.getProperties(), partition.getRowCount(), partition.getSizeBytes(),
+                partition.getLastModifiedMillis(), partition.getFileCount(),
+                pick(partition.getOrderedPartitionValues(), positions),
+                pick(partition.getPartitionValueNullFlags(), positions),
+                pick(partition.getPartitionValueTypes(), positions));
+    }
+
+    /** The elements at {@code positions}; a list that the connector left empty stays empty. */
+    private static <T> List<T> pick(List<T> list, List<Integer> positions) {
+        return list.isEmpty() ? list : positions.stream().map(list::get).collect(Collectors.toList());
     }
 
     /**

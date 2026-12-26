@@ -44,6 +44,7 @@ import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -55,6 +56,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.annotation.Nullable;
@@ -87,8 +89,7 @@ public class ExternalMetaCacheMgr {
      * <p>
      * 3. fileListingExecutor
      * File listing is a heavy operation, so use a separate executor for it.
-     * For fileCache, the refresh operation will still use commonRefreshExecutor to trigger refresh.
-     * And fileListingExecutor will be used to list file.
+     * A scan submits a refresh directly. If the queue is full it keeps the current listing and a later hit retries.
      */
     private ExecutorService rowCountRefreshExecutor;
     private ExecutorService commonRefreshExecutor;
@@ -114,17 +115,20 @@ public class ExternalMetaCacheMgr {
                 Config.max_external_cache_loader_thread_pool_size * 1000,
                 "RowCountRefreshExecutor", 0, true);
 
+        // Cache hits submit refreshes before returning the current value. If full, reject so a later hit can retry.
         commonRefreshExecutor = newThreadPool(isCheckpointCatalog,
                 Config.max_external_cache_loader_thread_pool_size,
                 Config.max_external_cache_loader_thread_pool_size * 10000,
-                "CommonRefreshExecutor", 10, true);
-
-        // The queue size should be large enough,
-        // because there may be thousands of partitions being queried at the same time.
+                "CommonRefreshExecutor", 0, true);
+        // At most one queued listing per worker. A hot scan must never wait for queue capacity.
         fileListingExecutor = newThreadPool(isCheckpointCatalog,
                 Config.max_external_cache_loader_thread_pool_size,
-                Config.max_external_cache_loader_thread_pool_size * 1000,
-                "FileListingExecutor", 10, true);
+                Config.max_external_cache_loader_thread_pool_size,
+                "FileListingExecutor", 0, true);
+        if (!isCheckpointCatalog) {
+            // Only the serving catalog installs the process-wide policy.
+            MetaCacheGovernance.configureAutoRefresh(refreshInterval(), commonRefreshExecutor, fileListingExecutor);
+        }
 
         ThreadPoolExecutor splitExecutor = newThreadPool(isCheckpointCatalog,
                 Config.max_external_cache_loader_thread_pool_size,
@@ -138,6 +142,15 @@ public class ExternalMetaCacheMgr {
         fsCache = new FileSystemCache();
         rowCountCache = new ExternalRowCountCache(rowCountRefreshExecutor);
         registerBuiltinEngineCaches();
+    }
+
+    /**
+     * {@link Config#external_cache_refresh_time_minutes} as the refresh interval of the metadata caches. The
+     * conversion saturates: {@code Duration.ofMinutes} and {@code Duration.toNanos} overflow for an extreme value,
+     * and FE or an external catalog would fail to start.
+     */
+    public static Duration refreshInterval() {
+        return Duration.ofNanos(TimeUnit.MINUTES.toNanos(Config.external_cache_refresh_time_minutes));
     }
 
     private static OptionalLong configuredGlobalMaxWeight() {

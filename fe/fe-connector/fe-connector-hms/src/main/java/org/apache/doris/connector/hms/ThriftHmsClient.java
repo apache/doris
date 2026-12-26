@@ -251,8 +251,8 @@ public class ThriftHmsClient implements HmsClient {
      * unbounded).</p>
      *
      * <p>A positive value is passed through, narrowing to {@code short}; a value above
-     * {@code Short.MAX_VALUE} narrows to a negative {@code short}, which HMS likewise treats as unbounded —
-     * the pre-existing behavior of the callers that request up to {@code 100000} partitions.</p>
+     * {@code Short.MAX_VALUE}, such as {@code 100000}, narrows to a negative {@code short}, which HMS likewise
+     * treats as unbounded.</p>
      */
     static short toThriftMaxParts(int maxParts) {
         return maxParts <= 0 ? (short) -1 : (short) maxParts;

@@ -43,6 +43,8 @@ public class ScopedMetaCacheConcurrencyTest {
     private static final long TIMEOUT_SECONDS = 10L;
     private static final CacheSpec ENABLED =
             CacheSpec.of(true, CacheSpec.CACHE_NO_TTL, 1_000L);
+    // Refresh needs an expiring TTL: -1 means no expiration and therefore no refresh.
+    private static final CacheSpec REFRESHING = CacheSpec.of(true, 3_600L, 1_000L);
     private static final ScopePath TABLE = ScopePath.table("db", "tbl");
     private static final ScopePath PARTITION = ScopePath.partition("db", "tbl", "p=1");
 
@@ -50,7 +52,7 @@ public class ScopedMetaCacheConcurrencyTest {
     public void requestOwnedLoadsCannotEscapeIntoAutomaticRefresh() {
         try (ScopedMetaCacheRegistry registry = new ScopedMetaCacheRegistry()) {
             ScopedMetaCache<String, String> cache = registry.createCacheWithRefresh(
-                    "test", ENABLED, Duration.ofNanos(1L), Runnable::run, () -> { });
+                    "test", REFRESHING, Duration.ofNanos(1L), Runnable::run, () -> { });
             Assertions.assertThrows(IllegalStateException.class,
                     () -> cache.getForLoadScope("key", TABLE, new Object(), ignored -> "value"));
         }
@@ -172,7 +174,7 @@ public class ScopedMetaCacheConcurrencyTest {
         ScopedMetaCacheRegistry registry = new ScopedMetaCacheRegistry();
         try {
             ScopedMetaCache<String, String> cache = registry.createCacheWithRefresh(
-                    "test", ENABLED, Duration.ofNanos(1L), Runnable::run, () -> {
+                    "test", REFRESHING, Duration.ofNanos(1L), Runnable::run, () -> {
                         refreshRegistered.countDown();
                         await(continueAdmission);
                     });
@@ -202,7 +204,7 @@ public class ScopedMetaCacheConcurrencyTest {
         ExecutorService refreshExecutor = Executors.newSingleThreadExecutor();
         CountDownLatch refreshStarted = new CountDownLatch(1);
         CountDownLatch releaseRefresh = new CountDownLatch(1);
-        CacheSpec capacityOne = CacheSpec.of(true, CacheSpec.CACHE_NO_TTL, 1L);
+        CacheSpec capacityOne = CacheSpec.of(true, 3_600L, 1L);
         try (ScopedMetaCacheRegistry registry = new ScopedMetaCacheRegistry()) {
             ScopedMetaCache<String, String> cache = registry.createCacheWithRefresh(
                     "test", capacityOne, Duration.ofNanos(1L), refreshExecutor, () -> {

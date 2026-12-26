@@ -21,9 +21,12 @@ import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.cache.JvmSizeUtils;
 import org.apache.doris.connector.cache.MetaCache;
+import org.apache.doris.connector.cache.MetaCacheCleanup;
 import org.apache.doris.connector.cache.MetaCacheDefinition;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimate;
 import org.apache.doris.connector.cache.ScopePath;
+import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
 import org.apache.doris.filesystem.FileSystem;
 
@@ -38,9 +41,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Shared complete directory listings; cold cursors and their bounded cache candidates belong to each scan.
- * Only successful EOF may publish. Closing, cancellation and failure discard the candidate, while a candidate
- * that exceeds its entry or catalog staging budget is abandoned without stopping file enumeration.
+ * Each cold scan owns its cursor. A due hit keeps serving the last complete listing while one catalog-owned
+ * cursor refreshes it. Both paths share the staging budget and publish only after EOF and successful close.
  */
 public class HiveFileListingCache {
     static final String ENGINE = "hive";
@@ -77,6 +79,10 @@ public class HiveFileListingCache {
     }
 
     public HiveFileListingCache(CatalogMetaCache owner, HiveCatalogProperties properties) {
+        this(owner, properties, (ConnectorContext) null);
+    }
+
+    HiveFileListingCache(CatalogMetaCache owner, HiveCatalogProperties properties, ConnectorContext context) {
         this(owner, properties, new DirectoryLister() {
             @Override
             public List<HiveFileStatus> list(String location, FileSystem fs) {
@@ -87,7 +93,7 @@ public class HiveFileListingCache {
             public HiveFileIterator open(String location, FileSystem fs, ConnectorScanContext context) {
                 return new HiveDirectoryIterator(location, fs, properties.isRecursiveDirectories(), context);
             }
-        });
+        }, context);
     }
 
     HiveFileListingCache(HiveCatalogProperties properties, DirectoryLister lister) {
@@ -95,16 +101,33 @@ public class HiveFileListingCache {
     }
 
     HiveFileListingCache(CatalogMetaCache owner, HiveCatalogProperties properties, DirectoryLister lister) {
+        this(owner, properties, lister, null);
+    }
+
+    private HiveFileListingCache(CatalogMetaCache owner, HiveCatalogProperties properties, DirectoryLister lister,
+            ConnectorContext context) {
         this.owner = Objects.requireNonNull(owner, "owner can not be null");
+        this.lister = Objects.requireNonNull(lister, "lister can not be null");
+        this.entryMaxBytes = properties.getFileListingCacheEntryMaxBytes();
+        this.pendingMaxBytes = properties.getFileListingCachePendingMaxBytes();
         Map<String, String> props = CacheSpec.applyCompatibilityMap(properties.getRaw(),
                 Collections.singletonMap(LEGACY_FILE_META_CACHE_TTL_SECOND,
                         CacheSpec.metaCacheTtlKey(ENGINE, ENTRY_FILE)));
         CacheSpec spec = CacheSpec.fromProperties(props, ENGINE, ENTRY_FILE,
                 CacheSpec.of(true, DEFAULT_TTL_SECOND, DEFAULT_FILE_CAPACITY));
-        this.cache = owner.create(MetaCacheDefinition
+        MetaCacheDefinition.Builder<FileListingKey, FileListingValue> listing = MetaCacheDefinition
                 .<FileListingKey, FileListingValue>builder("hive-file", spec, FileListingKey::scope)
                 .sizeEstimator(HiveFileListingSizeEstimator::estimateEntry)
-                .build());
+                .retainIf(value -> value != FileListingValue.OVERSIZED);
+        MetaCacheGovernance.AutoRefresh policy = MetaCacheGovernance.autoRefresh();
+        if (context != null && policy.interval() != null) {
+            // The candidate's reservation must cover the transfer to the cache, including rejected publication.
+            listing.loader(key -> reload(key, context)).refreshAfterWrite(policy.interval(),
+                    task -> policy.fileListingExecutor().execute(() -> MetaCacheCleanup.runDeferred(task)));
+        }
+        this.cache = owner.create(listing.build());
+        // A scalar hint can outlive a rejected or evicted listing. Bound its age, but never start a second
+        // listing from a statistics probe. Successful directory reads supply both values.
         Map<String, String> summaryProps = CacheSpec.applyCompatibilityMap(properties.getRaw(),
                 Collections.singletonMap(LEGACY_FILE_META_CACHE_TTL_SECOND,
                         CacheSpec.metaCacheTtlKey(ENGINE, ENTRY_FILE_SUMMARY)));
@@ -114,10 +137,50 @@ public class HiveFileListingCache {
                 .<FileListingKey, Long>builder("hive-file-summary", summarySpec, FileListingKey::scope)
                 .sizeEstimator((key, value) -> MetaCacheSizeEstimate.complete(JvmSizeUtils.saturatedAdd(
                         HiveFileListingSizeEstimator.estimateKey(key), JvmSizeUtils.instanceSize(Long.class))))
+                .expireAtRefreshInterval()
                 .build());
-        this.lister = Objects.requireNonNull(lister, "lister can not be null");
-        this.entryMaxBytes = properties.getFileListingCacheEntryMaxBytes();
-        this.pendingMaxBytes = properties.getFileListingCachePendingMaxBytes();
+    }
+
+    private FileListingValue reload(FileListingKey key, ConnectorContext context) {
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        try {
+            thread.setContextClassLoader(HiveFileListingCache.class.getClassLoader());
+            return reload(key, context, new ListingCandidate(key));
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
+    }
+
+    private FileListingValue reload(FileListingKey key, ConnectorContext context, ListingCandidate candidate) {
+        try {
+            if (!candidate.collecting()) {
+                return candidate.rejectedValue();
+            }
+            // Only a positive-TTL fallback participates. A pinned summary must survive a list refresh unchanged.
+            try (MetaCache.PendingLoad<Long> summary = sizeCache.isAutoRefresh() ? sizeCache.beginLoad(key) : null) {
+                // Borrow the catalog filesystem without retaining a query session or cancellation token.
+                FileSystem fs = context.getStorageContext().getFileSystem(null);
+                long totalFileBytes = 0;
+                try (HiveFileIterator files = lister.open(key.location, fs, new ConnectorScanContext())) {
+                    while (files.hasNext()) {
+                        HiveFileStatus file = files.next();
+                        candidate.add(file);
+                        if (!candidate.collecting()) {
+                            return candidate.rejectedValue();
+                        }
+                        totalFileBytes += file.getLength();
+                    }
+                }
+                if (summary != null) {
+                    summary.publish(totalFileBytes);
+                }
+                return candidate.value(totalFileBytes);
+            }
+        } finally {
+            // Keep staging bytes reserved until ScopedMetaCache has accepted or discarded this replacement.
+            MetaCacheCleanup.execute(candidate::close);
+        }
     }
 
     HiveFileIterator openDataFiles(String dbName, String tableName, String location,
@@ -129,7 +192,7 @@ public class HiveFileListingCache {
             List<String> partitionValues, FileSystem fs, ConnectorScanContext context, ListingStats stats) {
         context.checkCancelled();
         FileListingKey key = new FileListingKey(dbName, tableName, location, partitionValues);
-        FileListingValue present = cache.getIfPresent(key);
+        FileListingValue present = cache.getIfPresentAndRefresh(key);
         if (present != null) {
             stats.hits.incrementAndGet();
             HiveFileIterator files = HiveFileIterator.of(present.files.iterator());
@@ -250,21 +313,108 @@ public class HiveFileListingCache {
         return false;
     }
 
+    /** One bounded staging reservation per scan or refresh. Array growth temporarily owns both arrays. */
+    private final class ListingCandidate implements AutoCloseable {
+        private final long keyBytes;
+        private ArrayList<HiveFileStatus> candidate;
+        private long candidateBytes;
+        private long peakCandidateBytes;
+        private long reservedBytes;
+        private int capacity;
+        private boolean oversized;
+
+        private ListingCandidate(FileListingKey key) {
+            keyBytes = HiveFileListingSizeEstimator.estimateKey(key);
+            long baseBytes = keyBytes + HiveFileListingSizeEstimator.emptyValueBytes();
+            if (admit(baseBytes)) {
+                candidateBytes = baseBytes;
+                peakCandidateBytes = baseBytes;
+                candidate = new ArrayList<>(0);
+            }
+        }
+
+        private boolean admit(long bytes) {
+            // A larger directory cannot fit even in an idle catalog. Temporary contention merely defers refresh.
+            oversized = bytes > entryMaxBytes || bytes > pendingMaxBytes;
+            return !oversized && reserveCandidate(bytes);
+        }
+
+        private boolean collecting() {
+            return candidate != null;
+        }
+
+        private FileListingValue rejectedValue() {
+            return oversized ? FileListingValue.OVERSIZED : null;
+        }
+
+        private FileListingValue value(long totalFileBytes) {
+            return new FileListingValue(candidate, candidateBytes - keyBytes, totalFileBytes);
+        }
+
+        private void add(HiveFileStatus file) {
+            int nextCapacity = capacity;
+            long oldArrayBytes = 0;
+            long arrayGrowth = 0;
+            if (candidate.size() == capacity) {
+                nextCapacity = Math.max(16, Math.multiplyExact(capacity, 2));
+                oldArrayBytes = capacity == 0 ? 0 : JvmSizeUtils.objectArraySize(capacity);
+                arrayGrowth = JvmSizeUtils.objectArraySize(nextCapacity) - oldArrayBytes;
+            }
+            long nextBytes = candidateBytes + arrayGrowth + HiveFileListingSizeEstimator.fileBytes(file);
+            // Account for both arrays during expansion. No allocation is made after admission fails.
+            long peakBytes = nextBytes + oldArrayBytes;
+            if (!admit(peakBytes)) {
+                candidate = null;
+                return;
+            }
+            candidate.ensureCapacity(nextCapacity);
+            candidate.add(file);
+            capacity = nextCapacity;
+            candidateBytes = nextBytes;
+            if (oldArrayBytes > 0) {
+                reservedBytes -= oldArrayBytes;
+                pendingBytes.addAndGet(-oldArrayBytes);
+            }
+            peakCandidateBytes = Math.max(peakCandidateBytes, peakBytes);
+        }
+
+        private boolean reserveCandidate(long requiredBytes) {
+            if (requiredBytes <= reservedBytes) {
+                return true;
+            }
+            // Keep unused credit until this cursor closes, avoiding a shared atomic update for each file.
+            long missing = requiredBytes - reservedBytes;
+            long chunk = Math.min(entryMaxBytes - reservedBytes, Math.max(missing, RESERVATION_CHUNK_BYTES));
+            if (reserve(chunk)) {
+                reservedBytes += chunk;
+                return true;
+            }
+            // A file can still fit when the catalog has less than a whole chunk left.
+            if (chunk == missing || !reserve(missing)) {
+                return false;
+            }
+            reservedBytes += missing;
+            return true;
+        }
+
+        @Override
+        public void close() {
+            candidate = null;
+            pendingBytes.addAndGet(-reservedBytes);
+            reservedBytes = 0;
+        }
+    }
+
     private final class CachingIterator implements HiveFileIterator {
         private final FileListingKey key;
         private final FileSystem fs;
         private final ConnectorScanContext context;
         private final ListingStats stats;
-        private final long keyBytes;
         private HiveFileIterator delegate;
-        private MetaCache.BulkLoad<FileListingKey, FileListingValue> load;
-        private MetaCache.BulkLoad<FileListingKey, Long> summaryLoad;
-        private ArrayList<HiveFileStatus> candidate;
-        private long candidateBytes;
-        // Includes unused chunk credit, which is not part of the published entry's weight.
-        private long reservedBytes;
+        private MetaCache.PendingLoad<FileListingValue> load;
+        private MetaCache.PendingLoad<Long> summaryLoad;
+        private ListingCandidate candidate;
         private long totalFileBytes;
-        private int capacity;
         private boolean closed;
 
         private CachingIterator(FileListingKey key, FileSystem fs, ConnectorScanContext context, ListingStats stats) {
@@ -272,27 +422,16 @@ public class HiveFileListingCache {
             this.fs = fs;
             this.context = context;
             this.stats = stats;
-            boolean collect = cache.cacheSpec().isCacheEnabled() && entryMaxBytes > 0 && pendingMaxBytes > 0;
-            this.keyBytes = collect ? HiveFileListingSizeEstimator.estimateKey(key) : 0;
             try {
-                // Both fences precede the first request, even when a list candidate is disabled or abandoned.
-                ScopePath table = ScopePath.table(key.dbName, key.tableName);
+                // Capture both keys before the first request. A delayed cold cursor must not overwrite a refresh.
                 if (sizeCache.cacheSpec().isCacheEnabled()) {
-                    summaryLoad = sizeCache.beginBulkLoad(table);
+                    summaryLoad = sizeCache.beginLoad(key);
                 }
-                if (!collect) {
-                    return;
+                if (cache.cacheSpec().isCacheEnabled() && entryMaxBytes > 0 && pendingMaxBytes > 0) {
+                    load = cache.beginLoad(key);
+                    candidate = new ListingCandidate(key);
+                    recordCandidate();
                 }
-                load = cache.beginBulkLoad(table);
-                long baseBytes = keyBytes + HiveFileListingSizeEstimator.emptyValueBytes();
-                if (baseBytes > entryMaxBytes || !reserveCandidate(baseBytes)) {
-                    stats.abandoned.incrementAndGet();
-                    discardCandidate();
-                    return;
-                }
-                candidateBytes = baseBytes;
-                candidate = new ArrayList<>(0);
-                stats.peakBytes.accumulateAndGet(candidateBytes, Math::max);
             } catch (RuntimeException | Error e) {
                 closeAfterFailure(e);
                 throw e;
@@ -315,13 +454,10 @@ public class HiveFileListingCache {
                 delegate.close();
                 delegate = null;
                 context.checkCancelled();
-                if (candidate != null) {
-                    FileListingValue value = new FileListingValue(candidate, candidateBytes - keyBytes, totalFileBytes);
-                    if (load.publish(key, value)) {
-                        stats.published.incrementAndGet();
-                    }
+                if (candidate != null && load.publish(candidate.value(totalFileBytes))) {
+                    stats.published.incrementAndGet();
                 }
-                if (summaryLoad != null && summaryLoad.publish(key, totalFileBytes)) {
+                if (summaryLoad != null && summaryLoad.publish(totalFileBytes)) {
                     stats.summariesPublished.incrementAndGet();
                 }
                 close();
@@ -343,7 +479,10 @@ public class HiveFileListingCache {
                 context.filesEnumerated(1);
                 stats.files.incrementAndGet();
                 totalFileBytes += file.getLength();
-                collect(file);
+                if (candidate != null) {
+                    candidate.add(file);
+                    recordCandidate();
+                }
                 return file;
             } catch (RuntimeException | Error e) {
                 closeAfterFailure(e);
@@ -351,61 +490,20 @@ public class HiveFileListingCache {
             }
         }
 
-        private void collect(HiveFileStatus file) {
-            if (candidate == null) {
-                return;
-            }
-            int nextCapacity = capacity;
-            long oldArrayBytes = 0;
-            long arrayGrowth = 0;
-            if (candidate.size() == capacity) {
-                nextCapacity = Math.max(16, Math.multiplyExact(capacity, 2));
-                oldArrayBytes = capacity == 0 ? 0 : JvmSizeUtils.objectArraySize(capacity);
-                arrayGrowth = JvmSizeUtils.objectArraySize(nextCapacity) - oldArrayBytes;
-            }
-            long nextBytes = candidateBytes + arrayGrowth + HiveFileListingSizeEstimator.fileBytes(file);
-            // Account for both arrays during expansion. No allocation is made after admission fails.
-            long peakBytes = nextBytes + oldArrayBytes;
-            if (peakBytes > entryMaxBytes || !reserveCandidate(peakBytes)) {
+        private void recordCandidate() {
+            if (candidate.collecting()) {
+                stats.peakBytes.accumulateAndGet(candidate.peakCandidateBytes, Math::max);
+            } else {
                 stats.abandoned.incrementAndGet();
                 discardCandidate();
-                return;
             }
-            candidate.ensureCapacity(nextCapacity);
-            candidate.add(file);
-            capacity = nextCapacity;
-            candidateBytes = nextBytes;
-            if (oldArrayBytes > 0) {
-                reservedBytes -= oldArrayBytes;
-                pendingBytes.addAndGet(-oldArrayBytes);
-            }
-            stats.peakBytes.accumulateAndGet(peakBytes, Math::max);
-        }
-
-        private boolean reserveCandidate(long requiredBytes) {
-            if (requiredBytes <= reservedBytes) {
-                return true;
-            }
-            // Keep unused credit until this cursor closes, avoiding a shared atomic update for each file.
-            long missing = requiredBytes - reservedBytes;
-            long chunk = Math.min(entryMaxBytes - reservedBytes, Math.max(missing, RESERVATION_CHUNK_BYTES));
-            if (reserve(chunk)) {
-                reservedBytes += chunk;
-                return true;
-            }
-            // A file can still fit when the catalog has less than a whole chunk left.
-            if (chunk == missing || !reserve(missing)) {
-                return false;
-            }
-            reservedBytes += missing;
-            return true;
         }
 
         private void discardCandidate() {
-            candidate = null;
-            pendingBytes.addAndGet(-reservedBytes);
-            reservedBytes = 0;
-            candidateBytes = 0;
+            if (candidate != null) {
+                candidate.close();
+                candidate = null;
+            }
             if (load != null) {
                 load.close();
                 load = null;
@@ -517,6 +615,9 @@ public class HiveFileListingCache {
     }
 
     static final class FileListingValue {
+        // Declining retention retires only the version the refresh started from. An empty directory is cacheable.
+        private static final FileListingValue OVERSIZED = new FileListingValue(Collections.emptyList(), 0L, 0L);
+
         final List<HiveFileStatus> files;
         final MetaCacheSizeEstimate sizeEstimate;
         final long totalFileBytes;

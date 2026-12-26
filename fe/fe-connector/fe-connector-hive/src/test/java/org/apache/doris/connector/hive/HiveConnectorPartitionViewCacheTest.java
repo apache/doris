@@ -19,15 +19,20 @@ package org.apache.doris.connector.hive;
 
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
 import org.apache.doris.connector.cache.ConnectorTableKey;
-import org.apache.doris.connector.spi.ConnectorPartitionInfo;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
+import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.filesystem.FileSystem;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -44,6 +49,10 @@ public class HiveConnectorPartitionViewCacheTest {
         return m;
     }
 
+    private static HivePartitionView emptyView() {
+        return new HivePartitionView(Collections.emptyList(), Collections.emptyList(), Collections.emptyList());
+    }
+
     @Test
     public void partitionViewCacheAlwaysBuilt() {
         // Unlike iceberg, hive has NO session=user / per-user credential-isolation cache-disabling convention (a
@@ -56,23 +65,65 @@ public class HiveConnectorPartitionViewCacheTest {
     }
 
     @Test
+    public void fileListingsFollowTheRefreshIntervalUnlessTtlIsNoExpiration() throws Exception {
+        // The listing refreshes on scan hits. The fallback size hint has a maximum age and never lists on its own.
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofMinutes(10), Runnable::run);
+        Map<String, String> pinned = props();
+        pinned.put("meta.cache.hive.file.ttl-second", "-1");
+        try (HiveConnector connector = new HiveConnector(props(), new FakeConnectorContext());
+                HiveConnector noExpiry = new HiveConnector(pinned, new FakeConnectorContext())) {
+            Assertions.assertTrue(connector.metaCacheEntryForTest("hive-file").isAutoRefresh());
+            Assertions.assertTrue(connector.metaCacheEntryForTest("hive-file-summary").isAutoRefresh());
+            Assertions.assertFalse(noExpiry.metaCacheEntryForTest("hive-file").isAutoRefresh());
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
+    }
+
+    @Test
+    public void fileRefreshUsesTheListingPoolAndSkipsRetiredCatalogs() throws Exception {
+        List<Runnable> jobs = new ArrayList<>();
+        AtomicInteger common = new AtomicInteger();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), task -> common.incrementAndGet(), jobs::add);
+        FakeFileSystem fs = new FakeFileSystem().withEntries(FakeFileSystem.file("s3://bucket/t/f", 1, 1));
+        AtomicInteger borrows = new AtomicInteger();
+        try (HiveConnector connector = new HiveConnector(props(), new FakeConnectorContext() {
+            @Override
+            public FileSystem getFileSystem(ConnectorSession session) {
+                borrows.incrementAndGet();
+                return fs;
+            }
+        })) {
+            HiveFileListingCache cache = connector.fileListingCacheForTest();
+            cache.listDataFiles("db", "t", "s3://bucket/t", fs);
+            cache.listDataFiles("db", "t", "s3://bucket/t", fs);
+            Assertions.assertEquals(1, jobs.size());
+            Assertions.assertEquals(0, common.get());
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
+        jobs.get(0).run();
+        Assertions.assertEquals(0, borrows.get(), "queued work must stop at catalog close");
+    }
+
+    @Test
     public void disabledPartitionNameCacheAlsoDisablesDerivedView() {
         for (String ttlKey : new String[] {
                 "partition.cache.ttl-second", "meta.cache.hive.partition_names.ttl-second"}) {
             Map<String, String> catalogProperties = props();
             catalogProperties.put(ttlKey, "0");
             HiveConnector connector = new HiveConnector(catalogProperties, new FakeConnectorContext());
-            ConnectorMetadataCache<List<ConnectorPartitionInfo>> cache = connector.partitionViewCacheForTest();
+            ConnectorMetadataCache<HivePartitionView> cache = connector.partitionViewCacheForTest();
             Assertions.assertFalse(cache.isEnabled(), ttlKey);
             int[] loads = {0};
             ConnectorTableKey key = new ConnectorTableKey("db", "table", -1L, -1L);
             cache.get(key, () -> {
                 loads[0]++;
-                return Collections.emptyList();
+                return emptyView();
             });
             cache.get(key, () -> {
                 loads[0]++;
-                return Collections.emptyList();
+                return emptyView();
             });
             Assertions.assertEquals(2, loads[0], ttlKey + " must not keep a stale partition view");
         }
@@ -86,12 +137,12 @@ public class HiveConnectorPartitionViewCacheTest {
         // loader must run again. MUTATION: an invalidate* hook not routed to the view cache -> the entry
         // survives -> loader not re-run -> a loads assert below red.
         HiveConnector connector = new HiveConnector(props(), new FakeConnectorContext());
-        ConnectorMetadataCache<List<ConnectorPartitionInfo>> cache = connector.partitionViewCacheForTest();
+        ConnectorMetadataCache<HivePartitionView> cache = connector.partitionViewCacheForTest();
         Assertions.assertNotNull(cache);
         int[] loads = {0};
-        Supplier<List<ConnectorPartitionInfo>> loader = () -> {
+        Supplier<HivePartitionView> loader = () -> {
             loads[0]++;
-            return Collections.emptyList();
+            return emptyView();
         };
         ConnectorTableKey db1t1 = new ConnectorTableKey("db1", "t1", -1L, -1L);
         ConnectorTableKey db1t2 = new ConnectorTableKey("db1", "t2", -1L, -1L);
@@ -131,11 +182,11 @@ public class HiveConnectorPartitionViewCacheTest {
         // it must invalidate that whole entry. MUTATION: invalidatePartition not routed to the view cache -> the
         // stale entry survives -> the reload assert below red.
         HiveConnector connector = new HiveConnector(props(), new FakeConnectorContext());
-        ConnectorMetadataCache<List<ConnectorPartitionInfo>> cache = connector.partitionViewCacheForTest();
+        ConnectorMetadataCache<HivePartitionView> cache = connector.partitionViewCacheForTest();
         int[] loads = {0};
-        Supplier<List<ConnectorPartitionInfo>> loader = () -> {
+        Supplier<HivePartitionView> loader = () -> {
             loads[0]++;
-            return Collections.emptyList();
+            return emptyView();
         };
         ConnectorTableKey db1t1 = new ConnectorTableKey("db1", "t1", -1L, -1L);
         ConnectorTableKey db1t2 = new ConnectorTableKey("db1", "t2", -1L, -1L);

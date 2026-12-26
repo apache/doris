@@ -24,6 +24,7 @@ import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.hms.HmsTableInfo;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -767,7 +768,7 @@ public class HiveConnectorMetadataPartitionPruningTest {
         Assertions.assertEquals("1", values.get("P-X"),
                 "a lowercased rendered key must still bind to the declared key at the same position");
         Assertions.assertEquals("v2", values.get("PART=1"),
-                "escaped declared keys bind positionally too, without decoding the rendered key");
+                "escaped declared keys bind positionally too");
     }
 
     @Test
@@ -817,6 +818,27 @@ public class HiveConnectorMetadataPartitionPruningTest {
 
         Assertions.assertFalse(result.isPresent(),
                 "an undecodable name must survive the prefilter, leaving nothing to prune");
+    }
+
+    @Test
+    public void testLocalFallbackKeepsNamesWithOtherPartitionKeys() {
+        // The table was re-created outside Doris as (q, p) and its names were reloaded before the cached table,
+        // which still says (p, q). Integer keys are always pruned here. MUTATION: binding by position only reads
+        // q=20/p=10 as p = 20, so `p = 10` prunes every partition away and the query silently returns no rows.
+        HiveConnectorMetadata metadata = new HiveConnectorMetadata(
+                new FakeHmsClient(Arrays.asList("q=20/p=10", "q=21/p=11")),
+                HiveTestProperties.minimal(), new FakeConnectorContext());
+        HiveTableHandle handle = new HiveTableHandle.Builder("db", "t", HiveTableType.HIVE)
+                .partitionKeyNames(Arrays.asList("p", "q"))
+                .partitionKeyTypes(Map.of("p", "INT", "q", "INT"))
+                .build();
+        ConnectorExpression predicate = eq("p", "10");
+
+        Assertions.assertFalse(applyFilter(metadata, handle, predicate).isPresent());
+        // With nothing pruned the engine reads the full view, which refuses the names.
+        String message = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.listPartitions(null, handle, Optional.of(predicate))).getMessage();
+        Assertions.assertTrue(message.contains("does not match the table's partition keys"), message);
     }
 
     @Test

@@ -99,32 +99,68 @@ public final class AdbcMetadataCache {
      * reads properties and nothing else -- no driver, no filesystem, no remote call.
      */
     public AdbcMetadataCache(Map<String, String> properties) {
-        this(CatalogMetaCache.unmanaged(), properties);
+        this(CatalogMetaCache.unmanaged(), properties, null);
     }
 
     AdbcMetadataCache(CatalogMetaCache owner, Map<String, String> properties) {
+        this(owner, properties, null);
+    }
+
+    /**
+     * The remote reads the background refresh repeats, at catalog level: each needs nothing but what a cache key
+     * holds, because it runs on an FE thread after the statement that cached the value has ended.
+     */
+    interface CatalogReads {
+        List<AdbcNamespace> namespaces();
+
+        List<String> tableNames(AdbcNamespace namespace);
+
+        Schema tableSchema(AdbcTableHandle handle);
+    }
+
+    /**
+     * {@code reads}, when not null, refreshes a value that is read again after FE's refresh interval in the
+     * background. A table listing's key holds only the Doris database name, so its refresh first finds the remote
+     * namespace in the (cached) namespace listing.
+     */
+    AdbcMetadataCache(CatalogMetaCache owner, Map<String, String> properties, CatalogReads reads) {
         this.owner = Objects.requireNonNull(owner, "owner can not be null");
         CacheSpec spec = cacheSpec(properties);
         // Long name lists and wide schemas would exhaust the visit budget of a whole-value walk, so these values
         // are estimated one namespace, name or field at a time.
-        this.namespaces = owner.create(MetaCacheDefinition
+        MetaCacheDefinition.Builder<String, List<AdbcNamespace>> namespacesDefinition = MetaCacheDefinition
                 .<String, List<AdbcNamespace>>builder("adbc-namespaces", spec, ignored -> ScopePath.catalog())
                 .budgetGroup(ENTRY)
-                .sizeEstimator(MetaCacheSizeEstimators.reflectiveEachElement())
-                .build());
-        this.tableNames = owner.create(MetaCacheDefinition
+                .sizeEstimator(MetaCacheSizeEstimators.reflectiveEachElement());
+        MetaCacheDefinition.Builder<TableNameKey, List<String>> tableNamesDefinition = MetaCacheDefinition
                 .<TableNameKey, List<String>>builder("adbc-table-names", spec,
                         key -> ScopePath.database(key.dorisDbName))
                 .budgetGroup(ENTRY)
-                .sizeEstimator(MetaCacheSizeEstimators.reflectiveEachElement())
-                .build());
-        this.tableSchemas = owner.create(MetaCacheDefinition
+                .sizeEstimator(MetaCacheSizeEstimators.reflectiveEachElement());
+        MetaCacheDefinition.Builder<TableKey, Schema> tableSchemasDefinition = MetaCacheDefinition
                 .<TableKey, Schema>builder("adbc-table-schema", spec,
                         key -> ScopePath.table(key.dorisDbName, key.table))
                 .budgetGroup(ENTRY)
                 .sizeEstimator(MetaCacheSizeEstimators.reflectivePerElement(
-                        schema -> Collections.singletonList(schema.getFields())))
-                .build());
+                        schema -> Collections.singletonList(schema.getFields())));
+        if (reads != null) {
+            namespacesDefinition.loader(ignored -> reads.namespaces()).autoRefresh();
+            tableNamesDefinition.loader(key -> reads.tableNames(remoteNamespace(key.dorisDbName))).autoRefresh();
+            tableSchemasDefinition.loader(key -> reads.tableSchema(new AdbcTableHandle(key.namespace, key.table)))
+                    .autoRefresh();
+        }
+        this.namespaces = owner.create(namespacesDefinition.build());
+        this.tableNames = owner.create(tableNamesDefinition.build());
+        this.tableSchemas = owner.create(tableSchemasDefinition.build());
+    }
+
+    private AdbcNamespace remoteNamespace(String dorisDbName) {
+        for (AdbcNamespace namespace : namespaces.get(THE_ONLY_KEY)) {
+            if (dorisDbName.equals(namespace.dorisDatabaseName())) {
+                return namespace;
+            }
+        }
+        throw new IllegalStateException("No remote namespace is named " + dorisDbName + " any more");
     }
 
     static CacheSpec cacheSpec(Map<String, String> properties) {

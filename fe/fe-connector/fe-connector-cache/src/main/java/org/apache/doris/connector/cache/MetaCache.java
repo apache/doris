@@ -54,7 +54,8 @@ public final class MetaCache<K, V> {
 
     /**
      * Share completed values, but coalesce in-flight loads only within this identity-scoped owner.
-     * The cache must have automatic refresh disabled: a request-owned loader cannot outlive its request.
+     * A request-owned loader cannot outlive its request, so a refreshed cache refreshes with its definition's
+     * loader; a cache that refreshes without one rejects request-owned loads.
      */
     public V getForLoadScope(K key, Object loadScope, Function<K, V> loader) {
         K nonNullKey = Objects.requireNonNull(key, "key can not be null");
@@ -94,6 +95,15 @@ public final class MetaCache<K, V> {
     public V getIfPresent(K key) {
         K nonNullKey = Objects.requireNonNull(key, "key can not be null");
         return delegate.getIfPresent(nonNullKey, definition.scope(nonNullKey));
+    }
+
+    /**
+     * Like {@link #getIfPresent}, and a hit that is older than the refresh interval schedules a background refresh
+     * with the definition's loader. For caches whose readers fill misses in bulk instead of through {@link #get}.
+     */
+    public V getIfPresentAndRefresh(K key) {
+        K nonNullKey = Objects.requireNonNull(key, "key can not be null");
+        return delegate.getIfPresentAndRefresh(nonNullKey, definition.scope(nonNullKey));
     }
 
     public void put(K key, V value) {
@@ -177,6 +187,23 @@ public final class MetaCache<K, V> {
         return new BulkLoad<>(this, delegate.beginBulkLoad(parentScope));
     }
 
+    /**
+     * Capture a known key before a streaming read. Unlike a bulk load with unknown keys, the read can also
+     * be fenced against another publication (including a background refresh) during its lifetime.
+     */
+    public PendingLoad<V> beginLoad(K key) {
+        K nonNullKey = Objects.requireNonNull(key, "key");
+        return delegate.beginLoad(nonNullKey, definition.scope(nonNullKey));
+    }
+
+    /** Owned by a single cursor. Close on early termination as well as on successful publication. */
+    public interface PendingLoad<V> extends AutoCloseable {
+        boolean publish(V value);
+
+        @Override
+        void close();
+    }
+
     public ScopedMetaCache.CacheMetrics metrics() {
         return delegate.metrics();
     }
@@ -202,8 +229,9 @@ public final class MetaCache<K, V> {
         return definition.cacheSpec();
     }
 
+    /** Whether the refresh interval triggers a reload or expiry. A TTL of "no expiration" disables both. */
     public boolean isAutoRefresh() {
-        return definition.refreshAfterWrite() != null;
+        return delegate.isAutoRefresh();
     }
 
     public void forEach(BiConsumer<K, V> consumer) {

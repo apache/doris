@@ -70,7 +70,7 @@ public class ThriftHmsClientMaxPartsTest {
 
     @Test
     public void testPositiveAboveShortNarrowsToUnbounded() {
-        // The 100000-cap callers rely on this: (short) 100000 is negative, so HMS treats it as unbounded.
+        // (short) 100000 is negative, so HMS treats it as unbounded.
         short mapped = ThriftHmsClient.toThriftMaxParts(100000);
         Assertions.assertEquals((short) 100000, mapped);
         Assertions.assertTrue(mapped < 0, "a value above Short.MAX_VALUE must narrow to a negative (unbounded) short");

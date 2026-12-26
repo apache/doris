@@ -682,11 +682,11 @@ public class HiveConnectorMetadataSiblingDelegationTest {
 
     @Test
     public void foreignHandleSchemaCarriesTheOwnersSchemaCachePolicy() {
-        // fe-core keeps a delegated table's schema by the policy on its Delegation, entry by entry: a policy <= 0
-        // is not retained, and a positive one is that entry's TTL unless the catalog sets one. An iceberg-on-HMS
-        // table thus follows meta.cache.iceberg.table.* as it does in an iceberg catalog, while the hive tables
-        // next to it keep the catalog's TTL. Iceberg cannot be created through this catalog, so naming it as the
-        // owner must still not render its full CREATE DDL.
+        // fe-core keeps a delegated table's schema by the policy on its Delegation, entry by entry: a policy of 0
+        // is not retained, -1 keeps it until REFRESH without reloads, and a positive one is that entry's TTL unless
+        // the catalog sets one. An iceberg-on-HMS table thus follows meta.cache.iceberg.table.* as it does in an
+        // iceberg catalog, while the hive tables next to it keep the catalog's TTL. Iceberg cannot be created
+        // through this catalog, so naming it as the owner must still not render its full CREATE DDL.
         // MUTATION: naming the owner only for DELEGATED_ENGINES (paimon) -> the iceberg schemas carry none -> red
         // on both overloads; DESC then stays stale for the catalog's schema TTL after an external schema change.
         for (OptionalLong ttl : Arrays.asList(OptionalLong.of(0L), OptionalLong.of(-1L), OptionalLong.of(60L),
