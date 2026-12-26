@@ -40,6 +40,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
+#include "util/time.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -50,6 +51,18 @@ class CloudMetaMgrTest : public testing::Test {
     void SetUp() override {}
     void TearDown() override {}
 };
+
+TEST_F(CloudMetaMgrTest, cluster_status_mtime_prefers_status_change_time) {
+    ClusterPB cluster;
+    const int64_t before_ms = UnixMillis();
+    EXPECT_GE(CloudMetaMgr::cluster_status_mtime_ms(cluster), before_ms);
+
+    // A rename moves mtime but not the status change time.
+    cluster.set_mtime(20);
+    EXPECT_EQ(CloudMetaMgr::cluster_status_mtime_ms(cluster), 20'000);
+    cluster.set_cluster_status_mtime(10);
+    EXPECT_EQ(CloudMetaMgr::cluster_status_mtime_ms(cluster), 10'000);
+}
 
 TEST_F(CloudMetaMgrTest, response_status_uses_actual_code_when_valid) {
     MetaServiceResponseStatus status;

@@ -19,7 +19,11 @@
 
 #include <gen_cpp/cloud.pb.h>
 
+#include <string>
+#include <unordered_map>
+
 #include "meta-store/clone_chain_reader.h"
+#include "meta-store/keys.h"
 #include "resource-manager/resource_manager.h"
 
 namespace doris::cloud {
@@ -47,6 +51,29 @@ void internal_get_tablet_stats(MetaServiceCode& code, std::string& msg, Transact
 // Merge `detached_stats` `stats` to `stats`.
 void merge_tablet_stats(TabletStatsPB& stats, const TabletStats& detached_stats);
 
+// Copy compaction read-write separation metadata between tablet stats.
+void copy_last_active_cluster_info(const TabletStatsPB& source, TabletStatsPB& target);
+
+bool has_valid_last_active_cluster(const TabletStatsPB& stats);
+
+// Whether the rowset changes the tablet's visible data. A delete-predicate rowset has no segments
+// but still does.
+bool rowset_has_data_change(const RowsetMetaCloudPB& rowset);
+
+// tablet_id -> compute group of the last BE to change the tablet's data in this transaction.
+using TabletLoadWriters = std::unordered_map<int64_t, std::string>;
+
+// Consume the temporary writer before publishing the rowset.
+void take_load_writer(RowsetMetaCloudPB& rowset, TabletLoadWriters* writers);
+
+void set_tablet_last_active_cluster(TabletStatsPB* stats, const std::string& cluster_id,
+                                    int64_t last_active_time_ms);
+
+void update_tablet_last_active_cluster(const StatsTabletKeyInfo& info,
+                                       const std::string& cluster_id, int64_t last_active_time_ms,
+                                       std::unique_ptr<Transaction>& txn, MetaServiceCode& code,
+                                       std::string& msg);
+
 // Detach tablet stats from `stats` to `detached_stats`.
 void detach_tablet_stats(const TabletStatsPB& stats, TabletStats& detached_stats);
 
@@ -57,7 +84,8 @@ void internal_get_tablet_stats(MetaServiceCode& code, std::string& msg, Transact
 
 // Get versioned load tablet stats via `txn`. If an error occurs, `code` will be set to non OK.
 //
-// If the versioned load stats doesn't exist, fall back to get single version detached tablet stats.
+// If versioned load stats do not exist, fall back to single-version detached load statistics.
+// A valid owner in the aggregate stats overlays the versioned owner.
 void internal_get_load_tablet_stats(MetaServiceCode& code, std::string& msg,
                                     CloneChainReader& meta_reader, Transaction* txn,
                                     const std::string& instance_id, const TabletIndexPB& idx,
@@ -66,7 +94,8 @@ void internal_get_load_tablet_stats(MetaServiceCode& code, std::string& msg,
 // Batch version: Get versioned load tablet stats for multiple tablets via `txn`.
 // If an error occurs, `code` will be set to non OK.
 //
-// For tablets whose versioned load stats doesn't exist, fall back to get single version detached tablet stats.
+// For tablets without versioned load stats, fall back to single-version detached load statistics.
+// A valid owner in the aggregate stats overlays the versioned owner.
 // tablet_indexes: map of tablet_id -> TabletIndexPB
 // tablet_stats: output map of tablet_id -> TabletStatsPB
 void internal_get_load_tablet_stats_batch(

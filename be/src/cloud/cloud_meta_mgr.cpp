@@ -44,6 +44,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "cloud/cloud_cluster_info.h"
 #include "cloud/cloud_ms_backpressure_handler.h"
 #include "cloud/cloud_ms_rpc_rate_limiters.h"
 #include "cloud/cloud_storage_engine.h"
@@ -1027,7 +1028,7 @@ Status CloudMetaMgr::sync_tablet_rowsets_unlocked(CloudTablet* tablet,
                                             stats.num_rows(), stats.data_size());
 
             // Sync last active cluster info for compaction read-write separation
-            if (config::enable_compaction_rw_separation && stats.has_last_active_cluster_id()) {
+            if (config::enable_compaction_rw_separation) {
                 tablet->set_last_active_cluster_info(stats.last_active_cluster_id(),
                                                      stats.last_active_time_ms());
             }
@@ -1597,6 +1598,14 @@ Status CloudMetaMgr::do_commit_rowset(RowsetMeta& rs_meta, const std::string& jo
 
     RowsetMetaPB rs_meta_pb = rs_meta.get_rowset_pb();
     doris_rowset_meta_to_cloud(req.mutable_rowset_meta(), std::move(rs_meta_pb));
+    if (job_id.empty()) {
+        auto group_id = static_cast<CloudClusterInfo*>(ExecEnv::GetInstance()->cluster_info())
+                                ->cloud_compute_group_id();
+        if (!group_id.empty()) {
+            req.mutable_rowset_meta()->set_load_writer_cluster_id(std::move(group_id));
+        }
+    }
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("CloudMetaMgr::commit_rowset.before_rpc", Status::OK(), &req);
     Status st =
             retry_rpc(MetaServiceRPC::COMMIT_ROWSET, req, &resp, &MetaService_Stub::commit_rowset,
                       {
@@ -1942,6 +1951,15 @@ Status CloudMetaMgr::prepare_tablet_job(const TabletJobInfoPB& job, StartTabletJ
     StartTabletJobRequest req;
     req.mutable_job()->CopyFrom(job);
     req.set_cloud_unique_id(config::cloud_unique_id);
+    if (job.compaction_size() > 0) {
+        auto group_id = static_cast<CloudClusterInfo*>(ExecEnv::GetInstance()->cluster_info())
+                                ->cloud_compute_group_id();
+        if (!group_id.empty()) {
+            req.set_requester_cluster_id(std::move(group_id));
+        }
+    }
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("CloudMetaMgr::prepare_tablet_job.before_rpc", Status::OK(),
+                                      &req);
     return retry_rpc(MetaServiceRPC::START_TABLET_JOB, req, res,
                      &MetaService_Stub::start_tablet_job,
                      {
@@ -2761,9 +2779,19 @@ Status CloudMetaMgr::update_packed_file_info(const std::string& packed_file_path
                      });
 }
 
+int64_t CloudMetaMgr::cluster_status_mtime_ms(const ClusterPB& cluster) {
+    // Meta-service records the times in seconds.
+    if (cluster.has_cluster_status_mtime()) {
+        return cluster.cluster_status_mtime() * 1000;
+    }
+    if (cluster.has_mtime()) {
+        return cluster.mtime() * 1000;
+    }
+    return UnixMillis();
+}
+
 Status CloudMetaMgr::get_cluster_status(
-        std::unordered_map<std::string, std::pair<int32_t, int64_t>>* result,
-        std::string* my_cluster_id) {
+        std::unordered_map<std::string, std::pair<int32_t, int64_t>>* result) {
     GetClusterStatusRequest req;
     GetClusterStatusResponse resp;
     req.add_cloud_unique_ids(config::cloud_unique_id);
@@ -2778,17 +2806,9 @@ Status CloudMetaMgr::get_cluster_status(
     result->clear();
     for (const auto& detail : resp.details()) {
         for (const auto& cluster : detail.clusters()) {
-            // Store cluster status and mtime (mtime is in seconds from MS, convert to ms).
-            // If mtime is not set, use current time as a conservative default
-            // to avoid immediate takeover due to elapsed being huge.
-            int64_t mtime_ms = cluster.has_mtime() ? cluster.mtime() * 1000 : UnixMillis();
             (*result)[cluster.cluster_id()] = {static_cast<int32_t>(cluster.cluster_status()),
-                                               mtime_ms};
+                                               cluster_status_mtime_ms(cluster)};
         }
-    }
-
-    if (my_cluster_id && resp.has_requester_cluster_id()) {
-        *my_cluster_id = resp.requester_cluster_id();
     }
 
     return Status::OK();
