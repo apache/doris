@@ -347,6 +347,7 @@ suite ("test_follower_consistent_auth","p0,auth") {
             }
         }
         sql """GRANT USAGE_PRIV ON WORKLOAD GROUP '${wg}' TO '${user}';"""
+        waitForWorkloadGroup(wg)
          // If exec on fe follower, wait meta data is ready on follower
         connect(context.config.jdbcUser, context.config.jdbcPassword, new_jdbc_url) {
                          sql "sync"

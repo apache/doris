@@ -1175,6 +1175,21 @@ class Suite implements GroovyInterceptable {
         throw new RuntimeException("dictionary ${dictName} are not ready, status: ${result}")
     }
 
+    // CREATE WORKLOAD GROUP returns before FE publishes the new IDs to the BEs.
+    void waitForWorkloadGroup(String groupName, int timeoutSeconds = 60) {
+        logger.info("Waiting for workload group ${groupName} on all backends")
+        awaitUntil(timeoutSeconds) {
+            def rows = sql """
+                SELECT u.be_id, COUNT(g.id)
+                FROM information_schema.workload_group_resource_usage u
+                LEFT JOIN information_schema.workload_groups g
+                    ON u.workload_group_id = g.id AND g.name = '${groupName}'
+                GROUP BY u.be_id
+            """
+            return !rows.isEmpty() && rows.every { it[1] > 0 }
+        }
+    }
+
     void waitForColocateGroupStable(String groupName, int timeoutSeconds = 60) {
         waitForColocateGroupStable(context.dbName, groupName, timeoutSeconds)
     }

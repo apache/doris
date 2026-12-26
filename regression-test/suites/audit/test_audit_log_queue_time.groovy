@@ -92,8 +92,7 @@ suite("test_audit_log_queue_time", "nonConcurrent") {
             )
         """
 
-        // Wait for workload group to take effect.
-        Thread.sleep(5000)
+        waitForWorkloadGroup(wgName)
 
         // Truncate audit_log for easier testing.
         sql "truncate table __internal_schema.audit_log"

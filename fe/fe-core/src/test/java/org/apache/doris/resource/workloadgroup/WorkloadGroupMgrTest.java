@@ -286,6 +286,7 @@ public class WorkloadGroupMgrTest {
                 .map(e -> e.toThrift())
                 .collect(Collectors.toList());
         Assertions.assertTrue(ret.get(0).getId() == 100);
+        Assertions.assertEquals("normal", ret.get(0).getName());
 
         ctx.setComputeGroup(new ComputeGroup(cgName2, cgName2, null));
         Assertions.assertTrue(workloadGroupMgr.getWorkloadGroup(ctx).get(0).getId() == 101);
@@ -314,6 +315,7 @@ public class WorkloadGroupMgrTest {
                 .collect(Collectors.toList());
         Set<Long> idSet = Sets.newHashSet();
         for (TPipelineWorkloadGroup tpip : tPipWgList) {
+            Assertions.assertEquals(wgName2, tpip.getName());
             idSet.add(tpip.getId());
         }
 

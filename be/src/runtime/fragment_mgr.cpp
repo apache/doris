@@ -502,14 +502,28 @@ Status FragmentMgr::_get_or_create_query_ctx(const TPipelineFragmentParams& para
                     query_id, query_ctx,
                     [&](phmap::flat_hash_map<TUniqueId, std::weak_ptr<QueryContext>>& map)
                             -> Status {
-                        WorkloadGroupPtr workload_group_ptr = nullptr;
-                        std::vector<uint64_t> wg_id_set;
-                        if (params.__isset.workload_groups && !params.workload_groups.empty()) {
-                            for (auto& wg : params.workload_groups) {
-                                wg_id_set.push_back(wg.id);
+                        // Before the first FE publication, the local normal group has a
+                        // bootstrap ID. All other groups must match a requested ID.
+                        bool fallback_to_normal = true;
+                        std::vector<uint64_t> wg_ids;
+                        if (params.__isset.workload_groups) {
+                            for (const auto& wg : params.workload_groups) {
+                                wg_ids.push_back(wg.id);
+                                if (!wg.__isset.name ||
+                                    wg.name != WorkloadGroupMgr::INTERNAL_NORMAL_WG_NAME) {
+                                    fallback_to_normal = false;
+                                }
                             }
                         }
-                        workload_group_ptr = _exec_env->workload_group_mgr()->get_group(wg_id_set);
+                        auto workload_group_ptr = _exec_env->workload_group_mgr()->get_group(
+                                wg_ids, fallback_to_normal);
+                        if (!workload_group_ptr) {
+                            return Status::NotFound<false>(
+                                    "No matching workload group for IDs [{}] on backend {} for "
+                                    "query {}",
+                                    fmt::join(wg_ids, ", "), BackendOptions::get_localhost(),
+                                    print_id(query_id));
+                        }
 
                         // First time a fragment of a query arrived. print logs.
                         LOG(INFO) << "query_id: " << print_id(query_id)
