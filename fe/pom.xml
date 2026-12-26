@@ -238,8 +238,8 @@ under the License.
     <properties>
         <!-- This bundle embeds Paimon classes; keep its embedded SDK at 2.1.0 too. -->
         <doris.hive.catalog.shade.version>4.1.0</doris.hive.catalog.shade.version>
-        <!-- iceberg 1.9.1 depends avro on 1.12 -->
-        <avro.version>1.12.2</avro.version>
+        <!-- Avro 1.12.2 rejects Hudi 1.1.2's nested HoodieWriteStat when reading commit metadata (AVRO-4189). -->
+        <avro.version>1.12.1</avro.version>
         <!-- Keep the JNI fixes when Avro and the Hudi scanner bring in different versions. -->
         <zstd-jni.version>1.5.7-25</zstd-jni.version>
         <!-- Keep the file-controlled KMS URL fix and patched embedded Jackson; the Jackson BOM cannot
