@@ -45,7 +45,10 @@ VirtualSlotRef::VirtualSlotRef(const doris::TExprNode& node)
           _column_label(node.label) {}
 
 VirtualSlotRef::VirtualSlotRef(const SlotDescriptor* desc)
-        : VExpr(desc->type(), false), _column_id(-1), _slot_id(desc->id()), _column_name(nullptr) {}
+        : VExpr(desc->type(), TExprNodeType::VIRTUAL_SLOT_REF),
+          _column_id(-1),
+          _slot_id(desc->id()),
+          _column_name(nullptr) {}
 
 Status VirtualSlotRef::prepare(doris::RuntimeState* state, const doris::RowDescriptor& desc,
                                VExprContext* context) {
@@ -97,9 +100,7 @@ Status VirtualSlotRef::open(RuntimeState* state, VExprContext* context,
                             FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
     RETURN_IF_ERROR(_virtual_column_expr->open(state, context, scope));
-    RETURN_IF_ERROR(VExpr::open(state, context, scope));
-    _open_finished = true;
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* block,

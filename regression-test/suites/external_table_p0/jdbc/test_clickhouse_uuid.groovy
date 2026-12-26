@@ -22,7 +22,7 @@ suite("test_clickhouse_uuid", "p0,external") {
     }
     String host = context.config.otherConfigs.get("externalEnvIp")
     String port = context.config.otherConfigs.get("clickhouse_22_port")
-    String driver = "https://${getS3BucketName()}.${getS3Endpoint()}/regression/jdbc_driver/clickhouse-jdbc-0.7.1-patch1-all.jar"
+    String driver = "${getS3Url('https')}/regression/jdbc_driver/clickhouse-jdbc-0.7.1-patch1-all.jar"
     sql "SET enable_sql_cache = false"
     sql "SET enable_query_cache = false"
     sql "DROP CATALOG IF EXISTS clickhouse_uuid"

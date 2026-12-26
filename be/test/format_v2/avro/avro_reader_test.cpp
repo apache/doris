@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <tuple>
 
 #include "common/config.h"
@@ -54,6 +55,9 @@
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
+#include "service/http/ev_http_server.h"
+#include "service/http/http_channel.h"
+#include "service/http/http_handler.h"
 #include "storage/utils.h"
 #include "testutil/scoped_temp_dir.h"
 #include "util/defer_op.h"
@@ -926,6 +930,35 @@ private:
     uint64_t _read_calls = 0;
     bool _closed = false;
 };
+
+TEST_F(AvroReaderTest, ChunkResponseDiscoversLengthBeforeHeaderValidation) {
+    write_ids(::avro::NULL_CODEC, 2);
+    class Handler final : public HttpHandler {
+    public:
+        void handle(HttpRequest* request) override { HttpChannel::send_reply(request, content); }
+        std::string content;
+    } handler;
+    std::ifstream file(path, std::ios::binary);
+    handler.content.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    EvHttpServer server(0);
+    ASSERT_TRUE(server.register_handler(GET, "/data", &handler));
+    server.start();
+    ASSERT_NE(server.get_real_port(), 0);
+    auto description = std::make_unique<io::FileDescription>();
+    description->path = "http://127.0.0.1:" + std::to_string(server.get_real_port()) + "/data";
+    description->file_size = -1;
+    description->range_size = -1;
+    properties->system_type = TFileType::FILE_HTTP;
+    properties->properties = {{"http.enable.chunk.response", "true"}};
+    AvroReader input(properties, description, std::make_shared<io::IOContext>(), &profile);
+    auto status = initialize(&input);
+    ASSERT_TRUE(status.ok()) << status;
+    auto request = std::make_shared<FileScanRequest>();
+    auto block = block_for({0}, request.get());
+    ASSERT_TRUE(input.open(request).ok());
+    EXPECT_EQ(read_all(&input, block), (std::vector<std::vector<std::string>> {{"0"}, {"1"}}));
+    EXPECT_TRUE(input.close().ok());
+}
 
 TEST_F(AvroReaderTest, QueryCancellationRetainsItsErrorStatus) {
     write_ids(::avro::NULL_CODEC);
@@ -2284,7 +2317,7 @@ TEST_F(AvroReaderTest, ValidatesPhysicalReaderSchemaBeforeSqlCasts) {
         write_header_json(record(writer));
         auto input = reader();
         ASSERT_TRUE(initialize(input.get()).ok());
-        EXPECT_FALSE(input->validate_read_schema(record(read)).ok());
+        EXPECT_FALSE(input->validate_reader_schema(record(read)).ok());
     }
     for (const auto& [writer, read] :
          std::vector<std::pair<std::string, std::string>> {{date, date},
@@ -2295,14 +2328,14 @@ TEST_F(AvroReaderTest, ValidatesPhysicalReaderSchemaBeforeSqlCasts) {
         write_header_json(record(writer));
         auto input = reader();
         ASSERT_TRUE(initialize(input.get()).ok());
-        EXPECT_TRUE(input->validate_read_schema(record(read)).ok());
+        EXPECT_TRUE(input->validate_reader_schema(record(read)).ok());
     }
     write_header_json(record(R"("long")", "Value"));
     auto input = reader();
     ASSERT_TRUE(initialize(input.get()).ok());
-    EXPECT_FALSE(input->validate_read_schema(record(R"("long")", "value")).ok());
-    EXPECT_TRUE(input->validate_read_schema(record(R"("long")", "added")).ok());
-    EXPECT_TRUE(input->validate_read_schema(record(R"("long")", "Value", "other")).ok());
+    EXPECT_FALSE(input->validate_reader_schema(record(R"("long")", "value")).ok());
+    EXPECT_TRUE(input->validate_reader_schema(record(R"("long")", "added")).ok());
+    EXPECT_TRUE(input->validate_reader_schema(record(R"("long")", "Value", "other")).ok());
 }
 
 TEST_F(AvroReaderTest, RejectsHiveAnnotationCaseVariantsBeforeCompilerErasure) {
@@ -2327,12 +2360,12 @@ TEST_F(AvroReaderTest, RejectsHiveAnnotationCaseVariantsBeforeCompilerErasure) {
             write_header_json(schema(annotated));
             auto writer_annotation = reader();
             ASSERT_TRUE(initialize(writer_annotation.get()).ok());
-            EXPECT_FALSE(writer_annotation->validate_read_schema(schema(annotated)).ok());
+            EXPECT_FALSE(writer_annotation->validate_reader_schema(schema(annotated)).ok());
             EXPECT_TRUE(writer_annotation->close().ok());
             write_header_json(schema(physical));
             auto reader_annotation = reader();
             ASSERT_TRUE(initialize(reader_annotation.get()).ok());
-            EXPECT_FALSE(reader_annotation->validate_read_schema(schema(annotated)).ok());
+            EXPECT_FALSE(reader_annotation->validate_reader_schema(schema(annotated)).ok());
         }
     }
 }
@@ -2353,7 +2386,7 @@ TEST_F(AvroReaderTest, RejectsDuplicateSchemaKeysBeforeDefaultConstruction) {
     auto input = reader();
     ASSERT_TRUE(initialize(input.get()).ok());
     EXPECT_FALSE(
-            input->validate_read_schema(
+            input->validate_reader_schema(
                          R"({"type":"record","name":"r","fields":[{"name":"v","type":["null","long"],"default":null,"default":null}]})")
                     .ok());
 }
@@ -3925,13 +3958,13 @@ TEST_F(AvroReaderTest, OrdinaryUuidReaderSchemaKeepsItsLogicalIdentity) {
     write_header_json(uuid, encoded);
     auto input = reader();
     ASSERT_TRUE(initialize(input.get()).ok());
-    EXPECT_TRUE(input->validate_read_schema(uuid, uuid).ok());
-    EXPECT_FALSE(input->validate_read_schema(plain, plain).ok());
+    EXPECT_TRUE(input->validate_reader_schema(uuid, uuid).ok());
+    EXPECT_FALSE(input->validate_reader_schema(plain, plain).ok());
     ASSERT_TRUE(input->close().ok());
     write_header_json(plain, encoded);
     input = reader();
     ASSERT_TRUE(initialize(input.get()).ok());
-    EXPECT_FALSE(input->validate_read_schema(uuid, uuid).ok());
+    EXPECT_FALSE(input->validate_reader_schema(uuid, uuid).ok());
     EXPECT_TRUE(input->close().ok());
 }
 

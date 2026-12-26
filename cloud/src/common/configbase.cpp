@@ -44,6 +44,9 @@ std::map<std::string, std::function<bool()>>* RegisterConfValidator::_s_field_va
 std::map<std::string, std::string>* full_conf_map = nullptr;
 std::shared_mutex mutable_string_config_lock;
 std::mutex conf_persist_lock;
+std::mutex base_conf_path_lock;
+std::string g_base_conf_path;
+std::string g_custom_conf_path;
 
 // trim string
 std::string& trim(std::string& s) {
@@ -377,6 +380,9 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     if (!props.load(conf_file, must_exist)) {
         return false;
     }
+    if (conf_file != nullptr && set_to_default) {
+        set_base_conf_path(conf_file);
+    }
     // fill full_conf_map ?
     if (fill_conf_map && full_conf_map == nullptr) {
         full_conf_map = new std::map<std::string, std::string>();
@@ -472,6 +478,7 @@ std::string show_config(const std::string& conf_name) {
         return "";
     }
 
+    std::shared_lock<std::shared_mutex> lock(mutable_string_config_lock);
     rapidjson::Document doc;
     doc.SetArray();
     auto& allocator = doc.GetAllocator();
@@ -481,6 +488,9 @@ std::string show_config(const std::string& conf_name) {
         }
         auto it = full_conf_map->find(name);
         std::string value = (it != full_conf_map->end()) ? it->second : "";
+        if (name == "http_token" && !value.empty()) {
+            value = "******";
+        }
 
         rapidjson::Value item(rapidjson::kArrayType);
         item.PushBack(rapidjson::Value(name.data(), name.size(), allocator), allocator);
@@ -494,6 +504,71 @@ std::string show_config(const std::string& conf_name) {
     rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
     doc.Accept(writer);
     return sb.GetString();
+}
+
+void set_base_conf_path(const std::string& conf_path) {
+    std::lock_guard<std::mutex> lock(base_conf_path_lock);
+    g_base_conf_path = conf_path;
+}
+
+std::string get_base_conf_path() {
+    std::lock_guard<std::mutex> lock(base_conf_path_lock);
+    return g_base_conf_path;
+}
+
+void set_custom_conf_path(const std::string& conf_path) {
+    std::lock_guard<std::mutex> lock(base_conf_path_lock);
+    g_custom_conf_path = conf_path;
+}
+
+std::string get_custom_conf_path() {
+    std::lock_guard<std::mutex> lock(base_conf_path_lock);
+    return g_custom_conf_path;
+}
+
+bool read_effective_string_config(const std::string& key, std::string* value, bool* found,
+                                  const std::string& base_conf_path,
+                                  const std::string& custom_conf_path) {
+    *found = false;
+    value->clear();
+    std::string base_path = base_conf_path.empty() ? get_base_conf_path() : base_conf_path;
+    std::string custom_path = custom_conf_path;
+    if (custom_path.empty()) {
+        custom_path = get_custom_conf_path();
+        if (custom_path.empty()) {
+            custom_path = config::custom_conf_path;
+        }
+    }
+    std::error_code ec;
+    Properties props;
+    if (base_path.empty() || !std::filesystem::is_regular_file(base_path, ec) ||
+        !props.load(base_path.c_str(), true)) {
+        return false;
+    }
+    if (!custom_path.empty() && custom_path != base_path) {
+        bool custom_exists = std::filesystem::exists(custom_path, ec);
+        if (ec) {
+            return false;
+        }
+        if (custom_exists) {
+            // Startup rejects an invalid base value even when the custom file overrides it.
+            std::string base_value;
+            bool base_found = false;
+            if (!props.get_or_default(key.c_str(), nullptr, base_value, &base_found)) {
+                return false;
+            }
+            if (!std::filesystem::is_regular_file(custom_path, ec) || ec ||
+                !props.load(custom_path.c_str(), true)) {
+                return false;
+            }
+        }
+    }
+
+    if (!props.get_or_default(key.c_str(), nullptr, *value, found)) {
+        value->clear();
+        return false;
+    }
+    return true;
 }
 
 std::pair<bool, std::string> update_config(const std::string& configs, bool persist,

@@ -57,11 +57,9 @@ struct HashOfIteratorKey;
 class MutableBlock;
 
 struct RowStoreReadStruct {
-    RowStoreReadStruct(std::string& buffer) : row_store_buffer(buffer) {};
-    std::string& row_store_buffer;
+    std::string row_store_buffer;
     DataTypeSerDeSPtrs serdes;
     std::unordered_map<uint32_t, uint32_t> col_uid_to_idx;
-    std::vector<std::string> default_values;
 };
 
 class RowIdStorageReader {
@@ -88,10 +86,15 @@ public:
     static const std::string TopNLazyMaterializationSecondPhaseRowsRead;
     static const std::string TopNLazyMaterializationSecondPhaseSegmentsRead;
 
+    // Use the workload group's OLAP scan pool for internal-only fetches, including in cloud mode.
+    static ScannerScheduler* select_scan_scheduler(const PMultiGetRequestV2& request,
+                                                   ScannerScheduler* local,
+                                                   ScannerScheduler* remote);
+
     static Status read_by_rowids(const PMultiGetRequestV2& request, PMultiGetResponseV2* response);
 
     // Runs read_by_rowids() for the multiget_data_v2 RPC and serializes the outcome into the
-    // response status. The remote scan scheduler runs the RPC callback on a plain ThreadPool
+    // response status. Either scan scheduler can run the RPC callback on a plain ThreadPool
     // worker, which has no exception boundary of its own, so a doris::Exception thrown while
     // reading (for example by a slot of the request whose PTypeNode this BE does not know) is
     // converted into an error status here instead of terminating the process.
@@ -105,9 +108,9 @@ private:
             const std::shared_ptr<IdFileMap>& id_file_map,
             const std::shared_ptr<FileMapping>& file_mapping, const std::vector<uint32_t>& row_id,
             std::vector<SlotDescriptor>& slots, const std::vector<TabletColumn>& fetch_columns,
-            RowStoreReadStruct& row_store_read_struct, OlapReaderStatistics& stats,
-            int64_t* acquire_tablet_ms, int64_t* acquire_rowsets_ms, int64_t* acquire_segments_ms,
-            int64_t* lookup_row_data_ms, std::unordered_map<SegKey, SegItem, HashOfSegKey>& seg_map,
+            RowStoreReadStruct* row_store, OlapReaderStatistics& stats, int64_t* acquire_tablet_ms,
+            int64_t* acquire_rowsets_ms, int64_t* acquire_segments_ms, int64_t* lookup_row_data_ms,
+            std::unordered_map<SegKey, SegItem, HashOfSegKey>& seg_map,
             std::unordered_map<IteratorKey, IteratorItem, HashOfIteratorKey>& iterator_map,
             io::FileCacheMissPolicy file_cache_miss_policy, Block& result_block);
 

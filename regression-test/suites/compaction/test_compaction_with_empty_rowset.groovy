@@ -66,7 +66,7 @@ suite("test_compaction_mow_with_empty_rowset", "p0") {
     int rowCount = 0
     for (def tablet in tablets) {
         String tablet_id = tablet.TabletId
-        def (code, out, err) = curl("GET", tablet.CompactionStatus)
+        def (code, out, err) = opsGet(tablet.CompactionStatus)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())
@@ -88,7 +88,7 @@ suite("test_compaction_mow_with_empty_rowset", "p0") {
     rowCount = 0
     for (def tablet in tablets) {
         String tablet_id = tablet.TabletId
-        def (code, out, err) = curl("GET", tablet.CompactionStatus)
+        def (code, out, err) = opsGet(tablet.CompactionStatus)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())

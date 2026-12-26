@@ -18,6 +18,7 @@
 package org.apache.doris.arrowflight;
 
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.common.ConnectionException;
 import org.apache.doris.common.ErrorCode;
@@ -25,10 +26,14 @@ import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.Types;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectProcessor;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.RpcException;
@@ -61,6 +66,7 @@ import java.util.concurrent.TimeoutException;
 public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoCloseable {
     private static final Logger LOG = LogManager.getLogger(FlightSqlConnectProcessor.class);
     private Schema arrowSchema;
+    private FlightSqlQuerySchema.ExecutionBinding binding;
 
     public FlightSqlConnectProcessor(ConnectContext context) {
         super(context);
@@ -96,6 +102,43 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
 
         ctx.setRunningQuery(query);
         super.handleQuery(query);
+    }
+
+    void handleQuery(String query, FlightSqlQuerySchema.ExecutionBinding binding) throws ConnectionException {
+        this.binding = binding;
+        try {
+            handleQuery(query);
+        } finally {
+            this.binding = null;
+        }
+    }
+
+    @Override
+    protected List<StatementBase> parseWithFallback(String originStmt, String convertedStmt,
+            SessionVariable sessionVariable) throws ConnectionException {
+        List<StatementBase> statements = super.parseWithFallback(originStmt, convertedStmt, sessionVariable);
+        if (binding == null || statements == null) {
+            return statements;
+        }
+        try {
+            if (statements.size() != 1 || !(statements.get(0) instanceof LogicalPlanAdapter)
+                    || ((LogicalPlanAdapter) statements.get(0)).getLogicalPlan() instanceof Command) {
+                throw new IllegalArgumentException("Parameters require a single query statement");
+            }
+            // The parser allocates new placeholder identifiers for each execution.
+            binding.bind((LogicalPlanAdapter) statements.get(0));
+            return statements;
+        } catch (RuntimeException e) {
+            for (StatementBase statement : statements) {
+                if (statement instanceof LogicalPlanAdapter) {
+                    StatementContext statementContext = ((LogicalPlanAdapter) statement).getStatementContext();
+                    statementContext.close();
+                    statementContext.closeConnectorStatementScope();
+                }
+            }
+            handleQueryException(e, originStmt, null, null);
+            return null;
+        }
     }
 
     // TODO

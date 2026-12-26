@@ -57,16 +57,16 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
             // ignore
         }
 
-        String qaBuildBucket = getConfigOrDefault("qaBuildBucket", "qa-build")
-        String qaBuildEndpoint = getConfigOrDefault("qaBuildEndpoint", getS3Endpoint())
-        sql """CREATE FILE "mysql_ca.pem"
-            IN ${currentDb}
-            PROPERTIES
-            (
-                "url" = "http://${qaBuildBucket}.${qaBuildEndpoint}/jianxu/root.crt",
-                "catalog" = "streaming_job"
-            )
-        """
+        withCdcCertificateUrl("mysql") { certificateUrl ->
+            sql """CREATE FILE "mysql_ca.pem"
+                IN ${currentDb}
+                PROPERTIES
+                (
+                    "url" = "${certificateUrl}",
+                    "catalog" = "streaming_job"
+                )
+            """
+        }
 
         sql """CREATE JOB ${jobName}
                 ON STREAMING

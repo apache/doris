@@ -1292,4 +1292,68 @@ TEST_F(TabletSchemaTest, CurrentSchemaKeepsPersistedTablePolicy) {
     EXPECT_TRUE(current.variant_escape_dots_in_keys());
 }
 
+TEST_F(TabletSchemaTest, TabletColumnDefaultAndMissingAggregationInitFromPb) {
+    TabletColumn default_col;
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_NONE, default_col.type());
+    EXPECT_EQ(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, default_col.aggregation());
+
+    ColumnPB pb_without_agg;
+    pb_without_agg.set_unique_id(101);
+    pb_without_agg.set_name("k1");
+    pb_without_agg.set_type("INT");
+    pb_without_agg.set_is_key(true);
+    pb_without_agg.set_is_nullable(false);
+    pb_without_agg.set_length(4);
+
+    TabletColumn col1(pb_without_agg);
+    TabletColumn col2(pb_without_agg);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_INT, col1.type());
+    EXPECT_EQ(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, col1.aggregation());
+    EXPECT_EQ(col1, col2);
+
+    // Re-initializing an existing column with a PB that omits aggregation must clear stale state.
+    ColumnPB pb_with_agg = pb_without_agg;
+    pb_with_agg.set_is_key(false);
+    pb_with_agg.set_aggregation("SUM");
+    TabletColumn reused(pb_with_agg);
+    EXPECT_EQ(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_SUM, reused.aggregation());
+    EXPECT_EQ("SUM", reused.get_aggregation_name());
+
+    reused.init_from_pb(pb_without_agg);
+    EXPECT_EQ(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, reused.aggregation());
+    EXPECT_TRUE(reused.get_aggregation_name().empty());
+}
+
+TEST_F(TabletSchemaTest, OlapTableSchemaParamAndPartitionDefaultInitialized) {
+    OlapTableSchemaParam default_param;
+    EXPECT_EQ(0, default_param.db_id());
+    EXPECT_EQ(0, default_param.table_id());
+    EXPECT_EQ(0, default_param.version());
+    EXPECT_EQ(-1, default_param.auto_increment_column_unique_id());
+
+    POlapTableSchemaParam in_pb;
+    in_pb.set_db_id(10);
+    in_pb.set_table_id(20);
+    in_pb.set_version(3);
+    in_pb.set_unique_key_update_mode(UniqueKeyUpdateModePB::UPSERT);
+    in_pb.mutable_tuple_desc()->set_id(0);
+    in_pb.mutable_tuple_desc()->set_byte_size(0);
+    in_pb.mutable_tuple_desc()->set_num_null_bytes(0);
+
+    OlapTableSchemaParam upsert_param;
+    ASSERT_TRUE(upsert_param.init(in_pb).ok());
+    EXPECT_EQ(-1, upsert_param.auto_increment_column_unique_id());
+
+    POlapTableSchemaParam out_pb;
+    upsert_param.to_protobuf(&out_pb);
+    EXPECT_EQ(10, out_pb.db_id());
+    EXPECT_EQ(20, out_pb.table_id());
+    EXPECT_EQ(3, out_pb.version());
+    EXPECT_EQ(-1, out_pb.auto_increment_column_unique_id());
+
+    Block partition_block;
+    VOlapTablePartition partition(&partition_block);
+    EXPECT_TRUE(partition.is_mutable);
+}
+
 } // namespace doris

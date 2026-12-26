@@ -21,11 +21,9 @@ suite("test_pg_jdbc_catalog", "p0,external") {
 
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/postgresql-42.5.0.jar"
     // String driver_url = "postgresql-42.5.0.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/postgresql-42.5.0.jar"
         String catalog_name = "pg_jdbc_catalog";
         String internal_db_name = "regression_test_jdbc_catalog_p0";
         String ex_schema_name = "doris_test";
@@ -158,6 +156,14 @@ suite("test_pg_jdbc_catalog", "p0,external") {
         // test array with null values in first row (regression test for UNSUPPORTED_TYPE bug)
         order_qt_test_array_null_desc """desc test_array_null;"""
         order_qt_test_array_null """select * from test_array_null order by id;"""
+
+        // test arrays whose values are all NULL or empty
+        def arrayTypes = sql("DESC test_array_no_values").collectEntries { [(it[0]): it[1]] }
+        ["all_null", "empty"].each { kind ->
+            assertEquals("array<text>", arrayTypes["${kind}_1d".toString()])
+            assertEquals("array<array<text>>", arrayTypes["${kind}_2d".toString()])
+        }
+        order_qt_test_array_no_values """select * from test_array_no_values order by id;"""
 
         // test test ctas
         sql """ drop table if exists internal.${internal_db_name}.${test_ctas} """

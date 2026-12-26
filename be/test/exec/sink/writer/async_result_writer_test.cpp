@@ -203,7 +203,7 @@ TEST_F(AsyncResultWriterTest, SuccessfulEosFinishesAndClosesOnce) {
     EXPECT_EQ(1, writer.finishes);
     EXPECT_EQ(1, writer.closes);
     EXPECT_TRUE(writer.terminal_status.ok());
-    EXPECT_EQ(nullptr, harness.finish_dependency->is_blocked_by(nullptr));
+    EXPECT_TRUE(harness.finish_dependency->ready());
 }
 
 TEST_F(AsyncResultWriterTest, SecondBatchFailureSkipsFinishAndPreservesFirstError) {
@@ -223,7 +223,7 @@ TEST_F(AsyncResultWriterTest, SecondBatchFailureSkipsFinishAndPreservesFirstErro
     EXPECT_EQ(Status::IOError("injected batch failure").to_string(),
               writer.terminal_status.to_string());
     EXPECT_EQ(writer.terminal_status.to_string(), writer.get_writer_status().to_string());
-    EXPECT_EQ(nullptr, harness.finish_dependency->is_blocked_by(nullptr));
+    EXPECT_TRUE(harness.finish_dependency->ready());
 }
 
 TEST_F(AsyncResultWriterTest, ForcedCancellationSkipsWritesAndFinishButStillCloses) {
@@ -239,7 +239,7 @@ TEST_F(AsyncResultWriterTest, ForcedCancellationSkipsWritesAndFinishButStillClos
     EXPECT_EQ(0, writer.finishes);
     EXPECT_EQ(1, writer.closes);
     EXPECT_EQ(cancelled.to_string(), writer.terminal_status.to_string());
-    EXPECT_EQ(nullptr, harness.finish_dependency->is_blocked_by(nullptr));
+    EXPECT_TRUE(harness.finish_dependency->ready());
 }
 
 } // namespace doris

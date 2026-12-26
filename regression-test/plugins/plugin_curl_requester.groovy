@@ -177,7 +177,7 @@ Suite.metaClass.curl = { String method, String url, String body = null, Integer 
         }
         cmd += String.format(" --cert %s --key %s --cacert %s", suite.context.config.otherConfigs.get("trustCert"), suite.context.config.otherConfigs.get("trustCAKey"), suite.context.config.otherConfigs.get("trustCACert"))
     }
-    logger.info("curl cmd: " + cmd)
+    logger.info("curl method: " + method + ", path: " + url.split("[?]", 2)[0])
     def process
     int code
     String err
@@ -215,22 +215,16 @@ Suite.metaClass.curl = { String method, String url, String body = null, Integer 
 }
 logger.info("Added 'curl' function to Suite")
 
-Suite.metaClass.show_be_config = { String ip, String port /*param */ ->
-    Suite suite = delegate as Suite
-    if ((suite.context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false ) {
-        return curl("GET", String.format("https://%s:%s/api/show_config", ip, port))
-    }
-    return curl("GET", String.format("http://%s:%s/api/show_config", ip, port))
+Suite.metaClass.show_be_config = { String ip, Object port, String item = null,
+                                   Integer timeoutSec = 10, Integer maxRetries = 10 ->
+    String url = "http://${ip}:${port}/api/show_config"
+    delegate.opsGet(item == null ? url : "${url}?conf_item=${item}", timeoutSec, maxRetries)
 }
 
 logger.info("Added 'show_be_config' function to Suite")
 
-Suite.metaClass.update_be_config = { String ip, String port, String key, String value /*param */ ->
-    Suite suite = delegate as Suite
-    if ((suite.context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false ) {
-        return curl("POST", String.format("https://%s:%s/api/update_config?%s=%s", ip, port, key, value))
-    }
-    return curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", ip, port, key, value))
+Suite.metaClass.update_be_config = { String ip, Object port, String key, Object value ->
+    delegate.opsPost("http://${ip}:${port}/api/update_config?${key}=${value}")
 }
 
 logger.info("Added 'update_be_config' function to Suite")
@@ -242,11 +236,9 @@ Suite.metaClass.update_all_be_config = { String key, Object value ->
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
     backendId_to_backendIP.each { beId, beIp ->
         def port = backendId_to_backendHttpPort.get(beId)
-        def url = "http://${beIp}:${port}/api/update_config?${key}=${value}"
-        if ((suite.context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false ) {
-            url = "https://${beIp}:${port}/api/update_config?${key}=${value}"
-        }
-        def result = Http.POST(url, null, true)
+        def (code, out, err) = suite.update_be_config(beIp, port.toString(), key, value)
+        assert code == 0 : err
+        def result = suite.parseJson(out)
         assert result.size() == 1, result.toString()
         assert result[0].status == "OK", result.toString()
     }
@@ -260,7 +252,7 @@ Suite.metaClass._be_report = { String ip, int port, String reportName ->
     if ((suite.context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false ) {
         url = "https://${ip}:${port}/api/report/${reportName}"
     }
-    def result = Http.GET(url, true)
+    def result = Http.opsGet(url, true)
     Http.checkHttpResult(result, NodeType.BE)
 }
 
@@ -285,9 +277,18 @@ Suite.metaClass.be_report_task = { String ip, int port ->
 
 logger.info("Added 'be_report_task' function to Suite")
 
+Suite.metaClass.be_get_delete_bitmap = { ip, port, tabletId, String source, boolean verbose ->
+    String url = "http://${ip}:${port}/api/delete_bitmap/count_${source}?tablet_id=${tabletId}"
+    return Http.opsGet(verbose ? url + "&verbose=true" : url, true, false)
+}
+
+Suite.metaClass.be_show_nested_index_file = { ip, port, tabletId ->
+    delegate.http_client("GET", Http.opsRequest("http://${ip}:${port}/api/show_nested_index_file?tablet_id=${tabletId}").url)
+}
+
 // check nested index file api
 Suite.metaClass.check_nested_index_file = { ip, port, tablet_id, expected_rowsets_count, expected_indices_count, format ->
-    def (code, out, err) = http_client("GET", String.format("http://%s:%s/api/show_nested_index_file?tablet_id=%s", ip, port, tablet_id))
+    def (code, out, err) = be_show_nested_index_file(ip, port, tablet_id)
     logger.info("Run show_nested_index_file_on_tablet: code=" + code + ", out=" + out + ", err=" + err)
     // only when the expected_indices_count is 0, the tablet may not have the index file.
     if (code == 500 && expected_indices_count == 0) {

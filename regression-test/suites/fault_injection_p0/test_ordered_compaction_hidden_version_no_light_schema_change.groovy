@@ -56,7 +56,7 @@ suite("test_ordered_compaction_hidden_version_no_light_schema_change", "nonConcu
         def tabletInfo = sql_return_maparray(
                 "SHOW TABLETS FROM test_ordered_compaction_hidden_version_no_light_schema_change").get(0)
         def tabletId = tabletInfo.TabletId
-        def (inputCode, inputBody, inputError) = curl("GET", tabletInfo.MetaUrl)
+        def (inputCode, inputBody, inputError) = opsGet(tabletInfo.MetaUrl)
         assert inputCode == 0 : inputError
         def inputRowsets = parseJson(inputBody.trim()).rs_metas
         for (def version : [v1, v2]) {
@@ -79,7 +79,7 @@ suite("test_ordered_compaction_hidden_version_no_light_schema_change", "nonConcu
 
         def metaUrl = sql_return_maparray(
                 "SHOW TABLETS FROM test_ordered_compaction_hidden_version_no_light_schema_change").get(0).MetaUrl
-        def (code, body, error) = curl("GET", metaUrl)
+        def (code, body, error) = opsGet(metaUrl)
         assert code == 0 : error
         def rowsets = parseJson(body.trim()).rs_metas
         assert rowsets.count {

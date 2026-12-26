@@ -20,9 +20,7 @@ suite("test_conflict_name", "p0,external") {
     String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = "test_conflict_name_user"
     String jdbcPassword = "C123_567p"
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+    String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
 
     try_sql """drop user ${jdbcUser}"""
     sql """create user ${jdbcUser} identified by '${jdbcPassword}'"""

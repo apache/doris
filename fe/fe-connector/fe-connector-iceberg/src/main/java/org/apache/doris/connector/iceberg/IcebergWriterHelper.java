@@ -130,7 +130,19 @@ final class IcebergWriterHelper {
      * renaming it away stays allowed: that is how a table that already holds one becomes readable again.
      */
     static void validateNotRowLineageColumn(Table table, String columnName, String operation) {
-        int formatVersion = getFormatVersion(table);
+        validateNotRowLineageColumn(getFormatVersion(table), columnName, operation);
+    }
+
+    static void validateRowLineageSchema(Schema schema, int formatVersion, String operation) {
+        if (formatVersion >= ICEBERG_ROW_LINEAGE_MIN_VERSION) {
+            // Only top-level names share the namespace of the two generated columns.
+            for (Types.NestedField field : schema.columns()) {
+                validateNotRowLineageColumn(formatVersion, field.name(), operation);
+            }
+        }
+    }
+
+    private static void validateNotRowLineageColumn(int formatVersion, String columnName, String operation) {
         if (formatVersion >= ICEBERG_ROW_LINEAGE_MIN_VERSION
                 && (MetadataColumns.ROW_ID.name().equalsIgnoreCase(columnName)
                 || MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.name().equalsIgnoreCase(columnName))) {

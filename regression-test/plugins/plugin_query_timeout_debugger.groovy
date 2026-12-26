@@ -20,6 +20,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import org.apache.doris.regression.suite.Suite
+import org.apache.doris.regression.util.Http
 import org.apache.doris.regression.util.JdbcUtils
 import org.slf4j.Logger
 
@@ -134,7 +135,7 @@ class PluginQueryTimeoutDebugger {
     private void work() {
         initBackendsUrls()
         for (String url : backendUrls) {    
-            logger.info("${url} pipeline tasks: ${curl(url)}")
+            logger.info("${url} pipeline tasks: ${curl(Http.opsRequest(url).url)}")
         }
     }
 

@@ -41,7 +41,7 @@ suite("test_variant_values_index_rejected_state", "p0,nonConcurrent") {
     def dbId = sql("SHOW PROC '/dbs'").find { it[1] == database }[0]
     def state = {
         def tablet = sql_return_maparray("SHOW TABLETS FROM vvi_rejected_state")[0]
-        def (code, out, err) = curl("GET", tablet.MetaUrl + "?byte_to_base64=true")
+        def (code, out, err) = opsGet(tablet.MetaUrl + "?byte_to_base64=true")
         assertEquals(0, code, err)
         def meta = parseJson(out)
         [sql("SHOW CREATE TABLE vvi_rejected_state"), sql("DESC vvi_rejected_state"),

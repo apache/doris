@@ -57,7 +57,7 @@ suite("test_multi_stale_rowset", "nonConcurrent") {
     def clearFileCache = { ip, port ->
         httpTest {
             endpoint ""
-            uri ip + ":" + port + """/api/file_cache?op=clear&sync=true"""
+            opsUri ip + ":" + port + """/api/file_cache?op=clear&sync=true"""
             op "get"
             body ""
         }

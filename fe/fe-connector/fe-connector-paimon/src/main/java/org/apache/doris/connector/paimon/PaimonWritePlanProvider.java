@@ -167,12 +167,15 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
         TPaimonTableSink sink = new TPaimonTableSink();
         List<String> columns = outputColumnNames(handle);
         Map<String, String> storageOptions = new LinkedHashMap<>(binding.getHadoopConfig());
+        List<String> providers = new ArrayList<>();
         for (StorageProperties storage : context.getStorageContext().getStorageProperties()) {
+            providers.add(storage.providerName());
             storage.toBackendProperties().ifPresent(properties -> storageOptions.putAll(properties.toMap()));
         }
         storageOptions.putAll(table.options());
         TPaimonWriteMode mode = writeMode(handle);
-        Optional<String> fallbackReason = rustWriterFallbackReason(session, table, columns, storageOptions, mode);
+        Optional<String> fallbackReason = rustWriterFallbackReason(
+                session, table, columns, storageOptions, mode, providers);
         boolean rust = fallbackReason.isEmpty();
         sink.setSerializedTable(LEGACY_BE_REJECTION_MARKER);
         sink.setTableDesc(binding.getTableDescriptor(storageOptions, rust));
@@ -192,7 +195,7 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     static Optional<String> rustWriterFallbackReason(ConnectorSession session, FileStoreTable table,
-            List<String> columns, Map<String, String> storageOptions, TPaimonWriteMode mode) {
+            List<String> columns, Map<String, String> storageOptions, TPaimonWriteMode mode, List<String> providers) {
         if (Boolean.FALSE.equals(session.getProperty(ENABLE_RUST_WRITER, Boolean.class))) {
             return Optional.of("rust_writer_disabled");
         }
@@ -203,7 +206,12 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
                 .anyMatch(field -> field.type().getTypeRoot() == DataTypeRoot.CHAR)) {
             return Optional.of("char_padding");
         }
-        return PaimonRustWriteSupport.unsupportedReason(table, columns, storageOptions);
+        Optional<String> reason = PaimonRustWriteSupport.unsupportedReason(table, columns, storageOptions);
+        // Only the bound provider reliably identifies OSS-HDFS behind a custom endpoint.
+        if (reason.isEmpty() && providers.contains("OSS_HDFS") && "oss".equals(table.location().toUri().getScheme())) {
+            return Optional.of("oss_hdfs");
+        }
+        return reason;
     }
 
     /**
