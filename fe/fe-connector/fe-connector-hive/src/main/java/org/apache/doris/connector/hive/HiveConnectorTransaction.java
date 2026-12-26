@@ -296,6 +296,7 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
             // Classification can perform metastore reads, so validate once more before any publication.
             finishInsertTable(nameMapping);
             validateWriteMetadataBeforePublication();
+            preflightPartitionAdds();
         } catch (Throwable t) {
             // The transaction manager removes this connector before commit(), so this is the last owner
             // capable of aborting deferred uploads when pre-commit validation or classification fails.
@@ -360,6 +361,49 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
         } finally {
             hmsCommitter.runClearPathsForFinish();
             hmsCommitter.shutdownExecutorService();
+        }
+    }
+
+    // Check the whole batch before prepare can move a sibling partition or arm cleanup for an
+    // occupied target. This detects existing conflicts, not concurrent changes after the check.
+    private void preflightPartitionAdds() {
+        if (fileType != TFileType.FILE_HDFS) {
+            return;
+        }
+        for (Map<List<String>, Action<PartitionAndMore>> actions : partitionActions.values()) {
+            for (Action<PartitionAndMore> action : actions.values()) {
+                if (action.getType() == ActionType.ADD) {
+                    preflightPartitionAdd(action.getData());
+                }
+            }
+        }
+    }
+
+    private void preflightPartitionAdd(PartitionAndMore partition) {
+        String source = partition.getCurrentLocation();
+        String target = partition.getTargetPath();
+        if (target.equals(source)) {
+            return;
+        }
+        try {
+            context.executeAuthenticated(() -> {
+                FileSystem fs = getFileSystem();
+                if (!fs.exists(Location.of(source))) {
+                    throw new IOException("Staging directory does not exist: " + source);
+                }
+                if (fs.exists(Location.of(target))) {
+                    throw new IOException("Partition destination already exists: " + target);
+                }
+                return null;
+            });
+        } catch (Exception e) {
+            // The SQL executor displays only the deepest cause. Keep the context in that message
+            // and retain the original exception for the FE log.
+            DorisConnectorException failure = new DorisConnectorException("Failed to preflight Hive partition "
+                    + partition.getPartitionName() + " of " + nameMapping.getFullRemoteName()
+                    + " from " + source + " to " + target + ": " + e.getMessage());
+            failure.addSuppressed(e);
+            throw failure;
         }
     }
 
