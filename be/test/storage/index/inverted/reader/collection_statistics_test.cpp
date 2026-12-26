@@ -76,6 +76,7 @@
 #include "util/defer_op.h"
 #include "util/slice.h"
 #include "util/time.h"
+#include "util/uid_util.h"
 
 namespace doris {
 
@@ -495,7 +496,7 @@ protected:
                                                 InvertedIndexStorageFormatPB::V3,
                                                 std::move(compound_file));
         const auto& column = tablet_schema->column(column_ordinal);
-        const auto index_metas = tablet_schema->inverted_indexs(column.unique_id());
+        const auto index_metas = tablet_schema->inverted_indexs(column);
         DORIS_CHECK(index_metas.size() == 1);
         std::unique_ptr<segment_v2::IndexColumnWriter> column_writer;
         RETURN_IF_ERROR(segment_v2::IndexColumnWriter::create(&column, &column_writer, &file_writer,
@@ -928,6 +929,63 @@ TEST_F(CollectionStatisticsTest, LegacyV3SegmentsUsePhysicalScoringStatistics) {
     ASSERT_TRUE(status.ok()) << status;
     expect_collected_stats(kMatchField, 2, 4);
     expect_collected_term(kMatchField, L"alpha", 2);
+}
+
+TEST_F(CollectionStatisticsTest, RenamedVariantReadsOldCluceneFieldUnderQueryKey) {
+    auto schema_for = [&](const std::string& name) {
+        auto schema = create_legacy_v3_schema();
+        TabletColumn root;
+        root.set_name(name);
+        root.set_unique_id(2);
+        root.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+        root.set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+        schema->append_column(root);
+
+        TabletColumn leaf;
+        leaf.set_name(name + ".host");
+        leaf.set_unique_id(-1);
+        leaf.set_parent_unique_id(2);
+        leaf.set_path_info(PathInData(name + ".host"));
+        leaf.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+        schema->append_column(leaf);
+
+        TabletIndex index = *schema->inverted_indexs(1).front();
+        index._index_id = 2;
+        index._col_unique_ids = {2};
+        index.set_escaped_escaped_index_suffix_path(leaf.suffix_path());
+        schema->append_index(std::move(index));
+        return schema;
+    };
+    auto written = schema_for("v");
+    const auto path = test_dir_ + "/" + UniqueId::gen_uid().to_string() + ".dat";
+    ASSERT_TRUE(write_legacy_v3_segment(written, path, 2, {"alpha", "beta", "beta"}).ok());
+    auto meta = std::make_shared<collection_statistics::MockRowsetMeta>();
+    auto rowset = std::make_shared<collection_statistics::MockRowset>(written, meta);
+    rowset->set_num_segments(1);
+    rowset->set_segment_path(0, path);
+    auto reader = std::make_shared<collection_statistics::MockRowsetReader>(rowset);
+    std::vector<RowSetSplits> splits {RowSetSplits(reader)};
+
+    TSearchClause clause;
+    clause.__set_clause_type("TERM");
+    clause.__set_field_name("payload.host");
+    clause.__set_value("alpha");
+    TSearchFieldBinding binding;
+    binding.__set_field_name("payload.host");
+    binding.__set_slot_index(0);
+    binding.__set_is_variant_subcolumn(true);
+    binding.__set_parent_field_name("payload");
+    binding.__set_subcolumn_path("host");
+
+    auto status = stats_->collect(runtime_state_.get(), splits, schema_for("payload"),
+                                  create_search_contexts(clause, {binding}), nullptr);
+    ASSERT_TRUE(status.ok()) << status;
+    // The compound directory is keyed by v.host and the postings by 2.v.host.
+    // Neither physical name should escape into the query's statistics map.
+    expect_collected_stats(L"2.payload.host", 3, 3);
+    expect_collected_term(L"2.payload.host", L"alpha", 1);
+    expect_no_collected_tokens(L"2.v.host");
+    expect_no_collected_term(L"2.v.host", L"alpha");
 }
 
 TEST_F(CollectionStatisticsTest, MissingFieldIndexPreservesOtherFieldStatistics) {
