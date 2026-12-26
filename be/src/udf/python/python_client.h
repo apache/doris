@@ -27,6 +27,8 @@
 
 namespace doris {
 
+class PythonFunctionRuntime;
+
 /**
  * Base class for Python UDF/UDAF/UDTF clients
  * 
@@ -44,7 +46,7 @@ public:
     using FlightStreamReader = arrow::flight::FlightStreamReader;
 
     PythonClient() = default;
-    virtual ~PythonClient() = default;
+    virtual ~PythonClient();
 
     /**
      * Initialize connection to Python server
@@ -58,7 +60,11 @@ public:
      * Close connection and cleanup resources
      * @return Status
      */
-    Status close();
+    virtual Status close();
+
+    void attach_runtime(std::shared_ptr<PythonFunctionRuntime> runtime) {
+        _runtime = std::move(runtime);
+    }
 
     /**
      * Handle Arrow Flight error
@@ -101,6 +107,9 @@ protected:
      */
     Status read_batch(std::shared_ptr<arrow::RecordBatch>* output);
 
+    // Released after the stream and process, so idle reclamation cannot interrupt cleanup.
+    std::shared_ptr<PythonFunctionRuntime> _runtime;
+
     // Common state
     bool _inited = false;
     bool _begin = false;         // Track if Begin() has been called
@@ -110,7 +119,6 @@ protected:
     std::unique_ptr<FlightStreamReader> _reader;
     ProcessPtr _process;
 
-private:
     DISALLOW_COPY_AND_ASSIGN(PythonClient);
 };
 
