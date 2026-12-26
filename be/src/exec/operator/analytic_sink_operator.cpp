@@ -1630,10 +1630,10 @@ void AnalyticSinkLocalState::_reset_agg_status() {
         _agg_functions[i]->reset(_fn_place_ptr + _offsets_of_aggregate_states[i]);
     }
     // Reset every function before releasing shared frame data, including nested states.
-    // Reuse the last chunk for small frames, but do not pin a large outlier for later rows.
-    // For example, a 128-row frame of 2 KiB keys can reuse a single chunk after warm-up.
-    constexpr size_t max_reusable_bytes = 4 * 1024 * 1024;
-    _frame_arena.clear(_frame_arena.size() > max_reusable_bytes);
+    // Reuse the initial chunk only. Starting the next frame with a larger tail chunk
+    // can amplify Arena's geometric growth when key sizes vary between rows.
+    constexpr size_t initial_chunk_bytes = 4096;
+    _frame_arena.clear(_frame_arena.size() > initial_chunk_bytes);
 }
 
 void AnalyticSinkLocalState::_create_agg_status() {
