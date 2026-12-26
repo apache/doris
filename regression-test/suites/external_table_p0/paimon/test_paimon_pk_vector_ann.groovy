@@ -357,6 +357,15 @@ suite("test_paimon_pk_vector_ann", "p0,external") {
         sql "set enable_paimon_rust_reader=1"
         assertTrue(sql("""select id from ${tvf("ann_l2_unindexed", "l2", 5,
                 ", 'use_index'='true'")}""").isEmpty(), "FAST search must have no indexed candidates")
+        // Scans of the same table in one plan must keep independent index coverage and EOF state.
+        def coverage = sql("""select 0 as mode_id,count(*),count(distinct id),coalesce(sum(id),0)
+                from ${tvf("ann_l2_unindexed", "l2", rows + 1, ", 'use_index'='true'")}
+                union all
+                select 1,count(*),count(distinct id),coalesce(sum(id),0)
+                from ${tvf("ann_l2_unindexed", "l2", rows + 1, ", 'use_index'='false'")}
+                order by mode_id""")
+        assertEquals([[0L,0L,0L,0L],[1L,rows as long,rows as long,(rows * (rows + 1)).intdiv(2) as long]],
+                coverage.collect { row -> row.collect { it as long } })
         def unindexedFlat = idsOf(sql("""select id from ${tvf("ann_l2_unindexed", "l2", 5,
                 ", 'use_index'='false'")} order by _distance, id""")).sort()
         assertEquals(unindexedExpected, unindexedFlat, "flat search must include uncovered data files")

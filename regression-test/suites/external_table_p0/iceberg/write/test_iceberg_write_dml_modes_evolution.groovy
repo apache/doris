@@ -266,4 +266,63 @@ suite("test_iceberg_write_dml_modes_evolution",
         order by id
     """
     assertSparkMatchesDoris("cow_evolution")
+
+    // Spark can mutate COW tables. Doris must read each commit and its parent across a rewrite.
+    sql "set enable_sql_cache=false"
+    for (String mode : ["copy-on-write", "merge-on-read"]) {
+        String local = mode == "copy-on-write" ? "external_cow" : "external_mor"
+        String remote = "demo.${dbName}.${local}"
+        spark_iceberg_multi """
+            drop table if exists ${remote};
+            create table ${remote} (id int, grp string, score int, ts timestamp) using iceberg
+                partitioned by (grp, bucket(4, score), days(ts))
+                tblproperties ('format-version'='2', 'write.delete.mode'='${mode}',
+                               'write.update.mode'='${mode}', 'write.merge.mode'='${mode}');
+            insert into ${remote} select /*+ COALESCE(1) */ * from values
+                (1, 'ab', 10, timestamp '2024-01-01 00:00:00'),
+                (2, null, 20, null), (4, null, 20, null), (5, null, 20, null) as t(id, grp, score, ts);
+            alter table ${remote} replace partition field grp with truncate(1, grp) as prefix;
+            alter table ${remote} write ordered by score desc;
+        """
+        sql "refresh catalog ${catalogName}"
+        def current = {
+            spark_iceberg("select snapshot_id from ${remote}.refs where name='main'")[0][0].toString()
+        }
+        def read = { String suffix ->
+            sql("select id, score from ${local}${suffix} order by id").collect { it.collect { v -> v as int } }
+        }
+        def previous = [[1, 10], [2, 20], [4, 20], [5, 20]]
+        assertEquals(previous, read(""))
+        def transitions = [
+            ["update ${remote} set score=11 where id=1", [[1, 11], [2, 20], [4, 20], [5, 20]]],
+            ["""merge into ${remote} t using (select 2 id, 22 score union all select 3, 33) s on t.id=s.id
+                when matched then update set score=s.score
+                when not matched then insert (id,grp,score,ts) values (s.id,'ac',s.score,null)""",
+                [[1, 11], [2, 22], [3, 33], [4, 20], [5, 20]]],
+            ["delete from ${remote} where id=4", [[1, 11], [2, 22], [3, 33], [5, 20]]],
+            ["""call demo.system.rewrite_data_files(table => '${dbName}.${local}',
+                options => map('rewrite-all','true'))""", [[1, 11], [2, 22], [3, 33], [5, 20]]]
+        ]
+        transitions.eachWithIndex { transition, index ->
+            String parent = current()
+            spark_iceberg(transition[0])
+            spark_iceberg "refresh table ${remote}"
+            sql "refresh table ${local}"
+            assertTrue(current() != parent)
+            assertEquals(previous, read(" for version as of ${parent}"))
+            assertEquals(transition[1], read(""))
+            def files = spark_iceberg("select content, record_count from ${remote}.files")
+            assertTrue(files.any { it[0] == 0 && it[1] > 0 })
+            // A previous delete cannot establish that this particular mutation used MOR.
+            def added = spark_iceberg("""select data_file.content from ${remote}.entries
+                    where status=1 and snapshot_id=${current()}""")
+            assertTrue(!added.isEmpty())
+            if (mode == "merge-on-read" && index < 3) {
+                assertTrue(added.any { it[0] == 1 })
+            } else {
+                assertTrue(added.every { it[0] == 0 })
+            }
+            previous = transition[1]
+        }
+    }
 }

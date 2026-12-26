@@ -75,6 +75,13 @@ final class MappingReadFixtures {
         delete(table, first, 13, null);
         delete(table, second, null, 2);
 
+        // Exercise every data/delete encoding pair, with NULL as part of a composite equality key.
+        for (FileFormat data : new FileFormat[] {FileFormat.PARQUET, FileFormat.ORC, FileFormat.AVRO}) {
+            for (FileFormat tombstone : new FileFormat[] {FileFormat.PARQUET, FileFormat.ORC, FileFormat.AVRO}) {
+                createDeletePair(catalog, db, data, tombstone);
+            }
+        }
+
         Schema imported = new Schema(Types.NestedField.optional(1, "rid", INT),
                 Types.NestedField.optional(2, "score", INT), Types.NestedField.optional(3, "metric", INT));
         TableIdentifier partial = TableIdentifier.of(db, "partial_ids");
@@ -101,6 +108,55 @@ final class MappingReadFixtures {
             }
             mixed.newAppend().appendFile(writer.toDataFile()).commit();
         }
+    }
+
+    private static void createDeletePair(Catalog catalog, String db, FileFormat data, FileFormat tombstone)
+            throws Exception {
+        String name = "delete_" + data.name().toLowerCase(java.util.Locale.ROOT) + "_"
+                + tombstone.name().toLowerCase(java.util.Locale.ROOT);
+        TableIdentifier id = TableIdentifier.of(db, name);
+        catalog.dropTable(id, true);
+        Schema schema = new Schema(Types.NestedField.optional(1, "rid", INT),
+                Types.NestedField.optional(2, "grp", INT), Types.NestedField.optional(3, "marker", INT));
+        Table table = catalog.createTable(id, schema, PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+        appendRows(table, data, 1, 2, 3);
+        Schema key = table.schema().select("grp", "marker");
+        int[] ids = key.columns().stream().mapToInt(Types.NestedField::fieldId).toArray();
+        EqualityDeleteWriter<Record> writer = new GenericAppenderFactory(table.schema(), table.spec(), ids, key, null)
+                .newEqDeleteWriter(EncryptedFiles.plainAsEncryptedOutput(output(table,
+                        tombstone.name().toLowerCase(java.util.Locale.ROOT))), tombstone, null);
+        try (writer) {
+            GenericRecord row = GenericRecord.create(key);
+            row.setField("grp", 7);
+            row.setField("marker", null);
+            writer.write(row);
+        }
+        table.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+        // A newer row with exactly the deleted key must survive.
+        appendRows(table, data, 4);
+        if (data == FileFormat.PARQUET && tombstone == FileFormat.PARQUET) {
+            table.updateProperties().set("format-version", "3").commit();
+            table.updateSchema().addColumn("clock_time", Types.TimeType.get())
+                    .addColumn("zoned_ns", Types.TimestampNanoType.withZone())
+                    .addColumn("nested_clock", Types.StructType.of(
+                            Types.NestedField.optional(7, "clock_time", Types.TimeType.get()))).commit();
+        }
+    }
+
+    private static void appendRows(Table table, FileFormat format, int... rows) throws Exception {
+        DataWriter<Record> writer = new GenericAppenderFactory(table.schema()).newDataWriter(
+                EncryptedFiles.plainAsEncryptedOutput(output(table, format.name().toLowerCase(java.util.Locale.ROOT))),
+                format, null);
+        try (writer) {
+            for (int id : rows) {
+                GenericRecord row = GenericRecord.create(table.schema());
+                row.setField("rid", id);
+                row.setField("grp", id == 2 ? 8 : 7);
+                row.setField("marker", id == 3 ? 99 : null);
+                writer.write(row);
+            }
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
     }
 
     private static OutputFile output(Table table, String format) {

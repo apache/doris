@@ -144,7 +144,7 @@ public class AppendEvolutionEqualityDelete {
             .bytes.encodeBase64().toString()
     String fixtureDir = "/tmp/iceberg_reads_${UUID.randomUUID()}"
     def savedOptions = ["enable_sql_cache", "enable_count_push_down_for_external_table",
-                        "enable_file_scanner_v2"].collectEntries { name ->
+                        "enable_file_scanner_v2", "enable_external_table_batch_mode"].collectEntries { name ->
         [(name): sql("select @@${name}")[0][0]]
     }
     String encodedJava = javaSource.getBytes("UTF-8").encodeBase64().toString()
@@ -291,12 +291,13 @@ public class AppendEvolutionEqualityDelete {
             where category = 'A' order by id
         """
 
-        // Scenario PE-EQ07: both scanner implementations apply the same equality deletes.
+        // Both compatibility settings use FileScannerV2. Exercise eager and batched split planning instead.
+        sql "set enable_external_table_batch_mode=false"
         sql """set enable_file_scanner_v2=true"""
         qt_scanner_v2 """
             select id from ${tableName} where category = 'A' order by id
         """
-        sql """set enable_file_scanner_v2=false"""
+        sql "set enable_external_table_batch_mode=true"
         qt_scanner_v1 """
             select id from ${tableName} where category = 'A' order by id
         """
@@ -342,6 +343,32 @@ public class AppendEvolutionEqualityDelete {
             '[{"field-id":1,"names":["rid"]},{"field-id":2,"names":["zone,key"]}]')"""
         sql "refresh table identity_only"
         compareKeys()
+
+        def encodings = ["parquet", "orc", "avro"]
+        encodings.each { data ->
+            encodings.each { tombstone ->
+                String pair = "delete_${data}_${tombstone}"
+                assertEquals([[data], [tombstone]], stringRows("""
+                    select lower(file_format) from ${pair}\$files
+                    group by content, file_format order by content
+                """))
+                // Hidden and projected keys must agree on NULL equality and delete sequence numbers.
+                assertEquals([["2"], ["3"], ["4"]], stringRows("select rid from ${pair} order by rid"))
+                assertEquals([["2", "8", null], ["3", "7", "99"], ["4", "7", null]],
+                        stringRows("select rid, grp, marker from ${pair} order by rid"))
+                assertEquals([["4"], ["2"]], stringRows(
+                        "select rid from ${pair} where marker is null order by rid desc limit 2"))
+                assertEquals([["3"]], stringRows("select count(*) from ${pair}"))
+            }
+        }
+        // Unsupported fields added after the delete cannot poison an unrelated projection or hidden key.
+        ["clock_time", "zoned_ns", "nested_clock"].each { field ->
+            test {
+                sql "select rid, ${field} from delete_parquet_parquet"
+                exception "unsupported for Nereids"
+            }
+        }
+        assertEquals([["4"]], stringRows("select rid from delete_parquet_parquet where grp=7 and marker is null"))
 
         // Row 1 predates field IDs. Row 2 is a native Parquet file and must ignore each alias change.
         ["parquet", "orc", "avro"].each { format ->
@@ -412,14 +439,21 @@ public class AppendEvolutionEqualityDelete {
         comparePartial()
         // Invalid mappings must surface a planning error instead of silently changing fallback mode.
         String duplicateAlias = '[{"field-id":2,"names":["x"]},{"field-id":3,"names":["x"]}]'
-        ["{", "{}", "[42]", duplicateAlias].each { invalid ->
+        // JDBC can expose the parser's root cause without the outer property name.
+        def invalidMappings = [
+            ["{", "Unexpected end-of-input"],
+            ["{}", "Cannot parse non-array mapping fields"],
+            ["[42]", "Cannot parse non-object mapping field"],
+            [duplicateAlias, "Multiple entries with same key: x"]
+        ]
+        invalidMappings.each { invalid, expectedError ->
             try {
                 spark_iceberg """alter table ${partial} set tblproperties
                     ('schema.name-mapping.default'='${invalid}')"""
                 sql "refresh table partial_ids"
                 test {
                     sql "select score, metric from partial_ids order by rid"
-                    exception "schema.name-mapping.default"
+                    exception expectedError
                 }
             } finally {
                 spark_iceberg "alter table ${partial} unset tblproperties ('schema.name-mapping.default')"

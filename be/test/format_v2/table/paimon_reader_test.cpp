@@ -124,6 +124,31 @@ public:
     int refresh_count = 0;
 };
 
+class SplitLifecycleReader final : public NativeTableReader {
+public:
+    Status prepare_split(const SplitReadOptions& options) override {
+        formats.push_back(options.current_split_format);
+        return fail_prepare ? Status::NotFound("missing split") : Status::OK();
+    }
+
+    Status abort_split() override {
+        ++aborts;
+        return Status::OK();
+    }
+
+    Status close() override {
+        ++closes;
+        RETURN_IF_ERROR(NativeTableReader::close());
+        return close_error.empty() ? Status::OK() : Status::InternalError("{}", close_error);
+    }
+
+    bool fail_prepare = false;
+    std::string close_error;
+    int aborts = 0;
+    int closes = 0;
+    std::vector<FileFormat> formats;
+};
+
 class SplitFormatTrackingTableReader final : public NativeTableReader {
 public:
     Status prepare_split(const SplitReadOptions& options) override {
@@ -1533,6 +1558,70 @@ TEST(PaimonHybridReaderTest, DispatchesNativeThenRustSplitToMatchingReader) {
     EXPECT_EQ(rust_tracking_reader->prepared_format, FileFormat::JNI);
 
     ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(PaimonHybridReaderTest, MixedSplitsAbortOnlyTheFailedChildAndCloseAllReaders) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto scan_params = make_local_parquet_scan_params();
+    paimon::PaimonHybridReader reader;
+    SplitLifecycleReader* native = nullptr;
+    SplitLifecycleReader* jni = nullptr;
+    SplitLifecycleReader* rust = nullptr;
+    auto install = [](SplitLifecycleReader** slot) {
+        return [slot] {
+            auto child = std::make_unique<SplitLifecycleReader>();
+            *slot = child.get();
+            return child;
+        };
+    };
+    reader.TEST_set_child_reader_factories(install(&native), install(&jni), install(&rust));
+    ASSERT_TRUE(reader.init({.projected_columns = {},
+                             .conjuncts = {},
+                             .format = FileFormat::JNI,
+                             .scan_params = &scan_params,
+                             .io_ctx = nullptr,
+                             .runtime_state = &state,
+                             .scanner_profile = nullptr})
+                        .ok());
+    auto prepare = [&](const TFileRangeDesc& range) {
+        SplitReadOptions options;
+        options.current_split_format = FileFormat::JNI;
+        options.current_range = range;
+        return reader.prepare_split(options);
+    };
+
+    ASSERT_TRUE(prepare(make_legacy_paimon_native_range(TFileFormatType::FORMAT_ORC)).ok());
+    ASSERT_TRUE(prepare(make_paimon_jni_range()).ok());
+    ASSERT_TRUE(prepare(make_paimon_rust_range()).ok());
+    ASSERT_NE(nullptr, native);
+    ASSERT_NE(nullptr, jni);
+    ASSERT_NE(nullptr, rust);
+
+    // Exercise the scanner's recoverable split error path after all three children exist.
+    jni->fail_prepare = true;
+    EXPECT_TRUE(prepare(make_paimon_jni_range()).is<ErrorCode::NOT_FOUND>());
+    ASSERT_TRUE(reader.abort_split().ok());
+    EXPECT_EQ(0, native->aborts);
+    EXPECT_EQ(1, jni->aborts);
+    EXPECT_EQ(0, rust->aborts);
+    jni->fail_prepare = false;
+    auto audit = make_paimon_rust_range();
+    audit.table_format_params.paimon_params.__set_reader_type(TPaimonReaderType::PAIMON_RUST_AUDIT);
+    ASSERT_TRUE(prepare(audit).ok());
+    ASSERT_TRUE(prepare(make_legacy_paimon_native_range(TFileFormatType::FORMAT_PARQUET)).ok());
+    ASSERT_TRUE(prepare(make_paimon_jni_range()).ok());
+    EXPECT_EQ((std::vector<FileFormat> {FileFormat::ORC, FileFormat::PARQUET}), native->formats);
+    EXPECT_EQ(std::vector<FileFormat>(3, FileFormat::JNI), jni->formats);
+    EXPECT_EQ(std::vector<FileFormat>(2, FileFormat::JNI), rust->formats);
+
+    native->close_error = "first failure";
+    jni->close_error = "second failure";
+    auto status = reader.close();
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("first failure"));
+    EXPECT_EQ(1, native->closes);
+    EXPECT_EQ(1, jni->closes);
+    EXPECT_EQ(1, rust->closes);
 }
 
 TEST(PaimonHybridReaderTest, ForwardsLatePredicatesToRustChild) {

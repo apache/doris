@@ -51,6 +51,7 @@ import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.jobs.executor.Rewriter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
@@ -59,10 +60,12 @@ import org.apache.doris.nereids.rules.analysis.CollectRelation;
 import org.apache.doris.nereids.rules.analysis.PreloadExternalMetadata;
 import org.apache.doris.nereids.rules.exploration.mv.InitConsistentMaterializationContextHook;
 import org.apache.doris.nereids.rules.exploration.mv.InitMaterializationContextHook;
+import org.apache.doris.nereids.rules.rewrite.CheckPrivileges;
 import org.apache.doris.nereids.rules.rewrite.PruneFileScanPartition;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
@@ -70,10 +73,12 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPart
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
+import org.apache.doris.qe.PreparedStatementContext;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
 
@@ -85,6 +90,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.roaringbitmap.RoaringBitmap;
 
 import java.util.Collections;
 import java.util.List;
@@ -116,6 +122,34 @@ public class StatementContextTest {
                 previousContext.setThreadLocalInfo();
             }
         }
+    }
+
+    @Test
+    public void testPreparedExecutionRechecksPrivileges() {
+        ConnectContext connection = new ConnectContext();
+        PreparedStatementContext prepared = new PreparedStatementContext(null, connection,
+                new StatementContext(0), "SELECT 1");
+        LogicalTVFRelation relation = Mockito.mock(LogicalTVFRelation.class);
+        TableValuedFunction function = Mockito.mock(TableValuedFunction.class);
+        Mockito.when(relation.getFunction()).thenReturn(function);
+        Mockito.when(relation.getOutputExprIdBitSet()).thenReturn(new RoaringBitmap());
+        Mockito.doCallRealMethod().when(relation).accept(Mockito.any(), Mockito.any());
+
+        JobContext job = Mockito.mock(JobContext.class);
+        CascadesContext cascades = Mockito.mock(CascadesContext.class);
+        Mockito.when(job.getCascadesContext()).thenReturn(cascades);
+        Mockito.when(cascades.getConnectContext()).thenReturn(connection);
+
+        StatementContext firstExecution = prepared.nextStatementContext();
+        Mockito.when(cascades.getStatementContext()).thenReturn(firstExecution);
+        new CheckPrivileges().rewriteRoot(relation, job);
+        org.junit.jupiter.api.Assertions.assertTrue(firstExecution.isPrivChecked());
+
+        StatementContext secondExecution = prepared.nextStatementContext();
+        org.junit.jupiter.api.Assertions.assertFalse(secondExecution.isPrivChecked());
+        Mockito.when(cascades.getStatementContext()).thenReturn(secondExecution);
+        new CheckPrivileges().rewriteRoot(relation, job);
+        Mockito.verify(function, Mockito.times(2)).checkAuth(connection);
     }
 
     @Test

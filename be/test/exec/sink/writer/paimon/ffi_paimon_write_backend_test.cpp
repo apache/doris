@@ -589,6 +589,9 @@ TEST_F(FfiPaimonWriteBackendTest, RejectsOversizedNullVectorBeforeArrowAllocatio
     Block block({{std::move(data), type, "embedding"}});
     auto status = write(block);
     EXPECT_EQ(status.code(), ErrorCode::QUERY_MEMORY_EXCEEDED) << status;
+    EXPECT_NE(status.to_string().find("exceeds writer budget"), std::string::npos) << status;
+    // Live bytes also return to zero after conversion releases its temporary buffers.
+    EXPECT_EQ(counter("PeakArrowBufferBytes"), 0);
     EXPECT_EQ(counter("ArrowBufferBytes"), 0);
     ASSERT_TRUE(_writer->abort().ok());
 }
@@ -618,6 +621,27 @@ TEST_F(FfiPaimonWriteBackendTest, FixedSizeVectorPreservesNullParentsAndRejectsW
     auto status = write(short_vector);
     EXPECT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("dimension"), std::string::npos) << status;
+    ASSERT_TRUE(_writer->abort().ok());
+    EXPECT_EQ(file_count(), 0);
+}
+
+TEST_F(FfiPaimonWriteBackendTest, RejectsNullElementInFullWidthVector) {
+    _sink.__set_column_names({"embedding"});
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,"fields":[{"id":0,"name":"embedding",
+        "type":{"type":"VECTOR","element":"FLOAT","length":2}}],
+        "highestFieldId":0,"partitionKeys":[],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"parquet"},"timeMillis":0
+    })");
+    ASSERT_TRUE(open().ok());
+    auto type = std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>()));
+    auto data = type->create_column();
+    data->insert(Field::create_field<TYPE_ARRAY>(
+            Array {Field::create_field<TYPE_FLOAT>(1.5f), Field()}));
+    Block block({{std::move(data), type, "embedding"}});
+    auto status = write(block);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("null element"), std::string::npos) << status;
     ASSERT_TRUE(_writer->abort().ok());
     EXPECT_EQ(file_count(), 0);
 }

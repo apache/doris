@@ -54,6 +54,10 @@ public class LdapConfig extends ConfigBase {
     @ConfigBase.ConfField
     public static String ldap_admin_name = "";
 
+    @ConfigBase.ConfField(description = "Path to a local file containing the Base64-encoded 256-bit LDAP bind "
+            + "password encryption key shared by all FEs.")
+    public static String ldap_password_encryption_key_file = "";
+
     /**
      * User lookup filter, the placeholder {login} will be replaced by the user supplied login.
      */

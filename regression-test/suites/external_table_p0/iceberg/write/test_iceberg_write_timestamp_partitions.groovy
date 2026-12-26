@@ -38,6 +38,32 @@ suite("test_iceberg_write_timestamp_partitions", "p0,external,iceberg,external_d
         sql "CREATE DATABASE IF NOT EXISTS ${dbName}"
         sql "USE ${dbName}"
         for (String format : ["parquet", "orc"]) {
+            // Equal wall-clock times on opposite sides of a DST fold are distinct instants.
+            String edge = "read_boundaries_${format}"
+            sql "DROP TABLE IF EXISTS ${edge}"
+            sql """CREATE TABLE ${edge} (id INT, amount DECIMAL(38, 9), instant TIMESTAMPTZ(6))
+                    PROPERTIES ("format-version"="2", "write.format.default"="${format}")"""
+            String high = "99999999999999999999999999999.999999999"
+            String early = "2021-11-07 01:30:00-04:00"
+            String late = "2021-11-07 01:30:00-05:00"
+            sql "INSERT INTO ${edge} VALUES (1, '${high}', '${early}')"
+            sql "INSERT INTO ${edge} VALUES (2, '99999999999999999999999999999.999999998', '${late}')"
+            sql "INSERT INTO ${edge} VALUES (3, '-${high}', '1969-12-31 23:59:58.999999+00:00')"
+            for (String zone : ["UTC", "America/New_York"]) {
+                sql "SET time_zone='${zone}'"
+                [
+                    ["amount = cast('${high}' as decimal(38,9))", [1]],
+                    ["cast('${high}' as decimal(38,9)) > amount", [2, 3]],
+                    ["instant = cast('${early}' as timestamptz(6))", [1]],
+                    ["not (instant < cast('${late}' as timestamptz(6)))", [2]],
+                    ["instant < cast('1970-01-01 00:00:00+00:00' as timestamptz(6))", [3]]
+                ].each { predicate, expected ->
+                    String scan = "FROM ${edge} WHERE ${predicate}"
+                    assertEquals(expected, sql("SELECT id ${scan} ORDER BY id").collect { it[0] as int })
+                    assertEquals(expected.size(), sql("SELECT COUNT(*) ${scan}")[0][0] as int)
+                }
+                assertEquals([3, 1], sql("SELECT id FROM ${edge} ORDER BY instant LIMIT 2").collect { it[0] as int })
+            }
             for (String transform : ["identity", "year", "month", "day", "hour", "bucket"]) {
                 String table = "timestamp_${format}_${transform}"
                 String expression = transform == "identity" ? "event_time"

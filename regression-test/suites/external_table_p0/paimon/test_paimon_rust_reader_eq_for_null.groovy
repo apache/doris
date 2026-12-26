@@ -55,13 +55,8 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
     // DDL. spark.sql.timestampType=TIMESTAMP_NTZ makes the TIMESTAMP '...'
     // literals parse as NTZ civil times too.
     //
-    // The predicate literals are millisecond-aligned on purpose: FE truncates
-    // plan-time pushed-down timestamp predicates to 3 fractional digits, so a
-    // 6-digit literal would reach the readers truncated to milliseconds and
-    // the exact residual conjunct would then drop every row it kept — for the
-    // JNI, Rust and native readers alike. Literal conversion in the BE retains
-    // microseconds, but timestamp predicates remain
-    // residual because a DATETIMEV2 slot cannot reveal source nanosecond precision.
+    // FE retains microseconds. The Rust converter keeps timestamp predicates residual
+    // because a DATETIMEV2 slot cannot reveal source nanosecond precision.
     // ---- NaN differential on DOUBLE (total-ordering semantics) ----
     // t_nan is created below: Doris defines NaN as equal to itself and
     // greater than every finite value, but the pinned rust evaluator compares
@@ -225,6 +220,15 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
         // Declared VARCHAR(3) bounds and decimal scale must both survive schema evolution.
         assertEquals([[1, "abc", "1.23"], [2, "xyz", "2.35"]].toString(),
                 sql("select id,v,cast(amount as string) from t_narrowed order by id").toString())
+        checkPaimonReaders { check ->
+            check("select id,v from t_narrowed order by id", [[1,"abc"],[2,"xyz"]], ["jni"], ["jni"])
+            check("select id from t_narrowed where v='abc'", [[1]], ["jni"], ["jni"])
+            check("select id from t_narrowed where v <=> 'xyz'", [[2]])
+            check("select id from t_narrowed where v in ('abc','xyz') order by id", [[1],[2]])
+            check("select id from t_narrowed where v like 'ab%' and id=1", [[1]])
+            check("select id from t_narrowed where v='abcdef'", [])
+            check("select min(v),max(v),count(v) from t_narrowed", [["abc","xyz",2]])
+        }
         // Profile capture for the reader-path verification below.
         sql """set enable_profile=true"""
         // The join leg must receive its IN runtime filter before the split
@@ -442,9 +446,6 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
                 .contains("PaimonRustReader"))
         // Runtime filters are built from current-domain values. Historical file
         // values/statistics must not reject them before schema reconciliation.
-        // Do not use the narrowed VARCHAR in this differential: when Rust rejects
-        // the split, master's existing native raw-file path still wins over JNI
-        // and exposes the historical untruncated VARCHAR bytes.
         def lossyJoins = [
                 """select p.id from t_narrowed p join
                     (select amount from t_narrowed_dim limit 10) d on p.amount = d.amount order by p.id""",
@@ -452,7 +453,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
                 // filter is not known to the predicate converter, so it stays residual.
                 """select p.id from t_frac_ts p join
                     (select ts from t_frac_ts_dim limit 10) d
-                    on p.ts = d.ts order by p.id"""
+                    on p.ts = d.ts order by p.id""",
+                """select p.id from t_narrowed p join
+                    (select v from t_narrowed_dim limit 10) d on p.v = d.v order by p.id"""
         ]
         lossyJoins.eachWithIndex { String query, int index ->
             def plan = sql("explain verbose " + query).flatten().join("\n")
@@ -460,9 +463,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
             useJniReader()
             def expected = sql(query)
             assertFalse(expected.isEmpty(), query)
-            if (index == 0) {
-                assertEquals([[1]].toString(), expected.toString(), query)
-            }
+            assertEquals((index == 1 ? [[1], [3]] : [[1]]).toString(), expected.toString(), query)
+            sql "set force_jni_scanner=false"
+            assertEquals(expected.toString(), sql(query).toString(), query)
             useRustReader()
             assertEquals(expected.toString(), sql(query).toString())
             if (index == 1) {

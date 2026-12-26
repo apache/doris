@@ -433,6 +433,22 @@ public class IcebergSpatialDdlTest {
         }
     }
 
+    @Test
+    public void upgradeRechecksLineageOnRetry() throws Exception {
+        try (DdlRace race = new DdlRace("commit", "2",
+                table -> table.updateSchema().addColumn("_Row_Id", Types.LongType.get()).commit())) {
+            IcebergConnectorMetadata md = metadata(race.ops, Collections.emptyMap());
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> md.setTableProperties(null, HANDLE, Map.of(TableProperties.FORMAT_VERSION, "3")));
+            Assertions.assertTrue(error.getMessage().contains("reserved row lineage column"));
+            Assertions.assertTrue(race.changed.get());
+            Assertions.assertEquals(2, race.cleanup.get());
+            Table current = race.catalog.loadTable(DdlRace.ID);
+            Assertions.assertEquals(2, IcebergWriterHelper.getFormatVersion(current));
+            Assertions.assertNotNull(current.schema().findField("_Row_Id"));
+        }
+    }
+
     private static Stream<Arguments> spatialDdlRaces() {
         Stream.Builder<Arguments> cases = Stream.builder();
         for (ConnectorType type : Arrays.asList(GEOMETRY, GEOGRAPHY)) {
@@ -493,6 +509,10 @@ public class IcebergSpatialDdlTest {
         private final CatalogBackedIcebergCatalogOps ops;
 
         private DdlRace(String barrier, Consumer<Table> concurrent) {
+            this(barrier, "3", concurrent);
+        }
+
+        private DdlRace(String barrier, String version, Consumer<Table> concurrent) {
             catalog.initialize("spatial-ddl-race", Collections.emptyMap());
             catalog.createNamespace(Namespace.of("db1"));
             Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
@@ -501,7 +521,7 @@ public class IcebergSpatialDdlTest {
                             Types.NestedField.optional(4, "inner", Types.StructType.of(
                                     Types.NestedField.optional(5, "label", Types.StringType.get()))))));
             catalog.createTable(ID, schema, org.apache.iceberg.PartitionSpec.unpartitioned(),
-                    Map.of(TableProperties.FORMAT_VERSION, "3", TableProperties.DEFAULT_FILE_FORMAT, "parquet"));
+                    Map.of(TableProperties.FORMAT_VERSION, version, TableProperties.DEFAULT_FILE_FORMAT, "parquet"));
             ops = new CatalogBackedIcebergCatalogOps(catalog, false, false, true, Optional.empty(),
                     table -> cleanup::incrementAndGet) {
                 private final AtomicInteger loads = new AtomicInteger();
