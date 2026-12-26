@@ -23,6 +23,7 @@ suite('test_writer_profile', "nonConcurrent") {
         return
     }
 
+    sql "set enable_memtable_on_sink_node = true;"
     sql "set enable_profile=true;"
     sql "set profile_level=1;"
 

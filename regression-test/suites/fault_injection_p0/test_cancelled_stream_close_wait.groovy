@@ -20,6 +20,7 @@ import org.apache.doris.regression.util.Http
 
 suite("test_cancelled_stream_close_wait", "nonConcurrent") {
     if (!isCloudMode()) {
+        sql "set enable_memtable_on_sink_node = true"
         sql """ DROP TABLE IF EXISTS `baseall` """
         sql """ DROP TABLE IF EXISTS `test` """
         sql """

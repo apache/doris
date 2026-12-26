@@ -25,6 +25,8 @@ suite("load_stream_fault_injection", "nonConcurrent") {
         return
     }
 
+    sql "set enable_memtable_on_sink_node = true"
+
     // init query case data
     sql """
         CREATE TABLE IF NOT EXISTS `baseall` (

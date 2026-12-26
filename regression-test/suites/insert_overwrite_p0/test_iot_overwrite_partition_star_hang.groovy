@@ -96,6 +96,7 @@ suite("test_iot_overwrite_partition_star_hang", "docker") {
                     def stmt = conn.createStatement()
                     stmtRef = stmt
                     stmt.execute("set enable_auto_create_when_overwrite = true;")
+                    stmt.execute("set enable_memtable_on_sink_node = true;")
                     // key 0 -> existing base partition (non-incremental stream);
                     // keys 1..49 -> new partitions (incremental streams). One load, both kinds.
                     stmt.execute("""
