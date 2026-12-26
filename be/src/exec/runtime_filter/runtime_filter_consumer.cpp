@@ -21,6 +21,7 @@
 #include "exprs/minmax_predicate.h"
 #include "exprs/vbloom_predicate.h"
 #include "exprs/vdirect_in_predicate.h"
+#include "runtime/memory/scoped_disable_wait_gc.h"
 #include "runtime/runtime_profile.h"
 
 namespace doris {
@@ -73,6 +74,8 @@ Status RuntimeFilterConsumer::publish_remote(
             continue;
         }
         if (consumer.get() == first) {
+            // Probe expression acquisition needs the same consumer lock.
+            ScopedDisableWaitGC no_gc_wait;
             RETURN_IF_ERROR(first->_wrapper->assign(request, data));
         }
         consumer->signal(first);
