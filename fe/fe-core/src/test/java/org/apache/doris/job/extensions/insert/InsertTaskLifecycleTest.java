@@ -34,12 +34,16 @@ import org.apache.doris.datasource.split.SplitAssignment;
 import org.apache.doris.job.base.AbstractJob;
 import org.apache.doris.job.base.JobExecuteType;
 import org.apache.doris.job.base.JobExecutionConfiguration;
+import org.apache.doris.job.base.TimerDefinition;
 import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.common.TaskType;
+import org.apache.doris.job.disruptor.TimerJobEvent;
 import org.apache.doris.job.exception.JobException;
+import org.apache.doris.job.executor.DispatchTaskHandler;
 import org.apache.doris.job.executor.TaskProcessor;
 import org.apache.doris.job.manager.JobManager;
+import org.apache.doris.job.scheduler.JobScheduler;
 import org.apache.doris.load.loadv2.LoadStatistic;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.CancelJobTaskCommand;
@@ -77,6 +81,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -262,6 +267,68 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
         Assertions.assertTrue(persisted.isEmpty());
     }
 
+    @Test
+    public void createIsJournaledBeforeTimerCanSeeJob() throws Exception {
+        JobManager manager = Env.getCurrentEnv().getJobManager();
+        JobScheduler scheduler = Mockito.mock(JobScheduler.class);
+        Deencapsulation.setField(manager, "jobScheduler", scheduler);
+        InsertJob pending = newPendingS3Job(JobStatus.RUNNING);
+        Mockito.doAnswer(invocation -> {
+            Assertions.assertNull(manager.getJob(pending.getJobId()));
+            return null;
+        }).when(Env.getCurrentEnv().getEditLog()).logCreateJob(pending);
+
+        manager.createJobInternal(pending, false);
+
+        Mockito.verify(Env.getCurrentEnv().getEditLog()).logCreateJob(pending);
+        Assertions.assertSame(pending, manager.getJob(pending.getJobId()));
+    }
+
+    @Test
+    public void droppedPausedS3JobCannotResume() throws Exception {
+        JobManager manager = Env.getCurrentEnv().getJobManager();
+        InsertJob pending = newPendingS3Job(JobStatus.PAUSED);
+        manager.replayCreateJob(pending);
+
+        manager.unregisterJob(pending.getJobId());
+
+        Assertions.assertNull(manager.getJob(pending.getJobId()));
+        Assertions.assertEquals(JobStatus.STOPPED, pending.getJobStatus());
+        Assertions.assertThrows(IllegalArgumentException.class, () -> pending.updateJobStatus(JobStatus.RUNNING));
+        Assertions.assertTrue(pending.commonCreateTasks(TaskType.SCHEDULED, null).isEmpty());
+    }
+
+    @Test
+    public void recoveredTimerRejectionCompletesS3Job() throws Exception {
+        JobManager manager = Env.getCurrentEnv().getJobManager();
+        InsertJob pending = restoreJob(newPendingS3Job(JobStatus.RUNNING));
+        manager.replayCreateJob(pending);
+        TaskProcessor processor = Mockito.mock(TaskProcessor.class);
+        TimerJobEvent<InsertJob> event = new TimerJobEvent<>();
+        event.setJob(pending);
+
+        new DispatchTaskHandler<InsertJob>(Map.of(pending.getJobType(), processor), processor).onEvent(event);
+
+        Mockito.verify(processor).addTask(Mockito.any(InsertTask.class));
+        Assertions.assertEquals(JobStatus.FINISHED, pending.getJobStatus());
+        Assertions.assertEquals(1, pending.getFailedTaskCount().get());
+        Assertions.assertEquals(TaskStatus.FAILED, pending.queryTasks().get(0).getStatus());
+        Assertions.assertTrue(pending.getRunningTasks().isEmpty());
+    }
+
+    private InsertJob newPendingS3Job(JobStatus status) {
+        JobExecutionConfiguration config = new JobExecutionConfiguration();
+        config.setExecuteType(JobExecuteType.ONE_TIME);
+        config.setImmediate(true);
+        TimerDefinition timer = new TimerDefinition();
+        timer.setStartTimeMs(System.currentTimeMillis());
+        config.setTimerDefinition(timer);
+        InsertJob pending = new InsertJob("pending", status, "task_lifecycle_test", "",
+                UserIdentity.ROOT, config, System.currentTimeMillis(), SQL);
+        pending.setS3SqlMode(0L);
+        return pending;
+    }
+
     private InsertJob restoreJob(InsertJob source) throws IOException {
         ByteArrayOutputStream image = new ByteArrayOutputStream();
         source.write(new DataOutputStream(image));
@@ -282,17 +349,32 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
     }
 
     @Test
-    public void unclaimedJobResumesWithCreatorCatalogAfterReplay() throws Exception {
-        InsertJob pending = new InsertJob("pending", JobStatus.PAUSED, "", "",
-                UserIdentity.ROOT, job.getJobConfig(), System.currentTimeMillis(), SQL);
+    public void unclaimedJobResumesWithCreatorContextAfterReplay() throws Exception {
+        InsertJob pending = newPendingS3Job(JobStatus.PAUSED);
         pending.setS3Catalog("external_source");
-        pending.setS3SqlMode(0L);
+        pending.setCurrentDbName("");
+        pending.setS3TimeZone("+07:00");
         InsertJob restored = restoreJob(pending);
-        restored.updateJobStatus(JobStatus.RUNNING);
-        InsertTask worker = restored.commonCreateTasks(TaskType.SCHEDULED, null).get(0);
+        restored.getJobConfig().getTimerDefinition().setLatestSchedulerTimeMs(System.currentTimeMillis());
+        JobManager manager = Env.getCurrentEnv().getJobManager();
+        manager.replayCreateJob(restored);
+        JobScheduler scheduler = Mockito.mock(JobScheduler.class);
+        Deencapsulation.setField(manager, "jobScheduler", scheduler);
+        Mockito.doAnswer(invocation -> {
+            Assertions.assertEquals(JobStatus.RUNNING, restored.getJobStatus());
+            Assertions.assertEquals(1, persisted.size());
+            restored.commonCreateTasks(TaskType.SCHEDULED, null);
+            return null;
+        }).when(scheduler).scheduleOneJob(restored);
+
+        manager.alterJobStatus(restored.getJobId(), JobStatus.RUNNING);
+
+        Mockito.verify(scheduler).scheduleOneJob(restored);
+        InsertTask worker = restored.getRunningTasks().get(0);
         try {
             worker.before();
             Assertions.assertEquals("external_source", ConnectContext.get().getDefaultCatalog());
+            Assertions.assertEquals("+07:00", ConnectContext.get().getSessionVariable().getTimeZone());
         } finally {
             worker.closeOrReleaseResources();
             connectContext.setThreadLocalInfo();

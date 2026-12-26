@@ -22,6 +22,7 @@ import org.apache.doris.job.base.JobExecuteType;
 import org.apache.doris.job.common.JobType;
 import org.apache.doris.job.common.TaskType;
 import org.apache.doris.job.disruptor.TimerJobEvent;
+import org.apache.doris.job.extensions.insert.InsertJob;
 import org.apache.doris.job.task.AbstractTask;
 
 import com.lmax.disruptor.WorkHandler;
@@ -71,6 +72,12 @@ public class DispatchTaskHandler<T extends AbstractJob> implements WorkHandler<T
                         ? streamingTaskProcessor : disruptorMap.get(jobType);
                 for (AbstractTask task : tasks) {
                     if (!processor.addTask(task)) {
+                        if (event.getJob() instanceof InsertJob
+                                && ((InsertJob) event.getJob()).isImmediateS3Job()) {
+                            // The one-time S3 claim is durable and cannot be retried.
+                            task.onFail(event.getJob().formatMsgWhenExecuteQueueFull(task.getTaskId()));
+                            continue;
+                        }
                         try {
                             task.cancel(true);
                         } finally {

@@ -95,6 +95,8 @@ public class InsertTask extends AbstractTask {
     @Setter
     private Long s3SqlMode;
     @Setter
+    private String s3TimeZone;
+    @Setter
     private String s3Catalog;
     private String currentDb;
     @SerializedName(value = "uif")
@@ -194,6 +196,9 @@ public class InsertTask extends AbstractTask {
         ctx = makeConnectContext(userIdentity, currentDb, s3Catalog);
         if (s3SqlMode != null) {
             ctx.getSessionVariable().setSqlMode(s3SqlMode);
+        }
+        if (s3TimeZone != null) {
+            ctx.getSessionVariable().setTimeZone(s3TimeZone);
         }
         OriginStatement originStatement = StringUtils.isNotEmpty(sql) ? new OriginStatement(sql, 0) : null;
         StatementContext statementContext = new StatementContext(ctx, originStatement);

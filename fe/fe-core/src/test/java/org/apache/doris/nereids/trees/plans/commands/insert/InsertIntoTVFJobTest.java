@@ -185,6 +185,8 @@ public class InsertIntoTVFJobTest extends TestWithFeService {
             Assertions.assertEquals(connectContext.getSessionVariable().getSqlMode(),
                     ((InsertJob) restored).getS3SqlMode().longValue());
             Assertions.assertEquals(connectContext.getDefaultCatalog(), ((InsertJob) restored).getS3Catalog());
+            Assertions.assertEquals(connectContext.getSessionVariable().getTimeZone(),
+                    ((InsertJob) restored).getS3TimeZone());
             Assertions.assertFalse(restored.getTvfInfo().toString().contains("unit-test-secret"));
             Assertions.assertFalse(restored.getCommonShowInfo().toString().contains("unit-test-secret"));
         }

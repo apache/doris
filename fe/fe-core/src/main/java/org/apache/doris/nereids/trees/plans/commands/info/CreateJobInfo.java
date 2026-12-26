@@ -298,10 +298,11 @@ public class CreateJobInfo {
      */
     private AbstractJob analyzeAndCreateInsertJob(String sql, String currentDbName,
             JobExecutionConfiguration jobExecutionConfiguration) throws UserException {
-        // Capture the namespace and parsing mode before statement hints can change the session.
+        // Capture the S3 job's session context before statement hints can change it.
         ConnectContext context = ConnectContext.get();
         String catalog = context.getDefaultCatalog();
         long sqlMode = context.getSessionVariable().getSqlMode();
+        String timeZone = context.getSessionVariable().getTimeZone();
         NereidsParser parser = new NereidsParser();
         LogicalPlan logicalPlan = parser.parseSingle(sql);
         try {
@@ -330,6 +331,7 @@ public class CreateJobInfo {
             if (logicalPlan instanceof InsertIntoTVFCommand) {
                 job.setS3SqlMode(sqlMode);
                 job.setS3Catalog(catalog);
+                job.setS3TimeZone(timeZone);
             }
             return job;
         } catch (Exception e) {

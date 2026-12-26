@@ -147,6 +147,9 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
     // Only immediate S3 jobs set this. Table INSERT jobs and old images keep the worker default.
     @SerializedName("s3SqlMode")
     private Long s3SqlMode;
+
+    @SerializedName("s3TimeZone")
+    private String s3TimeZone;
     @SerializedName("s3Catalog")
     private String s3Catalog;
     @SerializedName("s3ExecutionClaimed")
@@ -287,6 +290,7 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
             if (s3SqlMode != null) {
                 task.setS3SqlMode(s3SqlMode);
                 task.setS3Catalog(s3Catalog);
+                task.setS3TimeZone(s3TimeZone);
                 // commonCreateTasks holds the creation lock until recordTasks journals this claim.
                 // A retry with a new query id would append a second set of objects.
                 s3ExecutionClaimed = true;
@@ -363,6 +367,10 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
         // commonCreateTasks repeats this check under the same lock used to stop or pause the job.
         return (s3SqlMode == null || getJobStatus() == JobStatus.RUNNING)
                 && !s3ExecutionClaimed && CollectionUtils.isEmpty(getRunningTasks());
+    }
+
+    public boolean isImmediateS3Job() {
+        return s3SqlMode != null;
     }
 
     @Override
