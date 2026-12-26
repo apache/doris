@@ -374,14 +374,14 @@ final class LanceConnectorMetadata implements ConnectorMetadata, ConnectorSearch
     }
 
     /**
-     * Records the columns of a search that the engine reads by row id after merging the candidates: the backend
-     * that ran the search reads them, so they count toward the scan's backend requirements.
+     * Columns fetched after Top-N still count toward the scan's backend requirements.
      */
     @Override
     public ConnectorTableHandle applyTopnLazyMaterialization(ConnectorSession session, ConnectorTableHandle handle,
             List<String> lazyColumns) {
         return handle instanceof LanceSearchTableHandle
-                ? ((LanceSearchTableHandle) handle).withLazyColumns(lazyColumns) : handle;
+                ? ((LanceSearchTableHandle) handle).withLazyColumns(lazyColumns)
+                : ((LanceTableHandle) handle).withLazyColumns(lazyColumns);
     }
 
     // ========= MVCC =========

@@ -284,9 +284,24 @@ class LanceConnectorSearchTest {
         Assertions.assertEquals(LanceScanPlanProvider.ADDITIONAL_TYPES_SEMANTICS,
                 provider().getScanNodePropertiesResult(session, lazy, scanned, Optional.empty())
                         .getProperties().get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
-        // A plain table's handle is the connector's to keep.
-        Assertions.assertSame(TABLE, metadata().applyTopnLazyMaterialization(session, TABLE,
-                Collections.singletonList("null_col")));
+    }
+
+    @Test
+    void plainTopnPreservesPinnedSnapshotAndDeferredColumnRequirements() {
+        readInThisStatement(SCHEMA, null);
+        LanceTableHandle lazy = (LanceTableHandle) metadata().applyTopnLazyMaterialization(session, TABLE,
+                Collections.singletonList("null_col"));
+        Assertions.assertTrue(TABLE.getLazyColumns().isEmpty());
+        Assertions.assertNotEquals(TABLE, lazy);
+        LanceTableHandle pinned = lazy.withVersion(Optional.of("dev"), 7);
+        Assertions.assertEquals(Optional.of("dev"), pinned.getBranch());
+        Assertions.assertEquals(7, pinned.getVersion().getAsLong());
+        Assertions.assertEquals(Collections.singletonList("null_col"), pinned.getLazyColumns());
+        Assertions.assertEquals(lazy, pinned.unpinned());
+        Assertions.assertEquals(LanceScanPlanProvider.ADDITIONAL_TYPES_SEMANTICS,
+                provider().getScanNodePropertiesResult(session, lazy,
+                        Collections.singletonList(new NamedColumnHandle("id")), Optional.empty())
+                        .getProperties().get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
     }
 
     @Test

@@ -250,6 +250,9 @@ Status LanceTableReader::prepare_split(const SplitReadOptions& options) {
 
     if (_search_kind != SearchKind::NORMAL) {
         RETURN_IF_ERROR(require_fixed_version(_scan_params->lance_scan_params, "search split"));
+    } else if (_record_batch_converter.requires_global_rowid()) {
+        // A latest-version scan could produce row IDs from a different snapshot than take_rows.
+        RETURN_IF_ERROR(require_fixed_version(_scan_params->lance_scan_params, "row-id scan"));
     }
     RETURN_IF_ERROR(_ensure_dataset_open());
     RETURN_IF_ERROR(_open_scanner(options.current_range));
