@@ -21,8 +21,11 @@ import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -62,6 +65,107 @@ import java.util.stream.Collectors;
  * array — value-identical to legacy Gson).
  */
 public class IcebergPartitionUtilsTest {
+
+    @Test
+    public void rangeRowsUsePartitionCountsAndThePinnedSnapshot() {
+        PartitionSpec spec = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, spec);
+        appendRangeFile(table, spec, "ts_day=1970-04-11", 100);
+        appendRangeFile(table, spec, "ts_day=1970-07-20", 10);
+        long beforeAppend = table.currentSnapshot().snapshotId();
+        appendRangeFile(table, spec, "ts_day=1970-10-28", 1);
+        List<ConnectorMvccPartition> current = IcebergPartitionUtils
+                .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
+        Assertions.assertEquals(Arrays.asList(100L, 10L, 1L),
+                current.stream().map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+        List<ConnectorMvccPartition> unpinned =
+                IcebergPartitionUtils.buildMvccPartitionView(table, -1).getPartitions();
+        Assertions.assertEquals(3, unpinned.size());
+        Assertions.assertTrue(unpinned.stream().allMatch(part -> part.getRowCount() == ConnectorPartitionInfo.UNKNOWN));
+        List<ConnectorMvccPartition> pinned =
+                IcebergPartitionUtils.buildMvccPartitionView(table, beforeAppend).getPartitions();
+        Assertions.assertEquals(Arrays.asList(100L, 10L),
+                pinned.stream().map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+    }
+
+    @Test
+    public void nullDatePartitionDisablesRowsForEveryRange() {
+        Schema schema = new Schema(Types.NestedField.optional(1, "dt", Types.DateType.get()));
+        PartitionSpec day = PartitionSpec.builderFor(schema).day("dt").build();
+        Table table = tableWith(schema, day);
+        appendRangeFile(table, day, "dt_day=2024-01-01", 1);
+        long beforeNull = table.currentSnapshot().snapshotId();
+        DataFile nullPartition = DataFiles.builder(day).withPath("s3://b/null.parquet").withFileSizeInBytes(100)
+                .withRecordCount(2000).withPartition(new PartitionData(day.partitionType()))
+                .withFormat(FileFormat.PARQUET).build();
+        table.newAppend().appendFile(nullPartition).commit();
+
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils
+                .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
+        Assertions.assertEquals(2, parts.size());
+        ConnectorMvccPartition nullRange = parts.stream()
+                .filter(part -> part.getName().equals("dt_day=null")).findFirst().orElseThrow();
+        Assertions.assertEquals(Collections.singletonList("0000-01-01"), nullRange.getLowerBound());
+        Assertions.assertTrue(nullRange.getUpperBound().isEmpty());
+        Assertions.assertEquals(Arrays.asList(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
+                parts.stream().map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+        Assertions.assertEquals(1, IcebergPartitionUtils.buildMvccPartitionView(table, beforeNull)
+                .getPartitions().get(0).getRowCount());
+    }
+
+    @Test
+    public void expiredOriginInSingleSpecKeepsRangeCounts() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        appendRangeFile(table, day, "ts_day=2024-02-12", 2000);
+        long origin = table.currentSnapshot().snapshotId();
+        appendRangeFile(table, day, "ts_day=2024-03-01", 1);
+        table.expireSnapshots().expireSnapshotId(origin).cleanExpiredFiles(false).commit();
+
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils
+                .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
+        Assertions.assertEquals(Arrays.asList(2000L, 1L),
+                parts.stream().map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+    }
+
+    @Test
+    public void positionDeletesMakePartitionRowsUnknown() {
+        assertDeleteMakesRowsUnknown(false);
+    }
+
+    @Test
+    public void equalityDeletesMakePartitionRowsUnknown() {
+        assertDeleteMakesRowsUnknown(true);
+    }
+
+    private static DataFile appendRangeFile(Table table, PartitionSpec spec, String partitionPath, long rows) {
+        DataFile file = DataFiles.builder(spec).withPath("s3://b/" + partitionPath + "/" + rows + ".parquet")
+                .withFileSizeInBytes(100).withRecordCount(rows).withPartitionPath(partitionPath)
+                .withFormat(FileFormat.PARQUET).build();
+        table.newAppend().appendFile(file).commit();
+        return file;
+    }
+
+    private void assertDeleteMakesRowsUnknown(boolean equality) {
+        PartitionSpec spec = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test-deletes", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        Table table = catalog.createTable(TableIdentifier.of("db1", "t"), RELATED_SCHEMA, spec,
+                Collections.singletonMap("format-version", "2"));
+        DataFile data = appendRangeFile(table, spec, "ts_day=1970-04-11", 10);
+        appendRangeFile(table, spec, "ts_day=1970-07-20", 1);
+        FileMetadata.Builder builder = equality ? FileMetadata.deleteFileBuilder(spec).ofEqualityDeletes(1)
+                : FileMetadata.deleteFileBuilder(spec).ofPositionDeletes();
+        DeleteFile delete = builder.withPath("s3://b/delete.parquet").withFileSizeInBytes(100)
+                .withRecordCount(1).withPartition(data.partition()).withFormat(FileFormat.PARQUET).build();
+        table.newRowDelta().addDeletes(delete).commit();
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils
+                .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
+        Assertions.assertEquals(2, parts.size());
+        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, parts.get(0).getRowCount());
+        Assertions.assertEquals(1, parts.get(1).getRowCount());
+    }
 
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
@@ -889,7 +993,7 @@ public class IcebergPartitionUtilsTest {
             long lastUpdateTime, long lastSnapshotId) {
         return new IcebergPartitionUtils.RangeBuild(name, lower, upper,
                 Collections.singletonList(lower.toString()), Collections.singletonList(upper.toString()),
-                lastUpdateTime, lastSnapshotId);
+                lastUpdateTime, lastSnapshotId, ConnectorPartitionInfo.UNKNOWN);
     }
 
     @Test
