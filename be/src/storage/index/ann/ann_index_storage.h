@@ -34,7 +34,8 @@ namespace doris::segment_v2 {
 // Where an ANN index keeps its bytes: a few named files, each written once from the front and then
 // only read. faiss needs no more of a store than that. It serializes an index as one stream
 // (ann.faiss), and IVF_ON_DISK adds a second file whose lists it reads at random offsets while it
-// searches (ann.ivfdata). This header is all the ANN code sees of storage; the index file formats
+// searches (ann.ivfdata). An optional ann.ivfmap maps segment rows to their lists.
+// This header is all the ANN code sees of storage; the index file formats
 // implement it (V1 and V2 in inverted/clucene/lucene_ann_store.h, SNII in
 // inverted/snii/snii_ann_store.h).
 
@@ -75,6 +76,7 @@ public:
 class AnnIndexSource {
 public:
     virtual ~AnnIndexSource() = default;
+    virtual Result<bool> has_file(std::string_view name) const = 0;
     virtual Result<std::unique_ptr<AnnIndexInput>> open_input(std::string_view name) = 0;
     virtual std::string debug_string() const = 0;
 };

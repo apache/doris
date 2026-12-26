@@ -82,6 +82,7 @@ public:
         _log->emplace_back("source");
     }
 
+    Result<bool> has_file(std::string_view name) const override { return _source->has_file(name); }
     Result<std::unique_ptr<segment_v2::AnnIndexInput>> open_input(std::string_view name) override {
         auto input = _source->open_input(name);
         DORIS_CHECK(input.has_value()) << input.error();
@@ -179,7 +180,7 @@ TEST(AnnTopNLimitTest, BoundsWideLimitsBeforeSearchingRealIndexes) {
         auto* checked_index = index.get();
         TabletIndex meta;
         meta._properties = {{"index_type", "hnsw"}, {"metric_type", "l2_distance"}, {"dim", "2"}};
-        AnnIndexReader reader(&meta, nullptr);
+        AnnIndexReader reader(&meta, nullptr, "", 0, rows);
         reader._vector_index = std::move(index);
         reader._index_type = type == FaissBuildParameter::IndexType::HNSW ? AnnIndexType::HNSW
                              : type == FaissBuildParameter::IndexType::IVF
@@ -233,9 +234,8 @@ TEST_F(AnnIndexReaderTest, AllEmptyRangeResultsRespectDistanceContract) {
             auto index = std::make_unique<FaissVectorIndex>();
             index->build(build);
             ASSERT_TRUE(index->add_with_ids(0, nullptr, nullptr).ok());
-            AnnIndexReader reader(_tablet_index.get(), _mock_index_file_reader);
+            AnnIndexReader reader(_tablet_index.get(), _mock_index_file_reader, "", 0, 3);
             reader._vector_index = std::move(index);
-            reader._rows_of_segment = 3;
             reader._index_type = type == FaissBuildParameter::IndexType::HNSW ? AnnIndexType::HNSW
                                  : type == FaissBuildParameter::IndexType::IVF
                                          ? AnnIndexType::IVF
@@ -269,7 +269,7 @@ TEST_F(AnnIndexReaderTest, AllEmptyRangeResultsRespectDistanceContract) {
 
 TEST_F(AnnIndexReaderTest, TestConstructor) {
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(_tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 0);
 
     EXPECT_NE(reader, nullptr);
     EXPECT_EQ(reader->get_index_id(), 1);
@@ -287,7 +287,7 @@ TEST_F(AnnIndexReaderTest, TestConstructorWithDifferentMetrics) {
     tablet_index->_index_id = 2;
 
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 0);
 
     EXPECT_EQ(reader->get_metric_type(), segment_v2::AnnIndexMetric::IP);
     EXPECT_EQ(reader->get_index_id(), 2);
@@ -305,7 +305,7 @@ TEST_F(AnnIndexReaderTest, TestConstructorWithIVF) {
     tablet_index->_index_id = 3;
 
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 0);
     reader->_index_type = segment_v2::AnnIndexType::IVF;
 
     EXPECT_EQ(reader->get_index_id(), 3);
@@ -316,7 +316,7 @@ TEST_F(AnnIndexReaderTest, TestConstructorWithIVF) {
 TEST_F(AnnIndexReaderTest, TestNewIterator) {
     // TODO: Fix if we using unique_ptr here.
     auto reader = std::make_shared<segment_v2::AnnIndexReader>(_tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 0);
 
     std::unique_ptr<segment_v2::IndexIterator> iterator;
     Status status = reader->new_iterator(&iterator);
@@ -331,7 +331,7 @@ TEST_F(AnnIndexReaderTest, TestNewIterator) {
 
 TEST_F(AnnIndexReaderTest, TestLoadIndexSuccess) {
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(_tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 0);
 
     // Mock successful index file operations
     EXPECT_CALL(*_mock_index_file_reader, init(testing::_, testing::_))
@@ -356,7 +356,7 @@ TEST_F(AnnIndexReaderTest, TestLoadIndexSuccess) {
 TEST_F(AnnIndexReaderTest, TestLoadIndexFailureInit) {
     auto column_reader = std::make_shared<segment_v2::ColumnReader>();
     auto reader = std::make_shared<segment_v2::AnnIndexReader>(_tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 0);
     column_reader->_index_readers.emplace(_tablet_index->index_id(), reader);
 
     EXPECT_CALL(*_mock_index_file_reader, init(testing::_, testing::_))
@@ -374,7 +374,7 @@ TEST_F(AnnIndexReaderTest, TestLoadIndexFailureInit) {
 
 TEST_F(AnnIndexReaderTest, TestLoadIndexFailureOpen) {
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(_tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 0);
 
     // Mock successful init but failed open
     EXPECT_CALL(*_mock_index_file_reader, init(testing::_, testing::_))
@@ -394,7 +394,7 @@ TEST_F(AnnIndexReaderTest, TestLoadIndexFailureOpen) {
 
 TEST_F(AnnIndexReaderTest, TestQueryWithoutLoadIndex) {
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(_tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 3);
 
     // Set up _vector_index manually to bypass load_index for testing
     auto doris_faiss_vector_index = std::make_unique<doris::segment_v2::FaissVectorIndex>();
@@ -448,7 +448,7 @@ TEST_F(AnnIndexReaderTest, TestQueryIVFWithoutLoadIndex) {
     tablet_index->_properties = properties;
 
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 3);
 
     // Set up _vector_index manually to bypass load_index for testing
     auto doris_faiss_vector_index = std::make_unique<doris::segment_v2::FaissVectorIndex>();
@@ -492,7 +492,7 @@ TEST_F(AnnIndexReaderTest, TestQueryIVFWithoutLoadIndex) {
 
 TEST_F(AnnIndexReaderTest, TestRangeSearchWithoutLoadIndex) {
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(_tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 3);
 
     // Set up _vector_index manually to bypass load_index for testing
     auto doris_faiss_vector_index = std::make_unique<doris::segment_v2::FaissVectorIndex>();
@@ -547,7 +547,7 @@ TEST_F(AnnIndexReaderTest, TestRangeSearchIVFWithoutLoadIndex) {
     tablet_index->_properties = properties;
 
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 3);
 
     // Set up _vector_index manually to bypass load_index for testing
     auto doris_faiss_vector_index = std::make_unique<doris::segment_v2::FaissVectorIndex>();
@@ -593,7 +593,7 @@ TEST_F(AnnIndexReaderTest, TestRangeSearchIVFWithoutLoadIndex) {
 
 TEST_F(AnnIndexReaderTest, TestRangeSearchWithDifferentParameters) {
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(_tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 2);
 
     // Set up _vector_index manually
     auto doris_faiss_vector_index = std::make_unique<doris::segment_v2::FaissVectorIndex>();
@@ -678,7 +678,7 @@ TEST_F(AnnIndexReaderTest, TestWithInnerProductMetric) {
     tablet_index->_index_id = 1;
 
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(tablet_index.get(),
-                                                               _mock_index_file_reader);
+                                                               _mock_index_file_reader, "", 0, 2);
 
     EXPECT_EQ(reader->get_metric_type(), segment_v2::AnnIndexMetric::IP);
 
@@ -728,9 +728,10 @@ TEST_F(AnnIndexReaderTest, AnnIndexReaderRangeSearch) {
         index_properties["dim"] = "128";
         std::unique_ptr<doris::TabletIndex> index_meta = std::make_unique<doris::TabletIndex>();
         index_meta->_properties = index_properties;
+        constexpr size_t num_vectors = 1000;
         auto mock_index_file_reader = std::make_shared<MockIndexFileReader>();
         auto ann_index_reader = std::make_unique<segment_v2::AnnIndexReader>(
-                index_meta.get(), mock_index_file_reader);
+                index_meta.get(), mock_index_file_reader, "", 0, num_vectors);
         doris::vector_search_utils::IndexType index_type =
                 doris::vector_search_utils::IndexType::HNSW;
         const size_t dim = 128;
@@ -738,11 +739,10 @@ TEST_F(AnnIndexReaderTest, AnnIndexReaderRangeSearch) {
         auto doris_faiss_index = doris::vector_search_utils::create_doris_index(index_type, dim, m);
         auto native_faiss_index =
                 doris::vector_search_utils::create_native_index(index_type, dim, m);
-        const size_t num_vectors = 1000;
         auto vectors = doris::vector_search_utils::generate_test_vectors_matrix(num_vectors, dim);
         doris::vector_search_utils::add_vectors_to_indexes_serial_mode(
                 doris_faiss_index.get(), native_faiss_index.get(), vectors);
-        std::ignore = save_to_directory(doris_faiss_index.get(), this->_ram_dir);
+        std::ignore = save_to_directory(doris_faiss_index.get(), this->_ram_dir, num_vectors);
         std::vector<float> query_value = vectors[0];
         const float radius = doris::vector_search_utils::get_radius_from_matrix(query_value.data(),
                                                                                 dim, vectors, 0.3);
@@ -804,9 +804,10 @@ TEST_F(AnnIndexReaderTest, AnnIndexReaderIVFRangeSearch) {
     index_properties["quantizer"] = "flat";
     std::unique_ptr<doris::TabletIndex> index_meta = std::make_unique<doris::TabletIndex>();
     index_meta->_properties = index_properties;
+    constexpr size_t num_vectors = 1000;
     auto mock_index_file_reader = std::make_shared<MockIndexFileReader>();
-    auto ann_index_reader =
-            std::make_unique<segment_v2::AnnIndexReader>(index_meta.get(), mock_index_file_reader);
+    auto ann_index_reader = std::make_unique<segment_v2::AnnIndexReader>(
+            index_meta.get(), mock_index_file_reader, "", 0, num_vectors);
     ann_index_reader->_index_type = segment_v2::AnnIndexType::IVF;
 
     // Create and set up IVF index
@@ -819,13 +820,12 @@ TEST_F(AnnIndexReaderTest, AnnIndexReaderIVFRangeSearch) {
     build_params.quantizer = doris::segment_v2::FaissBuildParameter::Quantizer::FLAT;
     doris_faiss_index->build(build_params);
 
-    const size_t num_vectors = 1000;
     auto vectors = doris::vector_search_utils::generate_test_vectors_matrix(num_vectors, 32);
     for (const auto& vec : vectors) {
         doris_faiss_index->add(1, vec.data());
     }
 
-    std::ignore = save_to_directory(doris_faiss_index.get(), this->_ram_dir);
+    std::ignore = save_to_directory(doris_faiss_index.get(), this->_ram_dir, num_vectors);
     std::vector<float> query_value = vectors[0];
     const float radius = doris::vector_search_utils::get_radius_from_matrix(query_value.data(), 32,
                                                                             vectors, 0.3F);
@@ -877,7 +877,7 @@ TEST_F(AnnIndexReaderTest, IvfOnDiskIndexIsDestroyedBeforeItsSource) {
         builder.build(params);
         ASSERT_TRUE(builder.train(kRows, vectors.data()).ok());
         ASSERT_TRUE(builder.add(kRows, vectors.data()).ok());
-        ASSERT_TRUE(save_to_directory(&builder, _ram_dir).ok());
+        ASSERT_TRUE(save_to_directory(&builder, _ram_dir, kRows).ok());
     }
 
     TabletIndex index_meta;
@@ -899,7 +899,8 @@ TEST_F(AnnIndexReaderTest, IvfOnDiskIndexIsDestroyedBeforeItsSource) {
                                 std::make_unique<segment_v2::LuceneAnnSource>(_ram_dir), &log);
                     }));
     {
-        auto reader = std::make_shared<segment_v2::AnnIndexReader>(&index_meta, file_reader);
+        auto reader = std::make_shared<segment_v2::AnnIndexReader>(&index_meta, file_reader, "", 0,
+                                                                   kRows);
         io::IOContext io_ctx;
         ASSERT_TRUE(reader->load_index(&io_ctx).ok());
 
@@ -916,10 +917,11 @@ TEST_F(AnnIndexReaderTest, IvfOnDiskIndexIsDestroyedBeforeItsSource) {
         ASSERT_TRUE(reader->query(&io_ctx, &param, &stats).ok());
         // The search went to ann.ivfdata, through the input the index still holds.
         EXPECT_GT(stats.ivf_on_disk_cache_miss_cnt.value(), 0);
-        // ann.faiss was read and closed by the load; ann.ivfdata stays open in the index.
+        // The index keeps the postings and the lazy row-to-list map open.
         EXPECT_EQ(log, TeardownLog({"input ann.faiss"}));
     }
-    EXPECT_EQ(log, TeardownLog({"input ann.faiss", "input ann.ivfdata", "source"}));
+    EXPECT_EQ(log,
+              TeardownLog({"input ann.faiss", "input ann.ivfdata", "input ann.ivfmap", "source"}));
 }
 
 } // namespace doris

@@ -303,7 +303,7 @@ Status AnnIndexColumnWriter::_build_and_save(Int64 min_train_rows, Int64 effecti
         PODArray<float> empty_buffered_vectors;
         _buffered_vectors.swap(empty_buffered_vectors);
     }
-    Status status = _vector_index->save(_sink.get());
+    Status status = _vector_index->save(_sink.get(), cast_set<size_t>(_num_rows_in_data_file));
     if (!status.ok()) {
         // A failed save keeps whatever it managed to write, and under SNII that is
         // an ANN-sized staging file plus its descriptor. Nothing downstream
