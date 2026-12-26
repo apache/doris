@@ -22,20 +22,27 @@
 #include <numeric>
 #include <optional>
 
+#include "bvar/bvar.h"
 #include "common/config.h"
+#include "common/consts.h"
 #include "common/object_pool.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type_serde/data_type_serde.h"
 #include "load/delta_writer/delta_writer_context.h"
 #include "load/memtable/memtable.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
+#include "storage/rowset/rowset_writer_context.h"
 #include "storage/sparse_flush_output.h"
+#include "storage/transform/block_transform.h"
 #include "storage/utils.h"
 #include "testutil/desc_tbl_builder.h"
+#include "util/jsonb/serialize.h"
 
 namespace doris {
 
@@ -103,7 +110,8 @@ protected:
         return schema;
     }
 
-    TupleDescriptor* create_tuple(bool with_sequence = false, bool with_row_lsn = false) {
+    TupleDescriptor* create_tuple(bool with_sequence = false, bool with_row_lsn = false,
+                                  bool with_row_store = false) {
         auto int_type = std::make_shared<DataTypeInt32>();
         auto bigint_type = std::make_shared<DataTypeInt64>();
         auto string_type = std::make_shared<DataTypeString>();
@@ -118,6 +126,9 @@ protected:
         if (with_row_lsn) {
             tuple << std::make_tuple(bigint_type, ROW_LSN_COL);
         }
+        if (with_row_store) {
+            tuple << std::make_tuple(string_type, BeConsts::ROW_STORE_COL);
+        }
         return builder.build()->get_tuple_descriptor(0);
     }
 
@@ -128,11 +139,19 @@ protected:
         for (const auto* slot : tuple->slots()) {
             block.insert({slot->get_empty_mutable_column(), slot->type(), slot->col_name()});
         }
+        return fill_block(std::move(block), rows, non_null_every, duplicate_keys, dense_after);
+    }
+
+    static Block fill_block(Block block, size_t rows, size_t non_null_every, bool duplicate_keys,
+                            size_t dense_after = std::numeric_limits<size_t>::max()) {
         {
             auto column_guard = block.mutate_columns_scoped();
             auto& columns = column_guard.mutable_columns();
             auto& fixed = assert_cast<ColumnNullable&>(*columns[1]);
             auto& string = assert_cast<ColumnNullable&>(*columns[2]);
+            for (size_t cid = 3; cid < columns.size(); ++cid) {
+                columns[cid]->insert_many_defaults(rows);
+            }
             for (size_t i = 0; i < rows; ++i) {
                 const int32_t key = duplicate_keys ? static_cast<int32_t>(i % 7)
                                                    : static_cast<int32_t>(rows - i);
@@ -391,6 +410,116 @@ protected:
         ASSERT_NO_FATAL_FAILURE(check_winner_rows(*expected.block, actual, with_sequence));
     }
 
+    TabletSchemaSPtr create_hidden_row_store_schema(KeysType keys_type) {
+        auto pb = create_schema_pb(keys_type);
+        pb.set_store_row_column(false);
+        auto* row_store = pb.add_column();
+        row_store->CopyFrom(pb.column(2));
+        row_store->set_unique_id(4);
+        row_store->set_name(BeConsts::ROW_STORE_COL);
+        row_store->set_visible(false);
+        row_store->set_is_nullable(false);
+        pb.set_next_column_unique_id(5);
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(pb);
+        return schema;
+    }
+
+    static void insert_row_store_samples(const TabletSchema& schema, const Block& input,
+                                         MemTable& dense, MemTable& memtable) {
+        TabletAddRowsPayload rows;
+        rows.row_idxs.resize(input.rows());
+        std::iota(rows.row_idxs.begin(), rows.row_idxs.end(), 0);
+        ASSERT_TRUE(dense.insert(&input, rows).ok());
+        ASSERT_TRUE(memtable.insert(&input, rows).ok());
+        const bool mow = schema.keys_type() == UNIQUE_KEYS;
+        if (mow) {
+            // Replace key 2 with a value and key 1 with NULL after sampling.
+            auto updates = fill_block(schema.create_storage_block(), 2, 2, false);
+            TabletAddRowsPayload update_rows {.row_idxs = {0, 1}};
+            ASSERT_TRUE(dense.insert(&updates, update_rows).ok());
+            ASSERT_TRUE(memtable.insert(&updates, update_rows).ok());
+        }
+        EXPECT_EQ(memtable.sparse_flush_capability_for_test(mow ? 2 : 0).reason,
+                  SparseFlushCapabilityReason::ROW_STORE);
+        EXPECT_EQ(memtable.stat().sparse_candidate_columns, 0);
+        EXPECT_EQ(memtable.stat().sparse_encoded_columns, 0);
+        ASSERT_FALSE(memtable._enable_sparse);
+    }
+
+    void check_row_store_output(const TabletSchema& schema, size_t rows, const Block& expected,
+                                const MemTableFlushOutput& actual) {
+        ASSERT_EQ(actual.sparse_attachment, nullptr);
+        ASSERT_EQ(actual.block->rows(), rows);
+        ASSERT_EQ(actual.block->columns(), schema.num_columns());
+        for (size_t cid = 0; cid < actual.block->columns(); ++cid) {
+            ASSERT_EQ(actual.block->get_by_position(cid).column->size(), rows);
+        }
+        const bool mow = schema.keys_type() == UNIQUE_KEYS;
+        const auto& fixed =
+                assert_cast<const ColumnNullable&>(*actual.block->get_by_position(1).column);
+        EXPECT_EQ(fixed.is_null_at(0), mow);
+        EXPECT_EQ(fixed.is_null_at(1), !mow);
+        ASSERT_NO_FATAL_FAILURE(expect_same(expected, *actual.block));
+    }
+
+    void check_row_store_jsonb(const TabletSchemaSPtr& schema, Block& block, Block& expected) {
+        RowsetWriterContext writer;
+        writer.tablet_schema = schema;
+        writer.write_type = DataWriteType::TYPE_DIRECT;
+        writer.enable_unique_key_merge_on_write = schema->keys_type() == UNIQUE_KEYS;
+        segment_v2::TransformExecContext ctx;
+        ctx.tablet_schema = schema;
+        ctx.write_type = writer.write_type;
+        ctx.rowset_ctx = &writer;
+        ASSERT_TRUE(segment_v2::build_transform_chain(writer).apply(ctx, &block).ok());
+        ASSERT_NE(ctx.derived_column.second, nullptr);
+        ASSERT_EQ(ctx.derived_column.first, 3);
+        ASSERT_NE(check_and_get_column<ColumnString>(*block.get_by_position(3).column), nullptr);
+        ASSERT_TRUE(segment_v2::materialize_derived_columns(ctx.derived_column, &block).ok());
+        const auto& jsonb = assert_cast<const ColumnString&>(*block.get_by_position(3).column);
+        ASSERT_EQ(jsonb.size(), expected.rows());
+        Block decoded = schema->create_storage_block({0, 1, 2});
+        auto serdes = create_data_type_serdes(decoded.get_data_types());
+        ASSERT_TRUE(JsonbSerializeUtil::jsonb_to_block(serdes, jsonb, {{1, 0}, {2, 1}, {3, 2}},
+                                                       decoded, std::vector<std::string>(3), {})
+                            .ok());
+        expected.erase(3);
+        ASSERT_NO_FATAL_FAILURE(expect_same(expected, decoded));
+    }
+
+    void check_row_store_flush(const TabletSchemaSPtr& schema, size_t rows, MemTable& dense,
+                               MemTable& memtable) {
+        MemTableFlushOutput expected;
+        MemTableFlushOutput actual;
+        ASSERT_TRUE(dense.to_flush_output(&expected).ok());
+        ASSERT_TRUE(memtable.to_flush_output(&actual).ok());
+        EXPECT_EQ(memtable.stat().merged_rows, schema->keys_type() == UNIQUE_KEYS ? 2 : 0);
+        ASSERT_NO_FATAL_FAILURE(check_row_store_output(*schema, rows, *expected.block, actual));
+        ASSERT_NO_FATAL_FAILURE(check_row_store_jsonb(schema, *actual.block, *expected.block));
+    }
+
+    void check_hidden_row_store(KeysType keys_type) {
+        SCOPED_ATTACH_TASK(_resource_ctx);
+        auto schema = create_hidden_row_store_schema(keys_type);
+        ASSERT_TRUE(schema->exist_column(BeConsts::ROW_STORE_COL));
+        ASSERT_FALSE(schema->has_row_store_for_all_columns());
+        ASSERT_TRUE(schema->row_columns_uids().empty());
+        auto* tuple = create_tuple(false, false, /*with_row_store=*/true);
+        const bool mow = keys_type == UNIQUE_KEYS;
+        config::enable_sparse_memtable = false;
+        MemTable dense(1, schema, &tuple->slots(), tuple, mow, nullptr, _resource_ctx);
+        config::enable_sparse_memtable = true;
+        MemTable memtable(1, schema, &tuple->slots(), tuple, mow, nullptr, _resource_ctx);
+        // The test descriptor builder marks every slot nullable. Use the storage
+        // schema for the generator's non-nullable STRING destination.
+        // Descending keys 4096..1. Row 4095 (key 1) has a value and key 2 is NULL.
+        auto input =
+                fill_block(schema->create_storage_block(), kSparseMemtableSampleRows, 21, false);
+        ASSERT_NO_FATAL_FAILURE(insert_row_store_samples(*schema, input, dense, memtable));
+        ASSERT_NO_FATAL_FAILURE(check_row_store_flush(schema, input.rows(), dense, memtable));
+    }
+
     void check_duplicate_fallback(bool with_map) {
         auto* tuple = create_tuple();
         auto input = create_block(tuple, kSparseMemtableSampleRows, 20, true);
@@ -644,7 +773,18 @@ TEST_F(MemTableSparseTest, DisabledByDefaultKeepsDenseRepresentation) {
     auto* tuple = create_tuple();
     auto input = create_block(tuple, 200, 20, false);
     MemTableStat stat;
-    static_cast<void>(run(DUP_KEYS, input, false, &stat, nullptr, 20));
+    auto fallbacks = [] {
+        return bvar::Variable::describe_exposed("sparse_memtable_flush_fallbacks");
+    };
+    const auto before = fallbacks();
+    ASSERT_FALSE(before.empty());
+    config::sparse_memtable_materialize_limit_bytes = 1;
+    bool need_flush = false;
+    static_cast<void>(run(DUP_KEYS, input, false, &stat, &need_flush, 20));
+    EXPECT_FALSE(need_flush);
+    EXPECT_EQ(fallbacks(), before);
+    EXPECT_GT(stat.sparse_dense_equivalent_bytes, 0);
+    EXPECT_GT(stat.sparse_actual_bytes_at_flush, 0);
     EXPECT_EQ(stat.sparse_candidate_columns, 0);
     EXPECT_EQ(stat.sparse_encoded_columns, 0);
     EXPECT_EQ(stat.sparse_fallback_columns, 0);
@@ -653,6 +793,15 @@ TEST_F(MemTableSparseTest, DisabledByDefaultKeepsDenseRepresentation) {
     MemTableStat unsupported_stat;
     static_cast<void>(run(DUP_KEYS, input, true, &unsupported_stat, nullptr, 20, true));
     EXPECT_EQ(unsupported_stat.sparse_candidate_columns, 0);
+    EXPECT_EQ(fallbacks(), std::to_string(std::stoull(before) + 1));
+}
+
+TEST_F(MemTableSparseTest, HiddenRowStoreKeepsDupKeysDense) {
+    ASSERT_NO_FATAL_FAILURE(check_hidden_row_store(DUP_KEYS));
+}
+
+TEST_F(MemTableSparseTest, HiddenRowStoreKeepsUniqueMowWinnersDense) {
+    ASSERT_NO_FATAL_FAILURE(check_hidden_row_store(UNIQUE_KEYS));
 }
 
 TEST_F(MemTableSparseTest, EnableConfigurationIsSnapshottedAtConstruction) {

@@ -163,6 +163,11 @@ Status ColumnWriter::append_sparse_scalar(const IColumn& values, std::span<const
                                           size_t row_pos, size_t num_rows) {
     DORIS_CHECK_EQ(values.size(), rowids.size());
     const size_t end = row_pos + num_rows;
+    // CHAR conversion pads the whole run into a scratch buffer of rows * length
+    // bytes. Keep the former 4096-row batch bound only for that conversion.
+    constexpr size_t max_char_rows = 4096;
+    const size_t max_run =
+            get_column()->type() == FieldType::OLAP_FIELD_TYPE_CHAR ? max_char_rows : num_rows;
     // Keep absolute value offsets. With rowids [0,3,4,7], the slice [2,6)
     // writes one NULL, values[1..2] in one append, and one trailing NULL.
     size_t next_row = row_pos;
@@ -173,8 +178,9 @@ Status ColumnWriter::append_sparse_scalar(const IColumn& values, std::span<const
         if (row > next_row) {
             RETURN_IF_ERROR(append_nulls(row - next_row));
         }
+        const size_t limit = std::min({max_run, rowids.size() - index, end - row});
         size_t run = 1;
-        while (index + run < rowids.size() && row + run < end && rowids[index + run] == row + run) {
+        while (run < limit && rowids[index + run] == row + run) {
             ++run;
         }
         RETURN_IF_ERROR(append(values, index, run));

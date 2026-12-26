@@ -39,6 +39,7 @@
 #include "common/consts.h"
 #include "core/block/block.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/field.h"
 #include "io/fs/local_file_system.h"
@@ -297,7 +298,7 @@ public:
     Status append(const IColumn& column, size_t pos, size_t count) override {
         EXPECT_EQ(&column, expected);
         calls.emplace_back(pos, count);
-        return value_status;
+        return pos >= fail_from ? value_status : Status::OK();
     }
     Status append_nulls(size_t count) override {
         calls.emplace_back(-1, count);
@@ -307,6 +308,7 @@ public:
         return null_status;
     }
     bool throw_on_gap = false;
+    size_t fail_from = 0;
     const IColumn* expected = nullptr;
     std::vector<std::pair<int64_t, size_t>> calls;
     Status null_status;
@@ -796,6 +798,46 @@ TEST_F(VerticalSegmentWriterWritePathsTest, SparseScalarAppendsBorrowValuesAndPr
     EXPECT_EQ(writer.calls, expected);
 
     check_sparse_append_errors(*attachment, writer, *prototype);
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, SparseCharBoundsLongValueRuns) {
+    auto schema = create_schema(DUP_KEYS, false);
+    schema->mutable_column(1).set_type(FieldType::OLAP_FIELD_TYPE_CHAR);
+    schema->mutable_column(1).set_length(255);
+    auto holder = make_writer(schema, false, "sparse_char");
+    ASSERT_TRUE(holder->writer->init({0, 1}, true).ok());
+    const auto& scalar =
+            static_cast<const ScalarColumnWriter&>(*holder->writer->_column_writers[1]);
+    RecordingScalarWriter writer(scalar._opts, schema->columns()[1], holder->file_writer.get());
+
+    SparseFlushOutput::Columns columns(2);
+    auto sparse = std::make_unique<SparseFlushOutput::Column>();
+    sparse->row_count = 4111;
+    sparse->rowids.push_back(0);
+    for (uint32_t row = 4; row < 4103; ++row) {
+        sparse->rowids.push_back(row);
+    }
+    sparse->rowids.push_back(4105);
+    sparse->rowids.push_back(4110);
+    sparse->values = ColumnString::create();
+    sparse->values->insert_many_defaults(sparse->rowids.size());
+    writer.expected = sparse->values.get();
+    columns[1] = std::move(sparse);
+    std::shared_ptr<const SparseFlushOutput> attachment;
+    ASSERT_TRUE(SparseFlushOutput::create(std::move(columns), &attachment).ok());
+    auto prototype = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    // Slice [2, 4108) excludes both outer values. Split the 4099-row run
+    // at the padding limit, retaining offsets into the original values.
+    auto append = [&] { return attachment->append_to(1, 2, 4106, *prototype, writer); };
+    ASSERT_TRUE(append().ok());
+    const decltype(writer.calls) expected = {{-1, 2}, {1, 4096}, {4097, 3},
+                                             {-1, 2}, {4100, 1}, {-1, 2}};
+    EXPECT_EQ(writer.calls, expected);
+    writer.calls.clear();
+    writer.fail_from = 4097;
+    writer.value_status = Status::InternalError("second CHAR batch failed");
+    EXPECT_TRUE(append().is<ErrorCode::INTERNAL_ERROR>());
+    EXPECT_EQ(writer.calls, decltype(writer.calls)(expected.begin(), expected.begin() + 3));
 }
 
 // A duplicate table without key columns gets no key group from

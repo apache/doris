@@ -30,6 +30,7 @@
 
 #include "bvar/bvar.h"
 #include "common/config.h"
+#include "common/consts.h"
 #include "core/column/column.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
@@ -60,6 +61,14 @@ bvar::Adder<uint64_t> g_sparse_memtable_flush_fallbacks("sparse_memtable_flush_f
 using namespace ErrorCode;
 
 namespace {
+
+// ALTER can create a shadow tablet with the hidden row-store column before
+// store_row_column is set. With no listed UIDs, RowStoreFillStage reads every
+// value from the block before the segment writer consumes sparse attachments.
+bool has_row_store(const TabletSchema& schema) {
+    return schema.has_row_store_for_all_columns() || !schema.row_columns_uids().empty() ||
+           schema.exist_column(BeConsts::ROW_STORE_COL);
+}
 
 // Share one tracked allocation across a batch. Allocating each row separately also
 // retains an address record and a stack trace per row when memory diagnostics are enabled.
@@ -418,9 +427,7 @@ void MemTable::_init_sparse_columns(const Block& clone_block) {
                      (_keys_type == KeysType::DUP_KEYS || _keys_type == KeysType::UNIQUE_KEYS) &&
                      _partial_update_mode == UniqueKeyUpdateModePB::UPSERT &&
                      _tablet_schema->num_key_columns() > 0 &&
-                     _tablet_schema->cluster_key_uids().empty() &&
-                     !_tablet_schema->has_row_store_for_all_columns() &&
-                     _tablet_schema->row_columns_uids().empty();
+                     _tablet_schema->cluster_key_uids().empty() && !has_row_store(*_tablet_schema);
     if (!_enable_sparse) {
         return;
     }
@@ -765,8 +772,7 @@ SparseFlushCapability MemTable::_sparse_flush_static_capability() const {
     if (!_tablet_schema->cluster_key_uids().empty()) {
         return {SparseFlushCapabilityReason::CLUSTER_KEY};
     }
-    if (_tablet_schema->has_row_store_for_all_columns() ||
-        !_tablet_schema->row_columns_uids().empty()) {
+    if (has_row_store(*_tablet_schema)) {
         return {SparseFlushCapabilityReason::ROW_STORE};
     }
     if (_tablet_schema->num_variant_columns() > 0) {
@@ -799,7 +805,9 @@ SparseFlushCapability MemTable::sparse_flush_capability_for_test(size_t duplicat
 }
 
 void MemTable::_record_sparse_flush_fallback(SparseFlushCapabilityReason reason) const {
+    // A disabled MemTable never attempted sparse encoding.
     if (reason == SparseFlushCapabilityReason::ELIGIBLE ||
+        reason == SparseFlushCapabilityReason::CONFIG_DISABLED ||
         reason == SparseFlushCapabilityReason::NO_SPARSE_COLUMNS) {
         return;
     }
@@ -1316,9 +1324,9 @@ void MemTable::shrink_memtable_by_agg() {
 bool MemTable::need_flush() const {
     DBUG_EXECUTE_IF("MemTable.need_flush", { return true; });
     const auto max_size = _effective_write_buffer_size();
-    const auto dense_bytes = _dense_equivalent_bytes();
+    // Estimating dense bytes walks all columns. Only sparse batches need this limit.
     if (_enable_sparse &&
-        (dense_bytes >= _sparse_options.materialize_limit_bytes ||
+        (_dense_equivalent_bytes() >= _sparse_options.materialize_limit_bytes ||
          std::cmp_greater_equal(_stat.raw_rows.load(), _sparse_options.max_rows))) {
         g_flush_cuz_memtable_full << 1;
         return true;
