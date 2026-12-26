@@ -22,6 +22,7 @@ import org.apache.doris.nereids.trees.expressions.Any;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.RollUpTrait;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.Combinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
@@ -63,6 +64,14 @@ public abstract class AggFunctionRollUpHandler {
             Expression queryAggregateFunctionShuttled,
             Pair<Expression, Expression> mvExprToMvScanExprQueryBasedPair,
             Map<Expression, Expression> mvExprToMvScanExprQueryBasedMap);
+
+    /** Scalar and grouped aggregates can differ in output nullability even for the same inputs. */
+    protected static boolean equalsForRollup(Expression query, Expression view) {
+        if (query instanceof NullableAggregateFunction && view instanceof NullableAggregateFunction) {
+            return ((NullableAggregateFunction) query).equalsIgnoreNullable(view);
+        }
+        return query.equals(view);
+    }
 
     /**
      * Extract the function arguments by functionWithAny pattern

@@ -131,6 +131,21 @@ class CombinatorRollupHandlerTest {
     }
 
     @Test
+    void testScalarMergeRollsUpGroupedUnionOfStoredState() {
+        Expression state = build("sum_state", new SlotReference("v", DoubleType.INSTANCE, false));
+        SlotReference stored = new SlotReference("s", state.getDataType(), false);
+        AggregateFunction query = ((AggregateFunction) build("sum_merge", stored))
+                .adjustNullableForEmptySet(true);
+        Expression view = build("sum_union", stored);
+        Assertions.assertTrue(query.nullable());
+        assertRollup(BothCombinatorRollupHandler.INSTANCE, query, view, "sum_merge");
+
+        SlotReference other = new SlotReference("other", state.getDataType(), false);
+        Assertions.assertFalse(canRollup(BothCombinatorRollupHandler.INSTANCE,
+                query, build("sum_union", other)));
+    }
+
+    @Test
     void testSingleCombinatorOverFinalize() {
         for (boolean stored : ImmutableList.of(false, true)) {
             Expression finalized = finalizeValue(stored);

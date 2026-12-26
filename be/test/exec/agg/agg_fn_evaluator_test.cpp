@@ -18,6 +18,7 @@
 #include <gen_cpp/PlanNodes_types.h>
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
@@ -37,11 +39,14 @@
 #include "core/data_type/data_type_string.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/aggregate/aggregate_function_sort.h"
+#include "exprs/vectorized_agg_fn.h"
+#include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_agg_fn_evaluator.h"
 #include "testutil/mock/mock_fn_call.h"
 #include "testutil/mock/mock_literal_expr.h"
+#include "testutil/mock/mock_slot_ref.h"
 
 namespace doris {
 namespace {
@@ -118,6 +123,24 @@ MutableColumnPtr create_map_nullable_string64_key_column(bool nullable_values) {
                              std::move(offsets));
 }
 
+Status prepare_sum_merge(int version, bool without_key, const DataTypePtr& result_type) {
+    RuntimeState state;
+    state._query_options.__set_be_exec_version(version);
+    const auto bigint = std::make_shared<DataTypeInt64>();
+    const auto input =
+            std::make_shared<DataTypeAggState>(DataTypes {bigint}, true, "sum", version, bigint);
+    TExprNode node;
+    node.fn.binary_type = TFunctionBinaryType::AGG_STATE;
+    node.fn.name.function_name = "sum_merge";
+    node.fn.ret_type = remove_nullable(result_type)->to_thrift();
+    node.__set_is_nullable(result_type->is_nullable());
+
+    SlotDescriptor slot;
+    auto evaluator = AggFnEvaluator::create_unique(node, without_key, false);
+    evaluator->_input_exprs_ctxs = MockSlotRef::create_mock_contexts(input);
+    return evaluator->prepare(&state, RowDescriptor {}, &slot, &slot);
+}
+
 TExpr create_group_concat_expr(const std::string& function_name, const DataTypes& argument_types) {
     TExpr expr;
     TExprNode root;
@@ -165,6 +188,32 @@ void add_group_concat_rows(const IAggregateFunction& function, AggregateDataPtr 
 }
 
 } // namespace
+
+TEST(AggFnEvaluatorTest, sum_merge_result_check_starts_at_version_8) {
+    // SUM(BIGINT) returns BIGINT. Only the result type differs from a valid plan.
+    const auto wrong_type = std::make_shared<DataTypeFloat64>();
+    const auto legacy = prepare_sum_merge(7, true, wrong_type);
+    EXPECT_TRUE(legacy.ok()) << legacy;
+
+    const auto checked = prepare_sum_merge(8, true, wrong_type);
+    ASSERT_FALSE(checked.ok());
+    EXPECT_NE(checked.msg().find("Result type of sum_merge"), std::string_view::npos) << checked;
+}
+
+TEST(AggFnEvaluatorTest, sum_merge_nullable_result_requires_no_grouping_key) {
+    // With a NOT NULL input only a scalar SUM_MERGE needs to return NULL on empty input.
+    const auto bigint = std::make_shared<DataTypeInt64>();
+    const auto nullable_bigint = make_nullable(bigint);
+    const auto scalar = prepare_sum_merge(8, true, nullable_bigint);
+    EXPECT_TRUE(scalar.ok()) << scalar;
+    const auto grouped = prepare_sum_merge(8, false, bigint);
+    EXPECT_TRUE(grouped.ok()) << grouped;
+
+    const auto widened_group = prepare_sum_merge(8, false, nullable_bigint);
+    ASSERT_FALSE(widened_group.ok());
+    EXPECT_NE(widened_group.msg().find("Result type of sum_merge"), std::string_view::npos)
+            << widened_group;
+}
 
 TEST(AggFnEvaluatorTest, test_single) {
     ObjectPool pool;

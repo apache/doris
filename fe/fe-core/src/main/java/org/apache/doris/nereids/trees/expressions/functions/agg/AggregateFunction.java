@@ -72,6 +72,11 @@ public abstract class AggregateFunction extends BoundFunction implements Expects
         return withDistinctAndChildren(distinct, children);
     }
 
+    /** Adjust the result for the current aggregation phase. COUNT, for example, always returns a value. */
+    public AggregateFunction adjustNullableForEmptySet(boolean noGroupBy) {
+        return this;
+    }
+
     public boolean forceSkipRegulator(AggregatePhase aggregatePhase) {
         return false;
     }

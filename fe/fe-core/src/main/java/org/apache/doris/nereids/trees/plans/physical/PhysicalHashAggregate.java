@@ -28,7 +28,6 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
-import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.AggMode;
 import org.apache.doris.nereids.trees.plans.AggPhase;
@@ -350,18 +349,12 @@ public class PhysicalHashAggregate<CHILD_TYPE extends Plan> extends PhysicalUnar
     private List<NamedExpression> adjustNullableForOutputs(List<NamedExpression> outputs, boolean alwaysNullable) {
         return ExpressionUtils.rewriteDownShortCircuit(outputs, output -> {
             if (output instanceof AggregateExpression) {
-                AggregateFunction function = ((AggregateExpression) output).getFunction();
-                if (function instanceof NullableAggregateFunction
-                        && ((NullableAggregateFunction) function).isAlwaysNullable() != alwaysNullable) {
-                    AggregateParam param = ((AggregateExpression) output).getAggregateParam();
-                    Expression child = ((AggregateExpression) output).child();
-                    AggregateFunction newFunction = ((NullableAggregateFunction) function)
-                            .withAlwaysNullable(alwaysNullable);
-                    if (function == child) {
-                        // function is also child
-                        child = newFunction;
-                    }
-                    return new AggregateExpression(newFunction, param, child);
+                AggregateExpression aggregate = (AggregateExpression) output;
+                AggregateFunction function = aggregate.getFunction();
+                AggregateFunction adjusted = function.adjustNullableForEmptySet(alwaysNullable);
+                if (adjusted != function) {
+                    Expression child = aggregate.child() == function ? adjusted : aggregate.child();
+                    return new AggregateExpression(adjusted, aggregate.getAggregateParam(), child);
                 }
             }
             return output;

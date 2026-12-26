@@ -96,6 +96,23 @@ public class MergeCombinator extends AggregateFunction
     }
 
     @Override
+    public MergeCombinator adjustNullableForEmptySet(boolean noGroupBy) {
+        // The nested aggregate is not an expression child. Keep the producer's state type intact.
+        AggregateFunction adjusted = nested.adjustNullableForEmptySet(noGroupBy);
+        return adjusted == nested ? this : new MergeCombinator(getFunctionParams(children()), adjusted);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        return super.equals(o) && nullable() == ((MergeCombinator) o).nullable();
+    }
+
+    @Override
+    public int computeHashCode() {
+        return Objects.hash(super.computeHashCode(), nullable());
+    }
+
+    @Override
     public boolean nullable() {
         return nested.nullable();
     }
