@@ -61,7 +61,10 @@ public:
     int64_t written_len() override;
 
 private:
-    Status _flush_plain_text_outstream(ColumnString& ser_col);
+    class QuotedBlockWriter;
+
+    Status _write_quoted_block(const Block& block);
+    Status _append_csv_data(const Slice& data);
     std::string _gen_csv_header_types();
 
     std::string _csv_header;

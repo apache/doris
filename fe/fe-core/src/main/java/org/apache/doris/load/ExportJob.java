@@ -483,8 +483,9 @@ public class ExportJob implements Writable {
 
         // file properties
         if (format.equals("csv") || format.equals("csv_with_names") || format.equals("csv_with_names_and_types")) {
-            outfileProperties.put(OutFileClause.PROP_COLUMN_SEPARATOR, columnSeparator);
-            outfileProperties.put(OutFileClause.PROP_LINE_DELIMITER, lineDelimiter);
+            // These stored values are already decoded. Escape literal backslashes for OUTFILE's parser.
+            outfileProperties.put(OutFileClause.PROP_COLUMN_SEPARATOR, columnSeparator.replace("\\", "\\\\"));
+            outfileProperties.put(OutFileClause.PROP_LINE_DELIMITER, lineDelimiter.replace("\\", "\\\\"));
             outfileProperties.put(CsvFileFormatProperties.PROP_CSV_QUOTE,
                     csvQuote == null ? "false" : csvQuote);
         }
@@ -511,7 +512,12 @@ public class ExportJob implements Writable {
             brokerDesc.getProperties().forEach((k, v) -> outfileProperties.put(BROKER_PROPERTY_PREFIXES + k, v));
         } else {
             for (Entry<String, String> kv : brokerDesc.getBackendConfigProperties().entrySet()) {
-                outfileProperties.put(kv.getKey(), kv.getValue());
+                String key = kv.getKey();
+                if (!CsvFileFormatProperties.PROP_CSV_QUOTE.equalsIgnoreCase(key)
+                        && !OutFileClause.PROP_COLUMN_SEPARATOR.equalsIgnoreCase(key)
+                        && !OutFileClause.PROP_LINE_DELIMITER.equalsIgnoreCase(key)) {
+                    outfileProperties.put(key, kv.getValue());
+                }
             }
         }
         return outfileProperties;

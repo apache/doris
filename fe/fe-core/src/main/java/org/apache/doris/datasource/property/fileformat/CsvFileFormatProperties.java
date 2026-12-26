@@ -79,7 +79,6 @@ public class CsvFileFormatProperties extends FileFormatProperties {
     private byte escape;
     private boolean enableTextValidateUTF8 = true;
     private boolean emptyFieldAsNull;
-    private boolean csvQuote;
 
     public CsvFileFormatProperties(String formatName) {
         super(TFileFormatType.FORMAT_CSV_PLAIN, formatName);
@@ -108,10 +107,6 @@ public class CsvFileFormatProperties extends FileFormatProperties {
                 throw new AnalysisException("line_delimiter can not be empty.");
             }
             lineDelimiter = Separator.convertSeparator(lineDelimiter);
-
-            csvQuote = parseCsvQuote(getOrDefault(formatProperties, PROP_CSV_QUOTE,
-                    "false", isRemoveOriginProperty));
-            validateCsvQuoteSeparators(csvQuote, columnSeparator, lineDelimiter);
 
             String enclosedString = getOrDefault(formatProperties, PROP_ENCLOSE,
                     "", isRemoveOriginProperty);
@@ -201,7 +196,6 @@ public class CsvFileFormatProperties extends FileFormatProperties {
         sinkOptions.setColumnSeparator(columnSeparator);
         sinkOptions.setLineDelimiter(lineDelimiter);
         sinkOptions.setCompressionType(compressionType);
-        sinkOptions.setCsvQuote(csvQuote);
     }
 
     // The method `analyzeFileFormatProperties` must have been called once before this method
@@ -252,10 +246,6 @@ public class CsvFileFormatProperties extends FileFormatProperties {
 
     public boolean getEmptyFieldAsNull() {
         return emptyFieldAsNull;
-    }
-
-    public boolean isCsvQuote() {
-        return csvQuote;
     }
 
     public static boolean parseCsvQuote(String value) {

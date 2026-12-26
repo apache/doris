@@ -150,6 +150,7 @@ public class OutFileClause {
     private boolean deleteExistingFiles = false;
     private String fileSuffix = "";
     private boolean withBom = false;
+    private boolean csvQuote = false;
     private int fileNamePadding = 0;
     private BrokerDesc brokerDesc = null;
     private String successFileName = "";
@@ -178,6 +179,7 @@ public class OutFileClause {
         this.fileFormatProperties = other.fileFormatProperties;
         this.properties = other.properties == null ? null : Maps.newHashMap(other.properties);
         this.isAnalyzed = other.isAnalyzed;
+        this.csvQuote = other.csvQuote;
     }
 
     public String getColumnSeparator() {
@@ -193,7 +195,7 @@ public class OutFileClause {
     }
 
     public boolean isCsvQuote() {
-        return ((CsvFileFormatProperties) fileFormatProperties).isCsvQuote();
+        return csvQuote;
     }
 
     public TFileFormatType getFileFormatType() {
@@ -533,7 +535,8 @@ public class OutFileClause {
             analyzeBrokerDesc(copiedProps);
         }
 
-        if (copiedProps.containsKey(CsvFileFormatProperties.PROP_CSV_QUOTE)
+        String csvQuoteProperty = copiedProps.remove(CsvFileFormatProperties.PROP_CSV_QUOTE);
+        if (csvQuoteProperty != null
                 && !(fileFormatProperties instanceof CsvFileFormatProperties)) {
             throw new AnalysisException(CsvFileFormatProperties.PROP_CSV_QUOTE
                     + " is only supported for CSV format");
@@ -542,6 +545,11 @@ public class OutFileClause {
         // check if compression type for csv is supported
         if (fileFormatProperties instanceof CsvFileFormatProperties) {
             CsvFileFormatProperties csvFileFormatProperties = (CsvFileFormatProperties) fileFormatProperties;
+            if (csvQuoteProperty != null) {
+                csvQuote = CsvFileFormatProperties.parseCsvQuote(csvQuoteProperty);
+                CsvFileFormatProperties.validateCsvQuoteSeparators(csvQuote,
+                        csvFileFormatProperties.getColumnSeparator(), csvFileFormatProperties.getLineDelimiter());
+            }
             csvFileFormatProperties.checkSupportedCompressionType(true);
         }
 
@@ -872,6 +880,9 @@ public class OutFileClause {
         TResultFileSinkOptions sinkOptions = new TResultFileSinkOptions(filePath,
                 fileFormatProperties.getFileFormatType());
         fileFormatProperties.fullTResultFileSinkOptions(sinkOptions);
+        if (csvQuote) {
+            sinkOptions.setCsvQuote(true);
+        }
 
         sinkOptions.setMaxFileSizeBytes(maxFileSizeBytes);
         sinkOptions.setDeleteExistingFiles(deleteExistingFiles);

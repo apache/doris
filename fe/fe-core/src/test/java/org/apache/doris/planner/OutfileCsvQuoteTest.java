@@ -19,6 +19,7 @@ package org.apache.doris.planner;
 
 import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.OutFileClause;
+import org.apache.doris.analysis.Separator;
 import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
@@ -32,6 +33,7 @@ import org.apache.doris.thrift.TResultFileSinkOptions;
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -87,8 +89,8 @@ public class OutfileCsvQuoteTest {
     public void testExportJobPersistsAndForwardsCsvQuote() throws Exception {
         ExportJob job = new ExportJob(1);
         job.setFormat("csv");
-        job.setColumnSeparator(",");
-        job.setLineDelimiter("\n");
+        job.setColumnSeparator(Separator.convertSeparator("\\x5c783232"));
+        job.setLineDelimiter(Separator.convertSeparator("\\x5c6e"));
         job.setCsvQuote("true");
         job.setMaxFileSize("");
         job.setWithBom("false");
@@ -105,6 +107,12 @@ public class OutfileCsvQuoteTest {
 
         Assertions.assertEquals("true", restored.getCsvQuote());
         Assertions.assertEquals("true", properties.get(CsvFileFormatProperties.PROP_CSV_QUOTE));
+
+        properties.put("hadoop.username", "doris");
+        OutFileClause clause = new OutFileClause(EXPORT_PATH, "csv", properties);
+        clause.analyze(Collections.emptyList(), Collections.emptyList());
+        Assertions.assertEquals("\\x22", clause.getColumnSeparator());
+        Assertions.assertEquals("\\n", clause.getLineDelimiter());
     }
 
     @SuppressWarnings("unchecked")
@@ -131,6 +139,38 @@ public class OutfileCsvQuoteTest {
 
         Assertions.assertEquals("false", restored.getCsvQuote());
         Assertions.assertEquals("false", properties.get(CsvFileFormatProperties.PROP_CSV_QUOTE));
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testExportStoragePropertiesCannotOverrideCsvOptions() throws Exception {
+        BrokerDesc broker = Mockito.mock(BrokerDesc.class);
+        Mockito.when(broker.getStorageType()).thenReturn(StorageBackend.StorageType.HDFS);
+        Mockito.when(broker.getBackendConfigProperties()).thenReturn(Map.of(
+                "CSV_QUOTE", "true", "Column_Separator", "|", "Line_Delimiter", ";",
+                "hadoop.username", "doris"));
+        ExportJob job = new ExportJob(3);
+        job.setBrokerDesc(broker);
+        job.setColumnSeparator(",");
+        job.setLineDelimiter("\\n");
+        job.setCsvQuote("false");
+        job.setMaxFileSize("");
+        job.setWithBom("false");
+        Method method = ExportJob.class.getDeclaredMethod("convertOutfileProperties");
+        method.setAccessible(true);
+
+        job.setFormat("csv");
+        Map<String, String> csv = (Map<String, String>) method.invoke(job);
+        OutFileClause clause = new OutFileClause(EXPORT_PATH, "csv", csv);
+        clause.analyze(Collections.emptyList(), Collections.emptyList());
+        Assertions.assertFalse(clause.toSinkOptions().isCsvQuote());
+        Assertions.assertEquals(",", clause.getColumnSeparator());
+        Assertions.assertEquals("\\n", clause.getLineDelimiter());
+
+        job.setFormat("parquet");
+        Map<String, String> parquet = (Map<String, String>) method.invoke(job);
+        new OutFileClause(EXPORT_PATH, "parquet", parquet)
+                .analyze(Collections.emptyList(), Collections.emptyList());
     }
 
     @Test

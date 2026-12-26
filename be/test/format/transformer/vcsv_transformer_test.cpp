@@ -50,6 +50,7 @@ public:
     }
 
     Status appendv(const Slice* data, size_t data_cnt) override {
+        ++_append_calls;
         for (size_t i = 0; i < data_cnt; ++i) {
             _data.append(reinterpret_cast<const char*>(data[i].data), data[i].size);
         }
@@ -60,10 +61,12 @@ public:
     size_t bytes_appended() const override { return _data.size(); }
     State state() const override { return _state; }
     const std::string& data() const { return _data; }
+    size_t append_calls() const { return _append_calls; }
 
 private:
     io::Path _path {"csv-test"};
     std::string _data;
+    size_t _append_calls = 0;
     State _state = State::OPENED;
 };
 
@@ -93,6 +96,26 @@ TEST(VCSVTransformerTest, QuotesSpecialCharactersAcrossBlocks) {
     ASSERT_TRUE(transformer.write(second_block).ok());
     ASSERT_EQ("\"a,\"\"b\"\"\r\nc\\d\"\n\"\"\n\"你好\\世界\"\n", file_writer.data());
     ASSERT_TRUE(transformer.close().ok());
+}
+
+TEST(VCSVTransformerTest, FlushesLargeQuotedFieldsInChunks) {
+    RuntimeState state;
+    CSVTestFileWriter file_writer;
+    auto string_type = std::make_shared<DataTypeString>();
+    auto exprs = make_exprs({string_type});
+    VCSVTransformer transformer(&state, &file_writer, exprs, false, "", "", ",", "\n", false, true);
+
+    const std::string prefix(1024 * 1024 - 2, 'a');
+    const std::string value = prefix + "\"tail";
+    auto column = ColumnString::create();
+    column->insert_data(value.data(), value.size());
+    Block block {{std::move(column), string_type, "value"}};
+
+    ASSERT_TRUE(transformer.open().ok());
+    ASSERT_TRUE(transformer.write(block).ok());
+    ASSERT_TRUE(transformer.close().ok());
+    ASSERT_EQ("\"" + prefix + "\"\"tail\"\n", file_writer.data());
+    ASSERT_GT(file_writer.append_calls(), 1);
 }
 
 TEST(VCSVTransformerTest, GzipRoundTripPreservesExactQuotedBytes) {

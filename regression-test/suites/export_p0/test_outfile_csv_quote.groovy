@@ -15,87 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import com.amazonaws.auth.AWSStaticCredentialsProvider
-import com.amazonaws.auth.BasicAWSCredentials
-import com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration
-import com.amazonaws.services.s3.AmazonS3
-import com.amazonaws.services.s3.AmazonS3ClientBuilder
-import com.amazonaws.services.s3.model.ListObjectsV2Request
+import org.apache.doris.regression.util.ExportTestHelper
 
-import java.net.URI
-import java.nio.charset.StandardCharsets
-
-class CsvQuoteS3Scope {
-    private static Throwable recordFailure(Throwable primary, Throwable cleanup) {
-        if (primary == null) {
-            return cleanup
-        }
-        if (!primary.is(cleanup)) {
-            primary.addSuppressed(cleanup)
-        }
-        return primary
-    }
-
-    static void run(Closure initialize, Closure body, Closure listKeys, Closure deleteKey,
-            Closure shutdown) {
-        def client = null
-        Throwable failure = null
-        try {
-            client = initialize.call()
-            body.call(client)
-        } catch (Throwable t) {
-            failure = t
-        } finally {
-            if (client != null) {
-                try {
-                    listKeys.call(client).each { key ->
-                        try {
-                            deleteKey.call(client, key)
-                        } catch (Throwable t) {
-                            failure = recordFailure(failure, t)
-                        }
-                    }
-                } catch (Throwable t) {
-                    failure = recordFailure(failure, t)
-                }
-                try {
-                    shutdown.call(client)
-                } catch (Throwable t) {
-                    failure = recordFailure(failure, t)
-                }
-            }
-        }
-        if (failure != null) {
-            throw failure
-        }
-    }
-}
+import java.nio.file.Files
+import java.util.zip.GZIPInputStream
 
 suite("test_outfile_csv_quote", "p0") {
-    String ak = getS3AK()
-    String sk = getS3SK()
-    String s3Endpoint = getS3Endpoint()
-    String region = getS3Region()
-    String bucket = getS3BucketName()
-    [
-            "ak": ak,
-            "sk": sk,
-            "s3Endpoint": s3Endpoint,
-            "s3Region": region,
-            "s3BucketName": bucket
-    ].each { name, value ->
-        assertTrue(value != null && !value.trim().isEmpty(),
-                "test_outfile_csv_quote requires non-empty ${name}")
-    }
-
-    String endpointUri = s3Endpoint.contains("://") ? s3Endpoint : "https://${s3Endpoint}"
-    String endpointHost = new URI(endpointUri).host ?: ""
-    String provider = getS3Provider()
-    boolean usePathStyle = (provider != null && provider.equalsIgnoreCase("MINIO"))
-            || endpointHost.equalsIgnoreCase("localhost")
-            || endpointHost.toLowerCase().contains("minio")
-            || endpointHost.matches("\\d{1,3}(\\.\\d{1,3}){3}")
-
+    def helper = new ExportTestHelper(delegate)
     def executeSensitiveSql = { String statement ->
         def jdbcStatement = context.getConnection().createStatement()
         try {
@@ -118,46 +44,6 @@ suite("test_outfile_csv_quote", "p0") {
         }
     }
 
-    def listKeys = { AmazonS3 s3Client, String prefix ->
-        List<String> keys = []
-        String continuationToken = null
-        while (true) {
-            def request = new ListObjectsV2Request()
-                    .withBucketName(bucket)
-                    .withPrefix(prefix)
-            if (continuationToken != null) {
-                request.setContinuationToken(continuationToken)
-            }
-            def listing = s3Client.listObjectsV2(request)
-            listing.objectSummaries.each { summary -> keys.add(summary.key) }
-            if (!listing.truncated) {
-                break
-            }
-            continuationToken = listing.nextContinuationToken
-            assertTrue(continuationToken != null,
-                    "truncated S3 listing must provide a continuation token")
-        }
-        keys.sort()
-        return keys
-    }
-
-    def readUtf8Object = { AmazonS3 s3Client, String key ->
-        def object = s3Client.getObject(bucket, key)
-        try {
-            def bytes = new ByteArrayOutputStream()
-            object.objectContent.withCloseable { input ->
-                byte[] buffer = new byte[8192]
-                int count
-                while ((count = input.read(buffer)) != -1) {
-                    bytes.write(buffer, 0, count)
-                }
-            }
-            return new String(bytes.toByteArray(), StandardCharsets.UTF_8)
-        } finally {
-            object.close()
-        }
-    }
-
     String uuid = UUID.randomUUID().toString().replace("-", "")
     String rootPrefix = "regression/export_p0/test_outfile_csv_quote/${uuid}/"
     String outfilePrefix = "${rootPrefix}outfile/result_"
@@ -166,15 +52,9 @@ suite("test_outfile_csv_quote", "p0") {
     String expected = "\"id\",\"text_value\",\"nullable_value\"\n" +
             "\"1\",\"comma,\"\"quote\"\"\nnext\",\"\\N\"\n"
 
-    CsvQuoteS3Scope.run({
-        def credentials = new BasicAWSCredentials(ak, sk)
-        def endpointConfiguration = new EndpointConfiguration(endpointUri, region)
-        return AmazonS3ClientBuilder.standard()
-                .withEndpointConfiguration(endpointConfiguration)
-                .withCredentials(new AWSStaticCredentialsProvider(credentials))
-                .withPathStyleAccessEnabled(usePathStyle)
-                .build()
-    }, { AmazonS3 s3Client ->
+    File downloadDir = Files.createTempDirectory("doris-csv-quote-").toFile()
+    Throwable primaryFailure = null
+    try {
         sql """DROP VIEW IF EXISTS test_outfile_csv_quote_view"""
         sql """DROP TABLE IF EXISTS test_outfile_csv_quote"""
         sql """
@@ -196,33 +76,40 @@ suite("test_outfile_csv_quote", "p0") {
         SELECT id, text_value, nullable_value FROM test_outfile_csv_quote
         """
 
-        def outfileResult = executeSensitiveSql("""
-        SELECT id, text_value, nullable_value
-        FROM test_outfile_csv_quote
-        ORDER BY id
-        INTO OUTFILE "s3://${bucket}/${outfilePrefix}"
-        FORMAT AS CSV_WITH_NAMES
-        PROPERTIES (
-            "column_separator" = ",",
-            "line_delimiter" = "\\n",
-            "csv_quote" = "true",
-            "s3.endpoint" = "${s3Endpoint}",
-            "s3.region" = "${region}",
-            "s3.secret_key" = "${sk}",
-            "s3.access_key" = "${ak}",
-            "use_path_style" = "${usePathStyle}"
-        )
-        """)
-        assertEquals(1, outfileResult.size())
-        assertEquals("1", outfileResult[0][0].toString())
-        List<String> outfileKeys = listKeys(s3Client, outfilePrefix)
-        assertEquals(1, outfileKeys.size())
-        assertEquals(expected, readUtf8Object(s3Client, outfileKeys[0]))
-        logger.info("CSV_QUOTE_P0_OUTFILE_BYTES_ASSERTED files=1 bytes=${expected.getBytes(StandardCharsets.UTF_8).length}")
+        for (String compression : ["plain", "gz"]) {
+            String prefix = "${outfilePrefix}${compression}_"
+            def outfileResult = executeSensitiveSql("""
+                SELECT id, text_value, nullable_value
+                FROM test_outfile_csv_quote
+                ORDER BY id
+                INTO OUTFILE "${helper.uri(prefix)}"
+                FORMAT AS CSV_WITH_NAMES
+                PROPERTIES (
+                    "column_separator" = ",",
+                    "line_delimiter" = "\\n",
+                    "csv_quote" = "true",
+                    "compress_type" = "${compression}",
+                    ${helper.storageProperties()}
+                )
+            """)
+            assertEquals(1, outfileResult.size())
+            assertEquals("1", outfileResult[0][0].toString())
+            def files = helper.downloadFiles(prefix, downloadDir)
+            assertEquals(1, files.size())
+            if (compression == "gz") {
+                files[0].withInputStream { input ->
+                    new GZIPInputStream(input).withCloseable { gzip ->
+                        assertEquals(expected, gzip.getText("UTF-8"))
+                    }
+                }
+            } else {
+                assertEquals(expected, files[0].getText("UTF-8"))
+            }
+        }
 
         executeSensitiveSql("""
         EXPORT TABLE test_outfile_csv_quote_view
-        TO "s3://${bucket}/${exportPrefix}"
+        TO "${helper.uri(exportPrefix)}"
         PROPERTIES (
             "label" = "${exportLabel}",
             "format" = "csv_with_names",
@@ -231,13 +118,7 @@ suite("test_outfile_csv_quote", "p0") {
             "csv_quote" = "true",
             "parallelism" = "1"
         )
-        WITH S3 (
-            "s3.endpoint" = "${s3Endpoint}",
-            "s3.region" = "${region}",
-            "s3.secret_key" = "${sk}",
-            "s3.access_key" = "${ak}",
-            "use_path_style" = "${usePathStyle}"
-        )
+        WITH S3 (${helper.storageProperties()})
         """)
 
         def exportRow = null
@@ -259,16 +140,15 @@ suite("test_outfile_csv_quote", "p0") {
         def exportFiles = parseJson(exportRow[11])
         assertEquals("1", exportFiles.fileNumber[0][0].toString())
 
-        List<String> exportKeys = listKeys(s3Client, exportPrefix)
-        assertEquals(1, exportKeys.size())
-        assertEquals(expected, readUtf8Object(s3Client, exportKeys[0]))
-        logger.info("CSV_QUOTE_P0_EXPORT_BYTES_ASSERTED files=1 bytes=${expected.getBytes(StandardCharsets.UTF_8).length}")
+        def exportOutputs = helper.downloadFiles(exportPrefix, downloadDir)
+        assertEquals(1, exportOutputs.size())
+        assertEquals(expected, exportOutputs[0].getText("UTF-8"))
 
         // Validation fails before any I/O, so this negative case uses inert credentials.
         test {
             sql """
             SELECT 1
-            INTO OUTFILE "s3://${bucket}/${rootPrefix}invalid/result_"
+            INTO OUTFILE "${helper.uri(rootPrefix + "invalid/result_")}"
             FORMAT AS CSV
             PROPERTIES (
                 "column_separator" = "|\\\"",
@@ -282,14 +162,18 @@ suite("test_outfile_csv_quote", "p0") {
             """
             exception "must not contain double quote when csv_quote is true"
         }
-    }, { AmazonS3 s3Client ->
-        List<String> actualKeys = listKeys(s3Client, rootPrefix)
-        logger.info("CSV_QUOTE_P0_CLEANUP_KEYS count=${actualKeys.size()}")
-        return actualKeys
-    }, { AmazonS3 s3Client, String key ->
-        s3Client.deleteObject(bucket, key)
-    }, { AmazonS3 s3Client ->
-        s3Client.shutdown()
-        logger.info("CSV_QUOTE_P0_S3_CLIENT_SHUTDOWN")
-    })
+    } catch (Throwable failure) {
+        primaryFailure = failure
+        throw failure
+    } finally {
+        downloadDir.deleteDir()
+        try {
+            helper.deleteFiles(rootPrefix)
+        } catch (Throwable cleanupFailure) {
+            if (primaryFailure == null) {
+                throw cleanupFailure
+            }
+            primaryFailure.addSuppressed(cleanupFailure)
+        }
+    }
 }

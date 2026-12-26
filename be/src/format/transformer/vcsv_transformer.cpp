@@ -19,10 +19,12 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
 #include "common/cast_set.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column_string.h"
@@ -126,82 +128,113 @@ Status VCSVTransformer::close() {
 }
 
 Status VCSVTransformer::write(const Block& block) {
+    if (_csv_quote) {
+        RETURN_IF_ERROR_OR_CATCH_EXCEPTION(_write_quoted_block(block));
+        return Status::OK();
+    }
+
     auto ser_col = ColumnString::create();
     ser_col->reserve(block.columns());
     VectorBufferWriter buffer_writer(*ser_col.get());
-    MutableColumnPtr cell_col;
-    std::unique_ptr<VectorBufferWriter> cell_writer;
-    // Quote the complete serialized value, so an array such as [1, 2] remains one CSV field.
-    if (_csv_quote) {
-        cell_col = ColumnString::create();
-        cell_writer =
-                std::make_unique<VectorBufferWriter>(assert_cast<ColumnString&>(*cell_col.get()));
-    }
     for (int i = 0; i < block.rows(); i++) {
         for (size_t col_id = 0; col_id < block.columns(); col_id++) {
             if (col_id != 0) {
                 buffer_writer.write(_column_separator.data(), _column_separator.size());
             }
-            BufferWritable& writer = _csv_quote ? *cell_writer : buffer_writer;
-            Status st =
-                    _is_text_format
-                            ? _serdes[col_id]->serialize_one_cell_to_hive_text(
-                                      *(block.get_by_position(col_id).column), i, writer, _options)
-                            : _serdes[col_id]->serialize_one_cell_to_json(
-                                      *(block.get_by_position(col_id).column), i, writer, _options);
+            Status st = _is_text_format ? _serdes[col_id]->serialize_one_cell_to_hive_text(
+                                                  *block.get_by_position(col_id).column, i,
+                                                  buffer_writer, _options)
+                                        : _serdes[col_id]->serialize_one_cell_to_json(
+                                                  *block.get_by_position(col_id).column, i,
+                                                  buffer_writer, _options);
             if (!st.ok()) {
                 // VectorBufferWriter must do commit before deconstruct,
                 // or it may throw DCHECK failure.
-                if (_csv_quote) {
-                    cell_writer->commit();
-                }
                 buffer_writer.commit();
                 return st;
-            }
-            if (_csv_quote) {
-                cell_writer->commit();
-                const auto cell = cell_col->get_data_at(0);
-                buffer_writer.write('"');
-                size_t chunk_begin = 0;
-                for (size_t pos = 0; pos < cell.size; ++pos) {
-                    if (cell.data[pos] != '"') {
-                        continue;
-                    }
-                    // CSV doubles embedded quotes: a"b becomes "a""b".
-                    buffer_writer.write(cell.data + chunk_begin, pos - chunk_begin);
-                    buffer_writer.write("\"\"", 2);
-                    chunk_begin = pos + 1;
-                }
-                buffer_writer.write(cell.data + chunk_begin, cell.size - chunk_begin);
-                buffer_writer.write('"');
-                cell_col->clear();
             }
         }
         buffer_writer.write(_line_delimiter.data(), _line_delimiter.size());
         buffer_writer.commit();
     }
-    return _flush_plain_text_outstream(*ser_col.get());
+    if (ser_col->byte_size() == 0) {
+        return Status::OK();
+    }
+    return _append_csv_data(Slice(ser_col->get_chars().data(), ser_col->get_chars().size()));
 }
 
-Status VCSVTransformer::_flush_plain_text_outstream(ColumnString& ser_col) {
-    if (ser_col.byte_size() == 0) {
+class VCSVTransformer::QuotedBlockWriter {
+public:
+    explicit QuotedBlockWriter(VCSVTransformer& transformer) : _transformer(transformer) {}
+
+    Status append(std::string_view bytes) {
+        while (!bytes.empty()) {
+            const size_t count = std::min(bytes.size(), CHUNK_BYTES - _output.size());
+            _output.append(bytes.data(), count);
+            bytes.remove_prefix(count);
+            if (_output.size() == CHUNK_BYTES) {
+                RETURN_IF_ERROR(flush());
+            }
+        }
         return Status::OK();
     }
 
-    Slice append_data(ser_col.get_chars().data(), ser_col.get_chars().size());
-
-    if (_compress_codec) {
-        faststring compressed_data;
-        RETURN_IF_ERROR(_compress_codec->compress(append_data, &compressed_data));
-        RETURN_IF_ERROR(
-                _file_writer->append(Slice(compressed_data.data(), compressed_data.size())));
-    } else {
-        RETURN_IF_ERROR(_file_writer->append(append_data));
+    Status append_field(std::string_view value) {
+        RETURN_IF_ERROR(append("\""));
+        for (size_t quote = value.find('"'); quote != std::string_view::npos;
+             quote = value.find('"')) {
+            RETURN_IF_ERROR(append(value.substr(0, quote)));
+            RETURN_IF_ERROR(append("\"\""));
+            value.remove_prefix(quote + 1);
+        }
+        RETURN_IF_ERROR(append(value));
+        return append("\"");
     }
 
-    // clear the stream
-    ser_col.clear();
-    return Status::OK();
+    Status flush() {
+        if (_output.size() != 0) {
+            RETURN_IF_ERROR(_transformer._append_csv_data(Slice(_output.data(), _output.size())));
+            _output.clear();
+        }
+        return Status::OK();
+    }
+
+private:
+    static constexpr size_t CHUNK_BYTES = 1024 * 1024;
+    VCSVTransformer& _transformer;
+    faststring _output;
+};
+
+Status VCSVTransformer::_write_quoted_block(const Block& block) {
+    QuotedBlockWriter writer(*this);
+    // Serialize one complete value at a time, including nested values, then quote its bytes.
+    auto cell_col = ColumnString::create();
+    VectorBufferWriter cell_writer(*cell_col);
+    for (size_t row = 0; row < block.rows(); ++row) {
+        for (size_t col = 0; col < block.columns(); ++col) {
+            if (col != 0) {
+                RETURN_IF_ERROR(writer.append(_column_separator));
+            }
+            auto status = _serdes[col]->serialize_one_cell_to_json(
+                    *block.get_by_position(col).column, row, cell_writer, _options);
+            cell_writer.commit();
+            RETURN_IF_ERROR(status);
+            const auto cell = cell_col->get_data_at(0);
+            RETURN_IF_ERROR(writer.append_field(std::string_view(cell.data, cell.size)));
+            cell_col->clear();
+        }
+        RETURN_IF_ERROR(writer.append(_line_delimiter));
+    }
+    return writer.flush();
+}
+
+Status VCSVTransformer::_append_csv_data(const Slice& data) {
+    if (_compress_codec) {
+        faststring compressed_data;
+        RETURN_IF_ERROR(_compress_codec->compress(data, &compressed_data));
+        return _file_writer->append(Slice(compressed_data.data(), compressed_data.size()));
+    }
+    return _file_writer->append(data);
 }
 
 std::string VCSVTransformer::_gen_csv_header_types() {
