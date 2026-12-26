@@ -17,7 +17,7 @@
 
 package org.apache.doris.cdcclient.source.deserialize;
 
-import org.apache.doris.cdcclient.utils.SchemaChangeOperation;
+import org.apache.doris.job.cdc.request.AlterTableRequest;
 
 import java.util.Collections;
 import java.util.List;
@@ -43,14 +43,14 @@ public class DeserializeResult {
 
     private final Type type;
     private final List<String> records;
-    private final List<SchemaChangeOperation> schemaChanges;
+    private final List<AlterTableRequest> schemaChanges;
     private final Map<TableId, TableChanges.TableChange> updatedSchemas;
     private final String unsupportedReason;
 
     private DeserializeResult(
             Type type,
             List<String> records,
-            List<SchemaChangeOperation> schemaChanges,
+            List<AlterTableRequest> schemaChanges,
             Map<TableId, TableChanges.TableChange> updatedSchemas,
             String unsupportedReason) {
         this.type = type;
@@ -65,7 +65,7 @@ public class DeserializeResult {
     }
 
     public static DeserializeResult schemaChange(
-            List<SchemaChangeOperation> schemaChanges,
+            List<AlterTableRequest> schemaChanges,
             Map<TableId, TableChanges.TableChange> updatedSchemas) {
         return new DeserializeResult(
                 Type.SCHEMA_CHANGE, Collections.emptyList(), schemaChanges, updatedSchemas, null);
@@ -76,7 +76,7 @@ public class DeserializeResult {
      * coordinator should execute DDLs first, then write the records.
      */
     public static DeserializeResult schemaChange(
-            List<SchemaChangeOperation> schemaChanges,
+            List<AlterTableRequest> schemaChanges,
             Map<TableId, TableChanges.TableChange> updatedSchemas,
             List<String> records) {
         return new DeserializeResult(
@@ -153,16 +153,8 @@ public class DeserializeResult {
         return records;
     }
 
-    public List<SchemaChangeOperation> getSchemaChanges() {
+    public List<AlterTableRequest> getSchemaChanges() {
         return schemaChanges;
-    }
-
-    public List<String> getDdls() {
-        return schemaChanges == null
-                ? null
-                : schemaChanges.stream()
-                        .map(SchemaChangeOperation::getSql)
-                        .collect(Collectors.toList());
     }
 
     public Map<TableId, TableChanges.TableChange> getUpdatedSchemas() {

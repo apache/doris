@@ -18,8 +18,13 @@
 package org.apache.doris.cdcclient.source.deserialize;
 
 import org.apache.doris.cdcclient.common.Constants;
+import org.apache.doris.cdcclient.service.TableSchemaService;
+import org.apache.doris.cdcclient.source.factory.DataSource;
+import org.apache.doris.cdcclient.source.schema.CdcSourceColumn;
+import org.apache.doris.cdcclient.utils.CdcTypeMapper;
+import org.apache.doris.cdcclient.utils.CdcTypeMapper.UnsupportedTypeException;
 import org.apache.doris.cdcclient.utils.SchemaChangeHelper;
-import org.apache.doris.cdcclient.utils.SchemaChangeOperation;
+import org.apache.doris.job.cdc.request.AlterTableRequest;
 
 import org.apache.flink.cdc.connectors.base.utils.SourceRecordUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils;
@@ -27,6 +32,7 @@ import org.apache.flink.cdc.connectors.postgres.source.schema.PostgresSchemaReco
 import org.apache.kafka.connect.source.SourceRecord;
 
 import java.io.IOException;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -57,6 +63,8 @@ import org.slf4j.LoggerFactory;
  * schema as the baseline (no DDL). No JDBC fallback is needed — a DML can only reach this
  * deserializer after Debezium has resolved its Relation (otherwise Debezium drops it as a
  * NoopMessage), and that Relation has already established the baseline.
+ *
+ * <p>Added columns ignore source DEFAULT and NOT NULL: existing target rows are not backfilled.
  *
  * <p>In evolve mode, only ADD and DROP column are emitted. Unsupported changes require manual
  * RESUME and target-column verification before accepting the new baseline. In ignore mode, only the
@@ -96,7 +104,7 @@ public class PostgresDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
      * the baseline without emitting any DDL.
      */
     private DeserializeResult handleSchemaChangeEvent(
-            Map<String, String> context, SourceRecord record) {
+            Map<String, String> context, SourceRecord record) throws IOException {
         Table freshTable = ((PostgresSchemaRecord) record).getTable();
         // Debezium PG TableId is (catalog=null, schema, table) — matches the tableSchemas key.
         TableId tableId = freshTable.id();
@@ -150,11 +158,11 @@ public class PostgresDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
             return unsupportedSchemaChange(db, updatedSchemas, unsupportedReason);
         }
 
-        List<Column> added = new ArrayList<>();
+        List<CdcSourceColumn> added = new ArrayList<>();
         List<String> dropped = new ArrayList<>();
         for (Column col : freshTable.columns()) {
             if (stored.getTable().columnWithName(col.name()) == null) {
-                added.add(col);
+                added.add(SchemaChangeHelper.sourceColumn(DataSource.POSTGRES, col));
             }
         }
         for (Column col : stored.getTable().columns()) {
@@ -166,7 +174,7 @@ public class PostgresDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
         // Relation messages cannot distinguish a rename from simultaneous ADD/DROP.
         // Detect it before filtering so renames across excluded columns cannot emit partial DDL.
         boolean hasAddedAndDropped = !added.isEmpty() && !dropped.isEmpty();
-        added.removeIf(col -> excludedCols.contains(col.name()));
+        added.removeIf(col -> excludedCols.contains(col.getName()));
         dropped.removeIf(excludedCols::contains);
         if (hasAddedAndDropped && (!added.isEmpty() || !dropped.isEmpty())) {
             return unsupportedSchemaChange(
@@ -175,40 +183,32 @@ public class PostgresDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
                     "Cannot distinguish a column rename from simultaneous ADD/DROP");
         }
 
-        List<SchemaChangeOperation> schemaChanges = new ArrayList<>();
+        List<AlterTableRequest> schemaChanges = new ArrayList<>();
         String targetTable = resolveTargetTable(tableId.table());
 
         for (String colName : dropped) {
-            schemaChanges.add(
-                    SchemaChangeOperation.dropColumn(
-                            targetTable,
-                            colName,
-                            SchemaChangeHelper.buildDropColumnSql(db, targetTable, colName)));
+            schemaChanges.add(AlterTableRequest.dropColumn(targetTable, colName));
         }
-
-        for (Column col : added) {
-            String colType = SchemaChangeHelper.columnToDorisType(col);
-            // Do not propagate source DEFAULT expressions or NOT NULL. PostgreSQL evaluates
-            // defaults before writing new rows to WAL, so subsequent DML carries the actual value.
-            // Existing Doris rows are not backfilled and must remain valid with NULL in this
-            // column.
-            schemaChanges.add(
-                    SchemaChangeOperation.addColumn(
-                            targetTable,
-                            col.name(),
-                            SchemaChangeHelper.buildAddColumnSql(
-                                    db, targetTable, col.name(), colType)));
+        try {
+            TableSchemaService.resolvePostgresArrayDimensions(
+                    context, tableId.schema(), tableId.table(), added);
+            for (CdcSourceColumn col : added) {
+                schemaChanges.add(
+                        SchemaChangeHelper.addColumn(CdcTypeMapper.POSTGRES, targetTable, col));
+            }
+        } catch (SQLException e) {
+            throw new IOException("Failed to read array dimensions for " + tableId.identifier(), e);
+        } catch (UnsupportedTypeException e) {
+            return unsupportedSchemaChange(db, updatedSchemas, e.getMessage());
         }
 
         LOG.info(
                 "Postgres schema change (event-driven) for table {}: added={}, dropped={}. DDLs:"
                         + " {}",
                 tableId.identifier(),
-                added.stream().map(Column::name).collect(Collectors.toList()),
+                added.stream().map(CdcSourceColumn::getName).collect(Collectors.toList()),
                 dropped,
-                schemaChanges.stream()
-                        .map(SchemaChangeOperation::getSql)
-                        .collect(Collectors.toList()));
+                schemaChanges);
         return DeserializeResult.schemaChange(schemaChanges, updatedSchemas);
     }
 

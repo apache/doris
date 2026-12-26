@@ -165,7 +165,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                 }
                 boolean sqlModified = isSqlModified(streamingJob.getExecuteSql());
                 if (sqlModified) {
-                    checkUnmodifiableProperties(streamingJob.getExecuteSql(), streamingJob.getSqlMode());
+                    checkUnmodifiableProperties(streamingJob);
                 }
                 if (!propModified && !sqlModified) {
                     throw new AnalysisException("No properties or sql changed in ALTER JOB");
@@ -187,11 +187,12 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                 boolean sourcePropModified =
                         isPropertiesModified(streamingJob.getSourceProperties(), this.getSourceProperties());
                 if (sourcePropModified) {
-                    StreamingJobUtils.checkCdcDriverPrivilege(ConnectContext.get(),
-                            sourceProperties.get(DataSourceConfigKeys.DRIVER_URL));
-                    DataSourceConfigValidator.validateSource(this.getSourceProperties(),
-                            streamingJob.getDataSourceType().name());
                     checkUnmodifiableSourceProperties(streamingJob.getSourceProperties());
+                    Map<String, String> propertiesToValidate = new HashMap<>(this.getSourceProperties());
+                    // Source identity checks above ensure the persisted URL is unchanged.
+                    propertiesToValidate.remove(DataSourceConfigKeys.JDBC_URL);
+                    DataSourceConfigValidator.validateSource(propertiesToValidate,
+                            streamingJob.getDataSourceType().name());
                 }
 
                 boolean targetPropModified =
@@ -214,7 +215,8 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
         if (!sourceProperties.containsKey(DataSourceConfigKeys.INCLUDE_TABLES)) {
             return null;
         }
-        String tables = sourceProperties.get(DataSourceConfigKeys.INCLUDE_TABLES);
+        String tables = StreamingJobUtils.normalizeSourceTableProperties(sourceProperties)
+                .get(DataSourceConfigKeys.INCLUDE_TABLES);
         if (StringUtils.isBlank(tables)) {
             throw new AnalysisException("include_tables cannot be empty");
         }
@@ -323,9 +325,10 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
      * Check if there are any unmodifiable properties in TVF
      * and keep the query outside TVF properties unchanged.
      */
-    private void checkUnmodifiableProperties(String originExecuteSql, long sqlMode) throws AnalysisException {
+    private void checkUnmodifiableProperties(StreamingInsertJob job) throws AnalysisException {
+        long sqlMode = job.getSqlMode();
         Pair<List<Pair<Integer, String>>, UnboundTVFRelation> origin = SqlModeHelper.withSqlMode(sqlMode,
-                () -> getQueryAndTvf(originExecuteSql));
+                () -> getQueryAndTvf(job.getExecuteSql()));
         Pair<List<Pair<Integer, String>>, UnboundTVFRelation> input = SqlModeHelper.withSqlMode(sqlMode,
                 () -> getQueryAndTvf(sql));
         Preconditions.checkArgument(origin.first.equals(input.first),
@@ -363,8 +366,9 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                                     inputProperties.get(unmodifiable)),
                             "The '%s' property cannot be modified in ALTER JOB for cdc_stream", unmodifiable);
                 }
-                // Validate merged resource properties as the ALTER caller, before schema discovery.
-                new CdcStreamTableValuedFunction(inputProperties).checkAuth(ConnectContext.get());
+                // Resolve certificates in the job's database while retaining the ALTER caller's identity.
+                new CdcStreamTableValuedFunction(inputProperties, false, job.getDbId())
+                        .checkAuth(ConnectContext.get());
                 break;
             default:
                 throw new IllegalArgumentException("Unsupported tvf type:" + origin.second.getFunctionName());

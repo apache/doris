@@ -17,21 +17,17 @@
 
 package org.apache.doris.job.extensions.insert.streaming;
 
-import org.apache.doris.datasource.jdbc.client.JdbcClient;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.common.DataSourceType;
-import org.apache.doris.job.exception.JobException;
-import org.apache.doris.job.util.StreamingJobUtils;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
-import java.sql.Connection;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public class DataSourceConfigValidatorTest {
@@ -503,117 +499,40 @@ public class DataSourceConfigValidatorTest {
     }
 
     @Test
-    public void testCompatibilityModePreflightIsNoopForExistingSources() throws Exception {
-        DataSourceConfigValidator.validateSourceBeforeTableCreation(
-                DataSourceType.MYSQL, new HashMap<>());
-        DataSourceConfigValidator.validateSourceBeforeTableCreation(
-                DataSourceType.POSTGRES, new HashMap<>());
+    public void testLegacyDriverParametersAreOptionalAndIgnored() {
+        DataSourceConfigValidator.validateSource(Map.of(), "MYSQL");
+        DataSourceConfigValidator.validateSource(Map.of(DataSourceConfigKeys.DRIVER_CLASS, "com.mysql.cj.jdbc.Driver",
+                DataSourceConfigKeys.DRIVER_URL, "https://ignored.invalid/driver.jar"), "MYSQL");
+        DataSourceConfigValidator.validateSource(Map.of(DataSourceConfigKeys.DRIVER_CLASS, "org.postgresql.Driver"), "POSTGRES");
+        for (String source : List.of("MYSQL", "POSTGRES", "OCEANBASE")) {
+            DataSourceConfigValidator.validateSource(Map.of(DataSourceConfigKeys.DRIVER_CLASS, "custom.Driver",
+                    DataSourceConfigKeys.DRIVER_URL, "https://ignored.invalid/driver.jar"), source);
+        }
     }
 
     @Test
-    public void testOceanBaseMysqlCompatibilityModePasses() throws Exception {
-        JdbcClient jdbcClient = mockOceanBaseCompatibilityMode(true, "MYSQL");
-
-        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
-            utils.when(() -> StreamingJobUtils.getJdbcClient(
-                            Mockito.eq(DataSourceType.OCEANBASE), Mockito.anyMap()))
-                    .thenReturn(jdbcClient);
-
-            DataSourceConfigValidator.validateSourceBeforeTableCreation(
-                    DataSourceType.OCEANBASE, new HashMap<>());
+    public void testLegacyDriversDoNotRequireRuntimeConversion() throws Exception {
+        StreamingInsertJob job = Mockito.spy(new StreamingInsertJob());
+        Mockito.doReturn(1L).when(job).getDbId();
+        Deencapsulation.setField(job, "dataSourceType", DataSourceType.MYSQL);
+        Map<String, String> properties = Map.of(DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://host/db",
+                DataSourceConfigKeys.DRIVER_CLASS, "custom.Driver",
+                DataSourceConfigKeys.DRIVER_URL, "https://ignored.invalid/driver.jar");
+        try (var env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::getCurrentEnv).thenReturn(Mockito.mock(Env.class));
+            Map<String, String> converted = Deencapsulation.invoke(job, "buildConvertedSourceProperties", properties);
+            Assertions.assertEquals("custom.Driver", converted.get(DataSourceConfigKeys.DRIVER_CLASS));
+            Assertions.assertEquals("https://ignored.invalid/driver.jar", converted.get(DataSourceConfigKeys.DRIVER_URL));
+            Assertions.assertEquals("custom.Driver", properties.get(DataSourceConfigKeys.DRIVER_CLASS));
+            Assertions.assertTrue(properties.containsKey(DataSourceConfigKeys.DRIVER_URL));
         }
-
-        Mockito.verify(jdbcClient).closeClient();
     }
 
     @Test
-    public void testOceanBaseOracleCompatibilityModeIsRejected() throws Exception {
-        JdbcClient jdbcClient = mockOceanBaseCompatibilityMode(true, "ORACLE");
-
-        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
-            utils.when(() -> StreamingJobUtils.getJdbcClient(
-                            Mockito.eq(DataSourceType.OCEANBASE), Mockito.anyMap()))
-                    .thenReturn(jdbcClient);
-
-            JobException exception = Assertions.assertThrows(JobException.class,
-                    () -> DataSourceConfigValidator.validateSourceBeforeTableCreation(
-                            DataSourceType.OCEANBASE, new HashMap<>()));
-            Assertions.assertTrue(exception.getMessage().contains("Oracle compatibility mode"));
-        }
-
-        Mockito.verify(jdbcClient).closeClient();
-    }
-
-    @Test
-    public void testOceanBaseUnknownCompatibilityModeIsRejected() throws Exception {
-        JdbcClient jdbcClient = mockOceanBaseCompatibilityMode(true, "UNKNOWN");
-
-        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
-            utils.when(() -> StreamingJobUtils.getJdbcClient(
-                            Mockito.eq(DataSourceType.OCEANBASE), Mockito.anyMap()))
-                    .thenReturn(jdbcClient);
-
-            JobException exception = Assertions.assertThrows(JobException.class,
-                    () -> DataSourceConfigValidator.validateSourceBeforeTableCreation(
-                            DataSourceType.OCEANBASE, new HashMap<>()));
-            Assertions.assertTrue(exception.getMessage().contains("UNKNOWN"));
-        }
-
-        Mockito.verify(jdbcClient).closeClient();
-    }
-
-    @Test
-    public void testOceanBaseEmptyCompatibilityModeResultIsRejected() throws Exception {
-        JdbcClient jdbcClient = mockOceanBaseCompatibilityMode(false, null);
-
-        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
-            utils.when(() -> StreamingJobUtils.getJdbcClient(
-                            Mockito.eq(DataSourceType.OCEANBASE), Mockito.anyMap()))
-                    .thenReturn(jdbcClient);
-
-            JobException exception = Assertions.assertThrows(JobException.class,
-                    () -> DataSourceConfigValidator.validateSourceBeforeTableCreation(
-                            DataSourceType.OCEANBASE, new HashMap<>()));
-            Assertions.assertTrue(exception.getMessage().contains("Failed to determine"));
-        }
-
-        Mockito.verify(jdbcClient).closeClient();
-    }
-
-    @Test
-    public void testOceanBaseCompatibilityModeQueryFailurePreservesCause() throws Exception {
-        JdbcClient jdbcClient = Mockito.mock(JdbcClient.class);
-        Connection connection = Mockito.mock(Connection.class);
-        Mockito.when(jdbcClient.getConnection()).thenReturn(connection);
-        Mockito.when(connection.createStatement()).thenThrow(new IllegalStateException("query failed"));
-
-        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
-            utils.when(() -> StreamingJobUtils.getJdbcClient(
-                            Mockito.eq(DataSourceType.OCEANBASE), Mockito.anyMap()))
-                    .thenReturn(jdbcClient);
-
-            JobException exception = Assertions.assertThrows(JobException.class,
-                    () -> DataSourceConfigValidator.validateSourceBeforeTableCreation(
-                            DataSourceType.OCEANBASE, new HashMap<>()));
-            Assertions.assertTrue(exception.getMessage().contains("query failed"));
-            Assertions.assertNotNull(exception.getCause());
-        }
-
-        Mockito.verify(jdbcClient).closeClient();
-    }
-
-    private JdbcClient mockOceanBaseCompatibilityMode(boolean hasResult, String mode)
-            throws Exception {
-        JdbcClient jdbcClient = Mockito.mock(JdbcClient.class);
-        Connection connection = Mockito.mock(Connection.class);
-        Statement statement = Mockito.mock(Statement.class);
-        ResultSet resultSet = Mockito.mock(ResultSet.class);
-        Mockito.when(jdbcClient.getConnection()).thenReturn(connection);
-        Mockito.when(connection.createStatement()).thenReturn(statement);
-        Mockito.when(statement.executeQuery("SHOW VARIABLES LIKE 'ob_compatibility_mode'"))
-                .thenReturn(resultSet);
-        Mockito.when(resultSet.next()).thenReturn(hasResult);
-        Mockito.when(resultSet.getString(2)).thenReturn(mode);
-        return jdbcClient;
+    public void testMysqlUrlIsRejectedBeforeAnyRemotePreflight() {
+        Assertions.assertThrows(IllegalArgumentException.class, () -> DataSourceConfigValidator.validateSource(
+                Map.of(DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://host/db?socketFactory=custom"), "OCEANBASE"));
+        DataSourceConfigValidator.validateSource(Map.of(DataSourceConfigKeys.JDBC_URL,
+                "jdbc:postgresql://host/db?socketFactory=custom"), "POSTGRES");
     }
 }

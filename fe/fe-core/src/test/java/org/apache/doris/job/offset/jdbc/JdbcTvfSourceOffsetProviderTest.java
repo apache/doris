@@ -61,6 +61,30 @@ public class JdbcTvfSourceOffsetProviderTest {
     }
 
     @Test
+    public void testRecoveredProviderKeepsLegacyUrlOptions() throws Exception {
+        Map<String, String> properties = Map.of(DataSourceConfigKeys.TYPE, "mysql",
+                DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://host/db?allowLoadLocalInfile=false",
+                DataSourceConfigKeys.TABLE, "source_table");
+        JdbcTvfSourceOffsetProvider provider = new JdbcTvfSourceOffsetProvider();
+        provider.ensureInitialized(1L, properties);
+        Assertions.assertTrue(provider.getSourceProperties().get(DataSourceConfigKeys.JDBC_URL)
+                .contains("allowLoadLocalInfile=false"));
+        Assertions.assertEquals(1L, provider.getJobId());
+    }
+
+    @Test
+    public void testResolvedCertificateIsPreservedWithoutSession() throws Exception {
+        Map<String, String> properties = Map.of(DataSourceConfigKeys.TYPE, "mysql",
+                DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://127.0.0.1:3306/test",
+                DataSourceConfigKeys.TABLE, "source_table", DataSourceConfigKeys.SSL_ROOTCERT, "FILE:7:abc");
+        JdbcTvfSourceOffsetProvider provider = new JdbcTvfSourceOffsetProvider();
+        provider.ensureInitialized(1L, properties);
+        Assertions.assertEquals("FILE:7:abc",
+                provider.getSourceProperties().get(DataSourceConfigKeys.SSL_ROOTCERT));
+        Assertions.assertEquals("FILE:7:abc", properties.get(DataSourceConfigKeys.SSL_ROOTCERT));
+    }
+
+    @Test
     public void testCompactPrefixImageAndLegacyReader() throws Exception {
         JdbcTvfSourceOffsetProvider provider = new JdbcTvfSourceOffsetProvider();
         String json = compact(2, "100");

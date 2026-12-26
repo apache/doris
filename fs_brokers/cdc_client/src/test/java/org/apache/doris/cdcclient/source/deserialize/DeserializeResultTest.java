@@ -17,7 +17,8 @@
 
 package org.apache.doris.cdcclient.source.deserialize;
 
-import org.apache.doris.cdcclient.utils.SchemaChangeOperation;
+import org.apache.doris.job.cdc.request.AlterTableRequest;
+import org.apache.doris.cdcclient.utils.SchemaChangeTestUtils;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -44,10 +45,9 @@ class DeserializeResultTest {
 
     @Test
     void schemaChange_carriesDdlsAndEmptyRecords() {
-        List<SchemaChangeOperation> schemaChanges =
+        List<AlterTableRequest> schemaChanges =
                 List.of(
-                        SchemaChangeOperation.addColumn(
-                                "t", "c", "ALTER TABLE t ADD COLUMN c INT"));
+                        AlterTableRequest.addColumn("t", new org.apache.doris.job.cdc.CdcColumn("c", "INT", "INT", true, null)));
         DeserializeResult result =
                 DeserializeResult.schemaChange(schemaChanges, Collections.emptyMap());
 
@@ -58,10 +58,9 @@ class DeserializeResultTest {
 
     @Test
     void schemaChange_withRecords_carriesBoth() {
-        List<SchemaChangeOperation> schemaChanges =
+        List<AlterTableRequest> schemaChanges =
                 List.of(
-                        SchemaChangeOperation.addColumn(
-                                "t", "c", "ALTER TABLE t ADD COLUMN c INT"));
+                        AlterTableRequest.addColumn("t", new org.apache.doris.job.cdc.CdcColumn("c", "INT", "INT", true, null)));
         List<String> rows = List.of("{\"id\":1}");
         DeserializeResult result =
                 DeserializeResult.schemaChange(schemaChanges, Collections.emptyMap(), rows);
