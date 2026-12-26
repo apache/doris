@@ -555,7 +555,7 @@ public class ExportJob implements Writable {
         // we need cancel all task
         jobExecutorList.forEach(executor -> {
             try {
-                Env.getCurrentEnv().getTransientTaskManager().cancelMemoryTask(executor.getId());
+                Env.getCurrentEnv().getTransientTaskManager().cancelMemoryTask(executor);
             } catch (JobException e) {
                 LOG.warn("cancel export task {} exception: {}", executor.getId(), e);
             }

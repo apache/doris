@@ -25,15 +25,20 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class TransientTaskManager {
     private static final Logger LOG = LogManager.getLogger(TransientTaskManager.class);
-    /**
-     * key: taskId
-     * value: memory task executor of this task
-     * it's used to star task
-     */
-    private final ConcurrentHashMap<Long, TransientTaskExecutor> taskExecutorMap = new ConcurrentHashMap<>(128);
+    private final ConcurrentHashMap<Long, Registration> taskExecutorMap = new ConcurrentHashMap<>(128);
+
+    private static final class Registration {
+        private final TransientTaskExecutor executor;
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+
+        private Registration(TransientTaskExecutor executor) {
+            this.executor = executor;
+        }
+    }
 
     /**
      * Producer and Consumer model
@@ -51,35 +56,48 @@ public class TransientTaskManager {
     }
 
     public TransientTaskExecutor getMemoryTaskExecutor(Long taskId) {
-        return taskExecutorMap.get(taskId);
+        Registration registration = taskExecutorMap.get(taskId);
+        return registration == null || registration.cancelled.get() ? null : registration.executor;
     }
 
     public Long addMemoryTask(TransientTaskExecutor executor) throws JobException {
         Long taskId = executor.getId();
-        // Registration must precede publication so the handler can resolve the task, but publication is
-        // fallible (ring buffer saturated or disruptor closed). TaskHandler only removes the task it actually
-        // runs, so a task whose event was never published must be unregistered here or it stays reachable for
-        // the FE lifetime.
-        taskExecutorMap.put(taskId, executor);
+        Registration registration = new Registration(executor);
+        if (taskExecutorMap.putIfAbsent(taskId, registration) != null) {
+            throw new JobException("Duplicate transient task id: " + taskId);
+        }
+        // Register before publication so consumers can resolve the task; undo only this registration on failure.
         try {
             disruptor.tryPublishTask(taskId);
-        } catch (JobException e) {
-            taskExecutorMap.remove(taskId);
-            throw e;
+        } catch (JobException | RuntimeException e) {
+            taskExecutorMap.remove(taskId, registration);
+            throw new JobException("Failed to publish transient task " + taskId + ": " + e.getMessage(), e);
         }
         LOG.info("add memory task, taskId: {}", taskId);
         return taskId;
     }
 
-    public void cancelMemoryTask(Long taskId) throws JobException {
-        TransientTaskExecutor transientTaskExecutor = taskExecutorMap.remove(taskId);
-        if (transientTaskExecutor != null) {
-            transientTaskExecutor.cancel();
+    public void cancelMemoryTask(TransientTaskExecutor executor) throws JobException {
+        // An event still in the ring owns this ID until a worker retires it.
+        Registration registration = taskExecutorMap.get(executor.getId());
+        if (registration != null && registration.executor == executor
+                && registration.cancelled.compareAndSet(false, true)) {
+            executor.cancel();
         }
     }
 
-    public void removeMemoryTask(Long taskId) {
-        taskExecutorMap.remove(taskId);
-        LOG.info("remove memory task, taskId: {}", taskId);
+    public void executeMemoryTask(Long taskId) throws JobException {
+        Registration registration = taskExecutorMap.get(taskId);
+        if (registration == null) {
+            LOG.info("Memory task executor is null, task id: {}", taskId);
+            return;
+        }
+        try {
+            if (!registration.cancelled.get()) {
+                registration.executor.execute();
+            }
+        } finally {
+            taskExecutorMap.remove(taskId, registration);
+        }
     }
 }
