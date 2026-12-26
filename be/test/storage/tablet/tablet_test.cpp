@@ -35,10 +35,13 @@
 #include "service/http/http_request.h"
 #include "storage/options.h"
 #include "storage/rowset/beta_rowset.h"
+#include "storage/schema_change/schema_change.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_policy.h"
+#include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/utils.h"
+#include "testutil/creators.h"
 #include "testutil/mock_rowset.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
@@ -451,6 +454,79 @@ TEST_F(TestTablet, get_local_versions) {
     static_cast<void>(_tablet->init());
     const auto& local_versions = _tablet->get_all_local_versions();
     ASSERT_EQ(local_versions.size(), 20);
+}
+
+TEST_F(TestTablet, schema_change_clears_shadow_stale_rowsets) {
+    ASSERT_TRUE(_data_dir->init().ok());
+    for (bool keep_inc : {true, false}) {
+        const int64_t base_id = keep_inc ? 20011 : 20021;
+        const int64_t shadow_id = base_id + 1;
+        auto register_tablet = [&](int64_t id, TabletState state,
+                                   std::initializer_list<Version> versions) {
+            auto req = testutil::create_tablet_request(id, 567997577, 2, 1, TKeysType::UNIQUE_KEYS,
+                                                       {{"k", TPrimitiveType::INT, true}});
+            TabletMeta meta(1, 2, id, id + 1000, 4, 567997577, req.tablet_schema, 6, {{7, 8}},
+                            UniqueId(id, 10), TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F,
+                            0, true);
+            meta.set_tablet_state(state);
+            int64_t rs_id = id * 100;
+            auto make_rs = [&](Version v) {
+                auto rs = std::make_shared<RowsetMeta>();
+                init_rs_meta(rs, v.first, v.second);
+                rs->set_tablet_id(id);
+                rs->set_rowset_id(RowsetId(rs_id++, 0));
+                rs->set_num_rows(0);
+                rs->set_empty(true);
+                rs->set_tablet_schema(meta.tablet_schema());
+                return rs;
+            };
+            for (auto v : versions) {
+                ASSERT_TRUE(meta.add_rs_meta(make_rs(v)).ok());
+            }
+            if (state == TABLET_NOTREADY && keep_inc) {
+                ASSERT_TRUE(meta.add_rs_meta(make_rs({6, 6})).ok());
+            }
+            std::string data;
+            meta.serialize(&data);
+            ASSERT_TRUE(k_engine->tablet_manager()
+                                ->load_tablet_from_meta(_data_dir.get(), id, meta.schema_hash(),
+                                                        data, false, true, false, false)
+                                .ok());
+            if (state == TABLET_NOTREADY) {
+                auto tablet = k_engine->tablet_manager()->get_tablet(id);
+                std::lock_guard lock(tablet->get_header_lock());
+                std::vector<RowsetSharedPtr> add(1);
+                ASSERT_TRUE(tablet->create_rowset(make_rs({2, 4}), &add.front()).ok());
+                std::vector<RowsetSharedPtr> del {tablet->rowset_map().at({2, 3}),
+                                                  tablet->rowset_map().at({4, 4})};
+                ASSERT_TRUE(tablet->modify_rowsets(add, del).ok());
+                auto stale_rs = del.front();
+                tablet->tablet_meta()->delete_bitmap().add({stale_rs->rowset_id(), 0, 0}, 1);
+            }
+        };
+        register_tablet(base_id, TABLET_RUNNING, {{0, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}});
+        register_tablet(shadow_id, TABLET_NOTREADY, {{0, 1}, {2, 3}, {4, 4}, {5, 5}});
+        auto shadow = k_engine->tablet_manager()->get_tablet(shadow_id);
+        RowsetId stale_id = shadow->stale_rowset_map().at({2, 3})->rowset_id();
+
+        TAlterTabletReqV2 req;
+        req.__set_base_tablet_id(base_id);
+        req.__set_new_tablet_id(shadow_id);
+        req.__set_alter_version(5);
+        req.__set_alter_tablet_type(TAlterTabletType::SCHEMA_CHANGE);
+        req.__set_desc_tbl(TDescriptorTable());
+        ASSERT_TRUE(
+                SchemaChangeJob(*k_engine, req, "ut_clear_stale").process_alter_tablet(req).ok());
+
+        EXPECT_EQ(shadow->tablet_state(), TABLET_RUNNING);
+        std::shared_lock lock(shadow->get_header_lock());
+        EXPECT_TRUE(shadow->stale_rowset_map().empty());
+        EXPECT_TRUE(shadow->tablet_meta()->all_stale_rs_metas().empty());
+        EXPECT_FALSE(shadow->tablet_meta()->delete_bitmap().contains({stale_id, 0, 0}, 1));
+        RowsetIdUnorderedSet ids;
+        ASSERT_TRUE(shadow->get_all_rs_id_unlocked(keep_inc ? 6 : 5, &ids).ok());
+        EXPECT_EQ(ids.size(), keep_inc ? 5 : 4);
+    }
 }
 
 } // namespace doris

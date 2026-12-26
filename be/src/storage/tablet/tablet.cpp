@@ -725,6 +725,32 @@ Status Tablet::delete_rowsets(const std::vector<RowsetSharedPtr>& to_delete, boo
     return Status::OK();
 }
 
+Status Tablet::clear_stale_rowsets_unlocked() {
+    if (_stale_rs_version_map.empty() && _tablet_meta->all_stale_rs_metas().empty()) {
+        return Status::OK();
+    }
+    // 1. Remove standalone rowset metadata before allowing local file GC.
+    for (auto& [v, rs] : _stale_rs_version_map) {
+        if (rs->is_local()) {
+            RETURN_IF_ERROR(RowsetMetaManager::remove(_data_dir->get_meta(), tablet_uid(),
+                                                      rs->rowset_meta()->rowset_id()));
+        }
+    }
+    // 2. Drop cached data, stale delete bitmaps, and queue local files for GC.
+    for (auto& [v, rs] : _stale_rs_version_map) {
+        rs->clear_cache();
+        _tablet_meta->remove_rowset_delete_bitmap(rs->rowset_id(), rs->version());
+        if (rs->is_local()) {
+            _engine.add_unused_rowset(rs);
+        }
+    }
+    _stale_rs_version_map.clear();
+    // 3. Clear stale metadata and rebuild version graph from remaining active rowsets only.
+    _tablet_meta->clear_stale_rowset();
+    _timestamped_version_tracker.construct_versioned_tracker(_tablet_meta->all_rs_metas());
+    return Status::OK();
+}
+
 RowsetSharedPtr Tablet::_rowset_with_largest_size() {
     RowsetSharedPtr largest_rowset = nullptr;
     for (auto& it : _rs_version_map) {
