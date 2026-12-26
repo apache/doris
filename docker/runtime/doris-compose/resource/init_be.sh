@@ -16,11 +16,11 @@
 # under the License.
 
 DIR=$(
-    cd $(dirname $0)
+    cd "$(dirname "${BASH_SOURCE[0]}")"
     pwd
 )
 
-source $DIR/common.sh
+source "$DIR/common.sh"
 
 REGISTER_FILE="${DORIS_HOME}/status/be-${MY_ID}-register"
 
@@ -55,71 +55,13 @@ add_cloud_be() {
     fi
 
     cluster_name="${CLUSTER_NAME}"
-    if [ -z $cluster_name ]; then
+    if [ -z "$cluster_name" ]; then
         health_log "Empty cluster name, should specific with --be-cluster"
         exit 1
     fi
 
-    cluster_id="${cluster_name}_id"
-
     wait_create_instance
-
-    nodes='{
-    "cloud_unique_id": "'"${CLOUD_UNIQUE_ID}"'",
-    "ip": "'"${MY_IP}"'",
-    "heartbeat_port": "'"${MY_HEARTBEAT_PORT}"'"
-    }'
-
-    lock_cluster
-
-    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/add_cluster?token=greedisgood9999" \
-        -d '{"instance_id": "'"${INSTANCE_ID}"'",
-        "cluster": {
-        "type": "COMPUTE",
-        "cluster_name": "'"${cluster_name}"'",
-        "cluster_id": "'"${cluster_id}"'",
-        "nodes": ['"${nodes}"']
-    }}')
-
-    health_log "add cluster. output: $output"
-    code=$(jq -r '.code' <<<$output)
-
-    # cluster has exists
-    if [ "$code" == "ALREADY_EXISTED" ]; then
-        output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/add_node?token=greedisgood9999" \
-            -d '{"instance_id": "'"${INSTANCE_ID}"'",
-            "cluster": {
-            "type": "COMPUTE",
-            "cluster_name": "'"${cluster_name}"'",
-            "cluster_id": "'"${cluster_id}"'",
-            "nodes": ['"${nodes}"']
-        }}')
-    fi
-
-    unlock_cluster
-
-    health_log "add cluster. output: $output"
-    code=$(jq -r '.code' <<<$output)
-
-    if [ "$code" != "OK" ]; then
-        health_log "add cluster failed,  exit."
-        exit 1
-    fi
-
-    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/get_cluster?token=greedisgood9999" \
-        -d '{"instance_id": "'"${INSTANCE_ID}"'",
-            "cloud_unique_id": "'"${CLOUD_UNIQUE_ID}"'",
-            "cluster_name": "'"${cluster_name}"'",
-            "cluster_id": "'"${cluster_id}"'"
-           }')
-
-    health_log "get cluster is: $output"
-    code=$(jq -r '.code' <<<$output)
-
-    if [ "$code" != "OK" ]; then
-        health_log "get cluster failed,  exit."
-        exit 1
-    fi
+    register_cloud_node add_cluster COMPUTE "$cluster_name" "${cluster_name}_id" || exit 1
 }
 
 stop_backend() {
@@ -177,4 +119,6 @@ main() {
     wait_process
 }
 
-main
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main
+fi

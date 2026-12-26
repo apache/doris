@@ -149,43 +149,30 @@ wait_pid() {
 }
 
 create_doris_instance() {
+    local payload use_vault=false
+    if [[ "${ENABLE_STORAGE_VAULT}" =~ ^([Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Yy]|[Oo][Nn]|1)$ ]]; then
+        use_vault=true
+    fi
+    payload=$(jq -cn --argjson use_vault "$use_vault" '
+        env |
+        {
+            ak: .DORIS_CLOUD_AK,
+            sk: .DORIS_CLOUD_SK,
+            bucket: .DORIS_CLOUD_BUCKET,
+            endpoint: .DORIS_CLOUD_ENDPOINT,
+            external_endpoint: .DORIS_CLOUD_EXTERNAL_ENDPOINT,
+            prefix: .DORIS_CLOUD_PREFIX,
+            region: .DORIS_CLOUD_REGION,
+            provider: .DORIS_CLOUD_PROVIDER
+        } as $obj |
+        {instance_id: .INSTANCE_ID, name: .INSTANCE_ID, user_id: .DORIS_CLOUD_USER}
+        + (if $use_vault then {vault: {obj_info: $obj}} else {obj_info: $obj} end)
+    ') || return 1
+
     while true; do
-
         lock_cluster
-
-        if [[ "${ENABLE_STORAGE_VAULT}" =~ ^([Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Yy]|[Oo][Nn]|1)$ ]]; then
-            output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/create_instance?token=greedisgood9999" \
-                -d '{"instance_id":"'"${INSTANCE_ID}"'",
-                        "name": "'"${INSTANCE_ID}"'",
-                        "user_id": "'"${DORIS_CLOUD_USER}"'",
-                        "vault": {
-                        "obj_info": {
-                        "ak": "'"${DORIS_CLOUD_AK}"'",
-                        "sk": "'"${DORIS_CLOUD_SK}"'",
-                        "bucket": "'"${DORIS_CLOUD_BUCKET}"'",
-                        "endpoint": "'"${DORIS_CLOUD_ENDPOINT}"'",
-                        "external_endpoint": "'"${DORIS_CLOUD_EXTERNAL_ENDPOINT}"'",
-                        "prefix": "'"${DORIS_CLOUD_PREFIX}"'",
-                        "region": "'"${DORIS_CLOUD_REGION}"'",
-                        "provider": "'"${DORIS_CLOUD_PROVIDER}"'"
-                    }}}')
-        else
-            output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/create_instance?token=greedisgood9999" \
-                -d '{"instance_id":"'"${INSTANCE_ID}"'",
-                        "name": "'"${INSTANCE_ID}"'",
-                        "user_id": "'"${DORIS_CLOUD_USER}"'",
-                        "obj_info": {
-                        "ak": "'"${DORIS_CLOUD_AK}"'",
-                        "sk": "'"${DORIS_CLOUD_SK}"'",
-                        "bucket": "'"${DORIS_CLOUD_BUCKET}"'",
-                        "endpoint": "'"${DORIS_CLOUD_ENDPOINT}"'",
-                        "external_endpoint": "'"${DORIS_CLOUD_EXTERNAL_ENDPOINT}"'",
-                        "prefix": "'"${DORIS_CLOUD_PREFIX}"'",
-                        "region": "'"${DORIS_CLOUD_REGION}"'",
-                        "provider": "'"${DORIS_CLOUD_PROVIDER}"'"
-                    }}')
-        fi
-
+        output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/create_instance?token=greedisgood9999" \
+            -d "$payload")
         unlock_cluster
 
         health_log "create instance output: $output"
@@ -201,6 +188,47 @@ create_doris_instance() {
         touch $HAS_CREATE_INSTANCE_FILE
         break
     done
+}
+
+# FE and BE must register with exactly the instance ID sent by create_doris_instance.
+register_cloud_node() {
+    local action=$1 cluster_type=$2 cluster_name=$3 cluster_id=$4 node_type=${5:-}
+    local payload lookup output code
+    payload=$(jq -cn --arg type "$cluster_type" --arg name "$cluster_name" \
+        --arg id "$cluster_id" --arg node_type "$node_type" '
+        env |
+        {cloud_unique_id: .CLOUD_UNIQUE_ID, ip: .MY_IP} as $node |
+        (if $type == "SQL" then {edit_log_port: .MY_EDITLOG_PORT, node_type: $node_type}
+         else {heartbeat_port: .MY_HEARTBEAT_PORT} end) as $details |
+        {instance_id: .INSTANCE_ID,
+         cluster: {type: $type, cluster_name: $name, cluster_id: $id, nodes: [$node + $details]}}
+    ') || return 1
+    lookup=$(jq -c '{instance_id, cloud_unique_id: .cluster.nodes[0].cloud_unique_id,
+                     cluster_name: .cluster.cluster_name, cluster_id: .cluster.cluster_id}' \
+        <<<"$payload") || return 1
+
+    lock_cluster
+    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/${action}?token=greedisgood9999" -d "$payload")
+    code=$(jq -r '.code' <<<"$output")
+    if [[ "$cluster_type" == "COMPUTE" && "$code" == "ALREADY_EXISTED" ]]; then
+        output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/add_node?token=greedisgood9999" -d "$payload")
+        code=$(jq -r '.code' <<<"$output")
+    fi
+    unlock_cluster
+
+    health_log "add cluster. output: $output"
+    if [ "$code" != "OK" ]; then
+        health_log "add cluster failed, exit."
+        return 1
+    fi
+
+    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/get_cluster?token=greedisgood9999" -d "$lookup")
+    health_log "get cluster is: $output"
+    code=$(jq -r '.code' <<<"$output")
+    if [ "$code" != "OK" ]; then
+        health_log "get cluster failed, exit."
+        return 1
+    fi
 }
 
 is_doris_instance_exists() {
