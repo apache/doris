@@ -116,8 +116,14 @@ def main() -> None:
         lines.append(f"set(_GENSRC_THRIFT_HDRS_{stem} {cmake_quote_list(hdrs)})")
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+    # Ninja configures again when this file changes, so leave it alone if the content is the same.
+    content = "\n".join(lines) + "\n"
+    if os.path.exists(args.output):
+        with open(args.output, encoding="utf-8") as old:
+            if old.read() == content:
+                return
     with open(args.output, "w", encoding="utf-8") as out:
-        out.write("\n".join(lines) + "\n")
+        out.write(content)
 
 
 if __name__ == "__main__":

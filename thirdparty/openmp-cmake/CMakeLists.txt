@@ -189,79 +189,24 @@ if (CMAKE_BUILD_TYPE STREQUAL "MSAN")
     set_source_files_properties("${_omp_src_dir}/z_Linux_asm.S"
         PROPERTIES COMPILE_DEFINITIONS "__kmp_invoke_microtask=__kmp_invoke_microtask_unused_asm")
     set(_omp_msan_microtask "${_omp_bin_dir}/kmp_msan_microtask.cpp")
+    # One case for each number of captured variables; Faiss has parallel regions with more than 15.
+    set(_omp_microtask_cases "")
+    set(_omp_microtask_types "int*, int*")
+    set(_omp_microtask_args "&gtid, &tid")
+    foreach (_omp_argc RANGE 0 64)
+        string(APPEND _omp_microtask_cases
+            "    case ${_omp_argc}:\n"
+            "        reinterpret_cast<void (*)(${_omp_microtask_types})>(pkfn)(${_omp_microtask_args});\n"
+            "        break;\n")
+        string(APPEND _omp_microtask_types ", void*")
+        string(APPEND _omp_microtask_args ", p_argv[${_omp_argc}]")
+    endforeach()
     file(CONFIGURE OUTPUT "${_omp_msan_microtask}" CONTENT [=[
 #include "kmp.h"
 
-namespace {
-using microtask_0_t = void (*)(int*, int*);
-using microtask_1_t = void (*)(int*, int*, void*);
-using microtask_2_t = void (*)(int*, int*, void*, void*);
-using microtask_3_t = void (*)(int*, int*, void*, void*, void*);
-using microtask_4_t = void (*)(int*, int*, void*, void*, void*, void*);
-using microtask_5_t = void (*)(int*, int*, void*, void*, void*, void*, void*);
-using microtask_6_t = void (*)(int*, int*, void*, void*, void*, void*, void*, void*);
-using microtask_7_t = void (*)(int*, int*, void*, void*, void*, void*, void*, void*, void*);
-using microtask_8_t = void (*)(int*, int*, void*, void*, void*, void*, void*, void*, void*, void*);
-using microtask_9_t = void (*)(int*, int*, void*, void*, void*, void*, void*, void*, void*, void*, void*);
-using microtask_10_t = void (*)(int*, int*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*);
-using microtask_11_t = void (*)(int*, int*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*);
-using microtask_12_t = void (*)(int*, int*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*);
-using microtask_13_t = void (*)(int*, int*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*);
-using microtask_14_t = void (*)(int*, int*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*);
-using microtask_15_t = void (*)(int*, int*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*);
-} // namespace
-
 extern "C" int __kmp_invoke_microtask(microtask_t pkfn, int gtid, int tid, int argc, void* p_argv[]) {
     switch (argc) {
-    case 0:
-        reinterpret_cast<microtask_0_t>(pkfn)(&gtid, &tid);
-        break;
-    case 1:
-        reinterpret_cast<microtask_1_t>(pkfn)(&gtid, &tid, p_argv[0]);
-        break;
-    case 2:
-        reinterpret_cast<microtask_2_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1]);
-        break;
-    case 3:
-        reinterpret_cast<microtask_3_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2]);
-        break;
-    case 4:
-        reinterpret_cast<microtask_4_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3]);
-        break;
-    case 5:
-        reinterpret_cast<microtask_5_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3], p_argv[4]);
-        break;
-    case 6:
-        reinterpret_cast<microtask_6_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3], p_argv[4], p_argv[5]);
-        break;
-    case 7:
-        reinterpret_cast<microtask_7_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3], p_argv[4], p_argv[5], p_argv[6]);
-        break;
-    case 8:
-        reinterpret_cast<microtask_8_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3], p_argv[4], p_argv[5], p_argv[6], p_argv[7]);
-        break;
-    case 9:
-        reinterpret_cast<microtask_9_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3], p_argv[4], p_argv[5], p_argv[6], p_argv[7], p_argv[8]);
-        break;
-    case 10:
-        reinterpret_cast<microtask_10_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3], p_argv[4], p_argv[5], p_argv[6], p_argv[7], p_argv[8], p_argv[9]);
-        break;
-    case 11:
-        reinterpret_cast<microtask_11_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3], p_argv[4], p_argv[5], p_argv[6], p_argv[7], p_argv[8], p_argv[9], p_argv[10]);
-        break;
-    case 12:
-        reinterpret_cast<microtask_12_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3], p_argv[4], p_argv[5], p_argv[6], p_argv[7], p_argv[8], p_argv[9], p_argv[10], p_argv[11]);
-        break;
-    case 13:
-        reinterpret_cast<microtask_13_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3], p_argv[4], p_argv[5], p_argv[6], p_argv[7], p_argv[8], p_argv[9], p_argv[10], p_argv[11], p_argv[12]);
-        break;
-    case 14:
-        reinterpret_cast<microtask_14_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3], p_argv[4], p_argv[5], p_argv[6], p_argv[7], p_argv[8], p_argv[9], p_argv[10], p_argv[11], p_argv[12], p_argv[13]);
-        break;
-    case 15:
-        reinterpret_cast<microtask_15_t>(pkfn)(&gtid, &tid, p_argv[0], p_argv[1], p_argv[2], p_argv[3], p_argv[4], p_argv[5], p_argv[6], p_argv[7], p_argv[8], p_argv[9], p_argv[10], p_argv[11], p_argv[12], p_argv[13], p_argv[14]);
-        break;
-    default:
+@_omp_microtask_cases@    default:
         KMP_FATAL(OutOfHeapMemory);
     }
     return 1;

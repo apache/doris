@@ -137,6 +137,13 @@ BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 TP_DIR="$(cd "${TP_DIR}" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# Several builds of one checkout (build.sh, run-be-ut.sh, run-fe-ut.sh) can start at the same time.
+# The first one builds the tools and the others wait. macOS has no flock.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"${BUILD_DIR}/.build_host_tools.lock"
+    flock 9
+fi
+
 if command -v ccache >/dev/null 2>&1 && [[ "${CCACHE_DISABLE:-0}" != "1" ]]; then
     _host_ccache_dir="${CCACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/ccache}"
     if ! (mkdir -p "${_host_ccache_dir}/tmp" 2>/dev/null && [[ -w "${_host_ccache_dir}/tmp" ]]); then

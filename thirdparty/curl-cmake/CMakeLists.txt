@@ -49,10 +49,25 @@ else()
 endif()
 
 if (OS_LINUX)
+    # curl's configure script takes the first of these files that the build host has. Doris sets
+    # CURLOPT_CAINFO for the origin server only, so an HTTPS proxy is verified with this default.
+    set(_curl_ca_bundle "/etc/ssl/certs/ca-certificates.crt")
+    if (NOT CMAKE_CROSSCOMPILING)
+        foreach (_curl_ca_candidate
+                /etc/ssl/certs/ca-certificates.crt
+                /etc/pki/tls/certs/ca-bundle.crt
+                /usr/share/ssl/certs/ca-bundle.crt
+                /etc/ssl/cert.pem)
+            if (EXISTS "${_curl_ca_candidate}")
+                set(_curl_ca_bundle "${_curl_ca_candidate}")
+                break()
+            endif()
+        endforeach()
+    endif()
     # Intentionally omit HAVE_GETRANDOM / HAVE_ARC4RANDOM to keep GLIBC <= 2.17.
     set(_curl_os_config
 "#define _GNU_SOURCE 1
-#define CURL_CA_BUNDLE \"/etc/ssl/certs/ca-certificates.crt\"
+#define CURL_CA_BUNDLE \"${_curl_ca_bundle}\"
 #define CURL_CA_PATH \"/etc/ssl/certs\"
 #define HAVE_LINUX_TCP_H 1
 #define HAVE_MSG_NOSIGNAL 1

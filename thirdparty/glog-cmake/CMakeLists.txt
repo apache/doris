@@ -178,7 +178,12 @@ target_include_directories(glog BEFORE PRIVATE
 target_include_directories(glog SYSTEM PUBLIC "${TP_INCLUDE_DIR}")
 target_compile_definitions(glog
     PUBLIC GLOG_CUSTOM_PREFIX_SUPPORT
-    PRIVATE GLOG_NO_SYMBOLIZE_DETECTION GLOG_USE_CCTZ)
+    PRIVATE GLOG_NO_SYMBOLIZE_DETECTION)
+if (CMAKE_BUILD_TYPE MATCHES "^(TSAN|MSAN)$")
+    # glibc's tzset() is not instrumented and gives false reports. Other builds keep localtime_r(),
+    # because CCTZ does not know POSIX rules such as TZ=EST5EDT,M3.2.0,M11.1.0 and falls back to UTC.
+    target_compile_definitions(glog PRIVATE GLOG_USE_CCTZ)
+endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(glog PUBLIC gflags Threads::Threads PRIVATE cctz)

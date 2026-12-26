@@ -110,11 +110,11 @@ set(CMAKE_BUILD_TYPE "RELEASE")
 set(OS_LINUX 1)
 unset(OS_MACOSX)
 set(COMPILER_CLANG 1)
-set(USE_LIBCPP ON)
+set(USE_LIBCPP OFF)
 set(USE_IN_TREE_LIBCXX OFF)
 include("${REPO_ROOT}/cmake/build_mode.cmake")
 assert_eq("${DORIS_IN_TREE_LIBCXX}" "OFF" "opt-out:DORIS_IN_TREE_LIBCXX")
-assert_eq("${USE_LIBCPP}" "ON" "opt-out:USE_LIBCPP")
+assert_eq("${USE_LIBCPP}" "OFF" "opt-out:USE_LIBCPP")
 CMAKEEOF
 
 cmake -DREPO_ROOT="${REPO_ROOT}" -P "${TMP_DIR}/check_modes.cmake"

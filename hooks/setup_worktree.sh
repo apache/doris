@@ -24,15 +24,11 @@ if [[ -f "$ROOT_WORKSPACE_PATH/custom_env.sh" ]]; then
     echo "Copied custom_env.sh"
 fi
 
-# Share unpacked third-party sources (read-only during builds) and host tools
-# across worktrees instead of copying gigabytes of prebuilt archives.
+# Share unpacked third-party sources (read-only during builds) across worktrees. Host tools are not
+# shared: thirdparty/build_host is also the CMake build directory, which each checkout reconfigures.
 if [[ -d "$ROOT_WORKSPACE_PATH/thirdparty/src" && ! -e thirdparty/src ]]; then
     ln -s "$ROOT_WORKSPACE_PATH/thirdparty/src" thirdparty/src
     echo "Linked thirdparty/src -> $ROOT_WORKSPACE_PATH/thirdparty/src"
-fi
-if [[ -d "$ROOT_WORKSPACE_PATH/thirdparty/build_host" && ! -e thirdparty/build_host ]]; then
-    ln -s "$ROOT_WORKSPACE_PATH/thirdparty/build_host" thirdparty/build_host
-    echo "Linked thirdparty/build_host -> $ROOT_WORKSPACE_PATH/thirdparty/build_host"
 fi
 
 touch .worktree_initialized

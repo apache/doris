@@ -15,8 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# MySQL 5.7.18 client headers (header only; Doris BE speaks the MySQL wire
-# protocol directly and only consumes type/constant declarations from <mysql/*>).
+# MySQL 5.7.18 client headers. Doris BE speaks the MySQL wire protocol directly and only
+# consumes type/constant declarations from <mysql/*>. The metadata checker of Cloud
+# (BUILD_CHECK_META=ON) calls the C API, so the target mysqlclient exists for it only.
 tp_require_source(MYSQL)
 
 function(_mysql_stage_headers _src_dir)
@@ -327,3 +328,38 @@ endfunction()
 
 _mysql_stage_headers("${TP_MYSQL_DIR}")
 add_library(mysql INTERFACE)
+
+if (BUILD_CHECK_META)
+    if (CMAKE_CROSSCOMPILING)
+        message(FATAL_ERROR "BUILD_CHECK_META=ON is not supported in a cross build: MySQL runs tools that it builds")
+    endif()
+    # The library exports a C API and does not use the C++ standard library, so MySQL's own build
+    # does with plain flags. Its helper tools are linked statically to run on the build host.
+    include(ExternalProject)
+    set(_mysql_client_dir "${CMAKE_CURRENT_BINARY_DIR}/mysqlclient")
+    set(_mysql_client_lib "${_mysql_client_dir}/libmysql/libmysqlclient.a")
+    set(_mysql_exe_flags "")
+    if (OS_LINUX)
+        set(_mysql_exe_flags "-static -pthread")
+    endif()
+    ExternalProject_Add(mysqlclient_build
+        SOURCE_DIR "${TP_MYSQL_DIR}"
+        BINARY_DIR "${_mysql_client_dir}"
+        CMAKE_ARGS
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+            "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
+            "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+            "-DCMAKE_C_FLAGS=-std=gnu89 -w -fPIC"
+            "-DCMAKE_CXX_FLAGS=-std=gnu++11 -w -fPIC"
+            "-DCMAKE_EXE_LINKER_FLAGS=${_mysql_exe_flags}"
+            "-DWITH_BOOST=${TP_BOOST_DIR}"
+            -DWITHOUT_SERVER=1 -DWITH_UNIT_TESTS=OFF -DWITH_ZLIB=bundled -DWITH_SSL=bundled
+            -DDISABLE_SHARED=1 -DENABLE_DTRACE=0
+        BUILD_COMMAND "${CMAKE_COMMAND}" --build "${_mysql_client_dir}" --target mysqlclient
+        BUILD_BYPRODUCTS "${_mysql_client_lib}"
+        INSTALL_COMMAND ""
+        EXCLUDE_FROM_ALL ON)
+    add_library(mysqlclient STATIC IMPORTED GLOBAL)
+    set_target_properties(mysqlclient PROPERTIES IMPORTED_LOCATION "${_mysql_client_lib}")
+    add_dependencies(mysqlclient mysqlclient_build)
+endif()

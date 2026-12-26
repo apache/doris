@@ -94,9 +94,13 @@ endif()
 # --- locations ---------------------------------------------------------------
 if (DEFINED ENV{DORIS_THIRDPARTY} AND NOT "$ENV{DORIS_THIRDPARTY}" STREQUAL "")
     set(TP_DIR "$ENV{DORIS_THIRDPARTY}")
+elseif (DORIS_THIRDPARTY_ROOT)
+    set(TP_DIR "${DORIS_THIRDPARTY_ROOT}")
 else()
     set(TP_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
+# Ninja may run CMake again without the environment of the first configuration.
+set(DORIS_THIRDPARTY_ROOT "${TP_DIR}" CACHE PATH "Root of the third-party sources" FORCE)
 set(TP_SOURCE_DIR "${TP_DIR}/src")
 set(TP_PATCH_DIR "${CMAKE_CURRENT_SOURCE_DIR}/patches")
 set(TP_CMAKE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cmake")

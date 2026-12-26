@@ -32,15 +32,23 @@
 #                   source directory, e.g. TP_ZSTD_DIR = .../src/zstd-1.5.7
 
 # --- vars.sh -> CMake --------------------------------------------------------
+# A cache given by DORIS_THIRDPARTY may have only src/; the versions then come from the checkout.
+set(_tp_vars_dir "${TP_DIR}")
+if (NOT EXISTS "${_tp_vars_dir}/vars.sh")
+    get_filename_component(_tp_vars_dir "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${_tp_vars_dir}/vars.sh"
+    "${CMAKE_CURRENT_LIST_DIR}/print_vars.sh")
 execute_process(
     COMMAND "${CMAKE_COMMAND}" -E env
             "DORIS_TARGET_OS=${CMAKE_SYSTEM_NAME}"
             "DORIS_TARGET_ARCH=${CMAKE_SYSTEM_PROCESSOR}"
-            bash "${CMAKE_CURRENT_LIST_DIR}/print_vars.sh" "${TP_DIR}"
+            bash "${CMAKE_CURRENT_LIST_DIR}/print_vars.sh" "${_tp_vars_dir}"
     OUTPUT_VARIABLE _tp_vars_out
     RESULT_VARIABLE _tp_vars_rc)
 if (NOT _tp_vars_rc EQUAL 0)
-    message(FATAL_ERROR "Failed to evaluate ${TP_DIR}/vars.sh")
+    message(FATAL_ERROR "Failed to evaluate ${_tp_vars_dir}/vars.sh")
 endif()
 string(REPLACE "\n" ";" _tp_vars_lines "${_tp_vars_out}")
 foreach (_line IN LISTS _tp_vars_lines)

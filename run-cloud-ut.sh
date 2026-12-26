@@ -332,12 +332,16 @@ mkdir "${LIB_DIR}"
 if [[ -d "${DORIS_THIRDPARTY}/installed/lib/hadoop_hdfs_3_4/" ]]; then
     cp -r "${DORIS_THIRDPARTY}/installed/lib/hadoop_hdfs_3_4/" "${LIB_DIR}/hadoop_hdfs"
 else
-    for hdfs_src_dist in "${DORIS_THIRDPARTY}/src"/doris-thirdparty-hadoop-*/hadoop-dist/target/hadoop-libhdfs-*; do
-        if [[ -d "${hdfs_src_dist}" ]]; then
-            cp -r "${hdfs_src_dist}" "${LIB_DIR}/hadoop_hdfs"
-            break
-        fi
-    done
+    # The source build has only the native client. build.sh --cloud builds the jars; the HDFS tests,
+    # which run only with test_hdfs_fs_name set, need them.
+    hadoop_deps_dir="${DORIS_HOME}/fe/be-java-extensions/hadoop-deps/target"
+    if [[ -d "${hadoop_deps_dir}/lib" ]]; then
+        mkdir -p "${LIB_DIR}/hadoop_hdfs"
+        cp -r "${hadoop_deps_dir}/lib/"* "${LIB_DIR}/hadoop_hdfs/"
+        cp "${hadoop_deps_dir}/hadoop-deps.jar" "${LIB_DIR}/hadoop_hdfs/"
+    else
+        echo "No Hadoop jars for the HDFS tests; run './build.sh --cloud' first if you need them"
+    fi
 fi
 
 if [[ "${RUN}" -ne 1 ]]; then

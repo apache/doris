@@ -73,8 +73,8 @@ apply_source_build_patches() {
     # Patches needed by the CMake source build (thirdparty/CMakeLists.txt), one
     # directory per unpacked source: patches/source-build/<SOURCE dir name>/*.patch,
     # applied in name order. Sources are patched only here, at download time; the
-    # CMake wrappers never modify thirdparty/src. Each patch leaves its own marker,
-    # so adding a patch later applies just that one.
+    # CMake wrappers never modify thirdparty/src. Each patch leaves a marker with its
+    # checksum, so adding a patch later applies just that one.
     local source_build_patch_dir="${TP_PATCH_DIR}/source-build"
     [[ -d "${source_build_patch_dir}" ]] || return 0
     local pkg_patch_dir pkg_source_name pkg_source_dir pkg_patch pkg_patch_name pkg_patch_mark
@@ -95,10 +95,30 @@ apply_source_build_patches() {
                 cd "${pkg_source_dir}"
                 patch --batch --forward --fuzz=0 -p1 <"${pkg_patch}"
             )
-            touch "${pkg_patch_mark}"
+            cksum <"${pkg_patch}" >"${pkg_patch_mark}"
         done
     done
 }
+
+remove_stale_patched_sources() {
+    # A source whose patch was changed or removed since it was applied is unpacked again.
+    local mark mark_name pkg_source_dir pkg_patch
+    for mark in "${TP_SOURCE_DIR}"/*/.source_build_patched_*.patch; do
+        [[ -f "${mark}" ]] || continue
+        pkg_source_dir="${mark%/*}"
+        [[ -d "${pkg_source_dir}" ]] || continue
+        mark_name="${mark##*/}"
+        pkg_patch="${TP_PATCH_DIR}/source-build/${pkg_source_dir##*/}/${mark_name#.source_build_patched_}"
+        if [[ ! -f "${pkg_patch}" || "$(cksum <"${pkg_patch}")" != "$(cat "${mark}")" ]]; then
+            echo "Patch ${pkg_patch##*/} of ${pkg_source_dir##*/} changed; unpacking the source again"
+            rm -rf "${pkg_source_dir}"
+        fi
+    done
+}
+
+if [[ $# -eq 1 && ("$1" == "--ensure" || "$1" == "--ensure-host-tools") ]]; then
+    remove_stale_patched_sources
+fi
 
 if [[ $# -eq 1 && "$1" == "--ensure-host-tools" ]]; then
     missing_host_archives=()
@@ -129,6 +149,7 @@ if [[ $# -eq 1 && "$1" == "--ensure" ]]; then
             if [[ -n "${src_val}" ]] && (
                 [[ ! -d "${TP_SOURCE_DIR}/${src_val}/libcxx" ]] ||
                 [[ ! -d "${TP_SOURCE_DIR}/${src_val}/libcxxabi" ]] ||
+                [[ ! -d "${TP_SOURCE_DIR}/${src_val}/libc" ]] ||
                 [[ ! -d "${TP_SOURCE_DIR}/${src_val}/openmp" ]]
             ); then
                 missing_target_archives+=("${tp_pkg}")
@@ -418,12 +439,15 @@ for TP_ARCH in "${TP_ARCHIVES[@]}"; do
             fi
         fi
     else
-        if [[ "${TP_ARCH}" == 'LLVM_PROJECT' && ! -d "${TP_SOURCE_DIR}/${!SOURCE}/openmp" ]]; then
-            echo "Unpacking missing ${!SOURCE}/openmp from ${!NAME}..."
-            if ! "${TAR_CMD[@]}" -xJf "${TP_SOURCE_DIR}/${!NAME}" -C "${TP_SOURCE_DIR}/" "${!SOURCE}/openmp"; then
-                echo "Failed to untar ${!SOURCE}/openmp from ${!NAME}"
-                exit 1
-            fi
+        if [[ "${TP_ARCH}" == 'LLVM_PROJECT' ]]; then
+            for llvm_subdir in libcxx libcxxabi libc openmp runtimes cmake; do
+                [[ -d "${TP_SOURCE_DIR}/${!SOURCE}/${llvm_subdir}" ]] && continue
+                echo "Unpacking missing ${!SOURCE}/${llvm_subdir} from ${!NAME}..."
+                if ! "${TAR_CMD[@]}" -xJf "${TP_SOURCE_DIR}/${!NAME}" -C "${TP_SOURCE_DIR}/" "${!SOURCE}/${llvm_subdir}"; then
+                    echo "Failed to untar ${!SOURCE}/${llvm_subdir} from ${!NAME}"
+                    exit 1
+                fi
+            done
         fi
         echo "${!SOURCE} already unpacked."
     fi

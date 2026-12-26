@@ -25,9 +25,14 @@ namespace doris {
 
 // The FE identifies the disks of a BE by this hash, so it has to stay the same when the BE is
 // upgraded to a build with another C++ standard library. std::hash<std::string> differs between
-// them. This is the one of libstdc++, which Linux builds used before they changed to libc++.
+// them. This is the one of libstdc++, which Linux builds used before they changed to libc++. macOS
+// builds have always used libc++.
 static size_t hash_of_path_part(const std::string& part) {
+#ifdef __APPLE__
+    return std::hash<std::string>()(part);
+#else
     return HashUtil::murmur_hash64A(part.data(), part.size(), 0xc70f6907);
+#endif
 }
 
 size_t hash_of_path(const std::string& identifier, const std::string& path) {

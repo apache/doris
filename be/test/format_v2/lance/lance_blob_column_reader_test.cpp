@@ -224,11 +224,13 @@ TEST_F(LanceBlobColumnReaderTest, SdkOpenAndBlobResolutionFailuresReturnErrors) 
             blob_reader._read_blob_payloads(&state, lance_blob_resource, {{0, {0}}}, output.get());
     EXPECT_FALSE(status.ok());
 
+#ifdef DORIS_ENABLE_RUST_READERS
     // Bypass FE's local-root rejection to exercise the real SDK error path on an existing dataset.
     lance_blob_resource.__set_dataset_uri("./be/test/format_v2/table/lance/data/all_types.lance");
     status = blob_reader._read_blob_payloads(&state, lance_blob_resource, {{0, {0}}}, output.get());
     EXPECT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("resolve FILE payload handles"), std::string::npos);
+#endif
 }
 
 TEST_F(LanceBlobColumnReaderTest, RowIdFetchStateDoesNotNeedQueryContextToBuildDescriptors) {

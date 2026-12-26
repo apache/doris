@@ -65,5 +65,13 @@ if (TARGET doris_omp)
         VERSION_VAR OpenMP_CXX_VERSION
         HANDLE_COMPONENTS)
 else()
+    # Forget the values that the branch above cached before a change of the build mode.
+    if (OpenMP_doris_omp_LIBRARY)
+        foreach (_omp_lang IN ITEMS C CXX)
+            unset(OpenMP_${_omp_lang}_FLAGS CACHE)
+            unset(OpenMP_${_omp_lang}_LIB_NAMES CACHE)
+        endforeach()
+        unset(OpenMP_doris_omp_LIBRARY CACHE)
+    endif()
     include("${CMAKE_ROOT}/Modules/FindOpenMP.cmake")
 endif()

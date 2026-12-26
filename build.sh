@@ -569,6 +569,10 @@ if [[ -n "${CROSS_TARGET}" ]]; then
     if [[ "$(uname -s)" != "${TARGET_SYSTEM}" || "${host_arch_norm}" != "${TARGET_ARCH}" ]]; then
         CROSS_COMPILE=1
     fi
+    if [[ "${CROSS_COMPILE}" -eq 1 && "${COMPILE_BENCH}" -eq 1 ]]; then
+        echo "Error: --compile-bench measures a native build and cannot be combined with --target ${CROSS_TARGET}."
+        exit 1
+    fi
     export DORIS_TARGET_OS="${TARGET_SYSTEM}"
     export DORIS_TARGET_ARCH="${TARGET_ARCH}"
     echo "Cross-compilation target: ${CROSS_TARGET} (OS=${TARGET_SYSTEM}, ARCH=${TARGET_ARCH}, CROSS_COMPILE=${CROSS_COMPILE})"
@@ -1159,7 +1163,9 @@ elif [[ "${BUILD_BE}" -eq 1 || "${BUILD_CLOUD}" -eq 1 ]]; then
         if [[ -n "${DORIS_TARGET_JAVA_HOME:-}" ]]; then
             ROOT_EXTRA_CMAKE_ARGS+=("-DDORIS_JAVA_HOME=${DORIS_TARGET_JAVA_HOME}")
         fi
-        if [[ "${BUILD_BE}" -eq 1 && ! -f "${DORIS_HOME}/be/dict/kuromoji/system.bin" && -z "${DORIS_HOST_KUROMOJI_BUILD_DICT:-}" ]]; then
+        if [[ -n "${DORIS_HOST_KUROMOJI_BUILD_DICT:-}" ]]; then
+            ROOT_EXTRA_CMAKE_ARGS+=("-DDORIS_HOST_KUROMOJI_BUILD_DICT=${DORIS_HOST_KUROMOJI_BUILD_DICT}")
+        elif [[ "${BUILD_BE}" -eq 1 && ! -f "${DORIS_HOME}/be/dict/kuromoji/system.bin" ]]; then
             for _host_kuromoji_candidate in \
                 "${DORIS_HOME}/build_Release/be/src/tools/kuromoji_build_dict" \
                 "${DORIS_THIRDPARTY}/build_host/bin/kuromoji_build_dict"; do
@@ -1449,9 +1455,15 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     # The ADBC JNI shim, built by thirdparty. NOT the copy inside the adbc-driver-jni jar: the
     # released one needs GLIBC 2.34 / GLIBCXX 3.4.31, which the supported build hosts do not have.
     # conf/fe.conf points arrow.adbc.driver.jni.library.path at this directory.
+    # build_host has the library of the build host, which a cross build must not ship.
+    adbc_jni_host_candidates=()
+    if [[ "${CROSS_COMPILE}" -ne 1 ]]; then
+        adbc_jni_host_candidates=(
+            "${DORIS_THIRDPARTY}/build_host/lib64/libadbc_driver_jni.so"
+            "${DORIS_THIRDPARTY}/build_host/lib64/libadbc_driver_jni.dylib")
+    fi
     for adbc_jni_candidate in \
-        "${DORIS_THIRDPARTY}/build_host/lib64/libadbc_driver_jni.so" \
-        "${DORIS_THIRDPARTY}/build_host/lib64/libadbc_driver_jni.dylib" \
+        "${adbc_jni_host_candidates[@]}" \
         "$(resolve_cmake_build_dir)/thirdparty/installed/lib64/libadbc_driver_jni.so" \
         "$(resolve_cmake_build_dir)/thirdparty/installed/lib64/libadbc_driver_jni.dylib" \
         "${DORIS_HOME}/be/build_${BUILD_TYPE:-Release}/thirdparty/installed/lib64/libadbc_driver_jni.so" \

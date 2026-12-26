@@ -66,7 +66,7 @@ extern "C" const char* __lsan_default_suppressions() {
 // Match conf/tsan_suppr.conf and non-halting discovery options when doris_be_test shards
 // run directly in CI containers without TSAN_OPTIONS.
 extern "C" __attribute__((no_sanitize("thread"))) const char* __tsan_default_options() {
-    return "halt_on_error=0:exitcode=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000";
+    return "halt_on_error=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000";
 }
 
 extern "C" __attribute__((no_sanitize("thread"))) const char* __tsan_default_suppressions() {

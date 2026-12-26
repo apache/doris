@@ -37,7 +37,7 @@ set -eo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 
 DORIS_HOME="${DORIS_HOME:-${ROOT}}"
-if [[ -z "${DORIS_THIRDPARTY}" ]] || [[ ! -f "${DORIS_THIRDPARTY}/vars.sh" && ! -d "${DORIS_THIRDPARTY}/src" ]]; then
+if [[ -z "${DORIS_THIRDPARTY}" ]] || [[ ! -f "${DORIS_THIRDPARTY}/vars.sh" && ! -d "${DORIS_THIRDPARTY}/src" && ! -d "${DORIS_THIRDPARTY}/installed" ]]; then
     DORIS_THIRDPARTY="${DORIS_HOME}/thirdparty"
 fi
 

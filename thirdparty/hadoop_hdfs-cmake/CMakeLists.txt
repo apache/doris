@@ -32,6 +32,17 @@ set(_hdfs_xplat_dir "${_hdfs_native_src}/main/native/libhdfspp/lib/x-platform")
 set(_hdfs_bin_dir "${CMAKE_CURRENT_BINARY_DIR}/hadoop_hdfs")
 file(MAKE_DIRECTORY "${_hdfs_bin_dir}")
 
+# Stage under both hadoop_hdfs_3_4/ (used by BE and Cloud) and hadoop_hdfs/
+# (historical symlink layout preserved by build_hadoop_libs_3_4).
+tp_stage_files(hadoop_hdfs_3_4 "${_hdfs_lib_dir}/include/hdfs/hdfs.h")
+tp_stage_files(hadoop_hdfs "${_hdfs_lib_dir}/include/hdfs/hdfs.h")
+
+if (DEFINED ENABLE_HDFS_STORAGE_VAULT AND NOT ENABLE_HDFS_STORAGE_VAULT
+        AND DEFINED DORIS_BUILD_BE AND NOT DORIS_BUILD_BE)
+    # A build of Cloud alone without HDFS needs the header but no library, and so no JDK.
+    return()
+endif()
+
 # Locate JNI headers (jni.h, jni_md.h) from DORIS_JAVA_HOME or $ENV{JAVA_HOME}.
 set(_hdfs_java_home "${DORIS_JAVA_HOME}")
 if (NOT _hdfs_java_home)
@@ -113,10 +124,5 @@ target_compile_options(hadoop_hdfs PRIVATE
     $<$<COMPILE_LANGUAGE:C>:-fvisibility=hidden;-fcommon>)
 
 target_link_libraries(hadoop_hdfs PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
-
-# Stage under both hadoop_hdfs_3_4/ (used by BE and Cloud) and hadoop_hdfs/
-# (historical symlink layout preserved by build_hadoop_libs_3_4).
-tp_stage_files(hadoop_hdfs_3_4 "${_hdfs_lib_dir}/include/hdfs/hdfs.h")
-tp_stage_files(hadoop_hdfs "${_hdfs_lib_dir}/include/hdfs/hdfs.h")
 
 tp_alias(hdfs hadoop_hdfs)

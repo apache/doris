@@ -43,9 +43,9 @@ set(_gensrc_inspector "${CMAKE_CURRENT_SOURCE_DIR}/script/inspect_gensrc_deps.py
 set(_gensrc_redactor "${CMAKE_CURRENT_SOURCE_DIR}/script/redact_file_encryption.py")
 set(_gensrc_version_script "${CMAKE_CURRENT_SOURCE_DIR}/script/gen_build_version.sh")
 
-# Directory membership is tracked via CONFIGURE_DEPENDS on the globs above;
-# individual .proto/.thrift edits execute directly as Ninja custom commands
-# without forcing a full CMake reconfigure.
+# Directory membership is tracked via CONFIGURE_DEPENDS on the globs above. An
+# edited .proto/.thrift makes Ninja inspect the schemas again (see below), and
+# only a change of the output files or of the includes configures again.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${_gensrc_inspector}")
 
@@ -60,6 +60,16 @@ if (NOT _gensrc_inspect_rc EQUAL 0)
     message(FATAL_ERROR "Failed to inspect gensrc dependencies (exit ${_gensrc_inspect_rc}):\n${_gensrc_inspect_err}")
 endif()
 include("${_gensrc_manifest}")
+add_custom_command(
+    OUTPUT "${_gensrc_manifest}"
+    COMMAND "${Python3_EXECUTABLE}" "${_gensrc_inspector}"
+            "--gensrc-dir" "${CMAKE_CURRENT_SOURCE_DIR}"
+            "--output" "${_gensrc_manifest}"
+    DEPENDS ${_gensrc_proto_inputs} ${_gensrc_thrift_inputs} "${_gensrc_inspector}"
+    COMMENT "[gensrc] Inspecting schemas"
+    VERBATIM)
+add_custom_target(doris_gensrc_manifest DEPENDS "${_gensrc_manifest}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_gensrc_manifest}")
 
 set(_all_gensrc_srcs "")
 set(_all_gensrc_hdrs "")

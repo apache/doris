@@ -86,12 +86,11 @@ final class AdbcNativeTestSupport {
             }
         }
         // Walk up from the module directory to the repository root, checking in-graph
-        // unified/UT build trees as well as legacy thirdparty/installed.
+        // Release tree as well as legacy thirdparty/installed. The SQLite driver of a sanitizer
+        // build needs the sanitizer runtime, which the test JVM does not have.
         Path here = Paths.get("").toAbsolutePath();
         String[] relCandidates = {
                 "build_Release/thirdparty/installed/lib64",
-                "build_ASAN/thirdparty/installed/lib64",
-                "be/ut_build_ASAN/thirdparty/installed/lib64",
                 "thirdparty/installed/lib64"
         };
         while (here != null) {

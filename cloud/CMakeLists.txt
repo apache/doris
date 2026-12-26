@@ -337,10 +337,12 @@ if (NOT OS_MACOSX)
 endif()
 
 # Set Doris libraries
-set(COMMON_THIRDPARTY
-    ${COMMON_THIRDPARTY}
-    hadoop_hdfs
-)
+if (ENABLE_HDFS_STORAGE_VAULT)
+    set(COMMON_THIRDPARTY
+        ${COMMON_THIRDPARTY}
+        hadoop_hdfs
+    )
+endif()
 add_definitions(-DUSE_HADOOP_HDFS)
 
 # google-cloud-cpp is linked as static archives in thirdparty.cmake, so its
@@ -480,7 +482,7 @@ else()
 endif()
 
 if(BUILD_CHECK_META STREQUAL "ON")
-    set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} -lmysqlclient)
+    set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} mysqlclient)
 endif ()
 
 # Only build static libs

@@ -99,8 +99,9 @@ void* unsynced_bthread_racer(void* raw_arg) {
         bthread_yield();
     }
     for (int i = 0; i < 64; ++i) {
-        // Deliberately unsynchronized read-modify-write across bthreads:
-        // TSan must catch this even when fibers multiplex onto the same worker.
+        // Deliberately unsynchronized read-modify-write across bthreads. TSan sees it between two
+        // workers only: a fiber switch orders the bthreads of one worker, because they share the
+        // scheduler state, the object pools, and the thread-local data of that worker.
         state->unsynced_counter = state->unsynced_counter + 1;
         bthread_yield();
     }
@@ -162,17 +163,18 @@ TEST(SanitizerInstrumentationTest, OpenMpParallelBarrierAndStackMicrotaskArgs) {
     // Capture >6 local variables so the outlined OpenMP microtask passes arguments
     // both in registers and on the stack (__kmp_invoke_microtask stack shadow test
     // under MSan), and read cross-thread neighbor slots after an OpenMP barrier
-    // (OMPT Archer barrier happens-before test under TSan).
-    const int64_t c0 = 1;
-    const int64_t c1 = 2;
-    const int64_t c2 = 3;
-    const int64_t c3 = 4;
-    const int64_t c4 = 5;
-    const int64_t c5 = 6;
-    const int64_t c6 = 7;
-    const int64_t c7 = 8;
-    const int64_t c8 = 9;
-    const int64_t c9 = 10;
+    // (OMPT Archer barrier happens-before test under TSan). The variables are volatile, or the
+    // compiler folds their sum and captures none of them.
+    volatile int64_t c0 = 1;
+    volatile int64_t c1 = 2;
+    volatile int64_t c2 = 3;
+    volatile int64_t c3 = 4;
+    volatile int64_t c4 = 5;
+    volatile int64_t c5 = 6;
+    volatile int64_t c6 = 7;
+    volatile int64_t c7 = 8;
+    volatile int64_t c8 = 9;
+    volatile int64_t c9 = 10;
 
     constexpr int kSlots = 128;
     std::vector<int64_t> slots(kSlots, 0);
@@ -250,6 +252,43 @@ TEST(SanitizerInstrumentationTest, BthreadSynchronizedHandoffAndStackReuse) {
     EXPECT_EQ(shared.accumulator, expected_total);
     bthread_cond_destroy(&shared.cond);
     bthread_mutex_destroy(&shared.mutex);
+}
+
+struct UrgentParentArg {
+    int64_t value = 0;
+    int rc = -1;
+};
+
+void* urgent_child(void* raw_arg) {
+    static_cast<UrgentParentArg*>(raw_arg)->value += 1;
+    bthread_yield();
+    static_cast<UrgentParentArg*>(raw_arg)->value += 2;
+    return nullptr;
+}
+
+void* urgent_parent(void* raw_arg) {
+    auto* arg = static_cast<UrgentParentArg*>(raw_arg);
+    for (int i = 0; i < 16; ++i) {
+        arg->value += 4;
+        bthread_t child;
+        arg->rc = bthread_start_urgent(&child, nullptr, urgent_child, arg);
+        if (arg->rc != 0) {
+            return nullptr;
+        }
+        bthread_join(child, nullptr);
+    }
+    return nullptr;
+}
+
+// A bthread that starts an urgent child gives its worker to the child at once. From a pthread, as in
+// the test above, bthread_start_urgent() only queues the child.
+TEST(SanitizerInstrumentationTest, BthreadUrgentStartFromWorker) {
+    UrgentParentArg arg;
+    bthread_t parent;
+    ASSERT_EQ(0, bthread_start_background(&parent, nullptr, urgent_parent, &arg));
+    ASSERT_EQ(0, bthread_join(parent, nullptr));
+    EXPECT_EQ(0, arg.rc);
+    EXPECT_EQ(16 * 7, arg.value);
 }
 
 #ifdef THREAD_SANITIZER

@@ -228,6 +228,10 @@ fi
 
 if ! test -f ${RUN_JAR:+${RUN_JAR}}; then
     echo "===== Build Regression Test Framework ====="
+    if [[ ! -x "${DORIS_THIRDPARTY}/build_host/bin/thrift" && ! -w "${DORIS_THIRDPARTY}" ]]; then
+        # The third-party directory of a build image can be read-only; build in the checkout then.
+        export DORIS_THIRDPARTY="${DORIS_HOME}/thirdparty"
+    fi
     if [[ ! -x "${DORIS_THIRDPARTY}/build_host/bin/thrift" ]]; then
         DORIS_TP_SOURCE_DIR="${DORIS_THIRDPARTY}/src" bash "${DORIS_HOME}/thirdparty/download-thirdparty.sh" --ensure-host-tools
         bash "${DORIS_HOME}/thirdparty/build-host-tools.sh" >/dev/null

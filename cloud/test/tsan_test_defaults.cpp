@@ -19,7 +19,7 @@
 // Default TSan options and upstream C/system suppressions when Cloud UT binaries
 // are executed directly without TSAN_OPTIONS.
 extern "C" __attribute__((no_sanitize("thread"))) const char* __tsan_default_options() {
-    return "halt_on_error=0:exitcode=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000";
+    return "halt_on_error=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000";
 }
 
 extern "C" __attribute__((no_sanitize("thread"))) const char* __tsan_default_suppressions() {

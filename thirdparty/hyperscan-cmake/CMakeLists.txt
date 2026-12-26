@@ -397,7 +397,7 @@ function(_hs_configure_target tgt)
         BOOST_NO_AUTO_PTR
         _LIBCPP_ENABLE_CXX17_REMOVED_AUTO_PTR)
     target_compile_options(${tgt} PRIVATE -fno-strict-aliasing -fvisibility=hidden)
-    if (TP_MODE_SANITIZE_FLAGS MATCHES "-fsanitize=address")
+    if (COMPILER_CLANG AND TP_MODE_SANITIZE_FLAGS MATCHES "-fsanitize=address")
         # Fat-runtime compiles each execution TU three times (core2, corei7, avx2)
         # and prefixes symbols via objcopy; ASan's __odr_asan_gen_* indicators
         # match keep.syms.in's `^__` rule and would collide across ISA slices.

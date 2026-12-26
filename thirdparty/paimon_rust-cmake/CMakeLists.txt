@@ -418,6 +418,7 @@ endif()
 
 add_custom_command(
     OUTPUT "${_paimon_archive}"
+    BYPRODUCTS "${TP_INCLUDE_DIR}/paimon_rust/paimon.h"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_paimon_target_dir}"
     COMMAND "${CMAKE_COMMAND}" -E env ${_paimon_env} "${_paimon_cargo_bin}" ${_paimon_args}
     COMMAND "${CMAKE_COMMAND}" -E env ${_paimon_env} "${_paimon_cbindgen_bin}" bindings/c
