@@ -314,20 +314,19 @@ java_version="$(
     set -e
     jdk_version "${JAVA}"
 )"
-if [[ "${java_version}" -eq 17 ]]; then
-    if [[ -z "${JAVA_OPTS_FOR_JDK_17}" ]]; then
-        echo "JAVA_OPTS_FOR_JDK_17 is not set in fe.conf"
-        exit 1
-    fi
-    final_java_opt="${JAVA_OPTS_FOR_JDK_17}"
-else
-    echo "ERROR: The jdk_version is ${java_version}, must be 17."
+if [[ "${java_version}" -ne 21 ]]; then
+    echo "ERROR: The jdk_version is ${java_version}, must be 21."
     exit 1
 fi
+if [[ -z "${JAVA_OPTS_FOR_JDK_21}" ]]; then
+    echo "JAVA_OPTS_FOR_JDK_21 is not set in fe.conf"
+    exit 1
+fi
+final_java_opt="${JAVA_OPTS_FOR_JDK_21}"
 log "Using Java version ${java_version}"
 
 # Add essential Java options if they are not already present in final_java_opt.
-# Users can customize JAVA_OPTS_FOR_JDK_17 in fe.conf, but these options ensure
+# Users can customize JAVA_OPTS_FOR_JDK_21 in fe.conf, but these options ensure
 # basic functionality and compatibility.
 add_java_opt_if_missing "-Dhadoop.shell.setsid.enabled=false"
 add_java_opt_if_missing "-Darrow.enable_null_check_for_get=false"
@@ -351,6 +350,8 @@ add_java_opt_if_missing "--add-opens=java.security.jgss/sun.security.krb5=ALL-UN
 add_java_opt_if_missing "--add-opens=java.management/sun.management=ALL-UNNAMED"
 add_java_opt_if_missing "--add-opens=java.base/jdk.internal.ref=ALL-UNNAMED"
 add_java_opt_if_missing "--add-opens=java.xml/com.sun.org.apache.xerces.internal.jaxp=ALL-UNNAMED"
+# Gson can reach jdk.internal.vm.Continuation through Thread while binding metadata lock fields.
+add_java_opt_if_missing "--add-opens=java.base/jdk.internal.vm=ALL-UNNAMED"
 
 log "${final_java_opt}"
 export JAVA_OPTS="${final_java_opt}"

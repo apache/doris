@@ -324,9 +324,8 @@ public class UdfSecurityTest {
             builder.command().remove("--add-opens=java.base/java.net=ALL-UNNAMED");
             builder.command().remove("--add-opens=java.base/java.util.concurrent=ALL-UNNAMED");
         }
-        if ("compatibilityDisallow".equals(mode)) {
-            builder.command().add(1, "-Djava.security.manager=disallow");
-        }
+        builder.command().add(1, "-Djava.security.manager="
+                + ("compatibilityDisallow".equals(mode) ? "disallow" : "allow"));
         builder.environment().put("DORIS_HOME", home.toString());
         Process process = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
         boolean finished = process.waitFor(45, TimeUnit.SECONDS);

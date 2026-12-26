@@ -32,7 +32,7 @@ import java.util.stream.Collectors;
 /**
  * DNSCache against the JVM's own lookup cache, which caches an answer for 30 seconds and a failure for 10.
  * The JVM fixes its name service at startup, so the scenario runs in a JVM started the way start_fe.sh starts
- * FE (JDK 17, --add-opens=java.base/java.net=ALL-UNNAMED) and resolving from a hosts file it rewrites.
+ * FE (JDK 21, --add-opens=java.base/java.net=ALL-UNNAMED) and resolving from a hosts file it rewrites.
  */
 public class DNSCacheJvmLookupTest {
 

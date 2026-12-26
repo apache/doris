@@ -37,6 +37,29 @@ import org.junit.jupiter.api.Test;
 class DoubleLiteralTest {
 
     @Test
+    void testCastDoubleToBigIntNearBounds() {
+        double belowUpperBound = Math.nextDown(0x1p63);
+        BigIntLiteral positive = (BigIntLiteral) new DoubleLiteral(belowUpperBound)
+                .uncheckedCastTo(BigIntType.INSTANCE);
+        BigIntLiteral negative = (BigIntLiteral) new DoubleLiteral(-belowUpperBound)
+                .uncheckedCastTo(BigIntType.INSTANCE);
+        Assertions.assertEquals(9223372036854774784L, positive.getValue());
+        Assertions.assertEquals(-9223372036854774784L, negative.getValue());
+        BigIntLiteral minimum = (BigIntLiteral) new DoubleLiteral(-0x1p63)
+                .uncheckedCastTo(BigIntType.INSTANCE);
+        Assertions.assertEquals(Long.MIN_VALUE, minimum.getValue());
+        BigIntLiteral checkedMinimum = (BigIntLiteral) new DoubleLiteral(-0x1p63)
+                .checkedCastTo(BigIntType.INSTANCE, true);
+        Assertions.assertEquals(Long.MIN_VALUE, checkedMinimum.getValue());
+        Assertions.assertThrows(CastException.class,
+                () -> new DoubleLiteral(0x1p63).checkedCastTo(BigIntType.INSTANCE, true));
+        Assertions.assertThrows(CastException.class,
+                () -> new DoubleLiteral(0x1p63).uncheckedCastTo(BigIntType.INSTANCE));
+        Assertions.assertThrows(CastException.class,
+                () -> new DoubleLiteral(Math.nextDown(-0x1p63)).uncheckedCastTo(BigIntType.INSTANCE));
+    }
+
+    @Test
     void testUncheckedCastTo() {
         // To boolean
         DoubleLiteral f1 = new DoubleLiteral(-0.0);

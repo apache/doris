@@ -37,8 +37,8 @@ jobs:
       - name: Setup java
         uses: actions/setup-java@215b7e5f829ab9cac114c149667e57dc1b70b4bc # v2.5.2
         with:
-          distribution: adopt
-          java-version: '17'
+          distribution: temurin
+          java-version: '21'
 
       - name: Setup thrift
         run: |
@@ -71,8 +71,8 @@ jobs:
       - name: Setup java
         uses: actions/setup-java@215b7e5f829ab9cac114c149667e57dc1b70b4bc # v2.5.2
         with:
-          distribution: adopt
-          java-version: '17'
+          distribution: temurin
+          java-version: '21'
 
       - name: Run cdc client integration tests
         run: |

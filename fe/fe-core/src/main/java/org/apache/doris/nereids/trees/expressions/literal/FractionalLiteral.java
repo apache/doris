@@ -40,22 +40,49 @@ public abstract class FractionalLiteral extends NumericLiteral {
     }
 
     @Override
+    protected void checkNumericOverflow(DataType targetType) {
+        if (!targetType.isIntegralType() || getValue() instanceof BigDecimal) {
+            super.checkNumericOverflow(targetType);
+            return;
+        }
+        double floating = ((Number) getValue()).doubleValue();
+        if (!Double.isFinite(floating)) {
+            throw integralCastException(targetType);
+        }
+        boolean overflow = targetType.isBigIntType()
+                ? !fitsBigInt(floating) : numericOverflow(new BigDecimal(floating), targetType);
+        if (overflow) {
+            throw integralCastException(targetType);
+        }
+    }
+
+    private static boolean fitsBigInt(double floating) {
+        // Java saturates out-of-range casts. The positive bound is exclusive.
+        return floating >= -0x1p63 && floating < 0x1p63;
+    }
+
+    private CastException integralCastException(DataType targetType) {
+        return new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
+    }
+
+    @Override
     protected Expression uncheckedCastTo(DataType targetType) throws AnalysisException {
         if (this.dataType.equals(targetType)) {
             return this;
         }
         if (targetType.isIntegralType()) {
             Object value = getValue();
-            // finite == true means the value is neither NaN nor infinite.
-            boolean isFinite = value instanceof Float && Float.isFinite((Float) value)
-                    || value instanceof Double && Double.isFinite((Double) value)
-                    || value instanceof BigDecimal;
-            if (!isFinite) {
-                throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
+            if (!(value instanceof BigDecimal)) {
+                double floating = ((Number) value).doubleValue();
+                if (!Double.isFinite(floating)) {
+                    throw integralCastException(targetType);
+                }
             }
-            BigDecimal decimal = new BigDecimal(value.toString());
+            // Use the stored value rather than a nearby decimal that prints the same float.
+            BigDecimal decimal = value instanceof BigDecimal
+                    ? (BigDecimal) value : new BigDecimal(((Number) value).doubleValue());
             if (numericOverflow(decimal, targetType)) {
-                throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
+                throw integralCastException(targetType);
             }
             BigDecimal intValue = decimal.setScale(0, RoundingMode.DOWN);
             if (targetType.isTinyIntType()) {
@@ -70,7 +97,13 @@ public abstract class FractionalLiteral extends NumericLiteral {
                 return new LargeIntLiteral(intValue.toBigInteger());
             }
         } else if (targetType.isDateLikeType()) {
-            BigDecimal decimal = new BigDecimal(getValue().toString());
+            Object value = getValue();
+            boolean floatingToTimestampNs = targetType.isTimeStampNsType() && dataType.isFloatLikeType();
+            if (floatingToTimestampNs && !Double.isFinite(((Number) value).doubleValue())) {
+                throw new CastException(String.format("%s can't cast to %s in strict mode.", value, targetType));
+            }
+            // TIMESTAMP_NS uses BE's shortest decimal representation, regardless of the FE JDK.
+            BigDecimal decimal = new BigDecimal(floatingToTimestampNs ? castValueToString() : value.toString());
             long longValue = integralValueToLong(decimal.toBigInteger());
             if (!validCastToDate(longValue)) {
                 throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));

@@ -75,6 +75,7 @@ suite("test_timestamp_ns_cast", "nonConcurrent") {
         """
         sql "set debug_skip_fold_constant = false"
 
+        // 20240230 is exactly representable as FLOAT, but February 30 is invalid.
         qt_numeric_to_timestamp_ns """
             select
                 cast(cast(123 as tinyint) as timestamp_ns),
@@ -82,11 +83,13 @@ suite("test_timestamp_ns_cast", "nonConcurrent") {
                 cast(cast(20240229 as int) as timestamp_ns),
                 cast(cast(20240229123456 as bigint) as timestamp_ns),
                 cast(cast(20240229123456 as largeint) as timestamp_ns),
-                cast(cast(20240229123456.125 as float) as timestamp_ns),
+                cast(cast(20240230 as float) as timestamp_ns),
                 cast(cast(20240229123456.125 as double) as timestamp_ns),
                 cast(cast(20240229123456.1234567895 as decimal(24, 10)) as timestamp_ns),
                 cast(cast(20240229123456.123456789 as decimalv2(27, 9)) as timestamp_ns)
         """
+
+        testFoldConst("select cast(cast(20240229123456.125 as float) as timestamp_ns)")
 
         qt_datelike_to_timestamp_ns """
             select
