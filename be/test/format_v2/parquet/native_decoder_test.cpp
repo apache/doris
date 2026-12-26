@@ -3104,6 +3104,50 @@ TEST(ParquetV2NativeDecoderTest, SparseStatefulEncodingsBatchDecodeAndCompact) {
     EXPECT_EQ(trailing_float.values<float>(), std::vector<float>({9.5F}));
 }
 
+// ColumnNullable::insert_many_strings reads a null data pointer as NULL, so a
+// selected empty string must keep a non-null pointer.
+TEST(ParquetV2NativeDecoderTest, SparseDeltaEncodingsKeepEmptyStringsNonNull) {
+    auto byte_descriptor = descriptor(::parquet::Type::BYTE_ARRAY);
+    for (const auto& strings : {std::vector<std::string> {"", "a", "ab", "", "b", "zz"},
+                                std::vector<std::string> {"", "", "", "", "", ""}}) {
+        std::vector<::parquet::ByteArray> byte_arrays;
+        byte_arrays.reserve(strings.size());
+        for (const auto& value : strings) {
+            byte_arrays.emplace_back(static_cast<uint32_t>(value.size()),
+                                     reinterpret_cast<const uint8_t*>(value.data()));
+        }
+        const ParquetSelection selection {
+                .total_values = strings.size(),
+                .selected_values = 4,
+                .ranges = {{.first = 0, .count = 2}, {.first = 3, .count = 2}}};
+        for (const auto encoding : {::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                                    ::parquet::Encoding::DELTA_BYTE_ARRAY}) {
+            auto encoder = ::parquet::MakeTypedEncoder<::parquet::ByteArrayType>(
+                    encoding, false, byte_descriptor.get());
+            encoder->Put(byte_arrays.data(), static_cast<int>(byte_arrays.size()));
+            auto buffer = encoder->FlushValues();
+            std::unique_ptr<Decoder> decoder;
+            ASSERT_TRUE(
+                    Decoder::get_decoder(tparquet::Type::BYTE_ARRAY,
+                                         encoding == ::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY
+                                                 ? tparquet::Encoding::DELTA_LENGTH_BYTE_ARRAY
+                                                 : tparquet::Encoding::DELTA_BYTE_ARRAY,
+                                         decoder)
+                            .ok());
+            Slice slice(buffer->data(), buffer->size());
+            ASSERT_TRUE(decoder->set_data(&slice).ok());
+            CaptureBinaryConsumer selected_strings;
+            ASSERT_TRUE(decoder->decode_selected_binary_values(selection, selected_strings).ok());
+            ASSERT_EQ(selected_strings.refs.size(), 4);
+            const std::vector<size_t> rows {0, 1, 3, 4};
+            for (size_t output = 0; output < rows.size(); ++output) {
+                EXPECT_NE(selected_strings.refs[output].data, nullptr);
+                EXPECT_EQ(selected_strings.refs[output].to_string_view(), strings[rows[output]]);
+            }
+        }
+    }
+}
+
 TEST(ParquetV2NativeDecoderTest, ByteStreamSplitRestoresFixedWidthRows) {
     const std::vector<float> values {1.0F, -2.5F, 3.25F};
     std::vector<uint8_t> encoded(values.size() * sizeof(float));

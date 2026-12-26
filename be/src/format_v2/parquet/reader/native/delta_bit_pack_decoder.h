@@ -258,7 +258,7 @@ public:
         for (const auto& range : selection.ranges) {
             for (size_t row = 0; row < range.count; ++row) {
                 const auto& value = _values[range.first + row];
-                _string_refs[output++] = StringRef(value.data, value.size);
+                _string_refs[output++] = StringRef(value.size == 0 ? "" : value.data, value.size);
             }
         }
         DORIS_CHECK_EQ(output, selection.selected_values);
@@ -394,7 +394,7 @@ public:
         for (size_t output = 0; output < _selected_value_sizes.size(); ++output) {
             const size_t value_size = _selected_value_sizes[output];
             const char* value_data =
-                    value_size == 0 ? nullptr : _selected_binary_values.data() + byte_offset;
+                    value_size == 0 ? "" : _selected_binary_values.data() + byte_offset;
             _string_refs[output] = StringRef(value_data, value_size);
             byte_offset += value_size;
         }
