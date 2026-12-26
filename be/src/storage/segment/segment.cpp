@@ -152,9 +152,26 @@ bool pushdown_zonemap_minmax_forced(const StorageReadOptions& read_options) {
            read_options.runtime_state->query_options().force_pushdown_zonemap_minmax;
 }
 
-Status segment_zone_maps_can_answer_agg(Segment* segment, const ReadSchema& schema,
-                                        const StorageReadOptions& read_options, bool* usable) {
-    *usable = true;
+enum class AggReadMode { SCAN, STATISTICS, SKIP };
+
+Result<AggReadMode> choose_agg_read_mode(Segment* segment, const ReadSchema& schema,
+                                         const StorageReadOptions& read_options) {
+    const auto agg = read_options.push_down_agg_type_opt;
+    if (agg == TPushAggOp::NONE || agg == TPushAggOp::COUNT_ON_INDEX) {
+        return AggReadMode::SCAN;
+    }
+
+    // Only forced MIN/MAX can tolerate bounds that still include deleted rows.
+    // COUNT and MIX need the exact number of surviving rows.
+    const bool forced = pushdown_zonemap_minmax_forced(read_options);
+    if (!forced && read_options.delete_condition_predicates->num_of_column_predicate() != 0) {
+        return AggReadMode::SCAN;
+    }
+
+    if (agg == TPushAggOp::COUNT) {
+        return AggReadMode::STATISTICS;
+    }
+
     for (size_t ordinal = 0; ordinal < schema.num_block_columns(); ++ordinal) {
         std::shared_ptr<ColumnReader> reader;
         Status st = segment->get_column_reader_for_pruning(*schema.column(ordinal), read_options,
@@ -163,25 +180,34 @@ Status segment_zone_maps_can_answer_agg(Segment* segment, const ReadSchema& sche
             // A sparse-only VARIANT path has no physical leaf zone map. The statistics iterator
             // cannot extract min/max from its hierarchical/binary iterator, so read the rows with
             // the regular segment iterator instead.
-            *usable = false;
-            return Status::OK();
+            return AggReadMode::SCAN;
         }
-        RETURN_IF_ERROR(st);
+        RETURN_IF_ERROR_RESULT(st);
         DORIS_CHECK(reader != nullptr);
         if (!reader->has_zone_map()) {
             // For example, a VARIANT root is deliberately written without a zone map. Selecting
             // the statistics iterator would make next_batch_of_zone_map() fail instead of scanning
             // the column normally.
-            *usable = false;
-            return Status::OK();
+            return AggReadMode::SCAN;
         }
         ZoneMap zone_map;
-        RETURN_IF_ERROR(reader->get_segment_zone_map(&zone_map));
+        RETURN_IF_ERROR_RESULT(reader->get_segment_zone_map(&zone_map));
 
-        // The zone map gave up its range, so it has no min/max left to answer with.
+        // Statistics collection accepts approximate bounds (including cut strings), but
+        // next_batch_of_zone_map cannot insert a bound that was never decoded.
+        if (forced) {
+            if (zone_map.has_not_null &&
+                (zone_map.min_value.is_null() || zone_map.max_value.is_null())) {
+                // Skip the sample for a single column. For multiple columns, read the rows
+                // so a missing bound on one column does not discard the others.
+                return schema.num_block_columns() == 1 ? AggReadMode::SKIP : AggReadMode::SCAN;
+            }
+            continue;
+        }
+
+        // Exact MIN/MAX requires a usable range.
         if (zone_map.pass_all) {
-            *usable = false;
-            return Status::OK();
+            return AggReadMode::SCAN;
         }
 
         // Only a string bound is cut at MAX_ZONE_MAP_INDEX_SIZE, and a column of nothing but
@@ -194,11 +220,10 @@ Status segment_zone_maps_can_answer_agg(Segment* segment, const ReadSchema& sche
         // and the max was raised past the largest one. Neither can answer MIN()/MAX().
         if (zone_map.min_value.as_string_view().size() >= MAX_ZONE_MAP_INDEX_SIZE ||
             zone_map.max_value.as_string_view().size() >= MAX_ZONE_MAP_INDEX_SIZE) {
-            *usable = false;
-            return Status::OK();
+            return AggReadMode::SCAN;
         }
     }
-    return Status::OK();
+    return AggReadMode::STATISTICS;
 }
 
 void fill_missing_decimal_precision(const TabletColumn& column, ColumnMetaPB* meta) {
@@ -482,19 +507,12 @@ Status Segment::new_iterator(ReadSchemaSPtr schema, const StorageReadOptions& re
         RETURN_IF_ERROR(load_index(read_options.stats, &read_options.io_ctx));
     }
 
-    // COUNT and MIX report the segment row count, which a delete predicate makes wrong whatever
-    // the zone map bounds hold, so they keep the guard below even when the switch is on.
-    const auto agg = read_options.push_down_agg_type_opt;
-    const bool forced = pushdown_zonemap_minmax_forced(read_options);
-    bool use_statistics_iterator =
-            agg != TPushAggOp::NONE && agg != TPushAggOp::COUNT_ON_INDEX &&
-            (forced || read_options.delete_condition_predicates->num_of_column_predicate() == 0);
-    // COUNT only fills defaults, every other aggregate reads min/max out of the zone maps.
-    if (use_statistics_iterator && !forced && agg != TPushAggOp::COUNT) {
-        RETURN_IF_ERROR(segment_zone_maps_can_answer_agg(this, *schema, read_options,
-                                                         &use_statistics_iterator));
+    const auto mode = DORIS_TRY(choose_agg_read_mode(this, *schema, read_options));
+    if (mode == AggReadMode::SKIP) {
+        *iter = std::make_unique<EmptySegmentIterator>(*schema);
+        return Status::OK();
     }
-    if (use_statistics_iterator) {
+    if (mode == AggReadMode::STATISTICS) {
         iter->reset(new_vstatistics_iterator(this->shared_from_this(), *schema));
     } else {
         *iter = std::make_unique<SegmentIterator>(this->shared_from_this(), schema, read_options);
