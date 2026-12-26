@@ -1373,7 +1373,9 @@ protected:
                                         segment_path(target))),
                                 test.index_format);
                         ASSERT_TRUE(moved.init().ok());
-                        auto bkd = moved.open_snii_bkd_index(typed_info.indexes[0].get(), nullptr);
+                        auto bkd = moved.open_snii_bkd_index(
+                                typed_info.indexes[0].get(), nullptr,
+                                static_cast<uint32_t>(segment->num_rows()));
                         ASSERT_TRUE(bkd.has_value()) << bkd.error();
                     }
                 }
@@ -1417,8 +1419,9 @@ protected:
                     test.index_format);
             ASSERT_TRUE(index_reader.init().ok());
             if (test.index_format == InvertedIndexStorageFormatPB::SNII) {
-                auto searcher =
-                        index_reader.open_snii_bkd_index(typed_info.indexes[0].get(), nullptr);
+                auto searcher = index_reader.open_snii_bkd_index(
+                        typed_info.indexes[0].get(), nullptr,
+                        static_cast<uint32_t>(segment->num_rows()));
                 ASSERT_TRUE(searcher.has_value()) << searcher.error();
                 ASSERT_NE(searcher.value()->reader, nullptr);
                 if (test.values_index) {
