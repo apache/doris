@@ -20,6 +20,7 @@ package org.apache.doris.catalog;
 import org.apache.doris.alter.MaterializedViewHandler;
 import org.apache.doris.analysis.ColumnDef;
 import org.apache.doris.analysis.DataSortInfo;
+import org.apache.doris.analysis.InvertedIndexProperties;
 import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.backup.Status;
 import org.apache.doris.backup.Status.ErrCode;
@@ -4214,6 +4215,13 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     public boolean hasVariantValuesIndex(Column column) {
         return indexes != null && getInvertedIndexes(column).stream().anyMatch(Index::isVariantValuesIndex);
+    }
+
+    public boolean hasGramIndex(Column column) {
+        return indexes != null && getInvertedIndexes(column).stream()
+                .map(index -> InvertedIndexProperties.getPreferredAnalyzer(index.getProperties()))
+                .anyMatch(name -> !name.isEmpty()
+                        && Env.getCurrentEnv().getIndexPolicyMgr().resolveGramTokenizerMode(name).isPresent());
     }
 
     /**

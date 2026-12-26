@@ -63,10 +63,10 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
-class AddMonotonicFunctionPruningPredicatesTest extends ExpressionRewriteTestHelper {
+class RewriteStoragePruningPredicatesTest extends ExpressionRewriteTestHelper {
 
-    private final AddMonotonicFunctionPruningPredicates processor =
-            new AddMonotonicFunctionPruningPredicates();
+    private final RewriteStoragePruningPredicates processor =
+            new RewriteStoragePruningPredicates();
 
     @Test
     void addYearRangeForOlapScan() {

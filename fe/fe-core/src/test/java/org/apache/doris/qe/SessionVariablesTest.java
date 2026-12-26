@@ -592,6 +592,23 @@ public class SessionVariablesTest extends TestWithFeService {
     }
 
     @Test
+    public void testShortKeyStringPrefixPruningSessionVariable() throws Exception {
+        SessionVariable variable = new SessionVariable();
+        Assertions.assertTrue(variable.enableShortKeyStringPrefixPruning);
+        Assertions.assertTrue(variable.getForwardVariables().containsKey(
+                SessionVariable.ENABLE_SHORT_KEY_STRING_PREFIX_PRUNING));
+
+        VariableMgr.setVar(variable, new SetVar(SetType.SESSION,
+                SessionVariable.ENABLE_SHORT_KEY_STRING_PREFIX_PRUNING, new StringLiteral("false")));
+
+        Assertions.assertFalse(variable.enableShortKeyStringPrefixPruning);
+        SessionVariable receiver = new SessionVariable();
+        Assertions.assertTrue(receiver.enableShortKeyStringPrefixPruning);
+        receiver.setForwardedSessionVariables(variable.getForwardVariables());
+        Assertions.assertFalse(receiver.enableShortKeyStringPrefixPruning);
+    }
+
+    @Test
     public void testForwardPlanAndExecutionKnobs() {
         // A statement a non-master FE forwards (INSERT INTO ... SELECT, CTAS, ...) is
         // planned by the master in a fresh ConnectContext that is seeded from the
