@@ -149,6 +149,19 @@ public abstract class AbstractMaterializedViewAggregateRule extends AbstractMate
                             materializationContext.getShuttledExprToScanExprMapping(),
                             viewToQuerySlotMapping));
         }
+        // Equal HAVING expressions do not make a filtered view safe to re-aggregate. For example,
+        // HAVING COUNT(*) >= 2 on (g, m) may discard a one-row subgroup that contributes to COUNT(*) on g.
+        // Inspect all of the view's predicate buckets: compensation may already have removed the match,
+        // and an aggregate in an ElementAt index can reach the range bucket instead of the residual bucket.
+        List<Expression> viewPredicates = viewStructInfo.getSplitPredicate().toList();
+        if (viewPredicates.stream().anyMatch(predicate -> predicate.containsType(AggregateFunction.class))) {
+            materializationContext.recordFailReason(queryStructInfo,
+                    "Cannot roll up a materialized view filtered on aggregate output",
+                    () -> "View aggregate filters: " + viewPredicates.stream()
+                            .filter(predicate -> predicate.containsType(AggregateFunction.class))
+                            .collect(Collectors.toList()));
+            return null;
+        }
         return aggregateRewriteByView(queryStructInfo,
                 viewToQuerySlotMapping,
                 queryTopPlanAndAggPair,
