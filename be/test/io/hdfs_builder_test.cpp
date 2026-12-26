@@ -32,6 +32,32 @@ namespace {
 
 constexpr char AUTO_RENEWAL_KEY[] = "hadoop.kerberos.keytab.login.autorenewal.enabled";
 
+TEST(HdfsBuilderPropertiesTest, PreservesCaseSensitiveNameNodeIds) {
+    const auto params = parse_properties({{"dfs.nameservices", "ns"},
+                                          {"dfs.ha.namenodes.ns", "NN,nn"},
+                                          {"dfs.namenode.rpc-address.ns.NN", "node1:8020"},
+                                          {"dfs.namenode.rpc-address.ns.nn", "node2:8020"}});
+    HDFSCommonBuilder builder;
+    ASSERT_EQ(4, params.hdfs_conf.size());
+    for (const auto& conf : params.hdfs_conf) {
+        builder.set_hdfs_conf(conf.key, conf.value);
+    }
+    EXPECT_EQ("node1:8020", builder.get_hdfs_conf_value("dfs.namenode.rpc-address.ns.NN", ""));
+    EXPECT_EQ("node2:8020", builder.get_hdfs_conf_value("dfs.namenode.rpc-address.ns.nn", ""));
+}
+
+TEST(HdfsBuilderPropertiesTest, MatchesOnlyFixedFieldsCaseInsensitively) {
+    const auto params = parse_properties({{"FS.DEFAULTFS", "hdfs://ns"},
+                                          {"Hadoop.UserName", "reader"},
+                                          {"Hadoop.Kerberos.Principal", "reader@EXAMPLE.COM"},
+                                          {"HADOOP.KERBEROS.KEYTAB", "reader.keytab"}});
+    EXPECT_EQ("hdfs://ns", params.fs_name);
+    EXPECT_EQ("reader", params.user);
+    EXPECT_EQ("reader@EXAMPLE.COM", params.hdfs_kerberos_principal);
+    EXPECT_EQ("reader.keytab", params.hdfs_kerberos_keytab);
+    EXPECT_TRUE(params.hdfs_conf.empty());
+}
+
 struct RenewalConfigCase {
     const char* name;
     const char* authentication;

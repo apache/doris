@@ -30,6 +30,8 @@ import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.util.SerializationUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -45,6 +47,9 @@ import java.util.List;
 import java.util.Map;
 
 class IcebergGcsXmlFileIOTest {
+    private static final String CONFIG_DIR = "doris.hadoop.config.dir";
+
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
     @ParameterizedTest
     @ValueSource(strings = {"", "io-impl", "iceberg.rest.io-impl"})
     void effectiveXmlConfigurationReachesTheRealRestFileIO(String alias, @TempDir Path temp) throws Exception {
@@ -68,11 +73,13 @@ class IcebergGcsXmlFileIOTest {
             }
         });
         server.start();
+        String previousDir = System.setProperty(CONFIG_DIR, temp.toString());
         try {
             Map<String, String> raw = new HashMap<>(Map.of("iceberg.catalog.type", "rest",
                     "iceberg.rest.uri", "http://127.0.0.1:" + server.getAddress().getPort(),
                     "warehouse", "opaque-warehouse", "rest.auth.type", "none",
-                    "fs.defaultFS", "hdfs://fixture-namenode/", "hadoop.config.resources", resource.toString()));
+                    "fs.defaultFS", "hdfs://fixture-namenode/",
+                    "hadoop.config.resources", resource.getFileName().toString()));
             if (!alias.isEmpty()) {
                 raw.put(alias, ResolvingFileIO.class.getName());
             }
@@ -103,6 +110,11 @@ class IcebergGcsXmlFileIOTest {
                 }
             }
         } finally {
+            if (previousDir == null) {
+                System.clearProperty(CONFIG_DIR);
+            } else {
+                System.setProperty(CONFIG_DIR, previousDir);
+            }
             server.stop(0);
         }
     }

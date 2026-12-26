@@ -21,8 +21,11 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class FileSystemUtil {
+    private static final Pattern SCHEME = Pattern.compile("^([a-zA-Z][a-zA-Z0-9+.-]*):/");
 
     public static void asyncRenameFiles(FileSystem fs,
                                         Executor executor,
@@ -64,6 +67,53 @@ public class FileSystemUtil {
                 throw new RuntimeException(e.getMessage(), e);
             }
         }, executor));
+    }
+
+    /**
+     * Extract the root without parsing the filename. A writer prefix can contain literal spaces,
+     * percent signs and fragments. A missing authority selects the default ViewFS mount table.
+     */
+    public static String fileSystemRoot(String path) {
+        Matcher scheme = SCHEME.matcher(path);
+        if (!scheme.find()) {
+            return null;
+        }
+        int delimiter = scheme.end(1);
+        int authorityStart = delimiter + 3;
+        if (!path.startsWith("://", delimiter) || path.length() == authorityStart
+                || path.charAt(authorityStart) == '/') {
+            return path.substring(0, delimiter) + ":///";
+        }
+        int slash = path.indexOf('/', authorityStart);
+        return slash < 0 ? path : path.substring(0, slash);
+    }
+
+    /** A recursive cleanup needs a directory below the filesystem root, even after resolving dot segments. */
+    public static String outputDirectoryForDeletion(String path) {
+        String root = fileSystemRoot(path);
+        int start = 0;
+        if (root != null) {
+            start = root.endsWith(":///") ? path.indexOf(':') + 1 : root.length();
+        }
+        int end = path.lastIndexOf('/');
+        String error = "delete_existing_files requires a non-root output directory";
+        if (end <= start) {
+            throw new IllegalArgumentException(error);
+        }
+        boolean hasDirectory = false;
+        for (String part : path.substring(start, end).split("/")) {
+            // Do not let a parent reference change the directory selected for recursive deletion.
+            if ("..".equals(part)) {
+                throw new IllegalArgumentException(error);
+            }
+            if (!part.isBlank() && !".".equals(part)) {
+                hasDirectory = true;
+            }
+        }
+        if (!hasDirectory) {
+            throw new IllegalArgumentException(error);
+        }
+        return path.substring(0, end + 1);
     }
 
     private static String joinPath(String parent, String child) {

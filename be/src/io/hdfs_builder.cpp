@@ -153,28 +153,24 @@ void HDFSCommonBuilder::set_hdfs_conf_to_hdfs_builder() {
 }
 
 THdfsParams parse_properties(const std::map<std::string, std::string>& properties) {
-    StringCaseMap<std::string> prop(properties.begin(), properties.end());
     std::vector<THdfsConf> hdfs_configs;
     THdfsParams hdfsParams;
-    for (auto iter = prop.begin(); iter != prop.end();) {
-        if (iter->first.compare(FS_KEY) == 0) {
-            hdfsParams.__set_fs_name(iter->second);
-            iter = prop.erase(iter);
-        } else if (iter->first.compare(USER) == 0) {
-            hdfsParams.__set_user(iter->second);
-            iter = prop.erase(iter);
-        } else if (iter->first.compare(KERBEROS_PRINCIPAL) == 0) {
-            hdfsParams.__set_hdfs_kerberos_principal(iter->second);
-            iter = prop.erase(iter);
-        } else if (iter->first.compare(KERBEROS_KEYTAB) == 0) {
-            hdfsParams.__set_hdfs_kerberos_keytab(iter->second);
-            iter = prop.erase(iter);
+    // Only the four Doris fields ignore case. Hadoop can address distinct NameNodes as
+    // dfs.namenode.rpc-address.ns.NN and dfs.namenode.rpc-address.ns.nn in the same map.
+    const StringCaseEqual equals;
+    for (const auto& [key, value] : properties) {
+        if (equals(key, FS_KEY)) {
+            hdfsParams.__set_fs_name(value);
+        } else if (equals(key, USER)) {
+            hdfsParams.__set_user(value);
+        } else if (equals(key, KERBEROS_PRINCIPAL)) {
+            hdfsParams.__set_hdfs_kerberos_principal(value);
+        } else if (equals(key, KERBEROS_KEYTAB)) {
+            hdfsParams.__set_hdfs_kerberos_keytab(value);
         } else {
-            THdfsConf item;
-            item.key = iter->first;
-            item.value = iter->second;
-            hdfs_configs.push_back(item);
-            iter = prop.erase(iter);
+            auto& item = hdfs_configs.emplace_back();
+            item.key = key;
+            item.value = value;
         }
     }
     if (!hdfsParams.__isset.user && std::getenv("HADOOP_USER_NAME") != nullptr) {

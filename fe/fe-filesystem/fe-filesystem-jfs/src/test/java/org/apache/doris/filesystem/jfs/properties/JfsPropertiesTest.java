@@ -48,6 +48,12 @@ class JfsPropertiesTest {
     }
 
     @Test
+    void blankDefaultPreservesJuiceFsUriInference() {
+        Map<String, String> raw = Map.of("uri", "jfs://myvol/path", "fs.defaultFS", "");
+        Assertions.assertEquals("jfs://myvol", resolve(raw).get("fs.defaultFS"));
+    }
+
+    @Test
     void juicefsKeysArePassedThrough() {
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.defaultFS", "jfs://myvol");
@@ -56,6 +62,22 @@ class JfsPropertiesTest {
         Map<String, String> resolved = resolve(raw);
 
         Assertions.assertEquals("redis://localhost:6379/0", resolved.get("juicefs.meta"));
+    }
+
+    @Test
+    void acceptsOnlyPinnedImplementationsAndMetadataOptions() {
+        Map<String, String> raw = Map.of("fs.defaultFS", "jfs://myvol",
+                "fs.jfs.impl", "io.juicefs.JuiceFileSystem",
+                "fs.AbstractFileSystem.jfs.impl", "io.juicefs.JuiceFS",
+                "juicefs.myvol.meta", "redis://localhost:6379/0");
+        JfsProperties props = bind(raw);
+        Assertions.assertTrue(props.toMap().entrySet().containsAll(raw.entrySet()));
+        Assertions.assertEquals(props.toMap(), props.toHadoopConfigurationMap());
+        for (String key : new String[] {"fs.AbstractFileSystem.jfs.impl", "juicefs.myvol.access-log",
+                "juicefs.access-log", "juicefs.meta.unlisted"}) {
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> bind(Map.of("fs.defaultFS", "jfs://myvol", key, "unused")), key);
+        }
     }
 
     // Legacy fe-core served jfs:// with the SAME HdfsProperties class as hdfs://, so JuiceFS
@@ -110,6 +132,14 @@ class JfsPropertiesTest {
         Assertions.assertEquals(
                 "HDFS authentication type is kerberos, but principal or keytab is not set.",
                 e.getMessage());
+    }
+
+    @Test
+    void rejectsUnapprovedHadoopOverrides() {
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> bind(Map.of("fs.defaultFS", "jfs://myvol", "fs.unlisted", "unused")));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> bind(Map.of("fs.defaultFS", "jfs://myvol", "fs.jfs.impl", "unsupported")));
     }
 
     @Test

@@ -919,6 +919,11 @@ public abstract class ExternalCatalog
         return resetAfterPropertyUpdate(props, true);
     }
 
+    Runnable replayHmsProperties(Map<String, String> updates, Set<String> removed, boolean deferResourceCleanup) {
+        return resetToUninitialized(false, deferResourceCleanup,
+                () -> catalogProperty.replayHmsProperties(updates, removed));
+    }
+
     public void tryModifyCatalogProps(Map<String, String> props) {
         catalogProperty.modifyCatalogProps(props);
     }

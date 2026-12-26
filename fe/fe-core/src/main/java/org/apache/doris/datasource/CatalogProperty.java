@@ -20,6 +20,7 @@ package org.apache.doris.datasource;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.storage.StorageTypeId;
 
+import com.google.common.base.Splitter;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
 import org.apache.commons.collections4.MapUtils;
@@ -29,6 +30,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -44,13 +46,14 @@ public class CatalogProperty {
     // Retained for metadata replay; external instant types always map to TIMESTAMPTZ.
     @Deprecated
     public static final String ENABLE_MAPPING_TIMESTAMP_TZ = "enable.mapping.timestamp_tz";
+    private static final String HA_NODES = "dfs.ha.namenodes.";
 
     @Deprecated
     @SerializedName(value = "resource")
     private String resource;
 
     @SerializedName(value = "properties")
-    private Map<String, String> properties;
+    private volatile Map<String, String> properties;
 
     /**
      * An ordered list of all initialized {@link StorageAdapter} bindings.
@@ -146,9 +149,54 @@ public class CatalogProperty {
         synchronized (this) {
             // Preserve replayed values until the master journals their migration. Normalizing
             // only this copy would hide pending upgrades from followers and rollback images.
-            properties.putAll(props);
+            if ("hms".equalsIgnoreCase(properties.get("type"))
+                    && (properties.containsKey("dfs.nameservices") || props.containsKey("dfs.nameservices")
+                            || props.keySet().stream().anyMatch(key -> key.startsWith(HA_NODES)))) {
+                properties = mergeHmsTopology(properties, props);
+            } else {
+                properties.putAll(props);
+            }
             resetAllCaches();
         }
+    }
+
+    synchronized void replayHmsProperties(Map<String, String> updates, Set<String> removed) {
+        // Old leaders retained inactive services. A later delta can switch back without redeclaring them.
+        if (removed != null) {
+            removed.forEach(properties::remove);
+        }
+        properties.putAll(updates);
+        resetAllCaches();
+    }
+
+    // Remove only inherited entries. Overlay the submitted keys last so explicitly stale addresses
+    // are still visible to validation. An absent service list can come from site XML.
+    private static Map<String, String> mergeHmsTopology(Map<String, String> current, Map<String, String> updates) {
+        Map<String, String> merged = new HashMap<>(current);
+        Splitter names = Splitter.on(',').trimResults().omitEmptyStrings();
+        String services = updates.getOrDefault("dfs.nameservices", current.get("dfs.nameservices"));
+        List<String> selected = services == null ? null : names.splitToList(services);
+        current.forEach((key, nodes) -> {
+            if (!key.startsWith(HA_NODES)) {
+                return;
+            }
+            String service = key.substring(HA_NODES.length());
+            boolean retired = selected != null && !selected.contains(service);
+            if (retired) {
+                merged.remove(key);
+                merged.remove("dfs.client.failover.proxy.provider." + service);
+            }
+            if (retired || updates.containsKey(key)) {
+                List<String> active = names.splitToList(updates.getOrDefault(key, ""));
+                for (String node : names.split(nodes)) {
+                    if (!active.contains(node)) {
+                        merged.remove("dfs.namenode.rpc-address." + service + "." + node);
+                    }
+                }
+            }
+        });
+        merged.putAll(updates);
+        return merged;
     }
 
     public void rollBackCatalogProps(Map<String, String> props) {
@@ -230,7 +278,11 @@ public class CatalogProperty {
      * {@link #getEffectiveRawStorageProperties} hands the connector for fe-filesystem binding.
      */
     private Map<String, String> mergeDerivedStorageDefaults() {
-        Map<String, String> storageProps = getProperties();
+        // Historical images can contain more than one generation of HA declarations. Bind only the
+        // selected services without changing the persisted map or discarding subsequent replay inputs.
+        Map<String, String> storageProps = "hms".equalsIgnoreCase(properties.get("type"))
+                && properties.containsKey("dfs.nameservices")
+                ? mergeHmsTopology(properties, Collections.emptyMap()) : getProperties();
         Map<String, String> derived = resolveDerivedStorageDefaults();
         if (MapUtils.isNotEmpty(derived)) {
             storageProps = new HashMap<>(storageProps);

@@ -25,6 +25,7 @@ import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.OrcFileFormatProperties;
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.filesystem.FileSystemUtil;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
@@ -114,6 +115,7 @@ public class TVFTableSink extends DataSink {
         tSink.setFileType(fileType);
 
         // --- 2. Parse storage/connection properties (reuse read-side storage adapter) ---
+        String filePath = properties.get("file_path");
         Map<String, String> backendConnectProps;
         if (tvfName.equals("local")) {
             // Local TVF: pass properties as-is (same as the local backend config map)
@@ -122,14 +124,21 @@ public class TVFTableSink extends DataSink {
             // S3/HDFS: use the storage adapter to normalize connection property keys
             // (e.g. "s3.endpoint" -> "AWS_ENDPOINT", "hadoop.username" -> hadoop config)
             try {
-                StorageAdapter storageAdapter = StorageAdapter.of(propsCopy);
+                Map<String, String> inputs = fileType == TFileType.FILE_HDFS
+                        ? StorageAdapter.remainingHdfsProperties(properties, propsCopy) : propsCopy;
+                StorageAdapter storageAdapter = StorageAdapter.ofTvfSink(tvfName, inputs, filePath);
                 backendConnectProps = storageAdapter.getBackendConfigProperties();
+                if (fileType == TFileType.FILE_HDFS) {
+                    filePath = storageAdapter.normalizeSinkPath(filePath, backendConnectProps);
+                    if (Boolean.parseBoolean(properties.get("delete_existing_files"))) {
+                        FileSystemUtil.outputDirectoryForDeletion(filePath);
+                    }
+                }
             } catch (Exception e) {
                 throw new AnalysisException("Failed to parse storage properties: " + e.getMessage(), e);
             }
         }
 
-        String filePath = properties.get("file_path");
         tSink.setFilePath(filePath);
 
         // Set normalized properties for BE

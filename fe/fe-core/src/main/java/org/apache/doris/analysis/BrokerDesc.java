@@ -18,11 +18,15 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.analysis.StorageBackend.StorageType;
+import org.apache.doris.catalog.HdfsResource;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.datasource.storage.StorageTypeId;
+import org.apache.doris.filesystem.FileSystemUtil;
+import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TFileType;
@@ -71,6 +75,10 @@ public class BrokerDesc extends StorageDesc implements Writable {
     }
 
     public BrokerDesc(String name, Map<String, String> properties) {
+        this(name, properties, null);
+    }
+
+    public BrokerDesc(String name, Map<String, String> properties, String exportPath) {
         this.name = name;
         this.properties = Maps.newHashMap();
         if (properties != null) {
@@ -88,9 +96,10 @@ public class BrokerDesc extends StorageDesc implements Writable {
         if (MapUtils.isNotEmpty(this.properties)) {
             try {
                 // Bind the primary storage adapter from the given configuration
-                this.storageAdapter = StorageAdapter.of(this.properties);
-                // Override the storage type based on property configuration
-                this.storageType = StorageBackend.StorageType.valueOfIgnoreCase(storageAdapter.getStorageName());
+                this.storageAdapter = StorageAdapter.of(this.properties, exportPath);
+                // OSS-HDFS has a distinct provider identity but uses the Hadoop writer for OUTFILE.
+                this.storageType = exportPath != null && storageAdapter.getType() == StorageTypeId.OSS_HDFS
+                        ? StorageType.HDFS : StorageType.valueOfIgnoreCase(storageAdapter.getStorageName());
             } catch (StoragePropertiesException e) {
                 // Currently ignored: these properties might be broker-specific.
                 // Just keep the storage type as BROKER, and bind a broker adapter
@@ -105,6 +114,10 @@ public class BrokerDesc extends StorageDesc implements Writable {
     }
 
     public BrokerDesc(String name, StorageBackend.StorageType storageType, Map<String, String> properties) {
+        this(name, storageType, properties, null);
+    }
+
+    public BrokerDesc(String name, StorageType storageType, Map<String, String> properties, String exportPath) {
         this.name = name;
         this.properties = Maps.newHashMap();
         this.storageType = storageType;
@@ -116,13 +129,14 @@ public class BrokerDesc extends StorageDesc implements Writable {
             return;
         }
         if (MapUtils.isNotEmpty(this.properties) && StorageType.REFACTOR_STORAGE_TYPES.contains(storageType)) {
-            this.storageAdapter = StorageAdapter.of(properties);
+            this.storageAdapter = StorageAdapter.of(properties, exportPath);
         }
 
     }
 
     public String getFileLocation(String location) throws UserException {
-        return (null != storageAdapter) ? storageAdapter.validateAndNormalizeUri(location) : location;
+        StorageAdapter adapter = getStorageAdapter();
+        return adapter != null ? adapter.validateAndNormalizeUri(location) : location;
     }
 
     /**
@@ -141,6 +155,16 @@ public class BrokerDesc extends StorageDesc implements Writable {
                 throw new AnalysisException("HDFS export destinations require a remote Hadoop filesystem URI");
             }
         }
+        // EXPORT forwards the XML reference to OUTFILE. Resolve an XML-only HA authority before
+        // OUTFILE extracts fs.defaultFS from the destination.
+        if (type == StorageType.HDFS && location.startsWith("hdfs:///")
+                && getBackendConfigProperties().containsKey(HdfsResource.DSF_NAMESERVICES)) {
+            location = getFileLocation(location);
+        }
+        StorageAdapter adapter = getStorageAdapter();
+        if (adapter != null && adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE) {
+            return adapter.resolveHadoopSinkPath(location);
+        }
         // BE parses HTTP(S) paths as path-style, while FE defaults to virtual-hosted parsing.
         // Preserve the path spelling expected by each writer.
         if (type == StorageType.S3
@@ -151,10 +175,26 @@ public class BrokerDesc extends StorageDesc implements Writable {
         return location;
     }
 
+    public String getDirectoryForDeletion(String path) throws UserException {
+        try {
+            return FileSystemUtil.outputDirectoryForDeletion(getFileLocation(path));
+        } catch (IllegalArgumentException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+    }
+
     static void checkExportDestinationPath(String location) throws AnalysisException {
         if (StringUtils.startsWithIgnoreCase(location, "file:")) {
             throw new AnalysisException(LOCAL_EXPORT_ERROR);
         }
+    }
+
+    /** List files with the same typed binding the TVF used for its scan parameters. */
+    public static BrokerDesc forHdfsTvf(StorageAdapter adapter) {
+        BrokerDesc desc = new BrokerDesc("HdfsTvfBroker", StorageType.HDFS, null);
+        desc.properties.putAll(adapter.getOrigProps());
+        desc.storageAdapter = adapter;
+        return desc;
     }
 
     public static BrokerDesc createForStreamLoad() {

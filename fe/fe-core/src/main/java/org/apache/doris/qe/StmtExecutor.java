@@ -67,7 +67,6 @@ import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.scan.FileScanNode;
 import org.apache.doris.datasource.split.SplitAssignment;
 import org.apache.doris.datasource.tvf.source.TVFScanNode;
-import org.apache.doris.filesystem.FileSystemUtil;
 import org.apache.doris.filesystem.Location;
 import org.apache.doris.foundation.format.FormatOptions;
 import org.apache.doris.fs.FileSystemFactory;
@@ -2145,7 +2144,7 @@ public class StmtExecutor {
                 "delete_existing_files is not supported for local outfile sinks");
         // Concrete filesystems only accept their native schemes; normalize legacy compatibility
         // schemes (e.g. cos:// with s3.* properties) before crossing the plugin boundary.
-        String filePath = execution.getFileLocation(outFileClause.getFilePath());
+        String directory = execution.getDirectoryForDeletion(outFileClause.getFilePath());
         try (org.apache.doris.filesystem.FileSystem fs =
                 FileSystemFactory.getFileSystem(execution)) {
             // Recheck cancellation before deleting output that the query can no longer replace.
@@ -2153,7 +2152,7 @@ public class StmtExecutor {
             if (cancelReason != null) {
                 throw new UserException(cancelReason.getErrorMsg());
             }
-            fs.delete(Location.of(FileSystemUtil.extractParentDirectory(filePath)), true);
+            fs.delete(Location.of(directory), true);
         } catch (java.io.IOException e) {
             throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
         }

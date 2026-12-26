@@ -30,6 +30,7 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * A union metadata log for all the catalog operator include create,drop and alter.
@@ -52,6 +53,10 @@ public class CatalogLog implements Writable {
 
     @SerializedName(value = "newProps")
     private Map<String, String> newProps;
+
+    // Older ALTER records only overlaid newProps. Never infer deletions when replaying them.
+    @SerializedName(value = "removedProps")
+    private Set<String> removedProps;
 
     @SerializedName(value = "invalidCache")
     private boolean invalidCache;

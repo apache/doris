@@ -30,6 +30,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 class FileSystemUtilTest {
 
+    @Test
+    void recursiveCleanupRequiresANonRootDirectory() {
+        for (String path : List.of("", "out_", "/out_", "hdfs://nn", "hdfs://nn:8020/out_",
+                "hdfs:/out_", "hdfs://nn/./out_", "hdfs://nn/data/../out_", "viewfs:////out_",
+                "viewfs:///", "s3://bucket/", "s3://bucket/out_")) {
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> FileSystemUtil.outputDirectoryForDeletion(path), path);
+        }
+        for (String directory : List.of("data/", "/data/", "hdfs://[::1]:8020/team reports%/",
+                "viewfs:///warehouse/", "jfs://volume/a/", "s3://bucket/base/")) {
+            Assertions.assertEquals(directory, FileSystemUtil.outputDirectoryForDeletion(directory + "out_"));
+            Assertions.assertEquals(directory, FileSystemUtil.outputDirectoryForDeletion(directory));
+        }
+    }
+
     // --- extractParentDirectory ---
 
     @Test

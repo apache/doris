@@ -37,6 +37,7 @@ import org.apache.commons.lang3.StringUtils;
 import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -57,8 +58,8 @@ import java.util.TreeMap;
  * providers can be bound via {@code FileSystemProvider.bind(Map)} like every other provider.
  * For this family the backend map and the Hadoop configuration map are the same thing —
  * fe-core's parity oracle (HdfsPropertiesParityTest) shows its Hadoop config is built directly
- * from the backend map; the generic user-fs.* passthrough and disable-cache orchestration are
- * the facade's job, not this layer's.</p>
+ * from the backend map. The provider validates SQL overrides before merging them with
+ * operator-provisioned XML.</p>
  *
  * <p>Zero fe-core / fe-common dependency — only fe-foundation.</p>
  */
@@ -67,13 +68,28 @@ public abstract class HdfsCompatibleProperties
 
     public static final String HDFS_DEFAULT_FS_NAME = "fs.defaultFS";
 
+    // Index each declared alias separately. Binding still prefers the first nonblank alias in
+    // annotation order, while the policy sees every spelling submitted by the caller.
+    private static final ClassValue<Map<String, String>> DECLARED_KEYS = new ClassValue<>() {
+        @Override
+        protected Map<String, String> computeValue(Class<?> type) {
+            Map<String, String> names = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            for (Field field : ConnectorPropertiesUtils.getConnectorProperties(type)) {
+                for (String name : field.getAnnotation(ConnectorProperty.class).names()) {
+                    names.put(name, name);
+                }
+            }
+            return names;
+        }
+    };
+
     // ---------------------------------------------------------------------------------------
     // Shared Kerberos/simple authentication model (single implementation for HDFS/JFS/...).
     //
     // Lifted verbatim from the legacy fe-core HdfsProperties, which served hdfs://, viewfs://
     // AND jfs:// with ONE class: both supported alias families are declared here
     // (hdfs.authentication.* and the hadoop.* Hadoop-native names), alias precedence is the
-    // annotation name order (first present in the raw map wins), and the derived backend map
+    // annotation name order (first nonblank value wins), and the derived backend map
     // carries the translated Hadoop keys. Subclasses opt in to the backend-map translation by
     // calling {@link #applyAuthBackendConfig(Map)} while deriving their backend map; the
     // authenticator selection and kerberos credential validation apply uniformly.
@@ -94,7 +110,7 @@ public abstract class HdfsCompatibleProperties
             description = "The keytab of the kerberos authentication.")
     protected String hdfsKerberosKeytab = "";
 
-    @ConnectorProperty(names = {"hadoop.username"},
+    @ConnectorProperty(names = {"hadoop.username", "hadoop.user.name"},
             required = false,
             description = "The username of Hadoop. Doris will user this user to access HDFS")
     protected String hadoopUsername = "";
@@ -111,6 +127,7 @@ public abstract class HdfsCompatibleProperties
     protected String allowFallbackToSimpleAuth = "";
 
     protected final Map<String, String> origProps;
+    private final Map<String, String> typedInputs;
 
     protected Map<String, String> backendConfigProperties;
 
@@ -125,6 +142,7 @@ public abstract class HdfsCompatibleProperties
 
     protected HdfsCompatibleProperties(Map<String, String> origProps) {
         this.origProps = origProps;
+        this.typedInputs = normalizeKeys(getClass(), origProps);
     }
 
     /**
@@ -133,7 +151,7 @@ public abstract class HdfsCompatibleProperties
      * subclass.
      */
     public void initNormalizeAndCheckProps() {
-        ConnectorPropertiesUtils.bindConnectorProperties(this, origProps);
+        ConnectorPropertiesUtils.bindConnectorProperties(this, typedInputs);
         this.matchedProperties = Collections.unmodifiableMap(collectMatchedProperties());
         checkRequiredProperties();
         doInitNormalizeAndCheckProps();
@@ -142,9 +160,9 @@ public abstract class HdfsCompatibleProperties
     private Map<String, String> collectMatchedProperties() {
         Map<String, String> matched = new HashMap<>();
         for (Field field : ConnectorPropertiesUtils.getConnectorProperties(this.getClass())) {
-            String matchedName = ConnectorPropertiesUtils.getMatchedPropertyName(field, origProps);
+            String matchedName = ConnectorPropertiesUtils.getMatchedPropertyName(field, typedInputs);
             if (matchedName != null) {
-                matched.put(matchedName, origProps.get(matchedName));
+                matched.put(matchedName, typedInputs.get(matchedName));
             }
         }
         return matched;
@@ -330,14 +348,51 @@ public abstract class HdfsCompatibleProperties
      */
     protected abstract void doInitNormalizeAndCheckProps();
 
-    // The config directory prefix is taken from the injected `_HADOOP_CONFIG_DIR_` property
-    // instead of fe-core's Config.hadoop_config_dir, keeping this module fe-core independent.
-    protected Map<String, String> loadConfigFromFile(String resourceConfig) {
-        if (Strings.isNullOrEmpty(resourceConfig)) {
-            return new HashMap<>();
+    public static Set<String> withAliases(Class<? extends HdfsCompatibleProperties> type, Set<String> hints) {
+        Set<String> keys = new HashSet<>(hints);
+        for (Field field : ConnectorPropertiesUtils.getConnectorProperties(type)) {
+            String[] names = field.getAnnotation(ConnectorProperty.class).names();
+            if (hints.contains(names[0])) {
+                Collections.addAll(keys, names);
+            }
         }
-        String configDir = origProps == null ? null : origProps.get("_HADOOP_CONFIG_DIR_");
-        return HdfsConfigFileLoader.load(resourceConfig, configDir);
+        return Set.copyOf(keys);
+    }
+
+    public static Map<String, String> normalizeKeys(Class<? extends HdfsCompatibleProperties> type,
+            Map<String, String> properties) {
+        Map<String, String> names = DECLARED_KEYS.get(type);
+        // Do not fold Hadoop's dynamic identifiers (nameservice and NameNode IDs).
+        Map<String, String> result = new HashMap<>();
+        properties.forEach((key, value) -> {
+            String name = names.getOrDefault(key, key);
+            String previous = result.put(name, value);
+            if (previous != null && !previous.equals(value)) {
+                throw new IllegalArgumentException("Conflicting Hadoop property: " + name);
+            }
+        });
+        return result;
+    }
+
+    /** Keep only SQL inputs in matchedProperties. EXPORT rebinds them when planning OUTFILE. */
+    protected Map<String, String> loadHadoopConfig(String resourceConfig) {
+        return loadHadoopConfig(resourceConfig, null);
+    }
+
+    protected Map<String, String> loadHadoopConfig(String resourceConfig, String exportPath) {
+        Map<String, String> config = HdfsConfigFileLoader.load(resourceConfig);
+        Map<String, String> overrides = HadoopUserConfigPolicy.select(
+                typedInputs, matchedProperties, config, getSupportedSchemes(), exportPath);
+        // The policy has checked both aliases. Keep Hadoop's native key consistent with the
+        // authentication method selected by the binder when both spellings were supplied.
+        if (matchedProperties.containsKey("hdfs.authentication.type")) {
+            overrides.replace("hadoop.security.authentication", hdfsAuthenticationType);
+        }
+        Map<String, String> inputs = new HashMap<>(matchedProperties);
+        inputs.putAll(overrides);
+        matchedProperties = Collections.unmodifiableMap(inputs);
+        config.putAll(overrides);
+        return config;
     }
 
     public Map<String, String> getBackendConfigProperties() {

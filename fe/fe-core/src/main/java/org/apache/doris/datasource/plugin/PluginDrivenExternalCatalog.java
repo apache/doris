@@ -251,10 +251,11 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     @Override
     public boolean validatePropertiesBeforeUpdate(
             Map<String, String> currentProperties, Map<String, String> updatedProperties) throws DdlException {
-        Map<String, String> candidate = currentProperties == null
-                ? new HashMap<>() : new HashMap<>(currentProperties);
-        candidate.putAll(updatedProperties);
-        CatalogProperty candidateProperty = new CatalogProperty(null, candidate);
+        // Apply the same delta as live publication and journal replay, on a detached snapshot.
+        CatalogProperty candidateProperty = new CatalogProperty(null,
+                currentProperties == null ? null : new HashMap<>(currentProperties));
+        candidateProperty.modifyCatalogProps(updatedProperties);
+        Map<String, String> candidate = candidateProperty.getProperties();
         super.checkProperties(candidateProperty);
         // Validate the detached candidate before journaling so every accepted ALTER remains
         // readable by the scan-planning path that parses the same catalog property later.

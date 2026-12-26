@@ -377,6 +377,9 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
             throw new AnalysisException("'" + FileFormatConstants.PROP_PATH_PARTITION_KEYS
                     + "' is not supported for format " + formatString);
         }
+        if (getTFileType() == TFileType.FILE_HDFS) {
+            copiedProps = StorageAdapter.remainingHdfsProperties(mergedProperties, copiedProps);
+        }
         this.processedParams = new HashMap<>(copiedProps);
         return copiedProps;
     }

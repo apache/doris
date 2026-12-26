@@ -63,8 +63,8 @@ public class OssHdfsProperties extends HdfsCompatibleProperties {
             "^([^.]+)\\.(?:[a-z0-9-]+\\.oss-dls|oss-[a-z0-9-]+)\\.aliyuncs\\.com$",
             Pattern.CASE_INSENSITIVE);
 
-    private static final Set<String> OSS_ENDPOINT_KEY_NAME = ImmutableSet.of("oss.hdfs.endpoint",
-            "oss.endpoint", "dlf.endpoint", "dlf.catalog.endpoint");
+    private static final Set<String> OSS_ENDPOINT_KEY_NAME =
+            withAliases(OssHdfsProperties.class, Set.of("oss.hdfs.endpoint"));
 
     private static final Pattern DLF_ENDPOINT_PATTERN =
             Pattern.compile("^(?:https?://)?dlf(?:-vpc)?\\.([a-z0-9-]+)\\.aliyuncs\\.com(?:/.*)?$");
@@ -188,8 +188,9 @@ public class OssHdfsProperties extends HdfsCompatibleProperties {
         if (enable) {
             return true;
         }
+        Map<String, String> inputs = normalizeKeys(OssHdfsProperties.class, props);
         return OSS_ENDPOINT_KEY_NAME.stream()
-                .map(props::get)
+                .map(inputs::get)
                 .anyMatch(ep -> StringUtils.isNotBlank(ep) && ep.endsWith(OSS_HDFS_ENDPOINT_SUFFIX));
     }
 
@@ -230,16 +231,7 @@ public class OssHdfsProperties extends HdfsCompatibleProperties {
     }
 
     private void initConfigurationParams() {
-        Map<String, String> config = loadConfigFromFile(hadoopConfigResources);
-        // Converter-produced backend maps carry XML-loaded tuning keys (e.g. fs.oss.* Jindo
-        // settings) and fs.defaultFS as plain entries — the config-resources key itself is not
-        // part of that map — so pass Hadoop-shaped entries through like HdfsProperties and
-        // JfsProperties do. The derived keys below still win.
-        origProps.forEach((key, value) -> {
-            if (key.startsWith("hadoop.") || key.startsWith("dfs.") || key.startsWith("fs.")) {
-                config.put(key, value);
-            }
-        });
+        Map<String, String> config = loadHadoopConfig(hadoopConfigResources);
         config.put("fs.oss.endpoint", endpoint);
         config.put("fs.oss.accessKeyId", accessKey);
         config.put("fs.oss.accessKeySecret", secretKey);

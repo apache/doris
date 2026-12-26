@@ -19,12 +19,15 @@ package org.apache.doris.datasource.storage;
 
 import org.apache.doris.common.Config;
 import org.apache.doris.datasource.property.common.AwsCredentialsProviderMode;
+import org.apache.doris.filesystem.FileSystemUtil;
+import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.auth.NativeObjectStorageCredential;
 import org.apache.doris.filesystem.auth.ObjectStorageAuthentication;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.filesystem.properties.HadoopStorageProperties;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
+import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.filesystem.spi.FileSystemProvider;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 import org.apache.doris.foundation.security.ExecutionAuthenticator;
@@ -78,6 +81,8 @@ public final class StorageAdapter {
 
     /** Called once at FE startup, before any {@code of}/{@code ofAll} binding. */
     public static void initPluginManager(FileSystemPluginManager manager) {
+        // A process setting, never a key from the SQL property map. The config is immutable after startup.
+        System.setProperty("doris.hadoop.config.dir", Config.hadoop_config_dir);
         pluginManager = manager;
     }
 
@@ -201,7 +206,7 @@ public final class StorageAdapter {
     // Resolve them on the resource snapshot only, leaving inline storage properties unchanged.
     public static void canonicalizeS3ResourceProvider(Map<String, String> properties) {
         if (properties.containsKey(S3ResourceCompat.CREDENTIALS_PROVIDER_TYPE)) {
-            FileSystemProperties binding = manager().bindPrimary(withHadoopConfigDir(properties));
+            FileSystemProperties binding = manager().bindPrimary(properties);
             binding.toBackendProperties()
                     .map(props -> props.toMap().get(S3ResourceCompat.Env.CREDENTIALS_PROVIDER_TYPE))
                     .ifPresent(mode -> properties.put(S3ResourceCompat.CREDENTIALS_PROVIDER_TYPE, mode));
@@ -213,7 +218,117 @@ public final class StorageAdapter {
      * {@code StorageProperties.createPrimary}.
      */
     public static StorageAdapter of(Map<String, String> origProps) {
-        return new StorageAdapter(manager().bindPrimary(withHadoopConfigDir(origProps)), origProps);
+        return of(origProps, null);
+    }
+
+    public static StorageAdapter of(Map<String, String> origProps, String exportPath) {
+        // JuiceFS has no explicit support flag. An OUTFILE destination can be its only routing hint.
+        if (StringUtils.startsWithIgnoreCase(exportPath, "jfs://")
+                && origProps.entrySet().stream().noneMatch(e -> ("uri".equalsIgnoreCase(e.getKey())
+                        || "fs.defaultFS".equalsIgnoreCase(e.getKey())) && StringUtils.isNotBlank(e.getValue()))) {
+            Map<String, String> inputs = new HashMap<>(origProps);
+            inputs.keySet().removeIf("uri"::equalsIgnoreCase);
+            inputs.put("uri", FileSystemUtil.fileSystemRoot(exportPath));
+            return new StorageAdapter(manager().bindPrimary(inputs, exportPath), origProps);
+        }
+        return new StorageAdapter(manager().bindPrimary(origProps, exportPath), origProps);
+    }
+
+    /** The hdfs() TVF always selects the HDFS reader/writer, even when a routing flag is present. */
+    public static StorageAdapter ofHdfs(Map<String, String> properties) {
+        StorageAdapter adapter = of(properties);
+        if (adapter.spi.kind() != StorageKind.HDFS_COMPATIBLE) {
+            throw new IllegalArgumentException("hdfs() requires an HDFS-compatible filesystem");
+        }
+        return adapter;
+    }
+
+    /** Use the same provider for planning the write and deleting existing output. */
+    public static StorageAdapter ofTvfSink(String tvfName, Map<String, String> properties, String filePath) {
+        if (!"hdfs".equalsIgnoreCase(tvfName)) {
+            return of(properties);
+        }
+        Map<String, String> sinkProps = new HashMap<>(properties);
+        String root = FileSystemUtil.fileSystemRoot(filePath);
+        if (root != null && properties.keySet().stream().noneMatch("uri"::equalsIgnoreCase)) {
+            sinkProps.put("uri", root);
+        }
+        return ofHdfs(sinkProps);
+    }
+
+    // File format parsing consumes options case-insensitively. Recover the original spellings
+    // of the remaining keys so distinct HA identifiers and duplicate typed inputs reach the provider.
+    public static Map<String, String> remainingHdfsProperties(Map<String, String> original,
+            Map<String, String> remaining) {
+        Map<String, String> result = new HashMap<>(original);
+        result.keySet().retainAll(remaining.keySet());
+        return result;
+    }
+
+    /** Supply the authority from a matching site default before the BE strips the filesystem root. */
+    private static String qualifyHadoopPath(String path, String defaultFs) {
+        String root = FileSystemUtil.fileSystemRoot(path);
+        if (root != null && !root.endsWith(":///")) {
+            return path;
+        }
+        String configured = StringUtils.isBlank(defaultFs) ? null : FileSystemUtil.fileSystemRoot(defaultFs);
+        if (root != null) {
+            int colon = path.indexOf(':');
+            if (!StringUtils.startsWithIgnoreCase(configured, path.substring(0, colon + 1))
+                    || configured.endsWith(":///")) {
+                return path;
+            }
+            path = path.substring(colon + 1);
+        } else if (configured == null) {
+            throw new IllegalArgumentException("Unqualified HDFS file_path requires fs.defaultFS");
+        }
+        return Location.of(configured).resolve(StringUtils.stripStart(path, "/")).uri();
+    }
+
+    /** Resolve the same Hadoop destination for OUTFILE, EXPORT and both sides of an INSERT. */
+    public String resolveHadoopSinkPath(String path) {
+        return resolveHadoopSinkPath(path, getBackendConfigProperties());
+    }
+
+    private String resolveHadoopSinkPath(String path, Map<String, String> backend) {
+        String qualified = qualifyHadoopPath(path, backend.get("fs.defaultFS"));
+        String root = FileSystemUtil.fileSystemRoot(qualified);
+        String target = writerRoot(root);
+        // An explicit destination can override an operator's site default. A conflicting SQL
+        // authority, on the other hand, would send cleanup and the writer to different filesystems.
+        Map<String, String> inputs = spi.matchedProperties();
+        for (String key : List.of("fs.defaultFS", "oss.hdfs.fs.defaultFS")) {
+            String value = StringUtils.trimToEmpty(inputs.get(key));
+            String configured = FileSystemUtil.fileSystemRoot(value);
+            if (configured == null || configured.endsWith(":///")) {
+                continue;
+            }
+            Location expected = Location.of(writerRoot(configured));
+            Location actual = Location.of(target);
+            // Scheme spelling is case-insensitive. A logical nameservice or mount table is not.
+            if (!expected.scheme().equalsIgnoreCase(actual.scheme())
+                    || !expected.withoutScheme().equals(actual.withoutScheme())) {
+                throw new IllegalArgumentException("Output filesystem conflicts with fs.defaultFS");
+            }
+        }
+        return root.equals(target) ? qualified : target + qualified.substring(root.length());
+    }
+
+    private String writerRoot(String root) {
+        // Qualify the Jindo bucket only, preserving literal spaces and percent signs in the prefix.
+        return type == StorageTypeId.OSS_HDFS ? validateAndNormalizeUri(root) : root;
+    }
+
+    public String normalizeSinkPath(String path, Map<String, String> backend) {
+        String qualified = resolveHadoopSinkPath(path, backend);
+        String root = FileSystemUtil.fileSystemRoot(qualified);
+        String scheme = Location.of(root).scheme();
+        if (!spi.getSupportedSchemes().contains(scheme.toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException("Unsupported HDFS file_path scheme: " + scheme);
+        }
+        // BE strips this exact prefix. A configured path such as hdfs://nn/base would lose /base.
+        backend.put("fs.defaultFS", root);
+        return qualified;
     }
 
     /**
@@ -221,7 +336,7 @@ public final class StorageAdapter {
      * (multi-hit, OSS-HDFS/OSS exclusivity, default HDFS fallback at index 0).
      */
     public static List<StorageAdapter> ofAll(Map<String, String> origProps) {
-        List<FileSystemProperties> bindings = manager().bindAll(withHadoopConfigDir(origProps));
+        List<FileSystemProperties> bindings = manager().bindAll(origProps);
         List<StorageAdapter> result = new ArrayList<>(bindings.size());
         for (FileSystemProperties binding : bindings) {
             result.add(new StorageAdapter(binding, origProps));
@@ -239,7 +354,7 @@ public final class StorageAdapter {
         Map<String, String> props = origProps == null ? new HashMap<>() : origProps;
         for (FileSystemProvider<?> provider : manager().getProviders()) {
             if (provider.name().equalsIgnoreCase(providerName)) {
-                return new StorageAdapter(provider.bind(withHadoopConfigDir(props)), props);
+                return new StorageAdapter(provider.bind(props), props);
             }
         }
         throw new StoragePropertiesException(
@@ -262,36 +377,6 @@ public final class StorageAdapter {
             }
         }
         return false;
-    }
-
-    /**
-     * Quirk preservation (converter parity): fe-filesystem resolves relative
-     * {@code hadoop.config.resources} entries against the injected {@code _HADOOP_CONFIG_DIR_}
-     * context key because it cannot see fe-core {@code Config.hadoop_config_dir}; the legacy
-     * conversion layer injected that key for every HDFS-family conversion. The marker is added
-     * only to the copy handed to {@code bind()} — {@link #getOrigProps()} and the
-     * Broker/Local/Http verbatim backend maps stay clean — and only when a
-     * {@code *config.resources} key is present (the only consumer of the marker).
-     */
-    public static Map<String, String> withHadoopConfigDir(Map<String, String> props) {
-        if (props == null || props.containsKey("_HADOOP_CONFIG_DIR_")
-                || StringUtils.isBlank(Config.hadoop_config_dir)) {
-            return props;
-        }
-        boolean hasConfigResources = false;
-        for (Map.Entry<String, String> entry : props.entrySet()) {
-            if (entry.getKey() != null && entry.getKey().endsWith("config.resources")
-                    && StringUtils.isNotBlank(entry.getValue())) {
-                hasConfigResources = true;
-                break;
-            }
-        }
-        if (!hasConfigResources) {
-            return props;
-        }
-        Map<String, String> copy = new HashMap<>(props);
-        copy.put("_HADOOP_CONFIG_DIR_", Config.hadoop_config_dir);
-        return copy;
     }
 
     /**

@@ -44,6 +44,7 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
 
     @Override
     public boolean supports(Map<String, String> properties) {
+        properties = HdfsProperties.normalizeKeys(HdfsProperties.class, properties);
         String storageType = properties.get("_STORAGE_TYPE_");
         // OSS-HDFS (oss://, JindoFS) belongs to OssHdfsFileSystemProvider.
         if ("OSS_HDFS".equals(storageType)) {
@@ -73,10 +74,12 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
 
     @Override
     public HdfsProperties bind(Map<String, String> properties) {
-        // Resolve raw user properties through the migrated HdfsProperties so that typed auth
-        // params (hdfs.authentication.*) are translated to Hadoop keys, xml resources are
-        // loaded, and defaults are injected — instead of passing raw keys straight through.
-        HdfsProperties hdfsProperties = new HdfsProperties(properties);
+        return bindForExport(properties, null);
+    }
+
+    @Override
+    public HdfsProperties bindForExport(Map<String, String> properties, String destination) {
+        HdfsProperties hdfsProperties = new HdfsProperties(properties, destination);
         hdfsProperties.initNormalizeAndCheckProps();
         return hdfsProperties;
     }
@@ -86,10 +89,9 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
         return new DFSFileSystem(properties.getBackendConfigProperties());
     }
 
-    private static final Set<String> GUESS_HINT_KEYS = Set.of("hdfs.authentication.type",
-            "hadoop.security.authentication", "hadoop.username", "fs.defaultFS",
-            "hdfs.authentication.kerberos.principal", "hadoop.kerberos.principal",
-            "dfs.nameservices", "hdfs.config.resources");
+    private static final Set<String> GUESS_HINT_KEYS = HdfsProperties.withAliases(HdfsProperties.class, Set.of(
+            "hdfs.authentication.type", "hadoop.username", "fs.defaultFS", "hdfs.authentication.kerberos.principal",
+            "dfs.nameservices", "hdfs.config.resources", "hadoop.config.resources"));
 
     @Override
     public boolean supportsExplicit(Map<String, String> properties) {
@@ -123,7 +125,8 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
                 }
             }
         }
-        return GUESS_HINT_KEYS.stream().anyMatch(properties::containsKey);
+        Map<String, String> inputs = HdfsProperties.normalizeKeys(HdfsProperties.class, properties);
+        return GUESS_HINT_KEYS.stream().anyMatch(inputs::containsKey);
     }
 
     private static String rawUserUri(Map<String, String> properties) {

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import java.nio.file.Files
+
 suite("test_tvf_p0", "p0,external") {
     String enabled = context.config.otherConfigs.get("enableHiveTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
@@ -29,6 +31,7 @@ suite("test_tvf_p0", "p0,external") {
         // array_ancestor_null.parquet is parquet file whose values in the array column are all nulls in a page
         qt_array_ancestor_null """select count(list_double_col) from hdfs(
             "uri" = "hdfs://${nameNodeHost}:${hdfsPort}/catalog/tvf/parquet/array_ancestor_null.parquet",
+            "FS.DEFAULTFS" = "hdfs://${nameNodeHost}:${hdfsPort}",
             "format" = "parquet");
         """
 
@@ -66,14 +69,41 @@ suite("test_tvf_p0", "p0,external") {
             "format" = "parquet") order by ss_ticket_number,ss_item_sk limit 10;
         """
 
-        // viewfs
-        qt_viewfs """select count(id), count(m1), count(m2)
-            from hdfs(
-            "uri" = "viewfs://my-cluster/ns1/catalog/tvf/parquet/row_cross_pages.parquet",
-            "format" = "parquet",
-            "fs.viewfs.mounttable.my-cluster.link./ns1" = "hdfs://${nameNodeHost}:${hdfsPort}/",
-            "fs.viewfs.mounttable.my-cluster.homedir" = "/ns1")"""
-    
+        def checkViewfs = { String viewfsConfig ->
+            qt_viewfs """select count(id), count(m1), count(m2)
+                from hdfs(
+                "uri" = "viewfs://my-cluster/ns1/catalog/tvf/parquet/row_cross_pages.parquet",
+                "format" = "parquet",
+                "hadoop.config.resources" = "${viewfsConfig}")"""
+        }
+        String viewfsConfig = context.config.otherConfigs.get("viewfsHadoopConfigResources")
+        if (viewfsConfig) {
+            checkViewfs(viewfsConfig)
+        } else if (context.config.otherConfigs.get("provisionViewfsFixture")?.toBoolean()) {
+            // Only the single-container CI profile can provision the mount on the FE directly.
+            def frontends = sql_return_maparray("SHOW FRONTENDS")
+            if (frontends.size() != 1
+                    || !NetworkInterface.getByInetAddress(InetAddress.getByName(frontends[0].Host))) {
+                throw new IllegalStateException("Set viewfsHadoopConfigResources to an XML file on each FE "
+                        + "when the runner and FE do not share a single host")
+            }
+            def configDir = new File(getFeConfig("hadoop_config_dir")).toPath()
+            Files.createDirectories(configDir)
+            def resource = Files.createTempFile(configDir, "test_tvf_viewfs_", ".xml")
+            try {
+                Files.writeString(resource, """<configuration>
+                    <property><name>fs.viewfs.mounttable.my-cluster.link./ns1</name>
+                        <value>hdfs://${nameNodeHost}:${hdfsPort}/</value></property>
+                    <property><name>fs.viewfs.mounttable.my-cluster.homedir</name><value>/ns1</value></property>
+                </configuration>""")
+                checkViewfs(resource.fileName.toString())
+            } finally {
+                Files.delete(resource)
+            }
+        } else {
+            logger.info("Set viewfsHadoopConfigResources to the FE's ViewFS XML resource to run qt_viewfs")
+        }
+
         // (2): a row of complex type may be stored across more pages 
         qt_row_cross_pages_2  """select count(id), count(experiment)
             from hdfs(

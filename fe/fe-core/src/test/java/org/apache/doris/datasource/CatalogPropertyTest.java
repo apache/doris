@@ -36,6 +36,28 @@ import java.util.concurrent.atomic.AtomicReference;
 public class CatalogPropertyTest {
 
     @Test
+    public void testHaReplacementKeepsSharedServicesWhenReplayingUpdates() {
+        String provider = "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider";
+        Map<String, String> original = Map.of("type", "hms", "dfs.nameservices", "ns1,shared",
+                "dfs.ha.namenodes.ns1", "nn1,nn2", "dfs.namenode.rpc-address.ns1.nn1", "a:8020",
+                "dfs.namenode.rpc-address.ns1.nn2", "b:8020", "dfs.client.failover.proxy.provider.ns1", provider,
+                "dfs.ha.namenodes.shared", "s1,s2", "dfs.namenode.rpc-address.shared.s1", "s1:8020",
+                "dfs.namenode.rpc-address.shared.s2", "s2:8020", "dfs.client.failover.proxy.provider.shared", provider);
+        Map<String, String> update = Map.of("dfs.nameservices", "shared, ns2",
+                "dfs.ha.namenodes.ns2", "nn1,nn2", "dfs.namenode.rpc-address.ns2.nn1", "c:8020",
+                "dfs.namenode.rpc-address.ns2.nn2", "d:8020", "dfs.client.failover.proxy.provider.ns2", provider);
+        CatalogProperty property = new CatalogProperty(null, new HashMap<>(original));
+        property.modifyCatalogProps(update);
+        Map<String, String> expected = new HashMap<>(original);
+        expected.keySet().removeIf(key -> key.contains(".ns1"));
+        expected.putAll(update);
+        Assertions.assertEquals(expected, property.getProperties());
+        property.modifyCatalogProps(update);
+        Assertions.assertEquals(expected, property.getProperties());
+        Assertions.assertDoesNotThrow(() -> StorageAdapter.ofAll(property.getProperties()));
+    }
+
+    @Test
     public void testStorageAdaptersArePublishedAfterInitialization() throws Exception {
         CountDownLatch initializationStarted = new CountDownLatch(1);
         CountDownLatch allowInitialization = new CountDownLatch(1);
@@ -128,5 +150,35 @@ public class CatalogPropertyTest {
         Assertions.assertTrue(catalogProperty.getEnableMappingVarbinary());
         Assertions.assertEquals("false",
                 catalogProperty.getProperties().get(CatalogProperty.ENABLE_MAPPING_VARBINARY));
+    }
+
+    @Test
+    public void testHaNodeChangesAreIdempotentAndKeepExplicitAddresses() {
+        String nodes = "dfs.ha.namenodes.MyNS";
+        String rpc = "dfs.namenode.rpc-address.MyNS.";
+        Map<String, String> original = Map.of("type", "hms", "dfs.nameservices", "MyNS", nodes, "A,B",
+                rpc + "A", "host1:8020", rpc + "B", "host2:8020", "dfs.client.failover.proxy.provider.MyNS",
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider");
+        CatalogProperty property = new CatalogProperty(null, new HashMap<>(original));
+        Map<String, String> replace = Map.of(nodes, "A, b", rpc + "b", "host3:8020");
+        property.modifyCatalogProps(replace);
+        Map<String, String> expected = new HashMap<>(original);
+        expected.remove(rpc + "B");
+        expected.putAll(replace);
+        Assertions.assertEquals(expected, property.getProperties());
+        property.modifyCatalogProps(replace);
+        Assertions.assertEquals(expected, property.getProperties());
+
+        property.modifyCatalogProps(Map.of(nodes, "A,b,C", rpc + "C", "host4:8020"));
+        property.modifyCatalogProps(Map.of(rpc + "b", "new-host:8020"));
+        Assertions.assertEquals("host1:8020", property.getProperties().get(rpc + "A"));
+        property.modifyCatalogProps(Map.of("dfs.nameservices", "MyNS", nodes, "b,C"));
+        Assertions.assertFalse(property.getProperties().containsKey(rpc + "A"));
+        Assertions.assertEquals("new-host:8020", property.getProperties().get(rpc + "b"));
+        Assertions.assertDoesNotThrow(() -> StorageAdapter.ofAll(property.getProperties()));
+
+        property.modifyCatalogProps(Map.of(nodes, "A,C", rpc + "A", "host1:8020", rpc + "b", "old:8020"));
+        Assertions.assertEquals("old:8020", property.getProperties().get(rpc + "b"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> StorageAdapter.ofAll(property.getProperties()));
     }
 }

@@ -33,6 +33,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -279,6 +280,39 @@ public class UnlistedProviderExtensibilityTest {
         Assertions.assertEquals("XYZ",
                 manager.bindPrimary(ImmutableMap.of("fs.xyz.support", "true",
                         "xyz.endpoint", "https://oss.internal")).providerName());
+    }
+
+    @Test
+    public void testDisabledFlagBelongsToRegisteredProviderWithoutSelectingIt() {
+        List<FileSystemProperties> bindings = manager.bindAll(
+                Map.of("fs.defaultFS", "hdfs://ns", "fs.xyz.support", "FALSE"));
+        Assertions.assertEquals(1, bindings.size());
+        Assertions.assertEquals("HDFS", bindings.get(0).providerName());
+        Assertions.assertFalse(bindings.get(0).rawProperties().containsKey("fs.xyz.support"));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> manager.bindAll(Map.of("fs.defaultFS", "hdfs://ns", "fs.unknown.support", "false")));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> manager.bindAll(Map.of("fs.defaultFS", "hdfs://ns", "fs.xyz.support", "invalid")));
+    }
+
+    @Test
+    public void testExplicitUnlistedProviderCanBindAlongsideHdfs() {
+        Map<String, String> props = Map.of("fs.hdfs.support", "true", "fs.defaultFS", "hdfs://ns",
+                "fs.xyz.support", "true");
+        java.util.List<FileSystemProperties> all = manager.bindAll(props);
+        Assertions.assertEquals(2, all.size());
+        Assertions.assertEquals("HDFS", all.get(0).providerName());
+        Assertions.assertFalse(all.get(0).toBackendProperties().orElseThrow().toMap().containsKey("fs.xyz.support"));
+        Assertions.assertEquals("XYZ", all.get(1).providerName());
+        Assertions.assertEquals("true", all.get(1).rawProperties().get("fs.xyz.support"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(
+                Map.of("fs.hdfs.support", "true", "fs.unknown.support", "true")));
+        // Registration does not imply a routing flag. RAWLEGACY has no supportsExplicit hook.
+        FileSystemPluginManager local = new FileSystemPluginManager();
+        local.loadBuiltins();
+        local.registerProvider(new RawLegacyProvider());
+        Assertions.assertThrows(IllegalArgumentException.class, () -> local.bindAll(
+                Map.of("fs.hdfs.support", "true", "fs.rawlegacy.support", "true")));
     }
 
     @Test

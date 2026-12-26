@@ -37,6 +37,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashMap;
@@ -192,6 +193,24 @@ public class ExportCommandTest extends TestWithFeService {
         return properties;
     }
 
+    @Test
+    void testExportRejectsRootCleanupBeforeJobRegistration() {
+        boolean previous = Config.enable_delete_existing_files;
+        try {
+            Config.enable_delete_existing_files = true;
+            String path = "hdfs://nn/out_";
+            BrokerDesc broker = new BrokerDesc("HDFS", StorageType.HDFS, Map.of("fs.defaultFS", "hdfs://nn"), path);
+            ExportCommand command = new ExportCommand(ImmutableList.of("T1"), ImmutableList.of(), Optional.empty(),
+                    path, ImmutableMap.of(), Optional.of(broker));
+            InvocationTargetException error = Assertions.assertThrows(InvocationTargetException.class,
+                    () -> generateExportJob(command, Map.of("delete_existing_files", "true")));
+            Assertions.assertInstanceOf(AnalysisException.class, error.getCause());
+            Assertions.assertTrue(error.getCause().getMessage().contains("non-root output directory"));
+        } finally {
+            Config.enable_delete_existing_files = previous;
+        }
+    }
+
     private ExportJob generateExportJob(String path, BrokerDesc broker) throws Exception {
         ExportCommand command = new ExportCommand(ImmutableList.of("T1"), ImmutableList.of(), Optional.empty(),
                 path, ImmutableMap.of(), Optional.of(broker));
@@ -199,11 +218,15 @@ public class ExportCommandTest extends TestWithFeService {
     }
 
     private ExportJob generateExportJob(ExportCommand command) throws Exception {
+        return generateExportJob(command, ImmutableMap.of());
+    }
+
+    private ExportJob generateExportJob(ExportCommand command, Map<String, String> properties) throws Exception {
         // Inspect the job before registration so the test never starts an export task.
         Method method = ExportCommand.class.getDeclaredMethod("generateExportJob",
                 ConnectContext.class, Map.class, TableNameInfo.class);
         method.setAccessible(true);
-        return (ExportJob) method.invoke(command, connectContext, ImmutableMap.of(),
+        return (ExportJob) method.invoke(command, connectContext, properties,
                 new TableNameInfo("internal", "export_test", "T1"));
     }
 

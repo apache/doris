@@ -341,6 +341,10 @@ public class ExportCommand extends Command implements NeedAuditEncryption, Forwa
                     + " in fe.conf"));
         }
 
+        if (Boolean.parseBoolean(exportJob.getDeleteExistingFiles())) {
+            brokerDesc.get().getDirectoryForDeletion(exportJob.getExportPath());
+        }
+
         // set sessions
         exportJob.setQualifiedUser(ctx.getQualifiedUser());
         exportJob.setUserIdentity(ctx.getCurrentUserIdentity());
