@@ -197,6 +197,12 @@ class ShortCircuitPointQueryTest extends TestWithFeService
     }
 
     @Test
+    void testMatchOptionsProjectionNeedsTheRegularWorkerCapabilityCheck() {
+        rewrite("select MATCH(v1, 'app', '{\"search_analyzer\":\"standard\"}') from tbl_point_query where `key` = 1");
+        Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery());
+    }
+
+    @Test
     void testShortCircuitPointQueryKeepOlapScanWhenTableEmpty() {
         Plan plan = rewrite("select * from tbl_point_query where `key` = 1");
 

@@ -287,6 +287,10 @@ public class NereidsLoadPlanInfoCollector extends DefaultPlanVisitor<Void, PlanT
         PlanTranslatorContext context = new PlanTranslatorContext(cascadesContext, descTable);
         loadPlanInfo.destTuple = scanDescriptor;
         logicalPlan.accept(this, context);
+        // Load fragments reach backends without the coordinator's capability check.
+        if (cascadesContext.getStatementContext().requiresSearchAnalyzer()) {
+            throw new AnalysisException("MATCH and SEARCH analyzer options are not supported in load");
+        }
         return loadPlanInfo;
     }
 

@@ -644,8 +644,8 @@ std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_query_str_token(
         return query_tokens;
     }
 
-    // Safety check: if analyzer is nullptr but tokenization is expected, fall back to no tokenization
-    if (analyzer_ctx->analyzer == nullptr) {
+    const auto analyzer = analyzer_ctx->get_query_analyzer();
+    if (analyzer == nullptr) {
         VLOG_DEBUG << "Analyzer is nullptr, falling back to no tokenization";
         // For fallback case, also allow empty strings to be matched
         query_tokens.emplace_back(match_query_str);
@@ -653,7 +653,7 @@ std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_query_str_token(
     }
 
     return doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-            match_query_str, *analyzer_ctx->analyzer);
+            match_query_str, *analyzer);
 }
 
 inline std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_data_token(

@@ -584,8 +584,10 @@ Status VExpr::create_expr(const TExprNode& expr_node, VExprSPtr& expr) {
             expr = VectorizedFnCall::create_shared(expr_node);
             break;
         }
+        case TExprNodeType::MATCH_PRED_WITH_OPTIONS:
         case TExprNodeType::MATCH_PRED: {
             expr = VMatchPredicate::create_shared(expr_node);
+            expr->_node_type = TExprNodeType::MATCH_PRED;
             break;
         }
         case TExprNodeType::CAST_EXPR: {
@@ -615,8 +617,10 @@ Status VExpr::create_expr(const TExprNode& expr_node, VExprSPtr& expr) {
             expr = VInfoFunc::create_shared(expr_node);
             break;
         }
+        case TExprNodeType::SEARCH_EXPR_WITH_ANALYZERS:
         case TExprNodeType::SEARCH_EXPR: {
             expr = VSearchExpr::create_shared(expr_node);
+            expr->_node_type = TExprNodeType::SEARCH_EXPR;
             break;
         }
         default:

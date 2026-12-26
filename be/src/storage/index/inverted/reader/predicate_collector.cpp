@@ -84,7 +84,7 @@ Result<std::vector<TermInfo>> analyze_plain_query(const std::string& value,
     DORIS_CHECK(analyzer_ctx.analyzer_provider != nullptr);
     try {
         return inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-                value, *analyzer_ctx.analyzer_provider->get_analyzer());
+                value, *analyzer_ctx.get_query_analyzer());
     } catch (const Exception& error) {
         return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_ANALYZER_ERROR>(
                 "Analyze scoring query failed: {}", error.what()));

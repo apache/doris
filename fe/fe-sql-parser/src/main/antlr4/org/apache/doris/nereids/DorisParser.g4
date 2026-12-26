@@ -2086,6 +2086,7 @@ functionNameIdentifier
     | INTERVAL
     | LEFT
     | LIKE
+    | MATCH
     | PASSWORD
     | REGEXP
     | RIGHT

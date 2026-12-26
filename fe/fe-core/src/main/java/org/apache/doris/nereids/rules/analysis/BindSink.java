@@ -65,6 +65,7 @@ import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.analysis.SessionVarGuardRewriter.AddSessionVarGuardRewriter;
+import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -1409,7 +1410,8 @@ public class BindSink implements AnalysisRuleFactory {
 
         public List<Expression> createPartitionExprList() {
             return olapTable.getPartitionInfo().getPartitionExprs().stream()
-                    .map(expr -> analyze(expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)))
+                    .map(expr -> analyze(expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE),
+                        new StatementContext()))
                     .collect(Collectors.toList());
         }
 
@@ -1422,8 +1424,14 @@ public class BindSink implements AnalysisRuleFactory {
                     if (entry.getKey() == baseIndexId || entry.getValue().getWhereClause() == null) {
                         continue;
                     }
+                    // The SQL below renders MATCH options as an unqualified call, which the writer's database
+                    // could bind to its own alias. Check the stored predicate before that round trip.
+                    MaterializedViewUtils.checkStoredMatchOptions(entry.getValue().getWhereClause());
+                    StatementContext statementContext = new StatementContext();
                     Expression predicate = analyze(entry.getValue().getWhereClause().accept(
-                            ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE));
+                            ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE), statementContext);
+                    // The stored SQL is bound again here. A dropped alias can make it bind to MATCH options.
+                    MaterializedViewUtils.checkAnalyzerOptions(statementContext);
                     predicate = predicate.accept(new AddSessionVarGuardRewriter(
                             entry.getValue().getSessionVariables()), Boolean.FALSE);
                     mvWhereClauses.put(entry.getKey(), predicate);
@@ -1432,11 +1440,10 @@ public class BindSink implements AnalysisRuleFactory {
             return mvWhereClauses;
         }
 
-        private Expression analyze(String exprSql) {
+        private Expression analyze(String exprSql, StatementContext statementContext) {
             Expression expression = new NereidsParser().parseExpression(exprSql);
             Expression boundSlotExpression = SlotReplacer.INSTANCE.replace(expression, nereidsSlotReplaceMap);
             Scope scope = new Scope(Lists.newArrayList(nereidsSlotReplaceMap.values()));
-            StatementContext statementContext = new StatementContext();
             LogicalEmptyRelation dummyPlan = new LogicalEmptyRelation(
                     statementContext.getNextRelationId(), new ArrayList<>());
             CascadesContext cascadesContext = CascadesContext.initContext(

@@ -94,18 +94,18 @@ Result<ScoringIndexCandidates> resolve_search_scoring_index_candidates(
 }
 
 // The terms a SEARCH leaf scores: MATCH's value as given, a tokenized clause's value and a TERM's
-// cut by the index's analyzer when it has one, and any other value as given; none for a clause
+// cut by the effective query analyzer when it has one, and any other value as given; none for a clause
 // of neither kind.
-Result<std::vector<TermInfo>> leaf_scoring_terms(
-        const std::string& clause_type, bool tokenized, bool non_tokenized,
-        const std::string& value, const std::optional<InvertedIndexAnalyzerCtx>& analyzer_ctx) {
+Result<std::vector<TermInfo>> leaf_scoring_terms(const std::string& clause_type, bool tokenized,
+                                                 bool non_tokenized, const std::string& value,
+                                                 const InvertedIndexAnalyzerCtx* analyzer_ctx) {
     std::vector<TermInfo> terms;
     if (clause_type == "MATCH") {
         terms.emplace_back(value);
         return terms;
     }
     const bool analyzed = tokenized || (non_tokenized && clause_type == "TERM");
-    if (analyzed && analyzer_ctx.has_value()) {
+    if (analyzed && analyzer_ctx != nullptr) {
         return analyze_plain_query(value, *analyzer_ctx);
     }
     if (tokenized || non_tokenized) {
@@ -126,14 +126,14 @@ Status SearchPredicateCollector::collect(RuntimeState* state, const TabletSchema
     }
 
     const TSearchParam& search_param = search_expr->get_search_param();
-    FieldBindingMap field_bindings;
-    field_bindings.reserve(search_param.field_bindings.size());
+    Bindings bindings {.fields = {}, .search_analyzer = search_expr->query_analyzer_ctx()};
+    bindings.fields.reserve(search_param.field_bindings.size());
     for (const auto& field_binding : search_param.field_bindings) {
-        field_bindings[field_binding.field_name] = &field_binding;
+        bindings.fields[field_binding.field_name] = &field_binding;
     }
 
-    RETURN_IF_ERROR(collect_from_clause(search_param.root, state, tablet_schema, field_bindings,
-                                        collect_infos));
+    RETURN_IF_ERROR(
+            collect_from_clause(search_param.root, state, tablet_schema, bindings, collect_infos));
 
     return Status::OK();
 }
@@ -141,7 +141,7 @@ Status SearchPredicateCollector::collect(RuntimeState* state, const TabletSchema
 Status SearchPredicateCollector::collect_from_clause(const TSearchClause& clause,
                                                      RuntimeState* state,
                                                      const TabletSchemaSPtr& tablet_schema,
-                                                     const FieldBindingMap& field_bindings,
+                                                     const Bindings& bindings,
                                                      CollectInfoMap* collect_infos) {
     const std::string& clause_type = clause.clause_type;
     // Lucene pure NOT injects a fieldless constant-score match-all child.
@@ -158,19 +158,19 @@ Status SearchPredicateCollector::collect_from_clause(const TSearchClause& clause
     if (category == ClauseTypeCategory::COMPOUND) {
         if (clause.__isset.children) {
             for (const auto& child_clause : clause.children) {
-                RETURN_IF_ERROR(collect_from_clause(child_clause, state, tablet_schema,
-                                                    field_bindings, collect_infos));
+                RETURN_IF_ERROR(collect_from_clause(child_clause, state, tablet_schema, bindings,
+                                                    collect_infos));
             }
         }
         return Status::OK();
     }
 
-    return collect_from_leaf(clause, state, tablet_schema, field_bindings, collect_infos);
+    return collect_from_leaf(clause, state, tablet_schema, bindings, collect_infos);
 }
 
 Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, RuntimeState* state,
                                                    const TabletSchemaSPtr& tablet_schema,
-                                                   const FieldBindingMap& field_bindings,
+                                                   const Bindings& bindings,
                                                    CollectInfoMap* collect_infos) {
     if (!clause.__isset.field_name || !clause.__isset.value) {
         return Status::InvalidArgument("Search clause missing field_name or value");
@@ -184,9 +184,9 @@ Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, 
         return Status::OK();
     }
 
-    const auto field_binding_iter = field_bindings.find(field_name);
+    const auto field_binding_iter = bindings.fields.find(field_name);
     const auto* field_binding =
-            field_binding_iter == field_bindings.end() ? nullptr : field_binding_iter->second;
+            field_binding_iter == bindings.fields.end() ? nullptr : field_binding_iter->second;
     auto candidates = DORIS_TRY(
             resolve_search_scoring_index_candidates(tablet_schema, field_name, field_binding));
     RETURN_IF_ERROR(validate_scoring_leaf_type(candidates, field_name));
@@ -225,10 +225,12 @@ Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, 
 
     const auto& analysis_properties = index_meta->properties();
 
-    std::optional<InvertedIndexAnalyzerCtx> analyzer_ctx;
-    if (inverted_index::InvertedIndexAnalyzer::should_analyzer(analysis_properties)) {
-        auto built_ctx = DORIS_TRY(analyzer_context_from_properties(analysis_properties));
-        analyzer_ctx.emplace(std::move(built_ctx));
+    std::optional<InvertedIndexAnalyzerCtx> index_ctx;
+    const auto* analyzer_ctx = bindings.search_analyzer;
+    if (analyzer_ctx == nullptr &&
+        inverted_index::InvertedIndexAnalyzer::should_analyzer(analysis_properties)) {
+        index_ctx = DORIS_TRY(analyzer_context_from_properties(analysis_properties));
+        analyzer_ctx = &*index_ctx;
     }
     auto term_infos = DORIS_TRY(
             leaf_scoring_terms(clause_type, category == ClauseTypeCategory::TOKENIZED,

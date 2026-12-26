@@ -18,8 +18,10 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.annotation.Developing;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -36,6 +38,8 @@ import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.qe.ConnectContext;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -51,6 +55,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -68,6 +73,9 @@ public class FunctionRegistry {
 
     private final Map<String, List<FunctionBuilder>> name2BuiltinBuilders;
     private final Map<String, Map<String, List<FunctionBuilder>>> name2UdfBuilders;
+
+    // Only live SQL cache snapshots need to retain a revision, including for names that do not exist yet.
+    private final Cache<Pair<String, String>, AtomicLong> udfVersions = Caffeine.newBuilder().weakValues().build();
 
     public FunctionRegistry() {
         name2BuiltinBuilders = new ConcurrentHashMap<>();
@@ -274,27 +282,46 @@ public class FunctionRegistry {
      * public for test.
      */
     public List<FunctionBuilder> findUdfBuilder(String dbName, String name) {
+        ConnectContext context = ConnectContext.get();
         List<String> scopes = ImmutableList.of(GLOBAL_FUNCTION);
+        boolean hiddenByPrivilege = false;
         // In the body of a view whose names resolve in the view's saved namespace, an unqualified function has no
         // database of the view to resolve in; the reader's current database would make it depend on who reads it.
-        if (ConnectContext.get() != null && (dbName != null || ConnectContext.get().getStatementContext() == null
-                || !ConnectContext.get().getStatementContext().inExternalViewScope())) {
-            dbName = dbName == null ? ConnectContext.get().getDatabase() : dbName;
+        if (context != null && (dbName != null || context.getStatementContext() == null
+                || !context.getStatementContext().inExternalViewScope())) {
+            dbName = dbName == null ? context.getDatabase() : dbName;
             if (dbName == null || !Env.getCurrentEnv().getAccessManager()
-                    .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
+                    .checkDbPriv(context, InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
                             PrivPredicate.SELECT)) {
+                hiddenByPrivilege = dbName != null;
                 scopes = ImmutableList.of(GLOBAL_FUNCTION);
             } else {
                 scopes = ImmutableList.of(dbName, GLOBAL_FUNCTION);
             }
         }
 
+        // A missing UDF can make a call bind to a builtin. Capture the search path before lookup
+        // so a concurrent DDL cannot publish an old binding under the new revision.
+        String lookupName = name.toLowerCase();
+        if (context != null && context.getStatementContext() != null) {
+            SqlCacheContext cache = context.getStatementContext().getSqlCacheContext().orElse(null);
+            if (cache != null) {
+                // A later database grant can expose a database UDF without changing any captured revision.
+                if (hiddenByPrivilege) {
+                    cache.setCannotProcessExpression(true);
+                }
+                for (String scope : scopes) {
+                    cache.addUdfDependency(udfVersions.get(Pair.of(scope, lookupName), ignored -> new AtomicLong()));
+                }
+            }
+        }
+
         synchronized (name2UdfBuilders) {
             for (String scope : scopes) {
                 List<FunctionBuilder> candidate = name2UdfBuilders.getOrDefault(scope, ImmutableMap.of())
-                        .get(name.toLowerCase());
+                        .get(lookupName);
                 if (candidate != null && !candidate.isEmpty()) {
-                    return candidate;
+                    return ImmutableList.copyOf(candidate);
                 }
             }
         }
@@ -333,6 +360,13 @@ public class FunctionRegistry {
                 .collect(Collectors.joining(", ", "[", "]"));
     }
 
+    private void invalidateUdf(String scope, String name) {
+        AtomicLong version = udfVersions.getIfPresent(Pair.of(scope, name));
+        if (version != null) {
+            version.incrementAndGet();
+        }
+    }
+
     public void addUdf(String dbName, String name, UdfBuilder builder) {
         if (dbName == null) {
             dbName = GLOBAL_FUNCTION;
@@ -341,6 +375,7 @@ public class FunctionRegistry {
             Map<String, List<FunctionBuilder>> builders = name2UdfBuilders
                     .computeIfAbsent(dbName, k -> Maps.newHashMap());
             builders.computeIfAbsent(name, k -> Lists.newArrayList()).add(builder);
+            invalidateUdf(dbName, name);
         }
     }
 
@@ -350,15 +385,19 @@ public class FunctionRegistry {
         }
         synchronized (name2UdfBuilders) {
             Map<String, List<FunctionBuilder>> builders = name2UdfBuilders.getOrDefault(dbName, ImmutableMap.of());
-            builders.getOrDefault(name, Lists.newArrayList())
-                    .removeIf(builder -> {
-                        UdfBuilder udfBuilder = (UdfBuilder) builder;
-                        return udfBuilder.getArgTypes().equals(argTypes)
-                                && udfBuilder.hasVarArguments() == hasVarArgs;
-                    });
+            List<FunctionBuilder> overloads = builders.get(name);
+            if (overloads == null) {
+                return;
+            }
+            if (overloads.removeIf(builder -> {
+                UdfBuilder udfBuilder = (UdfBuilder) builder;
+                return udfBuilder.getArgTypes().equals(argTypes) && udfBuilder.hasVarArguments() == hasVarArgs;
+            })) {
+                invalidateUdf(dbName, name);
+            }
 
             // the name will be used when show functions, so remove the name when it's dropped
-            if (builders.getOrDefault(name, Lists.newArrayList()).isEmpty()) {
+            if (overloads.isEmpty()) {
                 builders.remove(name);
             }
         }
@@ -369,7 +408,12 @@ public class FunctionRegistry {
             dbName = GLOBAL_FUNCTION;
         }
         synchronized (name2UdfBuilders) {
-            name2UdfBuilders.remove(dbName);
+            Map<String, List<FunctionBuilder>> removed = name2UdfBuilders.remove(dbName);
+            if (removed != null) {
+                for (String name : removed.keySet()) {
+                    invalidateUdf(dbName, name);
+                }
+            }
         }
     }
 

@@ -66,6 +66,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** SqlCacheContext */
 public class SqlCacheContext {
@@ -171,6 +172,10 @@ public class SqlCacheContext {
 
     public boolean supportSqlCache() {
         return !containsCannotProcessExpression() && !hasUnsupportedTables();
+    }
+
+    public synchronized void addUdfDependency(AtomicLong version) {
+        metadataVersions.capture(version);
     }
 
     public boolean metadataVersionsMatch() {
