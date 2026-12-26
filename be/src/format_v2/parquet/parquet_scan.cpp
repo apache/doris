@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -55,6 +56,7 @@
 #include "format_v2/parquet/reader/native_column_reader.h"
 #include "format_v2/parquet/reader/row_position_column_reader.h"
 #include "runtime/runtime_state.h"
+#include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/time.h"
 
@@ -63,15 +65,20 @@ namespace doris::format::parquet {
 namespace detail {
 
 // One writer per complete 2048-row granule. Leave bytes crossing a batch
-// boundary untouched. Each byte covers eight groups of 16 rows.
-void mark_sparse_batch(FineFilter& fine, int64_t group_start, int64_t group_rows, int64_t start,
-                       int64_t rows, const SelectionVector& selection, uint16_t selected_rows) {
-    constexpr int sparse_ratio = 16;
-    if (selected_rows * sparse_ratio >= rows) return;
+// boundary untouched. Each bit represents one row or one conservative row group.
+constexpr int64_t SPARSE_RATIO = 16;
+
+template <int RowsPerBit>
+static void mark_sparse_batch_impl(FineFilter& fine, int64_t group_start, int64_t group_rows,
+                                   int64_t start, int64_t rows, const SelectionVector& selection,
+                                   uint16_t selected_rows) {
     constexpr int64_t coarse = ConditionCacheContext::GRANULE_SIZE;
-    constexpr int64_t width = FineFilter::BYTE_ROWS;
-    const auto first = std::max((group_start + coarse - 1) / coarse * (coarse / width),
-                                (start + width - 1) / width);
+    constexpr int64_t width = FineFilter::BYTE_ROWS * RowsPerBit;
+    const auto ceil_div = [](int64_t value, int64_t divisor) {
+        return value / divisor + (value % divisor != 0);
+    };
+    const auto first =
+            std::max(ceil_div(group_start, coarse) * (coarse / width), ceil_div(start, width));
     const auto end = std::min((group_start + group_rows) / coarse * (coarse / width),
                               (start + rows) / width);
     if (first >= end || first < fine.first_byte ||
@@ -82,43 +89,134 @@ void mark_sparse_batch(FineFilter& fine, int64_t group_start, int64_t group_rows
         const auto row = start + selection.get_index(i);
         const auto byte = row / width;
         if (byte >= first && byte < end) {
-            fine.keep[byte - fine.first_byte] |= 1u << (row / FineFilter::ROWS % 8);
+            fine.keep[byte - fine.first_byte] |= 1u << (row / RowsPerBit % 8);
         }
     }
 }
 
-// The bitmap is a prefilter. All present rows still pass through the
-// original predicates. A group outside the cached span always survives.
-uint16_t select_cached_groups(const FineFilter& fine, int64_t first_row, uint16_t count,
-                              SelectionVector* selection) {
-    constexpr int grain = FineFilter::ROWS;
-    // The first and last group may be partial. Missing coverage always keeps candidates.
-    uint16_t kept = 0;
-    for (int pos = 0; pos < count;) {
-        const auto row = first_row + pos;
-        const auto index = row / FineFilter::BYTE_ROWS - fine.first_byte;
-        const auto end = std::min<int64_t>(count, pos + grain - row % grain);
-        if (index < 0 || std::cmp_greater_equal(index, fine.bytes) ||
-            (fine.keep[index] & (1u << (row / grain % 8)))) {
-            if (kept == pos) {
-                kept = static_cast<uint16_t>(end);
-            } else {
-                for (int i = pos; i < end; ++i)
-                    selection->set_index(kept++, static_cast<uint16_t>(i));
-            }
-        }
-        pos = static_cast<int>(end);
+void mark_sparse_batch(FineFilter& fine, int64_t group_start, int64_t group_rows, int64_t start,
+                       int64_t rows, const SelectionVector& selection, uint16_t selected_rows) {
+    if (selected_rows * SPARSE_RATIO >= rows) return;
+    if (fine.rows_per_bit == 1) {
+        mark_sparse_batch_impl<1>(fine, group_start, group_rows, start, rows, selection,
+                                  selected_rows);
+    } else {
+        mark_sparse_batch_impl<FineFilter::GROUPED_ROWS>(fine, group_start, group_rows, start, rows,
+                                                         selection, selected_rows);
     }
-    return kept;
+}
+
+static const FineFilter* cached_fine_filter(const ConditionCacheContext* ctx) {
+    return ctx && ctx->is_hit ? ctx->fine.get() : nullptr;
+}
+
+// FineFilter covers whole coarse granules, so every word is complete.
+constexpr int64_t WORD_BYTES = sizeof(uint64_t);
+constexpr int64_t WORD_ROWS = FineFilter::BYTE_ROWS * WORD_BYTES;
+static_assert(ConditionCacheContext::GRANULE_SIZE % WORD_ROWS == 0);
+
+// An adaptive probe can span more than the caller's batch. Keep that width only
+// when the cache cannot remove any rows in the interval; otherwise use the
+// smaller sparse/empty windows so a surviving row never pulls an empty page in.
+static bool cached_range_is_unmasked(const FineFilter& fine, int64_t first_row, int64_t rows) {
+    for (int64_t pos = 0; pos < rows;) {
+        const auto row = first_row + pos;
+        const auto index = row / WORD_ROWS - fine.first_byte / WORD_BYTES;
+        const auto offset = row % WORD_ROWS;
+        const auto length = std::min(WORD_ROWS - offset, rows - pos);
+        if (index >= 0 && std::cmp_less(index, fine.bytes / WORD_BYTES)) {
+            const auto mask = UINT64_MAX >> (WORD_ROWS - length);
+            const auto word = decode_fixed64_le(fine.keep.get() + index * WORD_BYTES);
+            if (((word >> offset) & mask) != mask) return false;
+        }
+        pos += length;
+    }
+    return true;
+}
+
+// Join at most eight sparse batches. For a proven-empty prefix, skip up to the
+// reader limit in one call so a short initial probe does not split whole pages.
+static int64_t cached_batch_rows(const FineFilter& fine, int64_t first_row, int64_t remaining,
+                                 int64_t batch, int64_t max_join_rows) {
+    const auto available = std::min<int64_t>(remaining, std::numeric_limits<uint16_t>::max());
+    int64_t limit = std::min(available, std::max(batch, max_join_rows));
+    bool empty = false;
+    if (available <= batch) return batch;
+    for (int64_t start = 0; start < limit; start += batch) {
+        const int64_t end = std::min(start + batch, limit);
+        int64_t kept = 0;
+        for (int64_t pos = start; pos < end;) {
+            const auto row = first_row + pos;
+            const auto index = row / WORD_ROWS - fine.first_byte / WORD_BYTES;
+            if (index < 0 || std::cmp_greater_equal(index, fine.bytes / WORD_BYTES)) {
+                return std::max(batch, start);
+            }
+            const auto offset = row % WORD_ROWS;
+            const auto length = std::min(WORD_ROWS - offset, end - pos);
+            const auto word = decode_fixed64_le(fine.keep.get() + index * WORD_BYTES);
+            kept += std::popcount((word >> offset) & (UINT64_MAX >> (WORD_ROWS - length)));
+            if (kept * SPARSE_RATIO >= end - start) return std::max(batch, start);
+            pos += length;
+        }
+        if (start == 0) {
+            empty = kept == 0;
+            if (empty) limit = available;
+        } else if (empty != (kept == 0)) {
+            return start;
+        }
+    }
+    return limit;
+}
+
+// Uncovered words keep every row. Clip both ends to the current physical
+// batch before translating file bits into batch-local selection indices.
+static uint16_t select_cached_rows(const FineFilter& fine, int64_t first_row, uint16_t count,
+                                   SelectionVector* selection) {
+    if (fine.rows_per_bit == FineFilter::GROUPED_ROWS) {
+        // Reuse the previous 16-row hint as a conservative prefilter. Clip the
+        // first and last group and retain all rows outside the hint's coverage.
+        constexpr int64_t grain = FineFilter::GROUPED_ROWS;
+        size_t kept = 0;
+        for (int64_t pos = 0; pos < count;) {
+            const auto row = first_row + pos;
+            const auto index = row / (grain * FineFilter::BYTE_ROWS) - fine.first_byte;
+            const auto length = std::min(grain - row % grain, count - pos);
+            if (index < 0 || std::cmp_greater_equal(index, fine.bytes) ||
+                (fine.keep[index] & (1u << (row / grain % 8)))) {
+                kept = selection->append_mask(kept, pos, UINT64_MAX >> (WORD_ROWS - length));
+            }
+            pos += length;
+        }
+        return static_cast<uint16_t>(kept);
+    }
+    int64_t index = first_row / WORD_ROWS - fine.first_byte / WORD_BYTES;
+    int64_t offset = first_row % WORD_ROWS;
+    size_t kept = 0;
+    for (int64_t pos = 0; pos < count; ++index) {
+        const auto length = std::min(WORD_ROWS - offset, count - pos);
+        const auto word = index < 0 || std::cmp_greater_equal(index, fine.bytes / WORD_BYTES)
+                                  ? UINT64_MAX
+                                  : decode_fixed64_le(fine.keep.get() + index * WORD_BYTES);
+        const auto mask = (word >> offset) & (UINT64_MAX >> (WORD_ROWS - length));
+        kept = selection->append_mask(kept, pos, mask);
+        pos += length;
+        offset = 0;
+    }
+    return static_cast<uint16_t>(kept);
+}
+
+static bool missing_samples(const std::vector<size_t>& positions,
+                            const std::unordered_map<size_t, AdaptivePredicateStats>& stats) {
+    return std::ranges::any_of(positions, [&](size_t position) {
+        const auto it = stats.find(position);
+        return it == stats.end() || it->second.samples == 0;
+    });
 }
 
 std::vector<size_t> order_adaptive_predicates(
         const std::vector<size_t>& positions,
         const std::unordered_map<size_t, AdaptivePredicateStats>& stats) {
-    if (std::ranges::any_of(positions, [&](size_t position) {
-            const auto it = stats.find(position);
-            return it == stats.end() || it->second.samples == 0;
-        })) {
+    if (missing_samples(positions, stats)) {
         return positions;
     }
     auto ordered = positions;
@@ -136,10 +234,7 @@ std::vector<size_t> adaptive_prefetch_prefix(
         const std::vector<size_t>& ordered_positions,
         const std::unordered_map<size_t, AdaptivePredicateStats>& stats,
         double minimum_reach_probability) {
-    if (std::ranges::any_of(ordered_positions, [&](size_t position) {
-            const auto it = stats.find(position);
-            return it == stats.end() || it->second.samples == 0;
-        })) {
+    if (missing_samples(ordered_positions, stats)) {
         return ordered_positions;
     }
     std::vector<size_t> result;
@@ -1322,7 +1417,8 @@ void ParquetScanScheduler::reset() {
     _predicate_indices_by_position_scratch.clear();
     _materialized_predicate_positions_scratch.clear();
     _ordered_predicate_positions_scratch.clear();
-    _predicate_batch_sequence = 0;
+    // Only _restore_adaptive_state starts a new predicate sequence. Applying
+    // cached ranges must preserve the progress restored for a sibling split.
     reset_current_row_group();
 }
 
@@ -1397,6 +1493,7 @@ void ParquetScanScheduler::reset_current_row_group() {
     _has_current_row_group = false;
     _current_predicate_columns.clear();
     _current_non_predicate_columns.clear();
+    _current_join_selection_rows = 0;
     _current_row_group_request.reset();
     _current_dictionary_filters.clear();
     _current_dictionary_residual_conjuncts.clear();
@@ -1512,7 +1609,14 @@ std::vector<format::LocalColumnIndex> ParquetScanScheduler::adaptive_predicate_p
         }
     }
     auto ordered = detail::order_adaptive_predicates(positions, _predicate_runtime_stats);
-    ordered = detail::adaptive_prefetch_prefix(ordered, _predicate_runtime_stats, 0.25);
+    // For a fine hit, defer speculative later stages until we have unfiltered samples.
+    if (detail::cached_fine_filter(_condition_cache_ctx.get()) && ordered.size() > 1 &&
+        !schedule.single_column_conjuncts.empty() &&
+        detail::missing_samples(ordered, _predicate_runtime_stats)) {
+        ordered.resize(1);
+    } else {
+        ordered = detail::adaptive_prefetch_prefix(ordered, _predicate_runtime_stats, 0.25);
+    }
     std::vector<format::LocalColumnIndex> result;
     result.reserve(ordered.size());
     for (const size_t position : ordered) {
@@ -1873,9 +1977,34 @@ Status ParquetScanScheduler::open_next_row_group(
                 !request.row_ids.has_value(), local_read_ahead));
         _current_non_predicate_columns[local_id] = std::move(column_reader);
     }
+    if (const auto* fine = detail::cached_fine_filter(_condition_cache_ctx.get());
+        fine && fine->rows_per_bit == 1) {
+        // Reader structure is stable for this Row Group. Budget only extra sparse joins;
+        // the current caller/adaptive row cap is resolved independently on each probe.
+        const auto flat_readers = [&](const auto& readers) {
+            return std::ranges::all_of(readers, [&](const auto& entry) {
+                const auto fid = entry.first;
+                if (fid == format::LocalColumnId(format::ROW_POSITION_COLUMN_ID) ||
+                    fid == format::LocalColumnId(format::GLOBAL_ROWID_COLUMN_ID)) {
+                    return true;
+                }
+                const auto& schema = *file_schema[fid.value()];
+                return schema.kind == ParquetColumnSchemaKind::PRIMITIVE &&
+                       schema.max_repetition_level == 0;
+            });
+        };
+        constexpr int64_t MAX_JOINED_SELECTION_BYTES = 1024 * 1024;
+        if (flat_readers(_current_predicate_columns) &&
+            flat_readers(_current_non_predicate_columns)) {
+            const auto reader_count = std::max<size_t>(
+                    1, _current_predicate_columns.size() + _current_non_predicate_columns.size());
+            _current_join_selection_rows = MAX_JOINED_SELECTION_BYTES / reader_count;
+        }
+    }
     if (!_current_merge_range_active &&
         ((request.conjuncts.empty() && request.delete_conjuncts.empty()) ||
-         _predicate_survival_ratio >= 0.8)) {
+         (_predicate_survival_ratio >= 0.8 &&
+          !detail::cached_fine_filter(_condition_cache_ctx.get())))) {
         // With no row-level filters there is no lazy-read decision to wait for, so start warming
         // output chunks immediately after their readers are created. Filtered scans still defer
         // this until at least one row survives the predicate phase.
@@ -1903,9 +2032,6 @@ Status ParquetScanScheduler::skip_current_row_group_rows(int64_t rows) {
     DORIS_CHECK(rows >= 0);
     if (rows == 0) {
         return Status::OK();
-    }
-    if (_scan_profile.range_gap_skipped_rows != nullptr) {
-        COUNTER_UPDATE(_scan_profile.range_gap_skipped_rows, rows);
     }
     for (const auto& column_reader : _current_predicate_columns | std::views::values) {
         RETURN_IF_ERROR(column_reader->skip(rows));
@@ -2874,6 +3000,8 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
     }
 
     auto read_round_by_round = [&]() -> Status {
+        // A joint mask biases stages only when it removed candidates before this probe.
+        const bool sample_predicates = *selected_rows == batch_rows;
         // Single-column conjuncts can be evaluated immediately after their column is read. Once
         // selection shrinks, later predicate columns use ParquetColumnReader::select() so the
         // reader skips rows already rejected by earlier predicates instead of materializing them.
@@ -2902,8 +3030,9 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
             const auto block_position = position_it->second.value();
             const uint16_t rows_before = *selected_rows;
             auto& stats = _predicate_runtime_stats[position];
-            const bool sample = detail::should_sample_adaptive_predicate(stats.samples,
-                                                                         predicate_batch_sequence);
+            const bool sample =
+                    sample_predicates && detail::should_sample_adaptive_predicate(
+                                                 stats.samples, predicate_batch_sequence);
             const int64_t start_ns = sample ? MonotonicNanos() : 0;
             bool used_dictionary_filter = false;
             bool used_direct_reader_filter = false;
@@ -3006,16 +3135,29 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
         return status;
     };
 
-    if (_condition_cache_ctx && _condition_cache_ctx->is_hit && _condition_cache_ctx->fine) {
+    // Exact or grouped cache survivors have already passed a joint predicate
+    // filter. Preserve decisions learned from real probes without training the
+    // runtime filters' separate disable heuristic on these biased candidates.
+    bool pause_rf_sampling = false;
+    const auto pause_runtime_filters = [&](bool paused) {
+        for (const auto& conjunct : request.conjuncts) {
+            conjunct->get_runtime_filter_selectivity().set_sampling_paused(paused);
+        }
+    };
+    Defer resume_rf_sampling([&] {
+        if (pause_rf_sampling) pause_runtime_filters(false);
+    });
+    if (const auto* fine = detail::cached_fine_filter(_condition_cache_ctx.get())) {
         const auto start = _current_row_group_first_row + _current_row_group_rows_read;
-        *selected_rows = detail::select_cached_groups(*_condition_cache_ctx->fine, start,
-                                                      *selected_rows, selection);
+        *selected_rows = detail::select_cached_rows(*fine, start, *selected_rows, selection);
         update_counter_if_not_null(_scan_profile.condition_cache_fine_filtered_rows,
                                    batch_rows - *selected_rows);
         if (*selected_rows == 0) {
             // No column was read. Advance each cursor once and keep the empty block compact.
             return skip_unmaterialized_predicate_columns();
         }
+        pause_rf_sampling = *selected_rows != batch_rows;
+        if (pause_rf_sampling) pause_runtime_filters(true);
     }
     RETURN_IF_ERROR(read_round_by_round());
     if (*selected_rows == 0) {
@@ -3420,8 +3562,9 @@ Status ParquetScanScheduler::read_next_batch(
 
         if (_current_row_group_rows_read < current_range.start) {
             // Skip filtered rows according to row group level pruning.
-            RETURN_IF_ERROR(skip_current_row_group_rows(current_range.start -
-                                                        _current_row_group_rows_read));
+            const int64_t gap = current_range.start - _current_row_group_rows_read;
+            update_counter_if_not_null(_scan_profile.range_gap_skipped_rows, gap);
+            RETURN_IF_ERROR(skip_current_row_group_rows(gap));
         }
         DORIS_CHECK(_current_row_group_rows_read == current_range.start + _current_range_rows_read);
         const int64_t remaining_rows = current_range.length - _current_range_rows_read;
@@ -3434,10 +3577,24 @@ Status ParquetScanScheduler::read_next_batch(
 
         const int64_t row_cap = append_row_id_ranges ? _batch_size - static_cast<int64_t>(*rows)
                                                      : predicate_batch_rows;
-        const int64_t batch_rows = std::min<int64_t>(row_cap, remaining_rows);
-        const int64_t physical_rows_read = batch_rows;
         const int64_t batch_first_file_row =
                 _current_row_group_first_row + _current_row_group_rows_read;
+        int64_t batch_rows = std::min(row_cap, remaining_rows);
+        // The non-lazy path returns before applying the bitmap in read_filter_columns().
+        const auto* fine = detail::cached_fine_filter(_condition_cache_ctx.get());
+        if (fine && fine->rows_per_bit == 1 && !_pending_request && !_active_request->row_ids &&
+            !_active_request->conjuncts.empty() && _active_request->delete_conjuncts.empty() &&
+            _active_request->count_star_placeholder_columns.empty() &&
+            predicate_conjunct_schedule(*_active_request).supports_lazy_materialization) {
+            const int64_t base_batch = std::min(_batch_size, remaining_rows);
+            if (batch_rows <= base_batch ||
+                !detail::cached_range_is_unmasked(*fine, batch_first_file_row, batch_rows)) {
+                const int64_t join_limit = std::min(8 * _batch_size, _current_join_selection_rows);
+                batch_rows = detail::cached_batch_rows(*fine, batch_first_file_row, remaining_rows,
+                                                       base_batch, join_limit);
+            }
+        }
+        const int64_t physical_rows_read = batch_rows;
         size_t batch_output_rows = 0;
         RETURN_IF_ERROR(read_current_row_group_batch(file_context, file_schema, batch_rows,
                                                      *_active_request, batch_first_file_row,

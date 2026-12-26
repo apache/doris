@@ -22,13 +22,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <roaring/roaring.hh>
 #include <shared_mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
@@ -38,6 +39,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/memory/lru_cache_policy.h"
 #include "runtime/memory/mem_tracker.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "util/lru_cache.h"
 #include "util/slice.h"
 #include "util/time.h"
@@ -47,8 +49,10 @@ namespace doris {
 // Optional source-local Parquet hint. A set bit means "must check", including
 // every unknown or partial range. The coarse result remains authoritative.
 struct FineFilter {
-    static constexpr int ROWS = 16;
-    static constexpr int BYTE_ROWS = ROWS * 8;
+    static constexpr int BYTE_ROWS = 8; // Exact hint: one bit per file row.
+    static constexpr int GROUPED_ROWS = 16;
+    static constexpr size_t MAX_GRANULES = 8192;
+    int rows_per_bit = 1; // Fall back to the former 16-row granularity when exact does not fit.
     int64_t first_byte;
     size_t bytes;
     std::unique_ptr<uint8_t[]> keep;
@@ -56,6 +60,12 @@ struct FineFilter {
 
     static std::shared_ptr<FineFilter> create(int64_t base, size_t count,
                                               const std::shared_ptr<MemTrackerLimiter>& tracker);
+    // Reserve the charged workspace under cache resize protection; allocate its
+    // potentially large bitmap only after releasing the guard.
+    static std::shared_ptr<FineFilter> reserve(int64_t base, size_t count,
+                                               const std::shared_ptr<MemTrackerLimiter>& tracker,
+                                               int rows_per_bit);
+    bool initialize();
     bool adds_pruning(const std::vector<bool>& coarse, int64_t base) const;
     void transfer_to(const std::shared_ptr<MemTrackerLimiter>& cache_tracker) {
         cache_tracker->consume(bytes);
@@ -81,15 +91,24 @@ struct ConditionCacheContext {
 };
 
 // Coordinates condition-cache MISS results produced by row-group children of one BE-local source
-// split. The entry is published only after every child contributes the same source-level key.
+// split. An empty parent key prevents publication when the source was not cacheable.
 struct ConditionCacheSplitContext {
-    explicit ConditionCacheSplitContext(size_t child_count) : remaining_children(child_count) {}
+    explicit ConditionCacheSplitContext(size_t child_count, std::string key = {})
+            : remaining_children(child_count), parent_key(std::move(key)) {}
+
+    // Existing borrowers retain their buffer until they finish. Stop lending it
+    // as soon as this source can no longer publish a complete miss.
+    void invalidate() {
+        std::shared_ptr<FineFilter> discarded;
+        std::lock_guard guard(lock);
+        valid = false;
+        discarded = std::move(fine);
+    }
 
     std::mutex lock;
     size_t remaining_children = 0;
     bool valid = true;
-    bool cache_hit_seen = false;
-    std::optional<std::string> encoded_key;
+    const std::string parent_key;
     int64_t base_granule = 0;
     std::vector<bool> merged_filter_result;
     std::shared_ptr<FineFilter> fine;
@@ -152,6 +171,8 @@ public:
         int64_t start_offset = 0;
         int64_t size = 0;
         uint8_t format_version = 0;
+        // Publication policy only. Pending and ready readers share the encoded key.
+        bool may_have_fine = true;
 
         [[nodiscard]] std::string encode() const {
             std::string key = path;
@@ -184,7 +205,10 @@ public:
                              config::inverted_index_cache_stale_sweep_time_sec, num_shards,
                              /*element_count_capacity*/ 0, /*enable_prune*/ true,
                              /*is_lru_k*/ false),
-              _shards(num_shards) {}
+              _shards(num_shards),
+              _fine_builders(MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::CACHE,
+                                                              "ConditionCacheFineBuilders",
+                                                              get_capacity() / 4)) {}
 
     template <typename KeyType>
     bool lookup(const KeyType& key, ConditionCacheHandle* handle);
@@ -193,20 +217,34 @@ public:
     void insert(const KeyType& key, std::shared_ptr<std::vector<bool>> filter_result,
                 int64_t base_granule = 0, std::shared_ptr<FineFilter> fine = nullptr);
 
+    // Admission and publication use the same complete-entry budget.
+    std::shared_ptr<FineFilter> try_build_fine(int64_t base, size_t count,
+                                               const std::shared_ptr<MemTrackerLimiter>& query,
+                                               size_t key_bytes);
+
     // Publishers may run in parallel. Only a resize needs exclusive access.
     int64_t adjust_capacity_weighted(double weight) override {
         std::lock_guard guard(_resize_guard);
-        return LRUCachePolicy::adjust_capacity_weighted(weight);
+        const auto pruned = LRUCachePolicy::adjust_capacity_weighted(weight);
+        _fine_builders->set_limit(get_capacity() / 4);
+        return pruned;
     }
 
     int64_t reset_initial_capacity(double weight) override {
         std::lock_guard guard(_resize_guard);
-        return LRUCachePolicy::reset_initial_capacity(weight);
+        const auto pruned = LRUCachePolicy::reset_initial_capacity(weight);
+        _fine_builders->set_limit(get_capacity() / 4);
+        return pruned;
     }
 
 private:
+    size_t fine_entry_limit() { return get_capacity() / _shards / 4; }
+
+    std::array<std::mutex, 64> _publish_locks;
     std::shared_mutex _resize_guard;
     const uint32_t _shards;
+    // In-flight hints share one bounded cache budget, independent of resident entries.
+    const std::shared_ptr<MemTrackerLimiter> _fine_builders;
 };
 
 class ConditionCacheHandle {

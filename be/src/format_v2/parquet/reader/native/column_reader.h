@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "common/status.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "exprs/vexpr_fwd.h"
 #include "format_v2/parquet/native_schema_node.h"
@@ -370,7 +371,7 @@ private:
     size_t _current_range_idx = 0;
 
     Status gen_nested_null_map(size_t level_start_idx, size_t level_end_idx,
-                               std::vector<uint16_t>& null_map,
+                               DorisVector<uint16_t>& null_map,
                                std::unordered_set<size_t>& ancestor_null_indices) {
         size_t has_read = level_start_idx;
         null_map.emplace_back(0);
@@ -436,7 +437,7 @@ private:
     bool _dictionary_index_only = false;
     // Normal-size batch scratch is retained by the persistent leaf reader. Oversized allocations
     // are released only after the top-level parent has consumed this leaf's level plan.
-    std::vector<uint16_t> _null_run_lengths;
+    DorisVector<uint16_t> _null_run_lengths;
     std::unordered_set<size_t> _ancestor_null_indices;
     std::vector<uint8_t> _nested_filter_map_data;
     NullMap _fused_nullable_selection_nulls;
