@@ -9307,6 +9307,73 @@ TEST(MetaServiceTest, GetDeleteBitmapDropsPartialValueAfterAllBlobKeysAreRemoved
     test_get_delete_bitmap_during_point_cleanup(DEFAULT_BLOB_SPLIT_SIZE * 3 + 1);
 }
 
+TEST(MetaServiceTest, GetDeleteBitmapDualReadPaginatesRowsetsWithoutV2) {
+    auto meta_service = get_meta_service();
+    extern std::string get_instance_id(const std::shared_ptr<ResourceManager>& rc_mgr,
+                                       const std::string& cloud_unique_id);
+    const auto instance_id = get_instance_id(meta_service->resource_mgr(), "test_cloud_unique_id");
+    constexpr int64_t tablet_id = 653;
+    const std::vector<std::string> rowsets {"r1", "r2", "r3"};
+    const std::string bitmap(128, 'a');
+
+    const auto old_max_get_delete_bitmap_byte = config::max_get_delete_bitmap_byte;
+    DORIS_CLOUD_DEFER {
+        config::max_get_delete_bitmap_byte = old_max_get_delete_bitmap_byte;
+    };
+    config::max_get_delete_bitmap_byte = 192;
+
+    DeleteBitmapStoragePB v2_storage;
+    v2_storage.set_store_in_fdb(true);
+    auto* v2_bitmap = v2_storage.mutable_delete_bitmap();
+    v2_bitmap->add_rowset_ids(rowsets.back());
+    v2_bitmap->add_segment_ids(0);
+    v2_bitmap->add_versions(1);
+    v2_bitmap->add_segment_delete_bitmaps("v2 bitmap");
+
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    for (const auto& rowset : rowsets) {
+        txn->put(meta_delete_bitmap_key({instance_id, tablet_id, rowset, 1, 0}), bitmap);
+    }
+    blob_put(txn.get(), versioned::meta_delete_bitmap_key({instance_id, tablet_id, rowsets.back()}),
+             v2_storage, 0);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    for (size_t page = 0; page < rowsets.size(); ++page) {
+        SCOPED_TRACE(page);
+        GetDeleteBitmapRequest req;
+        req.set_cloud_unique_id("test_cloud_unique_id");
+        req.set_tablet_id(tablet_id);
+        req.set_store_version(3);
+        req.set_dbm_bytes_threshold(bitmap.size());
+        for (size_t i = page; i < rowsets.size(); ++i) {
+            req.add_rowset_ids(rowsets[i]);
+            req.add_begin_versions(0);
+            req.add_end_versions(1);
+        }
+        brpc::Controller cntl;
+        GetDeleteBitmapResponse res;
+        meta_service->get_delete_bitmap(&cntl, &req, &res, nullptr);
+
+        const bool last_page = page + 1 == rowsets.size();
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().msg();
+        EXPECT_EQ(res.has_more(), !last_page);
+        ASSERT_EQ(res.returned_rowset_ids_size(), 1);
+        EXPECT_EQ(res.returned_rowset_ids(0), rowsets[page]);
+        ASSERT_EQ(res.rowset_ids_size(), 1);
+        EXPECT_EQ(res.rowset_ids(0), rowsets[page]);
+        ASSERT_EQ(res.segment_delete_bitmaps_size(), 1);
+        EXPECT_EQ(res.segment_delete_bitmaps(0), bitmap);
+        ASSERT_EQ(res.delta_rowset_ids_size(), last_page ? 1 : 0);
+        ASSERT_EQ(res.delete_bitmap_storages_size(), last_page ? 1 : 0);
+        if (last_page) {
+            EXPECT_EQ(res.delta_rowset_ids(0), rowsets[page]);
+            EXPECT_EQ(res.delete_bitmap_storages(0).SerializeAsString(),
+                      v2_storage.SerializeAsString());
+        }
+    }
+}
+
 TEST(MetaServiceTest, GetDeleteBitmapReturnsCompleteReplacementAfterTxnTooOld) {
     for (size_t replacement_size : {size_t {1}, DEFAULT_BLOB_SPLIT_SIZE * 3}) {
         SCOPED_TRACE(fmt::format("replacement_size={}", replacement_size));
