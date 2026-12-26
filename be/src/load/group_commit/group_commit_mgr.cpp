@@ -19,7 +19,6 @@
 
 #include <bvar/bvar.h>
 #include <gen_cpp/Types_types.h>
-#include <gen_cpp/data.pb.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -30,7 +29,6 @@
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/status.h"
-#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "exec/pipeline/dependency.h"
 #include "runtime/cluster_info.h"
@@ -54,34 +52,6 @@ static bvar::Adder<uint64_t> wal_sync_successes("group_commit_wal_sync_success_t
 static bvar::Adder<uint64_t> wal_sync_failures("group_commit_wal_sync_failed_total");
 static bvar::LatencyRecorder wal_sync_duration_us("group_commit_wal_sync_duration_us");
 static bvar::LatencyRecorder wal_sync_queue_wait_us("group_commit_wal_sync_queue_wait_us");
-
-// Protobuf owns its bytes outside the Doris allocator. Charge once, including
-// when the consumer has dequeued the message but is still decoding it.
-struct SerializedLoadBlock {
-    explicit SerializedLoadBlock(std::shared_ptr<MemTrackerLimiter> tracker)
-            : tracker(std::move(tracker)) {}
-    ~SerializedLoadBlock() { tracker->release(bytes); }
-
-    Status encode(const VWalWriter& writer, const Block& block, bool write_wal) {
-        // WAL replay must see the exact payload delivered to the consumer.
-        // Without WAL, a later union used to receive the original pending run.
-        if (write_wal || config::group_commit_wait_replay_wal_finish) {
-            return writer.serialize_block(block, &data);
-        }
-        RETURN_IF_CATCH_EXCEPTION(return writer.serialize_block(
-                QuantileState::snapshot_for_local_queue(block), &data));
-    }
-
-    std::shared_ptr<MemTrackerLimiter> tracker;
-    PBlock data;
-    size_t bytes = 0;
-};
-
-BlockData::BlockData(const std::shared_ptr<Block>& input,
-                     const std::shared_ptr<SerializedLoadBlock>& encoded)
-        : block(encoded ? nullptr : input),
-          serialized(encoded),
-          block_bytes(encoded ? encoded->bytes : input->bytes()) {}
 
 std::string LoadBlockQueue::_get_load_ids() {
     std::stringstream ss;
@@ -112,58 +82,33 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
                       << ", load_id=" << load_id.to_string() << ", waited_ms=" << waited_ms;
         }
     });
-    std::shared_ptr<SerializedLoadBlock> encoded;
     std::unique_lock l(mutex);
-    auto check_open = [&]() -> Status {
-        RETURN_IF_ERROR(status);
-        if (_wal_closing) {
-            return Status::Cancelled("group commit WAL is closing");
-        }
-        return runtime_state->is_cancelled() ? runtime_state->cancel_reason() : Status::OK();
-    };
-    RETURN_IF_ERROR(check_open());
-    l.unlock();
-    Status encode_status;
-    if (QuantileState::has_digest(*block)) {
-        // An async producer may exit before the internal load reads its block.
-        // Reuse the WAL representation, so no native holder crosses tasks.
-        // Encoding can wait for memory. Let the consumer drain earlier blocks.
-        if (!_queue_tracker || !_v_wal_writer) {
-            return Status::InternalError("Group commit queue is not initialized");
-        }
-        encoded = std::make_shared<SerializedLoadBlock>(_queue_tracker);
-        encode_status = encoded->encode(*_v_wal_writer, *block, write_wal);
-        encoded->bytes = encoded->data.SpaceUsedLong();
-        _queue_tracker->consume(encoded->bytes);
+    RETURN_IF_ERROR(status);
+    if (_wal_closing) {
+        return Status::Cancelled("group commit WAL is closing");
     }
-    l.lock();
-    RETURN_IF_ERROR(check_open());
-    if (!encode_status.ok()) {
-        WakeupDeps wakeups;
-        _cancel_without_lock(encode_status, wakeups);
-        l.unlock();
-        _notify_wal_waiters(wakeups);
-        return encode_status;
+    if (UNLIKELY(runtime_state->is_cancelled())) {
+        return runtime_state->cancel_reason();
     }
+    RETURN_IF_ERROR(status);
     LOG(INFO) << "query_id: " << print_id(runtime_state->query_id())
               << ", add block rows=" << block->rows() << ", use group_commit label=" << label;
     DBUG_EXECUTE_IF("LoadBlockQueue.add_block.block", DBUG_BLOCK);
     if (block->rows() > 0) {
         if (!config::group_commit_wait_replay_wal_finish) {
-            const auto& queued = _block_queue.emplace_back(block, encoded);
-            _data_bytes += queued.block_bytes;
+            _block_queue.emplace_back(block);
+            _data_bytes += block->bytes();
             size_t before_block_queues_bytes = _all_block_queues_bytes->load();
-            _all_block_queues_bytes->fetch_add(queued.block_bytes, std::memory_order_relaxed);
+            _all_block_queues_bytes->fetch_add(block->bytes(), std::memory_order_relaxed);
             VLOG_DEBUG << "[Group Commit Debug] (LoadBlockQueue::add_block). "
-                       << "Cur block rows=" << block->rows() << ", bytes=" << queued.block_bytes
+                       << "Cur block rows=" << block->rows() << ", bytes=" << block->bytes()
                        << ". all block queues bytes from " << before_block_queues_bytes << " to  "
                        << _all_block_queues_bytes->load() << ", queue size=" << _block_queue.size()
                        << ". txn_id=" << txn_id << ", label=" << label
                        << ", instance_id=" << load_instance_id << ", load_ids=" << _get_load_ids();
         }
         if (write_wal || config::group_commit_wait_replay_wal_finish) {
-            auto st = encoded ? _v_wal_writer->append_serialized(&encoded->data)
-                              : _v_wal_writer->write_wal(block.get());
+            auto st = _v_wal_writer->write_wal(block.get());
             if (!st.ok()) {
                 WakeupDeps wakeups;
                 _fail_wal_sync(st, wakeups);
@@ -214,7 +159,6 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
 
 Status LoadBlockQueue::get_block(RuntimeState* runtime_state, Block* block, bool* find_block,
                                  bool* eos, std::shared_ptr<Dependency> get_block_dep) {
-    std::shared_ptr<SerializedLoadBlock> encoded;
     *find_block = false;
     *eos = false;
     std::unique_lock l(mutex);
@@ -257,20 +201,17 @@ Status LoadBlockQueue::get_block(RuntimeState* runtime_state, Block* block, bool
         }
     } else {
         const BlockData block_data = _block_queue.front();
-        encoded = block_data.serialized;
-        if (!encoded) {
-            block->swap(*block_data.block);
-        }
+        block->swap(*block_data.block);
         *find_block = true;
         _block_queue.pop_front();
         size_t before_block_queues_bytes = _all_block_queues_bytes->load();
         _all_block_queues_bytes->fetch_sub(block_data.block_bytes, std::memory_order_relaxed);
         VLOG_DEBUG << "[Group Commit Debug] (LoadBlockQueue::get_block). "
-                   << "Block bytes=" << block_data.block_bytes << ". all block queues bytes from "
-                   << before_block_queues_bytes << " to  " << _all_block_queues_bytes->load()
-                   << ", queue size=" << _block_queue.size() << ". txn_id=" << txn_id
-                   << ", label=" << label << ", instance_id=" << load_instance_id
-                   << ", load_ids=" << _get_load_ids();
+                   << "Cur block rows=" << block->rows() << ", bytes=" << block->bytes()
+                   << ". all block queues bytes from " << before_block_queues_bytes << " to  "
+                   << _all_block_queues_bytes->load() << ", queue size=" << _block_queue.size()
+                   << ". txn_id=" << txn_id << ", label=" << label
+                   << ", instance_id=" << load_instance_id << ", load_ids=" << _get_load_ids();
     }
     if (_block_queue.empty() && _need_commit.load() && _load_ids_to_write_dep.empty() &&
         _pending_wal_acks.empty()) {
@@ -285,17 +226,6 @@ Status LoadBlockQueue::get_block(RuntimeState* runtime_state, Block* block, bool
         }
         VLOG_DEBUG << "set ready for load_ids=" << _get_load_ids()
                    << ". inner load_id=" << load_instance_id << ", label=" << label;
-    }
-    if (encoded) {
-        l.unlock();
-        size_t bytes = 0;
-        int64_t time = 0;
-        auto st = block->deserialize(encoded->data, &bytes, &time);
-        if (!st.ok()) {
-            *find_block = false;
-            cancel(st);
-        }
-        return st;
     }
     return Status::OK();
 }
@@ -838,7 +768,7 @@ Status GroupCommitTable::_create_group_commit_load(
             auto load_block_queue = std::make_shared<LoadBlockQueue>(
                     instance_id, label, txn_id, schema_version, index_size, _all_block_queues_bytes,
                     result.wait_internal_group_commit_finish, result.group_commit_interval_ms,
-                    result.group_commit_data_bytes, mem_tracker);
+                    result.group_commit_data_bytes);
             RETURN_IF_ERROR(load_block_queue->create_wal(
                     _db_id, _table_id, txn_id, label, _exec_env->wal_mgr(),
                     pipeline_params.fragment.output_sink.olap_table_sink.schema.slot_descs,

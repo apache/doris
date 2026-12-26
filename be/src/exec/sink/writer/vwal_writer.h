@@ -33,8 +33,6 @@ public:
                int be_exe_version);
     ~VWalWriter();
     Status init();
-    Status serialize_block(const Block& block, PBlock* output) const;
-    Status append_serialized(PBlock* block);
     Status write_wal(Block* block);
     size_t bytes_appended() const { return _wal_writer->bytes_appended(); }
     Status sync();

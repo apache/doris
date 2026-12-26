@@ -51,13 +51,9 @@ class RuntimeState;
 
 class Dependency;
 
-struct SerializedLoadBlock;
-
 struct BlockData {
-    BlockData(const std::shared_ptr<Block>& block,
-              const std::shared_ptr<SerializedLoadBlock>& encoded);
+    BlockData(const std::shared_ptr<Block>& block) : block(block), block_bytes(block->bytes()) {};
     std::shared_ptr<Block> block;
-    std::shared_ptr<SerializedLoadBlock> serialized;
     size_t block_bytes;
 };
 
@@ -73,8 +69,7 @@ public:
                    int64_t schema_version, int64_t index_size,
                    std::shared_ptr<std::atomic_size_t> all_block_queues_bytes,
                    bool wait_internal_group_commit_finish, int64_t group_commit_interval_ms,
-                   int64_t group_commit_data_bytes,
-                   std::shared_ptr<MemTrackerLimiter> queue_tracker = nullptr)
+                   int64_t group_commit_data_bytes)
             : load_instance_id(load_instance_id),
               label(label),
               txn_id(txn_id),
@@ -85,8 +80,7 @@ public:
               _start_time(std::chrono::steady_clock::now()),
               _last_print_time(_start_time),
               _group_commit_data_bytes(group_commit_data_bytes),
-              _all_block_queues_bytes(all_block_queues_bytes),
-              _queue_tracker(std::move(queue_tracker)) {};
+              _all_block_queues_bytes(all_block_queues_bytes) {};
 
     Status add_block(RuntimeState* runtime_state, std::shared_ptr<Block> block, bool write_wal,
                      UniqueId& load_id, size_t* load_wal_end_offset = nullptr);
@@ -199,7 +193,6 @@ private:
 
     // memory back pressure, memory consumption of all tables' load block queues
     std::shared_ptr<std::atomic_size_t> _all_block_queues_bytes;
-    std::shared_ptr<MemTrackerLimiter> _queue_tracker;
     std::condition_variable _get_cond;
 };
 

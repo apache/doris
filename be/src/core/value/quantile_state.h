@@ -59,9 +59,6 @@ public:
     // columns and the inline forms of QUANTILE_STATE need no special handling.
     static bool has_digest(const Block& block);
     static Status prepare_for_serialization(const Block& block);
-    // A private, transient view for serialization within this BE. The caller
-    // must keep the source alive until serialization completes.
-    static Block snapshot_for_local_queue(const Block& block);
 
     // The source must remain alive until this finishes. The destination owns
     // its columns and can share copies within the newly appended batch.
