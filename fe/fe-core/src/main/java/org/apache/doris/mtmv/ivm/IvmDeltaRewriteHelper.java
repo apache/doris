@@ -54,6 +54,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -63,6 +66,66 @@ public class IvmDeltaRewriteHelper {
     public static final IvmDeltaRewriteHelper INSTANCE = new IvmDeltaRewriteHelper();
 
     private IvmDeltaRewriteHelper() {
+    }
+
+    /**
+     * Lookup index over a list of slots: prefers exact name match and falls back to a unique
+     * case-insensitive match using {@link String#CASE_INSENSITIVE_ORDER}, matching Doris's
+     * catalog column-name equivalence without Unicode length-expanding folds.
+     */
+    public static final class SlotNameIndex {
+        private final List<Slot> slots;
+        private final Map<String, Slot> exactByName = new LinkedHashMap<>();
+        private Map<String, Slot> caseInsensitiveByName;
+
+        private SlotNameIndex(List<Slot> slots) {
+            this.slots = slots;
+            for (Slot slot : slots) {
+                exactByName.putIfAbsent(slot.getName(), slot);
+            }
+        }
+
+        public Slot get(String name) {
+            Slot exact = exactByName.get(name);
+            if (exact != null) {
+                return exact;
+            }
+            return getOrBuildCaseInsensitiveByName().get(name);
+        }
+
+        private Map<String, Slot> getOrBuildCaseInsensitiveByName() {
+            if (caseInsensitiveByName != null) {
+                return caseInsensitiveByName;
+            }
+            Map<String, Slot> folded = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            Set<String> ambiguousNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            for (Slot slot : slots) {
+                String slotName = slot.getName();
+                if (ambiguousNames.contains(slotName)) {
+                    continue;
+                }
+                Slot existing = folded.putIfAbsent(slotName, slot);
+                if (existing != null) {
+                    folded.remove(slotName);
+                    ambiguousNames.add(slotName);
+                }
+            }
+            caseInsensitiveByName = folded;
+            return caseInsensitiveByName;
+        }
+
+        public Slot getOrThrow(String name) {
+            Slot slot = get(name);
+            if (slot == null) {
+                throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
+                        "IVM failed to find slot: " + name);
+            }
+            return slot;
+        }
+
+        public Set<String> exactNames() {
+            return exactByName.keySet();
+        }
     }
 
     public Slot findSlotByName(List<Slot> slots, String name) {
@@ -75,6 +138,24 @@ public class IvmDeltaRewriteHelper {
     }
 
     Slot findSlotByNameOrNull(List<Slot> slots, String name) {
+        Slot caseInsensitiveMatch = null;
+        boolean ambiguous = false;
+        for (Slot slot : slots) {
+            if (name.equals(slot.getName())) {
+                return slot;
+            }
+            if (String.CASE_INSENSITIVE_ORDER.compare(name, slot.getName()) == 0) {
+                if (caseInsensitiveMatch == null) {
+                    caseInsensitiveMatch = slot;
+                } else {
+                    ambiguous = true;
+                }
+            }
+        }
+        return ambiguous ? null : caseInsensitiveMatch;
+    }
+
+    private Slot findSlotByExactNameOrNull(List<Slot> slots, String name) {
         for (Slot slot : slots) {
             if (name.equals(slot.getName())) {
                 return slot;
@@ -211,9 +292,39 @@ public class IvmDeltaRewriteHelper {
         return current;
     }
 
+    /**
+     * Aligns append-only dry-run output column labels with the MV's stored column spelling
+     * when delta scan slot replacement reverted a bare slot to the base table's casing.
+     */
+    Plan alignDryRunOutputNames(Plan plan, List<String> columnNames) {
+        List<Slot> outputs = plan.getOutput();
+        if (outputs.size() != columnNames.size()) {
+            return plan;
+        }
+        boolean needsRename = false;
+        for (int i = 0; i < outputs.size(); i++) {
+            String expected = columnNames.get(i);
+            String actual = outputs.get(i).getName();
+            if (!expected.equals(actual) && String.CASE_INSENSITIVE_ORDER.compare(expected, actual) == 0) {
+                needsRename = true;
+                break;
+            }
+        }
+        if (!needsRename) {
+            return plan;
+        }
+        ImmutableList.Builder<NamedExpression> projects = ImmutableList.builderWithExpectedSize(outputs.size());
+        for (int i = 0; i < outputs.size(); i++) {
+            Slot slot = outputs.get(i);
+            String expected = columnNames.get(i);
+            projects.add(expected.equals(slot.getName()) ? slot : new Alias(slot, expected));
+        }
+        return new LogicalProject<>(projects.build(), plan);
+    }
+
     public List<NamedExpression> rebindSinkOutputs(List<NamedExpression> outputs, List<Slot> childOutputs,
             String context) {
-        Map<String, Slot> outputByName = indexOutputsByName(childOutputs);
+        SlotNameIndex outputByName = indexOutputsByName(childOutputs);
         return outputs.stream()
                 .map(outputExpr -> requireOutputSlot(outputExpr.getName(), outputByName, context))
                 .collect(Collectors.toList());
@@ -232,14 +343,15 @@ public class IvmDeltaRewriteHelper {
     }
 
     private LogicalProject<?> makeDeleteSignProject(IvmDeltaRewriteResult result, IvmIncrRefreshContext ctx) {
-        List<Slot> output = result.plan.getOutput();
+        SlotNameIndex outputByName = indexOutputsByName(result.plan.getOutput());
         List<String> insertedColumns = ctx.getMtmv().getInsertedColumnNames();
         ImmutableList.Builder<NamedExpression> outputs = ImmutableList.builderWithExpectedSize(
                 insertedColumns.size() + 2);
         for (String colName : insertedColumns) {
-            outputs.add(findSlotByName(output, colName));
+            Slot slot = outputByName.getOrThrow(colName);
+            outputs.add(colName.equals(slot.getName()) ? slot : new Alias(slot, colName));
         }
-        Slot sequenceSlot = findSlotByNameOrNull(output, Column.SEQUENCE_COL);
+        Slot sequenceSlot = outputByName.get(Column.SEQUENCE_COL);
         outputs.add(sequenceSlot != null ? sequenceSlot
                 : new Alias(IvmUtil.getCommonHiddenSlotDefault(Column.SEQUENCE_COL,
                         DataType.fromCatalogType(ctx.getMtmv().getColumn(Column.SEQUENCE_COL).getType())),
@@ -252,7 +364,7 @@ public class IvmDeltaRewriteHelper {
     }
 
     private LogicalProject<?> attachAdapterProject(LogicalProject<?> adapterProject, LogicalProject<?> finalProject) {
-        Map<String, Slot> childOutputByName = indexOutputsByName(finalProject.getOutput());
+        SlotNameIndex childOutputByName = indexOutputsByName(finalProject.getOutput());
         List<NamedExpression> rewrittenAdapterProjects = new java.util.ArrayList<>(adapterProject.getProjects().size());
         for (NamedExpression project : adapterProject.getProjects()) {
             if (project instanceof Alias && isSinkHiddenColumnPlaceholder((Alias) project)) {
@@ -277,7 +389,7 @@ public class IvmDeltaRewriteHelper {
                 }
                 throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                         "IVM adapter project output mismatch, missing slot="
-                                + alias.getName() + ", childOutputs=" + childOutputByName.keySet());
+                                + alias.getName() + ", childOutputs=" + childOutputByName.exactNames());
             }
             rewrittenAdapterProjects.add(
                     new Alias(alias.getExprId(), childSlot, alias.getName(), alias.isNameFromChild()));
@@ -285,22 +397,18 @@ public class IvmDeltaRewriteHelper {
         return adapterProject.withProjectsAndChild(rewrittenAdapterProjects, finalProject);
     }
 
-    private Map<String, Slot> indexOutputsByName(List<Slot> outputs) {
-        Map<String, Slot> outputByName = new LinkedHashMap<>();
-        for (Slot output : outputs) {
-            outputByName.putIfAbsent(output.getName(), output);
-        }
-        return outputByName;
+    public SlotNameIndex indexOutputsByName(List<Slot> outputs) {
+        return new SlotNameIndex(outputs);
     }
 
-    private Slot requireOutputSlot(String name, Map<String, Slot> outputByName, String context) {
+    private Slot requireOutputSlot(String name, SlotNameIndex outputByName, String context) {
         Slot slot = outputByName.get(name);
         if (slot != null) {
             return slot;
         }
         throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                 "IVM incremental refresh output mismatch, missing slot="
-                        + name + ", childOutputs=" + outputByName.keySet() + ", context=" + context);
+                        + name + ", childOutputs=" + outputByName.exactNames() + ", context=" + context);
     }
 
     /**
@@ -363,8 +471,8 @@ public class IvmDeltaRewriteHelper {
             if (slotMapping.containsKey(input)) {
                 continue;
             }
-            Slot leftSlot = findSlotByNameOrNull(leftPlan.getOutput(), input.getName());
-            Slot rightSlot = findSlotByNameOrNull(rightPlan.getOutput(), input.getName());
+            Slot leftSlot = findSlotByExactNameOrNull(leftPlan.getOutput(), input.getName());
+            Slot rightSlot = findSlotByExactNameOrNull(rightPlan.getOutput(), input.getName());
             if (leftSlot != null && rightSlot == null) {
                 slotMapping.put(input, leftSlot);
             } else if (rightSlot != null && leftSlot == null) {
@@ -555,14 +663,15 @@ public class IvmDeltaRewriteHelper {
      * mapped back so the normalized plan's row-id, where it has one, keeps evaluating to the row lsn.
      */
     List<NamedExpression> remapDeltaScanOutputs(LogicalOlapScan originalScan, Plan deltaScanPlan) {
+        SlotNameIndex deltaOutputByName = indexOutputsByName(deltaScanPlan.getOutput());
         ImmutableList.Builder<NamedExpression> remappedOutputs =
                 ImmutableList.builderWithExpectedSize(originalScan.getOutput().size());
         for (Slot originalSlot : originalScan.getOutput()) {
-            Slot deltaSlot = findSlotByNameOrNull(deltaScanPlan.getOutput(), originalSlot.getName());
+            Slot deltaSlot = deltaOutputByName.get(originalSlot.getName());
             if (deltaSlot != null) {
                 remappedOutputs.add(new Alias(originalSlot.getExprId(), deltaSlot, originalSlot.getName()));
             } else if (Column.ROW_LSN_COL.equals(originalSlot.getName())) {
-                Slot streamLsnSlot = findSlotByName(deltaScanPlan.getOutput(), Column.STREAM_LSN_COL);
+                Slot streamLsnSlot = deltaOutputByName.getOrThrow(Column.STREAM_LSN_COL);
                 remappedOutputs.add(new Alias(originalSlot.getExprId(), streamLsnSlot, originalSlot.getName()));
             } else if (originalSlot.getName().startsWith(Column.HIDDEN_COLUMN_PREFIX)) {
                 remappedOutputs.add(new Alias(originalSlot.getExprId(),
@@ -579,10 +688,7 @@ public class IvmDeltaRewriteHelper {
      * Add a project that remaps a replacement plan's output to the original OLAP scan's ExprIds and names.
      */
     LogicalPlan remapOlapScanToPlan(LogicalOlapScan oldScan, LogicalPlan newPlan) {
-        Map<String, Slot> newSlotByName = new LinkedHashMap<>();
-        for (Slot slot : newPlan.getOutput()) {
-            newSlotByName.put(slot.getName(), slot);
-        }
+        SlotNameIndex newSlotByName = indexOutputsByName(newPlan.getOutput());
 
         ImmutableList.Builder<NamedExpression> projects =
                 ImmutableList.builderWithExpectedSize(oldScan.getOutput().size());
@@ -614,10 +720,7 @@ public class IvmDeltaRewriteHelper {
      * rebinding placeholder hidden columns back to real snapshot outputs when they exist.
      */
     LogicalProject<?> remapStreamScanToPlan(LogicalProject<?> oldProject, LogicalPlan newPlan) {
-        Map<String, Slot> newSlotByName = new LinkedHashMap<>();
-        for (Slot slot : newPlan.getOutput()) {
-            newSlotByName.put(slot.getName(), slot);
-        }
+        SlotNameIndex newSlotByName = indexOutputsByName(newPlan.getOutput());
         ImmutableList.Builder<NamedExpression> newProjects =
                 ImmutableList.builderWithExpectedSize(oldProject.getProjects().size());
         for (NamedExpression expr : oldProject.getProjects()) {
@@ -661,7 +764,7 @@ public class IvmDeltaRewriteHelper {
         return new LogicalProject<>(newProjects.build(), newPlan);
     }
 
-    private Alias remapAliasToNewChild(Alias alias, Slot oldChildSlot, Map<String, Slot> newSlotByName) {
+    private Alias remapAliasToNewChild(Alias alias, Slot oldChildSlot, SlotNameIndex newSlotByName) {
         Slot newSlot = newSlotByName.get(oldChildSlot.getName());
         if (newSlot != null) {
             return new Alias(alias.getExprId(), newSlot, alias.getName());

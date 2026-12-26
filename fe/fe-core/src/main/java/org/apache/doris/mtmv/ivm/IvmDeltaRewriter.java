@@ -64,7 +64,11 @@ public class IvmDeltaRewriter {
                     "an append-only detail MV holds no aggregate");
             Optional<Plan> deltaPlan = IvmDupDeltaRewriter.generateIncrRefreshPlan(sinkChild, refreshContext,
                     rewriteContext.getIncrementalScopePartitionIds());
-            return deltaPlan.orElseGet(() -> emptyDeltaPlan(sinkChild, refreshContext));
+            Plan resultPlan = deltaPlan.orElseGet(() -> emptyDeltaPlan(sinkChild, refreshContext));
+            if (rewriteContext.isDryRun()) {
+                return helper.alignDryRunOutputNames(resultPlan, refreshContext.getMtmv().getInsertedColumnNames());
+            }
+            return resultPlan;
         }
         Pair<Plan, List<LogicalProject<?>>> prefixChain = helper.detachAdaptProjectChain(sinkChild);
         Plan rootPlan = prefixChain.first;

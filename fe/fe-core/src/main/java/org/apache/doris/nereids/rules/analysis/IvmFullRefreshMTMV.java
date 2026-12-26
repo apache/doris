@@ -26,6 +26,7 @@ import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
+import org.apache.doris.mtmv.ivm.IvmDeltaRewriteHelper;
 import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
@@ -50,9 +51,7 @@ import org.apache.doris.qe.ConnectContext;
 import com.google.common.collect.ImmutableList;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -114,10 +113,8 @@ public class IvmFullRefreshMTMV extends OneRewriteRuleFactory {
                 selectedPartitionIds, scan.getSelectedTabletIds(), scan.getHints(),
                 scan.getTableSample(), scan.getOperativeSlots())
                 .withReadMode(readMode);
-        Map<String, Slot> streamSlotByName = new HashMap<>();
-        for (Slot slot : streamScan.getOutput()) {
-            streamSlotByName.put(slot.getName(), slot);
-        }
+        IvmDeltaRewriteHelper.SlotNameIndex streamSlotByName =
+                IvmDeltaRewriteHelper.INSTANCE.indexOutputsByName(streamScan.getOutput());
 
         List<NamedExpression> projects = new ArrayList<>();
         for (Slot oldSlot : scan.getOutput()) {
