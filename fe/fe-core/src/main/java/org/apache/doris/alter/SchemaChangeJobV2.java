@@ -53,7 +53,6 @@ import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.task.AgentBatchTask;
 import org.apache.doris.task.AgentTask;
@@ -97,7 +96,7 @@ import java.util.stream.Collectors;
  * This is for replacing the old SchemaChangeJob
  * https://github.com/apache/doris/issues/1429
  */
-public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable {
+public class SchemaChangeJobV2 extends AlterJobV2 {
     private static final Logger LOG = LogManager.getLogger(SchemaChangeJobV2.class);
 
     // partition id -> (shadow index id -> (shadow tablet id -> origin tablet id))
@@ -1152,11 +1151,6 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
     public void write(DataOutput out) throws IOException {
         String json = GsonUtils.GSON.toJson(this, AlterJobV2.class);
         Text.writeString(out, json);
-    }
-
-    @Override
-    public void gsonPostProcess() throws IOException {
-        showJobState = jobState;
     }
 
     @Override
