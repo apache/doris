@@ -23,9 +23,11 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
@@ -48,11 +50,13 @@ import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
 import org.apache.doris.job.extensions.insert.streaming.StreamingJdbcUrlNormalizer;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.DistributionDescriptor;
 import org.apache.doris.nereids.trees.plans.commands.info.PartitionTableInfo;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertUtils;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
@@ -287,6 +291,26 @@ public class StreamingJobUtils {
                 && !Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             throw new AnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR.formatErrorMsg("ADMIN")
                     + " HTTP/HTTPS CDC driver URLs require ADMIN privilege. Use a preinstalled JDBC driver instead.");
+        }
+    }
+
+    /**
+     * Streaming INSERT advances its offset only through the OLAP insert transaction callback.
+     * Other targets commit through a different transaction manager and never reach that callback.
+     */
+    public static void checkStreamingInsertTarget(ConnectContext ctx, Plan logicalQuery) {
+        checkStreamingInsertTarget(InsertUtils.getTargetTable(logicalQuery, ctx));
+    }
+
+    public static void checkStreamingInsertTarget(TableIf targetTable) {
+        if (!(targetTable instanceof OlapTable)
+                || targetTable.getDatabase() == null
+                || !(targetTable.getDatabase().getCatalog() instanceof InternalCatalog)) {
+            String targetName = targetTable.getDatabase() == null
+                    ? targetTable.getName()
+                    : targetTable.getDatabase().getFullName() + "." + targetTable.getName();
+            throw new AnalysisException("Streaming INSERT only supports internal OLAP tables, but target "
+                    + targetName + " is " + targetTable.getType());
         }
     }
 
