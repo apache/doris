@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <mutex>
 
 #include "common/status.h"
 #include "common/thread_safety_annotations.h"
@@ -240,6 +241,7 @@ public:
 private:
     friend class ExchangeSinkLocalState;
 
+    std::shared_ptr<VDataStreamRecvr> _get_local_receiver(size_t index);
     MOCK_FUNCTION void _init_sink_buffer();
 
     template <typename ChannelPtrType>
@@ -271,6 +273,11 @@ private:
     PBlock _pb_block2;
 
     const std::vector<TPlanFragmentDestination> _dests;
+    struct LocalReceiver {
+        std::once_flag initialized;
+        std::shared_ptr<VDataStreamRecvr> recvr;
+    };
+    std::vector<LocalReceiver> _local_receivers;
 
     // Identifier of the destination plan node.
     const PlanNodeId _dest_node_id;

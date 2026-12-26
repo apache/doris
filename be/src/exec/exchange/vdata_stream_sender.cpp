@@ -34,11 +34,11 @@
 #include <memory>
 #include <random>
 
+#include "common/config.h"
 #include "common/object_pool.h"
 #include "common/status.h"
 #include "core/column/column_const.h"
 #include "exec/common/sip_hash.h"
-#include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/exchange/vdata_stream_recvr.h"
 #include "exec/operator/exchange_sink_operator.h"
 #include "exec/operator/result_file_sink_operator.h"
@@ -48,22 +48,14 @@
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
+#include "service/backend_options.h"
 #include "storage/tablet_info.h"
 #include "util/proto_util.h"
 
 namespace doris {
 
 Status Channel::init(RuntimeState* state) {
-    // only enable_local_exchange() is true and the destination address is localhost, then the channel is local
-    _is_local &= state->enable_local_exchange();
-
-    if (_is_local) {
-        return Status::OK();
-    }
-
-    RETURN_IF_ERROR(_init_brpc_stub(state));
-
-    return Status::OK();
+    return _is_local ? Status::OK() : _init_brpc_stub(state);
 }
 
 Status Channel::_init_brpc_stub(RuntimeState* state) {
@@ -96,9 +88,6 @@ Status Channel::_init_brpc_stub(RuntimeState* state) {
 }
 
 Status Channel::open(RuntimeState* state) {
-    if (_is_local) {
-        RETURN_IF_ERROR(_find_local_recvr(state));
-    }
     _be_number = state->be_number();
     _brpc_timeout_ms = get_execution_rpc_timeout_ms(state->execution_timeout());
     _serializer.set_is_local(_is_local);
@@ -111,21 +100,6 @@ Status Channel::open(RuntimeState* state) {
     return Status::OK();
 }
 
-Status Channel::_find_local_recvr(RuntimeState* state) {
-    auto st = _parent->state()->exec_env()->vstream_mgr()->find_recvr(_fragment_instance_id,
-                                                                      _dest_node_id, &_local_recvr);
-    if (!st.ok()) {
-        // If could not find local receiver, then it means the channel is EOF.
-        // Maybe downstream task is finished already.
-        //if (_receiver_status.ok()) {
-        //    _receiver_status = Status::EndOfFile("local data stream receiver is deconstructed");
-        //}
-        LOG(INFO) << "Query: " << print_id(state->query_id())
-                  << " recvr is not found, maybe downstream task is finished. error st is: "
-                  << st.to_string();
-    }
-    return Status::OK();
-}
 Status Channel::add_rows(Block* block, const uint32_t* data, const uint32_t offset,
                          const uint32_t size, bool eos) {
     if (_fragment_instance_id.lo == -1) {
@@ -264,7 +238,7 @@ std::string Channel::debug_string() const {
                    "{}, _closed: {}, _need_close: {}, _be_number: {}, _eos_send: {}",
                    print_id(_fragment_instance_id), _dest_node_id, _is_local,
                    _receiver_status.to_string(), _closed, _need_close, _be_number, _eos_send);
-    if (_is_local) {
+    if (_local_recvr) {
         fmt::format_to(debug_string_buffer, "_local_recvr: {}", _local_recvr->debug_string());
     }
     return fmt::to_string(debug_string_buffer);

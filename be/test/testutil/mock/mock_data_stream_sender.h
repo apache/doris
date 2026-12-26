@@ -27,7 +27,6 @@ struct MockChannel : public Channel {
     }
 
     Status _init_brpc_stub(RuntimeState* state) override { return Status::OK(); }
-    Status _find_local_recvr(RuntimeState* state) override { return Status::OK(); }
 
     Status send_local_block(Block* block, bool eos, bool can_be_moved) override {
         Block nblock = *block;
