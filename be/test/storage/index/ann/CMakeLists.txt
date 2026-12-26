@@ -34,6 +34,3 @@ target_link_libraries(vector_search_test
         gtest                   # Google Test library
         gmock                   # Google Mock library
 )
-
-# Add dependencies to ensure proper build order
-add_dependencies(vector_search_test ann_index faiss)
