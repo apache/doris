@@ -42,6 +42,7 @@ import org.apache.doris.thrift.TTypeDesc;
 import org.apache.doris.thrift.TTypeNode;
 import org.apache.doris.thrift.TTypeNodeType;
 
+import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -185,6 +186,32 @@ public class ShortCircuitQueryContextTest {
         ShortCircuitQueryContext.validateDescriptors(descriptors);
         auxiliary.setParent(0);
         Assertions.assertThrows(TException.class, () -> ShortCircuitQueryContext.validateDescriptors(descriptors));
+    }
+
+    @Test
+    public void testSerializedQueryOptionsKeepBitmapOpCountVersion() throws Exception {
+        SessionVariable effective = new SessionVariable();
+        TQueryOptions queryOptions = effective.toThrift();
+        Planner planner = Mockito.mock(Planner.class);
+        Mockito.when(planner.getQueryOptions()).thenReturn(queryOptions);
+        DescriptorTable descriptorTable = new DescriptorTable();
+        descriptorTable.createTupleDescriptor();
+        Mockito.when(planner.getDescTable()).thenReturn(descriptorTable);
+
+        OlapScanNode scanNode = Mockito.mock(OlapScanNode.class);
+        OlapTable table = table("tbl", 10);
+        Mockito.when(scanNode.getProjectList()).thenReturn(Collections.emptyList());
+        Mockito.when(scanNode.getOlapTable()).thenReturn(table);
+        Mockito.when(scanNode.getTableNameInPlan()).thenReturn("tbl");
+        Mockito.when(planner.getScanNodes()).thenReturn(Collections.singletonList(scanNode));
+
+        ShortCircuitQueryContext context =
+                new ShortCircuitQueryContext(planner, Mockito.mock(Queriable.class), effective);
+        TQueryOptions serializedQueryOptions = new TQueryOptions();
+        new TDeserializer().deserialize(serializedQueryOptions, context.serializedQueryOptions.toByteArray());
+
+        Assertions.assertTrue(serializedQueryOptions.isSetNewVersionBitmapOpCount());
+        Assertions.assertTrue(serializedQueryOptions.isNewVersionBitmapOpCount());
     }
 
     private ShortCircuitQueryContext plannedContext(TQueryOptions options, SessionVariable effective) throws Exception {

@@ -515,6 +515,8 @@ struct TQueryOptions {
   // Push LIMIT into SegmentIterator when safe.
   231: optional bool enable_segment_limit_pushdown = true
 
+  234: optional bool new_version_bitmap_op_count = false;
+
   // Optional Parquet output indexes; absent fields retain the existing writer defaults.
   238: optional bool enable_parquet_write_page_index = true;
   239: optional i32 parquet_write_data_page_size = 1048576;
