@@ -78,6 +78,22 @@ public:
     Status execute_batch_add(Block* block, size_t offset, AggregateDataPtr* places, Arena& arena,
                              bool agg_many = false);
 
+    // Evaluate the arguments once on the full input. Run starts include an exclusive
+    // sentinel, whereas add_batch_range takes an inclusive end. Null places identify
+    // runs staged for replay by the bucketed sink.
+    Status execute_run_add(Block* block, size_t offset, AggregateDataPtr* places,
+                           const std::vector<uint32_t>& starts, Arena& arena) {
+        RETURN_IF_ERROR(_calc_argument_columns(block));
+        _function->check_input_columns_type(_agg_columns.data());
+        for (size_t r = 0; r + 1 < starts.size(); ++r) {
+            if (places[r]) {
+                _function->add_batch_range(starts[r], starts[r + 1] - 1, places[r] + offset,
+                                           _agg_columns.data(), arena, true);
+            }
+        }
+        return Status::OK();
+    }
+
     Status execute_batch_add_selected(Block* block, size_t offset, AggregateDataPtr* places,
                                       Arena& arena);
 

@@ -197,6 +197,89 @@ suite("bucketed_hash_agg_num_buckets") {
             assertEquals(reference, order_sql(query))
         }
     }
+    // Interleave packed integer keys across blocks. Force early freezing for the
+    // first case. A computed argument in the second case keeps all rows local.
+    sql "set batch_size=257"
+    sql "set bucketed_agg_freeze_threshold=1"
+    for (def query : [
+        """SELECT numeric_grp, freeze_key, COUNT(*), SUM(id), AVG(id)
+           FROM bucketed_agg_num_buckets_test GROUP BY numeric_grp, freeze_key""",
+        """SELECT numeric_grp, AVG(LENGTH(non_null_grp)), COUNT(*)
+           FROM bucketed_agg_num_buckets_test GROUP BY numeric_grp"""
+    ]) {
+        sql "set enable_bucketed_hash_agg=false"
+        def expected = order_sql(query)
+        sql "set enable_bucketed_hash_agg=true"
+        explain {
+            sql query
+            contains "VBUCKETED AGGREGATE"
+        }
+        assertEquals(expected, order_sql(query))
+    }
+    sql "set bucketed_agg_freeze_threshold=0"
+
+    // Sort by id so each scan sees long integer runs. Every 257th row starts a
+    // new run, including a short tail. With 64 buckets and threshold 1 some
+    // runs stay local and the others must replay every original argument.
+    sql "DROP TABLE IF EXISTS bucketed_agg_run_test"
+    sql """
+        CREATE TABLE bucketed_agg_run_test (
+            id INT NOT NULL,
+            shard INT NOT NULL,
+            k INT NOT NULL,
+            sub_key INT NOT NULL,
+            v INT
+        ) DUPLICATE KEY(id, shard)
+        DISTRIBUTED BY HASH(shard) BUCKETS 4
+        PROPERTIES('replication_num'='1')
+    """
+    sql """
+        INSERT INTO bucketed_agg_run_test
+        SELECT number, number % 4, (number DIV 257) % 389,
+               (number DIV 257) % 7, IF(number % 9 = 0, NULL, number)
+        FROM numbers('number'='262171')
+    """
+    sql "set batch_size=8191"
+    for (def query : [
+        "SELECT k, COUNT(*) FROM bucketed_agg_run_test GROUP BY k",
+        "SELECT k, SUM(id), AVG(id), COUNT(*) FROM bucketed_agg_run_test GROUP BY k",
+        "SELECT k, sub_key, SUM(id), COUNT(*) FROM bucketed_agg_run_test GROUP BY k, sub_key",
+        "SELECT k, COUNT(v), SUM(v), AVG(v) FROM bucketed_agg_run_test GROUP BY k"
+    ]) {
+        sql "set enable_bucketed_hash_agg=false"
+        def expected = order_sql(query)
+        sql "set enable_bucketed_hash_agg=true"
+        for (def threshold : [1, 64]) {
+            sql "set bucketed_agg_freeze_threshold=${threshold}"
+            explain {
+                sql query
+                contains "VBUCKETED AGGREGATE"
+            }
+            assertEquals(expected, order_sql(query))
+        }
+    }
+    sql "set bucketed_agg_freeze_threshold=0"
+
+    // Rows are ordered by id in each tablet. Start with frequent key changes,
+    // then switch to runs so that a suspended task can resume on a later probe.
+    sql "set batch_size=1024"
+    String changingRuns = """
+        SELECT IF(id < 98304, id & 127, k) AS g, COUNT(*), SUM(id), AVG(id)
+        FROM bucketed_agg_run_test GROUP BY g
+    """
+    sql "set enable_bucketed_hash_agg=false"
+    def changingExpected = order_sql(changingRuns)
+    sql "set enable_bucketed_hash_agg=true"
+    for (def threshold : [1, 64]) {
+        sql "set bucketed_agg_freeze_threshold=${threshold}"
+        explain {
+            sql changingRuns
+            contains "VBUCKETED AGGREGATE"
+        }
+        assertEquals(changingExpected, order_sql(changingRuns))
+    }
+    sql "set bucketed_agg_freeze_threshold=0"
+
     // One bucket spans a full 4096-row finalization slice and a short tail.
     sql "set batch_size=65535"
     sql "set bucketed_agg_num_buckets=1"
