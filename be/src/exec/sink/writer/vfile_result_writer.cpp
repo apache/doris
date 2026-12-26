@@ -310,11 +310,14 @@ Status VFileResultWriter::_send_result() {
     direct_write_to_mysql_result_int(mysql_output, _file_idx);                      // FileNumber
     direct_write_to_mysql_result_int(mysql_output, _written_rows_counter->value()); // TotalRows
     direct_write_to_mysql_result_int(mysql_output, _written_data_bytes->value());   // FileSize
+    const bool single_file_export = _file_opts->return_single_file_url && _file_idx == 1;
     std::string file_url;
-    _get_file_url(&file_url);
-    std::stringstream ss;
-    ss << file_url << "*";
-    file_url = ss.str();
+    // EXPORT reads the attachment. A second copy in the row can push a long S3
+    // destination over the FE's result size limit after the file is written.
+    if (!single_file_export) {
+        _get_file_url(&file_url);
+        file_url += '*';
+    }
     direct_write_to_mysql_result_string(mysql_output, file_url.c_str(),
                                         file_url.length()); // URL
     double write_time = _file_write_timer->value() / nons_to_second;
@@ -332,10 +335,7 @@ Status VFileResultWriter::_send_result() {
     attach_infos.insert(
             std::make_pair("TotalRows", std::to_string(_written_rows_counter->value())));
     attach_infos.insert(std::make_pair("FileSize", std::to_string(_written_data_bytes->value())));
-    // EXPORT consumes the attachment. Keep the MySQL wildcard above, but avoid a third
-    // copy of a long destination in the size-limited result batch.
-    const bool single_file = _file_opts->return_single_file_url && _file_idx == 1;
-    attach_infos.emplace("URL", single_file ? _file_name : file_url);
+    attach_infos.emplace("URL", single_file_export ? _file_name : file_url);
     attach_infos.insert(std::make_pair("WriteTimeSec", formatted_write_time));
     attach_infos.insert(std::make_pair("WriteSpeedKB", formatted_write_speed));
 

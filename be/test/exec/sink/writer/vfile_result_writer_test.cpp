@@ -128,7 +128,7 @@ protected:
         ASSERT_TRUE(writer->_send_result().ok());
         const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
         EXPECT_EQ(expected_path, batch.attached_infos.at("URL"));
-        EXPECT_EQ(prefix + "*", mysql_url(batch.rows[0]));
+        EXPECT_TRUE(mysql_url(batch.rows[0]).empty());
     }
 
     void check_created_file(const std::string& expected_path) {
@@ -145,7 +145,7 @@ protected:
         const auto& infos = batch.attached_infos;
         EXPECT_EQ(expected_path, infos.at("URL"));
         EXPECT_EQ("1", infos.at("FileNumber"));
-        EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*", mysql_url(batch.rows[0]));
+        EXPECT_TRUE(mysql_url(batch.rows[0]).empty());
     }
 
     test::ScopedTempDirectory _temp_dir {"vfile-result-writer"};
@@ -216,23 +216,25 @@ TEST_F(VFileResultWriterTest, AzureReturnsResolvedWriterPath) {
     ASSERT_TRUE(writer->close(Status::OK()).ok());
     const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
     EXPECT_EQ(resolved, batch.attached_infos.at("URL"));
-    EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*", mysql_url(batch.rows[0]));
+    EXPECT_TRUE(mysql_url(batch.rows[0]).empty());
 }
 
 TEST_F(VFileResultWriterTest, SingleFileExportFitsReceiverLimit) {
     RuntimeProfile profile {"VFileResultWriterTest"};
     _options.file_path = "s3://bucket/";
-    _options.file_path.resize(350, 'p');
+    _options.file_path.resize(391, 'p');
+    _fragment_id.__set_hi(0x1123456789abcdef);
+    _fragment_id.__set_lo(0x1fedcba987654321);
     auto writer = make_writer(TStorageBackendType::S3);
     writer->_state = &_state;
     writer->_init_profile(&profile);
     writer->_file_name = writer->_get_next_file_name();
-    writer->_written_rows_counter->set(int64_t {1});
     ASSERT_TRUE(writer->_send_result().ok());
     auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
     EXPECT_EQ(writer->_file_name, batch.attached_infos.at("URL"));
     EXPECT_EQ(0, batch.attached_infos.count("SingleFileURL"));
-    EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*", mysql_url(batch.rows[0]));
+    EXPECT_EQ("0", batch.attached_infos.at("TotalRows"));
+    EXPECT_TRUE(mysql_url(batch.rows[0]).empty());
     ThriftSerializer serializer(false, 1024);
     std::string bytes;
     ASSERT_TRUE(serializer.serialize(&batch, &bytes).ok());
