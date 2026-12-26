@@ -690,6 +690,17 @@ uint64_t VariantSubcolumnWriter::estimate_buffer_size() {
     return bytes;
 }
 
+bool VariantSubcolumnWriter::can_prune_empty_path() const {
+    DCHECK(!is_finalized());
+    if ((_v2_builder && _v2_builder->non_null_rows() != 0) ||
+        std::ranges::any_of(
+                _chunks, [](const auto& chunk) { return chunk.builder->non_null_rows() != 0; })) {
+        return false;
+    }
+    return !_opts.need_inverted_index &&
+           variant_writer_helpers::can_prune_empty_subcolumn(_opts.rowset_ctx, *get_column());
+}
+
 bool VariantSubcolumnWriter::is_finalized() const {
     return _is_finalized;
 }
