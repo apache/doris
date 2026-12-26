@@ -17,22 +17,72 @@
 
 package org.apache.doris.cdcclient.source.reader;
 
+import org.apache.doris.cdcclient.common.ManagedReader;
+
 import org.apache.flink.api.connector.source.SourceSplit;
+import org.apache.flink.cdc.connectors.base.source.reader.external.IncrementalSourceScanFetcher;
+import org.apache.flink.cdc.connectors.mysql.debezium.reader.SnapshotSplitReader;
+import org.apache.kafka.connect.source.SourceRecord;
 
-import lombok.Data;
+import java.util.Iterator;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 
-/**
- * Generic context for managing a single snapshot split reader.
- *
- * <p>This class encapsulates the split, reader, and state for a single snapshot split
- *
- * @param <S> Split type (extends MySqlSnapshotSplit)
- * @param <R> Reader type (e.g., SnapshotSplitReader)
- * @param <ST> Split state type like MySqlSnapshotSplitState
- */
-@Data
-public class SnapshotReaderContext<S extends SourceSplit, R, ST> {
+import lombok.Getter;
+import lombok.Setter;
+
+/** Keeps one split's reader, state and outstanding result together. */
+@Getter
+public class SnapshotReaderContext<S extends SourceSplit, R, ST> implements AutoCloseable {
     private final S split;
-    private final R reader;
     private final ST splitState;
+    private ManagedReader<R> managedReader;
+    private CompletableFuture<Void> submitFuture;
+    @Setter private CompletableFuture<Iterator<SourceRecord>> pollFuture;
+    private volatile boolean closed;
+
+    public SnapshotReaderContext(S split, ST splitState) {
+        this.split = split;
+        this.splitState = splitState;
+    }
+
+    public void submitSplitAsync(ManagedReader<R> reader, Runnable submitSplit, Executor executor) {
+        reader.setSnapshotSplitId(split.splitId());
+        managedReader = reader;
+        submitFuture =
+                CompletableFuture.runAsync(
+                        () -> {
+                            if (!closed) {
+                                submitSplit.run();
+                            }
+                        },
+                        executor);
+    }
+
+    Iterator<SourceRecord> pollReadyRecords() throws Exception {
+        if (pollFuture == null || !pollFuture.isDone()) {
+            return null;
+        }
+        Iterator<SourceRecord> records = pollFuture.get();
+        pollFuture = null;
+        return records;
+    }
+
+    @Override
+    public void close() {
+        closed = true;
+        if (submitFuture != null && !submitFuture.isDone()) {
+            // Prevent a cancelled split from starting a scan after configure() returns.
+            R reader = managedReader.getReader();
+            if (reader instanceof IncrementalSourceScanFetcher fetcher) {
+                fetcher.getExecutorService().shutdownNow();
+            } else if (reader instanceof SnapshotSplitReader mysqlReader) {
+                mysqlReader.getExecutorService().shutdownNow();
+            }
+            // An in-flight submit may still open a connection; close it after submit returns.
+            submitFuture.whenComplete((ignored, failure) -> managedReader.close());
+        } else if (managedReader != null) {
+            managedReader.close();
+        }
+    }
 }

@@ -17,6 +17,8 @@
 
 package org.apache.doris.cdcclient.source.reader;
 
+import org.apache.doris.cdcclient.common.CdcResourceManager.SnapshotQuota;
+import org.apache.doris.cdcclient.common.ManagedReader;
 import org.apache.doris.cdcclient.source.deserialize.DebeziumJsonDeserializer;
 import org.apache.doris.cdcclient.source.deserialize.DeserializeResult;
 import org.apache.doris.cdcclient.source.factory.DataSource;
@@ -50,6 +52,7 @@ import org.apache.flink.cdc.connectors.base.source.meta.split.StreamSplitState;
 import org.apache.flink.cdc.connectors.base.source.meta.wartermark.WatermarkEvent;
 import org.apache.flink.cdc.connectors.base.source.reader.external.FetchTask;
 import org.apache.flink.cdc.connectors.base.source.reader.external.Fetcher;
+import org.apache.flink.cdc.connectors.base.source.reader.external.IncrementalSourceScanFetcher;
 import org.apache.flink.cdc.connectors.base.source.utils.JdbcChunkUtils;
 import org.apache.flink.cdc.connectors.base.utils.SourceRecordUtils;
 import org.apache.flink.table.api.DataTypes;
@@ -67,12 +70,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 import static org.apache.flink.cdc.connectors.base.source.meta.split.StreamSplit.STREAM_SPLIT_ID;
 
@@ -90,28 +88,21 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     private static final Logger LOG = LoggerFactory.getLogger(JdbcIncrementalSourceReader.class);
     private static ObjectMapper objectMapper = new ObjectMapper();
 
-    // Support for multiple snapshot splits
-    private List<
+    private final List<
                     SnapshotReaderContext<
                             org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit,
-                            Fetcher<SourceRecords, SourceSplitBase>,
+                            IncrementalSourceScanFetcher,
                             SnapshotSplitState>>
-            snapshotReaderContexts;
-    private Set<String> completedSplitIds = ConcurrentHashMap.newKeySet();
-
-    // Parallel polling support
-    private ExecutorService snapshotPollExecutor;
-    private volatile List<CompletableFuture<PollResult>> activePollFutures;
+            snapshotReaderContexts = new ArrayList<>();
 
     // Stream/binlog reader (single reader for stream split)
     private Fetcher<SourceRecords, SourceSplitBase> streamReader;
     private StreamSplit streamSplit;
     private StreamSplitState streamSplitState;
-    protected FetchTask<SourceSplitBase> currentFetchTask;
+    protected volatile FetchTask<SourceSplitBase> currentFetchTask;
 
     public JdbcIncrementalSourceReader() {
         this.serializer = new DebeziumJsonDeserializer();
-        this.snapshotReaderContexts = new CopyOnWriteArrayList<>();
     }
 
     @Override
@@ -211,25 +202,21 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     }
 
     @Override
-    public SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq) throws Exception {
+    public SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq, String ownerTaskId)
+            throws Exception {
         // Load tableSchemas from FE if available (avoids re-discover on restart).
         tryLoadTableSchemasFromRequest(baseReq);
         Map<String, Object> offsetMeta = baseReq.getMeta();
-        if (offsetMeta == null || offsetMeta.isEmpty()) {
-            throw new RuntimeException("Offset metadata is missing.");
-        }
-
         LOG.info("Job {} read split records with offset: {}", baseReq.getJobId(), offsetMeta);
 
-        String splitId = String.valueOf(offsetMeta.get(SPLIT_ID));
-        if (BinlogSplit.BINLOG_SPLIT_ID.equals(splitId)) {
+        if (SourceReader.isBinlogSplitMeta(offsetMeta)) {
             // Stream split mode
             return prepareStreamSplit(offsetMeta, baseReq);
         } else {
             // Extract snapshot split list
             List<org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit>
                     snapshotSplits = extractSnapshotSplits(offsetMeta, baseReq);
-            return prepareSnapshotSplits(snapshotSplits, baseReq);
+            return prepareSnapshotSplits(snapshotSplits, baseReq, ownerTaskId);
         }
     }
 
@@ -271,117 +258,47 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
         return snapshotSplits;
     }
 
-    /** Prepare snapshot splits (unified handling for single or multiple splits) */
-    private synchronized SplitReadResult prepareSnapshotSplits(
+    /** Prepare snapshot splits (unified handling for single or multiple splits). */
+    private SplitReadResult prepareSnapshotSplits(
             List<org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit> splits,
-            JobBaseRecordRequest baseReq)
+            JobBaseRecordRequest baseReq,
+            String ownerTaskId)
             throws Exception {
-
-        LOG.info("Preparing {} snapshot split(s) for reading", splits.size());
-
-        // Cancel any active poll operations
-        if (activePollFutures != null) {
+        SplitReadResult result;
+        SnapshotQuota quota;
+        synchronized (this) {
+            checkSnapshotOwner(baseReq.getJobId(), ownerTaskId);
             LOG.info(
-                    "Cancelling {} active poll operations with jobId {}",
-                    activePollFutures.size(),
+                    "Preparing {} snapshot split(s) for reading, jobId={}",
+                    splits.size(),
                     baseReq.getJobId());
-            activePollFutures.forEach(f -> f.cancel(true));
-            activePollFutures.clear();
-            activePollFutures = null;
-        }
-
-        // Close previous readers before clearing to avoid JDBC connection leak
-        if (!this.snapshotReaderContexts.isEmpty()) {
-            LOG.info(
-                    "Closing {} previous snapshot readers before preparing new splits",
-                    snapshotReaderContexts.size());
-            for (SnapshotReaderContext<
-                            org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit,
-                            Fetcher<SourceRecords, SourceSplitBase>,
-                            SnapshotSplitState>
-                    context : snapshotReaderContexts) {
-                if (context.getReader() != null) {
-                    closeReaderInternal(context.getReader());
-                }
+            // Close previous readers before clearing to avoid JDBC connection leak
+            finishSplitRecords();
+            // Construct return result with all splits and states, including pending splits.
+            result = new SplitReadResult();
+            result.setSplits(new ArrayList<>(splits));
+            Map<String, Object> states = new HashMap<>();
+            for (org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit split :
+                    splits) {
+                SnapshotSplitState state = new SnapshotSplitState(split);
+                snapshotReaderContexts.add(new SnapshotReaderContext<>(split, state));
+                states.put(split.splitId(), state);
             }
+            result.setSplitStates(states);
+            quota = newSnapshotQuota(baseReq.getJobId());
         }
-        this.snapshotReaderContexts.clear();
-        this.completedSplitIds.clear();
-
-        shutdownSnapshotPollExecutor();
-        this.snapshotPollExecutor =
-                Executors.newFixedThreadPool(
-                        splits.size(),
-                        r -> {
-                            Thread t = new Thread(r);
-                            t.setName("snapshot-reader-" + baseReq.getJobId() + "-" + t.getId());
-                            t.setDaemon(true);
-                            return t;
-                        });
-
-        List<CompletableFuture<Void>> futures = new ArrayList<>();
-        // Create reader for each split and submit
-        for (int i = 0; i < splits.size(); i++) {
-            final int index = i;
-            org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit split =
-                    splits.get(index);
-
-            // Create independent reader (each has its own Debezium queue)
-            Fetcher<SourceRecords, SourceSplitBase> reader = getSnapshotSplitReader(baseReq, index);
-
-            // Create split state
-            SnapshotSplitState splitState = new SnapshotSplitState(split);
-
-            // Save context using generic SnapshotReaderContext
-            SnapshotReaderContext<
-                            org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit,
-                            Fetcher<SourceRecords, SourceSplitBase>,
-                            SnapshotSplitState>
-                    context = new SnapshotReaderContext<>(split, reader, splitState);
-            snapshotReaderContexts.add(context);
-
-            futures.add(
-                    CompletableFuture.runAsync(
-                            () -> {
-                                // Submit split (triggers async reading, data goes into reader's
-                                // Debezium queue)
-                                FetchTask<SourceSplitBase> splitFetchTask =
-                                        createFetchTaskFromSplit(baseReq, split);
-                                reader.submitTask(splitFetchTask);
-                                LOG.info(
-                                        "Created reader {}/{} and submitted split: {} (table: {})",
-                                        index + 1,
-                                        splits.size(),
-                                        split.splitId(),
-                                        split.getTableId().identifier());
-                            },
-                            snapshotPollExecutor));
+        try {
+            prepareSnapshotReaders(quota, baseReq, splits.size(), ownerTaskId);
+            startPendingSnapshotReaders(quota);
+            LOG.info(
+                    "Success prepared {} snapshot splits for reading, jobId={}",
+                    splits.size(),
+                    baseReq.getJobId());
+            return result;
+        } catch (RuntimeException | Error failure) {
+            closeFailedSnapshot(quota, failure);
+            throw failure;
         }
-
-        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
-
-        // Construct return result with all splits and states
-        SplitReadResult result = new SplitReadResult();
-
-        List<SourceSplit> allSplits = new ArrayList<>();
-        Map<String, Object> allStates = new HashMap<>();
-
-        for (SnapshotReaderContext<
-                        org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit,
-                        Fetcher<SourceRecords, SourceSplitBase>,
-                        SnapshotSplitState>
-                context : snapshotReaderContexts) {
-            org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit split =
-                    context.getSplit();
-            allSplits.add(split);
-            allStates.put(split.splitId(), context.getSplitState());
-        }
-
-        result.setSplits(allSplits);
-        result.setSplitStates(allStates);
-
-        LOG.info("Success prepared {} snapshot splits for reading", splits.size());
-        return result;
     }
 
     /** Prepare stream split */
@@ -439,8 +356,9 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
             LOG.info(
                     "Closing previous stream reader before creating new one for job {}",
                     baseReq.getJobId());
-            closeReaderInternal(this.streamReader);
+            this.streamReader.close();
             this.streamReader = null;
+            currentFetchTask = null;
         }
 
         // Rebuild path: fail loudly if the source position is gone (e.g. slot dropped) instead of
@@ -449,15 +367,24 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
 
         this.streamReader = getBinlogSplitReader(baseReq);
 
-        LOG.info("Prepare stream split: {}", this.streamSplit.toString());
+        try {
+            LOG.info("Prepare stream split: {}", this.streamSplit.toString());
 
-        // Submit split
-        FetchTask<SourceSplitBase> splitFetchTask =
-                createFetchTaskFromSplit(baseReq, this.streamSplit);
-        this.streamReader.submitTask(splitFetchTask);
-        this.setCurrentFetchTask(splitFetchTask);
+            // Submit split
+            FetchTask<SourceSplitBase> splitFetchTask =
+                    createFetchTaskFromSplit(baseReq, this.streamSplit);
+            this.streamReader.submitTask(splitFetchTask);
+            this.setCurrentFetchTask(splitFetchTask);
 
-        this.streamSplitState = new StreamSplitState(this.streamSplit);
+            this.streamSplitState = new StreamSplitState(this.streamSplit);
+        } catch (Exception failure) {
+            try {
+                finishSplitRecords();
+            } catch (Exception cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
 
         SplitReadResult result = new SplitReadResult();
         result.setSplits(Collections.singletonList(this.streamSplit));
@@ -476,9 +403,10 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
 
     @Override
     public Iterator<SourceRecord> pollRecords() throws Exception {
-        if (!snapshotReaderContexts.isEmpty()) {
+        SnapshotQuota quota = snapshotQuota;
+        if (quota != null) {
             // Snapshot split mode
-            return pollRecordsFromSnapshotReaders();
+            return pollRecordsFromSnapshotReaders(quota);
         } else if (streamReader != null) {
             // Stream split mode
             return pollRecordsFromStreamReader();
@@ -487,166 +415,106 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
         }
     }
 
-    /**
-     * Poll records from multiple snapshot readers in parallel. Uses CompletableFuture.anyOf() to
-     * return data from the first completed reader.
-     *
-     * <p>This implementation starts parallel polling on first call, then incrementally returns
-     * results as each reader completes, improving response latency.
-     */
-    private Iterator<SourceRecord> pollRecordsFromSnapshotReaders() throws Exception {
-        if (snapshotReaderContexts.isEmpty()) {
-            return Collections.emptyIterator();
-        }
-
-        // A split is finished only after its high-watermark event has been consumed.
-        refreshCompletedSplits();
-
-        if (completedSplitIds.size() >= snapshotReaderContexts.size()) {
-            LOG.info("All {} snapshot splits have been completed", snapshotReaderContexts.size());
-            return Collections.emptyIterator();
-        }
-
-        // If no active polling, start new parallel polling round
-        if (activePollFutures == null || activePollFutures.isEmpty()) {
+    /** Poll active snapshot readers in parallel and start pending splits as slots are released. */
+    private Iterator<SourceRecord> pollRecordsFromSnapshotReaders(SnapshotQuota quota)
+            throws Exception {
+        refreshCompletedSplits(quota);
+        startPendingSnapshotReaders(quota);
+        synchronized (this) {
+            if (!isCurrentSnapshot(quota)) {
+                return Collections.emptyIterator();
+            }
             startParallelPolling();
+            return waitForAnyCompletion(quota, snapshotReaderContexts);
         }
-
-        // Wait for any reader to complete and return its data
-        PollResult result = waitForAnyCompletion();
-
-        if (result == null) {
-            // All readers completed but no data available
-            LOG.info("All snapshot splits have no data currently");
-            activePollFutures = null;
-            return Collections.emptyIterator();
-        }
-
-        // Return data from the first completed reader
-        LOG.info(
-                "{} Records received from snapshot split {}",
-                result.sourceRecords.getSourceRecordList().size(),
-                result.context.getSplit().splitId());
-
-        SplitRecords splitRecords =
-                new SplitRecords(
-                        result.context.getSplit().splitId(), result.sourceRecords.iterator());
-
-        return new FilteredRecordIterator(splitRecords, result.context.getSplitState());
     }
 
-    /** Start parallel polling for all snapshot readers */
-    private void startParallelPolling() {
-        LOG.info(
-                "Starting parallel polling for {} snapshot readers", snapshotReaderContexts.size());
+    private void startPendingSnapshotReaders(SnapshotQuota quota) {
+        JobBaseRecordRequest request;
+        int firstSplit;
+        int splitCount;
+        synchronized (this) {
+            splitCount = snapshotReaderContexts.size();
+            if (nextSnapshotSplit == splitCount) {
+                return;
+            }
+            firstSplit = nextSnapshotSplit;
+            request = snapshotRequest;
+        }
 
-        activePollFutures = new CopyOnWriteArrayList<>();
-
-        for (int i = 0; i < snapshotReaderContexts.size(); i++) {
-            final int index = i;
-            SnapshotReaderContext<
-                            org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit,
-                            Fetcher<SourceRecords, SourceSplitBase>,
-                            SnapshotSplitState>
-                    context = snapshotReaderContexts.get(index);
-            // Skip splits already drained to high-watermark; otherwise their poll futures spin
-            // returning null and starve siblings.
-            if (completedSplitIds.contains(context.getSplit().splitId())) {
-                continue;
+        for (int i = firstSplit; i < splitCount; i++) {
+            int index = i;
+            // Construction may open a connection; cancellation must not wait for this lock.
+            ManagedReader<IncrementalSourceScanFetcher> reader =
+                    quota.createSnapshotReader(
+                            () -> getSnapshotSplitReader(request, index),
+                            fetcher -> closeSnapshotFetcher(fetcher, !isCurrentSnapshot(quota)));
+            if (reader == null) {
+                return;
             }
 
-            CompletableFuture<PollResult> future =
-                    CompletableFuture.supplyAsync(
+            boolean cancelled;
+            synchronized (this) {
+                cancelled = !isCurrentSnapshot(quota);
+                if (!cancelled) {
+                    var context = snapshotReaderContexts.get(index);
+                    var split = context.getSplit();
+                    context.submitSplitAsync(
+                            reader,
                             () -> {
-                                try {
-                                    LOG.info("Polling from split {}", context.getSplit().splitId());
-                                    Iterator<SourceRecords> dataIt =
-                                            context.getReader().pollSplitRecords();
-
-                                    if (dataIt != null && dataIt.hasNext()) {
-                                        SourceRecords sourceRecords = dataIt.next();
-                                        if (!sourceRecords.getSourceRecordList().isEmpty()) {
-                                            return new PollResult(context, sourceRecords, index);
-                                        }
-                                    }
-                                    LOG.info("No data from split {}", context.getSplit().splitId());
-                                } catch (Exception e) {
-                                    LOG.error(
-                                            "Error polling from split {}",
-                                            context.getSplit().splitId(),
-                                            e);
-                                    throw new RuntimeException(
-                                            "Failed to poll split: " + context.getSplit().splitId(),
-                                            e);
-                                }
-                                return null;
+                                // Submit split (triggers async reading, data goes into reader's
+                                // Debezium queue)
+                                reader.getReader()
+                                        .submitTask(createFetchTaskFromSplit(request, split));
+                                LOG.info(
+                                        "Created reader {}/{} and submitted split: {} (table: {}), jobId={}",
+                                        index + 1,
+                                        splitCount,
+                                        split.splitId(),
+                                        split.getTableId().identifier(),
+                                        request.getJobId());
                             },
                             snapshotPollExecutor);
-
-            activePollFutures.add(future);
-        }
-    }
-
-    /**
-     * Wait for any reader to complete and return its result. Removes completed futures from the
-     * active list.
-     *
-     * @return PollResult from first completed reader with data, or null if all completed without
-     *     data
-     */
-    private PollResult waitForAnyCompletion() throws Exception {
-        List<CompletableFuture<PollResult>> snapshot = activePollFutures;
-        while (snapshot != null && !snapshot.isEmpty()) {
-            CompletableFuture<Object> anyOf =
-                    CompletableFuture.anyOf(snapshot.toArray(new CompletableFuture[0]));
-
-            anyOf.join(); // Wait for at least one to complete
-
-            // Find and process completed futures
-            for (CompletableFuture<PollResult> future : snapshot) {
-                if (future.isDone()) {
-                    snapshot.remove(future);
-                    PollResult result = future.get();
-                    if (result != null) {
-                        // Split completion is determined later by splitState.getHighWatermark()
-                        // != null, not by receiving a non-empty batch.
-                        LOG.info(
-                                "Got result from reader {}, {} futures remaining",
-                                result.context.getSplit().splitId(),
-                                snapshot.size());
-                        return result;
-                    }
-                    // If result is null (no data), continue checking other futures
+                    nextSnapshotSplit++;
                 }
             }
-            snapshot = activePollFutures;
+            if (cancelled) {
+                reader.close();
+                return;
+            }
         }
-        // All futures completed but none had data
-        return null;
+        // With every split started, released slots can go directly to waiting tasks.
+        quota.close();
     }
 
-    /** Result from polling a single snapshot reader */
-    private static class PollResult {
-        final SnapshotReaderContext<
-                        org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit,
-                        Fetcher<SourceRecords, SourceSplitBase>,
-                        SnapshotSplitState>
-                context;
-        final SourceRecords sourceRecords;
-        final int readerIndex;
+    /** Start parallel polling for active readers with no outstanding batch. */
+    private void startParallelPolling() {
+        for (int i = 0; i < nextSnapshotSplit; i++) {
+            var context = snapshotReaderContexts.get(i);
+            if (completedSplitIds.contains(context.getSplit().splitId())
+                    || context.getPollFuture() != null) {
+                continue;
+            }
+            startSnapshotPoll(
+                    context,
+                    reader ->
+                            createFilteredRecordIterator(
+                                    reader.pollSplitRecords(),
+                                    context.getSplit().splitId(),
+                                    context.getSplitState()));
+        }
+    }
 
-        PollResult(
-                SnapshotReaderContext<
-                                org.apache.flink.cdc.connectors.base.source.meta.split
-                                        .SnapshotSplit,
-                                Fetcher<SourceRecords, SourceSplitBase>,
-                                SnapshotSplitState>
-                        context,
-                SourceRecords sourceRecords,
-                int readerIndex) {
-            this.context = context;
-            this.sourceRecords = sourceRecords;
-            this.readerIndex = readerIndex;
+    private void refreshCompletedSplits(SnapshotQuota quota) {
+        refreshCompletedSplits(
+                quota, snapshotReaderContexts, state -> state.getHighWatermark() != null);
+    }
+
+    @Override
+    public boolean isSnapshotFinished() {
+        refreshCompletedSplits(snapshotQuota);
+        synchronized (this) {
+            return completedSplitIds.size() == snapshotReaderContexts.size();
         }
     }
 
@@ -660,31 +528,36 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
             return Collections.emptyIterator();
         }
 
-        Iterator<SourceRecords> dataIt = reader.pollSplitRecords();
-        if (dataIt == null || !dataIt.hasNext()) {
-            if (streamReader == null) {
-                LOG.info("Stream reader is null after poll, returning empty");
-            }
+        return createFilteredRecordIterator(reader.pollSplitRecords(), split.splitId(), state);
+    }
+
+    private Iterator<SourceRecord> createFilteredRecordIterator(
+            Iterator<SourceRecords> polled, String splitId, SourceSplitState state) {
+        if (polled == null || !polled.hasNext()) {
             return Collections.emptyIterator();
         }
-
-        SourceRecords sourceRecords = dataIt.next();
-        SplitRecords splitRecords = new SplitRecords(split.splitId(), sourceRecords.iterator());
-
-        if (!sourceRecords.getSourceRecordList().isEmpty()) {
-            LOG.info("{} Records received from stream", sourceRecords.getSourceRecordList().size());
-        }
-
-        return new FilteredRecordIterator(splitRecords, state);
+        return new FilteredRecordIterator(
+                new SplitRecords(splitId, polled.next().iterator()), state);
     }
 
     protected abstract DataType fromDbzColumn(Column splitColumn);
 
-    protected abstract Fetcher<SourceRecords, SourceSplitBase> getSnapshotSplitReader(
+    protected abstract IncrementalSourceScanFetcher getSnapshotSplitReader(
             JobBaseConfig jobConfig, int subtaskId);
 
     protected abstract Fetcher<SourceRecords, SourceSplitBase> getBinlogSplitReader(
             JobBaseConfig jobConfig);
+
+    static ExecutorService closeSnapshotFetcher(
+            IncrementalSourceScanFetcher fetcher, boolean cancelled) {
+        ExecutorService worker = fetcher.getExecutorService();
+        if (cancelled) {
+            // A cancelled split has no consumer to unblock a producer waiting on a full queue.
+            worker.shutdownNow();
+        }
+        fetcher.close();
+        return worker;
+    }
 
     protected abstract OffsetFactory getOffsetFactory();
 
@@ -883,35 +756,6 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     }
 
     @Override
-    public boolean isSnapshotFinished() {
-        if (snapshotReaderContexts.isEmpty()) {
-            return true;
-        }
-        for (SnapshotReaderContext<
-                        org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit,
-                        Fetcher<SourceRecords, SourceSplitBase>,
-                        SnapshotSplitState>
-                context : snapshotReaderContexts) {
-            if (context.getSplitState().getHighWatermark() == null) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private void refreshCompletedSplits() {
-        for (SnapshotReaderContext<
-                        org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit,
-                        Fetcher<SourceRecords, SourceSplitBase>,
-                        SnapshotSplitState>
-                context : snapshotReaderContexts) {
-            if (context.getSplitState().getHighWatermark() != null) {
-                completedSplitIds.add(context.getSplit().splitId());
-            }
-        }
-    }
-
-    @Override
     public Map<String, String> extractBinlogStateOffset(Object splitState) {
         Preconditions.checkNotNull(splitState, "splitState is null");
         SourceSplitState sourceSplitState = (SourceSplitState) splitState;
@@ -944,43 +788,19 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
 
     @Override
     public synchronized void finishSplitRecords() {
-        shutdownSnapshotPollExecutor();
-        // Cancel any active poll operations
-        if (activePollFutures != null) {
-            activePollFutures.forEach(f -> f.cancel(true));
-            activePollFutures.clear();
-            activePollFutures = null;
-        }
-        completedSplitIds.clear();
-        // Clean up snapshot readers
-        if (!snapshotReaderContexts.isEmpty()) {
-            LOG.info("Closing {} snapshot readers", snapshotReaderContexts.size());
-            for (SnapshotReaderContext<
-                            org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit,
-                            Fetcher<SourceRecords, SourceSplitBase>,
-                            SnapshotSplitState>
-                    context : snapshotReaderContexts) {
-                if (context.getReader() != null) {
-                    closeReaderInternal(context.getReader());
-                }
-            }
-            snapshotReaderContexts.clear();
-        }
+        RuntimeException closeFailure = closeSnapshotReaders(snapshotReaderContexts);
 
         // Clean up stream reader
         if (streamReader != null) {
             LOG.info("Closing stream reader");
-            closeReaderInternal(streamReader);
+            streamReader.close();
             streamReader = null;
+            currentFetchTask = null;
             streamSplit = null;
             streamSplitState = null;
         }
-    }
-
-    private void closeReaderInternal(Fetcher<SourceRecords, SourceSplitBase> reader) {
-        if (reader != null) {
-            LOG.info("Close reader {}", reader.getClass().getCanonicalName());
-            reader.close();
+        if (closeFailure != null) {
+            throw closeFailure;
         }
     }
 
@@ -1018,18 +838,9 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     public synchronized void close(JobBaseConfig jobConfig) {
         LOG.info("Close source reader for job {}", jobConfig.getJobId());
         finishSplitRecords();
-        shutdownSnapshotPollExecutor();
         if (tableSchemas != null) {
             tableSchemas.clear();
             tableSchemas = null;
-        }
-    }
-
-    @Override
-    protected void shutdownSnapshotPollExecutor() {
-        if (snapshotPollExecutor != null) {
-            snapshotPollExecutor.shutdownNow();
-            snapshotPollExecutor = null;
         }
     }
 

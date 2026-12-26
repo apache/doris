@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Unit tests for {@link BatchRecordBuffer}. */
 class BatchRecordBufferTest {
@@ -32,11 +33,27 @@ class BatchRecordBufferTest {
     private static final byte[] DELIM = "\n".getBytes(StandardCharsets.UTF_8);
 
     @Test
+    void accountsAppendsAndReturnsBytesOnceWhenClosed() {
+        AtomicLong bytes = new AtomicLong();
+        BatchRecordBuffer buffer = new BatchRecordBuffer("db", "t", DELIM, bytes::addAndGet);
+        buffer.insert("ab".getBytes(StandardCharsets.UTF_8));
+        buffer.insert("cde".getBytes(StandardCharsets.UTF_8));
+        assertEquals(6, bytes.get());
+
+        buffer.close();
+        buffer.close();
+
+        assertEquals(0, bytes.get());
+        assertTrue(buffer.isEmpty());
+        assertTrue(buffer.getBuffer().isEmpty());
+    }
+
+    @Test
     void firstInsert_noDelimiterPrefix() {
         BatchRecordBuffer buffer = new BatchRecordBuffer("db", "t", DELIM);
         byte[] rec = "abc".getBytes(StandardCharsets.UTF_8);
 
-        int written = buffer.insert(rec);
+        long written = buffer.insert(rec);
 
         assertEquals(3, written);
         assertEquals(1, buffer.getNumOfRecords());
@@ -50,7 +67,7 @@ class BatchRecordBufferTest {
         BatchRecordBuffer buffer = new BatchRecordBuffer("db", "t", DELIM);
         buffer.insert("ab".getBytes(StandardCharsets.UTF_8));
 
-        int written = buffer.insert("cde".getBytes(StandardCharsets.UTF_8));
+        long written = buffer.insert("cde".getBytes(StandardCharsets.UTF_8));
 
         // returned size includes the delimiter that precedes the second record
         assertEquals(3 + DELIM.length, written);

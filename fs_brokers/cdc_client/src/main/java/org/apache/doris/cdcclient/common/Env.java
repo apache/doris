@@ -28,12 +28,14 @@ import org.apache.doris.job.cdc.request.WriteRecordRequest;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 import com.google.common.base.Preconditions;
 import lombok.Getter;
@@ -44,6 +46,7 @@ import org.slf4j.LoggerFactory;
 public class Env {
     private static final Logger LOG = LoggerFactory.getLogger(Env.class);
     private static volatile Env INSTANCE;
+    @Getter private final CdcResourceManager cdcResourceManager = new CdcResourceManager();
     private final Map<String, JobContext> jobContexts;
     private final Map<String, Lock> jobLocks;
     private final Map<String, SlotDropTask> pendingSlotDrops;
@@ -56,13 +59,27 @@ public class Env {
         this.jobContexts = new ConcurrentHashMap<>();
         this.jobLocks = new ConcurrentHashMap<>();
         this.pendingSlotDrops = new ConcurrentHashMap<>();
+        // Slow source cleanup (e.g. dropping a PG slot) must not block reader exit checks.
         this.backgroundCleaner =
-                Executors.newSingleThreadScheduledExecutor(
+                Executors.newScheduledThreadPool(
+                        2,
                         r -> {
                             Thread t = new Thread(r, "cdc-background-cleaner");
                             t.setDaemon(true);
                             return t;
                         });
+        // A fetcher may terminate after close returns without another poll to release its slot.
+        this.backgroundCleaner.scheduleWithFixedDelay(
+                () -> {
+                    try {
+                        cdcResourceManager.releaseTerminatedReaders();
+                    } catch (RuntimeException failure) {
+                        LOG.warn("Failed to check closing CDC snapshot readers", failure);
+                    }
+                },
+                1,
+                1,
+                TimeUnit.SECONDS);
         this.backgroundCleaner.scheduleWithFixedDelay(
                 this::runBackgroundCleanup,
                 Constants.BACKGROUND_CLEANUP_INTERVAL_MS,
@@ -127,7 +144,8 @@ public class Env {
      * Get-or-create this job's reader and claim ownership for {@code taskId} atomically under the
      * per-job lock, so a concurrent stale release cannot stop a reader this task is about to use.
      */
-    public SourceReader getReaderAndClaim(JobBaseConfig jobConfig, String taskId) {
+    public SourceReader getReaderAndClaim(
+            JobBaseConfig jobConfig, String taskId, BooleanSupplier cancelled) {
         if (jobConfig.getFrontendAddress() != null && !jobConfig.getFrontendAddress().isEmpty()) {
             this.feMasterAddress = jobConfig.getFrontendAddress();
         }
@@ -139,6 +157,10 @@ public class Env {
         SourceReader reader;
         lock.lock();
         try {
+            // A retry may have been superseded while waiting for this job's lock.
+            if (cancelled.getAsBoolean()) {
+                throw new CancellationException("Reader claim cancelled for task " + taskId);
+            }
             JobContext context = jobContexts.get(jobId);
             if (context != null
                     && (jobConfig instanceof FetchRecordRequest
@@ -290,8 +312,7 @@ public class Env {
 
     // Release (keep slot) readers FE no longer drives; maxIntervalMs<=0 = untracked (e.g. TVF),
     // skip.
-    private void releaseIdleReaders() {
-        long now = System.currentTimeMillis();
+    void releaseIdleReaders(long now) {
         for (String jobId : jobContexts.keySet()) {
             Lock lock = jobLocks.get(jobId);
             if (lock == null || !lock.tryLock()) {
@@ -309,6 +330,12 @@ public class Env {
                                 (long) Constants.IDLE_READER_TIMEOUT_MULTIPLIER
                                         * context.maxIntervalMs,
                                 Constants.IDLE_READER_MIN_TIMEOUT_MS);
+                // Allow time for admission and startup only until the first snapshot poll.
+                if (context.jobConfig instanceof WriteRecordRequest request
+                        && context.reader instanceof AbstractCdcSourceReader reader
+                        && reader.isPreparingSnapshot()) {
+                    timeout = Math.max(timeout, request.getTaskTimeoutMs());
+                }
                 if (now - context.lastAliveTime <= timeout) {
                     continue;
                 }
@@ -336,8 +363,9 @@ public class Env {
     // Each chore is guarded independently: one failing must not skip the other, and an uncaught
     // throwable here would silently cancel the whole periodic task.
     private void runBackgroundCleanup() {
+        cdcResourceManager.retryClosingReaders();
         try {
-            releaseIdleReaders();
+            releaseIdleReaders(System.currentTimeMillis());
         } catch (Exception e) {
             LOG.warn("releaseIdleReaders failed", e);
         }

@@ -18,9 +18,12 @@
 package org.apache.doris.cdcclient.controller;
 
 import org.apache.doris.cdcclient.common.Env;
+import org.apache.doris.cdcclient.exception.CommonException;
+import org.apache.doris.cdcclient.exception.StreamException;
 import org.apache.doris.cdcclient.model.rest.RestResponse;
 import org.apache.doris.cdcclient.service.PipelineCoordinator;
 import org.apache.doris.cdcclient.source.reader.SourceReader;
+import org.apache.doris.cdcclient.utils.ConfigUtil;
 import org.apache.doris.job.cdc.request.CompareOffsetRequest;
 import org.apache.doris.job.cdc.request.FetchEndOffsetRequest;
 import org.apache.doris.job.cdc.request.FetchRecordRequest;
@@ -31,6 +34,9 @@ import org.apache.doris.job.cdc.response.FetchEndOffsetResult;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 
+import java.io.IOException;
+
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,6 +46,10 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.NativeWebRequest;
+import org.springframework.web.context.request.async.DeferredResult;
+import org.springframework.web.context.request.async.DeferredResultProcessingInterceptor;
+import org.springframework.web.context.request.async.WebAsyncUtils;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 @RestController
@@ -84,13 +94,75 @@ public class ClientController {
     }
 
     @RequestMapping(path = "/api/fetchRecordStream", method = RequestMethod.POST)
-    public StreamingResponseBody fetchRecordStream(
-            @RequestBody FetchRecordRequest recordReq, HttpServletResponse response)
+    public Object fetchRecordStream(
+            @RequestBody FetchRecordRequest recordReq,
+            HttpServletRequest request,
+            HttpServletResponse response)
             throws Exception {
+        LOG.info(
+                "Fetch record request with meta {}, jobId={}, taskId={}",
+                recordReq.getMeta(),
+                recordReq.getJobId(),
+                recordReq.getTaskId());
         // Spring MVC 7.0.11 suppresses flush on the callback stream. Flush before reader cleanup.
+        if (ConfigUtil.isJobDrivenTvf(recordReq.getJobId())) {
+            return deferJobTvfResponse(recordReq, request, response);
+        }
         var servletOutput = response.getOutputStream();
         StreamingResponseBody body = pipelineCoordinator.fetchRecordStream(recordReq);
-        return ignored -> body.writeTo(servletOutput);
+        return (StreamingResponseBody) ignored -> body.writeTo(servletOutput);
+    }
+
+    private DeferredResult<Void> deferJobTvfResponse(
+            FetchRecordRequest recordReq,
+            HttpServletRequest request,
+            HttpServletResponse servletResponse) {
+        // Submit only after Servlet async processing starts, without occupying an MVC worker.
+        WebAsyncUtils.getAsyncManager(request)
+                .registerDeferredResultInterceptor(
+                        ClientController.class,
+                        new DeferredResultProcessingInterceptor() {
+                            @Override
+                            public <T> void preProcess(
+                                    NativeWebRequest webRequest, DeferredResult<T> response)
+                                    throws IOException {
+                                startJobTvf(recordReq, servletResponse, response);
+                            }
+                        });
+        return new DeferredResult<>();
+    }
+
+    private void startJobTvf(
+            FetchRecordRequest request,
+            HttpServletResponse servletResponse,
+            DeferredResult<?> response)
+            throws IOException {
+        var task = pipelineCoordinator.submitJobTvf(request, servletResponse.getOutputStream());
+        String taskId = request.getTaskId();
+        Runnable cancel = () -> pipelineCoordinator.cancelJobTvf(taskId, task);
+        response.onTimeout(
+                () -> {
+                    String reason = pipelineCoordinator.getJobTvfWaitReason(taskId, task);
+                    if (!reason.isEmpty() && !servletResponse.isCommitted()) {
+                        // Cancelling the task also completes its future. Publish the timeout first.
+                        response.setErrorResult(
+                                new CommonException("CDC job TVF timed out. " + reason));
+                    }
+                    cancel.run();
+                });
+        response.onError(error -> cancel.run());
+        response.onCompletion(cancel);
+        task.whenComplete(
+                (ignored, failure) -> {
+                    if (failure == null) {
+                        response.setResult(null);
+                    } else if (failure instanceof CommonException
+                            || failure instanceof StreamException) {
+                        response.setErrorResult(failure);
+                    } else {
+                        response.setErrorResult(new StreamException(failure));
+                    }
+                });
     }
 
     /** Fetch records from source reader and Write records to backend */
@@ -140,6 +212,7 @@ public class ClientController {
     public Object close(@RequestBody JobBaseConfig jobConfig) {
         String jobId = jobConfig.getJobId();
         LOG.info("Closing job {}", jobId);
+        pipelineCoordinator.cancelTask(jobId, null);
         Env env = Env.getCurrentEnv();
         // Don't rebuild a reader to close it; an absent reader (owner BE gone) just needs its slot
         // dropped.
@@ -165,6 +238,7 @@ public class ClientController {
     public Object releaseReader(
             @PathVariable("taskId") String taskId, @RequestBody JobBaseConfig jobConfig) {
         LOG.info("Releasing reader (keep slot) for job {} task {}", jobConfig.getJobId(), taskId);
+        pipelineCoordinator.cancelTask(jobConfig.getJobId(), taskId);
         Env env = Env.getCurrentEnv();
         // Only the owning task may release; detach removes the context under the per-job lock so a
         // racing claim rebuilds a fresh reader, and a stale RPC is a no-op.
@@ -176,7 +250,7 @@ public class ClientController {
                     taskId);
             return RestResponse.success(true);
         }
-        // Upstream-only: stop engine, keep slot. Loader is job-scoped, cleaned up by /api/close.
+        // Stop the engine but keep the replication slot for the next task.
         reader.release(jobConfig);
         return RestResponse.success(true);
     }

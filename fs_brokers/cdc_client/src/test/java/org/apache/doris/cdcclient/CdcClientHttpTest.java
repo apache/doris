@@ -18,12 +18,16 @@
 package org.apache.doris.cdcclient;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIOException;
+import static org.awaitility.Awaitility.await;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import org.apache.doris.cdcclient.common.Env;
+import org.apache.doris.cdcclient.exception.StreamException;
 import org.apache.doris.cdcclient.model.rest.RestResponse;
 import org.apache.doris.cdcclient.service.PipelineCoordinator;
 import org.apache.doris.job.cdc.request.FetchRecordRequest;
@@ -34,6 +38,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.SpringApplication;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Primary;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -41,12 +46,15 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -61,7 +69,9 @@ class CdcClientHttpTest {
     static void startServer() {
         context =
                 new SpringApplication(CdcClientApplication.class, ProbeController.class, StreamCoordinator.class)
-                        .run("--server.address=127.0.0.1", "--server.port=0");
+                        .run("--server.address=127.0.0.1", "--server.port=0",
+                                "--spring.task.execution.pool.core-size=1",
+                                "--spring.mvc.async.request-timeout=3s");
         baseUrl = "http://127.0.0.1:" + context.getEnvironment().getProperty("local.server.port");
     }
 
@@ -128,9 +138,140 @@ class CdcClientHttpTest {
         }
     }
 
+    @Test
+    void jobTvfStreamsWithBusyMvcWorkerAndRejectsDuplicateRequest() throws Exception {
+        var mvc = context.getBean("applicationTaskExecutor", ThreadPoolTaskExecutor.class);
+        CountDownLatch resume = new CountDownLatch(1);
+        var busy = mvc.submit(() -> resume.await(20, TimeUnit.SECONDS));
+        var coordinator = context.getBean(StreamCoordinator.class);
+        coordinator.streams.put("active", output -> writeTwoRows(output, resume));
+        var request = jobRequest("active");
+        try {
+            var response = CLIENT.send(request, HttpResponse.BodyHandlers.ofLines());
+            assertThat(response.statusCode()).isEqualTo(200);
+            try (var lines = response.body()) {
+                var rows = lines.iterator();
+                assertThat(rows.next()).isEqualTo("{\"id\":1}");
+                assertThat(busy.isDone()).isFalse();
+                var duplicate = CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
+                assertThat(duplicate.statusCode()).isEqualTo(500);
+                assertThat(duplicate.body()).contains("CDC task already active");
+                resume.countDown();
+                assertThat(rows.next()).isEqualTo("{\"id\":2}");
+                assertThat(rows.hasNext()).isFalse();
+            }
+        } finally {
+            resume.countDown();
+        }
+    }
+
+    @Test
+    void jobTvfReportsPreparationFailure() throws Exception {
+        var response = post("/api/fetchRecordStream", """
+                {"jobId":"68168003","taskId":"invalid-meta","dataSource":"POSTGRES",
+                 "config":{},"meta":{"splits":[]}}
+                """);
+        assertThat(response.statusCode()).isEqualTo(500);
+        assertThat(response.body()).contains("Invalid meta format: 'splits' array is empty");
+    }
+
+    @Test
+    void jobTvfTimeoutRemovesWaitingTask() throws Exception {
+        var coordinator = context.getBean(StreamCoordinator.class);
+        var resources = Env.getCurrentEnv().getCdcResourceManager();
+        try (var holder = resources.newSnapshotQuota("holder")) {
+            assertThat(holder.tryAcquireReaderSlots(Integer.MAX_VALUE)).isPositive();
+            coordinator.streams.put("waiting", output -> {
+                try (var quota = resources.newSnapshotQuota("68168004")) {
+                    quota.acquireReaderSlots(1, "waiting");
+                }
+            });
+            var response = CLIENT.sendAsync(jobRequest("waiting"), HttpResponse.BodyHandlers.ofString());
+            await().atMost(Duration.ofSeconds(2)).untilAsserted(() ->
+                    assertThat(coordinator.getTaskStatus("waiting").getFailReason()).contains("reader memory quota"));
+            var timeout = response.get(10, TimeUnit.SECONDS);
+            assertThat(timeout.statusCode()).isGreaterThanOrEqualTo(500);
+            assertThat(timeout.body()).contains("Waiting for CDC snapshot reader memory quota");
+            await().atMost(Duration.ofSeconds(2)).until(() -> !resources.isWaitingForSnapshot("waiting"));
+            assertThat(coordinator.getTaskStatus("waiting").getFailReason()).isEmpty();
+        }
+
+        // Let the single snapshot worker finish unregistering the cancelled task.
+        coordinator.streams.put("barrier", output -> {});
+        assertThat(CLIENT.send(jobRequest("barrier"), HttpResponse.BodyHandlers.ofString()).statusCode())
+                .isEqualTo(200);
+        // A timed-out request must not keep the task id registered.
+        coordinator.streams.put("waiting", output -> {});
+        var retry = CLIENT.send(jobRequest("waiting"), HttpResponse.BodyHandlers.ofString());
+        assertThat(retry.statusCode()).isEqualTo(200);
+        assertThat(retry.body()).isEmpty();
+    }
+
+    @Test
+    void jobTvfStopsWritingAfterClientDisconnects() throws Exception {
+        var coordinator = context.getBean(StreamCoordinator.class);
+        CountDownLatch disconnected = new CountDownLatch(1);
+        CountDownLatch stopped = new CountDownLatch(1);
+        coordinator.streams.put("disconnect", output -> {
+            output.write('1');
+            output.flush();
+            try {
+                if (disconnected.await(10, TimeUnit.SECONDS)) {
+                    // A small write may fit in the socket buffer even after the client closed.
+                    byte[] chunk = new byte[8192];
+                    for (int i = 0; i < 1024; i++) {
+                        output.write(chunk);
+                    }
+                    output.flush();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                stopped.countDown();
+                throw new StreamException(e);
+            } catch (IOException e) {
+                stopped.countDown();
+                throw e;
+            }
+        });
+        var response = CLIENT.send(jobRequest("disconnect"), HttpResponse.BodyHandlers.ofInputStream());
+        try (var input = response.body()) {
+            assertThat(input.read()).isEqualTo((int) '1');
+        } finally {
+            disconnected.countDown();
+        }
+        assertThat(stopped.await(2, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void jobTvfFailureAfterFlushDoesNotReturnNormalEof() throws Exception {
+        var coordinator = context.getBean(StreamCoordinator.class);
+        coordinator.streams.put("failed", output -> {
+            output.write('1');
+            output.flush();
+            throw new StreamException("stream failed after first byte");
+        });
+        var response = CLIENT.send(jobRequest("failed"), HttpResponse.BodyHandlers.ofInputStream());
+        assertThat(response.statusCode()).isEqualTo(200);
+        try (var input = response.body()) {
+            assertThat(input.read()).isEqualTo((int) '1');
+            assertThatIOException().isThrownBy(input::readAllBytes);
+        }
+    }
+
+    private HttpRequest jobRequest(String taskId) {
+        return HttpRequest.newBuilder(URI.create(baseUrl + "/api/fetchRecordStream"))
+                .timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("""
+                        {"jobId":"68168004","taskId":"%s","meta":{"splits":[]}}
+                        """.formatted(taskId)))
+                .build();
+    }
+
     @Primary
     static class StreamCoordinator extends PipelineCoordinator {
         final CountDownLatch resume = new CountDownLatch(1);
+        final Map<String, StreamingResponseBody> streams = new ConcurrentHashMap<>();
 
         StreamCoordinator() {
             super(1);
@@ -138,20 +279,36 @@ class CdcClientHttpTest {
 
         @Override
         public StreamingResponseBody fetchRecordStream(FetchRecordRequest request) {
-            return output -> {
-                output.write("{\"id\":1}\n".getBytes(StandardCharsets.UTF_8));
-                output.flush();
-                try {
-                    if (!resume.await(20, TimeUnit.SECONDS)) {
-                        throw new IOException("First row was not received before cleanup");
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException(e);
-                }
-                output.write("{\"id\":2}\n".getBytes(StandardCharsets.UTF_8));
-            };
+            return output -> writeTwoRows(output, resume);
         }
+
+        @Override
+        protected void streamJobTvf(FetchRecordRequest request, OutputStream output) {
+            StreamingResponseBody stream = streams.get(request.getTaskId());
+            if (stream == null) {
+                super.streamJobTvf(request, output);
+                return;
+            }
+            try {
+                stream.writeTo(output);
+            } catch (IOException e) {
+                throw new StreamException(e);
+            }
+        }
+    }
+
+    private static void writeTwoRows(OutputStream output, CountDownLatch resume) throws IOException {
+        output.write("{\"id\":1}\n".getBytes(StandardCharsets.UTF_8));
+        output.flush();
+        try {
+            if (!resume.await(20, TimeUnit.SECONDS)) {
+                throw new IOException("First row was not received before cleanup");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException(e);
+        }
+        output.write("{\"id\":2}\n".getBytes(StandardCharsets.UTF_8));
     }
 
     private HttpResponse<String> get(String path) throws Exception {
