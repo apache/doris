@@ -18,7 +18,6 @@
 #pragma once
 
 #include <gen_cpp/internal_service.pb.h>
-#include <pdqsort.h>
 
 #include <algorithm>
 #include <array>
@@ -41,6 +40,7 @@
 #include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exec/runtime_filter/utils.h"
 #include "exprs/filter_base.h"
+#include "util/sort.h"
 
 namespace doris {
 #include "common/compile_check_begin.h"
@@ -690,7 +690,7 @@ public:
 
     uint64_t get_digest(uint64_t seed) override {
         std::vector<ElementType> elems(_set.begin(), _set.end());
-        pdqsort(elems.begin(), elems.end());
+        doris::sort(elems.begin(), elems.end(), doris::Less<ElementType> {});
         if constexpr (std::is_same_v<ElementType, bool>) {
             for (bool v : elems) {
                 seed = HashUtil::crc_hash64(&v, sizeof(v), seed);
@@ -945,7 +945,7 @@ public:
 
     uint64_t get_digest(uint64_t seed) override {
         std::vector<StringRef> elems(_set.begin(), _set.end());
-        pdqsort(elems.begin(), elems.end());
+        doris::sort(elems.begin(), elems.end());
 
         for (const auto& v : elems) {
             seed = HashUtil::crc_hash64(v.data, (uint32_t)v.size, seed);
@@ -1191,7 +1191,7 @@ public:
 
     uint64_t get_digest(uint64_t seed) override {
         std::vector<StringRef> elems(_set.begin(), _set.end());
-        pdqsort(elems.begin(), elems.end());
+        doris::sort(elems.begin(), elems.end());
 
         for (const auto& v : elems) {
             seed = HashUtil::crc_hash64(v.data, (uint32_t)v.size, seed);
