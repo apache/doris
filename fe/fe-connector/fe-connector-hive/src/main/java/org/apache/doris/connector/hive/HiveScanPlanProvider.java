@@ -139,6 +139,8 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         if (request.isPartitionsPrunedToEmpty()) {
             return Collections.emptyList();
         }
+        // The reusable file plan does not encode backend capabilities or projected columns.
+        validateAvroProjection(session, request);
         if (session == null || !session.isExternalScanTaskReuseEnabled()) {
             return doPlanScan(session, request);
         }
@@ -181,8 +183,6 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         HiveFileFormat fileFormat = HiveFileFormat.detect(
                 hiveHandle.getInputFormat(), hiveHandle.getSerializationLib(),
                 readHiveJsonInOneColumn(session), hiveHandle.isFirstColumnString());
-        validateAvroProjection(session, request);
-
 
         // Typed FE pruning can leave an unfiltered handle when its full view was preloaded before planner
         // locks. Honor those names directly: do not enumerate or reselect the full partition universe here.
@@ -286,6 +286,10 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         HiveTableHandle handle = (HiveTableHandle) request.getTableHandle();
         HiveFileFormat format = HiveFileFormat.detect(handle.getInputFormat(), handle.getSerializationLib(),
                 readHiveJsonInOneColumn(session), handle.isFirstColumnString());
+        if (format == HiveFileFormat.AVRO && !request.allBackendsSupport("native-avro-reader")) {
+            throw new DorisConnectorException("Hive Avro reads require native-avro-reader support "
+                    + "on all selected backends");
+        }
         HiveAvroSchemaPolicy.validate(handle, format,
                 request.isCountStarOnly() && request.getFilter().isEmpty()
                         ? Collections.emptyList() : request.getColumns());

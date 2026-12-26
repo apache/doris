@@ -20,10 +20,8 @@ suite("test_mysql_jdbc_statistics", "p0,external") {
     logger.info("enabled " + enabled)
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     String mysql_port = context.config.otherConfigs.get("mysql_57_port");
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
         String catalog_name = "test_mysql_jdbc_statistics";
 
         sql """create catalog if not exists ${catalog_name} properties(

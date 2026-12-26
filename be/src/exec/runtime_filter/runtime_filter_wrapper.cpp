@@ -32,6 +32,9 @@ std::shared_ptr<HybridSetBase> create_runtime_in_set(PrimitiveType type, bool nu
     if (type == TYPE_INT) {
         return std::make_shared<RuntimeInt32Set>(null_aware);
     }
+    if (type == TYPE_BIGINT) {
+        return std::make_shared<RuntimeInt64Set>(null_aware);
+    }
     return std::shared_ptr<HybridSetBase>(create_set(type, null_aware));
 }
 

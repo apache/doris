@@ -22,7 +22,7 @@ suite("test_non_nullable_jdbc_mtmv", "p0,external") {
     sql """CREATE TABLE non_nullable_jdbc_base (id INT NULL)
         DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")"""
     sql "INSERT INTO non_nullable_jdbc_base VALUES (1), (2), (3)"
-    String driver = "https://${getS3BucketName()}.${getS3Endpoint()}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+    String driver = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     String db = context.dbName
     sql "DROP CATALOG IF EXISTS non_nullable_mv_jdbc"
     sql """CREATE CATALOG non_nullable_mv_jdbc PROPERTIES (

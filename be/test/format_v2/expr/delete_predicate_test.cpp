@@ -28,7 +28,9 @@
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/vslot_ref.h"
 #include "runtime/descriptors.h"
+#include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
 
 namespace doris::format {
@@ -187,7 +189,28 @@ TEST_F(DeletePredicateTest, LifecycleAndDebugString) {
     status = delete_predicate.open(nullptr, &context,
                                    FunctionContext::FunctionStateScope::THREAD_LOCAL);
     ASSERT_TRUE(status.ok()) << status;
+    EXPECT_FALSE(delete_predicate.ready_status().ok());
     delete_predicate.close(&context, FunctionContext::FunctionStateScope::THREAD_LOCAL);
+}
+
+TEST_F(DeletePredicateTest, OpensRowPositionBeforeCloning) {
+    MockRuntimeState state;
+    const std::vector<int64_t> deleted_rows {1};
+    auto predicate = std::make_shared<DeletePredicate>(deleted_rows);
+    auto row_id = VSlotRef::create_shared(0, 0, -1, std::make_shared<DataTypeInt64>(), "row_id");
+    predicate->add_child(row_id);
+    auto context = VExprContext::create_shared(predicate);
+    ASSERT_TRUE(context->prepare(&state, RowDescriptor()).ok());
+    ASSERT_TRUE(context->open(&state).ok());
+    EXPECT_TRUE(predicate->ready_status().ok());
+    EXPECT_TRUE(row_id->ready_status().ok());
+
+    VExprContextSPtr clone;
+    ASSERT_TRUE(context->clone(&state, clone).ok());
+    auto block = make_block({0, 1, 2});
+    int result_column_id = -1;
+    ASSERT_TRUE(clone->execute(&block, &result_column_id).ok());
+    EXPECT_EQ(result_column_data(block, result_column_id), std::vector<UInt8>({0, 1, 0}));
 }
 
 } // namespace doris::format

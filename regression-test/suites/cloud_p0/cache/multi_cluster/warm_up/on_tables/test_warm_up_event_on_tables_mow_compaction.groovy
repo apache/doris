@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.Http
 import groovy.json.JsonSlurper
 import org.apache.doris.regression.suite.ClusterOptions
 import org.apache.doris.regression.util.WarmupMetricsUtils
@@ -38,7 +39,7 @@ suite('test_warm_up_event_on_tables_mow_compaction', 'docker') {
     options.beNum = 1
 
     def httpJson = { String method, String url, int readTimeoutMs = 180000 ->
-        def conn = new URL(url).openConnection()
+        def conn = Http.opsRequest(url).openConnection()
         conn.setRequestMethod(method)
         conn.setConnectTimeout(10000)
         conn.setReadTimeout(readTimeoutMs)

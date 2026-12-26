@@ -77,7 +77,7 @@ Status decode_map_orc_values(const DataTypeSerDeSPtr& key_serde,
     auto key_view =
             orc_serde_utils::make_child_orc_view(orc_view, file_key_type, selected_key_type,
                                                  orc_map->keys.get(), child_rows, child_selection);
-    RETURN_IF_ERROR(orc_serde_utils::read_orc_child_column(key_serde, key_column, key_view));
+    RETURN_IF_ERROR(orc_serde_utils::read_orc_column(key_serde, key_column, key_view));
     map_column.get_keys_ptr() = std::move(key_column);
     const auto* file_value_type = orc_view.file_type->getSubtype(1);
     const auto* selected_value_type = orc_view.selected_type->getSubtype(1);
@@ -89,7 +89,7 @@ Status decode_map_orc_values(const DataTypeSerDeSPtr& key_serde,
             orc_view.selected_rows == nullptr ? element_size
                                               : static_cast<size_t>(orc_map->elements->numElements),
             child_selection);
-    RETURN_IF_ERROR(orc_serde_utils::read_orc_child_column(value_serde, value_column, value_view));
+    RETURN_IF_ERROR(orc_serde_utils::read_orc_column(value_serde, value_column, value_view));
     map_column.get_values_ptr() = std::move(value_column);
     return Status::OK();
 }

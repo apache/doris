@@ -38,8 +38,7 @@ suite("test_mow_cumulative_compaction_multi_output_segments", "nonConcurrent") {
     def readBeConfig = { String backendId, String configName ->
         def host = backendIdToHost[backendId]
         def port = backendIdToHttpPort[backendId]
-        def (code, out, err) = curl(
-                "GET", "http://${host}:${port}/api/show_config?conf_item=${configName}")
+        def (code, out, err) = show_be_config(host, port, configName)
         assertEquals(0, code)
         def configs = parseJson(out)
         assertEquals(1, configs.size())
@@ -51,8 +50,7 @@ suite("test_mow_cumulative_compaction_multi_output_segments", "nonConcurrent") {
         backendIdToHost.keySet().each { String backendId ->
             def host = backendIdToHost[backendId]
             def port = backendIdToHttpPort[backendId]
-            def (code, out, err) = curl(
-                    "POST", "http://${host}:${port}/api/update_config?${configName}=${value}")
+            def (code, out, err) = update_be_config(host, port, configName, value)
             assertEquals(0, code)
             assertTrue(out.contains("OK"), "failed to set ${configName}=${value}: ${out}, ${err}")
         }
@@ -70,8 +68,7 @@ suite("test_mow_cumulative_compaction_multi_output_segments", "nonConcurrent") {
             def host = backendIdToHost[backendId]
             def port = backendIdToHttpPort[backendId]
             configs.each { String configName, String value ->
-                def (code, out, err) = curl(
-                        "POST", "http://${host}:${port}/api/update_config?${configName}=${value}")
+                def (code, out, err) = update_be_config(host, port, configName, value)
                 assertEquals(0, code)
                 assertTrue(out.contains("OK"),
                         "failed to reset ${configName}=${value}: ${out}, ${err}")
@@ -207,9 +204,7 @@ suite("test_mow_cumulative_compaction_multi_output_segments", "nonConcurrent") {
     }
 
     def getLocalDeleteBitmap = { def backend, String tabletId ->
-        def (code, out, err) = curl(
-                "GET",
-                "http://${backend.Host}:${backend.HttpPort}" +
+        def (code, out, err) = opsGet("http://${backend.Host}:${backend.HttpPort}" +
                         "/api/delete_bitmap/count_local?verbose=true&tablet_id=${tabletId}")
         logger.info("Get local delete bitmap: code=${code}, out=${out}, err=${err}")
         assertEquals(0, code)

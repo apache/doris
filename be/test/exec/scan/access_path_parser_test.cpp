@@ -346,6 +346,78 @@ TEST(AccessPathParserTest, StructAccessPathMatrix) {
     }
 }
 
+TEST(AccessPathParserTest, NumericStructNamesKeepTheirDeclaredIds) {
+    auto number = std::make_shared<DataTypeInt32>();
+    auto type = std::make_shared<DataTypeStruct>(DataTypes {number, number, number},
+                                                 Strings {"123", "17", "007"});
+    auto schema = field(100, "s", type,
+                        {field(17, "123", number, {}, {"old"}, true), field(18, "17", number),
+                         field(19, "007", number)});
+    for (const auto& path : {data_access_path({"s"}), data_access_path({"s", "123"})}) {
+        auto column = root_column(100, "s", type);
+        ASSERT_TRUE(AccessPathParser::build_nested_children(
+                            &column, std::vector<TColumnAccessPath> {path}, &schema)
+                            .ok());
+        ASSERT_FALSE(column.children.empty());
+        expect_child(column.children.front(), 17, "123");
+        EXPECT_TRUE(column.children.front().has_name_mapping);
+        if (path.data_access_path.path.size() == 1) {
+            ASSERT_EQ(column.children.size(), 3);
+            expect_child(column.children[1], 18, "17");
+            expect_child(column.children[2], 19, "007");
+        }
+    }
+    auto by_name = root_column(100, "s", type);
+    ASSERT_TRUE(AccessPathParser::build_nested_children(
+                        &by_name, std::vector<TColumnAccessPath> {data_access_path({"s", "17"})},
+                        &schema)
+                        .ok());
+    ASSERT_EQ(by_name.children.size(), 1);
+    expect_child(by_name.children[0], 18, "17");
+    auto by_id = root_column(100, "s", type);
+    ASSERT_TRUE(AccessPathParser::build_nested_children(
+                        &by_id, std::vector<TColumnAccessPath> {data_access_path({"100", "17"})},
+                        &schema)
+                        .ok());
+    ASSERT_EQ(by_id.children.size(), 1);
+    expect_child(by_id.children[0], 17, "123");
+}
+
+TEST(AccessPathParserTest, NumericRootPreservesExplicitIdsInsideContainers) {
+    auto number = std::make_shared<DataTypeInt32>();
+    auto item =
+            std::make_shared<DataTypeStruct>(DataTypes {number, number}, Strings {"value", "17"});
+    auto value = field(17, "value", number);
+    value.initial_default_value = "56";
+    auto nested = field(10, "element", item, {value, field(18, "17", number)});
+    auto array = std::make_shared<DataTypeArray>(item);
+    auto map = std::make_shared<DataTypeMap>(number, item);
+    for (bool is_map : {false, true}) {
+        DataTypePtr type = is_map ? DataTypePtr(map) : DataTypePtr(array);
+        auto schema = field(1, "1", type, {nested});
+        if (is_map) {
+            schema.children[0].name = "value";
+            schema.children.insert(schema.children.begin(), field(9, "key", number));
+        }
+        for (bool whole : {false, true}) {
+            auto column = root_column(1, "1", type);
+            auto path = whole ? data_access_path({"1"})
+                              : data_access_path({"1", is_map ? "VALUES" : "*", "17"});
+            ASSERT_TRUE(AccessPathParser::build_nested_children(
+                                &column, std::vector<TColumnAccessPath> {path}, &schema)
+                                .ok());
+            ASSERT_FALSE(column.children.empty());
+            const auto& children = column.children.back().children;
+            ASSERT_EQ(children.size(), whole ? 2 : 1);
+            expect_child(children[0], 17, "value");
+            EXPECT_EQ(children[0].initial_default_value, "56");
+            if (whole) {
+                expect_child(children[1], 18, "17");
+            }
+        }
+    }
+}
+
 TEST(AccessPathParserTest, CurrentStructNameTakesPriorityOverHistoricalAlias) {
     auto int_type = std::make_shared<DataTypeInt32>();
     auto struct_type = std::make_shared<DataTypeStruct>(DataTypes {int_type, int_type},

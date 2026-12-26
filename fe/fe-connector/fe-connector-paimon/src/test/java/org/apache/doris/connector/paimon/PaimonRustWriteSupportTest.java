@@ -33,6 +33,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -42,6 +43,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 public class PaimonRustWriteSupportTest {
     private AppendOnlyFileStoreTable table(String location, DataField... fields) {
@@ -52,6 +54,136 @@ public class PaimonRustWriteSupportTest {
                 Collections.emptyList(), Collections.emptyList(), options, null);
         return new AppendOnlyFileStoreTable(LocalFileIO.create(), new Path(location), schema,
                 CatalogEnvironment.empty());
+    }
+
+    private static FileStoreTable writeTable(List<DataField> fields, List<String> partitions,
+            List<String> primaryKeys, Map<String, String> options) {
+        TableSchema schema = new TableSchema(1, fields, fields.size() - 1, partitions, primaryKeys, options, "");
+        return FileStoreTableFactory.create(LocalFileIO.create(), new Path("file:/warehouse/events"), schema);
+    }
+
+    private static Optional<String> reason(FileStoreTable table) {
+        return PaimonRustWriteSupport.unsupportedReason(table, table.schema().fieldNames(), Map.of());
+    }
+
+    @Test
+    public void testDefaultedKeysAndUpdateEvents() {
+        DataField id = DataTypes.FIELD(0, "id", DataTypes.INT().notNull());
+        DataField seq = DataTypes.FIELD(1, "seq", DataTypes.INT().notNull()).newDefaultValue("42");
+        Map<String, String> fixed = Map.of("bucket", "2", "bucket-key", "id", "write-only", "true");
+        // Keep compaction out of the test and isolate primary keys from bucket keys.
+        Assertions.assertEquals(Optional.of("schema_defaults"),
+                reason(writeTable(List.of(id, seq), List.of(), List.of("id", "seq"), fixed)));
+        Assertions.assertEquals(Optional.of("schema_defaults"),
+                reason(writeTable(List.of(id.newDefaultValue("42")), List.of(), List.of(), fixed)));
+        Assertions.assertEquals(Optional.empty(), reason(writeTable(List.of(id, seq), List.of(), List.of(), fixed)));
+
+        List<DataField> events = List.of(id, DataTypes.FIELD(1, "seq", DataTypes.INT()).newDefaultValue("42"),
+                DataTypes.FIELD(2, "op", DataTypes.STRING()));
+        FileStoreTable table = writeTable(events, List.of(), List.of("id"), fixed);
+        table.options().put("sequence.field", "seq");
+        Assertions.assertEquals(Optional.empty(), reason(table));
+        table.options().put("rowkind.field", "op");
+        Assertions.assertEquals(Optional.of("schema_defaults"), reason(table));
+    }
+
+    @Test
+    public void testFileOptionsAndChangelogInheritance() {
+        List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "v", DataTypes.INT()));
+        FileStoreTable table = writeTable(fields, List.of(), List.of("id"),
+                Map.of("bucket", "1", "write-only", "true",
+                        "changelog-producer", "input", "file.format", "parquet", "file.compression", "none"));
+        Map<String, String> options = table.options();
+        for (Map.Entry<String, String> override : Map.of("file.format.per.level", "0:orc",
+                "file.compression.per.level", "0:zstd", "file.suffix.include.compression", "true",
+                "parquet.compression", "zstd", "parquet.compression#v", "zstd").entrySet()) {
+            options.put(override.getKey(), override.getValue());
+            Assertions.assertEquals(Optional.of("table_option:" + override.getKey()), reason(table));
+            options.remove(override.getKey());
+        }
+        // Paimon decodes dotted keys and serialized maps as the same level override.
+        for (String key : List.of("file.format.per.level", "file.compression.per.level")) {
+            options.put(key + ".0", key.equals("file.format.per.level") ? "orc" : "zstd");
+            Assertions.assertEquals(Optional.of("table_option:" + key), reason(table));
+            options.remove(key + ".0");
+        }
+        options.put("file.suffix.include.compression", "false");
+        Assertions.assertEquals(Optional.empty(), reason(table));
+        options.put("file.format", "orc");
+        options.put("file.compression", "uncompressed");
+        Assertions.assertEquals(Optional.empty(), reason(table));
+        options.put("changelog-file.compression", "zlib");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"), reason(table));
+        options.put("changelog-file.format", "parquet");
+        options.put("changelog-file.compression", "snappy");
+        Assertions.assertEquals(Optional.empty(), reason(table));
+        options.put("file.format.per.level", "0:parquet");
+        Assertions.assertEquals(Optional.of("table_option:file.format.per.level"), reason(table));
+    }
+
+    @Test
+    public void testSharedMapValidatesInactiveChangelog() {
+        FileStoreTable table = table("file:/warehouse/events",
+                DataTypes.FIELD(0, "tags", DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT())));
+        table.options().put("fields.tags.map.storage-layout", "shared-shredding");
+        table.options().put("changelog-file.format", "parquet");
+        Assertions.assertEquals(Optional.empty(), reason(table));
+        table.options().put("changelog-file.format", "orc");
+        Assertions.assertEquals(Optional.of("shared_map_format"), reason(table));
+    }
+
+    @Test
+    public void testUnbudgetedNativeState() {
+        FileStoreTable large = table("file:/warehouse/events",
+                DataTypes.FIELD(0, "v", DataTypes.STRING()).newDefaultValue("'" + "x".repeat(32768) + "'"));
+        Assertions.assertEquals(Optional.of("schema_defaults"), reason(large));
+        List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "pt", DataTypes.STRING().notNull()));
+        Map<String, String> options = Map.of("bucket", "-1", "write-only", "true",
+                "file.format", "orc", "file.compression", "none");
+        Assertions.assertEquals(Optional.of("cross_partition_index"),
+                reason(writeTable(fields, List.of("pt"), List.of("id"), options)));
+        Assertions.assertEquals(Optional.empty(), reason(writeTable(fields, List.of("pt"), List.of("id", "pt"),
+                options)));
+    }
+
+    @Test
+    public void testLegacyAppendAndVectorBucketKeys() {
+        DataField id = DataTypes.FIELD(0, "id", DataTypes.INT());
+        TableSchema legacy = new TableSchema(1, 0L, List.of(id), 0, List.of(), List.of(),
+                Map.of("bucket", "1", "write-only", "true", "file.format", "orc", "file.compression", "none"),
+                "", 0L);
+        Assertions.assertEquals(Optional.of("missing_bucket_key"), reason(new AppendOnlyFileStoreTable(
+                LocalFileIO.create(), new Path("file:/warehouse/events"), legacy, CatalogEnvironment.empty())));
+        List<DataField> fields = List.of(id, DataTypes.FIELD(1, "v", DataTypes.VECTOR(2, DataTypes.FLOAT())));
+        for (String key : List.of("v", "id")) {
+            FileStoreTable table = writeTable(fields, List.of(), List.of(),
+                    Map.of("bucket", "2", "bucket-key", key, "write-only", "true"));
+            Assertions.assertEquals(key.equals("v") ? Optional.of("vector_bucket_key") : Optional.empty(),
+                    reason(table));
+        }
+    }
+
+    @Test
+    public void testS3EndpointResolution() {
+        FileStoreTable table = table("s3a://bucket/warehouse/events", DataTypes.FIELD(0, "id", DataTypes.INT()));
+        Map<String, String> storage = new HashMap<>(Map.of("AWS_ACCESS_KEY", "example",
+                "AWS_SECRET_KEY", "example", "AWS_REGION", "example", "fs.s3a.connection.ssl.enabled", "false"));
+        storage.put("AWS_ENDPOINT", "store.example.org:9000");
+        Assertions.assertEquals(Optional.of("s3_endpoint"),
+                PaimonRustWriteSupport.unsupportedReason(table, List.of("id"), storage));
+        storage.put("fs.s3a.connection.ssl.enabled", " false ");
+        Assertions.assertEquals(Optional.of("s3_endpoint"),
+                PaimonRustWriteSupport.unsupportedReason(table, List.of("id"), storage));
+        storage.put("AWS_ENDPOINT", "http://store.example.org:9000");
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, List.of("id"), storage));
+        storage.put("fs.s3a.endpoint", "https://store.example.org");
+        storage.put("AWS_ENDPOINT", "https://region.example.org");
+        Assertions.assertEquals(Optional.of("s3_endpoint"),
+                PaimonRustWriteSupport.unsupportedReason(table, List.of("id"), storage));
+        storage.put("AWS_ENDPOINT", storage.get("fs.s3a.endpoint"));
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, List.of("id"), storage));
     }
 
     @Test
@@ -103,7 +235,7 @@ public class PaimonRustWriteSupportTest {
     public void testPrimaryKeyWritesUseRustForFixedAndDynamicBuckets() {
         List<DataField> fields = Arrays.asList(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
                 DataTypes.FIELD(1, "region", DataTypes.STRING().notNull()));
-        // Dynamic tables use the existing GATHER distribution, including cross-partition upserts.
+        // GATHER serializes cross-partition upserts but cannot bound the global index.
         for (String bucket : Arrays.asList("1", "4", "-1")) {
             for (String merge : Arrays.asList("deduplicate", "partial-update", "aggregation", "first-row")) {
                 Map<String, String> options = new HashMap<>();
@@ -114,7 +246,9 @@ public class PaimonRustWriteSupportTest {
                         new Path("file:/tmp/rust-primary-key-test"), new TableSchema(0, fields, 1,
                                 Collections.singletonList("region"), bucket.equals("-1")
                                         ? Collections.singletonList("id") : Arrays.asList("id", "region"), options, null));
-                if (merge.equals("first-row")) {
+                if (bucket.equals("-1")) {
+                    Assertions.assertEquals(Optional.of("cross_partition_index"), reason(table));
+                } else if (merge.equals("first-row")) {
                     Assertions.assertEquals("first_row_requires_compaction", PaimonRustWriteSupport.unsupportedReason(
                             table, Arrays.asList("id", "region"), Collections.emptyMap()).get());
                 } else {
@@ -131,12 +265,12 @@ public class PaimonRustWriteSupportTest {
     }
 
     @Test
-    public void testUnsupportedFeaturesAndTypesUseJni() {
+    public void testOnlySupportedTableOptionsAndTypesUseRust() {
         AppendOnlyFileStoreTable table = table("file:/tmp/rust-writer-test",
                 DataTypes.FIELD(0, "id", DataTypes.INT()));
         List<String> columns = Collections.singletonList("id");
         table.options().put("file-index.bloom-filter.columns", "id");
-        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
         table.options().remove("file-index.bloom-filter.columns");
         table.options().put("fields.id.ignore-delete", "true");
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
@@ -145,34 +279,32 @@ public class PaimonRustWriteSupportTest {
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
         table.options().put("bucket", "-1");
         table.options().put("branch", "dev");
-        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
         table.options().remove("branch");
         table.options().put("file.format", "orc");
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
         AppendOnlyFileStoreTable nested = table("file:/tmp/rust-writer-test",
                 DataTypes.FIELD(0, "id", DataTypes.ARRAY(DataTypes.INT())));
-        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(nested, columns, Collections.emptyMap()));
-        // VECTOR uses a fixed-size Arrow list and cannot use the scalar Rust writer contract.
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(nested, columns, Collections.emptyMap()));
         AppendOnlyFileStoreTable vector = table("file:/tmp/rust-writer-test",
                 DataTypes.FIELD(0, "id", DataTypes.VECTOR(2, DataTypes.FLOAT()).notNull()));
-        Assertions.assertEquals("column_type:VECTOR",
-                PaimonRustWriteSupport.unsupportedReason(vector, columns, Collections.emptyMap()).orElse("supported"));
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(vector, columns, Collections.emptyMap()));
         AppendOnlyFileStoreTable nanos = table("file:/tmp/rust-writer-test",
                 DataTypes.FIELD(0, "id", DataTypes.TIMESTAMP(9)));
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(nanos, columns, Collections.emptyMap()));
     }
 
     @Test
-    public void testSchemaDefaultsUseJni() {
+    public void testInsertDefaultsUseRust() {
         AppendOnlyFileStoreTable table = table("file:/tmp/rust-writer-test",
                 DataTypes.FIELD(0, "id", DataTypes.INT()),
                 DataTypes.FIELD(1, "value", DataTypes.INT()).newDefaultValue("42"));
-        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table,
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table,
                 Arrays.asList("id", "value"), Collections.emptyMap()));
 
         AppendOnlyFileStoreTable emptyDefault = table("file:/tmp/rust-writer-test",
                 DataTypes.FIELD(0, "value", DataTypes.STRING()).newDefaultValue("''"));
-        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(emptyDefault,
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(emptyDefault,
                 Collections.singletonList("value"), Collections.emptyMap()));
     }
 
@@ -232,7 +364,7 @@ public class PaimonRustWriteSupportTest {
     }
 
     @Test
-    public void testTrackingEvolutionAndDeletionVectorFlagsRequireJniOnlyWhenEnabled() {
+    public void testAppendTrackingAndEvolutionDoNotEnableDeletionVectors() {
         for (String key : Arrays.asList("row-tracking.enabled", "data-evolution.enabled",
                 "deletion-vectors.enabled")) {
             AppendOnlyFileStoreTable table = table("file:/tmp/rust-tracking-writer-test",
@@ -240,14 +372,269 @@ public class PaimonRustWriteSupportTest {
             List<String> columns = Collections.singletonList("id");
             for (String enabled : Arrays.asList("true", "TRUE")) {
                 table.options().put(key, enabled);
-                Assertions.assertEquals("table_option:" + key,
-                        PaimonRustWriteSupport.unsupportedReason(table, columns,
-                                Collections.emptyMap()).orElse("supported"));
+                boolean expected = key.equals("row-tracking.enabled");
+                Assertions.assertEquals(expected, PaimonRustWriteSupport.isSupported(table, columns,
+                        Collections.emptyMap()), key);
+                if (key.equals("data-evolution.enabled")) {
+                    table.options().put("row-tracking.enabled", enabled);
+                    Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+                    table.options().remove("row-tracking.enabled");
+                }
             }
             table.options().put(key, "false");
             Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()), key);
             table.options().remove(key);
             Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()), key);
+        }
+    }
+
+    @Test
+    public void testIndexColumnsAndUnknownIndexOnBranch() {
+        List<String> columns = Collections.singletonList("id");
+        FileStoreTable table = table("file:/warehouse/events", DataTypes.FIELD(0, "id", DataTypes.INT()));
+        for (String key : Arrays.asList("file-index.bloom-filter.columns", "file-index.bitmap.columns")) {
+            table.options().put(key, "id");
+            Assertions.assertEquals(key.equals("file-index.bloom-filter.columns"),
+                    PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+            table.options().put(key, "id,missing");
+            Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+            table.options().remove(key);
+        }
+        table = table.copy(Collections.singletonMap("branch", "audit"));
+        TPaimonTableDesc descriptor = PaimonTableDescriptor.describe(table, table.schema(), "db", "events",
+                Collections.emptyMap(), false);
+        Assertions.assertEquals("audit", descriptor.getBranch());
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        table = writeTable(table.schema().fields(), List.of(), List.of(),
+                Map.of("branch", "audit", "bucket", "1", "bucket-key", "id"));
+        Assertions.assertEquals(Optional.of("automatic_compaction"),
+                PaimonRustWriteSupport.unsupportedReason(table, columns, Collections.emptyMap()));
+        table.options().put("write-only", "true");
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        table.options().put("file-index.unknown.columns", "id");
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+    }
+
+    @Test
+    public void testIndexCodecsMatchTheIndexedType() {
+        for (DataField field : List.of(DataTypes.FIELD(0, "v", DataTypes.BOOLEAN()),
+                DataTypes.FIELD(0, "v", DataTypes.BYTES()), DataTypes.FIELD(0, "v", DataTypes.DATE()),
+                DataTypes.FIELD(0, "v", DataTypes.DOUBLE()), DataTypes.FIELD(0, "v", DataTypes.TIMESTAMP(6)),
+                DataTypes.FIELD(0, "v", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3)),
+                DataTypes.FIELD(0, "v", DataTypes.DECIMAL(9, 2)))) {
+            for (String index : List.of("bitmap", "bloom-filter")) {
+                FileStoreTable table = table("file:/warehouse/events", field);
+                table.options().put("file-index." + index + ".columns", "v");
+                boolean expected = index.equals("bloom-filter") && !field.type().equals(DataTypes.DECIMAL(9, 2))
+                        && !field.type().equals(DataTypes.BOOLEAN());
+                Assertions.assertEquals(expected, PaimonRustWriteSupport.isSupported(table,
+                        List.of("v"), Collections.emptyMap()), index + " " + field.type());
+            }
+        }
+    }
+
+    @Test
+    public void testLocalTimeZonePrecision() {
+        List<String> columns = Collections.singletonList("id");
+        for (int precision : Arrays.asList(3, 6, 9)) {
+            FileStoreTable time = table("file:/warehouse/events",
+                    DataTypes.FIELD(0, "id", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(precision)));
+            Assertions.assertEquals(precision <= 6,
+                    PaimonRustWriteSupport.isSupported(time, columns, Collections.emptyMap()));
+        }
+    }
+
+    @Test
+    public void testNestedTypesAndUnsupportedLeaves() {
+        List<String> columns = Collections.singletonList("v");
+        for (int precision : Arrays.asList(3, 6, 9)) {
+            AppendOnlyFileStoreTable nested = table("file:/warehouse/example", DataTypes.FIELD(0, "v",
+                    DataTypes.ARRAY(DataTypes.MAP(DataTypes.STRING(), DataTypes.ROW(
+                            DataTypes.FIELD(1, "ts", DataTypes.TIMESTAMP(precision)))))));
+            Assertions.assertEquals(precision <= 6,
+                    PaimonRustWriteSupport.isSupported(nested, columns, Collections.emptyMap()));
+        }
+        AppendOnlyFileStoreTable nestedChar = table("file:/warehouse/example",
+                DataTypes.FIELD(0, "v", DataTypes.ARRAY(DataTypes.CHAR(4))));
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(nestedChar, columns, Collections.emptyMap()));
+    }
+
+    @Test
+    public void testOrcRequiresUncompressedPrimitiveColumns() {
+        List<String> columns = Collections.singletonList("v");
+        for (DataField field : Arrays.asList(DataTypes.FIELD(0, "v", DataTypes.INT()),
+                DataTypes.FIELD(0, "v", DataTypes.DATE()), DataTypes.FIELD(0, "v", DataTypes.ARRAY(DataTypes.INT())))) {
+            AppendOnlyFileStoreTable table = table("file:/warehouse/events", field);
+            table.options().put("file.format", "orc");
+            for (String compression : Arrays.asList("zstd", "none", "snappy")) {
+                table.options().put("file.compression", compression);
+                Assertions.assertEquals(compression.equals("none") && field.type().equals(DataTypes.INT()),
+                        PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()), compression);
+            }
+        }
+    }
+
+    @Test
+    public void testOrcOverridesAndFixedBucketCompaction() {
+        List<String> columns = Collections.singletonList("id");
+        FileStoreTable table = table("file:/warehouse/events", DataTypes.FIELD(0, "id", DataTypes.INT()));
+        Map<String, String> options = table.options();
+        options.put("file.format", "orc");
+        options.put("file.compression", "none");
+        options.put("file.compression.per.level", "0:zstd");
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        options.remove("file.compression.per.level");
+        options.put("orc.compress", "zlib");
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        options.put("orc.compress", "NONE");
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        Map<String, String> fixed = new HashMap<>(options);
+        fixed.put("bucket", "1");
+        fixed.put("bucket-key", "id");
+        table = writeTable(table.schema().fields(), List.of(), List.of(), fixed);
+        options = table.options();
+        Assertions.assertEquals(Optional.of("automatic_compaction"),
+                PaimonRustWriteSupport.unsupportedReason(table, columns, Collections.emptyMap()));
+        options.put("write-only", "true");
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+    }
+
+    @Test
+    public void testPrimaryKeyDataFileModes() {
+        List<String> columns = List.of("id", "v", "op");
+        List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "v", DataTypes.INT()), DataTypes.FIELD(2, "op", DataTypes.STRING()));
+        for (String bucket : List.of("1", "-2")) {
+            FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), new Path("file:/warehouse/events"),
+                    new TableSchema(1, fields, 2, Collections.emptyList(), List.of("id"),
+                            Map.of("bucket", bucket, "file.format", "parquet", "write-only", "true"), ""));
+            Map<String, String> options = table.options();
+            Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+            if ("-2".equals(bucket)) {
+                options.put("write-only", "false");
+                Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+                continue;
+            }
+            options.put("rowkind.field", "op");
+            Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+            for (String invalid : List.of("id", "v", "missing")) {
+                options.put("rowkind.field", invalid);
+                Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+            }
+            options.remove("rowkind.field");
+            options.put("file.format", "orc");
+            options.put("file.compression", "none");
+            Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+            options.put("file.compression", "zstd");
+            Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+            options.put("file.format", "parquet");
+            options.put("deletion-vectors.enabled", "true");
+            Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+            options.put("deletion-vectors.merge-on-read", "true");
+            for (String engine : List.of("deduplicate", "aggregation", "partial-update")) {
+                options.put("merge-engine", engine);
+                Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()), engine);
+            }
+            options.put("write-only", "false");
+            Assertions.assertEquals(Optional.of("automatic_compaction"),
+                    PaimonRustWriteSupport.unsupportedReason(table, columns, Collections.emptyMap()));
+        }
+    }
+
+    @Test
+    public void testInlineVectorsExcludeDedicatedStoresAndIndexes() {
+        VectorType vector = DataTypes.VECTOR(2, DataTypes.FLOAT());
+        FileStoreTable table = table("file:/warehouse/events", DataTypes.FIELD(0, "v", vector));
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, List.of("v"), Collections.emptyMap()));
+        for (String option : List.of("vector.file.format", "pk-vector.index.columns")) {
+            table.options().put(option, "v");
+            Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, List.of("v"), Collections.emptyMap()));
+            table.options().remove(option);
+        }
+        FileStoreTable nested = table("file:/warehouse/events", DataTypes.FIELD(0, "v", DataTypes.ARRAY(vector)));
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(nested, List.of("v"), Collections.emptyMap()));
+    }
+
+    @Test
+    public void testVariantRequiresParquet() {
+        FileStoreTable nested = table("file:/warehouse/events",
+                DataTypes.FIELD(0, "v", DataTypes.ARRAY(DataTypes.VARIANT())));
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(nested, List.of("v"), Collections.emptyMap()));
+        FileStoreTable table = table("file:/warehouse/events", DataTypes.FIELD(0, "v", DataTypes.VARIANT()));
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, List.of("v"), Collections.emptyMap()));
+        table.options().put("file.format", "orc");
+        table.options().put("file.compression", "none");
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, List.of("v"), Collections.emptyMap()));
+    }
+
+    @Test
+    public void testBitmapRetainsKeysEvenWithWriteOnly() {
+        List<String> columns = Collections.singletonList("id");
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), new Path("file:/warehouse/events"),
+                new TableSchema(1, Collections.singletonList(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
+                        0, Collections.emptyList(), columns, Collections.singletonMap("bucket", "1"), ""));
+        table.options().put("file-index.bitmap.columns", "id");
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        table.options().put("write-only", "true");
+        Assertions.assertEquals(Optional.of("table_option:file-index.bitmap.columns"), reason(table));
+    }
+
+    @Test
+    public void testStorageCompatibility() {
+        List<String> columns = Collections.singletonList("id");
+        DataField id = DataTypes.FIELD(0, "id", DataTypes.INT());
+        FileStoreTable hdfs = table("hdfs://namenode/warehouse/events", id);
+        Assertions.assertEquals("unsupported_filesystem",
+                PaimonRustWriteSupport.unsupportedReason(hdfs, columns, Collections.emptyMap()).orElse(null));
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(hdfs, columns,
+                Collections.singletonMap("hadoop.security.authentication", "kerberos")));
+        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(hdfs, columns,
+                Collections.singletonMap("dfs.nameservices", "cluster")));
+        for (String key : Arrays.asList("hadoop.username", "hadoop.user.name")) {
+            Assertions.assertFalse(PaimonRustWriteSupport.isSupported(hdfs, columns,
+                    Collections.singletonMap(key, "explicit-user")));
+        }
+        for (String scheme : Arrays.asList("s3", "s3a", "oss")) {
+            FileStoreTable remote = table(scheme + "://bucket/warehouse/events", id);
+            Map<String, String> storage = new HashMap<>();
+            storage.put("AWS_ACCESS_KEY", "example");
+            storage.put("AWS_SECRET_KEY", "example");
+            storage.put("AWS_REGION", "example");
+            storage.put("AWS_ENDPOINT", "https://example.org");
+            Assertions.assertTrue(PaimonRustWriteSupport.isSupported(remote, columns, storage), scheme);
+            if (scheme.equals("oss")) {
+                FileStoreTable dls = table("oss://bucket.cn-shanghai.oss-dls.aliyuncs.com/warehouse/events", id);
+                Assertions.assertEquals(Optional.of("oss_hdfs"),
+                        PaimonRustWriteSupport.unsupportedReason(dls, columns, storage));
+                for (String flag : Arrays.asList("fs.oss-hdfs.support", "oss.hdfs.enabled")) {
+                    storage.put(flag, "true");
+                    Assertions.assertEquals(Optional.of("oss_hdfs"),
+                            PaimonRustWriteSupport.unsupportedReason(remote, columns, storage));
+                    storage.remove(flag);
+                }
+            } else {
+                storage.put("fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider");
+                storage.put("fs.s3a.bucket.other.endpoint", "https://other.example.org");
+                Assertions.assertTrue(PaimonRustWriteSupport.isSupported(remote, columns, storage));
+                for (String prefix : Arrays.asList("fs.s3a.", "s3a.", "s3.")) {
+                    for (String suffix : Arrays.asList("bucket.bucket.endpoint", "anonymous", "session.token",
+                            "session-token", "assumed.role.arn", "aws.credentials.provider")) {
+                        Map<String, String> conflict = new HashMap<>(storage);
+                        conflict.put(prefix + suffix, suffix.endsWith(".endpoint")
+                                ? "https://bucket.example.org" : "true");
+                        Assertions.assertFalse(PaimonRustWriteSupport.isSupported(remote, columns, conflict),
+                                scheme + " " + prefix + suffix);
+                    }
+                }
+            }
+            storage.put("AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
+            Assertions.assertFalse(PaimonRustWriteSupport.isSupported(remote, columns, storage), scheme);
+            storage.remove("AWS_CREDENTIALS_PROVIDER_TYPE");
+            storage.put("AWS_TOKEN", "temporary");
+            Assertions.assertFalse(PaimonRustWriteSupport.isSupported(remote, columns, storage), scheme);
+            storage.remove("AWS_TOKEN");
+            storage.put("AWS_ROLE_ARN", "role");
+            Assertions.assertFalse(PaimonRustWriteSupport.isSupported(remote, columns, storage), scheme);
         }
     }
 
@@ -314,7 +701,7 @@ public class PaimonRustWriteSupportTest {
     }
 
     @Test
-    public void testJniDescriptorPreservesOptionsAndReportsFallbackReason() {
+    public void testDescriptorPreservesSchemaDefaults() {
         AppendOnlyFileStoreTable table = table("file:/tmp/jni-writer-test",
                 DataTypes.FIELD(0, "id", DataTypes.INT()).newDefaultValue("42"));
         TPaimonTableDesc desc = PaimonTableDescriptor.describe(table, table.schema(), "db", "t",
@@ -323,8 +710,7 @@ public class PaimonRustWriteSupportTest {
         Assertions.assertEquals(table.schema().options(), schema.options());
         Assertions.assertEquals(table.schema().fields(), schema.fields());
         Assertions.assertTrue(desc.isSetCatalogContext());
-        Assertions.assertEquals("schema_defaults", PaimonRustWriteSupport.unsupportedReason(table,
-                Collections.singletonList("id"), Collections.emptyMap()).get());
+        Assertions.assertEquals("42", schema.fields().get(0).defaultValue());
     }
 
     @Test

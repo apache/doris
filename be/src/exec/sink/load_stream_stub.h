@@ -17,6 +17,7 @@
 
 #pragma once
 #include <brpc/controller.h>
+#include <brpc/stream.h>
 #include <bthread/condition_variable.h>
 #include <bthread/mutex.h>
 #include <bthread/types.h>
@@ -272,15 +273,15 @@ private:
     void _handle_failure(butil::IOBuf& buf, Status st);
 
 protected:
-    std::atomic<bool> _is_init;
-    std::atomic<bool> _is_open;
-    std::atomic<bool> _is_closing;
-    std::atomic<bool> _is_closed;
-    std::atomic<bool> _is_cancelled;
-    std::atomic<bool> _is_eos;
+    std::atomic<bool> _is_init {false};
+    std::atomic<bool> _is_open {false};
+    std::atomic<bool> _is_closing {false};
+    std::atomic<bool> _is_closed {false};
+    std::atomic<bool> _is_cancelled {false};
+    std::atomic<bool> _is_eos {false};
 
     PUniqueId _load_id;
-    brpc::StreamId _stream_id;
+    brpc::StreamId _stream_id = brpc::INVALID_STREAM_ID;
     int64_t _src_id = -1; // source backend_id
     int64_t _dst_id = -1; // destination backend_id
     Status _status = Status::InternalError<false>("Stream is not open");

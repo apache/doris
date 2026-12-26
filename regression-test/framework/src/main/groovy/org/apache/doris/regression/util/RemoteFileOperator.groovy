@@ -367,12 +367,6 @@ class ExportTestHelper {
         pathStyle = false
         String configuredEndpoint = suite.getS3Endpoint()
         if ("azure".equalsIgnoreCase(provider)) {
-            if (configuredEndpoint == "azure-endpoint") {
-                configuredEndpoint = "${accessKey}.blob.core.windows.net"
-            }
-            if (!configuredEndpoint.contains("://")) {
-                configuredEndpoint = "https://${configuredEndpoint}"
-            }
             azure = new BlobContainerClientBuilder()
                     .endpoint(configuredEndpoint)
                     .containerName(bucket)

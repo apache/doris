@@ -53,7 +53,6 @@
 #include "exec/operator/local_merge_sort_source_operator.h"
 #include "exec/operator/materialization_opertor.h"
 #include "exec/operator/maxcompute_table_sink_operator.h"
-#include "exec/operator/memory_scratch_sink_operator.h"
 #include "exec/operator/meta_scan_operator.h"
 #include "exec/operator/mock_operator.h"
 #include "exec/operator/mock_scan_operator.h"
@@ -95,6 +94,7 @@
 #include "exec/operator/union_source_operator.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/pipeline.h"
+#include "exec/pipeline/shared_state.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/runtime_profile.h"
@@ -278,6 +278,13 @@ Status OperatorXBase::prepare(RuntimeState* state) {
     if (VExpr::contains_blockable_function(_conjuncts) ||
         (has_projection() && VExpr::contains_blockable_function(_projection->projections))) {
         _blockable = true;
+    }
+    if (has_projection()) {
+        // CSE can put fl_get_binary(payload) in an intermediate layer while the final
+        // layer only computes length(b) and md5(b). These layers execute synchronously too.
+        for (const auto& projections : _projection->intermediate_projections) {
+            _blockable |= VExpr::contains_blockable_function(projections);
+        }
     }
 
     return Status::OK();
@@ -677,17 +684,16 @@ Status PipelineXSinkLocalState<SharedState>::init(RuntimeState* state, LocalSink
             ADD_TIMER(_common_profile, profile::PENDING_FINISH_DEPENDENCY);
     constexpr auto is_fake_shared = std::is_same_v<SharedState, FakeSharedState>;
     if constexpr (!is_fake_shared) {
-        if (info.shared_state_map.find(_parent->dests_id().front()) !=
-            info.shared_state_map.end()) {
+        if (auto it = info.shared_state_map.find(_parent->dests_id().front());
+            it != info.shared_state_map.end()) {
+            const auto& [shared_state, dependencies] = it->second;
+            _shared_state = shared_state->template cast<SharedState>();
             if constexpr (std::is_same_v<LocalExchangeSharedState, SharedState>) {
-                DCHECK(info.shared_state_map.at(_parent->dests_id().front()).second.size() == 1);
+                DCHECK_EQ(dependencies.size(), 1);
+                _dependency = dependencies.front().get();
+            } else {
+                _dependency = dependencies[info.task_idx].get();
             }
-            _dependency = info.shared_state_map.at(_parent->dests_id().front())
-                                  .second[std::is_same_v<LocalExchangeSharedState, SharedState>
-                                                  ? 0
-                                                  : info.task_idx]
-                                  .get();
-            _shared_state = _dependency->shared_state()->template cast<SharedState>();
         } else {
             if constexpr (std::is_same_v<LocalExchangeSharedState, SharedState>) {
                 DCHECK(false);
@@ -839,7 +845,6 @@ Status AsyncWriterSink<Writer, Parent>::close(RuntimeState* state, Status exec_s
 DECLARE_OPERATOR(HashJoinBuildSinkLocalState)
 DECLARE_OPERATOR(ResultSinkLocalState)
 DECLARE_OPERATOR(JdbcTableSinkLocalState)
-DECLARE_OPERATOR(MemoryScratchSinkLocalState)
 DECLARE_OPERATOR(ResultFileSinkLocalState)
 DECLARE_OPERATOR(OlapTableSinkLocalState)
 DECLARE_OPERATOR(OlapTableSinkV2LocalState)

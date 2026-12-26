@@ -222,14 +222,13 @@ struct GlobalRowIdContext {
     uint32_t file_id = 0;
 };
 
+enum class FileValueRepresentation : uint8_t { ANNOTATED, BINARY, UUID };
+
 // Column schema definition shared by table/global projection and file-local schema matching.
 //
 // ColumnDefinition intentionally carries schema identity only. FE column unique ids are translated
 // to GlobalIndex at the FileScannerV2 boundary and must not appear in table/file reader APIs.
-enum class FileValueRepresentation { ANNOTATED, BINARY };
-
 struct ColumnDefinition {
-    FileValueRepresentation read_representation = FileValueRepresentation::ANNOTATED;
     // Typed identifier value used to match a column against another schema.
     //
     // - TYPE_NULL: no explicit identifier. BY_NAME falls back to ColumnDefinition::name.
@@ -248,16 +247,24 @@ struct ColumnDefinition {
     int32_t local_id = -1;
     // Logical table column name. This is also the matching name for by-name file formats.
     std::string name;
-    // Historical or external names for the same logical field. Table formats such as Iceberg can
-    // use this to resolve partition path keys after column rename.
+    // Historical or external names for the same logical field in a physical file.
     std::vector<std::string> name_mapping {};
     // Distinguishes no table-level mapping from an explicit empty field mapping. The latter must
     // not fall back to the current name when matching fields in legacy files.
     bool has_name_mapping = false;
-    DataTypePtr type;
+    // A reader may offer a second interpretation for unannotated bytes. The mapper
+    // selects it only for a matching table leaf, leaving sibling columns unchanged.
+    FileValueRepresentation alternate_representation = FileValueRepresentation::ANNOTATED;
+    FileValueRepresentation read_representation = FileValueRepresentation::ANNOTATED;
     // Whether decoding can yield NULL (from the file or a failed conversion), independently
     // of the Nullable wrapper the reader uses to transport the decoded column.
     std::optional<bool> decoded_nullable = std::nullopt;
+    // Distinguish an empty predicate projection from the absence of predicate metadata.
+    bool has_predicate_access_paths = false;
+    // A reader can expose a logical leaf in get_schema() even when it cannot decode it.
+    // Exclude its ancestors from optional full-column reads without blocking partial projections.
+    bool has_unsupported_leaf = false;
+    DataTypePtr type;
     // Semantic nested children for this schema node.
     //
     // Table/global columns carry projected table children. File-local schemas returned by
@@ -271,11 +278,7 @@ struct ColumnDefinition {
     // whole Variant is required; non-empty paths may be resolved to format-specific shredded
     // physical children after the per-file schema is known.
     std::vector<std::vector<std::string>> variant_access_paths {};
-    // Predicate access paths are kept separately from the final union projection. File Scanner V2
-    // can lower this smaller semantic tree to an eager predicate projection while deferring the
-    // final children until rows survive. The flag distinguishes no predicate metadata from a
-    // whole-root predicate, whose child/path collections are intentionally empty.
-    bool has_predicate_access_paths = false;
+    // Keep the eager predicate projection separate from the final output projection.
     std::vector<ColumnDefinition> predicate_children {};
     std::vector<std::vector<std::string>> predicate_variant_access_paths {};
     // Expression used to materialize missing/default/generated values when the column is not read
@@ -305,6 +308,12 @@ struct ColumnDefinition {
     ColumnType column_type = ColumnType::DATA_COLUMN;
 
     bool has_identifier() const { return !identifier.is_null(); }
+    // Identity split keys use current source names. Historical aliases of ID-bound fields
+    // describe physical files and may now name a different partition source.
+    bool accepts_partition_aliases() const {
+        return !has_name_mapping && !has_identifier_field_id();
+    }
+
     bool has_identifier_field_id() const { return identifier.get_type() == TYPE_INT; }
     bool has_identifier_name() const { return identifier.get_type() == TYPE_STRING; }
 
@@ -365,22 +374,22 @@ inline ColumnDefinition global_rowid_column_definition() {
     return field;
 }
 
+// The logical file-block shape is independent of how a reader decodes the physical data.
+enum class ProjectionMode {
+    FULL,      // All children, including ones without explicit timestamp annotations.
+    PARTIAL,   // Selected child paths in file order. No paths means the whole value.
+    NULL_ONLY, // STRUCT presence as a UInt8 carrier with the original null map.
+};
+
 // Recursive file-local projection path.
 //
 // For a root entry in FileScanRequest::{predicate_columns, non_predicate_columns}, index is the
 // top-level file column id and column_id() is valid. For children, index is the file-local child id
 // under the parent node. This is the reader schema local id, not an Iceberg/Parquet field id, not a
 // table child id, and not a child output ordinal.
-//
-// project_all_children=true means the whole subtree under this node is needed. When false, children
-// lists the selected child paths. File readers can use this to avoid constructing readers for
-// unprojected nested children.
 struct LocalColumnIndex {
     int32_t index = -1;
-    bool project_all_children = true;
-    // Only a STRUCT's null state is needed, e.g. for the default of a missing payload.k.
-    // Its file-block value is an opaque UInt8 carrier; no child payload may be interpreted.
-    bool read_null_only = false;
+    ProjectionMode mode = ProjectionMode::FULL;
     std::vector<LocalColumnIndex> children {};
     std::optional<bool> timestamp_is_adjusted_to_utc = std::nullopt;
 
@@ -391,21 +400,28 @@ struct LocalColumnIndex {
     static LocalColumnIndex local(int32_t local_id) { return {.index = local_id}; }
 
     static LocalColumnIndex partial_local(int32_t local_id) {
-        return {.index = local_id, .project_all_children = false};
+        return {.index = local_id, .mode = ProjectionMode::PARTIAL};
     }
 
     static LocalColumnIndex nullability_only(int32_t local_id) {
-        return {.index = local_id, .project_all_children = false, .read_null_only = true};
+        return {.index = local_id, .mode = ProjectionMode::NULL_ONLY};
     }
 
+    // A childless PARTIAL is the legacy spelling of a whole subtree. Only NULL_ONLY
+    // requests presence without values. All consumers use the effective selection.
+    ProjectionMode selection() const {
+        return mode == ProjectionMode::PARTIAL && children.empty() ? ProjectionMode::FULL : mode;
+    }
+    bool is_full() const { return selection() == ProjectionMode::FULL; }
+    bool is_null_only() const { return mode == ProjectionMode::NULL_ONLY; }
     LocalColumnId column_id() const { return LocalColumnId(index); }
     int32_t local_id() const { return index; }
     std::string debug_string() const;
 };
 
 inline bool same_local_column_index(const LocalColumnIndex& lhs, const LocalColumnIndex& rhs) {
-    if (lhs.index != rhs.index || lhs.project_all_children != rhs.project_all_children ||
-        lhs.read_null_only != rhs.read_null_only || lhs.children.size() != rhs.children.size()) {
+    if (lhs.index != rhs.index || lhs.selection() != rhs.selection() ||
+        lhs.children.size() != rhs.children.size()) {
         return false;
     }
     for (size_t i = 0; i < lhs.children.size(); ++i) {
@@ -417,11 +433,12 @@ inline bool same_local_column_index(const LocalColumnIndex& lhs, const LocalColu
 }
 
 inline bool is_full_projection(const LocalColumnIndex* projection) {
-    return projection == nullptr || projection->project_all_children;
+    return projection == nullptr || projection->is_full();
 }
 
-inline bool is_partial_projection(const LocalColumnIndex* projection) {
-    return projection != nullptr && !projection->project_all_children;
+// Both selected paths and a presence-only request prune the physical subtree.
+inline bool is_pruned_projection(const LocalColumnIndex* projection) {
+    return !is_full_projection(projection);
 }
 
 inline const LocalColumnIndex* find_child_projection(const LocalColumnIndex* projection,
@@ -455,7 +472,7 @@ inline bool carries_timestamp_semantics(const LocalColumnIndex& projection) {
 // A full projection selects every child, so its children list stops being a selection -- but it is
 // also the only way a per-child timestamp semantic travels: attach_timestamp_semantics() puts a
 // child on a full projection for exactly that purpose, and readers resolve those children by id
-// without looking at project_all_children, so they must survive the collapse.
+// regardless of projection mode, so they must survive the collapse.
 inline void keep_only_semantic_children(LocalColumnIndex* projection) {
     DORIS_CHECK(projection != nullptr);
     std::erase_if(projection->children, [](const LocalColumnIndex& child) {
@@ -482,12 +499,16 @@ inline Status merge_local_column_index(LocalColumnIndex* target, const LocalColu
         return Status::InvalidArgument("Conflicting timestamp semantics for file-local column {}",
                                        target->index);
     }
-    const bool full = target->project_all_children || source.project_all_children;
-    // Reading any real value also provides its null state. Preserve deeper value demands when
-    // another missing key only needs the presence of this same ancestor.
-    target->read_null_only = target->read_null_only && source.read_null_only;
+    // Reading any value also supplies its null state. Two NULL_ONLY requests stay NULL_ONLY.
+    // Resolve whole-value demand before appending timestamp paths. Those paths describe
+    // interpretation and must never turn a whole subtree into a selection of just timestamps.
+    const bool full = target->is_full() || source.is_full();
     if (full) {
-        target->project_all_children = true;
+        target->mode = ProjectionMode::FULL;
+    } else if (target->is_null_only()) {
+        target->mode = source.mode;
+    }
+    if (full) {
         keep_only_semantic_children(target);
     }
     for (const auto& source_child : source.children) {

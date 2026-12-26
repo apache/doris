@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.StorageConfig
+
 // Parquet and ORC both store DATE as days since 1970-01-01 in the proleptic Gregorian calendar,
 // which differs from Doris's MySQL-calendar day number for 0000-01-01 .. 0000-02-28. The writer
 // (which shares the Arrow date32 encoder) and the reader must therefore agree, otherwise a table
@@ -26,7 +28,7 @@ suite("test_outfile_date_year_zero", "p0") {
     String s3_endpoint = getS3Endpoint()
     String region = getS3Region()
     String bucket = context.config.otherConfigs.get("s3BucketName")
-    String pathStyle = getS3Provider().equalsIgnoreCase("OSS") ? "false" : "true"
+    String pathStyle = StorageConfig.requiresVirtualHostedStyle(getS3Provider()) ? "false" : "true"
 
     def outFilePath = "${bucket}/outfile/date_year_zero/exp_"
 

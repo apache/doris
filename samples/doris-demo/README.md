@@ -19,6 +19,12 @@ under the License.
 
 In order to help developers quickly use and master Doris, this project provides a large number of code examples of Doris related scenarios.
 
+> **Doris 5.0** removed the BE Thrift scanner used by the legacy
+> [Java reader](doris-source-demo/README.md),
+> [Flink source](flink-demo/src/main/java/org/apache/doris/demo/flink/analyze/instructions.md),
+> and [Spark reader](spark-demo/docs/instructions.md) examples. Use a connector
+> that reads through Arrow Flight SQL. JDBC reads and Stream Load writes are unaffected.
+
 # flink-demo
 
 Mainly to provide sample codes for the integration of doris and flink, and examples of the use of Flink-doris-connector

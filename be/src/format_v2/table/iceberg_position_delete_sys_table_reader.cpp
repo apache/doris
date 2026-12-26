@@ -36,7 +36,7 @@
 #include "format/table/iceberg_delete_file_reader_helper.h"
 #include "format/table/parquet_utils.h"
 #include "format_v2/parquet/parquet_profile.h"
-#include "format_v2/table/iceberg_reader.h"
+#include "format_v2/table/iceberg_initial_default.h"
 #include "format_v2/table/iceberg_schema_utils.h"
 #include "io/file_factory.h"
 #include "runtime/descriptors.h"
@@ -162,8 +162,9 @@ protected:
         configure_mapper_options(&plan->options);
         // Deleted-row projections use the same raw BINARY contract as data scans, including
         // WKB shapes that typed spatial decoding cannot represent.
-        return format::TableColumnMapper::bind_binary_outputs(_projected_columns, &plan->schema,
-                                                              plan->options);
+        return format::TableColumnMapper::bind_output_types(format::FileValueRepresentation::BINARY,
+                                                            _projected_columns, &plan->schema,
+                                                            plan->options);
     }
 
     void configure_mapper_options(format::TableColumnMapperOptions* options) const {
@@ -202,6 +203,12 @@ Status IcebergPositionDeleteSysTableV2Reader::prepare_split(
 }
 
 Status IcebergPositionDeleteSysTableV2Reader::get_block(Block* block, bool* eos) {
+    RETURN_IF_ERROR(_read_block(block, eos));
+    // close() charges the same total timer. End the read scope first for both file kinds.
+    return *eos && _has_split ? close() : Status::OK();
+}
+
+Status IcebergPositionDeleteSysTableV2Reader::_read_block(Block* block, bool* eos) {
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.exec_timer);
     DORIS_CHECK(block != nullptr);
@@ -243,7 +250,6 @@ Status IcebergPositionDeleteSysTableV2Reader::get_block(Block* block, bool* eos)
             return Status::OK();
         }
         if (position_reader_eof) {
-            RETURN_IF_ERROR(close());
             *eos = true;
             return Status::OK();
         }
@@ -475,7 +481,6 @@ Status IcebergPositionDeleteSysTableV2Reader::_append_deletion_vector_block(Bloc
     if (!_next_dv_position.has_value() || *_next_dv_position == _dv_positions.end()) {
         *read_rows = 0;
         *eof = true;
-        RETURN_IF_ERROR(close());
         return Status::OK();
     }
 

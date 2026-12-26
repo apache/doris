@@ -120,7 +120,7 @@ suite('test_sc_compaction_cross_v1_retry', 'docker') {
             // Phase 4: Verify the exact precondition for SC_COMPACTION_CONFLICT: a rowset on
             // the new tablet starts at/before V1=6 and ends after it.
             awaitUntil(90, 1) {
-                def (code, out, err) = curl("GET", newTablet.CompactionStatus)
+                def (code, out, err) = opsGet(newTablet.CompactionStatus)
                 if (code != 0) {
                     return false
                 }

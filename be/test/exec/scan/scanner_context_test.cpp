@@ -38,6 +38,7 @@
 #include "core/block/block.h"
 #include "exec/operator/olap_scan_operator.h"
 #include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/scan/mock_simplified_scan_scheduler.h"
 #include "exec/scan/olap_scanner.h"
 #include "exec/scan/scan_node.h"
@@ -153,6 +154,8 @@ public:
         // First one is input tuple, second one is output tuple.
         tnode.row_tuples.push_back(TTupleId(0));
         tnode.row_tuples.push_back(TTupleId(1));
+        // Match the fixture's unlimited shared_limit. The Thrift default is LIMIT 0.
+        tnode.__set_limit(-1);
         tbl_desc.tableType = TTableType::OLAP_TABLE;
 
         tuple_desc.id = 0;

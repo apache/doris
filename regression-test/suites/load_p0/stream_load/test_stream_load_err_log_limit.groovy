@@ -31,27 +31,7 @@ suite("test_stream_load_err_log_limit", "p0, nonConcurrent") {
         PROPERTIES ("replication_allocation" = "tag.location.default: 1");
     """
 
-    def backendId_to_backendIP = [:]
-    def backendId_to_backendHttpPort = [:]
-    getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
-
-    def set_be_param = { paramName, paramValue ->
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            if ((context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false) {
-                def (code, out, err) = curl("POST", String.format("https://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue) + " --cert " + context.config.otherConfigs.get("trustCert") + " --cacert " + context.config.otherConfigs.get("trustCACert") + " --key " + context.config.otherConfigs.get("trustCAKey"))
-                assertTrue(out.contains("OK"))
-            } else {
-                def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
-                assertTrue(out.contains("OK"))
-            }
-        }
-    }
-
-    try {
-        set_be_param.call("load_error_log_limit_bytes", "50")
-
+    setBeConfigTemporary(["load_error_log_limit_bytes": "50"]) {
         streamLoad {
             table "${tableName}"
             set 'column_separator', ','
@@ -71,8 +51,6 @@ suite("test_stream_load_err_log_limit", "p0, nonConcurrent") {
                 log.info("url: " + json.ErrorURL)
             }
         }
-    } finally {
-        set_be_param.call("load_error_log_limit_bytes", "209715200")
     }
 
     sql "sync"

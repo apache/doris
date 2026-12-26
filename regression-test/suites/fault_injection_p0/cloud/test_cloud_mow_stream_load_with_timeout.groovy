@@ -24,48 +24,7 @@ suite("test_cloud_mow_stream_load_with_timeout", "nonConcurrent") {
 
     def backendId_to_backendIP = [:]
     def backendId_to_backendHttpPort = [:]
-    def backendId_to_params = [string: [:]]
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
-
-    def set_be_param = { paramName, paramValue ->
-        // for eache be node, set paramName=paramValue
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
-            assertTrue(out.contains("OK"))
-        }
-    }
-
-    def reset_be_param = { paramName ->
-        // for eache be node, reset paramName to default
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            def original_value = backendId_to_params.get(id).get(paramName)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, original_value))
-            assertTrue(out.contains("OK"))
-        }
-    }
-
-    def get_be_param = { paramName ->
-        // for eache be node, get param value by default
-        def paramValue = ""
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            // get the config value from be
-            def (code, out, err) = curl("GET", String.format("http://%s:%s/api/show_config?conf_item=%s", beIp, bePort, paramName))
-            assertTrue(code == 0)
-            assertTrue(out.contains(paramName))
-            // parsing
-            def resultList = parseJson(out)[0]
-            assertTrue(resultList.size() == 4)
-            // get original value
-            paramValue = resultList[2]
-            backendId_to_params.get(id, [:]).put(paramName, paramValue)
-        }
-    }
 
     def customFeConfig = [
             calculate_delete_bitmap_task_timeout_seconds: 2,
@@ -73,7 +32,7 @@ suite("test_cloud_mow_stream_load_with_timeout", "nonConcurrent") {
     ]
 
     // store the original value
-    get_be_param("mow_stream_load_commit_retry_times")
+    def originalParams = get_be_param("mow_stream_load_commit_retry_times")
 
     def tableName = "tbl_basic"
     // test fe release lock when calculating delete bitmap timeout
@@ -136,7 +95,7 @@ suite("test_cloud_mow_stream_load_with_timeout", "nonConcurrent") {
             }
             qt_sql """ select * from ${tableName} order by id"""
         } finally {
-            reset_be_param("mow_stream_load_commit_retry_times")
+            set_original_be_param("mow_stream_load_commit_retry_times", originalParams)
             GetDebugPoint().disableDebugPointForAllBEs("CloudEngineCalcDeleteBitmapTask.execute.enable_wait")
             sql "DROP TABLE IF EXISTS ${tableName};"
             GetDebugPoint().clearDebugPointsForAllBEs()

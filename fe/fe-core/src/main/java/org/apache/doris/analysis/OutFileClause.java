@@ -18,15 +18,19 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.ArrayType;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.HdfsResource;
 import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.Resource;
+import org.apache.doris.catalog.S3Resource;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
@@ -34,6 +38,11 @@ import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.common.util.ParseUtil;
 import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
+import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
+import org.apache.doris.datasource.storage.S3ResourceCompat;
+import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TParquetDataType;
 import org.apache.doris.thrift.TParquetRepetitionType;
@@ -53,9 +62,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 // For syntax select * from tbl INTO OUTFILE xxxx
 public class OutFileClause {
+
+    private static final Pattern SIMPLE_ORC_NAME = Pattern.compile("[a-zA-Z0-9_]+");
+    private static final Pattern QUOTED_ORC_NAME = Pattern.compile("`(?:[^`]++|``)++`");
+    private static final Pattern S3_RESOURCE_FILE_SUFFIX =
+            Pattern.compile("[\\p{L}\\p{N}_-]+(?:\\.[\\p{L}\\p{N}_-]+)*+");
 
     public static final List<String> RESULT_COL_NAMES = Lists.newArrayList();
     public static final List<Type> RESULT_COL_TYPES = Lists.newArrayList();
@@ -111,6 +126,7 @@ public class OutFileClause {
 
     private static final String HDFS_FILE_PREFIX = "hdfs://";
     private static final String BROKER_PROP_PREFIX = "broker.";
+    private static final String PROP_S3_RESOURCE = "s3.resource";
     public static final String PROP_BROKER_NAME = "broker.name";
     public static final String PROP_COLUMN_SEPARATOR = "column_separator";
     public static final String PROP_LINE_DELIMITER = "line_delimiter";
@@ -194,14 +210,14 @@ public class OutFileClause {
         return brokerDesc;
     }
 
-    public void analyze(List<Expr> resultExprs, List<String> colLabels, boolean needFormat) throws UserException {
+    public void analyze(List<Expr> resultExprs, List<String> colLabels) throws UserException {
         if (isAnalyzed) {
             // If the query stmt is rewritten, the whole stmt will be analyzed again.
             // Some fields in this OutFileClause have already been normalized.
             // So OutfileClause does not support to be analyzed again.
             return;
         }
-        if (needFormat && resultExprs.stream().anyMatch(expr -> expr.getType().typeContainsFile())) {
+        if (resultExprs.stream().anyMatch(expr -> expr.getType().typeContainsFile())) {
             throw new AnalysisException("OUTFILE does not support FILE");
         }
         analyzeFilePath();
@@ -210,16 +226,10 @@ public class OutFileClause {
 
         isAnalyzed = true;
 
-        // This analyze() method will be called twice:
-        // one is normal query plan analyze,
-        // the other is when writing success file after outfile is done on FE side.
-        // In the second time, we do not need to analyze format related things again.
-        if (needFormat) {
-            if (isParquetFormat()) {
-                analyzeForParquetFormat(resultExprs, colLabels);
-            } else if (isOrcFormat()) {
-                analyzeForOrcFormat(resultExprs, colLabels);
-            }
+        if (isParquetFormat()) {
+            analyzeForParquetFormat(resultExprs, colLabels);
+        } else if (isOrcFormat()) {
+            analyzeForOrcFormat(resultExprs, colLabels);
         }
     }
 
@@ -308,7 +318,7 @@ public class OutFileClause {
                         sb.append(",");
                     }
                     StructField field = structType.getFields().get(i);
-                    sb.append(field.getName())
+                    sb.append(quoteOrcFieldName(field.getName()))
                             .append(":")
                             .append(dorisTypeToOrcTypeMap(field.getType()));
                 }
@@ -343,10 +353,19 @@ public class OutFileClause {
         return orcType;
     }
 
+    private static String quoteOrcFieldName(String name) {
+        // Keep the existing schema text for names the ORC parser accepts without quoting.
+        if (SIMPLE_ORC_NAME.matcher(name).matches()) {
+            return name;
+        }
+        return "`" + name.replace("`", "``") + "`";
+    }
+
     private String serializeOrcSchema() {
         StringBuilder sb = new StringBuilder();
         sb.append("struct<");
-        this.orcSchemas.forEach(pair -> sb.append(pair.first + ":" + pair.second + ","));
+        this.orcSchemas.forEach(pair ->
+                sb.append(quoteOrcFieldName(pair.first)).append(":").append(pair.second).append(","));
         if (!this.orcSchemas.isEmpty()) {
             return sb.substring(0, sb.length() - 1) + ">";
         } else {
@@ -484,6 +503,10 @@ public class OutFileClause {
                 filePath = filePath.replace(HDFS_FILE_PREFIX, HDFS_FILE_PREFIX + dfsNameServices);
             }
         }
+        if (properties != null && properties.keySet().stream().anyMatch(PROP_S3_RESOURCE::equalsIgnoreCase)) {
+            // The object store consumes a literal key. Check its segments in analyzeS3Resource.
+            return;
+        }
         // delete repeated '/'
         try {
             filePath = new URI(filePath).normalize().toString();
@@ -503,7 +526,10 @@ public class OutFileClause {
         Map<String, String> copiedProps = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
         copiedProps.putAll(properties);
 
-        analyzeBrokerDesc(copiedProps);
+        boolean useResource = copiedProps.containsKey(PROP_S3_RESOURCE);
+        if (!useResource) {
+            analyzeBrokerDesc(copiedProps);
+        }
 
         fileFormatProperties.analyzeFileFormatProperties(copiedProps, true);
         // check if compression type for csv is supported
@@ -566,6 +592,83 @@ public class OutFileClause {
 
         if (fileFormatProperties.getFileFormatType() == TFileFormatType.FORMAT_ORC) {
             getOrcProperties(copiedProps);
+        }
+
+        if (useResource) {
+            // Format and OUTFILE options have been consumed. Never merge arbitrary SQL properties
+            // into a resource, even through legacy aliases for endpoints and credentials.
+            String name = copiedProps.remove(PROP_S3_RESOURCE);
+            if (isParquetFormat()) {
+                copiedProps.remove(ParquetFileFormatProperties.ENABLE_INT96_TIMESTAMPS);
+            }
+            if (!copiedProps.isEmpty()) {
+                throw new AnalysisException(copiedProps.keySet() + " cannot be combined with s3.resource");
+            }
+            analyzeS3Resource(name);
+        }
+    }
+
+    private void analyzeS3Resource(String name) throws UserException {
+        if (StringUtils.isBlank(name)) {
+            throw new AnalysisException("s3.resource requires a non-empty resource name");
+        }
+        Env env = Env.getCurrentEnv();
+        ConnectContext ctx = ConnectContext.get();
+        if (ctx == null || !env.getAccessManager().checkResourcePriv(ctx, name, PrivPredicate.USAGE)) {
+            throw new AnalysisException(ErrorCode.ERR_RESOURCE_ACCESS_DENIED_ERROR.formatErrorMsg(
+                    PrivPredicate.USAGE.getPrivs().toString(), name));
+        }
+        Resource resource = env.getResourceMgr().getResource(name);
+        if (resource == null) {
+            throw new AnalysisException("Resource '" + name + "' does not exist");
+        }
+        if (!(resource instanceof S3Resource)) {
+            throw new AnalysisException("Resource '" + name + "' must be an S3 resource");
+        }
+
+        Map<String, String> storage;
+        resource.readLock();
+        try {
+            storage = resource.getCopiedProperties();
+        } finally {
+            resource.readUnlock();
+        }
+        StorageAdapter.canonicalizeS3ResourceProvider(storage);
+        brokerDesc = new BrokerDesc(null, storage);
+        if (brokerDesc.getStorageType() != StorageBackend.StorageType.S3) {
+            throw new AnalysisException("Invalid S3 storage configuration for resource '" + name + "'");
+        }
+        if (!filePath.startsWith("s3://")) {
+            throw new AnalysisException("s3.resource requires an s3:// destination");
+        }
+        // The BE appends the suffix after FE cleanup. Reject path and URI delimiters before any files are deleted.
+        if (!Strings.isNullOrEmpty(fileSuffix) && !S3_RESOURCE_FILE_SUFFIX.matcher(fileSuffix).matches()) {
+            throw new AnalysisException("Invalid file_suffix for s3.resource. Use non-empty parts separated by dots, "
+                    + "each containing only letters, numbers, underscores or hyphens (for example, csv.gz)");
+        }
+        filePath = brokerDesc.getFileLocationForExport(filePath);
+        String bucket = storage.get(S3ResourceCompat.BUCKET);
+        String prefix = "s3://" + bucket + "/";
+        String root = StringUtils.stripStart(storage.get(S3ResourceCompat.ROOT_PATH), "/");
+        if (StringUtils.isNotEmpty(root)) {
+            root = StringUtils.appendIfMissing(root, "/");
+        }
+        String outside = "OUTFILE destination is outside the S3 resource '" + name + "'";
+        if (StringUtils.isBlank(bucket) || !filePath.startsWith(prefix)
+                || StringUtils.containsAny(filePath, '?', '#') || filePath.indexOf("://", prefix.length()) >= 0) {
+            throw new AnalysisException(outside);
+        }
+        // The BE AWS SDK drops empty path segments while FE cleanup uses a literal prefix.
+        // Reject ambiguous keys before either operation can target the wrong directory.
+        String key = filePath.substring(prefix.length());
+        if (key.startsWith("/") || key.contains("//") || StringUtils.contains(root, "//")) {
+            throw new AnalysisException("s3.resource does not support repeated slashes in S3 keys");
+        }
+        // Keep spaces and literal percent escapes distinct. Reject traversal without rewriting the key.
+        if ((!key.isEmpty() && Character.isWhitespace(key.charAt(0)))
+                || StringUtils.containsAny("/" + key + "/", "/./", "/../")
+                || (StringUtils.isNotEmpty(root) && !key.startsWith(root))) {
+            throw new AnalysisException(outside);
         }
     }
 
@@ -701,7 +804,17 @@ public class OutFileClause {
                     throw new AnalysisException(errorMsg);
                 }
             }
-            orcSchemas.add(Pair.of(fields[0], fields[1]));
+            // Only explicit schema names use ORC syntax. Re-quoting malformed identifiers would
+            // silently turn their delimiters into literal backticks in the file.
+            String name = fields[0];
+            boolean quoted = name.startsWith("`");
+            if (name.isEmpty() || (quoted && !QUOTED_ORC_NAME.matcher(name).matches())) {
+                throw new AnalysisException("Invalid ORC schema field name");
+            }
+            if (quoted) {
+                name = name.substring(1, name.length() - 1).replace("``", "`");
+            }
+            orcSchemas.add(Pair.of(name, fields[1]));
         }
         copiedProps.remove(SCHEMA);
     }
@@ -759,7 +872,6 @@ public class OutFileClause {
         sinkOptions.setWithBom(withBom);
         sinkOptions.setFileNamePadding(fileNamePadding);
 
-        // Coordinator chooses a broker near the result sink node.
         sinkOptions.setBrokerProperties(brokerDesc.getBackendConfigProperties());
         if (!Strings.isNullOrEmpty(successFileName)) {
             sinkOptions.setSuccessFileName(successFileName);

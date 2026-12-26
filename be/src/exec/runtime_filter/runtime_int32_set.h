@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
 #include "common/exception.h"
@@ -33,60 +35,102 @@
 
 namespace doris {
 
-// Retain the ordinary hash set for serialization, merges, and other predicate paths. Only raw
-// INT probes can use the additional exact bitmap because their values need no type conversion.
-class RuntimeInt32Set final : public HybridSet<TYPE_INT> {
-public:
-    explicit RuntimeInt32Set(bool null_aware) : HybridSet<TYPE_INT>(null_aware) {}
+// Retain the ordinary hash set for serialization, merges, and other predicate paths. Raw and
+// typed integer probes share the additional exact bitmap because their values need no type conversion.
+template <PrimitiveType Type>
+    requires(Type == TYPE_INT || Type == TYPE_BIGINT)
+class RuntimeIntegerSet final : public HybridSet<Type> {
+    using Base = HybridSet<Type>;
+    using Key = typename PrimitiveTypeTraits<Type>::CppType;
+    using UnsignedKey = std::make_unsigned_t<Key>;
 
-    using HybridSet<TYPE_INT>::insert;
+public:
+    explicit RuntimeIntegerSet(bool null_aware) : Base(null_aware) {}
+
+    using Base::insert;
 
     void insert(const void* data) override {
-        _invalidate_bitmap();
-        HybridSet<TYPE_INT>::insert(data);
+        _invalidate_indexes();
+        Base::insert(data);
     }
 
     void insert_range_from(const ColumnPtr& column, size_t start, size_t end) override {
-        _invalidate_bitmap();
-        HybridSet<TYPE_INT>::insert_range_from(column, start, end);
+        _invalidate_indexes();
+        Base::insert_range_from(column, start, end);
     }
 
     void clear() override {
-        _invalidate_bitmap();
-        HybridSet<TYPE_INT>::clear();
+        _invalidate_indexes();
+        _short_probe_rows.store(0, std::memory_order_relaxed);
+        Base::clear();
+    }
+
+    uint64_t get_digest(uint64_t seed) override {
+        if (this->size() < 64) {
+            return Base::get_digest(seed);
+        }
+        // Scanner and localized predicates use different seeds on the same
+        // immutable RF. Reuse the original sorted digest, including the NULL bit.
+        std::unique_lock lock(_digest_mutex);
+        for (size_t i = 0; i < _digest_count; ++i) {
+            const auto& entry = _digests[i];
+            if (entry.seed == seed && entry.has_null == this->_contain_null) {
+                return entry.value;
+            }
+        }
+        // Coalesce first fills, but never serialize uncached sorts or block bitmap builds.
+        if (_digest_count == _digests.size()) {
+            lock.unlock();
+            return Base::get_digest(seed);
+        }
+        const auto value = Base::get_digest(seed);
+        _digests[_digest_count++] = {seed, value, this->_contain_null};
+        return value;
     }
 
     void find_batch_raw_fixed(
             const uint8_t* values, size_t rows, size_t value_width,
             uint8_t* matches) const override { // NOLINT(readability-non-const-parameter)
-        const size_t keys = size();
-        if (rows == 0 || value_width != sizeof(int32_t) || keys < 64) {
-            HybridSet<TYPE_INT>::find_batch_raw_fixed(values, rows, value_width, matches);
+        const size_t keys = this->size();
+        if (rows == 0 || value_width != sizeof(Key) || keys < 64) {
+            Base::find_batch_raw_fixed(values, rows, value_width, matches);
             return;
         }
         if (!_bitmap_ready.load(std::memory_order_acquire)) {
-            // Building the index walks the build keys. A short first probe, such as looking up
-            // a single Parquet dictionary value, should pay only for its hash lookups.
-            if (rows < keys) {
-                HybridSet<TYPE_INT>::find_batch_raw_fixed(values, rows, value_width, matches);
+            // Selective readers probe several small spans. Count their rows together so that
+            // fragmentation cannot leave a frequently used set on the hash path for the whole scan.
+            // One full 4096-row batch also qualifies when the build set is larger than a batch.
+            // The relaxed counter only selects a build attempt. _bitmap_ready publishes the data.
+            const size_t build_after_rows = std::min<size_t>(keys, 4096);
+            if (rows < build_after_rows &&
+                _short_probe_rows.fetch_add(rows, std::memory_order_relaxed) + rows <
+                        build_after_rows) {
+                Base::find_batch_raw_fixed(values, rows, value_width, matches);
                 return;
             }
             _prepare_bitmap(rows);
         }
         if (!_bitmap.words) {
-            HybridSet<TYPE_INT>::find_batch_raw_fixed(values, rows, value_width, matches);
+            Base::find_batch_raw_fixed(values, rows, value_width, matches);
             return;
         }
-        const auto* words = _bitmap.words.get();
-        const auto base = _bitmap.base;
-        const auto span = _bitmap.span;
         for (size_t row = 0; row < rows; ++row) {
-            uint32_t key;
+            UnsignedKey key;
             std::memcpy(&key, values + row * sizeof(key), sizeof(key));
-            const uint32_t offset = key - base;
-            const bool found = offset < span && ((words[offset >> 6] >> (offset & 63)) & 1U);
+            const bool found = _bitmap.contains(key);
             matches[row] &= found ? 1 : 0;
         }
+    }
+
+    void find_batch(const IColumn& column, size_t rows, ColumnUInt8::Container& results,
+                    const uint8_t* __restrict filter = nullptr) override {
+        _probe_column<false>(column, rows, nullptr, results, filter);
+    }
+
+    void find_batch_nullable(const IColumn& column, size_t rows, const NullMap& null_map,
+                             ColumnUInt8::Container& results,
+                             const uint8_t* __restrict filter = nullptr) override {
+        _probe_column<true>(column, rows, &null_map, results, filter);
     }
 
 private:
@@ -103,12 +147,42 @@ private:
     };
 
     struct Bitmap {
-        uint32_t base = 0;
+        bool contains(UnsignedKey key) const {
+            const UnsignedKey offset = key - base;
+            return offset < span && ((words[offset >> 6] >> (offset & 63)) & 1U);
+        }
+
+        UnsignedKey base = 0;
         uint32_t span = 0;
         std::unique_ptr<uint64_t[], BitmapDeleter> words {nullptr, BitmapDeleter {}};
     };
 
-    void _invalidate_bitmap() {
+    // Only the existing raw path builds a bitmap. A typed scan cannot predict how
+    // much memory the following columns need or how many more batches it will read.
+    template <bool nullable>
+    void _probe_column(const IColumn& column, size_t rows, const NullMap* null_map,
+                       ColumnUInt8::Container& results, const uint8_t* __restrict filter) {
+        if (!_bitmap_ready.load(std::memory_order_acquire) || !_bitmap.words) {
+            Base::template _find_batch<nullable, false>(column, rows, null_map, results, filter);
+            return;
+        }
+        const auto* data = assert_cast<const typename Base::ColumnType&>(column).get_data().data();
+        auto* output = results.data();
+        for (size_t row = 0; row < rows; ++row) {
+            if (filter != nullptr && !filter[row]) {
+                continue;
+            }
+            const bool found = _bitmap.contains(static_cast<UnsignedKey>(data[row]));
+            if constexpr (nullable) {
+                output[row] = static_cast<uint8_t>(found) & !(*null_map)[row];
+            } else {
+                output[row] = found;
+            }
+        }
+    }
+
+    void _invalidate_indexes() {
+        _digest_count = 0;
         // As with the hash set, inserts and clear require exclusive access. Published runtime
         // filters can be probed by multiple scanners, so lazy bitmap construction is synchronized.
         if (_bitmap_ready.load(std::memory_order_relaxed)) {
@@ -127,20 +201,30 @@ private:
     }
 
     Bitmap _build_bitmap(size_t rows) const {
-        int32_t min = std::numeric_limits<int32_t>::max();
-        int32_t max = std::numeric_limits<int32_t>::min();
-        any_match_raw(TYPE_INT, [&](const char* bytes, size_t) {
-            int32_t key;
+        Key min = std::numeric_limits<Key>::max();
+        Key max = std::numeric_limits<Key>::min();
+        this->any_match_raw(Type, [&](const char* bytes, size_t) {
+            Key key;
             std::memcpy(&key, bytes, sizeof(key));
             min = std::min(min, key);
             max = std::max(max, key);
             return false;
         });
-        const uint64_t span = static_cast<int64_t>(max) - min + 1;
-        constexpr uint64_t max_span = 1U << 20;
-        constexpr uint64_t max_words_per_key = 8;
+        // Reject large intervals before adding one. The full BIGINT interval would
+        // wrap to a span of zero, while unsigned subtraction safely computes max - min.
+        // Cap the extra storage at 256 KiB for INT and 1 MiB for BIGINT, independent of NDV.
+        constexpr uint32_t max_span = Type == TYPE_INT ? 1U << 21 : 1U << 23;
+        const auto distance = static_cast<UnsignedKey>(max) - static_cast<UnsignedKey>(min);
+        if (distance >= max_span) {
+            return {};
+        }
+        const auto span = static_cast<uint32_t>(distance) + 1;
+        // A compact INT domain can fit in a bounded bitmap even with relatively few hits.
+        // Amortize the extra bytes over large sets and keep the tighter budget for smaller sets.
+        const size_t key_count = this->size();
+        const uint64_t max_words_per_key = Type == TYPE_INT && key_count >= 512 ? 32 : 8;
         const uint64_t words = (span + 63) / 64;
-        if (span > max_span || words > static_cast<uint64_t>(size()) * max_words_per_key) {
+        if (words > key_count * max_words_per_key) {
             return {};
         }
 
@@ -150,7 +234,7 @@ private:
         BitmapDeleter deleter {bytes, memory.limiter_mem_tracker_sptr()};
         // Reserve the bitmap and room for a full fixed-width output column atomically.
         // Different runtime filters can build their indexes against the same query limiter.
-        const size_t output_bytes = PaddedPODArray<int32_t>::allocated_bytes_for_elements(rows);
+        const size_t output_bytes = PaddedPODArray<Key>::allocated_bytes_for_elements(rows);
         const size_t required_bytes = bytes + output_bytes;
         const bool reserve_here = memory.reserved_mem() == 0;
         if (reserve_here) {
@@ -178,22 +262,34 @@ private:
             }
             return {};
         }
-        Bitmap result {.base = static_cast<uint32_t>(min),
+        Bitmap result {.base = static_cast<UnsignedKey>(min),
                        .span = static_cast<uint32_t>(span),
                        .words = {data, std::move(deleter)}};
-        any_match_raw(TYPE_INT, [&](const char* bytes, size_t) {
-            uint32_t key;
+        this->any_match_raw(Type, [&](const char* bytes, size_t) {
+            UnsignedKey key;
             std::memcpy(&key, bytes, sizeof(key));
-            const uint32_t offset = key - result.base;
+            const UnsignedKey offset = key - result.base;
             result.words[offset >> 6] |= uint64_t {1} << (offset & 63);
             return false;
         });
         return result;
     }
 
+    struct Digest {
+        uint64_t seed;
+        uint64_t value;
+        bool has_null;
+    };
+    std::mutex _digest_mutex;
+    std::array<Digest, 2> _digests {};
+    size_t _digest_count = 0;
     mutable std::mutex _bitmap_mutex;
+    mutable std::atomic<size_t> _short_probe_rows {0};
     mutable std::atomic<bool> _bitmap_ready {false};
     mutable Bitmap _bitmap;
 };
+
+using RuntimeInt32Set = RuntimeIntegerSet<TYPE_INT>;
+using RuntimeInt64Set = RuntimeIntegerSet<TYPE_BIGINT>;
 
 } // namespace doris

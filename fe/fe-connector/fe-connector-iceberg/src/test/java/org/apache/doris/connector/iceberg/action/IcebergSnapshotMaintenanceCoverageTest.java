@@ -28,7 +28,6 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -136,13 +135,11 @@ public class IcebergSnapshotMaintenanceCoverageTest {
     }
 
     @Test
-    @Disabled("Known issue: stale expiration metadata misclassifies newly committed position delete files.")
     public void expirationCountsPositionDeletesCommittedAfterTheTableWasLoaded() throws IOException {
         assertLateDeleteClassification(true, true);
     }
 
     @Test
-    @Disabled("Known issue: stale expiration metadata misclassifies newly committed equality delete files.")
     public void expirationCountsEqualityDeletesCommittedAfterTheTableWasLoaded() throws IOException {
         assertLateDeleteClassification(false, true);
     }

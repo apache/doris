@@ -31,7 +31,7 @@ suite("topn_lazy_order_by_alias") {
         properties('replication_num' = '1');
     """
     sql """
-        insert into topn_lazy_order_by_alias_tbl values (3,30,300),(1,10,100),(2,20,200);
+        insert into topn_lazy_order_by_alias_tbl values (3,30,300),(1,10,100),(2,20,50);
     """
 
     // Sorting by an alias of lazy_col: lazy_col feeds the sort key, so it must stay materialized
@@ -80,27 +80,20 @@ suite("topn_lazy_order_by_alias") {
 
     sql """ set topn_lazy_materialization_using_index = false; """
 
-    // Only the outer TopN is rewritten. Probing its output `y` resolves to lazy_col, which the inner TopN
-    // still reads through `lazy_col AS x`, so lazy_col has to stay materialized. Plain execution hides the
-    // invalid plan behind StmtExecutor.queryRetry, so the plan shape is asserted as well.
+    // The inner TopN sorts on x, so lazy_col must stay materialized for both x and y.
+    // The outer sort key z can be fetched after the inner TopN.
     sql """ set detail_shape_nodes = 'PhysicalProject'; """
 
-    qt_nested_topn_plan """
-        explain shape plan
+    // The two survivors have (y, z) = (10, 100), (20, 50). Sorting by y reverses both answers.
+    def nestedAliases = """
         select y from (
             select lazy_col as x, lazy_col as y, other_col as z
             from topn_lazy_order_by_alias_tbl
             order by x limit 2) s
-        order by z limit 1;
     """
-
-    order_qt_nested_topn_result """
-        select y from (
-            select lazy_col as x, lazy_col as y, other_col as z
-            from topn_lazy_order_by_alias_tbl
-            order by x limit 2) s
-        order by z limit 1;
-    """
+    qt_nested_topn_plan "explain shape plan ${nestedAliases} order by z limit 1"
+    check_sqls_result_equal("select 20", "${nestedAliases} order by z limit 1")
+    order_qt_nested_topn_result "${nestedAliases} order by z desc limit 1"
 
     // Column `w` is read by nothing below the TopN, so it can still be fetched lazily through both TopNs.
     qt_nested_topn_still_lazy_plan """

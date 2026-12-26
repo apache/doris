@@ -18,21 +18,19 @@
 suite("test_jdbc_mysql_catalog_table_comment", "p0") {
     String ex_table_name = "test_table_comment";
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
 
     // mysql catalog
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         return;
     }
+    String driver_url
 
     for (String driver_class : ["com.mysql.cj.jdbc.Driver","com.mysql.jdbc.Driver" ]) {
         if (driver_class.equals("com.mysql.jdbc.Driver")) {
-            driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-java-5.1.49.jar"
+            driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-java-5.1.49.jar"
         } else  {
-            driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+            driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
         }
         String user = "test_jdbc_user";
         String pwd = '123456';
@@ -64,7 +62,7 @@ suite("test_jdbc_mysql_catalog_table_comment", "p0") {
     String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = "test_doris_catalog"
     String jdbcPassword = "C123_567p"
-    driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+    driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
 
     try_sql """drop user ${jdbcUser}"""
     sql """create user ${jdbcUser} identified by '${jdbcPassword}'"""

@@ -46,11 +46,6 @@ suite("test_array_with_single_row_max_than_uint16", "query") {
     File fixture = new File(context.config.dataPath, "query_p0/arr_max.orc")
     def deleteFixture
     if (provider.equalsIgnoreCase("AZURE")) {
-        if (endpoint == "azure-endpoint") {
-            endpoint = "https://${getS3AK()}.blob.core.windows.net"
-        } else if (!endpoint.contains("://")) {
-            endpoint = "https://${endpoint}"
-        }
         def blobClient = new BlobClientBuilder()
                 .endpoint(endpoint)
                 .containerName(bucket)

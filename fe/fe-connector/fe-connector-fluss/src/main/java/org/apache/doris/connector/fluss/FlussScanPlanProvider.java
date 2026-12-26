@@ -17,9 +17,9 @@
 
 package org.apache.doris.connector.fluss;
 
-import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
@@ -163,7 +163,7 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
 
     private final FlussAdminOps adminOps;
     private final FlussCatalogProperties catalogProperties;
-    private final Function<Map<String, String>, Connector> lakeSiblingFactory;
+    private final Function<Map<String, String>, SiblingConnector> lakeSiblingFactory;
 
     /** Lake-half scan-node properties kept across this catalog's statements. */
     private final FlussLakePropertiesCache lakeProperties;
@@ -230,12 +230,13 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
     private static final String DEGRADED_PARTITION_TYPE = "partition-type";
 
     public FlussScanPlanProvider(FlussAdminOps adminOps, FlussCatalogProperties catalogProperties,
-            Function<Map<String, String>, Connector> lakeSiblingFactory) {
+            Function<Map<String, String>, SiblingConnector> lakeSiblingFactory) {
         this(adminOps, catalogProperties, lakeSiblingFactory, new FlussLakePropertiesCache(0));
     }
 
     public FlussScanPlanProvider(FlussAdminOps adminOps, FlussCatalogProperties catalogProperties,
-            Function<Map<String, String>, Connector> lakeSiblingFactory, FlussLakePropertiesCache lakeProperties) {
+            Function<Map<String, String>, SiblingConnector> lakeSiblingFactory,
+            FlussLakePropertiesCache lakeProperties) {
         this.adminOps = adminOps;
         this.catalogProperties = catalogProperties;
         this.lakeSiblingFactory = lakeSiblingFactory;
@@ -254,13 +255,13 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
      * lake read into a scan that promised not to do one.
      */
     private static final class UnionRead {
-        private final Connector sibling;
+        private final SiblingConnector sibling;
         private final ConnectorScanPlanProvider siblingProvider;
         private final ConnectorTableHandle pinnedLakeHandle;
         private final long snapshotId;
         private final Map<TableBucket, Long> logOffsets;
 
-        private UnionRead(Connector sibling, ConnectorScanPlanProvider siblingProvider,
+        private UnionRead(SiblingConnector sibling, ConnectorScanPlanProvider siblingProvider,
                 ConnectorTableHandle pinnedLakeHandle, long snapshotId,
                 Map<TableBucket, Long> logOffsets) {
             this.sibling = sibling;
@@ -515,10 +516,12 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
             FlussScanRange.Partition partition, List<Integer> buckets, String flussPartitionName) {
         TablePath tablePath = handle.toTablePath();
         KvSnapshots snapshots = latestKvSnapshots(tablePath, flussPartitionName);
-        Map<Integer, Long> stopping = latestOffsets(tablePath, flussPartitionName, buckets);
+        Map<Integer, Long> stopping = offsets(handle, flussPartitionName, buckets,
+                new OffsetSpec.LatestSpec());
         // Last, and that order is what makes it conservative: the earliest offset only moves forward, so
         // one read later can only make the guard stricter, never let a truncated tail through.
-        Map<Integer, Long> earliest = earliestOffsets(tablePath, flussPartitionName, buckets);
+        Map<Integer, Long> earliest = offsets(handle, flussPartitionName, buckets,
+                new OffsetSpec.EarliestSpec());
 
         Map<Integer, BucketState> byBucket = new LinkedHashMap<>();
         for (int bucket : buckets) {
@@ -745,8 +748,8 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
                 ConnectorScanRequest.builder(union.pinnedLakeHandle, lakeColumns)
                         .filter(request.getFilter())
                         .build();
-        return LakeSibling.call(union.sibling,
-                () -> union.siblingProvider.planScan(session, lakeRequest));
+        return union.sibling.call(
+                owner -> union.siblingProvider.planScan(session, lakeRequest));
     }
 
     /**
@@ -764,7 +767,7 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
      */
     private List<ConnectorColumnHandle> lakeColumns(ConnectorSession session, UnionRead union,
             List<ConnectorColumnHandle> columns, ConnectorTableHandle handle) {
-        Map<String, ConnectorColumnHandle> lakeHandles = LakeSibling.forward(session, union.sibling,
+        Map<String, ConnectorColumnHandle> lakeHandles = union.sibling.forward(session,
                 metadata -> metadata.getColumnHandles(session, union.pinnedLakeHandle));
         List<ConnectorColumnHandle> mapped = new ArrayList<>(columns.size());
         for (ConnectorColumnHandle column : columns) {
@@ -875,10 +878,10 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
                     + "', and the fluss connector currently supports only '" + PAIMON_LAKE_FORMAT + "'");
         }
 
-        Connector sibling = lakeSiblingFactory.apply(PaimonSiblingProperties.synthesize(
+        SiblingConnector sibling = lakeSiblingFactory.apply(PaimonSiblingProperties.synthesize(
                 catalogProperties.getRawCatalogProperties(), handle.getProperties(),
                 catalogProperties.getLakeOverrides()));
-        ConnectorTableHandle lakeHandle = LakeSibling.forward(session, sibling,
+        ConnectorTableHandle lakeHandle = sibling.forward(session,
                 metadata -> metadata.getTableHandle(
                         session, handle.getLakeDatabaseName(), handle.getLakeTableName()))
                 .orElseThrow(() -> new DorisConnectorException("Fluss reports a readable lake snapshot for '"
@@ -887,7 +890,7 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
                         + " table's table.datalake.* settings"));
         // The lake half's ranges are planned by the sibling and mixed into this node's range list, where
         // they are told apart from fluss's by which connector owns them. Checked at birth; see requireOwned.
-        LakeSibling.requireOwned(sibling, lakeHandle);
+        sibling.requireOwned(lakeHandle);
         // This is a statement fence on DATA, not user-visible schema time travel. An empty-properties pin
         // tells the paimon sibling to hold file planning at the Fluss-readable snapshot while retaining the
         // current query schema, so a nullable column added since that snapshot is materialized as NULL for
@@ -896,10 +899,10 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
         ConnectorMvccSnapshot pin = ConnectorMvccSnapshot.builder()
                 .snapshotId(snapshot.getSnapshotId())
                 .build();
-        ConnectorTableHandle pinnedHandle = LakeSibling.forward(session, sibling,
+        ConnectorTableHandle pinnedHandle = sibling.forward(session,
                 metadata -> metadata.applySnapshot(session, lakeHandle, pin));
-        ConnectorScanPlanProvider siblingProvider = LakeSibling.call(sibling,
-                () -> sibling.getScanPlanProvider(pinnedHandle));
+        ConnectorScanPlanProvider siblingProvider = sibling.call(
+                owner -> owner.getScanPlanProvider(pinnedHandle));
         return new UnionRead(sibling, siblingProvider, pinnedHandle, snapshot.getSnapshotId(),
                 snapshot.getTableBucketsOffset());
     }
@@ -1057,8 +1060,10 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
             String flussPartitionName) {
         TablePath tablePath = handle.toTablePath();
         if (!handle.hasPrimaryKey()) {
-            Map<Integer, Long> stopping = latestOffsets(tablePath, flussPartitionName, buckets);
-            Map<Integer, Long> earliest = earliestOffsets(tablePath, flussPartitionName, buckets);
+            Map<Integer, Long> stopping = offsets(handle, flussPartitionName, buckets,
+                    new OffsetSpec.LatestSpec());
+            Map<Integer, Long> earliest = offsets(handle, flussPartitionName, buckets,
+                    new OffsetSpec.EarliestSpec());
             if (union == null) {
                 appendLogRanges(ranges, handle, partition, buckets, stopping, earliest);
             } else {
@@ -1073,7 +1078,7 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
         // snapshot at or behind the stopping offset.
         KvSnapshots snapshots = latestKvSnapshots(tablePath, flussPartitionName);
         appendPkRanges(ranges, partition, buckets, snapshots,
-                latestOffsets(tablePath, flussPartitionName, buckets));
+                offsets(handle, flussPartitionName, buckets, new OffsetSpec.LatestSpec()));
     }
 
     private KvSnapshots latestKvSnapshots(TablePath tablePath, String flussPartitionName) {
@@ -1082,20 +1087,10 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
                 : adminOps.getLatestKvSnapshots(tablePath, flussPartitionName);
     }
 
-    private Map<Integer, Long> latestOffsets(TablePath tablePath, String flussPartitionName,
-            List<Integer> buckets) {
-        return flussPartitionName == null
-                ? adminOps.listOffsets(tablePath, buckets, new OffsetSpec.LatestSpec())
-                : adminOps.listOffsets(tablePath, flussPartitionName, buckets, new OffsetSpec.LatestSpec());
-    }
-
-    /** The earliest offset each bucket's log still holds — what a tail has to still begin at or after. */
-    private Map<Integer, Long> earliestOffsets(TablePath tablePath, String flussPartitionName,
-            List<Integer> buckets) {
-        return flussPartitionName == null
-                ? adminOps.listOffsets(tablePath, buckets, new OffsetSpec.EarliestSpec())
-                : adminOps.listOffsets(tablePath, flussPartitionName, buckets,
-                        new OffsetSpec.EarliestSpec());
+    private Map<Integer, Long> offsets(FlussTableHandle handle, String flussPartitionName,
+            List<Integer> buckets, OffsetSpec spec) {
+        return adminOps.listOffsets(handle.toTablePath(), handle.getTableId(), flussPartitionName,
+                buckets, spec);
     }
 
     /**
@@ -1331,7 +1326,7 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
             }
             Supplier<Map<String, String>> lake = () -> {
                 List<ConnectorColumnHandle> lakeColumns = lakeColumns(session, union, columns, handle);
-                return LakeSibling.call(union.sibling, () -> union.siblingProvider.getScanNodeProperties(
+                return union.sibling.call(owner -> union.siblingProvider.getScanNodeProperties(
                         session, union.pinnedLakeHandle, lakeColumns, filter));
             };
             // Only a request without a filter is kept - the one the engine makes before it attaches
@@ -1433,7 +1428,7 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
         // hand this to, so the question is whether there is one, not whether a union read was resolved.
         UnionRead union = unionRead;
         if (union != null && union.hasLakeHalf()) {
-            LakeSibling.call(union.sibling, () -> {
+            union.sibling.call(owner -> {
                 union.siblingProvider.populateScanLevelParams(params, nodeProperties);
                 return null;
             });
@@ -1460,8 +1455,8 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
         if (union == null || !union.hasLakeHalf()) {
             return Collections.emptyList();
         }
-        return LakeSibling.call(union.sibling,
-                () -> union.siblingProvider.getDeleteFiles(tableFormatParams));
+        return union.sibling.call(
+                owner -> union.siblingProvider.getDeleteFiles(tableFormatParams));
     }
 
     /**

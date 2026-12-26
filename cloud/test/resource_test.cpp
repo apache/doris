@@ -1426,23 +1426,22 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
         sp->disable_processing();
     };
 
-    // Part 1: Original post-commit race across two concurrent modify_nodes calls.
-    // T1 commits opaque_node_1 and pauses before refreshing cache. T2 commits opaque_node_2 and
-    // finishes refresh_instance(inst_id). When T1 resumes, its 1-arg refresh_instance(inst_id)
-    // reloads the latest KV state under refresh_mtx_ instead of overwriting with stale PB1.
+    // Part 1: T1 holds the publication lock after commit. T2 can prepare its update from
+    // T1's committed state but cannot commit and publish it ahead of T1.
     {
         std::atomic<bool> t1_paused {false};
         std::atomic<bool> release_t1 {false};
         std::atomic<bool> t1_done {false};
-        sp->set_call_back("ResourceManager::modify_nodes:after_commit_before_publish", [&](auto&&) {
-            if (!t1_paused.exchange(true)) {
-                while (!release_t1.load()) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-            }
-        });
+        sp->set_call_back("ResourceManager::commit_and_refresh:after_commit_before_publish",
+                          [&](auto&&) {
+                              if (!t1_paused.exchange(true)) {
+                                  while (!release_t1.load()) {
+                                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                  }
+                              }
+                          });
         DORIS_CLOUD_DEFER {
-            sp->clear_call_back("ResourceManager::modify_nodes:after_commit_before_publish");
+            sp->clear_call_back("ResourceManager::commit_and_refresh:after_commit_before_publish");
         };
 
         std::string t1_err;
@@ -1467,8 +1466,12 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
             FAIL() << "T1 did not pause before refresh, err=" << t1_err;
         }
 
-        // Run T2 in a bounded worker while T1 is paused between commit and refresh so a
-        // writer-side lock regression fails cleanly instead of hanging the test thread.
+        std::atomic<bool> t2_at_lock {false};
+        sp->set_call_back("ResourceManager::commit_and_refresh:before_lock",
+                          [&](auto&&) { t2_at_lock.store(true); });
+        DORIS_CLOUD_DEFER {
+            sp->clear_call_back("ResourceManager::commit_and_refresh:before_lock");
+        };
         std::atomic<bool> t2_done {false};
         std::string t2_err;
         std::thread t2([&]() {
@@ -1486,22 +1489,12 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
             }
         };
 
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (!t2_done.load() && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        if (!t2_done.load()) {
-            release_t1.store(true);
-            t1.join();
-            t2.join();
-            FAIL() << "T2 blocked while T1 was paused between commit and refresh, t1_err=" << t1_err
-                   << " t2_err=" << t2_err;
-        }
-        t2.join();
-        ASSERT_EQ(t2_err, "");
-
+        ASSERT_TRUE(wait_until_flag(t2_at_lock, t2_done));
+        EXPECT_FALSE(t2_done.load());
         release_t1.store(true);
         t1.join();
+        t2.join();
+        ASSERT_EQ(t2_err, "");
         ASSERT_EQ(t1_err, "");
     }
 
@@ -1647,9 +1640,8 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
     EXPECT_EQ(nodes.size(), 1);
 
     // Part 3: Delayed refresh_instance(inst_id) paused under refresh_mtx_ vs concurrent writer.
-    // Writer T3 commits opaque_node_4 without blocking on refresh_mtx_, then waits on
-    // refresh_mtx_ inside its post-commit refresh_instance(inst_id) until R3 finishes publishing,
-    // ensuring R3's older snapshot never overwrites opaque_node_4.
+    // T3 must not commit while R3 holds the refresh lock with an older snapshot.
+    // After R3 publishes, T3 commits and publishes opaque_node_4 without a second KV read.
     {
         std::atomic<bool> r3_paused {false};
         std::atomic<bool> release_r3 {false};
@@ -1690,19 +1682,16 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
         std::atomic<bool> t3_committed {false};
         std::atomic<bool> t3_at_lock {false};
         std::atomic<bool> t3_done {false};
-        std::atomic<bool> t3_read_before_release {false};
-        sp->set_call_back("ResourceManager::modify_nodes:after_commit_before_publish",
+        std::atomic<bool> t3_reloaded {false};
+        sp->set_call_back("ResourceManager::commit_and_refresh:after_commit_before_publish",
                           [&](auto&&) { t3_committed.store(true); });
-        sp->set_call_back("ResourceManager::refresh_instance:before_lock",
+        sp->set_call_back("ResourceManager::commit_and_refresh:before_lock",
                           [&](auto&&) { t3_at_lock.store(true); });
-        sp->set_call_back("ResourceManager::refresh_instance:before_read", [&](auto&&) {
-            if (!release_r3.load()) {
-                t3_read_before_release.store(true);
-            }
-        });
+        sp->set_call_back("ResourceManager::refresh_instance:before_read",
+                          [&](auto&&) { t3_reloaded.store(true); });
         DORIS_CLOUD_DEFER {
-            sp->clear_call_back("ResourceManager::modify_nodes:after_commit_before_publish");
-            sp->clear_call_back("ResourceManager::refresh_instance:before_lock");
+            sp->clear_call_back("ResourceManager::commit_and_refresh:after_commit_before_publish");
+            sp->clear_call_back("ResourceManager::commit_and_refresh:before_lock");
             sp->clear_call_back("ResourceManager::refresh_instance:before_read");
         };
 
@@ -1726,19 +1715,19 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
             release_r3.store(true);
             r3.join();
             t3.join();
-            FAIL() << "T3 did not reach refresh_instance:before_lock, t3_err=" << t3_err;
+            FAIL() << "T3 did not reach commit_and_refresh:before_lock, t3_err=" << t3_err;
         }
-        // T3 committed KV while R3 still held refresh_mtx_, proving write txns do not block on it.
-        EXPECT_TRUE(t3_committed.load());
+        EXPECT_FALSE(t3_committed.load());
         EXPECT_FALSE(t3_done.load());
-        EXPECT_FALSE(t3_read_before_release.load());
+        EXPECT_FALSE(t3_reloaded.load());
 
         release_r3.store(true);
         r3.join();
         t3.join();
         ASSERT_EQ(r3_ret.first, MetaServiceCode::OK) << r3_ret.second;
         ASSERT_EQ(t3_err, "");
-        EXPECT_FALSE(t3_read_before_release.load());
+        EXPECT_TRUE(t3_committed.load());
+        EXPECT_FALSE(t3_reloaded.load());
     }
 
     nodes.clear();
