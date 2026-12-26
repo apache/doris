@@ -17,15 +17,22 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
+import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+
 import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -41,6 +48,10 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
+import org.apache.paimon.utils.HllSketchUtil;
+import org.apache.paimon.utils.RoaringBitmap32;
+import org.apache.paimon.utils.RoaringBitmap64;
+import org.apache.paimon.utils.ThetaSketch;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -69,7 +80,7 @@ public class PaimonRustReaderCompatibilityTest {
         table.schemaManager().commitChanges(Collections.singletonList(
                 SchemaChange.updateColumnType("v", DataTypes.TINYINT(), true)));
         table = FileStoreTableFactory.create(table.fileIO(), table.location());
-        assertRead(table, false, row -> row.isNullAt(1) ? null : row.getByte(1),
+        assertRead(table, true, row -> row.isNullAt(1) ? null : row.getByte(1),
                 Arrays.asList((byte) 127, (byte) 127, null));
     }
 
@@ -163,6 +174,8 @@ public class PaimonRustReaderCompatibilityTest {
 
     @Test
     public void testPersistedFormattedStrings() throws Exception {
+        assertPersistedEvolution(DataTypes.BOOLEAN(), DataTypes.STRING(), true, false,
+                row -> row.getString(1).toString(), "true");
         assertPersistedEvolution(DataTypes.FLOAT(), DataTypes.STRING(), 0.0001f, false,
                 row -> row.getString(1).toString(), "1.0E-4");
         assertPersistedEvolution(DataTypes.DOUBLE(), DataTypes.STRING(), 1.0e20, false,
@@ -175,10 +188,16 @@ public class PaimonRustReaderCompatibilityTest {
 
     @Test
     public void testPersistedStringBounds() throws Exception {
+        assertPersistedEvolution(DataTypes.INT(), DataTypes.CHAR(3), 7,
+                false, row -> row.getString(1).toString(), "7  ");
+        assertPersistedEvolution(DataTypes.INT(), DataTypes.VARCHAR(3), 12345,
+                false, row -> row.getString(1).toString(), "123");
         assertPersistedEvolution(DataTypes.VARCHAR(10), DataTypes.VARCHAR(3), BinaryString.fromString("abcdef"),
                 false, row -> row.getString(1).toString(), "abc");
         assertPersistedEvolution(DataTypes.CHAR(3), DataTypes.CHAR(10), BinaryString.fromString("x"),
                 false, row -> row.getString(1).toString(), "x         ");
+        assertPersistedEvolution(DataTypes.VARCHAR(3), DataTypes.CHAR(3), BinaryString.fromString("x"),
+                false, row -> row.getString(1).toString(), "x  ");
         assertPersistedEvolution(DataTypes.VARCHAR(3), DataTypes.VARCHAR(10), BinaryString.fromString("abc"),
                 true, row -> row.getString(1).toString(), "abc");
     }
@@ -273,8 +292,7 @@ public class PaimonRustReaderCompatibilityTest {
                 }
                 FileStoreTable table = table(schema, options);
                 commit(table, partial ? GenericRow.of(1, 7, 1) : GenericRow.of(1, 7));
-                // An unused function override cannot establish that historical files contain unique keys.
-                assertRead(table, false, row -> row.getInt(1), Collections.singletonList(7));
+                assertRead(table, true, row -> row.getInt(1), Collections.singletonList(7));
             }
         }
     }
@@ -312,20 +330,95 @@ public class PaimonRustReaderCompatibilityTest {
                 FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
                         .column("v", type).column("seq", DataTypes.INT()).primaryKey("id"), options);
                 commit(table, GenericRow.of(1, decimal ? Decimal.fromUnscaledLong(99, 2, 0) : (byte) 127, 1));
-                // Single-file partial updates must also fall back: old writers retained repeated keys.
-                assertRead(table, false, row -> decimal
+                assertRead(table, !decimal || override, row -> decimal
                         ? row.getDecimal(1, 2, 0).toBigDecimal().toPlainString()
                         : Byte.toString(row.getByte(1)), Collections.singletonList(decimal ? "99" : "127"));
                 commit(table, GenericRow.of(1, decimal ? Decimal.fromUnscaledLong(1, 2, 0) : (byte) 1, 2));
                 if (decimal) {
                     commit(table, GenericRow.of(1, Decimal.fromUnscaledLong(-1, 2, 0), 3));
                 }
-                assertRead(table, false, row -> decimal
+                assertRead(table, !decimal || override, row -> decimal
                         ? row.getDecimal(1, 2, 0).toBigDecimal().toPlainString()
                         : Byte.toString(row.getByte(1)), Collections.singletonList(
                                 decimal ? "99" : override ? "127" : "-128"));
             }
         }
+    }
+
+    @Test
+    public void testMergeAdmissionAcrossCommits() throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), aggregate("sum"));
+        for (int version = 1; version <= 5; ++version) {
+            commit(table, GenericRow.of(1, 1));
+            List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+            Assertions.assertEquals(1, splits.size());
+            DataSplit split = (DataSplit) splits.get(0);
+            Assertions.assertEquals(version, split.dataFiles().size());
+            assertRead(table, version <= 4, row -> row.getInt(1), Collections.singletonList(version));
+        }
+    }
+
+    @Test
+    public void testSingleFileReductionRowLimit() throws Exception {
+        // Aggregation and partial update can retain a whole run even with one small file.
+        for (String engine : Arrays.asList("aggregation", "partial-update")) {
+            for (int count : new int[] {1024, 1025}) {
+                FileStoreTable table = table(DataTypes.INT(), "aggregation".equals(engine)
+                        ? aggregate("sum") : ImmutableMap.of("merge-engine", engine));
+                GenericRow[] rows = new GenericRow[count];
+                for (int i = 0; i < count; ++i) {
+                    rows[i] = GenericRow.of(i, i);
+                }
+                commit(table, rows);
+                List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+                Assertions.assertEquals(1, splits.size());
+                DataSplit split = (DataSplit) splits.get(0);
+                Assertions.assertEquals(1, split.dataFiles().size());
+                Assertions.assertEquals(count, split.dataFiles().get(0).rowCount());
+                Assertions.assertTrue(split.dataFiles().get(0).fileSize() < 1024 * 1024);
+                Assertions.assertEquals(Long.valueOf(0), split.dataFiles().get(0).deleteRowCount().get());
+                Assertions.assertEquals(count == 1024, new PaimonRustReaderCapabilities(table).canRead(split),
+                        engine + " rows=" + count);
+            }
+        }
+    }
+
+    @Test
+    public void testMergeLimitsApplyAcrossFiles() throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), Collections.emptyMap());
+        GenericRow[] rows = new GenericRow[512];
+        for (int i = 0; i < rows.length; ++i) {
+            rows[i] = GenericRow.of(i, i);
+        }
+        commit(table, rows);
+        commit(table, rows);
+        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
+        for (int count = 1024; count <= 1025; ++count) {
+            List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+            Assertions.assertEquals(1, splits.size());
+            DataSplit split = (DataSplit) splits.get(0);
+            Assertions.assertEquals(count, split.dataFiles().stream().mapToLong(file -> file.rowCount()).sum());
+            Assertions.assertEquals(count == 1024, reader.canRead(split));
+            if (count == 1024) {
+                commit(table, GenericRow.of(1, 7));
+            }
+        }
+    }
+
+    @Test
+    public void testStoredBytesAccumulateAcrossSmallRowCounts() throws Exception {
+        FileStoreTable table = table(DataTypes.STRING(), ImmutableMap.of("file.compression", "uncompressed"));
+        for (String value : Arrays.asList("x", "y")) {
+            String payload = String.join("", Collections.nCopies(600000, value));
+            commit(table, GenericRow.of(1, BinaryString.fromString(payload)));
+        }
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        DataSplit split = (DataSplit) splits.get(0);
+        Assertions.assertEquals(2, split.dataFiles().size());
+        split.dataFiles().forEach(file -> Assertions.assertTrue(file.fileSize() < 1024 * 1024));
+        Assertions.assertTrue(split.dataFiles().stream().mapToLong(file -> file.fileSize()).sum() > 1024 * 1024);
+        Assertions.assertFalse(new PaimonRustReaderCapabilities(table).canRead(split));
     }
 
     @Test
@@ -387,7 +480,7 @@ public class PaimonRustReaderCompatibilityTest {
                         assertReadOverflows(table);
                     } else {
                         InternalRow.FieldGetter getter = InternalRow.createFieldGetter(types[i], 1);
-                        assertRead(table, false, row -> getter.getFieldOrNull(row).toString(),
+                        assertRead(table, true, row -> getter.getFieldOrNull(row).toString(),
                                 Collections.singletonList(minimums[i].toString()));
                     }
                 }
@@ -410,7 +503,7 @@ public class PaimonRustReaderCompatibilityTest {
         FileStoreTable table = table(DataTypes.ARRAY(DataTypes.INT()), aggregate("collect"));
         commit(table, GenericRow.of(1, new GenericArray(new Integer[] {11})));
         commit(table, GenericRow.of(1, new GenericArray(new Integer[] {22})));
-        assertRead(table, false, row -> {
+        assertRead(table, true, row -> {
             List<Integer> values = Arrays.asList(row.getArray(1).getInt(0), row.getArray(1).getInt(1));
             Collections.sort(values);
             return values;
@@ -418,16 +511,285 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
-    public void testPersistedAggregateInsertsAndRetractsFallback() throws Exception {
+    public void testPersistedAggregateInsertsAndRetracts() throws Exception {
         for (RowKind kind : Arrays.asList(RowKind.DELETE, RowKind.UPDATE_BEFORE)) {
             FileStoreTable table = table(DataTypes.DOUBLE(), aggregate("sum"));
             commit(table, GenericRow.of(1, 10.0));
-            assertRead(table, false, row -> row.getDouble(1), Collections.singletonList(10.0));
+            assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(10.0));
             commit(table, GenericRow.of(1, 3.0));
-            assertRead(table, false, row -> row.getDouble(1), Collections.singletonList(13.0));
+            assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(13.0));
             commit(table, GenericRow.ofKind(kind, 1, 3.0));
-            assertRead(table, false, row -> row.getDouble(1), Collections.singletonList(10.0));
+            assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(10.0));
         }
+    }
+
+    @Test
+    public void testBoundedDeletesAndMergeOnRead() throws Exception {
+        FileStoreTable deleted = table(DataTypes.INT(), Collections.emptyMap());
+        commit(deleted, GenericRow.of(1, 11), GenericRow.of(2, 22));
+        commit(deleted, GenericRow.ofKind(RowKind.DELETE, 1, 11));
+        assertRead(deleted, true, row -> row.getInt(1), Collections.singletonList(22));
+        for (String engine : Arrays.asList("aggregation", "partial-update")) {
+            Map<String, String> options = new HashMap<>();
+            options.put("merge-engine", engine);
+            options.put("deletion-vectors.enabled", "true");
+            options.put("deletion-vectors.merge-on-read", "true");
+            if (engine.equals("aggregation")) {
+                options.put("fields.v.aggregate-function", "sum");
+            }
+            FileStoreTable table = table(DataTypes.INT(), options);
+            commit(table, GenericRow.of(1, 10));
+            commit(table, GenericRow.of(1, 3));
+            assertRead(table, true, row -> row.getInt(1),
+                    Collections.singletonList(engine.equals("aggregation") ? 13 : 3));
+        }
+    }
+
+    @Test
+    public void testCollectDistinctLimitAndMergeMap() throws Exception {
+        FileStoreTable collect = table(DataTypes.ARRAY(DataTypes.STRING()), ImmutableMap.of(
+                "merge-engine", "aggregation", "fields.v.aggregate-function", "collect",
+                "fields.v.distinct", "true", "fields.v.count-limit", "2"));
+        for (String value : Arrays.asList("a", "b", "b")) {
+            commit(collect, GenericRow.of(1, new GenericArray(new BinaryString[] {BinaryString.fromString(value)})));
+        }
+        assertRead(collect, true, row -> row.getArray(1).size(), Collections.singletonList(2));
+        FileStoreTable map = table(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()), aggregate("merge_map"));
+        commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 11))));
+        commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 33, 2, 22))));
+        assertRead(map, true, row -> row.getMap(1).size(), Collections.singletonList(2));
+    }
+
+    @Test
+    public void mergedValueFiltersAfterSchemaChange() throws Exception {
+        for (String format : Arrays.asList("parquet", "orc", "avro")) {
+            for (String engine : Arrays.asList("deduplicate", "aggregation", "partial-update")) {
+                checkMergedValueFilter(format, engine, false);
+                if (!"avro".equals(format) && !"deduplicate".equals(engine)) {
+                    checkMergedValueFilter(format, engine, true);
+                }
+            }
+        }
+    }
+
+    private void checkMergedValueFilter(String format, String engine, boolean mergeOnRead) throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("file.format", format);
+        options.put("merge-engine", engine);
+        options.put("read.batch-size", "1");
+        if (mergeOnRead) {
+            options.put("deletion-vectors.enabled", "true");
+            options.put("deletion-vectors.merge-on-read", "true");
+        }
+        boolean sum = "aggregation".equals(engine);
+        if (sum) {
+            options.put("fields.v.aggregate-function", "sum");
+        }
+        FileStoreTable table = table(DataTypes.INT(), options);
+        commit(table, GenericRow.of(1, 10), GenericRow.of(2, 20), GenericRow.of(3, null));
+        table.schemaManager().commitChanges(Arrays.asList(SchemaChange.updateColumnType("v", DataTypes.BIGINT()),
+                SchemaChange.addColumn("flag", DataTypes.INT())));
+        table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(table, GenericRow.of(1, 3L, 5), GenericRow.of(2, null, 6), GenericRow.of(4, 4294967297L, null));
+
+        long updated = sum ? 13L : 3L;
+        Long retained = "deduplicate".equals(engine) ? null : 20L;
+        assertRead(table, true, row -> row.isNullAt(1) ? null : row.getLong(1),
+                Arrays.asList(updated, retained, null, 4294967297L));
+        // No input row holds the sum. Filtering either input before the merge would lose the match.
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        ReadBuilder read = table.newReadBuilder().withFilter(predicates.equal(1, updated));
+        List<Integer> ids = new ArrayList<>();
+        for (Split split : read.newScan().plan().splits()) {
+            Assertions.assertEquals(2, ((DataSplit) split).dataFiles().size(), options.toString());
+            try (RecordReader<InternalRow> reader = read.newRead().createReader(split)) {
+                reader.forEachRemaining(row -> {
+                    if (!row.isNullAt(1) && row.getLong(1) == updated) {
+                        Assertions.assertEquals(5, row.getInt(2));
+                        ids.add(row.getInt(0));
+                    }
+                });
+            }
+        }
+        Assertions.assertEquals(Collections.singletonList(1), ids, options.toString());
+    }
+
+    @Test
+    public void mixedFormatMergeRetainsTombstonesAndReinsertions() throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), Map.of("read.batch-size", "1"));
+        commit(table, GenericRow.of(1, 10), GenericRow.of(2, 20), GenericRow.of(3, 30));
+        for (String format : Arrays.asList("orc", "avro", "parquet")) {
+            table.schemaManager().commitChanges(Collections.singletonList(
+                    SchemaChange.setOption("file.format", format)));
+            table = FileStoreTableFactory.create(table.fileIO(), table.location());
+            if ("orc".equals(format)) {
+                commit(table, GenericRow.ofKind(RowKind.DELETE, 1, 10), GenericRow.of(2, null));
+                assertRead(table, true, row -> row.getInt(0), Arrays.asList(2, 3));
+            } else if ("avro".equals(format)) {
+                commit(table, GenericRow.of(1, 11), GenericRow.ofKind(RowKind.DELETE, 3, 30));
+                assertRead(table, true, row -> row.isNullAt(1) ? null : row.getInt(1), Arrays.asList(11, null));
+            } else {
+                commit(table, GenericRow.of(2, 22), GenericRow.of(3, 33));
+                assertRead(table, true, row -> row.getInt(1), Arrays.asList(11, 22, 33));
+            }
+        }
+        DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        Assertions.assertEquals(4, split.dataFiles().size());
+        Assertions.assertEquals(Arrays.asList("avro", "orc", "parquet", "parquet"),
+                split.dataFiles().stream().map(file -> file.fileFormat()).sorted().toList());
+        // An extra run exceeds the four-file Rust merge budget but must preserve the same rows.
+        commit(table, GenericRow.of(1, 11));
+        assertRead(table, false, row -> row.getInt(1), Arrays.asList(11, 22, 33));
+    }
+
+    @Test
+    public void droppedAndRecreatedNameDoesNotExposeOldValues() throws Exception {
+        for (String format : Arrays.asList("parquet", "orc", "avro")) {
+            FileStoreTable table = table(DataTypes.INT(), Map.of("file.format", format));
+            commit(table, GenericRow.of(1, 41), GenericRow.of(2, 42));
+            int originalId = table.rowType().getFields().get(1).id();
+            table.schemaManager().commitChanges(Collections.singletonList(SchemaChange.dropColumn("v")));
+            table.schemaManager().commitChanges(Collections.singletonList(SchemaChange.addColumn("v", DataTypes.INT())));
+            table = FileStoreTableFactory.create(table.fileIO(), table.location());
+            Assertions.assertNotEquals(originalId, table.rowType().getFields().get(1).id());
+            commit(table, GenericRow.of(2, 22), GenericRow.of(3, 33));
+            assertRead(table, true, row -> row.isNullAt(1) ? null : row.getInt(1), Arrays.asList(null, 22, 33));
+        }
+    }
+
+    @Test
+    public void partialUpdateMatchesSdkAcrossDeleteAndReinsert() throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("a", DataTypes.INT()).column("b", DataTypes.INT()).primaryKey("id"),
+                Map.of("merge-engine", "partial-update", "partial-update.remove-record-on-delete", "true"));
+        commit(table, GenericRow.of(1, 11, 12), GenericRow.of(2, 21, 22));
+        commit(table, GenericRow.ofKind(RowKind.DELETE, 1, 11, 12), GenericRow.of(2, null, 23));
+        assertRead(table, true, row -> row.getInt(0), Collections.singletonList(2));
+        // In an uncompacted partial-update merge, the delete hides the row but the next
+        // non-null update to b still inherits a from the earlier value in the same merge.
+        commit(table, GenericRow.of(1, null, 13));
+        assertRead(table, true, row -> Arrays.asList(row.getInt(0), row.getInt(1),
+                row.getInt(2)), Arrays.asList(Arrays.asList(1, 11, 13), Arrays.asList(2, 21, 23)));
+    }
+
+    @Test
+    public void signedZeroSurvivesActualFilePlanning() throws Exception {
+        for (String format : Arrays.asList("parquet", "orc", "avro")) {
+            FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("d", DataTypes.DOUBLE()), Map.of("file.format", format, "bucket", "-1"));
+            commit(table, GenericRow.of(1, -0.0d));
+            commit(table, GenericRow.of(2, 0.0d));
+            PaimonPredicateConverter converter = new PaimonPredicateConverter(table.rowType());
+            for (double zero : new double[] {-0.0d, 0.0d}) {
+                ConnectorComparison filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                        new ConnectorColumnRef("d", ConnectorType.of("DOUBLE")), ConnectorLiteral.ofDouble(zero));
+                ReadBuilder builder = table.newReadBuilder().withFilter(converter.convert(filter));
+                List<Integer> ids = new ArrayList<>();
+                int files = 0;
+                for (Split split : builder.newScan().plan().splits()) {
+                    files += ((DataSplit) split).dataFiles().size();
+                    try (RecordReader<InternalRow> reader = builder.newRead().createReader(split)) {
+                        reader.forEachRemaining(row -> {
+                            if (row.getDouble(1) == zero) {
+                                ids.add(row.getInt(0));
+                            }
+                        });
+                    }
+                }
+                Collections.sort(ids);
+                Assertions.assertEquals(2, files, format);
+                Assertions.assertEquals(Arrays.asList(1, 2), ids, format);
+            }
+        }
+    }
+
+    @Test
+    public void persistedNestedUpdatesRespectKeysAndNullReplacement() throws Exception {
+        DataType type = DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()),
+                DataTypes.FIELD(3, "x", DataTypes.INT()), DataTypes.FIELD(4, "y", DataTypes.INT())));
+        for (String function : Arrays.asList("nested_update", "nested_partial_update")) {
+            Map<String, String> options = new HashMap<>(aggregate(function));
+            options.put("fields.v.nested-key", "k");
+            FileStoreTable table = table(type, options);
+            commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(1, 10, 20)})));
+            commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(1, null, 30)})));
+            Integer expected = function.equals("nested_update") ? null : 10;
+            assertRead(table, false, row -> {
+                Assertions.assertEquals(1, row.getArray(1).size());
+                InternalRow value = row.getArray(1).getRow(0, 3);
+                return Arrays.asList(value.getInt(0), value.isNullAt(1) ? null : value.getInt(1), value.getInt(2));
+            }, Collections.singletonList(Arrays.asList(1, expected, 30)));
+        }
+    }
+
+    @Test
+    public void persistedMapUsesNamedTimestampInsteadOfCommitOrder() throws Exception {
+        DataType value = DataTypes.ROW(DataTypes.FIELD(2, "ts", DataTypes.STRING()),
+                DataTypes.FIELD(3, "x", DataTypes.INT()));
+        Map<String, String> options = new HashMap<>(aggregate("merge_map_with_keytime"));
+        options.put("fields.v.ts-field", "ts");
+        FileStoreTable table = table(DataTypes.MAP(DataTypes.INT(), value), options);
+        // U+E000 sorts after U+10000 in Java's UTF-16 order, before it in UTF-8 order.
+        String first = Character.toString(0xE000);
+        String second = Character.toString(0x10000);
+        commit(table, GenericRow.of(1, new GenericMap(Map.of(1,
+                GenericRow.of(BinaryString.fromString(first), 1)))));
+        commit(table, GenericRow.of(1, new GenericMap(Map.of(1,
+                GenericRow.of(BinaryString.fromString(second), 2)))));
+        assertRead(table, false, row -> {
+            InternalRow winner = row.getMap(1).valueArray().getRow(0, 2);
+            return winner.getString(0) + ":" + winner.getInt(1);
+        }, Collections.singletonList(first + ":1"));
+    }
+
+    @Test
+    public void persistedListAggregationPreservesDelimiterAndOrder() throws Exception {
+        Map<String, String> options = new HashMap<>(aggregate("listagg"));
+        options.put("fields.v.list-agg-delimiter", "::");
+        FileStoreTable table = table(DataTypes.STRING(), options);
+        for (String value : Arrays.asList("aaa", "bbb", "aaa")) {
+            commit(table, GenericRow.of(1, BinaryString.fromString(value)));
+        }
+        assertRead(table, true, row -> row.getString(1).toString(), Collections.singletonList("aaa::bbb::aaa"));
+    }
+
+    @Test
+    public void persistedBinaryAggregateUnions() throws Exception {
+        // Four consecutive values make Java switch from an array to a run container.
+        assertBinaryUnion("rbm32", RoaringBitmap32.bitmapOf(1, 2).serialize(),
+                RoaringBitmap32.bitmapOf(3, 4).serialize(), RoaringBitmap32.bitmapOf(1, 2, 3, 4).serialize());
+        assertBinaryUnion("rbm64", RoaringBitmap64.bitmapOf(1L, 2L).serialize(),
+                RoaringBitmap64.bitmapOf(2L, 3L).serialize(), RoaringBitmap64.bitmapOf(1L, 2L, 3L).serialize());
+        // Use mixed HLL precisions (12 then 10) and a v4 compressed Theta sketch of {1, 2}.
+        byte[] left = HllSketchUtil.sketchOf(1);
+        byte[] right = java.util.HexFormat.of().parseHex("0201070a03080100862ff90d");
+        assertBinaryUnion("hll_sketch", left, right, HllSketchUtil.union(left, right));
+        left = java.util.HexFormat.of().parseHex("0104033d011acc93022d0c35ee5befc8ae3efa70d1dfa7ab80");
+        right = ThetaSketch.sketchOf(2, 3);
+        assertBinaryUnion("theta_sketch", left, right, ThetaSketch.union(left, right));
+    }
+
+    private void assertBinaryUnion(String function, byte[] left, byte[] right, byte[] expected)
+            throws Exception {
+        FileStoreTable table = table(DataTypes.BYTES(), aggregate(function));
+        commit(table, GenericRow.of(1, left));
+        commit(table, GenericRow.of(1, right));
+        assertRead(table, false, row -> {
+            Assertions.assertArrayEquals(expected, row.getBinary(1), function);
+            return row.getInt(0);
+        }, Collections.singletonList(1));
+    }
+
+    @Test
+    public void testPersistedBooleanAndUnsignedBinaryOrdering() throws Exception {
+        FileStoreTable bool = table(DataTypes.BOOLEAN(), aggregate("min"));
+        commit(bool, GenericRow.of(1, true));
+        commit(bool, GenericRow.of(1, false));
+        assertRead(bool, true, row -> row.getBoolean(1), Collections.singletonList(false));
+        FileStoreTable binary = table(DataTypes.BYTES(), aggregate("max"));
+        commit(binary, GenericRow.of(1, new byte[] {127}));
+        commit(binary, GenericRow.of(1, new byte[] {-1}));
+        assertRead(binary, true, row -> row.getBinary(1)[0], Collections.singletonList((byte) -1));
     }
 
     @Test
@@ -484,7 +846,7 @@ public class PaimonRustReaderCompatibilityTest {
     private static void assertReadOverflows(FileStoreTable table) {
         // Paimon 2.1 checks integer sum/product overflow when explicitly enabled per field.
         ArithmeticException overflow = Assertions.assertThrows(ArithmeticException.class,
-                () -> assertRead(table, false, row -> row.getInt(0), Collections.emptyList()));
+                () -> assertRead(table, true, row -> row.getInt(0), Collections.emptyList()));
         Assertions.assertTrue(overflow.getMessage().contains("overflow"));
     }
 
@@ -493,11 +855,11 @@ public class PaimonRustReaderCompatibilityTest {
         ReadBuilder builder = table.newReadBuilder();
         List<Split> splits = builder.newScan().plan().splits();
         Assertions.assertFalse(splits.isEmpty(), "Persisted files must reach scan planning");
-        PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table,
-                Collections.emptyList());
+        PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table);
         List<T> actual = new ArrayList<>();
         for (Split split : splits) {
-            Assertions.assertEquals(rustExpected, capabilities.canRead((DataSplit) split), "reader eligibility for persisted input");
+            Assertions.assertEquals(rustExpected, capabilities.canRead((DataSplit) split),
+                    "reader eligibility for persisted input");
             try (RecordReader<InternalRow> reader = builder.newRead().createReader(split)) {
                 reader.forEachRemaining(row -> actual.add(extract.apply(row)));
             }

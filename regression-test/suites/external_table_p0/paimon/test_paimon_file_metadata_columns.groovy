@@ -85,6 +85,7 @@ suite("test_paimon_file_metadata_columns", "p0,external") {
     sql """create catalog ${crossFileCatalogName} properties (
         "type" = "paimon",
         "warehouse" = "s3://warehouse/wh",
+        "s3.region" = "us-east-1",
         "s3.endpoint" = "http://${externalEnvIp}:${minioPort}",
         "s3.access_key" = "admin",
         "s3.secret_key" = "password",
@@ -92,6 +93,7 @@ suite("test_paimon_file_metadata_columns", "p0,external") {
         "meta.cache.paimon.table.ttl-second" = "0"
     )"""
 
+    def originalRust = sql("select @@enable_paimon_rust_reader")[0][0]
     try {
         // Two independent append commits create two physical data files.  The selected rows omit
         // the first row in each file, so their reported positions must remain physical 1/2 rather
@@ -139,13 +141,23 @@ suite("test_paimon_file_metadata_columns", "p0,external") {
         assertTrue(sparkCrossFileRows.any { it[2].toString().toLong() > 0L },
                 "filtered fixture must retain at least one non-zero physical row position")
 
-        def crossFileRows = sql """
+        String crossFileQuery = """
             select id, `__paimon_file_path`, `__paimon_row_index`
             from ${crossFileTable}
             where id in (2, 3, 5, 6)
             order by id
         """
-        assertSparkDorisResultEquals(sparkCrossFileRows, crossFileRows)
+        for (int rust : [0, 1]) {
+            sql "set enable_paimon_rust_reader=${rust}"
+            // File positions require native readers even when Rust would accept the data schema.
+            String plan = sql("explain " + crossFileQuery).flatten().join("\n")
+            def counts = plan =~ /paimonNativeReadSplits=(\d+)\/(\d+)/
+            assertTrue(counts.find(), plan)
+            assertTrue(counts.group(1).toInteger() > 0 && counts.group(1) == counts.group(2), plan)
+            assertSparkDorisResultEquals(sparkCrossFileRows, sql(crossFileQuery))
+            assertSparkDorisResultEquals(sparkCrossFileRows.findAll { it[2].toString().toLong() > 0L },
+                    sql(crossFileQuery.replace("where id", "where `__paimon_row_index` > 0 and id")))
+        }
 
         sql """switch ${catalogName}"""
         sql """use db1"""
@@ -161,6 +173,7 @@ suite("test_paimon_file_metadata_columns", "p0,external") {
         sql """set enable_file_scanner_v2=false"""
         assertEquals(metadataRows, sql(metadataQuery))
     } finally {
+        sql "set enable_paimon_rust_reader=${originalRust}"
         sql """unset variable file_split_size"""
         sql """unset variable file_split_size_on_fe"""
         sql """set force_jni_scanner=false"""

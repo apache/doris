@@ -16,6 +16,7 @@
 // under the License.
 
 suite("ann_range_search") {
+    sql "set ann_index_max_distance_computations = 0;"
     sql "drop table if exists ann_range_search_l2"
     sql "drop table if exists ann_range_search_ip"
 

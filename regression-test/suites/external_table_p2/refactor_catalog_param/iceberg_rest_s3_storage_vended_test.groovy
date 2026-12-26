@@ -16,33 +16,7 @@
 // under the License.
 
 suite("iceberg_rest_s3_storage_vended_test", "p2,external") {
-    // Since the vended credential test environment of oss/cos/s3 is currently unavailable, the test is temporarily closed
-    // After the environment is ready, start the test
-    // Minio-based vended credential test reference test_polaris.groovy
-    def testQueryAndInsert = { String catalogProperties, String prefix ->
-
-        // =======  BASIC CATALOG AND DATABASE SETUP  =======
-        def catalog_name = "${prefix}_catalog"
-        sql """
-            DROP CATALOG IF EXISTS ${catalog_name};
-        """
-        sql """
-            CREATE CATALOG IF NOT EXISTS ${catalog_name} PROPERTIES (
-                ${catalogProperties}
-            );
-        """
-        sql """
-            switch ${catalog_name};
-        """
-
-        def db_name = prefix + "_db"
-        sql """
-            DROP DATABASE IF EXISTS ${db_name} FORCE;
-        """
-        sql """
-            CREATE DATABASE IF NOT EXISTS ${db_name};
-        """
-
+    def testQueryAndInsert = { String catalog_name, String db_name, String prefix ->
         def dbResult = sql """
             show databases  like "${db_name}";
         """
@@ -112,62 +86,56 @@ suite("iceberg_rest_s3_storage_vended_test", "p2,external") {
         def files_result = sql """
         SELECT * FROM ${table_name}\$files;
     """
-        println "Files system table: " + files_result
+        assertTrue(!files_result.isEmpty())
 
         // Test $entries system table
         def entries_result = sql """
         SELECT * FROM ${table_name}\$entries;
     """
-        println "Entries system table: " + entries_result
+        assertTrue(!entries_result.isEmpty())
 
         // Test $history system table
         def history_result = sql """
         SELECT * FROM ${table_name}\$history;
     """
-        println "History system table: " + history_result
+        assertTrue(!history_result.isEmpty())
 
         // Test $manifests system table
         def manifests_result = sql """
         SELECT * FROM ${table_name}\$manifests;
     """
-        println "Manifests system table: " + manifests_result
+        assertTrue(!manifests_result.isEmpty())
 
         // Test $metadata_log_entries system table
         def metadata_log_result = sql """
         SELECT * FROM ${table_name}\$metadata_log_entries;
     """
-        println "Metadata log entries system table: " + metadata_log_result
+        assertTrue(!metadata_log_result.isEmpty())
 
-        // Test $partitions system table  
-        def partitions_result = sql """
-        SELECT * FROM ${table_name}\$partitions;
-    """
-        println "Partitions system table: " + partitions_result
+        // An unpartitioned table has a single partition entry.
+        assertEquals(1, sql("SELECT * FROM ${table_name}\$partitions").size())
 
         // Test $refs system table
         def refs_result = sql """
         SELECT * FROM ${table_name}\$refs;
     """
-        println "Refs system table: " + refs_result
+        assertTrue(!refs_result.isEmpty())
 
         // Test $snapshots system table
         def snapshots_result = sql """
         SELECT * FROM ${table_name}\$snapshots;
     """
-        println "Snapshots system table: " + snapshots_result
-
-        println "All system tables test SUCCESS " + catalog_name
+        assertTrue(!snapshots_result.isEmpty())
 
         // =======  TIME TRAVEL TEST  =======
         def iceberg_meta_result = sql """
-        SELECT snapshot_id FROM ${catalog_name}.${db_name}.${table_name}\$snapshots order by committed_at desc;
+        SELECT snapshot_id FROM ${catalog_name}.${db_name}.${table_name}\$snapshots WHERE parent_id IS NULL;
         """
         def first_snapshot_id = iceberg_meta_result.get(0).get(0);
         def time_travel = sql """
         SELECT * FROM ${table_name} FOR VERSION AS OF ${first_snapshot_id};
         """
-        println time_travel
-        println "iceberg_time_travel_QUERY SUCCESS " + catalog_name
+        assertEquals([[1L, "a", 10]], time_travel)
 
 
         sql """
@@ -228,18 +196,18 @@ suite("iceberg_rest_s3_storage_vended_test", "p2,external") {
         def partitionBranchResult = sql """
             SELECT * FROM ${table_name}@branch(${branch_name}) ORDER BY col2;
         """
-        println "Partition table branch query: " + partitionBranchResult
+        assertEquals([1, 2, 3, 4], partitionBranchResult.collect { it[2] as int })
 
         def partitionTagResult = sql """
             SELECT * FROM ${table_name}@tag(${tag_name}) ORDER BY col2;
         """
-        println "Partition table tag query: " + partitionTagResult
+        assertEquals([1, 2, 3], partitionTagResult.collect { it[2] as int })
 
         // Test partition table system tables
         def partition_files_result = sql """
             SELECT * FROM ${table_name}\$partitions;
         """
-        println "Partitions system table: " + partition_files_result
+        assertEquals(3, partition_files_result.size())
 
         sql """
             ALTER TABLE ${table_name} drop branch ${branch_name};
@@ -252,75 +220,43 @@ suite("iceberg_rest_s3_storage_vended_test", "p2,external") {
             DROP TABLE ${table_name};
         """
 
-        sql """
-            DROP DATABASE ${db_name} FORCE;
-        """
-
-        def dropResult = sql """
-            show databases  like "${db_name}";
-        """
-        assert dropResult.size() == 0
     }
 
-    // String enabled = context.config.otherConfigs.get("enableExternalIcebergTest")
-    // Temporarily close the vendored credential tests of different cloud vendors and wait for the subsequent testing environment to be ready
-    String enabled = "false"
-    if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        /* REST catalog env and base properties */
-        String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-
-        String rest_port_s3 = context.config.otherConfigs.get("iceberg_rest_uri_port_s3")
-        String iceberg_rest_type_prop_s3_vended = """
+    // Use a separate opt-in because the general external suite may only have a local REST service.
+    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergVendedStorageTest"))) {
+        logger.info("SKIP multi-cloud REST vending (enableIcebergVendedStorageTest is off)")
+        return
+    }
+    String host = requireConf("externalEnvIp")
+    ["oss", "cos", "s3", "s3a"].each { scheme ->
+        String provider = scheme == "s3a" ? "s3" : scheme
+        String port = requireConf("iceberg_rest_uri_port_${provider}")
+        String bucket = requireConf(provider == "s3" ? "awsBucket" : "${provider}Bucket")
+        String protocol = scheme == "s3a" ? "s3a" : "s3"
+        // Create a unique namespace so a failing run cannot replace unrelated test data.
+        String prefix = "iceberg_rest_on_${scheme}_vended"
+        String suffix = UUID.randomUUID().toString().replace("-", "")
+        String catalog = "${prefix}_${suffix}"
+        String database = "vended_${suffix}"
+        sql """CREATE CATALOG ${catalog} PROPERTIES (
             'type'='iceberg',
             'iceberg.catalog.type'='rest',
-            'iceberg.rest.uri' = 'http://${externalEnvIp}:${rest_port_s3}',
-            'iceberg.rest.vended-credentials-enabled' = 'true',
-        """
-
-        String rest_port_oss = context.config.otherConfigs.get("iceberg_rest_uri_port_oss")
-        String iceberg_rest_type_prop_oss_vended = """
-            'type'='iceberg',
-            'iceberg.catalog.type'='rest',
-            'iceberg.rest.uri' = 'http://${externalEnvIp}:${rest_port_oss}',
-            'iceberg.rest.vended-credentials-enabled' = 'true',
-        """
-
-        String rest_port_cos = context.config.otherConfigs.get("iceberg_rest_uri_port_cos")
-        String iceberg_rest_type_prop_cos_vended = """
-            'type'='iceberg',
-            'iceberg.catalog.type'='rest',
-            'iceberg.rest.uri' = 'http://${externalEnvIp}:${rest_port_cos}',
-            'iceberg.rest.vended-credentials-enabled' = 'true',
-        """
-
-        /****************S3********************/
-        String s3_parent_path = getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")
-        /****************OSS*******************/
-        String oss_parent_path = getConfigOrDefault("aliYunBucket", getS3BucketName())
-        /****************COS*******************/
-        String cos_parent_path = getConfigOrDefault("COSS3Bucket", "sdb-qa-datalake-test-1308700295");
-
-
-        // -------- REST on OSS --------
-        String warehouse = """
-         'warehouse' = 's3://${oss_parent_path}/iceberg_rest_warehouse'
-        """
-        testQueryAndInsert(iceberg_rest_type_prop_oss_vended + warehouse,"iceberg_rest_on_oss_vended")
-
-        // -------- REST on COS --------
-        warehouse = """
-         'warehouse' = 's3://${cos_parent_path}/iceberg_rest_warehouse'
-        """
-        testQueryAndInsert(iceberg_rest_type_prop_cos_vended + warehouse, "iceberg_rest_on_cos_vended")
-
-        // -------- REST on S3 --------
-        warehouse = """
-         'warehouse' = 's3://${s3_parent_path}/iceberg_rest_warehouse'
-        """
-        testQueryAndInsert(iceberg_rest_type_prop_s3_vended + warehouse, "iceberg_rest_on_s3_vended")
-        warehouse = """
-         'warehouse' = 's3a://${s3_parent_path}/iceberg_rest_warehouse'
-        """
-        testQueryAndInsert(iceberg_rest_type_prop_s3_vended + warehouse, "iceberg_rest_on_s3a_vended")
+            'iceberg.rest.uri'='http://${host}:${port}',
+            'iceberg.rest.vended-credentials-enabled'='true',
+            'warehouse'='${protocol}://${bucket}/iceberg_rest_warehouse'
+        )"""
+        try {
+            sql "SWITCH ${catalog}"
+            sql "CREATE DATABASE ${database}"
+            try {
+                testQueryAndInsert(catalog, database, prefix)
+            } finally {
+                sql "DROP DATABASE IF EXISTS ${database} FORCE"
+            }
+            assertTrue(sql("SHOW DATABASES LIKE '${database}'").isEmpty())
+        } finally {
+            sql "SWITCH internal"
+            sql "DROP CATALOG ${catalog}"
+        }
     }
 }

@@ -38,17 +38,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "common/config.h"
 #include "common/configbase.h"
 #include "common/defer.h"
 #include "common/http_helper.h"
+#include "common/http_token_manager.h"
 #include "common/logging.h"
 #include "common/util.h"
 #include "cpp/sync_point.h"
@@ -59,6 +62,7 @@
 #include "meta-store/txn_kv.h"
 #include "meta-store/txn_kv_error.h"
 #include "mock_resource_manager.h"
+#include "recycler/recycler_service.h"
 #include "resource-manager/resource_manager.h"
 #include "scoped_legacy_instance_rpc.h"
 
@@ -4511,6 +4515,287 @@ TEST_F(RotateCloudUniqueIdTest, RedactRequestBody) {
         EXPECT_EQ(msg.find("1:inst1:new-fe"), std::string::npos) << msg;
     }
     EXPECT_TRUE(saw_redacted_body);
+}
+
+TEST(MetaServiceHttpTest, RotateHttpTokenLifecycleAuthAndFailures) {
+    namespace fs = std::filesystem;
+    fs::path temp_dir =
+            fs::temp_directory_path() / fmt::format("ms_rotate_http_token_{}", ::getpid());
+    fs::create_directories(temp_dir);
+    auto write_file = [](const fs::path& path, const std::string& content) {
+        std::ofstream out(path, std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << content;
+    };
+
+    std::string origin_token = config::http_token;
+    std::string origin_base_path = config::get_base_conf_path();
+    std::string origin_custom_path = config::custom_conf_path;
+    int64_t origin_max_body = config::brpc_max_body_size;
+    DORIS_CLOUD_DEFER {
+        config::http_token = origin_token;
+        config::set_base_conf_path(origin_base_path);
+        config::custom_conf_path = origin_custom_path;
+        config::brpc_max_body_size = origin_max_body;
+        HttpTokenManager::instance().reset_for_test(origin_token);
+        SyncPoint::get_instance()->clear_all_call_backs();
+        SyncPoint::get_instance()->disable_processing();
+        std::error_code ec;
+        fs::remove_all(temp_dir, ec);
+    };
+
+    fs::path base_conf = temp_dir / "doris_cloud.conf";
+    fs::path custom_conf = temp_dir / "doris_cloud_custom.conf";
+    write_file(base_conf, "http_token = token-A\n");
+    config::http_token = "token-A";
+    config::set_base_conf_path(base_conf.string());
+    config::custom_conf_path = custom_conf.string();
+    HttpTokenManager::instance().init("token-A");
+
+    int64_t fake_now_ms = 1700000000000LL;
+    auto* sp = SyncPoint::get_instance();
+    sp->set_call_back("HttpTokenManager::now_ms",
+                      [&](auto&& args) { *try_any_cast<int64_t*>(args[0]) = fake_now_ms; });
+    sp->enable_processing();
+
+    HttpContext ctx(true);
+    auto send_req = [&](brpc::HttpMethod method, std::string_view path_and_query,
+                        std::string_view auth_header = "", std::string_view body = "") {
+        butil::EndPoint endpoint = ctx.server.listen_address();
+        brpc::Channel channel;
+        brpc::ChannelOptions options;
+        options.protocol = brpc::PROTOCOL_HTTP;
+        EXPECT_EQ(channel.Init(endpoint, &options), 0);
+        brpc::Controller ctrl;
+        ctrl.http_request().set_method(method);
+        if (!auth_header.empty()) {
+            ctrl.http_request().SetHeader("Authorization", std::string(auth_header));
+        }
+        if (!body.empty()) {
+            ctrl.request_attachment().append(body.data(), body.size());
+        }
+        ctrl.http_request().uri() =
+                fmt::format("0.0.0.0:{}/MetaService/http/{}", endpoint.port, path_and_query);
+        channel.CallMethod(nullptr, &ctrl, nullptr, nullptr, nullptr);
+        return std::make_pair(ctrl.http_response().status_code(),
+                              ctrl.response_attachment().to_string());
+    };
+    auto parse_expire_at = [](const std::string& body) -> std::string {
+        rapidjson::Document d;
+        EXPECT_FALSE(d.Parse(body.c_str()).HasParseError()) << body;
+        const auto& result = d["result"];
+        return result.HasMember("previous_expire_at_ms")
+                       ? result["previous_expire_at_ms"].GetString()
+                       : "";
+    };
+
+    // Idempotent retry before any rotation: OK, no previous_expire_at_ms, no plaintext echo.
+    auto [noop_code, noop_body] =
+            send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-A");
+    ASSERT_EQ(noop_code, 200) << noop_body;
+    EXPECT_EQ(parse_expire_at(noop_body), "");
+    EXPECT_EQ(noop_body.find("token-A"), std::string::npos);
+
+    // Prepare B in custom_conf (overrides base_conf) + unrelated config change.
+    write_file(base_conf, "http_token = token-base\nbrpc_max_body_size = 123456\n");
+    write_file(custom_conf, "http_token = token-B\n");
+
+    // Auth rejections: pre-rotate new token, missing/empty ?token=, Authorization header only.
+    EXPECT_EQ(send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-B").first, 403);
+    EXPECT_EQ(send_req(brpc::HTTP_METHOD_POST, "rotate_http_token").first, 403);
+    EXPECT_EQ(send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=").first, 403);
+    for (const auto* auth_hdr : {"Basic cm9vdDo=", "Bearer token-A"}) {
+        EXPECT_EQ(send_req(brpc::HTTP_METHOD_POST, "rotate_http_token", auth_hdr).first, 403);
+    }
+
+    // GET rejected with 405 without mutating state.
+    EXPECT_EQ(send_req(brpc::HTTP_METHOD_GET, "rotate_http_token?token=token-A").first, 405);
+
+    // Invalid grace_period_seconds / JSON body rejected with 400 without mutating state.
+    for (const auto* bad_grace : {"-1", "1.5", R"("60")", "null", "true", "9223372036854776"}) {
+        EXPECT_EQ(send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-A", "",
+                           fmt::format(R"({{"grace_period_seconds":{}}})", bad_grace))
+                          .first,
+                  400)
+                << bad_grace;
+    }
+    EXPECT_EQ(send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-A", "", "not-json")
+                      .first,
+              400);
+    EXPECT_FALSE(HttpTokenManager::instance().verify("token-B"));
+
+    // Rotate A -> B: default 10,800s grace, custom override, unrelated config untouched.
+    const int64_t expected_deadline = fake_now_ms + HttpTokenManager::kDefaultGracePeriodMs;
+    auto [rot_code, first_rotate_body] =
+            send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-A");
+    ASSERT_EQ(rot_code, 200) << first_rotate_body;
+    EXPECT_EQ(parse_expire_at(first_rotate_body), std::to_string(expected_deadline));
+    EXPECT_EQ(first_rotate_body.find("token-B"), std::string::npos);
+    EXPECT_EQ(config::brpc_max_body_size, origin_max_body);
+    EXPECT_TRUE(HttpTokenManager::instance().verify("token-A"));
+    EXPECT_TRUE(HttpTokenManager::instance().verify("token-B"));
+    EXPECT_FALSE(HttpTokenManager::instance().verify("token-base"));
+
+    // show_config masks http_token; update_config rejects modifying http_token.
+    EXPECT_EQ(config::show_config("http_token").find("token-B"), std::string::npos);
+    EXPECT_FALSE(config::update_config("http_token=bypassed", false, custom_conf.string()).first);
+
+    // Idempotent retry during grace window preserves exact deadline.
+    fake_now_ms += 1000 * 1000;
+    auto [retry_code, retry_body] =
+            send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-B", "",
+                     R"({"grace_period_seconds":0})");
+    ASSERT_EQ(retry_code, 200);
+    EXPECT_EQ(retry_body, first_rotate_body);
+
+    // Exact expiry boundary: A still valid at deadline - 1, rejected at deadline.
+    fake_now_ms = expected_deadline - 1;
+    EXPECT_TRUE(HttpTokenManager::instance().verify("token-A"));
+    fake_now_ms = expected_deadline;
+    EXPECT_EQ(send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-A").first, 403);
+
+    // Rotate B -> C (60s), then slide C -> D (30s) during B's active grace window (evicts B).
+    write_file(custom_conf, "http_token = token-C\n");
+    const int64_t custom_deadline = fake_now_ms + 60 * 1000;
+    auto [c_code, c_body] = send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-B", "",
+                                     R"({"grace_period_seconds":60})");
+    ASSERT_EQ(c_code, 200) << c_body;
+    EXPECT_EQ(parse_expire_at(c_body), std::to_string(custom_deadline));
+
+    fake_now_ms = custom_deadline - 1;
+    write_file(custom_conf, "http_token = token-D\n");
+    const int64_t slide_deadline = fake_now_ms + 30 * 1000;
+    auto [d_code, d_body] = send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-C", "",
+                                     R"({"grace_period_seconds":30})");
+    ASSERT_EQ(d_code, 200) << d_body;
+    EXPECT_EQ(parse_expire_at(d_body), std::to_string(slide_deadline));
+    EXPECT_FALSE(HttpTokenManager::instance().verify("token-B"));
+    EXPECT_TRUE(HttpTokenManager::instance().verify("token-C"));
+    EXPECT_TRUE(HttpTokenManager::instance().verify("token-D"));
+
+    // Rotate D -> E with grace=0 during active grace: immediate expiry of previous generations.
+    write_file(custom_conf, "http_token = token-E\n");
+    auto [z_code, z_body] = send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-D", "",
+                                     R"({"grace_period_seconds":0})");
+    ASSERT_EQ(z_code, 200) << z_body;
+    EXPECT_EQ(parse_expire_at(z_body), std::to_string(fake_now_ms));
+    EXPECT_FALSE(HttpTokenManager::instance().verify("token-C"));
+    EXPECT_FALSE(HttpTokenManager::instance().verify("token-D"));
+    EXPECT_TRUE(HttpTokenManager::instance().verify("token-E"));
+
+    // A valid override cannot hide an invalid base token at startup or on reload.
+    write_file(base_conf, "http_token = ${\n");
+    write_file(custom_conf, "http_token = token-F\n");
+    EXPECT_EQ(send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-E").first, 500);
+    EXPECT_FALSE(HttpTokenManager::instance().verify("token-F"));
+    write_file(base_conf, "http_token = token-base\n");
+
+    // Empty configured token -> 400; unreadable config -> 500; state unchanged.
+    fake_now_ms += 30 * 1000;
+    write_file(custom_conf, "http_token =\n");
+    EXPECT_EQ(send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-E").first, 400);
+    fs::remove(custom_conf);
+    fs::create_directory(custom_conf);
+    EXPECT_EQ(send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-E").first, 500);
+    fs::remove(custom_conf);
+    EXPECT_TRUE(HttpTokenManager::instance().verify("token-E"));
+
+    // Concurrent verify() + rotate() safety.
+    write_file(base_conf, "http_token = token-E\n");
+    std::atomic<bool> stop {false};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&]() {
+            while (!stop.load()) {
+                EXPECT_TRUE(HttpTokenManager::instance().verify("token-E") ||
+                            HttpTokenManager::instance().verify("token-F"));
+            }
+        });
+    }
+    write_file(base_conf, "http_token = token-F\n");
+    EXPECT_EQ(HttpTokenManager::instance().rotate(60).code, MetaServiceCode::OK);
+    stop.store(true);
+    for (auto& t : readers) {
+        t.join();
+    }
+}
+
+TEST(MetaServiceHttpTest, RecyclerHttpTokenRotate) {
+    namespace fs = std::filesystem;
+    fs::path temp_dir =
+            fs::temp_directory_path() / fmt::format("recycler_rotate_http_token_{}", ::getpid());
+    fs::create_directories(temp_dir);
+    fs::path base_conf = temp_dir / "doris_cloud.conf";
+    auto write_file = [](const fs::path& path, const std::string& content) {
+        std::ofstream out(path, std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << content;
+    };
+
+    std::string origin_token = config::http_token;
+    std::string origin_base_path = config::get_base_conf_path();
+    std::string origin_custom_path = config::custom_conf_path;
+    DORIS_CLOUD_DEFER {
+        config::http_token = origin_token;
+        config::set_base_conf_path(origin_base_path);
+        config::custom_conf_path = origin_custom_path;
+        HttpTokenManager::instance().reset_for_test(origin_token);
+        std::error_code ec;
+        fs::remove_all(temp_dir, ec);
+    };
+
+    write_file(base_conf, "http_token = rec-token-B\n");
+    config::http_token = "rec-token-A";
+    config::set_base_conf_path(base_conf.string());
+    config::custom_conf_path = "";
+    HttpTokenManager::instance().init("rec-token-A");
+
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    RecyclerServiceImpl recycler_svc(txn_kv, nullptr, nullptr, nullptr);
+    brpc::Server server;
+    ASSERT_EQ(server.AddService(&recycler_svc, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    brpc::ServerOptions opts;
+    ASSERT_EQ(server.Start("127.0.0.1:0", &opts), 0);
+    DORIS_CLOUD_DEFER {
+        server.Stop(0);
+        server.Join();
+    };
+
+    auto send_rec = [&](brpc::HttpMethod method, std::string_view path_and_query,
+                        std::string_view auth_header = "", std::string_view body = "") {
+        butil::EndPoint endpoint = server.listen_address();
+        brpc::Channel channel;
+        brpc::ChannelOptions ch_opts;
+        ch_opts.protocol = brpc::PROTOCOL_HTTP;
+        EXPECT_EQ(channel.Init(endpoint, &ch_opts), 0);
+        brpc::Controller ctrl;
+        ctrl.http_request().set_method(method);
+        if (!auth_header.empty()) {
+            ctrl.http_request().SetHeader("Authorization", std::string(auth_header));
+        }
+        if (!body.empty()) {
+            ctrl.request_attachment().append(body.data(), body.size());
+        }
+        ctrl.http_request().uri() =
+                fmt::format("0.0.0.0:{}/RecyclerService/http/{}", endpoint.port, path_and_query);
+        channel.CallMethod(nullptr, &ctrl, nullptr, nullptr, nullptr);
+        return std::make_pair(ctrl.http_response().status_code(),
+                              ctrl.response_attachment().to_string());
+    };
+
+    EXPECT_EQ(send_rec(brpc::HTTP_METHOD_POST, "rotate_http_token", "Bearer rec-token-A").first,
+              403);
+    EXPECT_EQ(send_rec(brpc::HTTP_METHOD_POST, "rotate_http_token?token=wrong").first, 403);
+    EXPECT_EQ(send_rec(brpc::HTTP_METHOD_GET, "rotate_http_token?token=rec-token-A").first, 405);
+    ASSERT_EQ(send_rec(brpc::HTTP_METHOD_POST, "rotate_http_token?token=rec-token-A", "",
+                       R"({"grace_period_seconds":120})")
+                      .first,
+              200);
+    auto [old_code, old_body] = send_rec(brpc::HTTP_METHOD_GET, "show_config?token=rec-token-A");
+    EXPECT_EQ(old_code, 200);
+    EXPECT_EQ(old_body.find("rec-token-B"), std::string::npos);
+    EXPECT_EQ(send_rec(brpc::HTTP_METHOD_GET, "show_config?token=rec-token-B").first, 200);
 }
 
 } // namespace doris::cloud

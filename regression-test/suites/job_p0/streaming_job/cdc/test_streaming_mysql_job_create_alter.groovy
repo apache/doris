@@ -94,7 +94,7 @@ suite("test_streaming_mysql_job_create_alter", "p0,external,mysql,external_docke
                   "table.create.properties1.replication_num" = "1"
                 )
             """
-            exception "Not support target properties key table.create.properties1.replication_num"
+            exception "Unsupported target property 'table.create.properties1.replication_num'."
         }
 
         // load.* keys outside the allow-list are silently dropped at runtime; reject at CREATE time
@@ -220,7 +220,7 @@ suite("test_streaming_mysql_job_create_alter", "p0,external,mysql,external_docke
                   "table.create.properties.replication_num" = "1"
                 )
             """
-            exception "Can not found match table in database"
+            exception "No matching tables found in database '${mysqlDb}'."
         }
 
         connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {

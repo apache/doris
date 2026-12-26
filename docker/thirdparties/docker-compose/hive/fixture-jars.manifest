@@ -30,4 +30,3 @@ regression/docker/hive3/hadoop-cos-3.1.0-8.3.22.jar aec2f187914bd34bf840f7b59dc6
 regression/docker/hive3/cos_api-bundle-5.6.244.4.jar 97f7e195d1808adc3de10fdaf29694b42ff362f00fc6bd8b60aadf46bfc1d844
 regression/docker/hive3/hadoop-aws-3.2.1.jar c30c09e2ee05cf3091ba8e2b236185b5a4dccdaf4058a6a6a664fb2f5dce78a9
 regression/docker/hive3/paimon-hive-connector-3.1-1.3-SNAPSHOT.jar dc11306b8f1da8fbc9a43e23020f69a01db0e902b9a89fb4ffeaffbcd0a0fb6d
-regression/docker/hive3/gcs-connector-hadoop3-2.2.24-shaded.jar 340ee851d2abf55e428f4553b51882a2917cef14dd0fea397079d2c937b4e3c6

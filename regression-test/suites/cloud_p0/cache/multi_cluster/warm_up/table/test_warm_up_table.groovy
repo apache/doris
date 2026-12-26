@@ -120,7 +120,7 @@ suite("test_warm_up_table", "nonConcurrent") {
     def clearFileCache = { ip, port ->
         httpTest {
             endpoint ""
-            uri ip + ":" + port + """/api/file_cache?op=clear&sync=true"""
+            opsUri ip + ":" + port + """/api/file_cache?op=clear&sync=true"""
             op "get"
             body ""
         }
@@ -175,8 +175,8 @@ suite("test_warm_up_table", "nonConcurrent") {
                     def be = targetBes[primary]
                     try {
                         // Metadata only: a business read here would populate the target cache.
-                        def connection = Http.openConnection(
-                                "http://${be.ip}:${be.httpPort}/api/meta/header/${id}")
+                        def connection = Http.opsRequest(
+                                "http://${be.ip}:${be.httpPort}/api/meta/header/${id}").openConnection()
                         connection.connectTimeout = 5000
                         connection.readTimeout = 5000
                         try {

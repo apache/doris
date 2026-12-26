@@ -50,6 +50,16 @@ log_error() {
     exit 1
 }
 
+# MySQL reads the credentials from the option file without putting them on the command line.
+MYSQL_CLIENT_OPTIONS=(-uroot)
+if [[ -n "${DORIS_MYSQL_DEFAULTS_FILE:-}" ]]; then
+    if [[ ! -f "$DORIS_MYSQL_DEFAULTS_FILE" || ! -r "$DORIS_MYSQL_DEFAULTS_FILE" ]]; then
+        log_error "DORIS_MYSQL_DEFAULTS_FILE must name a readable MySQL option file"
+    fi
+    MYSQL_CLIENT_OPTIONS=("--defaults-file=$DORIS_MYSQL_DEFAULTS_FILE")
+fi
+readonly -a MYSQL_CLIENT_OPTIONS
+
 # Check whether it is a source file call
 is_sourced() {
     [ "${#FUNCNAME[@]}" -ge 2 ] && 
@@ -258,16 +268,22 @@ node_alive() {
         frontends) port_column="EditLogPort" ;;
         backends) port_column="HeartbeatPort" ;;
     esac
-    output=$(mysql -uroot -P"${MYSQL_PORT}" -h"$1" --batch --connect-timeout=2 -e "SHOW $2" 2>/dev/null) || return 1
+    output=$(mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"$1" --batch --connect-timeout=2 -e "SHOW $2" 2>/dev/null) || return 1
     awk -F'\t' -v host="$3" -v port="$4" -v port_column="$port_column" '
         NR == 1 { for (i = 1; i <= NF; i++) column[$i] = i; next }
         $column["Host"] == host && $column[port_column] == port { print $column["Alive"]; exit }' <<< "$output"
 }
 
-# Check BE status: wait until an FE, any of FE_HOSTS, lists this BE as alive
+# check_be_status <pid of init_be.sh>: wait until an FE, any of FE_HOSTS, lists this BE as alive;
+# fail as soon as init_be.sh, which registers and runs the BE, has ended. In FQDN mode the wait
+# can take over two minutes: the FEs of Doris 4.1.6 and 4.2.0 send heartbeats to an address from
+# their own DNS cache, which they refresh 120 s after they start and then once a minute.
 check_be_status() {
-    local retry_count=0 fe
-    while [ $retry_count -lt $MAX_RETRY_TIMES ]; do
+    local retry_count=0 max_retry_times=$MAX_RETRY_TIMES fe
+    if [ "$ADDRESS_MODE" = "fqdn" ]; then
+        max_retry_times=$((MAX_RETRY_TIMES * 3))
+    fi
+    while [ $retry_count -lt $max_retry_times ] && kill -0 "$1" 2>/dev/null; do
         for fe in $FE_HOSTS; do
             if [ "$(node_alive "$fe" backends "$CURRENT_BE_IP" "$CURRENT_BE_PORT")" = "true" ]; then
                 log_info "BE node is ready"
@@ -277,7 +293,7 @@ check_be_status() {
         
         retry_count=$((retry_count + 1))
         if [ $((retry_count % 20)) -eq 1 ]; then
-            log_info "Waiting for BE node... ($retry_count/$MAX_RETRY_TIMES)"
+            log_info "Waiting for BE node... ($retry_count/$max_retry_times)"
         fi
         sleep "$RETRY_INTERVAL"
     done
@@ -301,11 +317,11 @@ process_init_files() {
                 ;;
             *.sql)    
                 log_info "Executing SQL file $f"
-                mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" < "$f"
+                mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" < "$f"
                 ;;
             *.sql.gz)  
                 log_info "Executing compressed SQL file $f"
-                gunzip -c "$f" | mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}"
+                gunzip -c "$f" | mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}"
                 ;;
             *)         
                 log_warn "Ignoring $f"
@@ -338,7 +354,7 @@ main() {
     } &
 
     # Waiting for BE node to be ready
-    if ! check_be_status; then
+    if ! check_be_status "$!"; then
         log_error "BE node failed to start"
     fi
 

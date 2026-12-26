@@ -29,12 +29,6 @@ suite("test_tvf_explicit_compression_splits", "p0,external") {
     String provider = getS3Provider()
     String endpoint = getS3Endpoint()
     boolean azure = provider.equalsIgnoreCase("AZURE")
-    if (azure) {
-        endpoint = endpoint == "azure-endpoint" ? "https://${getS3AK()}.blob.core.windows.net" : endpoint
-        if (!endpoint.contains("://")) {
-            endpoint = "https://${endpoint}"
-        }
-    }
     String bucket = context.config.otherConfigs.get("s3BucketName")
     String prefix = "tvf_compression_split/${UUID.randomUUID()}/"
     def s3Client = azure ? null : getS3Client()

@@ -21,13 +21,6 @@ import com.azure.storage.common.StorageSharedKeyCredential
 suite("test_orc_signed_zero_bloom", "p0,external") {
     String provider = getS3Provider()
     String endpoint = getS3Endpoint()
-    if (provider.equalsIgnoreCase("AZURE")) {
-        if (endpoint == "azure-endpoint") {
-            endpoint = "https://${getS3AK()}.blob.core.windows.net"
-        } else if (!endpoint.contains("://")) {
-            endpoint = "https://${endpoint}"
-        }
-    }
     String bucket = context.config.otherConfigs.get("s3BucketName")
     String prefix = "orc_signed_zero_bloom/${UUID.randomUUID()}"
     Map<String, String> originalSettings = [:]

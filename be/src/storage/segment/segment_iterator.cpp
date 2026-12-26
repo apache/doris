@@ -154,10 +154,9 @@ private:
 SegmentIterator::~SegmentIterator() = default;
 
 void SegmentIterator::_init_row_bitmap_by_condition_cache() {
-    // Delete bitmaps vary by read version, but the condition cache key does not.
-    auto delete_bitmap_it = _opts.delete_bitmap.find(segment_id());
-    if (delete_bitmap_it != _opts.delete_bitmap.end() && delete_bitmap_it->second != nullptr &&
-        !delete_bitmap_it->second->isEmpty()) {
+    // Ranked SEARCH can filter deleted matches inside the index, before
+    // _apply_scan_restrictions() can observe which candidates were removed.
+    if (_score_runtime && _opts.delete_bitmap.contains(segment_id())) {
         _opts.condition_cache_digest = 0;
         return;
     }
@@ -948,18 +947,26 @@ Status SegmentIterator::_apply_scan_restrictions() {
     if (_row_bitmap.isEmpty()) {
         return Status::OK();
     }
+    // The digest includes this scanner's range, but the delete bitmap covers the
+    // entire segment. Only deletions inside the range can affect this cache entry.
+    if (!_opts.row_ranges.is_empty()) {
+        _row_bitmap &= RowRanges::ranges_to_roaring(_opts.row_ranges);
+    }
+
     auto delete_bitmap_it = _opts.delete_bitmap.find(segment_id());
     if (delete_bitmap_it != _opts.delete_bitmap.end() && delete_bitmap_it->second != nullptr) {
-        size_t pre_size = _row_bitmap.cardinality();
+        const auto pre_size = _row_bitmap.cardinality();
         _row_bitmap -= *delete_bitmap_it->second;
-        _opts.stats->rows_del_by_bitmap += (pre_size - _row_bitmap.cardinality());
+        const auto deleted_rows = pre_size - _row_bitmap.cardinality();
+        _opts.stats->rows_del_by_bitmap += deleted_rows;
+        // A delete can remove the last match in a granule. Since the key omits the
+        // read version, publishing that negative result would hide it from older readers.
+        if (deleted_rows > 0) {
+            _opts.condition_cache_digest = 0;
+        }
         VLOG_DEBUG << "read on segment: " << segment_id()
                    << ", delete bitmap cardinality: " << delete_bitmap_it->second->cardinality()
                    << ", " << _opts.stats->rows_del_by_bitmap << " rows deleted by bitmap";
-    }
-
-    if (!_opts.row_ranges.is_empty()) {
-        _row_bitmap &= RowRanges::ranges_to_roaring(_opts.row_ranges);
     }
 
     if (!_row_bitmap.isEmpty() &&
@@ -1121,7 +1128,7 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         // Zero candidates: nothing for TopN to select, and the residual
         // conjuncts that used to veto this path may have been consumed by the
         // proved-empty short circuit. Fall back before touching the ANN index
-        // (the small-candidate fallback may be disabled by its thresholds).
+        // (the distance budget may be disabled).
         return Status::OK();
     }
 
@@ -1210,13 +1217,11 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         return Status::OK();
     }
     const auto& user_params = _ann_topn_runtime->user_params();
-    if (user_params.should_fallback_ann_index_by_small_candidate(pre_size, rows_of_segment)) {
+    const size_t dimension = ann_index_reader->get_dimension();
+    if (user_params.should_fallback_by_distance_budget(pre_size, dimension)) {
         VLOG_DEBUG << fmt::format(
-                "Ann topn predicate input rows {} reach small candidate threshold, "
-                "rows_of_segment: {}, absolute_threshold: {}, percent_threshold: {}, "
-                "will not use ann index to filter",
-                pre_size, rows_of_segment, user_params.ann_index_candidate_rows_threshold,
-                user_params.ann_index_candidate_rows_percent_threshold);
+                "Skipping ANN TopN for {} candidates of dimension {} within distance budget {}",
+                pre_size, dimension, user_params.ann_index_max_distance_computations);
         // Disable index-only scan on ann indexed column.
         _column_states[src_cid].need_read_data = true;
         _opts.stats->ann_fall_back_brute_force_cnt += 1;
@@ -1443,6 +1448,15 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
                                                       _opts.target_cast_type_for_variants, _opts)) {
                 continue;
             }
+            const auto delete_it = _opts.del_predicates_for_zone_map.find(cid);
+            const auto* delete_predicates = delete_it == _opts.del_predicates_for_zone_map.end()
+                                                    ? nullptr
+                                                    : &delete_it->second;
+            // Once the inverted index has resolved every predicate on this column, its
+            // page zone map can only prune more rows for a separate delete predicate.
+            if (!_column_states[cid].need_read_data && delete_predicates == nullptr) {
+                continue;
+            }
             // do not check zonemap if predicate does not support zonemap
             if (!_opts.col_id_to_predicates.at(cid)->support_zonemap()) {
                 VLOG_DEBUG << "skip zonemap for column " << cid;
@@ -1451,10 +1465,7 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
             // get row ranges by zone map of this column,
             RowRanges column_row_ranges = RowRanges::create_single(num_rows());
             RETURN_IF_ERROR(_column_iterators[cid]->get_row_ranges_by_zone_map(
-                    _opts.col_id_to_predicates.at(cid).get(),
-                    _opts.del_predicates_for_zone_map.count(cid) > 0
-                            ? &(_opts.del_predicates_for_zone_map.at(cid))
-                            : nullptr,
+                    _opts.col_id_to_predicates.at(cid).get(), delete_predicates,
                     &column_row_ranges));
             // intersect different columns's row ranges to get final row ranges by zone map
             RowRanges::ranges_intersection(zone_map_row_ranges, column_row_ranges,
@@ -1693,9 +1704,7 @@ Status SegmentIterator::_apply_index_expr() {
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
         if (_row_bitmap.isEmpty()) {
             // A range search intersects into the bitmap; with zero candidates
-            // it cannot add rows, so loading and searching the ANN index
-            // (bypassing the small-candidate fallback when its thresholds are
-            // disabled) would be pure waste.
+            // it cannot add rows, even when the distance budget is disabled.
             break;
         }
         segment_v2::AnnIndexStats ann_index_stats;
@@ -3824,7 +3833,7 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
         stack.emplace(root_expr);
 
         while (!stack.empty()) {
-            const auto& expr = stack.top();
+            auto expr = std::move(stack.top());
             stack.pop();
 
             for (const auto& child : expr->children()) {
@@ -3840,7 +3849,7 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
                         vir_stack.emplace(vir_expr);
 
                         while (!vir_stack.empty()) {
-                            const auto& vir_node = vir_stack.top();
+                            auto vir_node = std::move(vir_stack.top());
                             vir_stack.pop();
 
                             for (const auto& vir_child : vir_node->children()) {

@@ -87,6 +87,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
@@ -352,6 +353,10 @@ public abstract class FileQueryScanNode extends FileScanNode {
 
     public TFileScanRangeParams getFileScanRangeParams() {
         return params;
+    }
+
+    /** Finalizes connector bindings after query-wide FILE resource IDs have been assigned. */
+    public void prepareBlobReadResources() {
     }
 
     // Set some parameters of scan to support different types of file data sources
@@ -653,7 +658,22 @@ public abstract class FileQueryScanNode extends FileScanNode {
     protected void prepareNativeFileSystemParams(Map<String, String> locationProperties) {
         // Native connector tables can mix HDFS and object-store partitions. The scan params are
         // serialized once, before a later batch can reveal the other transport.
-        params.setHdfsParams(HdfsResource.generateHdfsParam(locationProperties));
+        // The connector flattens both transports into one map. HDFS forwards unknown keys
+        // to Hadoop. Hive can also supply raw provider aliases alongside canonical AWS keys.
+        // Keep native gs.* separate from Hadoop fs.gs.* and retain both OSS-HDFS namespaces.
+        Map<String, String> hdfsProperties = new HashMap<>();
+        locationProperties.forEach((key, value) -> {
+            String name = key.toLowerCase(Locale.ROOT);
+            if (!name.startsWith("aws_") && !name.startsWith("s3.") && !name.startsWith("fs.s3a.")
+                    && !name.startsWith("s3a.") && !name.startsWith("cos.") && !name.startsWith("obs.")
+                    && !name.startsWith("gs.")
+                    && (!name.startsWith("oss.") || name.startsWith("oss.hdfs."))
+                    && !name.startsWith("fs.s3.") && !name.startsWith("fs.s3n.")
+                    && !name.equals("use_path_style") && !name.equals("provider")) {
+                hdfsProperties.put(key, value);
+            }
+        });
+        params.setHdfsParams(HdfsResource.generateHdfsParam(hdfsProperties));
         setStoragePropertiesIfNecessary(locationProperties);
     }
 

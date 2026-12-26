@@ -31,6 +31,7 @@
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
 #include "storage/storage_layout.h"
+#include "testutil/datetime_ut_util.h"
 
 using doris::segment_v2::PageBuilderOptions;
 using doris::OlapReaderStatistics;
@@ -178,7 +179,7 @@ public:
         days->resize(kRows);
         std::vector<uint24_t> cells(kRows);
         for (size_t i = 0; i < kRows; ++i) {
-            ASSERT_TRUE((*days)[i].from_date_int64(static_cast<int64_t>(20200101 + i)));
+            (*days)[i] = make_date_v1(2020, 1, static_cast<int>(i) + 1);
             cells[i] = Layout::to_storage((*days)[i]);
         }
         PageBuilderOptions options;

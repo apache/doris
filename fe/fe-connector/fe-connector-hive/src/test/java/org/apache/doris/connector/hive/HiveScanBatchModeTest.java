@@ -117,7 +117,8 @@ public class HiveScanBatchModeTest {
                 .serializationLib("org.apache.hadoop.hive.serde2.avro.AvroSerDe")
                 .build();
         FakeSession session = new FakeSession(Collections.singletonMap("file_split_size", "10"));
-        ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList()).build();
+        ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                .backendCapabilities(Collections.singleton("native-avro-reader")).build();
         List<ConnectorScanRange> streaming = new ArrayList<>();
         try (ConnectorSplitSource source = provider.streamSplits(session, request)) {
             while (source.hasNext()) {
@@ -211,6 +212,7 @@ public class HiveScanBatchModeTest {
                     .serializationLib("org.apache.hadoop.hive.serde2.avro.AvroSerDe")
                     .prunedPartitions(List.of(partition)).prunedPartitionsByName(Map.of("p=one", partition)).build();
             ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .backendCapabilities(Collections.singleton("native-avro-reader"))
                     .requiredPartitions(List.of("p=one")).build();
             FakeSession session = new FakeSession();
             DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
@@ -248,6 +250,7 @@ public class HiveScanBatchModeTest {
                     .prunedPartitions(List.of(partition)).prunedPartitionsByName(Map.of("p=one", partition)).build();
             FakeSession session = new FakeSession();
             ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .backendCapabilities(Collections.singleton("native-avro-reader"))
                     .requiredPartitions(List.of("p=one")).build();
             List<List<ConnectorScanRange>> plans = new ArrayList<>();
             plans.add(provider.planScan(session, request));
@@ -305,6 +308,7 @@ public class HiveScanBatchModeTest {
                         .tableParameters(Map.of("avro.schema.literal", tableLiteral))
                         .prunedPartitions(List.of(partition)).prunedPartitionsByName(Map.of("p=one", partition)).build();
                 ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                        .backendCapabilities(Collections.singleton("native-avro-reader"))
                         .requiredPartitions(List.of("p=one")).build();
                 FakeSession session = new FakeSession();
                 Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(session, request));

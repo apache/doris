@@ -34,6 +34,7 @@
 #include <format>
 #include <iomanip>
 #include <memory>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -51,6 +52,7 @@
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_const.h"
+#include "core/column/column_execute_util.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -59,6 +61,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/field.h"
 #include "core/memcpy_small.h"
 #include "core/pod_array.h"
 #include "core/string_ref.h"
@@ -87,6 +90,7 @@
 #define PMR boost::container::pmr
 #endif
 
+#include "exprs/function/function_null_map.h"
 #include "exprs/function/simple_function_factory.h"
 
 namespace doris {
@@ -1415,65 +1419,81 @@ public:
     size_t get_number_of_arguments() const override { return 0; }
     bool is_variadic() const override { return true; }
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
-        return std::make_shared<DataTypeString>();
+        auto res = std::make_shared<DataTypeString>();
+        for (const auto& arg : arguments) {
+            if (arg->is_nullable()) {
+                return make_nullable(std::move(res));
+            }
+        }
+        return res;
     }
+
+    // Handle NULL rows directly via ColumnView to avoid evaluating masked integer payloads,
+    // copying shared string columns, or concatenating up to 64 segments per NULL row.
+    bool use_default_implementation_for_nulls() const override { return false; }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        auto res_col = ColumnString::create();
+        const auto& result_col = block.get_by_position(result);
+        if (input_rows_count == 0) {
+            block.replace_by_position(result, result_col.type->create_column());
+            return Status::OK();
+        }
+        const auto nulls = FunctionNullMap::collect<5>(block, arguments);
+        if (nulls.only_null) {
+            block.replace_by_position(
+                    result, result_col.type->create_column_const(input_rows_count, Field()));
+            return Status::OK();
+        }
+        const auto* mask = nulls.data();
 
         const size_t arg_size = arguments.size();
-        bool col_const[5];
-        ColumnPtr arg_cols[5];
-        bool all_const = true;
-        for (int i = 1; i < arg_size; ++i) {
-            col_const[i] = is_column_const(*block.get_by_position(arguments[i]).column);
-            all_const = all_const && col_const[i];
-        }
-        std::tie(arg_cols[0], col_const[0]) =
-                unpack_if_const(block.get_by_position(arguments[0]).column);
-        if (arg_size == 3) {
-            default_preprocess_parameter_columns(arg_cols, col_const, {1, 2}, block, arguments);
-        } else if (arg_size == 4) {
-            default_preprocess_parameter_columns(arg_cols, col_const, {1, 2, 3}, block, arguments);
-        } else if (arg_size == 5) {
-            default_preprocess_parameter_columns(arg_cols, col_const, {1, 2, 3, 4}, block,
-                                                 arguments);
-        }
+        const bool result_nullable = result_col.type->is_nullable();
 
-        const auto* bit_col = assert_cast<const ColumnInt128*>(arg_cols[0].get());
-        const auto* on_col = assert_cast<const ColumnString*>(arg_cols[1].get());
-        const auto* off_col = assert_cast<const ColumnString*>(arg_cols[2].get());
-        const ColumnString* sep_col = nullptr;
-        const ColumnInt32* num_bits_col = nullptr;
+        auto res_col = ColumnString::create();
+        auto bit_view =
+                ColumnView<TYPE_LARGEINT>::create(block.get_by_position(arguments[0]).column);
+        auto on_view = ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[1]).column);
+        auto off_view = ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[2]).column);
+        std::optional<ColumnView<TYPE_STRING>> sep_view;
+        std::optional<ColumnView<TYPE_INT>> num_bits_view;
         if (arg_size > 3) {
-            sep_col = assert_cast<const ColumnString*>(arg_cols[3].get());
+            sep_view.emplace(
+                    ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[3]).column));
             if (arg_size == 5) {
-                num_bits_col = assert_cast<const ColumnInt32*>(arg_cols[4].get());
+                num_bits_view.emplace(
+                        ColumnView<TYPE_INT>::create(block.get_by_position(arguments[4]).column));
             }
         }
 
         for (size_t i = 0; i < input_rows_count; ++i) {
-            uint64_t bit =
-                    check_and_get_bit(bit_col->get_element(index_check_const(i, col_const[0])));
+            // Skip rows where any argument is NULL so masked Int128/Int32 slots are never read
+            // and no string concatenation work is wasted on NULL outputs.
+            if (mask && mask[i]) {
+                res_col->insert_default();
+                continue;
+            }
 
-            size_t idx_for_args = all_const ? 0 : i;
-            StringRef on = on_col->get_data_at(idx_for_args);
-            StringRef off = off_col->get_data_at(idx_for_args);
+            uint64_t bit = check_and_get_bit(bit_view.value_at(i));
+            StringRef on = on_view.value_at(i);
+            StringRef off = off_view.value_at(i);
             StringRef separator(",", 1);
             int8_t num_of_bits = 64;
 
-            if (arg_size > 3) {
-                separator = sep_col->get_data_at(idx_for_args);
-                if (arg_size == 5) {
-                    num_of_bits =
-                            check_and_get_num_of_bits(num_bits_col->get_element(idx_for_args));
+            if (sep_view) {
+                separator = sep_view->value_at(i);
+                if (num_bits_view) {
+                    num_of_bits = check_and_get_num_of_bits(num_bits_view->value_at(i));
                 }
             }
 
             execute_single(bit, on, off, separator, num_of_bits, *res_col);
         }
-        block.replace_by_position(result, std::move(res_col));
+        if (result_nullable) {
+            block.replace_by_position(result, nulls.wrap(std::move(res_col)));
+        } else {
+            block.replace_by_position(result, std::move(res_col));
+        }
         return Status::OK();
     }
 
@@ -1502,6 +1522,13 @@ private:
     void execute_single(uint64_t bit, const StringRef& on, const StringRef& off,
                         const StringRef& separator, int8_t num_of_bits,
                         ColumnString& res_col) const {
+        // When num_of_bits == 0 the result is always empty; computing
+        // separator.size * (num_of_bits - 1) below would underflow unsigned size_t (e.g. a
+        // 32-byte separator wraps PODArray's allocation size to 0 and overflows on left padding).
+        if (num_of_bits == 0) {
+            res_col.insert_default();
+            return;
+        }
         ColumnString::Chars data;
         data.reserve(std::max(on.size, off.size) * num_of_bits +
                      separator.size * (num_of_bits - 1));

@@ -55,6 +55,30 @@ bool NativeStructSchemaNode::has_child(const std::string& table_name) const {
     return it != _children.end() && it->second.node != nullptr;
 }
 
+static Status find_struct_child(const ParquetColumnSchema& schema, const std::string& name,
+                                const ParquetColumnSchema** result) {
+    // Exact writer identity wins, even if more than one field matches after normalization.
+    for (const auto& child : schema.children) {
+        if (child->name == name) {
+            *result = child.get();
+            return Status::OK();
+        }
+    }
+    const auto normalized = to_lower(name);
+    for (const auto& child : schema.children) {
+        if (to_lower(child->name) != normalized) {
+            continue;
+        }
+        if (*result != nullptr) {
+            return Status::Corruption(
+                    "Parquet STRUCT {} has ambiguous case-insensitive child name {}", schema.name,
+                    name);
+        }
+        *result = child.get();
+    }
+    return Status::OK();
+}
+
 Status build_native_schema_node(const DataTypePtr& projected_type,
                                 const ParquetColumnSchema& file_schema,
                                 std::shared_ptr<NativeSchemaNode>* result) {
@@ -73,27 +97,7 @@ Status build_native_schema_node(const DataTypePtr& projected_type,
         for (size_t i = 0; i < struct_type->get_elements().size(); ++i) {
             const auto& table_name = struct_type->get_element_name(i);
             const ParquetColumnSchema* file_child = nullptr;
-            for (const auto& child : file_schema.children) {
-                if (child->name == table_name) {
-                    file_child = child.get();
-                    break;
-                }
-            }
-            if (file_child == nullptr) {
-                for (const auto& child : file_schema.children) {
-                    if (to_lower(child->name) != to_lower(table_name)) {
-                        continue;
-                    }
-                    if (UNLIKELY(file_child != nullptr)) {
-                        // Exact writer identity is authoritative; normalized fallback is only safe
-                        // when the requested field has one physical candidate.
-                        return Status::Corruption(
-                                "Parquet STRUCT {} has ambiguous case-insensitive child name {}",
-                                file_schema.name, table_name);
-                    }
-                    file_child = child.get();
-                }
-            }
+            RETURN_IF_ERROR(find_struct_child(file_schema, table_name, &file_child));
             if (file_child == nullptr) {
                 node->add_missing_child(table_name);
                 continue;
@@ -131,6 +135,13 @@ Status build_native_schema_node(const DataTypePtr& projected_type,
         *result = std::make_shared<NativeMapSchemaNode>(std::move(key), std::move(value));
         return Status::OK();
     }
+    case TYPE_BOOLEAN:
+        // A STRUCT projected for presence has a UInt8 carrier and no mapped child values.
+        if (file_schema.kind == ParquetColumnSchemaKind::STRUCT) {
+            *result = std::make_shared<NativeStructSchemaNode>();
+            return Status::OK();
+        }
+        [[fallthrough]];
     default:
         if (file_schema.kind != ParquetColumnSchemaKind::PRIMITIVE) {
             return Status::Corruption("Parquet column {} is not a scalar", file_schema.name);

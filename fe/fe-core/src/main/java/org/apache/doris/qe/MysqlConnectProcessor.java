@@ -29,6 +29,7 @@ import org.apache.doris.common.ConnectionException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.CachingSha2PasswordExchange;
 import org.apache.doris.mysql.MysqlChannel;
@@ -39,6 +40,7 @@ import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.MysqlServerStatusFlag;
 import org.apache.doris.mysql.authenticate.password.NativePasswordResolver;
 import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.mysql.privilege.AuthenticationProtocol;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -69,6 +71,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 /**
@@ -159,7 +162,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         MysqlProtocolAdapter.of(ctx).beginPreparedExecute(prepCtx);
         int paramCount = prepareCommand.placeholderCount();
         LOG.debug("execute prepared statement {}, paramCount {}", stmtId, paramCount);
-        String stmtStr = null;
+        ExecuteCommand auditedExecute = null;
         try {
             if (prepCtx.getLongDataError() != null) {
                 ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, prepCtx.getLongDataError());
@@ -289,10 +292,9 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             } finally {
                 finishExecution(prepCtx);
             }
-            if (shouldAuditExecute() && !prepCtx.shouldMaskAuditTemplate()) {
-                stmtStr = executeStmt.toSql()
-                        + " /*originalSql = " + prepareCommand.getOriginalStmt().originStmt + "*/";
-            }
+            auditedExecute = executeStmt;
+        } catch (UserException e) {
+            ctx.getState().setError(e.getMysqlErrorCode(), e.getMessage());
         } catch (Throwable e) {
             // Catch all throwable.
             // If reach here, maybe doris bug.
@@ -302,7 +304,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         } finally {
             prepCtx.clearLongData();
         }
-        auditExecute(stmtStr, prepCtx);
+        auditExecute(auditedExecute, prepCtx);
     }
 
     // See QueryAuditPolicy.shouldAuditPreparedExecute: with query_audit_always_on, the FE that received the
@@ -312,45 +314,37 @@ public class MysqlConnectProcessor extends ConnectProcessor {
                 ctx.isProxy());
     }
 
-    private void auditExecute(String stmtStr, PreparedStatementContext prepared) {
+    private void auditExecute(ExecuteCommand executeStmt, PreparedStatementContext prepared) {
         boolean alwaysOn = QueryAuditPolicy.isAlwaysOn();
         if (!shouldAuditExecute() || (executor == null && !alwaysOn)) {
             // When audit log is disabled for prepared statements, still update QPS metrics.
             AuditLogHelper.updateMetrics(ctx);
             return;
         }
-        StatementBase parsedStmt = executor == null ? null : executor.getParsedStmt();
-        String originalSql = prepared.command.getOriginalStmt().originStmt;
-        UnaryOperator<String> auditSqlRedactor = null;
-        if (prepared.shouldMaskAuditTemplate()) {
-            // Use the original template and its parsing mode, keeping the execution adapter for metadata.
-            stmtStr = originalSql;
-            auditSqlRedactor = prepared::maskAuditSql;
-        } else if (stmtStr == null) {
-            stmtStr = alwaysOn ? originalSql : "";
-        }
         String sqlHash = null;
         if (alwaysOn) {
             sqlHash = prepared.getSqlHash();
             if (sqlHash == null) {
-                sqlHash = DigestUtils.md5Hex(originalSql);
+                sqlHash = DigestUtils.md5Hex(Strings.nullToEmpty(prepared.getOriginalSql()));
             }
         }
         if (executor == null) {
-            auditExecuteWithoutExecutor(stmtStr, sqlHash, auditSqlRedactor);
-        } else {
-            auditAfterExec(stmtStr, parsedStmt, executor.getQueryStatisticsForAuditLog(), true,
-                    sqlHash, auditSqlRedactor);
+            resetAuditStateWithoutExecutor();
         }
+        // Audit the template before rendering any bound values.
+        Supplier<String> executeDisplay = executeStmt == null || prepared.shouldMaskAuditTemplate()
+                ? null : executeStmt::toSql;
+        AuditLogHelper.logPreparedAuditLog(ctx, prepared,
+                executor == null ? null : executor.getParsedStmt(),
+                executor == null ? null : executor.getQueryStatisticsForAuditLog(), sqlHash, executeDisplay);
     }
 
-    private void auditExecuteWithoutExecutor(String stmtStr, String sqlHash, UnaryOperator<String> auditSqlRedactor) {
+    private void resetAuditStateWithoutExecutor() {
         // No executor assigned query/statement IDs, so do not retain the previous statement's IDs.
         ctx.resetQueryId();
         ctx.setStmtId(0);
         ctx.setExecutor(null);
         ctx.setEffectiveCloudCluster("");
-        auditAfterExec(stmtStr, null, null, true, sqlHash, auditSqlRedactor);
     }
 
     /**
@@ -394,7 +388,9 @@ public class MysqlConnectProcessor extends ConnectProcessor {
                     String.format("Unknown prepared statement handler (%s) given to mysqld_stmt_execute", stmtId));
             if (QueryAuditPolicy.isAlwaysOn()) {
                 String stmtStr = "EXECUTE `" + Integer.toUnsignedString(stmtId) + "`";
-                auditExecuteWithoutExecutor(stmtStr, DigestUtils.md5Hex(stmtStr), null);
+                resetAuditStateWithoutExecutor();
+                // The audit label is constructed from the numeric handler ID.
+                auditAfterExec(stmtStr, null, null, true, DigestUtils.md5Hex(stmtStr), UnaryOperator.identity());
             }
             return;
         }
@@ -444,6 +440,11 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             LOG.debug("handle command {}", command);
         }
         ctx.setCommand(command);
+        if (ctx.isPasswordResetRequired() && !BootstrapPasswordGuard.isAllowedCommand(command)) {
+            ctx.getState().setError(ErrorCode.ERR_MUST_CHANGE_PASSWORD,
+                    ErrorCode.ERR_MUST_CHANGE_PASSWORD.formatErrorMsg());
+            return;
+        }
         ctx.setStartTime();
         resolveWorkloadGroupName();
 
@@ -604,14 +605,19 @@ public class MysqlConnectProcessor extends ConnectProcessor {
 
         // Check password.
         List<UserIdentity> currentUserIdentity = Lists.newArrayList();
+        AuthenticationProtocol protocol = AuthenticationProtocol.MYSQL;
+        if (ctx.getMysqlChannel().isProxiedConnection()) {
+            protocol = AuthenticationProtocol.PROXIED_MYSQL;
+        }
         try {
             Env.getCurrentEnv().getAuth()
-                .checkPassword(userName, ctx.remoteIP, password, authPluginData, currentUserIdentity);
+                .checkPassword(userName, ctx.remoteIP, password, authPluginData, currentUserIdentity, protocol);
         } catch (AuthenticationException e) {
             ctx.getState().setError(ErrorCode.ERR_ACCESS_DENIED_ERROR, "Authentication failed.");
             return;
         }
         ctx.setCurrentUserIdentity(currentUserIdentity.get(0));
+        ctx.setPasswordResetRequired(false);
 
         // Change default db if set.
         if (Strings.isNullOrEmpty(db)) {
