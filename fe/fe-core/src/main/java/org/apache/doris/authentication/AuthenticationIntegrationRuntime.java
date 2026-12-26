@@ -191,11 +191,8 @@ public class AuthenticationIntegrationRuntime {
             try {
                 resolved = resolvePluginForAuthentication(meta);
             } catch (AuthenticationException e) {
-                AuthenticationIntegration currentIntegration =
-                        toIntegration(resolveCurrentAuthenticationIntegration(meta));
-                markBroken(currentIntegration.getName(), e);
                 AuthenticationResult result = AuthenticationResult.failure(e);
-                AuthenticationOutcome outcome = AuthenticationOutcome.of(currentIntegration, result);
+                AuthenticationOutcome outcome = AuthenticationOutcome.of(toIntegration(meta), result);
                 lastFailure = outcome;
                 if (!shouldContinueInChain(result)) {
                     return outcome;
@@ -297,33 +294,49 @@ public class AuthenticationIntegrationRuntime {
 
     private ResolvedAuthenticationPlugin resolvePluginForAuthentication(AuthenticationIntegrationMeta requestedMeta)
             throws AuthenticationException {
-        AuthenticationIntegrationMeta currentMeta = resolveCurrentAuthenticationIntegration(requestedMeta);
-        String integrationName = currentMeta.getName();
-        if (dirtyIntegrations.contains(integrationName)) {
-            // DDL updated metadata without eager init. Refresh the cached plugin from the latest metadata before
-            // serving the first request after that ALTER.
-            currentMeta = resolveCurrentAuthenticationIntegration(requestedMeta);
-            AuthenticationIntegration refreshedIntegration = toIntegration(currentMeta);
-            ensurePluginFactoryLoaded(refreshedIntegration.getType());
-            pluginManager.reloadPlugin(refreshedIntegration);
-            dirtyIntegrations.remove(integrationName);
-        }
-        AuthenticationIntegration integration = toIntegration(currentMeta);
-        ensurePluginFactoryLoaded(integration.getType());
-        AuthenticationPlugin plugin = pluginManager.getPlugin(integration);
-        runtimeStates.put(integrationName, RuntimeState.AVAILABLE);
-        brokenReasons.remove(integrationName);
-        return new ResolvedAuthenticationPlugin(integration, plugin);
-    }
-
-    private AuthenticationIntegrationMeta resolveCurrentAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
         Env env = Env.getCurrentEnv();
-        if (env == null || env.getAuthenticationIntegrationMgr() == null) {
-            return meta;
+        AuthenticationIntegrationMgr mgr = env == null ? null : env.getAuthenticationIntegrationMgr();
+        // Discover factories outside the metadata lock. A failed lookup may also race with DROP.
+        try {
+            ensurePluginFactoryLoaded(requestedMeta.getType());
+        } catch (AuthenticationException e) {
+            markBrokenIfCurrent(mgr, requestedMeta, e);
+            throw e;
         }
-        AuthenticationIntegrationMeta current = env.getAuthenticationIntegrationMgr().getAuthenticationIntegration(
-                meta.getName());
-        return current != null ? current : meta;
+
+        // Replay holds the write lock while it evicts the old plugin. Resolve the name again and
+        // publish the plugin and its state under the same read lock so an old lookup cannot undo replay.
+        if (mgr != null) {
+            mgr.readLock();
+        }
+        try {
+            String name = requestedMeta.getName();
+            AuthenticationIntegrationMeta current = mgr == null
+                    ? requestedMeta : mgr.getAuthenticationIntegration(name);
+            if (current == null || !current.getType().equals(requestedMeta.getType())) {
+                // ALTER cannot change type. A different type means the name was dropped and reused.
+                throw new AuthenticationException("Authentication integration no longer available: " + name,
+                        AuthenticationFailureType.MISCONFIGURED);
+            }
+            AuthenticationIntegration integration = toIntegration(current);
+            if (dirtyIntegrations.remove(name)) {
+                pluginManager.removePluginIfConfigMismatch(integration);
+            }
+            AuthenticationPlugin plugin;
+            try {
+                plugin = pluginManager.getPlugin(integration);
+            } catch (AuthenticationException e) {
+                markBroken(name, e);
+                throw e;
+            }
+            runtimeStates.put(name, RuntimeState.AVAILABLE);
+            brokenReasons.remove(name);
+            return new ResolvedAuthenticationPlugin(integration, plugin);
+        } finally {
+            if (mgr != null) {
+                mgr.readUnlock();
+            }
+        }
     }
 
     private void ensurePluginFactoryLoaded(String pluginType) throws AuthenticationException {
@@ -350,6 +363,22 @@ public class AuthenticationIntegrationRuntime {
                     "No authentication plugin factory found for type: " + pluginType
                             + pluginManager.apiVersionRejectionHint(),
                     AuthenticationFailureType.MISCONFIGURED);
+        }
+    }
+
+    private void markBrokenIfCurrent(AuthenticationIntegrationMgr mgr, AuthenticationIntegrationMeta meta,
+            AuthenticationException exception) {
+        if (mgr == null) {
+            markBroken(meta.getName(), exception);
+            return;
+        }
+        mgr.readLock();
+        try {
+            if (meta.hasSameRuntimeConfig(mgr.getAuthenticationIntegration(meta.getName()))) {
+                markBroken(meta.getName(), exception);
+            }
+        } finally {
+            mgr.readUnlock();
         }
     }
 

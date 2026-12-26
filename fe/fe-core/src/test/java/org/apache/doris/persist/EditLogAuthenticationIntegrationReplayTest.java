@@ -17,6 +17,7 @@
 
 package org.apache.doris.persist;
 
+import org.apache.doris.authentication.AuthenticationFailureType;
 import org.apache.doris.authentication.AuthenticationIntegration;
 import org.apache.doris.authentication.AuthenticationIntegrationMeta;
 import org.apache.doris.authentication.AuthenticationIntegrationMgr;
@@ -25,9 +26,9 @@ import org.apache.doris.authentication.AuthenticationRequest;
 import org.apache.doris.authentication.AuthenticationResult;
 import org.apache.doris.authentication.BasicPrincipal;
 import org.apache.doris.authentication.CredentialType;
+import org.apache.doris.authentication.RoleMappingMgr;
 import org.apache.doris.authentication.handler.AuthenticationOutcome;
 import org.apache.doris.authentication.handler.AuthenticationPluginManager;
-import org.apache.doris.authentication.rolemapping.RoleMappingMgr;
 import org.apache.doris.authentication.spi.AuthenticationPlugin;
 import org.apache.doris.authentication.spi.AuthenticationPluginFactory;
 import org.apache.doris.catalog.Env;
@@ -49,6 +50,11 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 class EditLogAuthenticationIntegrationReplayTest {
     private static final String CREATE_USER = "'root'@'%'";
@@ -113,6 +119,81 @@ class EditLogAuthenticationIntegrationReplayTest {
             Assertions.assertNull(runtime.getRuntimeState("corp_auth"));
             Assertions.assertEquals(2, closedMarkers.size());
             Assertions.assertEquals("v2", closedMarkers.get(1));
+        }
+    }
+
+    @Test
+    void testConcurrentLoginCannotReplacePluginAfterAlterReplay() throws Exception {
+        assertConcurrentLoginAfterReplay(false);
+    }
+
+    @Test
+    void testConcurrentLoginCannotRepopulateCacheAfterDropReplay() throws Exception {
+        assertConcurrentLoginAfterReplay(true);
+    }
+
+    private void assertConcurrentLoginAfterReplay(boolean drop) throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        AuthenticationPluginManager plugins = Mockito.spy(new AuthenticationPluginManager());
+        plugins.registerFactory(new RecordingPluginFactory(initialized, closed));
+        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(plugins);
+        Env env = newEnv(new AuthenticationIntegrationMgr(), runtime);
+        AuthenticationIntegrationMeta v1 = AuthenticationIntegrationMeta.fromCreateSql(
+                "corp_auth", map("type", "recording", "marker", "v1"), null, CREATE_USER);
+        AuthenticationIntegrationMeta v2 = v1.withAlterProperties(map("marker", "v2"), ALTER_USER);
+        EditLog.loadJournal(env, 1L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v1));
+
+        CountDownLatch lookupStarted = new CountDownLatch(1);
+        CountDownLatch resumeLookup = new CountDownLatch(1);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+            runtime.authenticate(Collections.singletonList(v1), request());
+            // Park the first login after reading v1, before it can touch the plugin cache.
+            Mockito.doAnswer(invocation -> {
+                if (lookupStarted.getCount() > 0) {
+                    lookupStarted.countDown();
+                    Assertions.assertTrue(resumeLookup.await(30, TimeUnit.SECONDS));
+                }
+                return invocation.callRealMethod();
+            }).when(plugins).hasFactory("recording");
+            Future<AuthenticationOutcome> login = executor.submit(() -> {
+                // Mockito static mocks only apply to the thread that registered them.
+                try (MockedStatic<Env> workerEnv = Mockito.mockStatic(Env.class)) {
+                    workerEnv.when(Env::getCurrentEnv).thenReturn(env);
+                    return runtime.authenticate(Collections.singletonList(v1), request());
+                }
+            });
+            Assertions.assertTrue(lookupStarted.await(30, TimeUnit.SECONDS));
+            if (drop) {
+                EditLog.loadJournal(env, 2L, entity(OperationType.OP_DROP_AUTHENTICATION_INTEGRATION,
+                        new DropAuthenticationIntegrationOperationLog(v1.getName())));
+            } else {
+                EditLog.loadJournal(env, 2L, entity(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, v2));
+                AuthenticationOutcome newer = runtime.authenticate(Collections.singletonList(v2), request());
+                Assertions.assertEquals("v2", newer.getPrincipal().orElseThrow().getAuthenticator());
+            }
+            resumeLookup.countDown();
+            AuthenticationOutcome outcome = login.get(30, TimeUnit.SECONDS);
+            if (drop) {
+                Assertions.assertTrue(outcome.isFailure());
+                Assertions.assertEquals(AuthenticationFailureType.MISCONFIGURED,
+                        outcome.getAuthResult().getException().getFailureType());
+                Assertions.assertEquals(0, plugins.getCachedPluginCount());
+                Assertions.assertNull(runtime.getRuntimeState(v1.getName()));
+                Assertions.assertNull(runtime.getBrokenReason(v1.getName()));
+                EditLog.loadJournal(env, 3L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v2));
+            } else {
+                Assertions.assertEquals("v2", outcome.getPrincipal().orElseThrow().getAuthenticator());
+            }
+            AuthenticationOutcome next = runtime.authenticate(Collections.singletonList(v2), request());
+            Assertions.assertEquals("v2", next.getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals(List.of("v1", "v2"), initialized);
+            Assertions.assertEquals(Collections.singletonList("v1"), closed);
+        } finally {
+            resumeLookup.countDown();
+            executor.shutdownNow();
         }
     }
 
