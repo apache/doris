@@ -86,6 +86,12 @@ under the License.
                         <execId>wipe-plugin-lib</execId>
                     </execIds>
                 </execution>
+                <!-- A cache hit copies the original Paimon bundles back into target/lib. -->
+                <execution artifactId="maven-antrun-plugin">
+                    <execIds>
+                        <execId>remove-bundled-zstd</execId>
+                    </execIds>
+                </execution>
             </executions>
             <goalsLists>
                 <!-- A cache hit restores a module's jar and nothing else: whatever a skipped mojo

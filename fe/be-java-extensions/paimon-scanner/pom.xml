@@ -522,6 +522,40 @@ under the License.
                     </execution>
                 </executions>
             </plugin>
+            <!-- Both Paimon bundles embed unrelocated zstd-jni 1.5.5-11. Keep the managed
+                 jar from paimon-common as the only provider of Java and native Zstd code.
+                 Filter only the scanner's runtime copies after copy-plugin-dependencies. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.1.0</version>
+                <executions>
+                    <execution>
+                        <id>remove-bundled-zstd</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <target>
+                                <macrodef name="remove-bundled-zstd">
+                                    <attribute name="artifact"/>
+                                    <sequential>
+                                        <zip destfile="${project.build.directory}/@{artifact}.tmp">
+                                            <zipfileset src="${project.build.directory}/lib/@{artifact}-${paimon.version}.jar"
+                                                        excludes="com/github/luben/zstd/**,**/libzstd-jni-*"/>
+                                        </zip>
+                                        <move file="${project.build.directory}/@{artifact}.tmp"
+                                              tofile="${project.build.directory}/lib/@{artifact}-${paimon.version}.jar"/>
+                                    </sequential>
+                                </macrodef>
+                                <remove-bundled-zstd artifact="paimon-format"/>
+                                <remove-bundled-zstd artifact="paimon-hive-connector-3.1"/>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
         </plugins>
     </build>
 </project>
