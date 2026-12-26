@@ -322,6 +322,30 @@ public class AggregateUtils {
     }
 
     /**
+     * Missing string statistics (e.g. when long values prevent collection) produce a
+     * synthetic one-third group estimate. For a single non-null string with inline COUNT(*)
+     * this is not evidence of high cardinality. Keep all measured NDVs and explicit caps.
+     */
+    public static boolean isUnestimatedStringCount(PhysicalHashAggregate<? extends Plan> aggregate,
+            Statistics inputStats) {
+        List<Expression> keys = aggregate.getGroupByExpressions();
+        if (keys.size() != 1 || !isNonNullableStringSlot(keys.get(0))
+                || !hasUnknownStatistics(keys, inputStats)) {
+            return false;
+        }
+        Set<AggregateFunction> functions = aggregate.getAggregateFunctions();
+        if (functions.size() != 1) {
+            return false;
+        }
+        AggregateFunction function = functions.iterator().next();
+        return function instanceof Count && ((Count) function).isStar();
+    }
+
+    private static boolean isNonNullableStringSlot(Expression key) {
+        return key instanceof SlotReference && !key.nullable() && key.getDataType().isStringLikeType();
+    }
+
+    /**
      * For an otherwise fusible aggregate, can the BE bound the local hash tables and replay
      * excess rows? Keep this conservative subset in sync with BucketedAggSinkLocalState::_can_defer
      * and get_hash_key_type_fixed. The BE still checks the actual sink count and key layout.

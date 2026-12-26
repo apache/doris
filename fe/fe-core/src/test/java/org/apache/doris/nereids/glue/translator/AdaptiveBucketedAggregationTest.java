@@ -38,7 +38,7 @@ class AdaptiveBucketedAggregationTest extends TestWithFeService {
     protected void runBeforeAll() throws Exception {
         createDatabaseAndUse("adaptive_bucket_test");
         createTable("create table events(d int not null, k bigint not null, ip int not null, "
-                + "v smallint not null, n int null, s varchar(32) not null) duplicate key(d) "
+                + "v smallint not null, n int null, s varchar(32) not null, url string not null) duplicate key(d) "
                 + "distributed by hash(d) buckets 8 properties ('replication_num'='1')");
         OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("adaptive_bucket_test")
                 .getTableOrMetaException("events");
@@ -98,6 +98,33 @@ class AdaptiveBucketedAggregationTest extends TestWithFeService {
             checkPlan(keys, functions, false);
             checkPlan("ip, v", "count(*)", false);
             checkPlan("ip", "sum(v)", true);
+        } finally {
+            connectContext.setSessionVariable(saved);
+            FeConstants.enableInternalSchemaDb = internalDb;
+        }
+    }
+
+    @Test
+    void testUnestimatedStringCount() throws Exception {
+        boolean internalDb = FeConstants.enableInternalSchemaDb;
+        SessionVariable saved = connectContext.getSessionVariable();
+        SessionVariable session = new SessionVariable();
+        try {
+            FeConstants.enableInternalSchemaDb = true;
+            connectContext.setSessionVariable(session);
+            session.setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
+            session.setBeNumberForTest(1);
+            session.parallelPipelineTaskNum = 8;
+            session.enableStats = true;
+            checkPlan("url", "count(*)", true);
+            checkPlan("1, url", "count(*)", true);
+            checkPlan("s", "count(*)", false);
+            checkPlan("url", "sum(v)", false);
+            session.bucketedAggHighCardThreshold = 0.1;
+            checkPlan("url", "count(*)", false);
+            session.bucketedAggHighCardThreshold = SessionVariable.DEFAULT_BUCKETED_AGG_HIGH_CARD_THRESHOLD;
+            session.bucketedAggMaxGroupKeys = 1000;
+            checkPlan("url", "count(*)", false);
         } finally {
             connectContext.setSessionVariable(saved);
             FeConstants.enableInternalSchemaDb = internalDb;

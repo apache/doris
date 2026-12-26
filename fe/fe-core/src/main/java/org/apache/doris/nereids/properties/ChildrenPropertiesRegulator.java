@@ -272,10 +272,11 @@ public class ChildrenPropertiesRegulator extends PlanVisitor<List<List<PhysicalP
             return false;
         }
 
-        // Aggregation output cardinality ratio
+        // A tighter threshold still opts into the conservative estimate for unknown keys.
         if (checkCardinality && outputStats != null
                 && outputStats.getRowCount() > rows * highCardThreshold) {
-            return false;
+            return highCardThreshold >= SessionVariable.DEFAULT_BUCKETED_AGG_HIGH_CARD_THRESHOLD
+                    && AggregateUtils.isUnestimatedStringCount(aggregate, inputStats);
         }
 
         return true;

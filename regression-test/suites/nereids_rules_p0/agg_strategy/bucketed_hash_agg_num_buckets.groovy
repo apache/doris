@@ -217,7 +217,8 @@ suite("bucketed_hash_agg_num_buckets") {
     // LIMIT boundaries are unambiguous for both inline and stored counts.
     sql """
         INSERT INTO bucketed_agg_num_buckets_test
-        SELECT number + 32768, number % 13, number % 11, NULL, 'x', NULL, number, number DIV 32
+        SELECT number + 32768, number % 13, number % 11, NULL,
+               CONCAT('https://example.test/', CAST(number DIV 32 AS STRING)), NULL, number, number DIV 32
         FROM numbers('number'='1024') WHERE number % 32 <= number DIV 32
     """
     sql "set bucketed_agg_num_buckets=64"
@@ -234,6 +235,34 @@ suite("bucketed_hash_agg_num_buckets") {
             FROM bucketed_agg_num_buckets_test GROUP BY freeze_key
             ${having}
             ORDER BY c DESC LIMIT 10 OFFSET 3
+        """
+        sql "set enable_bucketed_hash_agg=false"
+        def expected = sql(ranked)
+        sql "set enable_bucketed_hash_agg=true"
+        explain {
+            sql ranked
+            contains "VBUCKETED AGGREGATE"
+        }
+        assertEquals(expected, sql(ranked))
+    }
+    // The second insert alone yields 32 string keys with distinct counts. One bucket
+    // forces pruning at LIMIT + OFFSET. A projected key must never be mistaken for c.
+    sql "set bucketed_agg_num_buckets=1"
+    sql "set enable_adaptive_bucketed_agg=false"
+    // Keep the key-ordered case on the bucket path instead of a sorted group aggregate.
+    sql "set push_topn_to_agg=false"
+    def stringRanks = [
+        ["non_null_grp, COUNT(*) AS c", "non_null_grp", "", "c DESC"],
+        ["1, non_null_grp, COUNT(*) AS c", "1, non_null_grp", "", "c DESC"],
+        ["COUNT(*) AS c, non_null_grp", "non_null_grp", "", "c DESC"],
+        ["1, non_null_grp, COUNT(*) AS c", "non_null_grp", "", "non_null_grp DESC"],
+        ["non_null_grp, COUNT(*) AS c", "non_null_grp", "HAVING COUNT(*) <= 19", "c DESC"]
+    ]
+    stringRanks.each { outputs, keys, having, ordering ->
+        String ranked = """
+            SELECT ${outputs} FROM bucketed_agg_num_buckets_test
+            WHERE id >= 32768 GROUP BY ${keys} ${having}
+            ORDER BY ${ordering} LIMIT 10 OFFSET 3
         """
         sql "set enable_bucketed_hash_agg=false"
         def expected = sql(ranked)
