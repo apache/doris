@@ -69,7 +69,6 @@
 #include "exprs/virtual_slot_ref.h"
 #include "exprs/vliteral.h"
 #include "exprs/vmatch_predicate.h"
-#include "exprs/vsearch.h"
 #include "exprs/vslot_ref.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/read_ahead_io_resources.h"
@@ -2133,27 +2132,6 @@ bool SegmentIterator::_check_all_conditions_passed_inverted_index_for_column(Col
     auto expr_it = _common_expr_index_exec_status.find(cid);
     if (expr_it != _common_expr_index_exec_status.end()) {
         const auto& expr_map = expr_it->second;
-        // A SEARCH bitmap proves which rows match, not that a counted field
-        // is non-NULL. NOT can match a missing path and OR can match another
-        // field, including a scalar in a mixed SEARCH. Keep the actual NULLs.
-        if (_opts.push_down_agg_type_opt == TPushAggOp::COUNT_ON_INDEX) {
-            const auto& column = *_schema->column(cid);
-            const auto uid =
-                    column.is_extracted_column() ? column.parent_unique_id() : column.unique_id();
-            if (_output_column_uids.contains(uid) &&
-                std::ranges::any_of(expr_map, [](const auto& entry) {
-                    const auto* expr = entry.first;
-                    if (expr->node_type() != TExprNodeType::SEARCH_EXPR) {
-                        return false;
-                    }
-                    const auto& param = assert_cast<const VSearchExpr*>(expr)->get_search_param();
-                    return std::ranges::any_of(param.field_bindings, [](const auto& b) {
-                        return b.__isset.is_variant_subcolumn && b.is_variant_subcolumn;
-                    });
-                })) {
-                return false;
-            }
-        }
         return std::all_of(expr_map.begin(), expr_map.end(),
                            [](const auto& expr_entry) { return expr_entry.second; });
     }
@@ -3871,6 +3849,8 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
 }
 
 void SegmentIterator::_calculate_common_expr_index_exec_status() {
+    bool has_variant = false;
+    bool has_combined_output = false;
     for (const auto& root_expr_ctx : _common_expr_ctxs_push_down) {
         const auto& root_expr = root_expr_ctx->root();
         if (root_expr == nullptr) {
@@ -3947,6 +3927,24 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
                 }
             }
         }
+
+        if (_opts.push_down_agg_type_opt == TPushAggOp::COUNT_ON_INDEX) {
+            const bool combined = combines_index_results(*root_expr);
+            for (const auto& [cid, _] : _common_expr_to_slotref_map.at(root_expr_ctx.get())) {
+                const auto& column = *_schema->column(cid);
+                const bool extracted = column.is_extracted_column();
+                has_variant |= extracted || column.is_variant_type();
+                const auto uid = extracted ? column.parent_unique_id() : column.unique_id();
+                has_combined_output |= combined && _output_column_uids.contains(uid);
+            }
+        }
+    }
+
+    // SEARCH and compound predicates can match rows with NULL operands.
+    // AND may split a VARIANT match and the counted operand into different
+    // conjuncts. Keep real values for this segment so COUNT sees those NULLs.
+    if (has_variant && has_combined_output) {
+        _opts.push_down_agg_type_opt = TPushAggOp::NONE;
     }
 }
 
