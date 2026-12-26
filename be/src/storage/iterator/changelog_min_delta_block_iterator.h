@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "common/status.h"
 #include "core/block/block.h"
@@ -40,7 +41,8 @@ namespace doris {
 class ChangelogMinDeltaBlockIterator final : public BlockIterator {
 public:
     ChangelogMinDeltaBlockIterator(std::unique_ptr<BlockIterator> input,
-                                   BlockBatchLimit batch_limit, ReadSchemaSPtr read_schema);
+                                   BlockBatchLimit batch_limit, ReadSchemaSPtr read_schema,
+                                   bool projected_min_delta = false);
 
     Status next_block(Block* block, bool* eof) override;
 
@@ -51,7 +53,7 @@ private:
     Status _collect_group();
     void _mark_block_same_keys();
     void _set_group_row(size_t row_pos, bool replace_last);
-    bool _group_values_unchanged();
+    bool _group_values_unchanged(ChangelogOp first_op);
     Status _emit_group(MutableColumns* target_columns, size_t* output_rows);
     Status _append_after_row(MutableColumns* columns, changelog::StreamChangeOp op) const;
     Status _append_delete_row(MutableColumns* columns) const;
@@ -64,6 +66,8 @@ private:
     const int32_t _op_col_idx;
     const int32_t _tso_col_idx;
     const int32_t _lsn_col_idx;
+    const bool _projected_min_delta;
+    const std::vector<changelog::ProjectedMinDeltaCompareMode> _projected_compare_modes;
 
     MutableColumns _group_columns;
     EqualFlags _same_key;

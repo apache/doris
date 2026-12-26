@@ -22,6 +22,7 @@
 #include <stdint.h>
 
 #include <boost/iterator/iterator_facade.hpp>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <ostream>
@@ -38,7 +39,10 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_struct.h"
 #include "exprs/aggregate/aggregate_function_reader.h"
 #include "runtime/runtime_state.h"
 #include "storage/changelog.h"
@@ -107,19 +111,38 @@ uint32_t BlockReader::_resolve_source_column_ordinal(uint32_t ordinal, bool use_
     return use_before ? _read_schema->before_column_ordinal(ordinal) : ordinal;
 }
 
-bool BlockReader::_min_delta_values_equal(size_t last_row) {
+bool BlockReader::_min_delta_values_equal(ChangelogOp first_op, size_t last_row) {
     const auto& value_column_pairs = _read_schema->changelog_value_column_pairs();
-    if (!_read_schema->changelog_value_pairs_complete() || value_column_pairs.empty() ||
-        _min_delta_value_compare_unsupported) {
+    if (!_read_schema->changelog_value_pairs_complete() || _min_delta_value_compare_unsupported) {
         return false;
     }
+    if (value_column_pairs.empty()) {
+        // Key-only projected MIN_DELTA (e.g. SELECT COUNT(*) FROM t): an UPDATE guarantees the
+        // key existed before and still exists after with no projected value changes. Retain
+        // DELETE -> APPEND/UPDATE conservatively in case the DELETE had no BEFORE image.
+        return _changelog_projected_min_delta && first_op == ChangelogOp::UPDATE;
+    }
     bool before_image_available = false;
-    for (const auto& [after_idx, before_idx] : value_column_pairs) {
+    DCHECK(!_changelog_projected_min_delta ||
+           _projected_min_delta_compare_modes.size() == value_column_pairs.size());
+    for (size_t i = 0; i < value_column_pairs.size(); ++i) {
+        const auto& [after_idx, before_idx] = value_column_pairs[i];
         const auto* before_column = _stored_data_columns[before_idx].get();
         if (const auto* nullable = check_and_get_column<ColumnNullable>(*before_column)) {
             before_image_available |= !nullable->is_null_at(0);
         } else {
             before_image_available = true;
+        }
+        if (_changelog_projected_min_delta &&
+            _projected_min_delta_compare_modes[i] !=
+                    changelog::ProjectedMinDeltaCompareMode::DEFAULT) {
+            if (!changelog::projected_min_delta_special_equal(
+                        *_stored_data_columns[before_idx], *_stored_data_columns[after_idx],
+                        last_row, _projected_min_delta_compare_modes[i],
+                        _read_schema->data_type(after_idx))) {
+                return false;
+            }
+            continue;
         }
         try {
             if (_stored_data_columns[before_idx]->compare_at(
@@ -141,6 +164,15 @@ bool BlockReader::_min_delta_values_equal(size_t last_row) {
     // as an all-NULL row. Without a persisted validity bit, retaining the UPDATE is the only safe
     // choice; otherwise a missing-key DELETE followed by an all-NULL INSERT would disappear.
     return before_image_available;
+}
+
+void BlockReader::_init_projected_min_delta_compare_modes() {
+    if (!_changelog_projected_min_delta) {
+        _projected_min_delta_compare_modes.clear();
+        return;
+    }
+    _projected_min_delta_compare_modes =
+            changelog::resolve_projected_min_delta_compare_modes(*_read_schema);
 }
 
 void BlockReader::_init_pending_row_columns(const Block& block) {
@@ -297,7 +329,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
         case changelog::AggregateFunctionMinDelta::ResultType::UPDATE_BEFORE_AFTER:
             if (changelog::is_valid_changelog_op(first_op) &&
                 changelog::is_valid_changelog_op(last_op) &&
-                _min_delta_values_equal(group_size - 1)) {
+                _min_delta_values_equal(first_op, group_size - 1)) {
                 break;
             }
             for (size_t ordinal = 0; ordinal < target_columns.size(); ++ordinal) {
@@ -564,6 +596,10 @@ Status BlockReader::init(const ReaderParams& read_params) {
             _read_schema->init_from_tablet_schema(*_tablet_schema, merge_by_sequence_mapping));
     if (is_changelog_merge_scan) {
         _min_delta_value_compare_unsupported = false;
+        _changelog_projected_min_delta =
+                read_params.changelog_scan_type == TChangelogScanType::MIN_DELTA &&
+                read_params.changelog_projected_min_delta;
+        _init_projected_min_delta_compare_modes();
     }
 
     // Decided once, as config::enable_new_block_iterator is mutable at runtime.
