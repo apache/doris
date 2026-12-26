@@ -19,18 +19,36 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <future>
+#include <thread>
+
+#include "agent/be_exec_version_manager.h"
 #include "common/config.h"
 #include "core/column/column_array.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
+#include "core/value/quantile_state.h"
+#include "cpp/sync_point.h"
 #include "exec/sink/vtablet_block_convertor.h"
+#include "exec/sink/writer/vwal_writer.h"
+#include "io/fs/local_file_system.h"
+#include "load/group_commit/group_commit_mgr.h"
+#include "load/group_commit/wal/wal_file_reader.h"
+#include "load/group_commit/wal/wal_writer.h"
+#include "runtime/thread_context.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/mock/mock_descriptors.h"
+#include "testutil/mock/mock_runtime_state.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -54,6 +72,132 @@ TEST(GroupCommitBlockSinkTest, AsyncEosAfterInternalCancellation) {
     queue->cancel(Status::Cancelled("internal load cancelled after append"));
     EXPECT_TRUE(local._finish_load(id).ok());
     EXPECT_FALSE(queue->contain_load_id(id));
+}
+
+static void consume_queued_quantile(LoadBlockQueue& queue, RuntimeState& state,
+                                    const MemTrackerLimiter& consumer) {
+    Block result;
+    bool found = false;
+    bool eos = false;
+    ASSERT_TRUE(queue.get_block(&state, &result, &found, &eos, nullptr).ok());
+    ASSERT_TRUE(found);
+    const auto& column = assert_cast<const ColumnQuantileState&>(*result.get_by_position(0).column);
+    EXPECT_EQ(4095, column.get_element(0).get_value_by_percentile(1));
+    EXPECT_EQ(0, consumer.consumption());
+}
+
+DORIS_TEST_CONFIG(GroupCommitQuantileStateTest, ConsumerAndCancellationReleaseProducerBuffers) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+    config::group_commit_wait_replay_wal_finish = false;
+}
+
+TEST(GroupCommitQuantileStateTest, ConsumerAndCancellationReleaseProducerBuffers) {
+    MockRuntimeState state;
+    auto producer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "producer");
+    auto consumer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "consumer");
+    for (bool cancel : {false, true}) {
+        UniqueId id(1, 2);
+        std::string label = "quantile";
+        auto bytes = std::make_shared<std::atomic_size_t>(0);
+        LoadBlockQueue queue(id, label, 1, 1, 1, bytes, false, 60000, 1024 * 1024);
+        {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(producer);
+            auto column = ColumnQuantileState::create();
+            auto& row = column->get_data().emplace_back();
+            for (int i = 0; i < 4096; ++i) {
+                row.add_value(i);
+            }
+            auto block = std::make_shared<Block>();
+            block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+            ASSERT_TRUE(queue.add_block(&state, std::move(block), false, id).ok());
+        }
+        ASSERT_GT(producer->consumption(), 0);
+        ASSERT_GT(bytes->load(), 0);
+        std::thread worker([&] {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(consumer);
+            if (cancel) {
+                queue.cancel(Status::Cancelled("cancel queued block"));
+                return;
+            }
+            consume_queued_quantile(queue, state, *consumer);
+        });
+        worker.join();
+        EXPECT_EQ(0, bytes->load());
+        EXPECT_EQ(0, consumer->consumption());
+        EXPECT_EQ(0, producer->consumption());
+    }
+}
+
+DORIS_TEST_CONFIG(GroupCommitQuantileStateTest, DrainDuringWalCompression) {
+    config::group_commit_wait_replay_wal_finish = false;
+}
+
+TEST(GroupCommitQuantileStateTest, DrainDuringWalCompression) {
+    MockRuntimeState state;
+    UniqueId id(1, 2);
+    std::string label = "quantile";
+    auto bytes = std::make_shared<std::atomic_size_t>(0);
+    const test::ScopedTempDirectory dir("quantile_wal");
+    const auto path = (dir.path() / "1" / "2" / "batch.wal").string();
+    std::vector<TSlotDescriptor> slots;
+    LoadBlockQueue queue(id, label, 1, 1, 1, bytes, false, 60000, 1024 * 1024);
+    queue._v_wal_writer = std::make_shared<VWalWriter>(1, 2, 3, label, nullptr, slots,
+                                                       BeExecVersionManager::get_newest_version());
+    auto& wal = queue._v_wal_writer->_wal_writer;
+    wal = std::make_shared<WalWriter>(path);
+    ASSERT_TRUE(wal->init(io::global_local_filesystem()).ok());
+    ASSERT_TRUE(wal->append_header("0").ok());
+
+    auto make_block = [](int n) {
+        auto column = ColumnQuantileState::create();
+        auto& row = column->get_data().emplace_back();
+        for (int i = 0; i < n; ++i) {
+            row.add_value(i);
+        }
+        auto block = Block::create_shared();
+        block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+        return block;
+    };
+    ASSERT_TRUE(queue.add_block(&state, make_block(1), false, id).ok());
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    std::future<void> fetch;
+    sync->set_call_back(
+            "QuantileState::read_processed:compress",
+            [&](auto&&) {
+                if (fetch.valid()) {
+                    return;
+                }
+                fetch = std::async(std::launch::async, [&] {
+                    Block first;
+                    bool found = false;
+                    bool eos = false;
+                    ASSERT_TRUE(queue.get_block(&state, &first, &found, &eos, nullptr).ok());
+                    EXPECT_TRUE(found);
+                    EXPECT_EQ(0, bytes->load());
+                });
+                EXPECT_EQ(std::future_status::ready, fetch.wait_for(std::chrono::seconds(10)));
+            },
+            &guard);
+    sync->enable_processing();
+    Defer disable {[&] { sync->disable_processing(); }};
+    ASSERT_TRUE(queue.add_block(&state, make_block(4096), true, id).ok());
+    ASSERT_TRUE(fetch.valid());
+    fetch.get();
+    ASSERT_TRUE(queue.close_wal().ok());
+    WalFileReader reader(path);
+    ASSERT_TRUE(reader.init().ok());
+    uint32_t version = 0;
+    std::string ids;
+    ASSERT_TRUE(reader.read_header(version, ids).ok());
+    PBlock wire;
+    ASSERT_TRUE(reader.read_block(wire).ok());
+    Block replay;
+    size_t size = 0;
+    int64_t time = 0;
+    ASSERT_TRUE(replay.deserialize(wire, &size, &time).ok());
+    const auto& rows = assert_cast<const ColumnQuantileState&>(*replay.get_by_position(0).column);
+    EXPECT_EQ(4095, rows.get_element(0).get_value_by_percentile(1));
 }
 
 class GroupCommitAnnValidationTest : public testing::Test {

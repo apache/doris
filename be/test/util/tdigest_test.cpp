@@ -20,18 +20,28 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <vector>
 
+#include "core/custom_allocator.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/memory/mem_tracker.h"
+#include "runtime/thread_context.h"
 #include "testutil/test_util.h"
 
 namespace doris {
 
 class TDigestTest : public ::testing::Test {
 protected:
+    static size_t tdigest_buffer_bytes(const TDigest& digest) {
+        return (digest._processed.capacity() + digest._unprocessed.capacity()) * sizeof(Centroid) +
+               digest._cumulative.capacity() * sizeof(Weight);
+    }
+
     // You can remove any or all of the following functions if its body
     // is empty.
     TDigestTest() {
@@ -78,11 +88,161 @@ static double quantile(const double q, const std::vector<double>& values) {
     return q1;
 }
 
+TEST_F(TDigestTest, TracksBufferMemory) {
+    MemTracker tracker("tdigest-buffers");
+    SCOPED_CONSUME_MEM_TRACKER(&tracker);
+    const auto before = tracker.consumption();
+    {
+        TDigest digest(1000);
+        EXPECT_EQ(0, tracker.consumption() - before);
+        digest.add(1);
+        EXPECT_GT(tdigest_buffer_bytes(digest), 0);
+        EXPECT_EQ(static_cast<int64_t>(tdigest_buffer_bytes(digest)),
+                  tracker.consumption() - before);
+
+        digest.add(2);
+        digest.add(3);
+        EXPECT_GT(tdigest_buffer_bytes(digest), 0);
+        EXPECT_EQ(static_cast<int64_t>(tdigest_buffer_bytes(digest)),
+                  tracker.consumption() - before);
+
+        digest.compress();
+        // Compression clears pending samples but keeps their storage for subsequent writes.
+        EXPECT_TRUE(digest.unprocessed().empty());
+        EXPECT_GT(digest.unprocessed().capacity(), 0);
+        EXPECT_FALSE(digest.processed().empty());
+        EXPECT_EQ(digest.processed().size() + 1, digest._cumulative.size());
+        EXPECT_EQ(static_cast<int64_t>(tdigest_buffer_bytes(digest)),
+                  tracker.consumption() - before);
+        EXPECT_EQ(3, digest.total_weight());
+        EXPECT_FLOAT_EQ(2, digest.quantile(0.5));
+    }
+    EXPECT_EQ(before, tracker.consumption());
+}
+
+TEST_F(TDigestTest, TracksMergeMemory) {
+    TDigest source(1000);
+    source.add(1);
+    source.add(3);
+    source.compress();
+    source.add(5);
+
+    MemTracker tracker("tdigest-merge");
+    SCOPED_CONSUME_MEM_TRACKER(&tracker);
+    const auto before = tracker.consumption();
+    {
+        TDigest target(1000);
+        target.merge(&source);
+        EXPECT_EQ(3, target.total_weight());
+        EXPECT_FALSE(target.processed().empty());
+        EXPECT_FALSE(target.unprocessed().empty());
+        EXPECT_EQ(static_cast<int64_t>(tdigest_buffer_bytes(target)),
+                  tracker.consumption() - before);
+        // Temporary merge storage is released before the result is read.
+        EXPECT_GT(tracker.peak_consumption(), tracker.consumption());
+
+        EXPECT_FLOAT_EQ(1, target.quantile(0));
+        EXPECT_FLOAT_EQ(5, target.quantile(1));
+        EXPECT_EQ(static_cast<int64_t>(tdigest_buffer_bytes(target)),
+                  tracker.consumption() - before);
+    }
+    EXPECT_EQ(before, tracker.consumption());
+
+    // Either queue could go untracked without losing the peak from the merge batch.
+    {
+        TDigest::TDigestQueue queue;
+        queue.push(&source);
+        EXPECT_GT(tracker.consumption(), before);
+    }
+    EXPECT_EQ(before, tracker.consumption());
+    {
+        CentroidListQueue queue;
+        queue.emplace(source.processed());
+        EXPECT_GT(tracker.consumption(), before);
+    }
+    EXPECT_EQ(before, tracker.consumption());
+}
+
+TEST_F(TDigestTest, TracksBatchInAdditionToQueue) {
+    TDigest source(1000);
+    DorisVector<const TDigest*> inputs {&source};
+    MemTracker tracker("tdigest-batch");
+    SCOPED_CONSUME_MEM_TRACKER(&tracker);
+    int64_t queue_bytes;
+    {
+        TDigest::TDigestQueue queue;
+        queue.push(&source);
+        queue_bytes = tracker.consumption();
+        ASSERT_GT(queue_bytes, 0);
+    }
+    EXPECT_EQ(0, tracker.consumption());
+    {
+        // The borrowed range needs no outer allocation. With no centroids the only
+        // temporaries at the cumulative index allocation are the queue and batch.
+        TDigest target(1000);
+        target.add(inputs);
+        EXPECT_EQ(static_cast<int64_t>(tdigest_buffer_bytes(target)), tracker.consumption());
+        EXPECT_GT(tracker.peak_consumption() - tracker.consumption(), queue_bytes);
+    }
+    EXPECT_EQ(0, tracker.consumption());
+}
+
+TEST_F(TDigestTest, ReadCompressionReusesWindowBuffers) {
+    TDigest digest(10000);
+    for (int i = 0; i < 4096; ++i) {
+        digest.add(10);
+    }
+    TDigest reference(digest);
+    digest.compress_for_read();
+    reference.compress();
+    digest.add(20);
+    reference.add(20);
+    digest.compress_for_read();
+    reference.compress();
+    const auto* processed = digest._processed.data();
+    const auto* cumulative = digest._cumulative.data();
+    MemTracker tracker("tdigest-window");
+    for (int i = 0; i < 64; ++i) {
+        digest.add(21 + i);
+        reference.add(21 + i);
+        reference.compress();
+        SCOPED_CONSUME_MEM_TRACKER(&tracker);
+        digest.compress_for_read();
+    }
+    EXPECT_EQ(0, tracker.peak_consumption());
+    EXPECT_EQ(0, tracker.consumption());
+    EXPECT_EQ(processed, digest._processed.data());
+    EXPECT_EQ(cumulative, digest._cumulative.data());
+    std::vector<uint8_t> expected(reference.serialized_size());
+    std::vector<uint8_t> actual(digest.serialized_size());
+    reference.serialize(expected.data());
+    digest.serialize(actual.data());
+    EXPECT_EQ(expected, actual);
+}
+
+TEST_F(TDigestTest, CompressingACopyPreservesPendingSamplesInSource) {
+    TDigest source(32);
+    for (int i = 0; i < 128; ++i) {
+        source.add(i);
+    }
+    source.compress();
+    source.add(128);
+    ASSERT_TRUE(source.have_unprocessed());
+
+    TDigest reference(source);
+    reference.compress();
+    TDigest copy(source);
+    copy.compress_for_read();
+    EXPECT_TRUE(source.have_unprocessed());
+    EXPECT_FALSE(copy.have_unprocessed());
+    std::vector<uint8_t> expected(reference.serialized_size());
+    std::vector<uint8_t> actual(copy.serialized_size());
+    reference.serialize(expected.data());
+    copy.serialize(actual.data());
+    EXPECT_EQ(expected, actual);
+}
+
 TEST_F(TDigestTest, CopyPreservesValuesWithoutSpareCapacity) {
-    const auto allocated_bytes = [](const TDigest& digest) {
-        return (digest._processed.capacity() + digest._unprocessed.capacity()) * sizeof(Centroid) +
-               digest._cumulative.capacity() * sizeof(Weight);
-    };
     TDigest source(10000);
     for (int i = 0; i < 300; ++i) {
         source.add(i);
@@ -90,11 +250,11 @@ TEST_F(TDigestTest, CopyPreservesValuesWithoutSpareCapacity) {
     source.compress();
     TDigest processed_copy(source);
     EXPECT_EQ(0, processed_copy.unprocessed().capacity());
-    EXPECT_LT(allocated_bytes(processed_copy), 16 * 1024);
+    EXPECT_LT(tdigest_buffer_bytes(processed_copy), 16 * 1024);
     source.add(1000);
     TDigest copy(source);
     EXPECT_EQ(301, copy.total_weight());
-    EXPECT_LT(allocated_bytes(copy), 16 * 1024);
+    EXPECT_LT(tdigest_buffer_bytes(copy), 16 * 1024);
     // Continued writes may grow the copy's buffers, without changing the source.
     for (int i = 0; i < 1000; ++i) {
         copy.add(2000);
@@ -205,6 +365,7 @@ TEST_F(TDigestTest, MergeTest) {
     TDigest digest2(1000);
 
     digest2.add(std::vector<const TDigest*> {&digest1});
+    EXPECT_EQ(0, digest2.total_weight());
 }
 
 TEST_F(TDigestTest, TestSorted) {
@@ -344,11 +505,6 @@ TEST_F(TDigestTest, Montonicity) {
 }
 
 TEST_F(TDigestTest, DefaultConstructorDoesNotPrepareCompressionSizedBuffers) {
-    const auto allocated_bytes = [](const TDigest& digest) {
-        return (digest._processed.capacity() + digest._unprocessed.capacity()) * sizeof(Centroid) +
-               digest._cumulative.capacity() * sizeof(Weight);
-    };
-
     TDigest digest(10000);
     // The compression thresholds keep their historical semantics.
     EXPECT_EQ(20000, digest.max_processed());
@@ -356,11 +512,11 @@ TEST_F(TDigestTest, DefaultConstructorDoesNotPrepareCompressionSizedBuffers) {
     // A fresh digest must not preallocate O(compression) buffers.
     EXPECT_EQ(0, digest.processed().capacity());
     EXPECT_EQ(0, digest.unprocessed().capacity());
-    EXPECT_LT(allocated_bytes(digest), 4 * 1024);
+    EXPECT_LT(tdigest_buffer_bytes(digest), 4 * 1024);
 
     digest.add(42.0f);
     EXPECT_EQ(1, digest.unprocessed().size());
-    EXPECT_LT(allocated_bytes(digest), 4 * 1024);
+    EXPECT_LT(tdigest_buffer_bytes(digest), 4 * 1024);
     EXPECT_FLOAT_EQ(42.0f, digest.quantile(0.5f));
 }
 
@@ -375,9 +531,7 @@ TEST_F(TDigestTest, SingletonGroupsKeepMemoryProportionalToData) {
     for (size_t i = 0; i < kGroups; ++i) {
         auto digest = TDigest::create_unique(10000.0f);
         digest->add(static_cast<float>(i));
-        allocated_bytes += (digest->processed().capacity() + digest->unprocessed().capacity()) *
-                                   sizeof(Centroid) +
-                           digest->_cumulative.capacity() * sizeof(Weight);
+        allocated_bytes += tdigest_buffer_bytes(*digest);
         digests.push_back(std::move(digest));
     }
     EXPECT_LT(allocated_bytes, kGroups * 1024);

@@ -23,13 +23,19 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "bvar/bvar.h"
 #include "common/config.h"
+#include "core/assert_cast.h"
 #include "core/column/column.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_vector.h"
+#include "core/custom_allocator.h"
+#include "core/data_type/data_type.h"
+#include "core/data_type/define_primitive_type.h"
 #include "exprs/aggregate/aggregate_function_reader.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "load/delta_writer/delta_writer_context.h"
@@ -39,9 +45,11 @@
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
+#include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/stopwatch.hpp"
 
 namespace doris {
@@ -333,10 +341,7 @@ void MemTable::_aggregate_two_row_with_sequence_map(MutableBlock& mutable_block,
         }
         for (auto cid : it.second) {
             if (cid < _num_columns) {
-                auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-                _agg_functions[cid]->add(dst_row->agg_places(cid),
-                                         const_cast<const doris::IColumn**>(&col_ptr),
-                                         src_row->_row_pos, _arena);
+                _add_aggregate_value(dst_row, cid, mutable_block, src_row->_row_pos);
             }
         }
         if (sequence < _num_columns) {
@@ -375,10 +380,7 @@ void MemTable::_aggregate_two_row_in_block(MutableBlock& mutable_block, RowInBlo
     if constexpr (!has_skip_bitmap_col) {
         DCHECK(_skip_bitmap_col_idx == -1);
         for (size_t cid = _tablet_schema->num_key_columns(); cid < _num_columns; ++cid) {
-            auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-            _agg_functions[cid]->add(dst_row->agg_places(cid),
-                                     const_cast<const doris::IColumn**>(&col_ptr),
-                                     src_row->_row_pos, _arena);
+            _add_aggregate_value(dst_row, cid, mutable_block, src_row->_row_pos);
         }
     } else {
         DCHECK(_skip_bitmap_col_idx != -1);
@@ -392,10 +394,7 @@ void MemTable::_aggregate_two_row_in_block(MutableBlock& mutable_block, RowInBlo
             if (cid != _skip_bitmap_col_idx && skip_bitmap.contains(col.unique_id())) {
                 continue;
             }
-            auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-            _agg_functions[cid]->add(dst_row->agg_places(cid),
-                                     const_cast<const doris::IColumn**>(&col_ptr),
-                                     src_row->_row_pos, _arena);
+            _add_aggregate_value(dst_row, cid, mutable_block, src_row->_row_pos);
         }
     }
 }
@@ -564,11 +563,7 @@ void MemTable::_finalize_one_row(RowInBlock* row, MutableBlock& mutable_block, i
             row->remove_init_agg();
         } else {
             for (size_t i = _tablet_schema->num_key_columns(); i < _num_columns; ++i) {
-                auto function = _agg_functions[i];
-                auto* agg_place = row->agg_places(i);
-                auto* col_ptr = _output_mutable_block.get_column_by_position(i).get();
-                function->add(agg_place, const_cast<const doris::IColumn**>(&col_ptr), row_pos,
-                              _arena);
+                _add_aggregate_value(row, i, _output_mutable_block, row_pos);
             }
         }
     } else {
@@ -582,6 +577,33 @@ void MemTable::_finalize_one_row(RowInBlock* row, MutableBlock& mutable_block, i
     if constexpr (!is_final) {
         row->_row_pos = row_pos;
     }
+}
+
+void MemTable::_add_aggregate_value(RowInBlock* dst, size_t cid, const MutableBlock& block,
+                                    size_t row_pos) {
+    const auto* column = block.get_column_by_position(cid).get();
+    auto* place = dst->agg_places(cid);
+    // A native quantile may share its holder with the input and sibling tables.
+    // Charge new COW buffers to this task, outside the per-table consumer. Serialized
+    // AGG_STATE values have private accumulators and keep the normal write tracker.
+    if (UNLIKELY(block.get_datatype_by_position(cid)->get_primitive_type() ==
+                 TYPE_QUANTILE_STATE)) {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_resource_ctx->memory_context()->mem_tracker());
+        auto* tracker_mgr = thread_context()->thread_mem_tracker_mgr.get();
+        if (_active_task_reservation != nullptr) {
+            tracker_mgr->adopt_reserved_memory(std::move(*_active_task_reservation));
+        }
+        // Return remaining reserved bytes before SwitchThreadMemTrackerLimiter
+        // destructs, because detach_limiter_tracker() calls shrink_reserved().
+        Defer return_reservation {[&]() {
+            if (_active_task_reservation != nullptr) {
+                *_active_task_reservation = tracker_mgr->take_reserved_memory();
+            }
+        }};
+        _agg_functions[cid]->add(place, &column, row_pos, _arena);
+        return;
+    }
+    _agg_functions[cid]->add(place, &column, row_pos, _arena);
 }
 
 void MemTable::_init_row_for_agg(RowInBlock* row, MutableBlock& mutable_block) {
@@ -603,10 +625,7 @@ void MemTable::_init_row_for_agg(RowInBlock* row, MutableBlock& mutable_block) {
     // add() can allocate. Publish the row only after all states can be safely destroyed.
     row->init_agg_places(agg_mem, _offsets_of_aggregate_states.data());
     for (cid = first_value_column; cid < _num_columns; ++cid) {
-        auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-        auto* data = row->agg_places(cid);
-        _agg_functions[cid]->add(data, const_cast<const doris::IColumn**>(&col_ptr), row->_row_pos,
-                                 _arena);
+        _add_aggregate_value(row, cid, mutable_block, row->_row_pos);
     }
 }
 void MemTable::_clear_row_agg(RowInBlock* row) {
@@ -791,12 +810,28 @@ void MemTable::_aggregate_for_flexible_partial_update_with_seq_col(
 }
 
 void MemTable::shrink_memtable_by_agg() {
-    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(
-            _resource_ctx->memory_context()->mem_tracker()->write_tracker());
+    ScopedInitThreadContext init_thread_context;
+    auto* tracker_mgr = thread_context()->thread_mem_tracker_mgr.get();
+    const auto task_limiter = _resource_ctx->memory_context()->mem_tracker();
+    ReservedMemoryToken task_reservation;
+    const bool restore_task_reservation = tracker_mgr->limiter_mem_tracker() == task_limiter.get();
+    if (restore_task_reservation) {
+        task_reservation = tracker_mgr->take_reserved_memory();
+    }
+    // Declared before SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER so it runs after
+    // the outer limiter is restored, including on exception unwinding.
+    Defer restore_reservation {[&]() {
+        if (restore_task_reservation) {
+            tracker_mgr->adopt_reserved_memory(std::move(task_reservation));
+        }
+    }};
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(task_limiter->write_tracker());
     SCOPED_CONSUME_MEM_TRACKER(_mem_tracker);
     if (_keys_type == KeysType::DUP_KEYS) {
         return;
     }
+    _active_task_reservation = restore_task_reservation ? &task_reservation : nullptr;
+    Defer clear_reservation_ptr {[&]() { _active_task_reservation = nullptr; }};
     size_t same_keys_num = _sort();
     if (same_keys_num != 0) {
         (_skip_bitmap_col_idx == -1) ? _aggregate<false, false>() : _aggregate<false, true>();

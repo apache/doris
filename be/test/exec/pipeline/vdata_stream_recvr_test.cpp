@@ -33,9 +33,12 @@
 #include "common/be_mock_util.h"
 #include "common/config.h"
 #include "common/status.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
+#include "core/value/quantile_state.h"
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/operator/multi_cast_data_streamer.h"
 #include "exec/pipeline/dependency.h"
@@ -83,8 +86,9 @@ public:
     }
 
     void check_multi_sender_exchange(const std::array<bool, 3>& remote);
-    void check_string_decode_failure(bool merging);
-    void check_string_callbacks(const int& callbacks);
+    void check_decode_failure(bool merging, std::unique_ptr<PBlock> block);
+    void check_merger_backpressure(std::unique_ptr<PBlock> block);
+    void check_callbacks(const int& callbacks);
 
     std::shared_ptr<MockVDataStreamRecvr> recvr;
 
@@ -423,7 +427,20 @@ static std::unique_ptr<PBlock> vdata_stream_recvr_string_pblock() {
     return result;
 }
 
-void DataStreamRecvrTest::check_string_decode_failure(bool merging) {
+static std::unique_ptr<PBlock> quantile_pblock() {
+    auto values = ColumnQuantileState::create();
+    auto& state = values->get_data().emplace_back();
+    for (int i = 0; i < 4096; ++i) {
+        state.add_value(i);
+    }
+    Block block;
+    block.insert({std::move(values), std::make_shared<DataTypeQuantileState>(), "q"});
+    auto result = std::make_unique<PBlock>();
+    to_pblock(block, result.get());
+    return result;
+}
+
+void DataStreamRecvrTest::check_decode_failure(bool merging, std::unique_ptr<PBlock> block) {
     create_recvr(1, merging);
     recvr->always_exceeds_limit = true;
     auto* sender = recvr->sender_queues().front();
@@ -431,9 +448,7 @@ void DataStreamRecvrTest::check_string_decode_failure(bool merging) {
     MockClosure closure;
     closure._cb = [&] { ++calls; };
     google::protobuf::Closure* done = &closure;
-    ASSERT_TRUE(sender->add_block(vdata_stream_recvr_string_pblock(), 1, 1,
-                                  merging ? nullptr : &done, 0, 0)
-                        .ok());
+    ASSERT_TRUE(sender->add_block(std::move(block), 1, 1, merging ? nullptr : &done, 0, 0).ok());
     if (!merging) {
         ASSERT_EQ(nullptr, done);
     }
@@ -459,11 +474,16 @@ void DataStreamRecvrTest::check_string_decode_failure(bool merging) {
 }
 
 TEST_F(DataStreamRecvrTest, DecodeFailureReleasesQueueAndPreservesError) {
-    check_string_decode_failure(false);
-    check_string_decode_failure(true);
+    check_decode_failure(false, vdata_stream_recvr_string_pblock());
+    check_decode_failure(true, vdata_stream_recvr_string_pblock());
 }
 
-void DataStreamRecvrTest::check_string_callbacks(const int& callbacks) {
+TEST_F(DataStreamRecvrTest, QuantileDecodeFailureReleasesQueue) {
+    check_decode_failure(false, quantile_pblock());
+    check_decode_failure(true, quantile_pblock());
+}
+
+void DataStreamRecvrTest::check_callbacks(const int& callbacks) {
     bool eos = false;
     for (int i = 1; i <= 2; ++i) {
         Block output;
@@ -473,18 +493,15 @@ void DataStreamRecvrTest::check_string_callbacks(const int& callbacks) {
     EXPECT_EQ(0, recvr->_mem_tracker->consumption());
 }
 
-DORIS_TEST_CONFIG(DataStreamRecvrTest, MergerBackpressureCountsOnlyQueuedBytes) {
-    config::mem_tracker_consume_min_size_bytes = 1;
-}
-
-TEST_F(DataStreamRecvrTest, MergerBackpressureCountsOnlyQueuedBytes) {
+void DataStreamRecvrTest::check_merger_backpressure(std::unique_ptr<PBlock> block) {
     create_recvr(1, true);
     auto* sender = recvr->sender_queues().front();
     int callbacks = 0;
     MockClosure closure;
     closure._cb = [&] { ++callbacks; };
     Defer close([&] { recvr->close(); });
-    ASSERT_TRUE(sender->add_block(vdata_stream_recvr_string_pblock(), 1, 1, nullptr, 0, 0).ok());
+    auto next = std::make_unique<PBlock>(*block);
+    ASSERT_TRUE(sender->add_block(std::move(block), 1, 1, nullptr, 0, 0).ok());
     // prepare() fetches and decodes the first remote block before get_next().
     ASSERT_TRUE(recvr->create_merger({}, {}, {}, 1, -1, 0).ok());
     bool eos = false;
@@ -495,7 +512,6 @@ TEST_F(DataStreamRecvrTest, MergerBackpressureCountsOnlyQueuedBytes) {
     }
     EXPECT_EQ(0, recvr->_mem_tracker->consumption());
 
-    auto next = vdata_stream_recvr_string_pblock();
     auto last = std::make_unique<PBlock>(*next);
     test::set_config(config::exchg_node_buffer_size_bytes, next->ByteSizeLong());
     google::protobuf::Closure* done = &closure;
@@ -504,7 +520,23 @@ TEST_F(DataStreamRecvrTest, MergerBackpressureCountsOnlyQueuedBytes) {
     done->Run();
     ASSERT_TRUE(sender->add_block(std::move(last), 1, 3, &done, 0, 0).ok());
     EXPECT_EQ(nullptr, done);
-    check_string_callbacks(callbacks);
+    check_callbacks(callbacks);
+}
+
+DORIS_TEST_CONFIG(DataStreamRecvrTest, MergerBackpressureCountsOnlyQueuedBytes) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(DataStreamRecvrTest, MergerBackpressureCountsOnlyQueuedBytes) {
+    check_merger_backpressure(vdata_stream_recvr_string_pblock());
+}
+
+DORIS_TEST_CONFIG(DataStreamRecvrTest, QuantileMergerBackpressureCountsOnlyQueuedBytes) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(DataStreamRecvrTest, QuantileMergerBackpressureCountsOnlyQueuedBytes) {
+    check_merger_backpressure(quantile_pblock());
 }
 
 TEST_F(DataStreamRecvrTest, TestRemoteSender) {

@@ -38,9 +38,15 @@
 #include "common/config.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
+#include "core/string_ref.h"
+#include "exprs/aggregate/aggregate_function_percentile.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
+#include "testutil/percentile_approx.h"
 #include "testutil/test_config.h"
 
 namespace doris {
@@ -225,6 +231,151 @@ TEST_F(BlockReaderAggFlushTest, PeriodicFlushManyWindowsSingleGroup) {
     ASSERT_EQ(target_columns[1]->size(), 1);
     int64_t expected = static_cast<int64_t>(kRows) * (kRows + 1) / 2; // 5050
     EXPECT_EQ(read_int64(*target_columns[1], 0), expected);
+}
+
+namespace block_reader_tdigest_test {
+
+std::unique_ptr<Block> make_agg_state_source_block(const DataTypePtr& agg_state_type, size_t n_rows,
+                                                   size_t samples_per_row, int64_t key_value) {
+    auto block = Block::create_unique();
+    auto key_col = ColumnInt64::create();
+    auto val_col = ColumnString::create();
+    for (size_t i = 0; i < n_rows; ++i) {
+        key_col->insert_value(key_value);
+        const std::string bytes = testutil::serialize_percentile_approx_partial(
+                static_cast<double>(i * samples_per_row), samples_per_row);
+        val_col->insert_data(bytes.data(), bytes.size());
+    }
+    block->insert({std::move(key_col), std::make_shared<DataTypeInt64>(), "k"});
+    block->insert({std::move(val_col), agg_state_type, "v"});
+    return block;
+}
+
+} // namespace block_reader_tdigest_test
+
+class BlockReaderAggStatePercentileTrackingTest : public testing::Test {
+protected:
+    static void configure_reader(BlockReader& reader, const AggregateFunctionPtr& union_fn,
+                                 const Block& src_block, size_t batch_max_rows) {
+        reader._reader_context.batch_size = batch_max_rows;
+        reader._agg_columns_idx = {1};
+        reader._stored_data_columns = make_stored_columns(src_block, batch_max_rows);
+        reader._stored_has_null_tag.assign(reader._stored_data_columns.size(), false);
+        reader._stored_has_variable_length_tag = {false, true};
+        auto* place = new char[union_fn->size_of_data()];
+        union_fn->create(place);
+        reader._agg_functions.push_back(union_fn);
+        reader._agg_places.push_back(place);
+    }
+
+    static MutableColumns make_agg_state_target_columns() {
+        MutableColumns cols;
+        cols.emplace_back(ColumnInt64::create());
+        cols.emplace_back(ColumnString::create());
+        return cols;
+    }
+
+    static void assert_live_digest_tracked(const BlockReader& reader,
+                                           const std::shared_ptr<MemTrackerLimiter>& tracker) {
+        const auto& live_state =
+                *reinterpret_cast<const PercentileApproxState*>(reader._agg_places[0]);
+        ASSERT_NE(live_state.digest, nullptr);
+        ASSERT_NE(live_state.digest->unprocessed().data(), nullptr);
+        EXPECT_TRUE(tracker->_address_sanitizers.contains(
+                const_cast<Centroid*>(live_state.digest->unprocessed().data())));
+    }
+
+    static void assert_tracker_clean(const std::shared_ptr<MemTrackerLimiter>& tracker) {
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_EQ(tracker->consumption(), 0);
+        EXPECT_TRUE(tracker->_address_sanitizers.empty());
+        EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+    }
+};
+
+DORIS_TEST_SUITE_CONFIG(BlockReaderAggStatePercentileTrackingTest) {
+    config::crash_in_memory_tracker_inaccurate = true;
+}
+
+TEST_F(BlockReaderAggStatePercentileTrackingTest,
+       CompactionTrackerTracksDigestAcrossPeriodicFlushAndClose) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    constexpr size_t kBatchMaxRows = 4;
+    constexpr size_t kRows = 10;
+    constexpr size_t kSamplesPerRow = 128;
+
+    auto union_fn = testutil::make_percentile_approx_union();
+    ASSERT_NE(union_fn, nullptr);
+    auto src_block = block_reader_tdigest_test::make_agg_state_source_block(
+            union_fn->get_return_type(), kRows, kSamplesPerRow, /*key_value=*/7);
+
+    auto compaction_tracker = MemTrackerLimiter::create_shared(
+            MemTrackerLimiter::Type::COMPACTION, "BlockReaderPercentileApproxCompaction");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(compaction_tracker);
+    test::set_config(config::enable_adaptive_batch_size, false);
+
+    std::string final_state_bytes;
+    {
+        BlockReader reader;
+        configure_reader(reader, union_fn, *src_block, kBatchMaxRows);
+        auto target_columns = make_agg_state_target_columns();
+
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        const int64_t baseline = compaction_tracker->consumption();
+
+        for (size_t i = 0; i < kRows; ++i) {
+            reader._next_row.block = std::shared_ptr<Block>(src_block.get(), [](Block*) {});
+            reader._next_row.row_pos = static_cast<int>(i);
+            reader._next_row.is_same = (i > 0);
+            reader._append_agg_data(target_columns);
+        }
+
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_GT(compaction_tracker->consumption(), baseline);
+        assert_live_digest_tracked(reader, compaction_tracker);
+
+        reader._agg_data_counters.push_back(reader._last_agg_data_counter);
+        reader._last_agg_data_counter = 0;
+        reader._update_agg_data(target_columns);
+        ASSERT_EQ(target_columns[1]->size(), 1);
+        final_state_bytes = target_columns[1]->get_data_at(0).to_string();
+    }
+    assert_tracker_clean(compaction_tracker);
+    EXPECT_NEAR(testutil::read_serialized_percentile_approx(
+                        StringRef(final_state_bytes.data(), final_state_bytes.size())),
+                static_cast<double>(kRows * kSamplesPerRow - 1) / 2.0, 2.0);
+}
+
+TEST_F(BlockReaderAggStatePercentileTrackingTest, CompactionTrackerCleansUpDigestOnEarlyExit) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    constexpr size_t kBatchMaxRows = 4;
+    constexpr size_t kRows = 10;
+    constexpr size_t kSamplesPerRow = 128;
+
+    auto union_fn = testutil::make_percentile_approx_union();
+    ASSERT_NE(union_fn, nullptr);
+    auto src_block = block_reader_tdigest_test::make_agg_state_source_block(
+            union_fn->get_return_type(), kRows, kSamplesPerRow, /*key_value=*/7);
+
+    auto compaction_tracker = MemTrackerLimiter::create_shared(
+            MemTrackerLimiter::Type::COMPACTION, "BlockReaderPercentileApproxEarlyExit");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(compaction_tracker);
+    test::set_config(config::enable_adaptive_batch_size, false);
+
+    {
+        BlockReader reader;
+        configure_reader(reader, union_fn, *src_block, kBatchMaxRows);
+        auto target_columns = make_agg_state_target_columns();
+
+        for (size_t i = 0; i < kBatchMaxRows + 1; ++i) {
+            reader._next_row.block = std::shared_ptr<Block>(src_block.get(), [](Block*) {});
+            reader._next_row.row_pos = static_cast<int>(i);
+            reader._next_row.is_same = (i > 0);
+            reader._append_agg_data(target_columns);
+        }
+        assert_live_digest_tracked(reader, compaction_tracker);
+    }
+    assert_tracker_clean(compaction_tracker);
 }
 
 } // namespace doris

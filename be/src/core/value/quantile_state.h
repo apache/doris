@@ -29,7 +29,10 @@
 
 namespace doris {
 
+class Block;
+class MutableBlock;
 class TDigest;
+struct TDigestHolder;
 
 const static int QUANTILE_STATE_EXPLICIT_MAX_NUM = 2048;
 const static int QUANTILE_STATE_COMPRESSION_MIN = 32;
@@ -48,10 +51,13 @@ public:
     QuantileState();
     explicit QuantileState(float compression);
     explicit QuantileState(const Slice& slice);
-    QuantileState& operator=(const QuantileState& other) = default;
-    QuantileState(const QuantileState& other) = default;
-    QuantileState& operator=(QuantileState&& other) noexcept = default;
-    QuantileState(QuantileState&& other) noexcept = default;
+
+    // Charge the newly retained rows [first_row, end) to the current limiter.
+    // The destination block must own its columns, including nested columns.
+    static void own_batch_digests(MutableBlock& block, size_t first_row);
+
+    // Finish pending digests before entering a queue's serialization critical section.
+    static Status prepare_for_serialization(const Block& block);
 
     // A compact, independent value for retained window results.
     QuantileState copy_for_result() const;
@@ -73,12 +79,11 @@ public:
         throw Exception(Status::NotSupported("QuantileState::to_string() not implemented"));
     }
 #endif
-    ~QuantileState() = default;
 
 private:
     // Copies share a digest until the first sample write. Concurrent const
     // operations are supported; mutating the same state requires exclusive access.
-    struct TDigestHolder;
+    friend struct TDigestHolder;
     TDigest& _mutable_tdigest();
     void _add_to_digest(TDigest& digest, double value) const;
     size_t _explicit_limit() const;

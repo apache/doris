@@ -15,26 +15,277 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest.h>
 
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <thread>
 
+#include "agent/be_exec_version_manager.h"
 #include "common/config.h"
+#include "common/exception.h"
+#include "common/object_pool.h"
+#include "core/arena.h"
+#include "core/assert_cast.h"
+#include "core/block/block.h"
+#include "core/block/column_with_type_and_name.h"
+#include "core/column/column_complex.h"
+#include "core/column/column_string.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_agg_state.h"
+#include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
+#include "core/string_buffer.hpp"
+#include "core/value/quantile_state.h"
+#include "cpp/sync_point.h"
 #include "exprs/aggregate/aggregate_function_min_max.h"
+#include "exprs/aggregate/aggregate_function_percentile.h"
+#include "exprs/aggregate/aggregate_function_state_union.h"
 #include "load/delta_writer/delta_writer_context.h"
 #include "load/memtable/memtable.h"
 #include "load/memtable/memtable_flush_executor.h"
 #include "load/memtable/memtable_writer.h"
+#include "runtime/descriptors.h"
+#include "runtime/memory/global_memory_arbitrator.h"
+#include "runtime/memory/mem_tracker.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
+#include "storage/olap_common.h"
+#include "storage/tablet/tablet_schema.h"
 #include "testutil/creators.h"
+#include "testutil/percentile_approx.h"
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/mem_info.h"
+#include "util/tdigest.h"
 
 namespace doris {
+
+DORIS_TEST_CONFIG(MemTableQuantileStateTest, SharedRowsAndMergedDigestUseTaskLimiter) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+    config::crash_in_memory_tracker_inaccurate = true;
+}
+
+static Status insert_shared_quantiles(const TupleDescriptor& tuple, MemTable& table,
+                                      MemTable& sibling) {
+    Block input;
+    for (const auto* slot : tuple.slots()) {
+        input.insert(ColumnWithTypeAndName(slot->get_empty_mutable_column(), slot->type(),
+                                           slot->col_name()));
+    }
+    {
+        auto columns = input.mutate_columns_scoped();
+        columns.mutable_columns()[0]->insert_many_defaults(2);
+        auto& values = assert_cast<ColumnQuantileState&>(*columns.mutable_columns()[1]);
+        QuantileState state;
+        for (int i = 0; i < 4096; ++i) {
+            state.add_value(i);
+        }
+        values.get_data().assign(2, state);
+    }
+    TabletAddRowsPayload rows;
+    rows.row_idxs = {0};
+    RETURN_IF_ERROR(sibling.insert(&input, rows));
+    rows.row_idxs = {0, 1};
+    RETURN_IF_ERROR(table.insert(&input, rows));
+    const auto& source = assert_cast<const ColumnQuantileState&>(*input.get_by_position(1).column);
+    for (auto* writer : {&table, &sibling}) {
+        const auto& retained = assert_cast<const ColumnQuantileState&>(
+                *writer->_input_mutable_block.get_column_by_position(1));
+        EXPECT_EQ(source.get_element(0)._tdigest_ptr, retained.get_element(0)._tdigest_ptr);
+    }
+    EXPECT_EQ(5, source.get_element(0)._tdigest_ptr.use_count());
+    return Status::OK();
+}
+
+static void check_merged_quantile(MemTable& table, MemTable& sibling, MemTrackerLimiter& load) {
+    const auto before_merge = load.consumption();
+    ASSERT_GT(before_merge, 0);
+    table.shrink_memtable_by_agg();
+    // The input is still held by the sibling. The duplicate key created a new digest.
+    EXPECT_GT(load.consumption(), before_merge);
+    const auto& merged = assert_cast<const ColumnQuantileState&>(
+            *table._input_mutable_block.get_column_by_position(1));
+    const auto& original = assert_cast<const ColumnQuantileState&>(
+            *sibling._input_mutable_block.get_column_by_position(1));
+    EXPECT_NE(merged.get_element(0)._tdigest_ptr, original.get_element(0)._tdigest_ptr);
+    EXPECT_EQ(load.write_tracker()->consumption(),
+              table.mem_tracker()->consumption() + sibling.mem_tracker()->consumption());
+}
+
+struct SharedQuantileFixture {
+    std::shared_ptr<MemTrackerLimiter> load;
+    std::shared_ptr<ResourceContext> resource;
+    ObjectPool pool;
+    std::unique_ptr<MemTable> table;
+    std::unique_ptr<MemTable> sibling;
+};
+
+static void init_shared_quantile_fixture(const std::string& label, SharedQuantileFixture& fx) {
+    fx.load = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, label);
+    fx.resource = ResourceContext::create_shared();
+    fx.resource->memory_context()->set_mem_tracker(fx.load);
+    TabletSchemaPB pb;
+    pb.set_keys_type(AGG_KEYS);
+    testutil::add_column_pb(&pb, 0, "k", "INT", true, false);
+    auto* q = pb.add_column();
+    q->set_unique_id(1);
+    q->set_name("q");
+    q->set_type("QUANTILE_STATE");
+    q->set_is_key(false);
+    q->set_is_nullable(false);
+    q->set_length(16);
+    q->set_aggregation("QUANTILE_UNION");
+    auto schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(pb);
+    auto desc = testutil::create_descriptor_table(
+            {{.type = TYPE_INT, .column_name = "k", .nullable = false},
+             {.type = TYPE_QUANTILE_STATE, .column_name = "q", .nullable = false}});
+    DescriptorTbl* tbl = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(&fx.pool, desc, &tbl).ok());
+    auto* tuple = tbl->get_tuple_descriptor(0);
+    fx.table = std::make_unique<MemTable>(1, schema, &tuple->slots(), tuple, false, nullptr,
+                                          fx.resource, false);
+    fx.sibling = std::make_unique<MemTable>(2, schema, &tuple->slots(), tuple, false, nullptr,
+                                            fx.resource, false);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fx.load);
+    ASSERT_TRUE(insert_shared_quantiles(*tuple, *fx.table, *fx.sibling).ok());
+}
+
+static void flush_shared_quantiles(SharedQuantileFixture& fx, bool sibling_first) {
+    if (sibling_first) {
+        fx.table.swap(fx.sibling);
+    }
+    const auto first_tracker = fx.table->mem_tracker();
+    std::thread flush([&] {
+        SCOPED_ATTACH_TASK(fx.resource);
+        fx.table.reset();
+        EXPECT_EQ(0, first_tracker->consumption());
+        EXPECT_GT(fx.load->consumption(), 0);
+        fx.sibling.reset();
+    });
+    flush.join();
+}
+
+static void check_shared_quantile_release(bool sibling_first) {
+    SharedQuantileFixture fx;
+    ASSERT_NO_FATAL_FAILURE(init_shared_quantile_fixture("quantile-load", fx));
+    const auto tracker = fx.table->mem_tracker();
+    const auto sibling_tracker = fx.sibling->mem_tracker();
+    ASSERT_NO_FATAL_FAILURE(check_merged_quantile(*fx.table, *fx.sibling, *fx.load));
+    flush_shared_quantiles(fx, sibling_first);
+    EXPECT_EQ(0, tracker->consumption());
+    EXPECT_EQ(0, sibling_tracker->consumption());
+    EXPECT_EQ(0, fx.load->write_tracker()->consumption());
+    EXPECT_EQ(0, fx.load->consumption());
+}
+
+TEST(MemTableQuantileStateTest, SharedRowsAndMergedDigestUseTaskLimiter) {
+    ASSERT_NO_FATAL_FAILURE(check_shared_quantile_release(true));
+    ASSERT_NO_FATAL_FAILURE(check_shared_quantile_release(false));
+}
+
+DORIS_TEST_CONFIG(MemTableQuantileStateTest,
+                  ShrinkAggUsesAdoptedTaskReservationUnderProcessPressure) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+    config::crash_in_memory_tracker_inaccurate = true;
+    config::thread_wait_gc_max_milliseconds = 0;
+}
+
+static void run_reserved_shrink_under_pressure(SharedQuantileFixture& fx, int64_t reservation_bytes,
+                                               Status* agg_status, int64_t* remaining_reserved,
+                                               int64_t* consumption_with_reservation,
+                                               int64_t* consumption_after_release) {
+    ReservedMemoryToken token;
+    Status reserve_status;
+    std::thread producer([&] {
+        SCOPED_ATTACH_TASK(fx.resource);
+        reserve_status = thread_context()->thread_mem_tracker_mgr->try_reserve(reservation_bytes);
+        if (reserve_status.ok()) {
+            token = thread_context()->thread_mem_tracker_mgr->take_reserved_memory();
+        }
+    });
+    producer.join();
+    ASSERT_TRUE(reserve_status.ok()) << reserve_status.to_string();
+    ASSERT_EQ(reservation_bytes, token.bytes());
+
+    const int64_t saved_mem_limit = MemInfo::mem_limit();
+    const int64_t saved_soft_limit = MemInfo::soft_mem_limit();
+    std::thread writer([&] {
+        SCOPED_ATTACH_TASK(fx.resource);
+        auto* mgr = thread_context()->thread_mem_tracker_mgr.get();
+        mgr->adopt_reserved_memory(std::move(token));
+        Defer release_reserved {[&] { mgr->shrink_reserved(); }};
+        Defer restore_limits {[&] {
+            MemInfo::set_mem_limit_for_test(saved_mem_limit);
+            MemInfo::set_soft_mem_limit_for_test(saved_soft_limit);
+        }};
+        // Leave enough process headroom for small write_tracker metadata, while forcing
+        // the 32 KiB+ native TDigest COW allocation to rely on the adopted reservation.
+        const int64_t tight_limit = GlobalMemoryArbitrator::process_memory_usage() + 16 * 1024;
+        MemInfo::set_mem_limit_for_test(tight_limit);
+        MemInfo::set_soft_mem_limit_for_test(tight_limit);
+
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(fx.table->shrink_memtable_by_agg(), *agg_status);
+        *remaining_reserved = mgr->reserved_mem();
+        *consumption_with_reservation = fx.load->consumption();
+        mgr->shrink_reserved();
+        *consumption_after_release = fx.load->consumption();
+    });
+    writer.join();
+}
+
+TEST(MemTableQuantileStateTest, ShrinkAggUsesAdoptedTaskReservationUnderProcessPressure) {
+    SharedQuantileFixture fx;
+    ASSERT_NO_FATAL_FAILURE(init_shared_quantile_fixture("quantile-load-reserved", fx));
+
+    constexpr int64_t kReservationBytes = 256 * 1024;
+    const int64_t before_shrink = fx.load->consumption();
+    Status agg_status;
+    int64_t remaining_reserved = -1;
+    int64_t consumption_with_reservation = -1;
+    int64_t consumption_after_release = -1;
+    ASSERT_NO_FATAL_FAILURE(run_reserved_shrink_under_pressure(
+            fx, kReservationBytes, &agg_status, &remaining_reserved, &consumption_with_reservation,
+            &consumption_after_release));
+
+    {
+        Defer cleanup_tables {[&] {
+            std::thread cleanup([&] {
+                SCOPED_ATTACH_TASK(fx.resource);
+                fx.table.reset();
+                fx.sibling.reset();
+            });
+            cleanup.join();
+        }};
+
+        ASSERT_TRUE(agg_status.ok()) << agg_status.to_string();
+        EXPECT_GT(remaining_reserved, 0);
+        EXPECT_LT(remaining_reserved, kReservationBytes);
+        // Consuming from the adopted reservation must not double-count against load->consumption().
+        EXPECT_EQ(before_shrink + kReservationBytes, consumption_with_reservation);
+        EXPECT_GT(consumption_after_release, before_shrink);
+        EXPECT_EQ(
+                fx.load->write_tracker()->consumption(),
+                fx.table->mem_tracker()->consumption() + fx.sibling->mem_tracker()->consumption());
+
+        const auto& merged = assert_cast<const ColumnQuantileState&>(
+                *fx.table->_input_mutable_block.get_column_by_position(1));
+        const auto& original = assert_cast<const ColumnQuantileState&>(
+                *fx.sibling->_input_mutable_block.get_column_by_position(1));
+        EXPECT_NE(merged.get_element(0)._tdigest_ptr, original.get_element(0)._tdigest_ptr);
+        EXPECT_EQ(4095, merged.get_element(0).get_value_by_percentile(1.0));
+    }
+    EXPECT_EQ(0, fx.load->reserved_consumption());
+    EXPECT_EQ(0, fx.load->write_tracker()->consumption());
+    EXPECT_EQ(0, fx.load->consumption());
+}
 
 class MemTableMemoryTrackingTest : public testing::TestWithParam<bool> {
 protected:
@@ -588,6 +839,305 @@ TEST_F(MemTableWriterFailureTest, LaterResultFailureLeavesAllStatesForRowCleanup
     EXPECT_EQ(First::destroyed, 1);
     EXPECT_EQ(Second::created, 1);
     EXPECT_EQ(Second::destroyed, 1);
+}
+
+namespace memtable_tdigest_test {
+
+void build_agg_state_schema(TabletSchemaPB* schema_pb, const std::string& function) {
+    const bool quantile = function == "quantile_union";
+    schema_pb->set_keys_type(AGG_KEYS);
+    testutil::add_column_pb(schema_pb, 0, "k", "INT", true, false);
+    ColumnPB* agg_col = schema_pb->add_column();
+    agg_col->set_unique_id(1);
+    agg_col->set_name("v");
+    agg_col->set_type("AGG_STATE");
+    agg_col->set_is_key(false);
+    agg_col->set_is_nullable(false);
+    agg_col->set_aggregation(function);
+    agg_col->set_length(1);
+    agg_col->set_index_length(0);
+    agg_col->set_result_is_nullable(false);
+    DataTypeFactory::instance()
+            .create_data_type(quantile ? TYPE_QUANTILE_STATE : TYPE_DOUBLE, false)
+            ->to_protobuf(agg_col->mutable_agg_state_result_type());
+    agg_col->set_be_exec_version(BeExecVersionManager::get_newest_version());
+    for (int i = 0; i < (quantile ? 1 : 2); ++i) {
+        auto* arg = agg_col->add_children_columns();
+        arg->set_unique_id(2 + i);
+        arg->set_name("arg" + std::to_string(i));
+        arg->set_type(quantile ? "QUANTILE_STATE" : "DOUBLE");
+        arg->set_is_key(false);
+        arg->set_is_nullable(false);
+        arg->set_aggregation("NONE");
+        arg->set_length(quantile ? 16 : 8);
+    }
+}
+
+// Wraps AggregateStateUnion to enable fault injection specifically on the N-th add()
+// so the first row populates a live TDigest and a later duplicate merge fails
+// inside TDigest allocation rather than in earlier MemTable scratch vectors.
+class FaultOnNthUnionAdd final : public AggregateStateUnion {
+public:
+    FaultOnNthUnionAdd(AggregateFunctionPtr nested, const DataTypes& args, DataTypePtr ret,
+                       int fail_on_call)
+            : AggregateStateUnion(std::move(nested), args, std::move(ret)),
+              _fail_on_call(fail_on_call) {}
+
+    void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
+             Arena& arena) const override {
+        ++_add_calls;
+        if (_add_calls == _fail_on_call) {
+            const auto old_prob = config::mem_alloc_fault_probability;
+            Defer restore_prob {
+                    [&] { test::set_config(config::mem_alloc_fault_probability, old_prob); }};
+            test::set_config(config::mem_alloc_fault_probability, 1.0);
+            AggregateStateUnion::add(place, columns, row_num, arena);
+            return;
+        }
+        AggregateStateUnion::add(place, columns, row_num, arena);
+    }
+
+    int add_calls() const { return _add_calls; }
+
+private:
+    int _fail_on_call = 0;
+    mutable int _add_calls = 0;
+};
+
+} // namespace memtable_tdigest_test
+
+class MemTableAggStatePercentileTrackingTest : public testing::Test {
+protected:
+    void SetUp() override { _thread_context = std::make_unique<ScopedInitThreadContext>(); }
+
+    struct MemTableBundle {
+        std::shared_ptr<ResourceContext> resource_ctx;
+        std::shared_ptr<MemTrackerLimiter> write_tracker;
+        std::shared_ptr<MemTracker> mem_tracker;
+        std::unique_ptr<MemTable> memtable;
+        Block input;
+    };
+
+    MemTableBundle create_memtable(const std::string& label, const std::vector<int32_t>& keys,
+                                   const std::vector<std::string>& partials,
+                                   const std::string& function = "percentile_approx") {
+        MemTableBundle bundle;
+        bundle.resource_ctx = ResourceContext::create_shared();
+        bundle.resource_ctx->memory_context()->set_mem_tracker(
+                MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, label));
+        bundle.write_tracker =
+                bundle.resource_ctx->memory_context()->mem_tracker()->write_tracker();
+
+        TabletSchemaPB schema_pb;
+        memtable_tdigest_test::build_agg_state_schema(&schema_pb, function);
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(schema_pb);
+        auto agg_state_type = DataTypeFactory::instance().create_data_type(schema->column(1));
+
+        auto tdesc = testutil::create_descriptor_table(
+                {{.type = TYPE_INT, .column_name = "k", .nullable = false},
+                 {.type = TYPE_STRING, .column_name = "v", .nullable = false}});
+        DescriptorTbl* desc_tbl = nullptr;
+        EXPECT_TRUE(DescriptorTbl::create(&_pool, tdesc, &desc_tbl).ok());
+        auto* tuple_desc = desc_tbl->get_tuple_descriptor(0);
+        tuple_desc->slots()[1]->_type = agg_state_type;
+
+        bundle.memtable = std::make_unique<MemTable>(1, schema, &tuple_desc->slots(), tuple_desc,
+                                                     false, nullptr, bundle.resource_ctx, false);
+        bundle.mem_tracker = bundle.memtable->mem_tracker();
+
+        for (const auto* slot : tuple_desc->slots()) {
+            bundle.input.insert(ColumnWithTypeAndName(slot->get_empty_mutable_column(),
+                                                      slot->type(), slot->col_name()));
+        }
+        {
+            auto cols = bundle.input.mutate_columns_scoped();
+            for (size_t i = 0; i < keys.size(); ++i) {
+                cols.mutable_columns()[0]->insert_data(reinterpret_cast<const char*>(&keys[i]), 0);
+                cols.mutable_columns()[1]->insert_data(partials[i].data(), partials[i].size());
+            }
+        }
+        return bundle;
+    }
+
+    static void destroy_on_worker_thread(std::unique_ptr<MemTable> memtable) {
+        std::thread worker([mt = std::move(memtable)]() mutable { mt.reset(); });
+        worker.join();
+    }
+
+    static std::vector<std::string> make_three_partials(size_t samples_per_partial) {
+        return {testutil::serialize_percentile_approx_partial(0.0, samples_per_partial),
+                testutil::serialize_percentile_approx_partial(
+                        static_cast<double>(samples_per_partial), samples_per_partial),
+                testutil::serialize_percentile_approx_partial(
+                        static_cast<double>(2 * samples_per_partial), samples_per_partial)};
+    }
+
+    static void destroy_and_assert_clean(MemTableBundle& bundle) {
+        destroy_on_worker_thread(std::move(bundle.memtable));
+        EXPECT_EQ(bundle.mem_tracker->consumption(), 0);
+        EXPECT_TRUE(bundle.write_tracker->_address_sanitizers.empty());
+        EXPECT_TRUE(bundle.write_tracker->_error_address_sanitizers.empty());
+    }
+
+    int64_t measure_unique_key_usage(const std::vector<std::string>& partials,
+                                     const TabletAddRowsPayload& rows) {
+        auto bundle = create_memtable("MemTableAggStateUnique", {1, 2, 3}, partials);
+        EXPECT_TRUE(bundle.memtable->insert(&bundle.input, rows).ok());
+        bundle.memtable->shrink_memtable_by_agg();
+        EXPECT_EQ(bundle.memtable->_row_in_blocks->size(), 3);
+        EXPECT_FALSE(bundle.memtable->_row_in_blocks->front()->has_init_agg());
+        const int64_t usage = bundle.memtable->memory_usage();
+        destroy_and_assert_clean(bundle);
+        return usage;
+    }
+
+    std::unique_ptr<ScopedInitThreadContext> _thread_context;
+    ObjectPool _pool;
+};
+
+DORIS_TEST_SUITE_CONFIG(MemTableAggStatePercentileTrackingTest) {
+    config::crash_in_memory_tracker_inaccurate = true;
+    config::enable_address_sanitizers_with_stack_trace = true;
+}
+
+TEST_F(MemTableAggStatePercentileTrackingTest, SerializedQuantileUnionStaysOnWriteTracker) {
+    auto partial = [](double sample) {
+        QuantileState state;
+        for (int i = 0; i < 4096; ++i) {
+            state.add_value(sample);
+        }
+        auto encoded = ColumnString::create();
+        VectorBufferWriter writer(*encoded);
+        DataTypeQuantileState::serialize_as_stream(state, writer);
+        writer.commit();
+        return encoded->get_data_at(0).to_string();
+    };
+    auto bundle = create_memtable("serialized-quantile", {7, 7}, {partial(1), partial(3)},
+                                  "quantile_union");
+    auto& table = *bundle.memtable;
+    ASSERT_EQ(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_QUANTILE_UNION,
+              table._tablet_schema->column(1).aggregation());
+    TabletAddRowsPayload rows;
+    rows.row_idxs = {0, 1};
+    ASSERT_TRUE(table.insert(&bundle.input, rows).ok());
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    int merges = 0;
+    sync->set_call_back(
+            "QuantileState::merge:source_locked",
+            [&](auto&&) {
+                ++merges;
+                EXPECT_EQ(bundle.write_tracker.get(),
+                          thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker());
+                EXPECT_EQ(0, bundle.resource_ctx->memory_context()->mem_tracker()->consumption());
+            },
+            &guard);
+    sync->enable_processing();
+    Defer disable {[&] { sync->disable_processing(); }};
+    table.shrink_memtable_by_agg();
+    EXPECT_EQ(1, merges);
+    EXPECT_EQ(0, bundle.resource_ctx->memory_context()->mem_tracker()->consumption());
+    ASSERT_EQ(1, table._row_in_blocks->size());
+    EXPECT_EQ(bundle.mem_tracker->consumption(), table.memory_usage());
+    const auto& result =
+            assert_cast<const ColumnString&>(*table._input_mutable_block.get_column_by_position(1));
+    VectorBufferReader reader(result.get_data_at(0));
+    QuantileState merged;
+    DataTypeQuantileState::deserialize_as_stream(merged, reader);
+    EXPECT_DOUBLE_EQ(1, merged.get_value_by_percentile(0));
+    EXPECT_DOUBLE_EQ(3, merged.get_value_by_percentile(1));
+    destroy_and_assert_clean(bundle);
+}
+
+TEST_F(MemTableAggStatePercentileTrackingTest, DuplicateKeyAggTracksDigestBuffersAndFlushes) {
+    constexpr size_t kSamplesPerPartial = 512;
+    const auto partials = make_three_partials(kSamplesPerPartial);
+    TabletAddRowsPayload rows;
+    rows.row_idxs = {0, 1, 2};
+
+    const int64_t unique_usage = measure_unique_key_usage(partials, rows);
+
+    auto dup_bundle = create_memtable("MemTableAggStateDuplicate", {7, 7, 7}, partials);
+    ASSERT_TRUE(dup_bundle.memtable->insert(&dup_bundle.input, rows).ok());
+    dup_bundle.memtable->shrink_memtable_by_agg();
+    ASSERT_EQ(dup_bundle.memtable->_row_in_blocks->size(), 1);
+    auto* row = dup_bundle.memtable->_row_in_blocks->front().get();
+    ASSERT_TRUE(row->has_init_agg());
+
+    const auto& state = *reinterpret_cast<const PercentileApproxState*>(row->agg_places(1));
+    ASSERT_NE(state.digest, nullptr);
+    ASSERT_NE(state.digest->unprocessed().data(), nullptr);
+    EXPECT_TRUE(dup_bundle.write_tracker->_address_sanitizers.contains(
+            const_cast<Centroid*>(state.digest->unprocessed().data())));
+    EXPECT_GT(dup_bundle.memtable->memory_usage(), unique_usage);
+    EXPECT_GE(dup_bundle.memtable->memory_usage(),
+              static_cast<int64_t>(dup_bundle.memtable->_input_mutable_block.allocated_bytes() +
+                                   state.digest->unprocessed().capacity() * sizeof(Centroid)));
+
+    Status flush_st;
+    std::string merged_serialized;
+    std::thread flusher([&]() {
+        SCOPED_ATTACH_TASK(dup_bundle.resource_ctx);
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(dup_bundle.write_tracker);
+        SCOPED_CONSUME_MEM_TRACKER(dup_bundle.mem_tracker);
+        std::unique_ptr<Block> output;
+        flush_st = dup_bundle.memtable->to_block(&output);
+        if (flush_st.ok() && output != nullptr && output->rows() == 1) {
+            merged_serialized = output->get_by_position(1).column->get_data_at(0).to_string();
+            dup_bundle.memtable->_is_flush_success = true;
+        }
+        output.reset();
+    });
+    flusher.join();
+    ASSERT_TRUE(flush_st.ok()) << flush_st;
+    ASSERT_FALSE(merged_serialized.empty());
+    EXPECT_NEAR(testutil::read_serialized_percentile_approx(
+                        StringRef(merged_serialized.data(), merged_serialized.size())),
+                static_cast<double>(3 * kSamplesPerPartial - 1) / 2.0, 2.0);
+
+    destroy_and_assert_clean(dup_bundle);
+}
+
+TEST_F(MemTableAggStatePercentileTrackingTest, CancelWithLiveDigestCleansUpOnWorkerThread) {
+    constexpr size_t kSamplesPerPartial = 512;
+    const auto partials = make_three_partials(kSamplesPerPartial);
+    TabletAddRowsPayload rows;
+    rows.row_idxs = {0, 1, 2};
+
+    auto cancel_bundle = create_memtable("MemTableAggStateCancel", {9, 9, 9}, partials);
+    ASSERT_TRUE(cancel_bundle.memtable->insert(&cancel_bundle.input, rows).ok());
+    cancel_bundle.memtable->shrink_memtable_by_agg();
+    ASSERT_TRUE(cancel_bundle.memtable->_row_in_blocks->front()->has_init_agg());
+    destroy_and_assert_clean(cancel_bundle);
+}
+
+TEST_F(MemTableAggStatePercentileTrackingTest, AllocationFailureMidMergeCleansUpOnWorkerThread) {
+    constexpr size_t kSamplesPerPartial = 512;
+    const auto partials = make_three_partials(kSamplesPerPartial);
+    TabletAddRowsPayload rows;
+    rows.row_idxs = {0, 1, 2};
+
+    auto fail_bundle = create_memtable("MemTableAggStateFail", {11, 11, 11}, partials);
+    ASSERT_TRUE(fail_bundle.memtable->insert(&fail_bundle.input, rows).ok());
+    auto orig_union =
+            std::dynamic_pointer_cast<AggregateStateUnion>(fail_bundle.memtable->_agg_functions[1]);
+    ASSERT_NE(orig_union, nullptr);
+    auto fault_union = std::make_shared<memtable_tdigest_test::FaultOnNthUnionAdd>(
+            orig_union->_function, orig_union->get_argument_types(), orig_union->get_return_type(),
+            /*fail_on_call=*/2);
+    fail_bundle.memtable->_agg_functions[1] = fault_union;
+
+    Status fail_st;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fail_bundle.write_tracker);
+        SCOPED_CONSUME_MEM_TRACKER(fail_bundle.mem_tracker);
+        std::unique_ptr<Block> output;
+        fail_st = fail_bundle.memtable->to_block(&output);
+    }
+    EXPECT_EQ(fault_union->add_calls(), 2);
+    EXPECT_EQ(fail_st.code(), ErrorCode::MEM_LIMIT_EXCEEDED);
+    destroy_and_assert_clean(fail_bundle);
 }
 
 } // namespace doris
