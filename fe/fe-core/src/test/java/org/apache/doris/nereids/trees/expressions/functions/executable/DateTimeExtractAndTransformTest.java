@@ -28,6 +28,7 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
@@ -377,5 +378,19 @@ class DateTimeExtractAndTransformTest {
                 DateTimeExtractAndTransform.fromMilliSecond(new BigIntLiteral(1735689600000L)));
         Assertions.assertInstanceOf(DateTimeV2Literal.class,
                 DateTimeExtractAndTransform.fromMicroSecond(new BigIntLiteral(1735689600000000L)));
+    }
+
+    @Test
+    void testMakeTimeClampsMinimumBigIntHour() {
+        BigIntLiteral minHour = new BigIntLiteral(Long.MIN_VALUE);
+        BigIntLiteral zero = new BigIntLiteral(0);
+        Assertions.assertEquals("-838:59:59", ((TimeV2Literal) DateTimeExtractAndTransform.makeTime(
+                minHour, zero, zero)).getStringValue());
+        Assertions.assertEquals("-838:59:59.000000", ((TimeV2Literal) DateTimeExtractAndTransform.makeTime(
+                minHour, zero, new DoubleLiteral(0.0))).getStringValue());
+        Assertions.assertEquals("838:59:59", ((TimeV2Literal) DateTimeExtractAndTransform.makeTime(
+                new BigIntLiteral(Long.MAX_VALUE), zero, zero)).getStringValue());
+        Assertions.assertEquals("-838:00:00", ((TimeV2Literal) DateTimeExtractAndTransform.makeTime(
+                new BigIntLiteral(-838), zero, zero)).getStringValue());
     }
 }
