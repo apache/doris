@@ -28,10 +28,29 @@ import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.ConnectContext;
 
+import com.google.common.collect.Range;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 class TimestampTzLiteralTest {
+
+    @Test
+    void testCompareMicrosecondBounds() {
+        TimestampTzLiteral lower = new TimestampTzLiteral(TimeStampTzType.of(6),
+                "2022-01-02 00:00:00.000000+00:00");
+        TimestampTzLiteral upper = new TimestampTzLiteral(TimeStampTzType.of(6),
+                "2022-01-02 00:00:00.000001+00:00");
+        TimestampTzLiteral sameInstant = new TimestampTzLiteral(TimeStampTzType.of(6),
+                "2022-01-02 08:00:00.000001+08:00");
+        TimestampTzLiteral nextSecond = new TimestampTzLiteral(TimeStampTzType.of(6),
+                "2022-01-02 00:00:01.000000+00:00");
+
+        Assertions.assertTrue(lower.compareTo(upper) < 0);
+        Assertions.assertTrue(upper.compareTo(lower) > 0);
+        Assertions.assertEquals(0, upper.compareTo(sameInstant));
+        Assertions.assertTrue(upper.compareTo(nextSecond) < 0);
+        Assertions.assertFalse(Range.closedOpen(lower, upper).isEmpty());
+    }
 
     @Test
     void testConstructorsAndParsing() {
