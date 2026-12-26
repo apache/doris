@@ -248,7 +248,7 @@ public:
                                     ColumnReaderCache* column_reader_cache);
 
     // Create a ColumnReader for a sub-column identified by `relative_path`.
-    // This method will first try inline footer.columns via footer_ordinal and then
+    // This method will first try the column ordinal in the loaded metadata tree and then
     // fall back to external meta if available. Callers do not need to care about
     // the underlying layout (inline vs external).
     Status create_path_reader(const PathInData& relative_path, const ColumnReaderOptions& opts,
@@ -360,6 +360,9 @@ private:
         std::optional<NestedGroupPathFilter> nested_group_path_filter;
     };
 
+    Status _try_build_binary_compaction_plan(ReadPlan* plan, const TabletColumn& target_col,
+                                             const PathInData& relative_path);
+
     // Build read plan for flat-leaf (compaction/checksum) mode. Only decides the
     // resulting type and how to read, without creating iterators.
     Status _build_read_plan_flat_leaves(ReadPlan* plan, const TabletColumn& col,
@@ -449,6 +452,7 @@ private:
     io::FileReaderSPtr _segment_file_reader;
     uint64_t _num_rows {0};
     uint32_t _root_unique_id {0};
+    bool _has_sparse_values = false;
 
     // NestedGroup readers for array<object> paths
     NestedGroupReaders _nested_group_readers;

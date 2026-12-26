@@ -23,6 +23,7 @@
 #include "common/status.h"
 #include "io/fs/file_reader_writer_fwd.h"
 #include "storage/index/index_file_writer.h"
+#include "storage/iterators.h"
 #include "storage/merger.h"
 #include "storage/segment/segment.h"
 #include "storage/simple_rowid_conversion.h"
@@ -30,6 +31,7 @@
 
 namespace doris {
 class ReadSchema;
+struct RowsetWriterContext;
 
 namespace segment_v2 {
 class VerticalSegmentWriter;
@@ -76,17 +78,14 @@ public:
     void init_mem_tracker(const RowsetWriterContext& rowset_writer_context);
 
 private:
-    Status _create_segment_writer_for_segcompaction(
-            std::unique_ptr<segment_v2::VerticalSegmentWriter>* writer, uint32_t begin,
-            uint32_t end);
+    using SegmentMasks = decltype(StorageReadOptions::delete_bitmap);
     Status _get_segcompaction_reader(SegCompactionCandidatesSharedPtr segments,
+                                     const RowsetWriterContext& ctx, SegmentMasks& masks,
                                      TabletSharedPtr tablet, ReadSchemaSPtr read_schema,
                                      OlapReaderStatistics& stat, RowSourcesBuffer& row_sources_buf,
                                      bool is_key,
                                      std::vector<uint32_t>& key_group_cluster_key_idxes,
                                      std::unique_ptr<VerticalBlockReader>* reader);
-    std::unique_ptr<segment_v2::VerticalSegmentWriter> _create_segcompaction_writer(uint32_t begin,
-                                                                                    uint32_t end);
     Status _delete_original_segments(uint32_t begin, uint32_t end);
     Status _check_correctness(OlapReaderStatistics& reader_stat, Merger::Statistics& merger_stat,
                               uint32_t begin, uint32_t end, bool is_mow_with_cluster_keys);

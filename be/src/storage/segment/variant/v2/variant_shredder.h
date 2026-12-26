@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 
 #include "common/consts.h"
@@ -55,6 +56,9 @@ struct VariantShredderOptions {
     size_t max_sparse_column_statistics_size =
             BeConsts::DEFAULT_VARIANT_MAX_SPARSE_COLUMN_STATS_SIZE;
     uint32_t doc_bucket_count = 1;
+    // A compaction writer receives just one input shard. Hash with the original
+    // count but emit only that shard, at position zero in binary_buckets.
+    std::optional<uint32_t> doc_compaction_bucket = std::nullopt;
     // variant_doc_materialization_min_rows: a segment with fewer rows extracts no dynamic path
     // (the doc layout no typed path either). Without doc mode a V1 column with a count of 0 keeps
     // it 0.

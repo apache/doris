@@ -19,7 +19,6 @@
 #include <gen_cpp/segment_v2.pb.h>
 
 #include <algorithm>
-#include <charconv>
 #include <memory>
 #include <ranges>
 #include <span>
@@ -71,22 +70,6 @@
 namespace doris::segment_v2 {
 
 namespace {
-Status parse_doc_compact_bucket(std::string_view path, int* bucket) {
-    DORIS_CHECK(bucket != nullptr);
-    const std::string marker = "." + DOC_VALUE_COLUMN_PATH + ".b";
-    const size_t marker_pos = path.rfind(marker);
-    if (marker_pos == std::string_view::npos) {
-        return Status::Corruption("Invalid Variant doc compact path {}", path);
-    }
-    const std::string_view suffix = path.substr(marker_pos + marker.size());
-    const auto [end, error] =
-            std::from_chars(suffix.data(), suffix.data() + suffix.size(), *bucket);
-    if (error != std::errc() || end != suffix.data() + suffix.size() || *bucket < 0) {
-        return Status::Corruption("Invalid Variant doc compact bucket in path {}", path);
-    }
-    return Status::OK();
-}
-
 Status finish_and_write_column_writer(ColumnWriter* writer) {
     RETURN_IF_ERROR(writer->finish());
     RETURN_IF_ERROR(writer->write_data());
@@ -872,6 +855,14 @@ Status VariantDocCompactWriter::_initialize_v2_shredder() {
     RETURN_IF_ERROR(variant_writer_helpers::make_variant_shredder_options(
             *_opts.rowset_ctx->tablet_schema, parent_column, VariantShredderPhysicalLayout::DOC,
             &options));
+    const auto relative = get_column()->path_info_ptr()->copy_pop_front();
+    auto bucket = variant_util::parse_binary_bucket(relative.get_path(), DOC_VALUE_COLUMN_PATH);
+    if (!bucket || *bucket >= options.doc_bucket_count) {
+        return Status::Corruption("Invalid Variant doc compact bucket in path {}",
+                                  get_column()->path_info_ptr()->get_path());
+    }
+    _bucket_value = cast_set<int>(*bucket);
+    options.doc_compaction_bucket = *bucket;
     // Doc value columns are only in a compaction output schema, which chose the dynamic paths that
     // the column extracts for all its doc buckets.
     const auto& compaction_paths = _opts.rowset_ctx->variant_compaction_paths;
@@ -1042,33 +1033,15 @@ Status VariantDocCompactWriter::_finalize_v2(const TabletColumn& parent_column, 
     DORIS_CHECK_EQ(shredded.num_rows, num_rows);
     _v2_shredder.reset();
 
-    int bucket_value = -1;
-    RETURN_IF_ERROR(
-            parse_doc_compact_bucket(get_column()->path_info_ptr()->get_path(), &bucket_value));
-    if (cast_set<size_t>(bucket_value) >= shredded.binary_buckets.size()) {
-        return Status::Corruption("Invalid Variant doc compact bucket {} in path {}", bucket_value,
-                                  get_column()->path_info_ptr()->get_path());
+    DORIS_CHECK_EQ(shredded.binary_buckets.size(), 1);
+    const auto& source = shredded.binary_buckets.front();
+    const auto* map = check_and_get_column<ColumnMap>(source.column.get());
+    if (map == nullptr || map->size() != num_rows) {
+        return Status::Corruption("Variant doc compact bucket {} is not a {}-row map",
+                                  _bucket_value, num_rows);
     }
-    for (size_t bucket = 0; bucket < shredded.binary_buckets.size(); ++bucket) {
-        const auto& source = shredded.binary_buckets[bucket];
-        const auto* map = check_and_get_column<ColumnMap>(source.column.get());
-        if (map == nullptr || map->size() != num_rows) {
-            return Status::Corruption("Variant doc compact bucket {} is not a {}-row map", bucket,
-                                      num_rows);
-        }
-        const bool has_values =
-                !map->get_offsets().empty() && map->get_offsets().back() != map->get_offsets()[-1];
-        if (bucket != cast_set<size_t>(bucket_value) &&
-            (has_values || !source.statistics.doc_value_column_non_null_size.empty())) {
-            return Status::InvalidArgument(
-                    "Variant doc compact input for bucket {} contains data for bucket {}",
-                    bucket_value, bucket);
-        }
-    }
-
     RETURN_IF_ERROR(_write_materialized_subcolumns(parent_column, shredded, num_rows, column_id));
-    const auto& source = shredded.binary_buckets[bucket_value];
-    RETURN_IF_ERROR(_write_doc_value_column(parent_column, bucket_value, source.column, column_id,
+    RETURN_IF_ERROR(_write_doc_value_column(parent_column, _bucket_value, source.column, column_id,
                                             num_rows));
     RETURN_IF_ERROR(finish_and_write_column_writer(_doc_value_column_writer.get()));
     source.statistics.to_pb(_opts.meta->mutable_variant_statistics());
