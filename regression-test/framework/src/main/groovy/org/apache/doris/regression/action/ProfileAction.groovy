@@ -24,6 +24,8 @@ import groovy.util.logging.Slf4j
 import org.apache.doris.regression.suite.SuiteContext
 import org.apache.doris.regression.util.JdbcUtils
 
+import java.util.concurrent.TimeUnit
+
 @Slf4j
 class ProfileAction implements SuiteAction {
     private static final long DEFAULT_PROFILE_WAIT_TIMEOUT_MS = 30000
@@ -133,12 +135,25 @@ class ProfileAction implements SuiteAction {
         return waitProfile({ getProfile(profileId) }, requiredContents, "Profile ${profileId}", timeoutMs, intervalMs)
     }
 
+    private static boolean waitForNextPoll(long pollStartNanos, long deadlineNanos, long intervalMs) {
+        // A pause during a poll or sleep can leave us with a stale COLLECTING snapshot.
+        // Only time out after a poll that started at or after the deadline.
+        if (deadlineNanos - pollStartNanos <= 0) {
+            return false
+        }
+        long remainingNanos = deadlineNanos - System.nanoTime()
+        TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(intervalMs), remainingNanos))
+        return true
+    }
+
     String waitProfile(Closure<String> profileFetcher, List<String> requiredContents = [],
             String profileDescription = "Profile", long timeoutMs = DEFAULT_PROFILE_WAIT_TIMEOUT_MS,
             long intervalMs = DEFAULT_PROFILE_WAIT_INTERVAL_MS) {
         String profileText = ""
-        long deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() <= deadline) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        long pollStartNanos
+        do {
+            pollStartNanos = System.nanoTime()
             String currentProfileText = profileFetcher.call()
             if (currentProfileText != null && !currentProfileText.isEmpty()) {
                 profileText = currentProfileText
@@ -147,8 +162,7 @@ class ProfileAction implements SuiteAction {
                 return currentProfileText
             }
             log.info("{} is not ready, required contents: {}", profileDescription, requiredContents)
-            Thread.sleep(intervalMs)
-        }
+        } while (waitForNextPoll(pollStartNanos, deadlineNanos, intervalMs))
         throw new IllegalStateException("${profileDescription} is not ready after ${timeoutMs} ms, " +
                 "required contents: ${requiredContents}, last profile:\n${profileText}")
     }
@@ -158,8 +172,10 @@ class ProfileAction implements SuiteAction {
         String profileId = ""
         String profileText = ""
         Throwable lastException = null
-        long deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() <= deadline) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        long pollStartNanos
+        do {
+            pollStartNanos = System.nanoTime()
             for (final def profileItem in getProfileList()) {
                 if (profileItem["Sql Statement"].toString().contains(sqlPattern)) {
                     profileId = profileItem["Profile ID"].toString()
@@ -186,8 +202,7 @@ class ProfileAction implements SuiteAction {
             } else {
                 log.info("Profile {} with sql pattern {} is not ready", profileId, sqlPattern)
             }
-            Thread.sleep(intervalMs)
-        }
+        } while (waitForNextPoll(pollStartNanos, deadlineNanos, intervalMs))
 
         if (profileId == "") {
             throw new IllegalStateException("Missing profile with sql pattern: " + sqlPattern)
