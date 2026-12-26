@@ -222,9 +222,12 @@ public interface SourceOffsetProvider {
      * For providers without async splitting work (e.g. S3, Kafka), default is no-op.
      * Aligned with flink-cdc SnapshotSplitAssigner naming.
      *
+     * @return whether new splits were produced, even if a running task has already taken them
      * @throws JobException if fetching splits fails fatally
      */
-    default void advanceSplits() throws JobException {}
+    default boolean advanceSplits() throws JobException {
+        return false;
+    }
 
     /**
      * Returns true if no more splits will be produced.

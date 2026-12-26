@@ -37,6 +37,8 @@ import org.apache.flink.api.connector.source.SourceSplit;
 import org.apache.flink.cdc.connectors.base.config.JdbcSourceConfig;
 import org.apache.flink.cdc.connectors.base.dialect.JdbcDataSourceDialect;
 import org.apache.flink.cdc.connectors.base.options.StartupOptions;
+import org.apache.flink.cdc.connectors.base.source.assigner.splitter.ChunkSplitter;
+import org.apache.flink.cdc.connectors.base.source.assigner.state.ChunkSplitterState;
 import org.apache.flink.cdc.connectors.base.source.meta.offset.Offset;
 import org.apache.flink.cdc.connectors.base.source.meta.offset.OffsetFactory;
 import org.apache.flink.cdc.connectors.base.source.meta.split.SourceSplitBase;
@@ -442,6 +444,21 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
     @Override
     protected JdbcDataSourceDialect getDialect(JdbcSourceConfig sourceConfig) {
         return new PostgresDialect((PostgresSourceConfig) sourceConfig);
+    }
+
+    /** Reuse the schemas already read; PostgresDialect reads those of all tables for each table. */
+    @Override
+    protected ChunkSplitter createChunkSplitter(
+            JdbcSourceConfig sourceConfig, ChunkSplitterState state, JobBaseConfig config) {
+        PostgresDialect dialect =
+                new PostgresDialect((PostgresSourceConfig) sourceConfig) {
+                    @Override
+                    public TableChanges.TableChange queryTableSchema(
+                            JdbcConnection jdbc, TableId tableId) {
+                        return getTableSchema(tableId, config);
+                    }
+                };
+        return dialect.createChunkSplitter(sourceConfig, state);
     }
 
     @Override

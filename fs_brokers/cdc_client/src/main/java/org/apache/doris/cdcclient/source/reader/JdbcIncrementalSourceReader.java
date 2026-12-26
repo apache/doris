@@ -141,7 +141,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
 
         int batchSize = ftsReq.getBatchSize() == null ? 100 : ftsReq.getBatchSize();
         ChunkSplitterState state = buildChunkSplitterState(sourceConfig, tableId, ftsReq);
-        ChunkSplitter splitter = getDialect(sourceConfig).createChunkSplitter(sourceConfig, state);
+        ChunkSplitter splitter = createChunkSplitter(sourceConfig, state, ftsReq);
 
         try {
             splitter.open();
@@ -173,6 +173,11 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
                 LOG.warn("Failed to close splitter for {}", tableId, e);
             }
         }
+    }
+
+    protected ChunkSplitter createChunkSplitter(
+            JdbcSourceConfig sourceConfig, ChunkSplitterState state, JobBaseConfig config) {
+        return getDialect(sourceConfig).createChunkSplitter(sourceConfig, state);
     }
 
     /**
@@ -984,12 +989,12 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
         }
     }
 
-    private TableChanges.TableChange getTableSchema(TableId tableId, JobBaseConfig config) {
+    protected TableChanges.TableChange getTableSchema(TableId tableId, JobBaseConfig config) {
         Map<TableId, TableChanges.TableChange> schemas = getTableSchemas(config);
         TableChanges.TableChange tableChange = schemas.get(tableId);
         if (tableChange == null) {
             // Preserve the retained tables' offset-aligned schemas when adding a missing table.
-            JdbcSourceConfig sourceConfig = getSourceConfig(config);
+            JdbcSourceConfig sourceConfig = getSourceConfig(singleTableConfig(tableId, config));
             JdbcDataSourceDialect dialect = getDialect(sourceConfig);
             try (JdbcConnection jdbc = dialect.openJdbcConnection(sourceConfig)) {
                 tableChange = dialect.queryTableSchema(jdbc, tableId);
@@ -1000,6 +1005,15 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
             }
         }
         return tableChange;
+    }
+
+    /** The dialect reads the schemas of all configured tables, even when asked for one. */
+    private static JobBaseConfig singleTableConfig(TableId tableId, JobBaseConfig config) {
+        Map<String, String> properties = new HashMap<>(config.getConfig());
+        properties.put(DataSourceConfigKeys.SCHEMA, tableId.schema());
+        properties.put(DataSourceConfigKeys.INCLUDE_TABLES, tableId.table());
+        return new JobBaseConfig(
+                config.getJobId(), config.getDataSource(), properties, config.getFrontendAddress());
     }
 
     protected Map<TableId, TableChanges.TableChange> getTableSchemas(JobBaseConfig config) {
