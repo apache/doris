@@ -37,6 +37,7 @@ public:
     ~ReadAheadIterator() override;
 
     Status init(const ColumnIteratorOptions& opts) override;
+    bool uses_page_read_ahead() const override { return _read_ahead != nullptr; }
     Status prepare_read_ahead(const ColumnReadAheadHint& hint) override;
     Status init_prefetcher(const SegmentPrefetchParams& params) override;
     void collect_prefetchers(

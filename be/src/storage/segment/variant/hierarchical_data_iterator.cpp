@@ -31,6 +31,7 @@
 #include "core/data_type/define_primitive_type.h"
 #include "core/value/variant/variant_assembler.h"
 #include "io/io_common.h"
+#include "runtime/runtime_profile.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/variant/nested_group_path.h"
@@ -132,6 +133,7 @@ Status HierarchicalDataIterator::seek_to_ordinal(ordinal_t ord) {
     }
     if (_binary_column_reader) {
         DCHECK(_binary_column_reader->inited);
+        SCOPED_RAW_TIMER(&_stats->variant_scan_sparse_column_timer_ns);
         RETURN_IF_ERROR(_binary_column_reader->iterator->seek_to_ordinal(ord));
     }
     return Status::OK();
