@@ -80,6 +80,12 @@ suite("multi_leading") {
          time 10000
      }
 
+    // Each CSV has 1000 rows. Pin the estimates so partially reported row counts
+    // cannot change the join order outside the LEADING hints.
+    (1..4).each { i ->
+        sql "alter table t${i} modify column c${i} set stats ('row_count' = '1000')"
+    }
+
     // test cte inline
     qt_sql1_2 """explain shape plan with cte as (select /*+ leading(t2 t1) */ c11, c1 from t1 join t2 on c1 = c2) select /*+ leading(t1 cte)*/ count(*) from cte,t1 where cte.c1 = t1.c1 and t1.c1 > 300;"""
     qt_sql1_3 """explain shape plan with cte as (select /*+ leading(t1 t2) */ c11, c1 from t1 join t2 on c1 = c2) select /*+ leading(t1 cte)*/ count(*) from cte,t1 where cte.c1 = t1.c1 and t1.c1 > 300;"""
