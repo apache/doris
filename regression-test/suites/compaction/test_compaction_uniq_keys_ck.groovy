@@ -63,7 +63,7 @@ suite("test_compaction_uniq_keys_ck") {
                 `min_dwell_time` INT DEFAULT "99999" COMMENT "用户最小停留时间")
             UNIQUE KEY(`user_id`, `date`, `datev2`, `datetimev2_1`, `datetimev2_2`, `city`, `age`, `sex`)
             ORDER BY(`last_visit_date_not_null`, `age`, `sex`, `city`)
-            DISTRIBUTED BY HASH(`user_id`)
+            DISTRIBUTED BY HASH(`user_id`) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
@@ -108,8 +108,10 @@ suite("test_compaction_uniq_keys_ck") {
         //TabletId,ReplicaId,BackendId,SchemaHash,Version,LstSuccessVersion,LstFailedVersion,LstFailedTime,LocalDataSize,RemoteDataSize,RowCount,State,LstConsistencyCheckTime,CheckVersion,VersionCount,QueryHits,PathHash,MetaUrl,CompactionStatus
         def tablets = sql_return_maparray """ show tablets from ${tableName}; """
 
-        // trigger compactions for all tablets in ${tableName}
-        trigger_and_wait_compaction(tableName, "cumulative")
+        // The BE may still be waiting for the visible version. Retry E-2000 because
+        // the segment count check below requires a real merge on this tablet.
+        trigger_and_wait_compaction(tableName, "cumulative", 300, [] as String[], [],
+                ["e-2000"] as String[])
 
         def replicaNum = get_table_replica_num(tableName)
         logger.info("get table replica num: " + replicaNum)
