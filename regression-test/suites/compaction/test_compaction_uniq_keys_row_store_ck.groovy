@@ -140,7 +140,7 @@ suite("test_compaction_uniq_keys_row_store_ck", "p0") {
                 `min_dwell_time` INT DEFAULT "99999" COMMENT "用户最小停留时间")
             UNIQUE KEY(`user_id`, `date`, `datev2`, `datetimev2_1`, `datetimev2_2`, `city`, `age`, `sex`)
             ORDER BY(`last_visit_date`, `last_update_date`, `city`, `cost`)
-            DISTRIBUTED BY HASH(`user_id`)
+            DISTRIBUTED BY HASH(`user_id`) BUCKETS 1
             PROPERTIES ( "replication_num" = "1",
                     "disable_auto_compaction" = "true",
                     "enable_unique_key_merge_on_write" = "true",
@@ -187,8 +187,10 @@ suite("test_compaction_uniq_keys_row_store_ck", "p0") {
 
         checkValue()
 
-        // trigger compactions for all tablets in ${tableName}
-        trigger_and_wait_compaction(tableName, "cumulative")
+        // A replica can return E-2000 before the visible version catches up.
+        // Retry because the segment count check below requires an actual merge.
+        trigger_and_wait_compaction(tableName, "cumulative", 300, [] as String[], [],
+                ["e-2000"] as String[])
 
         def replicaNum = get_table_replica_num(tableName)
         logger.info("get table replica num: " + replicaNum)
