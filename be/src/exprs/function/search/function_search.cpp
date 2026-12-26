@@ -508,6 +508,25 @@ Status FunctionSearch::_evaluate_search_param(
     if (dsl_cache != nullptr || coalesce) {
         seg_prefix = extract_segment_prefix(iterators);
         dsl_sig = dsl_cache_signature(search_param, index_query_context.get());
+        // Two renames can bind x.s to a different parent UID in the same segment and
+        // slot. Key both the bitmap and single-flight by the resolved storage name
+        // (e.g. 2.x.s vs 3.x.s). An empty signature still disables sharing.
+        if (!dsl_sig.empty()) {
+            for (const auto& binding : search_param.field_bindings) {
+                if (!binding.__isset.is_variant_subcolumn || !binding.is_variant_subcolumn) {
+                    continue;
+                }
+                // A missing leaf in a multi-field SEARCH has no storage name.
+                auto it = data_type_with_names.find(binding.field_name);
+                if (it == data_type_with_names.end()) {
+                    dsl_sig += "|v1M";
+                } else {
+                    const auto& storage_name = it->second.first;
+                    fmt::format_to(std::back_inserter(dsl_sig), "|v1P{}:{}", storage_name.size(),
+                                   storage_name);
+                }
+            }
+        }
     }
     if (dsl_cache) {
         if (!seg_prefix.empty() && !dsl_sig.empty()) {

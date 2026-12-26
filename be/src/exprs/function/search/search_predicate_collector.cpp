@@ -84,20 +84,28 @@ Result<ScoringIndexCandidates> resolve_search_scoring_index_candidates(
                 field_name, field_binding->parent_field_name));
     }
 
-    // Extracted columns use a lowercase SQL parent and case-sensitive JSON path.
-    const auto storage_name = parent_column.name_lower_case() + "." + field_binding->subcolumn_path;
+    // Only V2 can recover the old physical root. Lowercasing a V1 field after a
+    // rename to mixedRoot can find only the new rowsets and silently undercount N.
+    const bool v2 =
+            parent_column.variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    const auto path = (v2 ? parent_column.name_lower_case() : field_binding->parent_field_name) +
+                      "." + field_binding->subcolumn_path;
+    const auto& storage_name = v2 ? path : field_name;
     const int32_t storage_index = tablet_schema->field_index(storage_name);
-    if (storage_index >= 0 && tablet_schema->column(storage_index).is_extracted_column() &&
-        tablet_schema->column(storage_index).parent_unique_id() == parent_column.unique_id()) {
-        return resolve_text_scoring_index_candidates(tablet_schema,
-                                                     tablet_schema->column(storage_index));
+    // A dotted scalar can have the very same name as a V2 extracted column.
+    if (storage_index >= 0) {
+        const auto& stored = tablet_schema->column(storage_index);
+        if (!v2 || (stored.is_extracted_column() &&
+                    stored.parent_unique_id() == parent_column.unique_id())) {
+            return resolve_text_scoring_index_candidates(tablet_schema, stored);
+        }
     }
     TabletColumn dynamic_column;
     dynamic_column.set_unique_id(-1);
     dynamic_column.set_name(storage_name);
     dynamic_column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
     dynamic_column.set_parent_unique_id(parent_column.unique_id());
-    dynamic_column.set_path_info(PathInData(storage_name));
+    dynamic_column.set_path_info(PathInData(path));
     return resolve_text_scoring_index_candidates(tablet_schema, dynamic_column);
 }
 

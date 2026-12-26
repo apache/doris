@@ -277,11 +277,12 @@ Result<bool> VariantColumnReader::sparse_stats_may_hide_path(const PathInData& p
                                                              bool use_rowset_template) const {
     const auto& name = path.get_path();
     const auto prefix = name + ".";
-    const auto may_contain_path = [&](std::string_view key) {
-        return key.empty() || key == name || key.starts_with(prefix);
+    const auto matches_path = [&](std::string_view key) {
+        return key == name || key.starts_with(prefix);
     };
     // A materialized leaf omitted from the path metadata is invisible to the sparse key scan.
-    if (std::ranges::any_of(_omitted_materialized_paths, may_contain_path)) {
+    if (std::ranges::any_of(_omitted_materialized_paths,
+                            [&](const auto& key) { return key.empty() || matches_path(key); })) {
         return true;
     }
     if (!is_exceeded_sparse_column_limit()) {
@@ -292,6 +293,14 @@ Result<bool> VariantColumnReader::sparse_stats_may_hide_path(const PathInData& p
          _binary_column_reader->get_type() != BinaryColumnType::MULTIPLE_SPARSE)) {
         return true;
     }
+
+    // In ordinary V2 sparse storage an empty key is the literal member {"": ...}.
+    // Keep empty paths conservative for older layouts and omitted metadata above.
+    const bool v2 = _tablet_schema->column_by_uid(_root_unique_id).variant_serialize_type() ==
+                    VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    const auto may_contain_path = [&](std::string_view key) {
+        return (!v2 && key.empty()) || matches_path(key);
+    };
 
     // A slash-bearing descendant can miss the writer template and remain in sparse storage.
     // Descendants hash independently, so check every bucket and read only key columns.
@@ -1432,13 +1441,9 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
             return Status::OK();
         }
 
-        // case 3: doc snapshot column
-        if (rel_str.find(DOC_VALUE_COLUMN_PATH) != std::string::npos) {
-            // Only a MAP is a physical snapshot. A TEXT leaf such as
-            // label_Key.__DORIS_VARIANT_DOC_VALUE__b0 still counts for SEARCH on label_Key.
-            if (!is_map) {
-                _omitted_materialized_paths.push_back(rel_str);
-            }
+        // Only a MAP is a doc snapshot. A TEXT leaf such as
+        // label_Key.__DORIS_VARIANT_DOC_VALUE__b0 stays an ordinary descendant.
+        if (is_map && rel_str.find(DOC_VALUE_COLUMN_PATH) != std::string::npos) {
             size_t bucket = rel_str.rfind('b');
             uint32_t bucket_value = static_cast<uint32_t>(std::stoi(rel_str.substr(bucket + 1)));
             std::shared_ptr<ColumnReader> column_reader;

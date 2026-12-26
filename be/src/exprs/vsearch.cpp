@@ -147,6 +147,9 @@ Status collect_slot_search_input(const VSearchExpr& expr, const VSlotRef& slot_r
                     "SEARCH index unavailable for field '{}'", field_name);
         }
         RETURN_IF_ERROR(verify_missing_variant_path(*binding, column_index, index_context));
+        // A proven absent direct slot needs no sparse value read, even under NOT.
+        // Mark it with the other slots only once the whole SEARCH succeeds.
+        bundle->column_indexes.emplace_back(column_index);
         return Status::OK();
     }
 
