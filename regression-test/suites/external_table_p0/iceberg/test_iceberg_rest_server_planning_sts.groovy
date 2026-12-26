@@ -107,6 +107,10 @@ suite("test_iceberg_rest_server_planning_sts", "p0,external,iceberg,external_doc
                 upstream.setRequestProperty("Content-Type", "application/json")
                 upstream.doOutput = true
                 upstream.outputStream.withCloseable { it.write(exchange.requestBody.bytes) }
+            } else {
+                // JDK 17.0.2 HttpServer can close a keep-alive connection after HEAD or DELETE 204
+                // if the empty request stream has not reached EOF before sendResponseHeaders.
+                exchange.requestBody.close()
             }
             int status = upstream.responseCode
             def stream = status >= 400 ? upstream.errorStream : upstream.inputStream
