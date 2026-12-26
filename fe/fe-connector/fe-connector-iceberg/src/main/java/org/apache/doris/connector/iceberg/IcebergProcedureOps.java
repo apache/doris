@@ -24,6 +24,7 @@ import org.apache.doris.connector.iceberg.rewrite.RewriteDataFilePlanner;
 import org.apache.doris.connector.iceberg.rewrite.RewriteDataGroup;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
@@ -35,6 +36,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.kerberos.HadoopAuthenticator;
 
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
@@ -159,6 +161,12 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             throw new DorisConnectorException("Unsupported distributed iceberg procedure: " + procedureName);
         }
         IcebergTableHandle handle = (IcebergTableHandle) table;
+        // Older frontends pass the unresolved table handle and let each worker pin its own read.
+        if (session != null && session.getStatementScope() != ConnectorStatementScope.NONE
+                && !handle.hasRewriteSnapshot()) {
+            throw new DorisConnectorException(
+                    "The frontend must provide a shared Iceberg rewrite snapshot. Upgrade Doris FE.");
+        }
         IcebergRewriteDataFilesAction action = new IcebergRewriteDataFilesAction(
                 properties, partitionNames, whereCondition);
         action.validate();
@@ -258,8 +266,8 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             checkRestManifestWrite(table, IcebergExecuteActionFactory.REWRITE_DATA_FILES);
             IcebergWriterHelper.validateWriteFormat(table);
             IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
-            return planner.planAndOrganizeTasks(IcebergScanPlanning.requiresServerSideScanPlanning(table)
-                    ? table : wrapTableForProcedure(table));
+            return planRewriteGroups(IcebergScanPlanning.requiresServerSideScanPlanning(table)
+                    ? table : wrapTableForProcedure(table), handle, planner);
         };
         List<RewriteDataGroup> groups;
         if (context == null) {
@@ -289,6 +297,13 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             // These maintenance actions can create plaintext manifests even without a native data sink.
             IcebergEncryptionRead.checkRestWrite(table, IcebergCatalogProperties.of(properties).getFlavor(), context);
         }
+    }
+
+    private List<RewriteDataGroup> planRewriteGroups(Table table, IcebergTableHandle handle,
+            RewriteDataFilePlanner planner) {
+        Long snapshotId = handle.isSnapshotResolved() ? Long.valueOf(handle.getSnapshotId()) : null;
+        Schema schema = handle.requireRewriteSchema(table);
+        return planner.planAndOrganizeTasks(table, snapshotId, schema);
     }
 
     /**

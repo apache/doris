@@ -185,7 +185,7 @@ public class RewriteDataFilePlannerTest {
     }
 
     private static List<RewriteDataGroup> plan(Table table, RewriteDataFilePlanner.Parameters p) {
-        return new RewriteDataFilePlanner(p, ZoneOffset.UTC).planAndOrganizeTasks(table);
+        return new RewriteDataFilePlanner(p, ZoneOffset.UTC).planAndOrganizeTasks(table, null, table.schema());
     }
 
     private static int totalFiles(List<RewriteDataGroup> groups) {
@@ -213,6 +213,36 @@ public class RewriteDataFilePlannerTest {
     }
 
     // ---- planning / grouping --------------------------------------------------------------------------------
+
+    @Test
+    public void operationSnapshotKeepsBothFilesAndTheirDeletesAtTheReadVersion() throws Exception {
+        Table table = createV2Unpartitioned("pinned");
+        DataFile original = unpartFile("original.parquet", 1024L);
+        append(table, original);
+        long snapshot = table.currentSnapshot().snapshotId();
+        Schema schema = table.schema();
+        table.newRowDelta().addDeletes(positionDelete("new-delete.parquet", original.path().toString(), 1L))
+                .addRows(unpartFile("later.parquet", 1024L)).commit();
+        RewriteDataFilePlanner planner = new RewriteDataFilePlanner(rewriteAll(Long.MAX_VALUE, null), ZoneOffset.UTC);
+
+        try (CloseableIterable<FileScanTask> tasks = planner.planFileScanTasks(table, snapshot, schema)) {
+            Iterator<FileScanTask> iterator = tasks.iterator();
+            FileScanTask task = iterator.next();
+            Assertions.assertEquals(original.path().toString(), task.file().path().toString());
+            Assertions.assertTrue(task.deletes().isEmpty(), "a delete committed after the pin must not enter the read");
+            Assertions.assertFalse(iterator.hasNext(), "a later append must not enter the rewrite file set");
+        }
+        try (CloseableIterable<FileScanTask> tasks = planner.planFileScanTasks(table, null, table.schema())) {
+            int files = 0;
+            int deletes = 0;
+            for (FileScanTask task : tasks) {
+                files++;
+                deletes += task.deletes().size();
+            }
+            Assertions.assertEquals(2, files);
+            Assertions.assertEquals(1, deletes);
+        }
+    }
 
     @Test
     public void rewriteAllGroupsEveryFile() {
@@ -284,7 +314,7 @@ public class RewriteDataFilePlannerTest {
         RewriteDataFilePlanner planner = plannerWithTasks(
                 CloseableIterable.combine(Collections.emptyList(), () -> closed.set(true)));
 
-        Assertions.assertTrue(planner.planAndOrganizeTasks(null).isEmpty());
+        Assertions.assertTrue(planner.planAndOrganizeTasks(null, null, null).isEmpty());
         Assertions.assertTrue(closed.get(), "the Iceberg planning iterable must be closed after success");
     }
 
@@ -305,14 +335,14 @@ public class RewriteDataFilePlannerTest {
         RewriteDataFilePlanner planner = plannerWithTasks(
                 CloseableIterable.combine(failingTasks, () -> closed.set(true)));
 
-        Assertions.assertThrows(DorisConnectorException.class, () -> planner.planAndOrganizeTasks(null));
+        Assertions.assertThrows(DorisConnectorException.class, () -> planner.planAndOrganizeTasks(null, null, null));
         Assertions.assertTrue(closed.get(), "the Iceberg planning iterable must be closed after failure");
     }
 
     private static RewriteDataFilePlanner plannerWithTasks(CloseableIterable<FileScanTask> tasks) {
         return new RewriteDataFilePlanner(rewriteAll(1_000_000L, null), ZoneOffset.UTC) {
             @Override
-            CloseableIterable<FileScanTask> planFileScanTasks(Table ignored) {
+            CloseableIterable<FileScanTask> planFileScanTasks(Table ignored, Long snapshotId, Schema schema) {
                 return tasks;
             }
         };
@@ -517,7 +547,7 @@ public class RewriteDataFilePlannerTest {
         // hasEnoughContent fires alone (count > 1 && size 200 > target 150); size 200 <= max file size.
         List<RewriteDataGroup> groups = new RewriteDataFilePlanner(
                 new RewriteDataFilePlanner.Parameters(150L, 200L, 1000L, 100, false, 1_000_000L,
-                        Integer.MAX_VALUE, 0.3, 2L, null), ZoneOffset.UTC).planAndOrganizeTasks(t);
+                        Integer.MAX_VALUE, 0.3, 2L, null), ZoneOffset.UTC).planAndOrganizeTasks(t, null, t.schema());
 
         Assertions.assertEquals(1, groups.size());
         Assertions.assertEquals(2, totalFiles(groups));

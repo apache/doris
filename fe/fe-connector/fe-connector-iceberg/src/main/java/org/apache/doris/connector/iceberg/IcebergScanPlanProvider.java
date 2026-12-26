@@ -1602,10 +1602,14 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     private TableScan buildScan(Table table, IcebergTableHandle handle, Optional<ConnectorExpression> filter,
             ConnectorSession session) {
         Schema selectedSchema = handle.isSystemTable() ? table.schema() : pinnedSchema(table, handle);
-        // Keep the SDK's native Table.newScan implementation unless an actual historical schema needs the
-        // metadata-only snapshot fix; catalog-specific Table wrappers may provide their own scan behavior.
-        TableScan scan = !handle.isSystemTable() && !selectedSchema.sameSchema(table.schema())
-                ? SchemaAwareDataTableScan.newScan(table) : table.newScan();
+        TableScan scan;
+        if (handle.getRewriteFileScope() != null) {
+            scan = IcebergScanPlanning.newRewriteScan(table);
+        } else if (!handle.isSystemTable() && !selectedSchema.sameSchema(table.schema())) {
+            scan = SchemaAwareDataTableScan.newScan(table);
+        } else {
+            scan = table.newScan();
+        }
         // MVCC / time-travel pin: a tag/branch pins by REF (so a later commit to the ref is honored, legacy
         // parity), else by snapshot id (legacy createTableScan: useRef when info.getRef()!=null else useSnapshot).
         if (handle.hasSnapshotPin() && supportsSnapshotSelection(handle)) {
@@ -1673,21 +1677,17 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     /**
-     * The schema AS OF the handle's pinned schema id (for time-travel reads under schema evolution); the latest
-     * schema when there is no pinned id or it is absent from {@code table.schemas()} (defensive — legacy
-     * {@code IcebergUtils.getSchema} falls back to {@code table.schema()}).
+     * Resolves the schema pinned on the scan handle.
      *
-     * <p><b>INVARIANT (do not break):</b> this dict-schema selector MUST stay byte-identical — same
-     * {@code getSchemaId()} lookup, same silent fallback to {@code table.schema()} — to the SLOT-schema
-     * selector in {@code IcebergConnectorMetadata.getTableSchema(session, handle, snapshot)}. The field-id
-     * dict's top-level names must equal the BE StructNode scan-slot names; a divergence (e.g. hardening ONE
-     * side to throw-loud on a missing schemaId while the other silently falls back) would make them resolve
-     * DIFFERENT schemas → BE's unconditional {@code children.at(name)} std::out_of_range-SIGABRTs the whole BE
-     * on a schema-evolved time-travel read. Because {@code schemas()} is append-only and the {@code schemaId}
-     * is the atomic pin threaded into both sides, they resolve the same schema by construction TODAY — keep it
-     * that way (reverify #65185 L16).</p>
+     * <p>For ordinary scans, keep the fallback to the latest schema aligned with the slot schema in
+     * {@code IcebergConnectorMetadata.getTableSchema(session, handle, snapshot)} so field-id dictionary names
+     * match the scan slots. A rewrite must reject an unavailable pinned schema before producing scan ranges:
+     * its shared writer can still have that schema even when the worker's reader can no longer load it.</p>
      */
     private static Schema pinnedSchema(Table table, IcebergTableHandle handle) {
+        if (handle.getRewriteFileScope() != null) {
+            return handle.requireRewriteSchema(table);
+        }
         long schemaId = handle.getSchemaId();
         if (schemaId >= 0) {
             Schema pinned = table.schemas().get((int) schemaId);
