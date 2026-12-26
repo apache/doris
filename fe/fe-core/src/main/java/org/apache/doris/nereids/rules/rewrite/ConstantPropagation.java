@@ -76,6 +76,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -472,8 +473,7 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
             return replaceOrConstants((Or) expression, useInnerInfer, context, parentEqualSet, parentConstants);
         } else if (!parentConstants.isEmpty()
                 && expression.anyMatch(e -> e instanceof Slot && parentConstants.containsKey(e))) {
-            Expression newExpr = ExpressionUtils.replaceIf(
-                    expression, parentConstants, this::canReplaceExpression, true);
+            Expression newExpr = replaceConstantSlots(expression, parentConstants);
             if (!newExpr.equals(expression)) {
                 newExpr = FoldConstantRule.evaluate(newExpr, context);
             }
@@ -576,6 +576,22 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         return true;
     }
 
+    private Expression replaceConstantSlots(Expression expression, Map<Slot, Literal> constants) {
+        Predicate<Expression> canReplace = this::canReplaceExpression;
+        return expression.rewriteDownShortCircuitDown(node -> {
+            if (node instanceof MultiMatch && ((MultiMatch) node).hasVariantSearchColumn()) {
+                // A new node stops traversal into indexed search columns, even when the mode is unchanged.
+                List<Expression> args = Lists.newArrayList(node.children());
+                for (int i = args.size() - 2; i < args.size(); i++) {
+                    args.set(i, replaceConstantSlots(args.get(i), constants));
+                }
+                return node.withChildren(args);
+            }
+            Literal value = constants.get(node);
+            return value == null ? node : value;
+        }, canReplace, true);
+    }
+
     private boolean canReplaceExpression(Expression expression) {
         // 'a is not null', EliminateOuterJoin will call TypeUtils.isNotNull
         if (ExpressionUtils.isGeneratedNotNull(expression)) {
@@ -584,9 +600,7 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
 
         // "https://doris.apache.org/docs/sql-manual/basic-element/operators/conditional-operators
         // /full-text-search-operators", the match function require left is a slot, not a literal.
-        // Replacing s in s = 'alpha' AND multi_match(v, s, ...) would discard its index slot.
-        if (expression instanceof Match
-                || (expression instanceof MultiMatch && ((MultiMatch) expression).hasVariantSearchColumn())) {
+        if (expression instanceof Match) {
             return false;
         }
 
