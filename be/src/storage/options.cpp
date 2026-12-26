@@ -240,7 +240,9 @@ Status parse_conf_cache_paths(const std::string& config_path, std::vector<CacheP
             } else {
                 total_size = 0;
                 LOG(WARNING) << "[FileCache] the value of " << CACHE_TOTAL_SIZE.c_str()
-                             << " is not int64: " << value.GetString() << " , use 0 as default";
+                             << " is not int64: "
+                             << (value.IsString() ? value.GetString() : "<non-string>")
+                             << " , use 0 as default";
             }
         }
         if (config::enable_file_cache_query_limit) {
@@ -251,12 +253,18 @@ Status parse_conf_cache_paths(const std::string& config_path, std::vector<CacheP
                 } else {
                     query_limit_bytes = 0;
                     LOG(WARNING) << "[FileCache] the value of " << CACHE_QUERY_LIMIT_SIZE.c_str()
-                                 << " is not int64: " << value.GetString() << " , use 0 as default";
+                                 << " is not int64: "
+                                 << (value.IsString() ? value.GetString() : "<non-string>")
+                                 << " , use 0 as default";
                 }
             }
         }
         if (total_size < 0 || (config::enable_file_cache_query_limit && query_limit_bytes < 0)) {
             return Status::InvalidArgument("total_size or query_limit should not less than zero");
+        }
+        if (storage == CACHE_STORAGE_MEMORY && total_size == 0) {
+            return Status::InvalidArgument(
+                    "memory file cache requires a positive total_size, but it is missing or zero");
         }
 
         // percent
