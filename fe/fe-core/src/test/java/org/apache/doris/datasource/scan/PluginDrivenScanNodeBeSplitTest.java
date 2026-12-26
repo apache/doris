@@ -45,6 +45,7 @@ import org.apache.doris.connector.spi.scan.ScanNodePropertiesResult;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.datasource.split.PluginDrivenSplit;
 import org.apache.doris.datasource.split.SplitAssignment;
+import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
@@ -218,6 +219,34 @@ public class PluginDrivenScanNodeBeSplitTest {
                 Assertions.assertEquals(vend ? "scan" : "table", params.getProperties().get("access"));
                 Assertions.assertEquals("host", params.getProperties().get("endpoint"));
                 Assertions.assertEquals("table", defaults.get("access"));
+            }
+        }
+    }
+
+    @Test
+    public void eagerParquetCredentialsUseFinalS3Identity() throws Exception {
+        SessionVariable variables = new SessionVariable();
+        variables.enableExternalTableBatchMode = false;
+        Map<String, String> effective = Map.of("AWS_ENDPOINT", "bucket.example", "AWS_ACCESS_KEY", "ak",
+                "AWS_SECRET_KEY", "sk", "AWS_TOKEN", "renewed");
+        for (boolean hasEndpoint : List.of(true, false)) {
+            try (Fixture fixture = new Fixture(variables)) {
+                TFileScanRangeParams params = Deencapsulation.getField(fixture.node, "params");
+                Map<String, String> defaults = hasEndpoint
+                        ? Map.of("AWS_ENDPOINT", "bucket.example", "AWS_ACCESS_KEY", "ak",
+                                "AWS_SECRET_KEY", "sk", "AWS_TOKEN", "expired",
+                                FsCacheKeys.FS_CACHE_KEY_PROPERTY, "old")
+                        : Map.of();
+                params.setProperties(defaults);
+                fixture.ranges = request -> {
+                    request.getScanContext().setStorageCredentialOverrides(
+                            hasEndpoint ? Map.of("AWS_TOKEN", "renewed") : effective);
+                    return fileRanges(request, 16 * MB, 16 * MB);
+                };
+                Assertions.assertFalse(placeOnBackends(fixture, variables, 1).isEmpty());
+                Assertions.assertEquals(FsCacheKeys.fingerprintOf("s3", effective),
+                        params.getProperties().get(FsCacheKeys.FS_CACHE_KEY_PROPERTY));
+                Assertions.assertEquals(hasEndpoint ? "expired" : null, defaults.get("AWS_TOKEN"));
             }
         }
     }

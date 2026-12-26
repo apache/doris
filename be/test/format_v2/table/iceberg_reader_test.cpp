@@ -10781,6 +10781,56 @@ static void check_residual_values(const std::string& path, FileFormat format,
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST(IcebergResidualTest, HiddenIdentityPartitionUsesSplitValueBeforeFileValueOrDefault) {
+    test::ScopedTempDirectory directory("iceberg-residual-identity");
+    const auto path = (directory.path() / "data.parquet").string();
+    const auto missing = (directory.path() / "missing.parquet").string();
+    ASSERT_NO_FATAL_FAILURE(
+            write_two_int_parquet_file(path, "id", {1, 2, 3}, 1, "part", {42, 42, 42}, 2));
+    ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(missing, "id", {1, 2, 3}, 1));
+    auto params = make_local_parquet_scan_params();
+    params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+    params.__set_current_schema_id(100);
+    const auto key = external_schema_field(
+            "part", 2, {}, std::nullopt, external_primitive_type(TPrimitiveType::INT), false, true);
+    params.__set_history_schema_info({external_schema(100, {external_schema_field("id", 1), key})});
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("iceberg_residual_partition");
+    io::FileReaderStats stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&stats, &cache_stats);
+    iceberg::IcebergTableReader reader;
+    ASSERT_NO_FATAL_FAILURE(
+            init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile));
+    const auto check = [&](const std::string& file, bool is_null,
+                           const TIcebergResidualExpr& filter,
+                           const std::vector<int32_t>& expected) {
+        auto split = build_split_options(file);
+        split.current_range.__set_columns_from_path_keys({"part"});
+        split.current_range.__set_columns_from_path({is_null ? "" : "43"});
+        split.current_range.__set_columns_from_path_is_null({is_null});
+        auto desc = make_iceberg_table_format_desc(file, {}, 3);
+        desc.iceberg_params.__set_residual_expr(filter);
+        split.current_range.__set_table_format_params(desc);
+        ASSERT_TRUE(reader.prepare_split(split).ok());
+        EXPECT_EQ(read_iceberg_ids(&reader, columns), expected);
+    };
+    const auto eq43 = make_int_cmp_residual(TIcebergResidualOp::EQ, 2, 43);
+    check(missing, false, eq43, {1, 2, 3});
+    check(path, false, eq43, {1, 2, 3});
+    check(path, true, make_int_cmp_residual(TIcebergResidualOp::EQ, 2, 42), {});
+
+    TIcebergResidualNode node;
+    node.__set_op(TIcebergResidualOp::IS_NULL);
+    node.__set_field_id(2);
+    TIcebergResidualExpr is_null;
+    is_null.__set_nodes({node});
+    check(path, true, is_null, {1, 2, 3});
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST(IcebergResidualTest, MissingOptionalColumnWithoutDefaultIsNull) {
     test::ScopedTempDirectory directory("iceberg-residual-missing-optional");
     const auto path = (directory.path() / "data.parquet").string();
@@ -11054,9 +11104,10 @@ TEST(IcebergResidualTest, ResidualDisablesCountPushdown) {
             make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
 
     iceberg::IcebergTableReader reader;
-    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+    ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile,
+                                                FileFormat::PARQUET,
+                                                /*count_star_projection_only=*/true));
     reader._push_down_agg_type = TPushAggOp::type::COUNT;
-    reader._push_down_count_columns = std::vector<GlobalIndex>();
 
     auto split = build_split_options(data_path);
     auto desc = make_iceberg_table_format_desc(data_path, {}, 2);

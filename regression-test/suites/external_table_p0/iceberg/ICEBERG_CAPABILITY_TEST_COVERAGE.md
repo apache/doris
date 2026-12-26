@@ -154,15 +154,18 @@ returns 1 and 2 for an unfiltered query, and only 2 for `WHERE id > 1`.
 - Doris sends the snapshot and projection. SQL predicates stay in Doris. A REST service
   that resolves filter names against the current schema can drop valid files after a
   rename, even for a pinned snapshot. FE prunes the returned tasks using their
-  partitions and available file metrics. Selective queries may still transfer more
-  tasks from the server.
+  partitions and available file metrics. The profile counter `sql_filter_pruned_tasks`
+  counts tasks that FE skipped because of SQL predicates. It excludes tasks with a
+  constant false server residual. Selective queries may still transfer more tasks
+  from the server.
 - Data-table reads support top-level scalar comparisons, null checks, IN and boolean
   combinations. All eligible backends must advertise `iceberg-scan-residual` for a
   nontrivial filter. Filtered scans also use a distinct plan node so that an older
   backend cannot ignore an optional field after a restart. Unsupported expressions
   fail the query.
 - Scan credentials must cover the paths of all selected data and delete files with
-  one effective configuration. Without them, the table's storage settings apply.
+  one effective configuration. Only plans with executable tasks and no scan credentials
+  need the table's storage settings, including any renewal of vended credentials.
 - The SDK polls and fetches batches synchronously from the caller's perspective.
   Cancellation releases the plan once the SDK returns control. File tasks are
   buffered in FE before dispatch.

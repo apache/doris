@@ -1163,6 +1163,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         List<String> plannedRawPaths = new ArrayList<>();
         int taskCount = 0;
         int nonTrivialResidualCount = 0;
+        int sqlFilterPrunedTasks = 0;
         IcebergScanCredentialResolver.ExtractedCredentials extractedCreds;
         scanContext.checkCancelled();
         try (CloseableIterable<FileScanTask> iterable = scan.planFiles();
@@ -1182,7 +1183,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 }
                 IcebergResidualConverter.ConversionResult residualResult =
                         IcebergResidualConverter.convert(task.residual(), scanSchema, qualifiedTable);
-                if (residualResult.isAlwaysFalse() || !mayMatch.test(task)) {
+                if (residualResult.isAlwaysFalse()) {
+                    continue;
+                }
+                if (!mayMatch.test(task)) {
+                    sqlFilterPrunedTasks++;
                     continue;
                 }
                 TIcebergResidualExpr residualExpr = residualResult.getExpr();
@@ -1205,26 +1210,26 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         }
         scanContext.checkCancelled();
 
-        // Resolve scan-scoped credentials after planning using the same URI normalizer as BE paths.
-        Map<String, String> tableVendedToken = context != null
-                ? extractVendedToken(table, restVendedCredentialsEnabled()) : Collections.emptyMap();
-        Map<String, String> scanRawToken = IcebergScanCredentialResolver.resolveForPaths(
-                extractedCreds, plannedRawPaths, token -> newUriNormalizer(table, token), qualifiedTable);
-        Map<String, String> effectiveToken = extractedCreds.isScanScoped() ? scanRawToken : tableVendedToken;
+        // Table credentials may trigger a REST renewal. A plan with its own credentials
+        // must not depend on that renewal, and an empty plan needs no storage access.
+        Map<String, String> effectiveToken = Collections.emptyMap();
+        if (extractedCreds.isScanScoped()) {
+            effectiveToken = IcebergScanCredentialResolver.resolveForPaths(
+                    extractedCreds, plannedRawPaths, token -> newUriNormalizer(table, token), qualifiedTable);
+        } else if (context != null && !keptTasks.isEmpty()) {
+            effectiveToken = extractVendedToken(table, restVendedCredentialsEnabled());
+        }
         UnaryOperator<String> uriNormalizer = newUriNormalizer(table, effectiveToken);
-        Map<String, String> backendCredentialOverrides = Collections.emptyMap();
-        if (extractedCreds.isScanScoped() && !keptTasks.isEmpty()) {
-            backendCredentialOverrides = context == null ? Collections.emptyMap()
-                    : storage().vendStorageCredentials(scanRawToken);
-            if (backendCredentialOverrides.isEmpty()) {
-                throw new DorisConnectorException("Cannot normalize Iceberg scan credentials for " + qualifiedTable);
-            }
-            // A static access key pair must not inherit a previous identity's session token.
-            if (backendCredentialOverrides.containsKey("AWS_ACCESS_KEY")
-                    && !backendCredentialOverrides.containsKey("AWS_TOKEN")) {
-                backendCredentialOverrides = new HashMap<>(backendCredentialOverrides);
-                backendCredentialOverrides.put("AWS_TOKEN", "");
-            }
+        Map<String, String> backendCredentialOverrides = context == null || effectiveToken.isEmpty()
+                ? Collections.emptyMap() : storage().vendStorageCredentials(effectiveToken);
+        if (extractedCreds.isScanScoped() && !keptTasks.isEmpty() && backendCredentialOverrides.isEmpty()) {
+            throw new DorisConnectorException("Cannot normalize Iceberg scan credentials for " + qualifiedTable);
+        }
+        // A static access key pair must not inherit a previous identity's session token.
+        if (backendCredentialOverrides.containsKey("AWS_ACCESS_KEY")
+                && !backendCredentialOverrides.containsKey("AWS_TOKEN")) {
+            backendCredentialOverrides = new HashMap<>(backendCredentialOverrides);
+            backendCredentialOverrides.put("AWS_TOKEN", "");
         }
 
         long fileSplitSize = sessionLong(session, FILE_SPLIT_SIZE, 0L);
@@ -1256,7 +1261,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
 
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         recordServerScanProfile(session, qualifiedTable, elapsedMs, taskCount,
-                ranges.size(), extractedCreds, nonTrivialResidualCount);
+                ranges.size(), extractedCreds, nonTrivialResidualCount, sqlFilterPrunedTasks);
         LOG.debug("Iceberg server-side planScan produced {} ranges ({} tasks, scanCreds={}, residuals={}) for {}",
                 ranges.size(), taskCount, extractedCreds.isScanScoped(),
                 nonTrivialResidualCount, qualifiedTable);
@@ -1310,7 +1315,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
 
     private void recordServerScanProfile(ConnectorSession session, String tableName, long elapsedMs,
             int taskCount, int splitCount, IcebergScanCredentialResolver.ExtractedCredentials credentials,
-            int residualCount) {
+            int residualCount, int sqlFilterPrunedTasks) {
         if (session == null) {
             return;
         }
@@ -1323,6 +1328,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         rendered.put("planning_mode", "server");
         rendered.put("planning", IcebergScanProfileReporter.prettyMs(elapsedMs));
         rendered.put("file_scan_tasks", String.valueOf(taskCount));
+        rendered.put("sql_filter_pruned_tasks", String.valueOf(sqlFilterPrunedTasks));
         rendered.put("splits", String.valueOf(splitCount));
         rendered.put("scan_scoped_credentials", String.valueOf(credentials.isScanScoped()));
         if (credentials.planFingerprint() != null) {
@@ -2972,7 +2978,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // Labels are carried in the task and an empty pin produces no ranges. Neither should
         // depend on a storage credential request. Table admission above still applies to both.
         boolean emptyScan = iceHandle.isResolvedEmptySnapshot() && !isSnapshotIndependentSystemTable(iceHandle);
-        if (context != null && !emptyScan && !IcebergLabelsSysTable.isLabels(iceHandle)) {
+        // Server plans choose between scan and table credentials only after task enumeration.
+        if (context != null && !serverPlanned && !emptyScan && !IcebergLabelsSysTable.isLabels(iceHandle)) {
             Map<String, String> vendedBeProps =
                     storage().vendStorageCredentials(extractVendedToken(table, restVendedCredentialsEnabled()));
             vendedBeProps.forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));

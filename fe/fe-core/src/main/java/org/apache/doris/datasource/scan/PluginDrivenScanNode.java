@@ -2064,6 +2064,10 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             Map<String, String> storage = params.isSetProperties()
                     ? new HashMap<>(params.getProperties()) : new HashMap<>();
             storage.putAll(overrides);
+            // prepareScanRangeParams fingerprinted the table identity before eager planning.
+            if (getFileFormatType() == TFileFormatType.FORMAT_PARQUET) {
+                setNativeS3CacheKey(storage);
+            }
             params.setProperties(storage);
         }
 

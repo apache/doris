@@ -1871,8 +1871,8 @@ Status IcebergTableReader::_resolve_missing_equality_delete_key(
     return Status::OK();
 }
 
-// Hidden equality keys have no scanner slot. Bind an identity constant to its current
-// top-level source ID before looking in the data file, which may omit that column.
+// Hidden equality keys and residual fields have no scanner slot. Bind the split
+// constant to its current source ID before consulting the file schema.
 static Status identity_partition_key(const TFileScanRangeParams* params,
                                      const TFileRangeDesc& range, int32_t field_id,
                                      const DataTypePtr& type, RuntimeState* state,
@@ -2478,7 +2478,7 @@ Status IcebergTableReader::_append_residual_predicate(format::FileScanRequest* r
     std::vector<format::IcebergResidualPredicate::CompiledNode> compiled_nodes;
     compiled_nodes.reserve(thrift_nodes.size());
     std::vector<VExprSPtr> column_exprs;
-    bool has_missing_column = false;
+    bool has_constant_operand = false;
     size_t cursor = 0;
 
     auto resolve_leaf_column = [&](int32_t field_id, const DataTypePtr& fallback_type,
@@ -2499,6 +2499,16 @@ Status IcebergTableReader::_append_residual_predicate(format::FileScanRequest* r
                     "Iceberg residual field id {} is absent from current and historical table "
                     "schema metadata",
                     field_id);
+        }
+        // A residual may reference an unprojected identity column. Its split value
+        // takes precedence over a physical column or an initial default.
+        std::optional<Field> partition;
+        RETURN_IF_ERROR(identity_partition_key(_scan_params, _current_file_range_desc, field_id,
+                                               table_field->type, _runtime_state, &partition));
+        if (partition.has_value()) {
+            *col_expr = VLiteral::create_shared(make_nullable(table_field->type), *partition);
+            has_constant_operand = true;
+            return Status::OK();
         }
         const format::ColumnDefinition* data_field = nullptr;
         if (mapping_mode() == format::TableColumnMappingMode::BY_NAME) {
@@ -2530,13 +2540,13 @@ Status IcebergTableReader::_append_residual_predicate(format::FileScanRequest* r
                         !mapping.file_local_id.has_value() && mapping.constant_index.has_value() &&
                         proj.default_expr != nullptr) {
                         *col_expr = proj.default_expr->root();
-                        has_missing_column = true;
+                        has_constant_operand = true;
                         return Status::OK();
                     }
                 }
             }
         }
-        has_missing_column = true;
+        has_constant_operand = true;
         RETURN_IF_ERROR(build_iceberg_missing_key_default(
                 {*table_field}, supports_iceberg_scan_semantics_v2(_scan_params), col_expr));
         // An absent optional field without an initial default still needs an operand for IS NULL.
@@ -2693,7 +2703,7 @@ Status IcebergTableReader::_append_residual_predicate(format::FileScanRequest* r
                 "Iceberg residual expression has {} trailing unconsumed nodes",
                 thrift_nodes.size() - cursor);
     }
-    if (has_missing_column && request->predicate_columns.empty()) {
+    if (has_constant_operand && request->predicate_columns.empty()) {
         _append_equality_delete_row_count_carrier(request);
     }
     auto predicate = format::IcebergResidualPredicate::create_shared(std::move(compiled_nodes));

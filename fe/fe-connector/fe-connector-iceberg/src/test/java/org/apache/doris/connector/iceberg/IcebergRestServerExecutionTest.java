@@ -133,18 +133,20 @@ public class IcebergRestServerExecutionTest {
 
     @Test
     public void synchronousCompletedPlanWithResidualAndHiddenColumn() throws Exception {
-        String completedBody = "{"
-                + "\"status\":\"completed\","
-                + "\"plan-id\":\"plan-sync-1\","
-                + "\"file-scan-tasks\":["
-                + "{\"data-file\":{\"content\":\"data\",\"file-path\":\"s3://bucket/db/t/f1.parquet\","
-                + "\"file-format\":\"PARQUET\",\"spec-id\":0,\"record-count\":4,\"file-size-in-bytes\":100},"
-                + "\"residual-filter\":{\"type\":\"lt-eq\",\"term\":\"id\",\"value\":2}},"
-                + "{\"data-file\":{\"content\":\"data\",\"file-path\":\"s3://bucket/db/t/f2.parquet\","
-                + "\"file-format\":\"PARQUET\",\"spec-id\":0,\"record-count\":4,\"file-size-in-bytes\":100},"
-                + "\"residual-filter\":false}"
-                + "]}";
-        try (RestFixture fixture = new RestFixture(PlanMode.custom(completedBody))) {
+        String completedBody = """
+                {"status":"completed","plan-id":"plan-sync-1","file-scan-tasks":[
+                  {"data-file":{"content":"data","file-path":"s3://bucket/db/t/f1.parquet",
+                    "file-format":"PARQUET","spec-id":0,"record-count":4,"file-size-in-bytes":100},
+                    "residual-filter":{"type":"lt-eq","term":"id","value":2}},
+                  {"data-file":{"content":"data","file-path":"s3://bucket/db/t/f2.parquet",
+                    "file-format":"PARQUET","spec-id":0,"record-count":4,"file-size-in-bytes":100},
+                    "residual-filter":false},
+                  {"data-file":{"content":"data","file-path":"s3://bucket/db/t/f3.parquet",
+                    "file-format":"PARQUET","spec-id":1,"partition":[0],"record-count":4,"file-size-in-bytes":100},
+                    "residual-filter":true}]}
+                """;
+        try (RestFixture fixture = new RestFixture(true, PlanMode.custom(completedBody),
+                table -> table.updateSpec().addField("id").commit())) {
             Table table = fixture.load();
             RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
             ops.table = table;
@@ -174,7 +176,7 @@ public class IcebergRestServerExecutionTest {
             Assertions.assertEquals(table.currentSnapshot().snapshotId(), submitted.snapshotId());
             Assertions.assertEquals(List.of("name"), submitted.select());
             Assertions.assertEquals("true", submitted.filter().toString());
-            // f2 had residual=false and must be pruned; f1 keeps id <= 2 residual.
+            // f1 lacks metrics and keeps its residual. The server rejects f2. Only SQL id > 0 prunes f3.
             Assertions.assertEquals(1, ranges.size());
             IcebergScanRange range = (IcebergScanRange) ranges.get(0);
             Assertions.assertEquals("s3://bucket/db/t/f1.parquet", range.getPath().orElseThrow());
@@ -189,7 +191,10 @@ public class IcebergRestServerExecutionTest {
             Assertions.assertEquals(1, profiles.size());
             Map<String, String> metrics = profiles.get(0).getMetrics();
             Assertions.assertEquals("server", metrics.get("planning_mode"));
-            Assertions.assertEquals("2", metrics.get("file_scan_tasks"));
+            Assertions.assertEquals("3", metrics.get("file_scan_tasks"));
+            Assertions.assertEquals("1", metrics.get("sql_filter_pruned_tasks"));
+            Assertions.assertEquals("1", metrics.get("residual_tasks"));
+            Assertions.assertEquals("1", metrics.get("splits"));
             Assertions.assertEquals("false", metrics.get("scan_scoped_credentials"));
             Assertions.assertFalse(metrics.containsKey(IcebergScanCredentialResolver.REST_SCAN_PLAN_ID_KEY));
 
@@ -547,6 +552,47 @@ public class IcebergRestServerExecutionTest {
     }
 
     @Test
+    public void tableCredentialsAreReadOnlyForExecutablePlansWithoutScanCredentials() throws Exception {
+        String task = """
+                {"data-file":{"content":"data","file-path":"s3://bucket/db/t/f.parquet",
+                 "file-format":"PARQUET","spec-id":0,"record-count":4,"file-size-in-bytes":100},
+                 "residual-filter":true}
+                """;
+        for (boolean empty : List.of(false, true)) {
+            String plan = """
+                    {"status":"completed","file-scan-tasks":[%s]}
+                    """.formatted(empty ? "" : task);
+            try (RestFixture fixture = new RestFixture(PlanMode.custom(plan))) {
+                Table table = fixture.load();
+                RecordingFileIO io = fixture.io(table);
+                RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+                ops.table = table;
+                RecordingConnectorContext ctx = new RecordingConnectorContext();
+                ctx.vendConverter = raw -> Map.of("AWS_TOKEN", raw.get("s3.session-token"));
+                IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                        vendedRestProperties(), ignored -> ops, ctx, null, null);
+                IcebergTableHandle handle = new IcebergTableHandle("db", "t");
+                io.setCredentials(List.of(StorageCredential.create("s3://bucket/", Map.of("s3.session-token", "old"))));
+                provider.getScanNodeProperties(null, handle, List.of(), Optional.empty());
+                Assertions.assertEquals(0, io.credentialReads.get());
+                io.setCredentials(List.of(StorageCredential.create("s3://bucket/",
+                        Map.of("s3.session-token", "renewed"))));
+                ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of())
+                        .backendCapabilities(RESIDUAL_CAPS).build();
+                Assertions.assertEquals(empty ? 0 : 1, provider.planScan(null, request).size());
+                Assertions.assertEquals(empty ? 0 : 1, io.credentialReads.get());
+                Assertions.assertEquals(empty ? Map.of() : Map.of("AWS_TOKEN", "renewed"),
+                        request.getScanContext().getStorageCredentialOverrides());
+            }
+        }
+    }
+
+    private static IcebergCatalogProperties vendedRestProperties() {
+        return IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "rest", "rest.auth.type", "none",
+                "iceberg.rest.vended-credentials-enabled", "true"));
+    }
+
+    @Test
     public void scanScopedCredentialsOverrideParamsAndSurviveSelfJoinReuse() throws Exception {
         String credBody = "{"
                 + "\"status\":\"completed\","
@@ -567,7 +613,7 @@ public class IcebergRestServerExecutionTest {
             RecordingConnectorContext ctx = new RecordingConnectorContext();
             ctx.vendedBeProps = Map.of("AWS_ACCESS_KEY", "scan-ak", "AWS_SECRET_KEY", "scan-sk");
             IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
-                    IcebergCatalogProperties.of(Map.of()), ignored -> ops, ctx, null, null);
+                    vendedRestProperties(), ignored -> ops, ctx, null, null);
             TestStatementScope scope = new TestStatementScope();
             ConnectorSession session = new ConnectorSession() {
                 @Override
@@ -645,6 +691,7 @@ public class IcebergRestServerExecutionTest {
             Assertions.assertTrue(cancelled.getScanContext().getStorageCredentialOverrides().isEmpty());
             Assertions.assertEquals(1, fixture.planRequests.get(), "self-join should reuse planned tasks once");
             Assertions.assertEquals(0, fixture.io(table).reads.get());
+            Assertions.assertEquals(0, fixture.io(table).credentialReads.get());
             Map<String, String> metrics = provider.collectScanProfiles(session).get(0).getMetrics();
             Assertions.assertTrue(metrics.get("plan_fingerprint").matches("[0-9a-f]{16}"));
             Assertions.assertFalse(metrics.toString().contains("plan-cred-1"));
@@ -868,6 +915,7 @@ public class IcebergRestServerExecutionTest {
     /** FileIO that forbids any local metadata reads and records scan-scoped credentials from the SDK. */
     public static class RecordingFileIO implements FileIO, SupportsStorageCredentials {
         private final AtomicInteger reads = new AtomicInteger();
+        private final AtomicInteger credentialReads = new AtomicInteger();
         private Map<String, String> properties = Collections.emptyMap();
         private List<StorageCredential> credentials = Collections.emptyList();
 
@@ -888,6 +936,7 @@ public class IcebergRestServerExecutionTest {
 
         @Override
         public List<StorageCredential> credentials() {
+            credentialReads.incrementAndGet();
             return credentials;
         }
 
