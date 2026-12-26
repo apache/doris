@@ -252,37 +252,6 @@ Status append_sparse_array_column(ColumnWriter* writer, const ColumnPtr& values_
     return writer->append(*full_column, 0, total_rows);
 }
 
-Status append_sparse_scalar_column(const TabletColumn& tablet_column, ColumnWriter* writer,
-                                   const ColumnPtr& values_column, std::span<const uint32_t> rowids,
-                                   size_t total_rows) {
-    auto append_gap = [&](size_t gap) -> Status {
-        if (gap == 0) {
-            return Status::OK();
-        }
-        DORIS_CHECK(tablet_column.is_nullable());
-        return writer->append_nulls(gap);
-    };
-
-    size_t next_row = 0;
-    size_t value_index = 0;
-    while (value_index < rowids.size()) {
-        const size_t row = rowids[value_index];
-        DORIS_CHECK_GE(row, next_row);
-        RETURN_IF_ERROR(append_gap(row - next_row));
-
-        size_t run_length = 1;
-        while (value_index + run_length < rowids.size() &&
-               rowids[value_index + run_length] == row + run_length) {
-            ++run_length;
-        }
-        RETURN_IF_ERROR(writer->append(*values_column, value_index, run_length));
-        value_index += run_length;
-        next_row = row + run_length;
-    }
-    RETURN_IF_ERROR(append_gap(total_rows - next_row));
-    return Status::OK();
-}
-
 } // namespace
 
 #ifdef BE_TEST
@@ -321,11 +290,8 @@ Status append_sparse_column(const TabletColumn& tablet_column, ColumnWriter* wri
         // append_nulls only writes column data and leaves the inverted index inconsistent.
         return append_sparse_array_column(writer, values_column, rowids, total_rows);
     }
-    if (rowids.empty()) {
-        DORIS_CHECK(tablet_column.is_nullable());
-        return writer->append_nulls(total_rows);
-    }
-    return append_sparse_scalar_column(tablet_column, writer, values_column, rowids, total_rows);
+    DORIS_CHECK(tablet_column.is_nullable() || rowids.size() == total_rows);
+    return writer->append_sparse_scalar(*values_column, rowids, 0, total_rows);
 }
 
 void maybe_remove_root_jsonb_with_empty_defaults(MutableColumnPtr* root_column, size_t num_rows,

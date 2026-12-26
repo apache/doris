@@ -21,6 +21,8 @@
 
 #include "core/assert_cast.h"
 #include "core/column/column_nullable.h"
+#include "storage/segment/column_writer.h"
+#include "storage/types.h"
 
 namespace doris {
 
@@ -60,20 +62,48 @@ Status SparseFlushOutput::create(Columns columns,
     return Status::OK();
 }
 
-Status SparseFlushOutput::materialize(size_t cid, size_t row_pos, size_t num_rows,
-                                      const IColumn& prototype, MutableColumnPtr* result) const {
+Status SparseFlushOutput::_validate_range(size_t cid, size_t row_pos, size_t num_rows,
+                                          const IColumn& prototype) const {
     if (!has_column(cid)) {
         return Status::InvalidArgument("column {} has no sparse flush attachment", cid);
     }
     const auto& sparse = *_columns[cid];
-    if (!prototype.is_nullable()) {
+    const auto* nullable = check_and_get_column<ColumnNullable>(prototype);
+    if (!nullable) {
         return Status::InvalidArgument("sparse flush prototype is not nullable, cid={}", cid);
+    }
+    // A mismatched attachment would otherwise pass the wrong physical type to
+    // the storage converter, or copy incompatible values into the prototype.
+    if (!nullable->get_nested_column().structure_equals(*sparse.values)) {
+        return Status::InvalidArgument("sparse flush values do not match prototype, cid={}", cid);
     }
     if (row_pos > sparse.row_count || num_rows > sparse.row_count - row_pos) {
         return Status::InvalidArgument(
                 "invalid sparse flush range cid={}, pos={}, rows={}, total={}", cid, row_pos,
                 num_rows, sparse.row_count);
     }
+    return Status::OK();
+}
+
+Status SparseFlushOutput::append_to(size_t cid, size_t row_pos, size_t num_rows,
+                                    const IColumn& prototype,
+                                    segment_v2::ColumnWriter& writer) const {
+    RETURN_IF_ERROR(_validate_range(cid, row_pos, num_rows, prototype));
+    // ARRAY gaps must update offsets and indexes together, which scalar
+    // append_nulls cannot do. Only nullable scalar values have attachments.
+    if (!writer.is_nullable() || !is_scalar_type(writer.get_column()->type())) {
+        return Status::InvalidArgument("expected nullable scalar sparse flush writer, cid={}", cid);
+    }
+    const auto& sparse = *_columns[cid];
+    RETURN_IF_ERROR_OR_CATCH_EXCEPTION(
+            writer.append_sparse_scalar(*sparse.values, sparse.rowids, row_pos, num_rows));
+    return Status::OK();
+}
+
+Status SparseFlushOutput::materialize(size_t cid, size_t row_pos, size_t num_rows,
+                                      const IColumn& prototype, MutableColumnPtr* result) const {
+    RETURN_IF_ERROR(_validate_range(cid, row_pos, num_rows, prototype));
+    const auto& sparse = *_columns[cid];
     auto dense = prototype.clone_empty();
     auto& nullable = assert_cast<ColumnNullable&>(*dense);
     nullable.reserve(num_rows);

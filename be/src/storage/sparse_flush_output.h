@@ -29,8 +29,12 @@
 
 namespace doris {
 
-// Flush-only attachment. It never crosses the segment file boundary: a writer materializes one
-// requested range into a normal nullable column and releases it immediately after append.
+namespace segment_v2 {
+class ColumnWriter;
+}
+
+// The attachment exists only during flush. The segment writer appends value runs
+// and NULL gaps directly to the same pages and indexes used by dense columns.
 // Common storage skeleton used by both MemTable's input-side sidecar and the final output-side
 // attachment. Row ids are meaningful only in the owning object's coordinate space: input row ids
 // in SparseNullableSidecar, sorted output row ids in SparseFlushOutput.
@@ -50,12 +54,17 @@ public:
 
     bool has_column(size_t cid) const { return cid < _columns.size() && _columns[cid] != nullptr; }
 
+    Status append_to(size_t cid, size_t row_pos, size_t num_rows, const IColumn& prototype,
+                     segment_v2::ColumnWriter& writer) const;
+
     Status materialize(size_t cid, size_t row_pos, size_t num_rows, const IColumn& prototype,
                        MutableColumnPtr* result) const;
 
 private:
     explicit SparseFlushOutput(Columns columns) : _columns(std::move(columns)) {}
     static Status _validate(const Columns& columns);
+    Status _validate_range(size_t cid, size_t row_pos, size_t num_rows,
+                           const IColumn& prototype) const;
 
     const Columns _columns;
 };

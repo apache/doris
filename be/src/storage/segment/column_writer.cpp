@@ -159,6 +159,34 @@ inline NullMapColumnWriter* get_null_writer(const ColumnWriterOptions& opts,
 ColumnWriter::ColumnWriter(TabletColumnPtr column, bool is_nullable, ColumnMetaPB* meta)
         : _column(std::move(column)), _is_nullable(is_nullable), _column_meta(meta) {}
 
+Status ColumnWriter::append_sparse_scalar(const IColumn& values, std::span<const uint32_t> rowids,
+                                          size_t row_pos, size_t num_rows) {
+    DORIS_CHECK_EQ(values.size(), rowids.size());
+    const size_t end = row_pos + num_rows;
+    // Keep absolute value offsets. With rowids [0,3,4,7], the slice [2,6)
+    // writes one NULL, values[1..2] in one append, and one trailing NULL.
+    size_t next_row = row_pos;
+    size_t index = std::ranges::lower_bound(rowids, row_pos) - rowids.begin();
+    while (index < rowids.size() && rowids[index] < end) {
+        const size_t row = rowids[index];
+        DORIS_CHECK_GE(row, next_row);
+        if (row > next_row) {
+            RETURN_IF_ERROR(append_nulls(row - next_row));
+        }
+        size_t run = 1;
+        while (index + run < rowids.size() && row + run < end && rowids[index + run] == row + run) {
+            ++run;
+        }
+        RETURN_IF_ERROR(append(values, index, run));
+        index += run;
+        next_row = row + run;
+    }
+    if (next_row < end) {
+        return append_nulls(end - next_row);
+    }
+    return Status::OK();
+}
+
 Status ColumnWriter::create_struct_writer(const ColumnWriterOptions& opts,
                                           const TabletColumn* column, io::FileWriter* file_writer,
                                           std::unique_ptr<ColumnWriter>* writer) {

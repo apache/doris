@@ -127,30 +127,13 @@ void MemTable::_init_columns_offset_by_slot_descs(const std::vector<SlotDescript
         for (int j = 0; j < slots.size(); ++j) {
             if (slot_desc->id() == slots[j]->id()) {
                 _column_offset.emplace_back(j);
-                int schema_idx = -1;
-                if (slot_desc->col_unique_id() >= 0) {
-                    schema_idx = _tablet_schema->field_index(slot_desc->col_unique_id());
-                }
-                if (schema_idx < 0) {
-                    schema_idx = _tablet_schema->field_index(slot_desc->col_name());
-                }
-                _schema_column_index.emplace_back(schema_idx);
                 break;
             }
         }
     }
     if (_is_partial_update_and_auto_inc) {
         _column_offset.emplace_back(_column_offset.size());
-        int schema_idx = -1;
-        for (int i = 0; i < _tablet_schema->num_columns(); ++i) {
-            if (_tablet_schema->column(i).is_auto_increment()) {
-                schema_idx = i;
-                break;
-            }
-        }
-        _schema_column_index.emplace_back(schema_idx);
     }
-    DCHECK_EQ(_column_offset.size(), _schema_column_index.size());
     _num_columns = _column_offset.size();
 }
 
@@ -442,22 +425,25 @@ void MemTable::_init_sparse_columns(const Block& clone_block) {
         return;
     }
 
+    // Full UPSERT projects the input slots into this index's order via _column_offset.
+    // A rollup key's base-table UID can name a value in the rollup. Looking it up
+    // again could empty the key column that _sort() reads.
+    const int32_t special_columns[] = {
+            _tablet_schema->sequence_col_idx(),      _tablet_schema->delete_sign_idx(),
+            _tablet_schema->skip_bitmap_col_idx(),   _tablet_schema->version_col_idx(),
+            _tablet_schema->row_lsn_col_idx(),       _tablet_schema->commit_tso_col_idx(),
+            _tablet_schema->ttl_col_idx(),           _tablet_schema->changelog_tso_col_idx(),
+            _tablet_schema->changelog_lsn_col_idx(), _tablet_schema->changelog_op_col_idx()};
     _sparse_columns.resize(_num_columns);
     bool has_candidate = false;
-    for (size_t cid = 0; cid < _num_columns; ++cid) {
+    for (size_t cid = _tablet_schema->num_key_columns(); cid < _num_columns; ++cid) {
         const auto& block_col = clone_block.get_by_position(cid);
-        const int32_t schema_idx = _schema_column_index[cid];
-        if (schema_idx < 0) {
-            continue;
-        }
-        const auto& tablet_col = _tablet_schema->column(schema_idx);
-        if (!tablet_col.is_nullable() || tablet_col.is_key() || tablet_col.is_row_store_column() ||
-            schema_idx == _tablet_schema->sequence_col_idx() ||
-            schema_idx == _tablet_schema->delete_sign_idx() ||
-            schema_idx == _tablet_schema->skip_bitmap_col_idx() ||
-            schema_idx == _tablet_schema->version_col_idx() ||
-            schema_idx == _tablet_schema->row_lsn_col_idx() ||
-            _tablet_schema->seq_col_idx_to_value_cols_idx().contains(schema_idx) ||
+        const auto& tablet_col = _tablet_schema->column(cid);
+        if (!tablet_col.is_nullable() || !tablet_col.visible() || tablet_col.is_key() ||
+            tablet_col.is_row_store_column() ||
+            std::ranges::any_of(special_columns,
+                                [cid](int32_t idx) { return std::cmp_equal(cid, idx); }) ||
+            _tablet_schema->seq_col_idx_to_value_cols_idx().contains(cid) ||
             !_is_sparse_supported_type(tablet_col.type()) || !block_col.type->is_nullable()) {
             continue;
         }
@@ -799,7 +785,10 @@ SparseFlushCapability MemTable::_sparse_flush_capability(size_t duplicate_keys) 
         })) {
         return {SparseFlushCapabilityReason::NO_SPARSE_COLUMNS};
     }
-    if (_keys_type == KeysType::UNIQUE_KEYS && duplicate_keys != 0) {
+    // Only full-row MoW REPLACE has a single winner. A sequence map can
+    // choose different source rows for different groups of value columns.
+    if (_keys_type == KeysType::UNIQUE_KEYS && duplicate_keys != 0 &&
+        (!_enable_unique_key_mow || _tablet_schema->has_seq_map())) {
         return {SparseFlushCapabilityReason::UNIQUE_DUPLICATES};
     }
     return {};
@@ -819,7 +808,51 @@ void MemTable::_record_sparse_flush_fallback(SparseFlushCapabilityReason reason)
                << " reason=" << static_cast<int>(reason);
 }
 
-Status MemTable::_put_into_sparse_output(Block& in_block,
+Status MemTable::_build_sparse_permutation(bool merge_duplicates,
+                                           DorisVector<uint32_t>& permutation,
+                                           DorisVector<uint32_t>& inverse,
+                                           std::vector<int64_t>& lsns) const {
+    const size_t input_rows = _row_in_blocks->size();
+    permutation.reserve(input_rows);
+    if (_need_lsn) {
+        lsns.reserve(input_rows);
+    }
+    DorisVector<uint8_t> seen(input_rows, 0);
+    const RowInBlock* winner = nullptr;
+    for (const auto& row : *_row_in_blocks) {
+        const size_t input_row = row->_row_pos;
+        if (input_row >= input_rows || seen[input_row] != 0) {
+            return Status::InternalError("invalid sparse permutation tablet={}, row={}", _tablet_id,
+                                         input_row);
+        }
+        seen[input_row] = 1;
+        if (!merge_duplicates || !winner || (*_vec_row_comparator)(winner, row.get()) != 0) {
+            winner = row.get();
+            permutation.push_back(static_cast<uint32_t>(input_row));
+            if (_need_lsn) {
+                lsns.push_back(row->_allocated_lsn);
+            }
+        } else {
+            // The allocated LSN covers the entire key group, even when a lower
+            // sequence prevents that row from supplying the stored values.
+            if (_need_lsn) {
+                lsns.back() = std::max(lsns.back(), row->_allocated_lsn);
+            }
+            // _sort orders equal UNIQUE keys by input position. As in dense
+            // aggregation, the last row wins when sequences compare equal.
+            if (_seq_col_idx_in_block < 0 ||
+                _input_mutable_block.compare_one_column(winner->_row_pos, input_row,
+                                                        _seq_col_idx_in_block, -1) <= 0) {
+                winner = row.get();
+                permutation.back() = static_cast<uint32_t>(input_row);
+            }
+        }
+        inverse[input_row] = static_cast<uint32_t>(permutation.size() - 1);
+    }
+    return Status::OK();
+}
+
+Status MemTable::_put_into_sparse_output(bool merge_duplicates,
                                          std::shared_ptr<const SparseFlushOutput>* sparse_output) {
     if (sparse_output == nullptr) {
         return Status::InvalidArgument("sparse flush output has no consumer");
@@ -827,50 +860,41 @@ Status MemTable::_put_into_sparse_output(Block& in_block,
     SCOPED_RAW_TIMER(&_stat.put_into_output_ns);
     SparseFlushOutput::Columns columns(_num_columns);
     DorisVector<uint32_t> permutation;
-    permutation.reserve(_row_in_blocks->size());
-    for (const auto& row : *_row_in_blocks) {
-        permutation.emplace_back(row->_row_pos);
-        _append_output_allocated_lsn(row.get());
-    }
+    DorisVector<uint32_t> inverse(_row_in_blocks->size());
+    std::vector<int64_t> lsns;
+    RETURN_IF_ERROR(_build_sparse_permutation(merge_duplicates, permutation, inverse, lsns));
 
-    DorisVector<uint8_t> seen(permutation.size(), 0);
-    DorisVector<uint32_t> inverse(permutation.size());
-    for (size_t output_row = 0; output_row < permutation.size(); ++output_row) {
-        uint32_t input_row = permutation[output_row];
-        if (input_row >= permutation.size() || seen[input_row] != 0) {
-            return Status::InternalError("invalid sparse permutation tablet={}, row={}", _tablet_id,
-                                         input_row);
-        }
-        seen[input_row] = 1;
-        inverse[input_row] = static_cast<uint32_t>(output_row);
-    }
-
-    const auto& block_data = in_block.get_columns_with_type_and_name();
     for (size_t cid = 0; cid < _num_columns; ++cid) {
         auto& sidecar = _sparse_columns[cid];
         if (!sidecar.encoded()) {
             auto& dst = _output_mutable_block.get_column_by_position(cid);
-            dst->insert_indices_from(*block_data[cid].column, permutation.data(),
-                                     permutation.data() + permutation.size());
+            dst->insert_indices_from(*_input_mutable_block.get_column_by_position(cid),
+                                     permutation.data(), permutation.data() + permutation.size());
             continue;
         }
-        if (sidecar.data.row_count != permutation.size() ||
+        if (sidecar.data.row_count != inverse.size() ||
             sidecar.data.rowids.size() != sidecar.data.values->size()) {
             return Status::InternalError(
-                    "invalid sparse output tablet={}, cid={}, rows={}, permutation={}, rowids={}, "
+                    "invalid sparse output tablet={}, cid={}, rows={}, input_rows={}, rowids={}, "
                     "values={}",
-                    _tablet_id, cid, sidecar.data.row_count, permutation.size(),
+                    _tablet_id, cid, sidecar.data.row_count, inverse.size(),
                     sidecar.data.rowids.size(), sidecar.data.values->size());
         }
 
         DorisVector<std::pair<uint32_t, uint32_t>> positions;
-        positions.reserve(sidecar.data.rowids.size());
+        positions.reserve(std::min(permutation.size(), sidecar.data.rowids.size()));
         for (uint32_t value_idx = 0; value_idx < sidecar.data.rowids.size(); ++value_idx) {
             if (sidecar.data.rowids[value_idx] >= inverse.size()) {
                 return Status::InternalError("invalid sparse rowid tablet={}, cid={}, row={}",
                                              _tablet_id, cid, sidecar.data.rowids[value_idx]);
             }
-            positions.emplace_back(inverse[sidecar.data.rowids[value_idx]], value_idx);
+            const auto input_row = sidecar.data.rowids[value_idx];
+            const auto output_row = inverse[input_row];
+            // All duplicates map to one output row. A losing value must not
+            // fill a NULL on the winning row.
+            if (permutation[output_row] == input_row) {
+                positions.emplace_back(output_row, value_idx);
+            }
         }
         std::ranges::sort(positions);
 
@@ -887,6 +911,8 @@ Status MemTable::_put_into_sparse_output(Block& in_block,
         columns[cid] = std::move(sparse_column);
     }
     RETURN_IF_ERROR(SparseFlushOutput::create(std::move(columns), sparse_output));
+    _output_allocated_lsns->swap(lsns);
+    _stat.merged_rows += inverse.size() - permutation.size();
     // Publish the complete attachment before releasing MemTable ownership. On every error path the
     // sidecars remain intact, so the caller can destroy the MemTable normally without observing a
     // partially transferred sparse representation.
@@ -1358,7 +1384,13 @@ size_t MemTable::get_flush_reserve_memory_size() const {
 
 Status MemTable::_put_into_flush_output(size_t same_keys_num, bool use_sparse_output,
                                         MemTableFlushOutput* output) {
-    if (_keys_type != KeysType::DUP_KEYS && same_keys_num != 0) {
+    const bool merge_duplicates = _keys_type != KeysType::DUP_KEYS && same_keys_num != 0;
+    // The sparse path selects whole rows while the key and sequence columns
+    // are still in _input_mutable_block. Aggregation needs full value columns.
+    if (use_sparse_output) {
+        return _put_into_sparse_output(merge_duplicates, &output->sparse_attachment);
+    }
+    if (merge_duplicates) {
         (_skip_bitmap_col_idx == -1) ? _aggregate<true, false>() : _aggregate<true, true>();
         return Status::OK();
     }
@@ -1373,9 +1405,6 @@ Status MemTable::_put_into_flush_output(size_t same_keys_num, bool use_sparse_ou
         return Status::OK();
     }
     Block in_block = _input_mutable_block.to_block();
-    if (use_sparse_output) {
-        return _put_into_sparse_output(in_block, &output->sparse_attachment);
-    }
     return _put_into_output(in_block);
 }
 
@@ -1403,7 +1432,7 @@ Status MemTable::_to_flush_output(MemTableFlushOutput* output) {
     const bool use_sparse_output = final_capability.eligible();
     if (sparse_output_candidate && !use_sparse_output) {
         _record_sparse_flush_fallback(final_capability.reason);
-        // Duplicate UNIQUE keys still use the established whole-block aggregation path.
+        // Duplicate keys with per-column aggregation need a complete dense block.
         RETURN_IF_ERROR(_materialize_sparse_columns());
     }
     RETURN_IF_ERROR(_put_into_flush_output(same_keys_num, use_sparse_output, &pending));

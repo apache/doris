@@ -509,16 +509,8 @@ Status VerticalSegmentWriter::_write_block_column(const Block& block, uint32_t c
     RETURN_IF_ERROR(_create_column_writer(cid, cid, _tablet_schema));
     const auto& column = *block.get_by_position(cid).column;
     if (sparse_output && sparse_output->has_column(cid)) {
-        // A million all-NULL rows retain only one materialized batch at a time.
-        // Keys and sequence columns remain in the dense Block.
-        constexpr size_t materialize_batch_rows = 4096;
-        for (size_t offset = 0; offset < num_rows; offset += materialize_batch_rows) {
-            size_t batch_rows = std::min(materialize_batch_rows, num_rows - offset);
-            MutableColumnPtr materialized;
-            RETURN_IF_ERROR(sparse_output->materialize(cid, row_pos + offset, batch_rows, column,
-                                                       &materialized));
-            RETURN_IF_ERROR(_column_writers[cid]->append(*materialized, 0, batch_rows));
-        }
+        RETURN_IF_ERROR(
+                sparse_output->append_to(cid, row_pos, num_rows, column, *_column_writers[cid]));
     } else {
         DORIS_CHECK_EQ(column.size(), block.rows()) << block.dump_structure();
         RETURN_IF_ERROR(_column_writers[cid]->append(column, row_pos, num_rows));

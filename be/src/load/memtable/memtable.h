@@ -334,7 +334,6 @@ private:
                                             const TupleDescriptor* tuple_desc);
     std::vector<int> _column_offset;
     int32_t _row_lsn_col_pos = -1;
-    std::vector<int> _schema_column_index;
 
     // Number of rows inserted to this memtable.
     // This is not the rows in this memtable, because rows may be merged
@@ -375,7 +374,10 @@ private:
     Status _put_into_flush_output(size_t same_keys_num, bool use_sparse_output,
                                   MemTableFlushOutput* output);
     Status _put_into_output(Block& in_block);
-    Status _put_into_sparse_output(Block& in_block,
+    Status _build_sparse_permutation(bool merge_duplicates, DorisVector<uint32_t>& permutation,
+                                     DorisVector<uint32_t>& inverse,
+                                     std::vector<int64_t>& lsns) const;
+    Status _put_into_sparse_output(bool merge_duplicates,
                                    std::shared_ptr<const SparseFlushOutput>* sparse_output);
     SparseFlushCapability _sparse_flush_capability(size_t duplicate_keys) const;
     SparseFlushCapability _sparse_flush_static_capability() const;

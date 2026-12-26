@@ -49,7 +49,9 @@
 #include "storage/merger.h"
 #include "storage/olap_define.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/schema.h"
+#include "storage/segment/column_writer.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/sparse_flush_output.h"
@@ -289,6 +291,28 @@ public:
     mutable size_t rows_generated = 0;
 };
 
+class RecordingScalarWriter final : public ScalarColumnWriter {
+public:
+    using ScalarColumnWriter::ScalarColumnWriter;
+    Status append(const IColumn& column, size_t pos, size_t count) override {
+        EXPECT_EQ(&column, expected);
+        calls.emplace_back(pos, count);
+        return value_status;
+    }
+    Status append_nulls(size_t count) override {
+        calls.emplace_back(-1, count);
+        if (throw_on_gap) {
+            throw Exception(ErrorCode::INTERNAL_ERROR, "gap threw");
+        }
+        return null_status;
+    }
+    bool throw_on_gap = false;
+    const IColumn* expected = nullptr;
+    std::vector<std::pair<int64_t, size_t>> calls;
+    Status null_status;
+    Status value_status;
+};
+
 } // namespace
 
 class VerticalSegmentWriterWritePathsTest : public testing::Test {
@@ -311,6 +335,34 @@ protected:
     // tests cover a segment whose index really is written page by page.
     static void shrink_primary_key_index_pages() {
         config::primary_key_data_page_size = kPrimaryKeyDataPageSize;
+    }
+
+    static void check_invalid_sparse_appends(const SparseFlushOutput& attachment,
+                                             ColumnWriter& writer, const IColumn& prototype,
+                                             const IColumn& values) {
+        EXPECT_FALSE(attachment.append_to(1, 11, 2, prototype, writer).ok());
+        EXPECT_FALSE(attachment.append_to(1, 13, 0, prototype, writer).ok());
+        EXPECT_FALSE(attachment.append_to(0, 0, 1, prototype, writer).ok());
+        EXPECT_FALSE(attachment.append_to(1, 0, 1, values, writer).ok());
+        auto wrong_type = ColumnNullable::create(ColumnInt64::create(), ColumnUInt8::create());
+        EXPECT_FALSE(attachment.append_to(1, 0, 1, *wrong_type, writer).ok());
+    }
+
+    static void check_sparse_append_errors(const SparseFlushOutput& attachment,
+                                           RecordingScalarWriter& writer,
+                                           const IColumn& prototype) {
+        auto append = [&](size_t pos, size_t count) {
+            return attachment.append_to(1, pos, count, prototype, writer);
+        };
+        writer.calls.clear();
+        writer.value_status = Status::InternalError("value failed");
+        EXPECT_TRUE(append(0, 12).is<ErrorCode::INTERNAL_ERROR>());
+        EXPECT_EQ(writer.calls.size(), 1);
+        writer.null_status = Status::InvalidArgument("gap failed");
+        EXPECT_TRUE(append(1, 11).is<ErrorCode::INVALID_ARGUMENT>());
+        EXPECT_EQ(writer.calls.size(), 2);
+        writer.throw_on_gap = true;
+        EXPECT_TRUE(append(1, 11).is<ErrorCode::INTERNAL_ERROR>());
     }
 
     struct WrittenSegment {
@@ -342,7 +394,10 @@ protected:
     std::unique_ptr<WriterHolder> make_writer(const TabletSchemaSPtr& schema, bool mow,
                                               const std::string& name) {
         auto holder = std::make_unique<WriterHolder>();
-        holder->path = fmt::format("{}/{}.dat", kSegmentDir, name);
+        // A repeated run can share the page cache. Give every segment its own
+        // path and rowset identity so dense and sparse reads cannot alias.
+        holder->path =
+                fmt::format("{}/{}_{}.dat", kSegmentDir, name, UniqueId::gen_uid().to_string());
         EXPECT_TRUE(io::global_local_filesystem()
                             ->create_file(holder->path, &holder->file_writer)
                             .ok());
@@ -361,8 +416,7 @@ protected:
     // plus the primary key index when the table has one.
     static void read_back(const std::string& path, const TabletSchemaSPtr& schema, bool mow,
                           WrittenSegment* out) {
-        RowsetId rowset_id;
-        rowset_id.init(10002);
+        auto rowset_id = UniqueRowsetIdGenerator(UniqueId::gen_uid()).next_id();
         std::shared_ptr<Segment> segment;
         ASSERT_TRUE(Segment::open(io::global_local_filesystem(), path, kTabletId,
                                   /*segment_id=*/0, rowset_id, schema, io::FileReaderOptions {},
@@ -637,7 +691,6 @@ TEST_F(VerticalSegmentWriterWritePathsTest, GeneratedColumnIsPumpedByWriteBlock)
 // GTest assertions expand into branches; keep the complete two-model round trip together.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(VerticalSegmentWriterWritePathsTest, SparseColumnsMatchDenseAfterWriteBlock) {
-    // Cross the writer's 4096-row materialization boundary with a partial final batch.
     constexpr size_t num_rows = 4096 + 73;
     for (auto keys_type : {DUP_KEYS, UNIQUE_KEYS}) {
         const bool mow = keys_type == UNIQUE_KEYS;
@@ -650,7 +703,7 @@ TEST_F(VerticalSegmentWriterWritePathsTest, SparseColumnsMatchDenseAfterWriteBlo
             for (size_t row = 0; row < num_rows; ++row) {
                 const auto value = static_cast<int32_t>(row);
                 columns[0]->insert_data(reinterpret_cast<const char*>(&value), sizeof(value));
-                if (row % 20 == 0) {
+                if (row % 20 < 3) {
                     columns[1]->insert_data(reinterpret_cast<const char*>(&value), sizeof(value));
                 } else {
                     columns[1]->insert_default();
@@ -658,9 +711,6 @@ TEST_F(VerticalSegmentWriterWritePathsTest, SparseColumnsMatchDenseAfterWriteBlo
                 columns[2]->insert_default();
             }
         }
-        WrittenSegment dense;
-        ASSERT_NO_FATAL_FAILURE(write_whole_block(schema, block, mow, name + "_dense", &dense));
-
         Block sparse_block(block);
         SparseFlushOutput::Columns columns(block.columns());
         for (size_t cid : {size_t {1}, size_t {2}}) {
@@ -680,23 +730,72 @@ TEST_F(VerticalSegmentWriterWritePathsTest, SparseColumnsMatchDenseAfterWriteBlo
         }
         std::shared_ptr<const SparseFlushOutput> attachment;
         ASSERT_TRUE(SparseFlushOutput::create(std::move(columns), &attachment).ok());
-        auto holder = make_writer(schema, mow, name + "_sparse");
-        ASSERT_TRUE(holder->writer->write_block(&sparse_block, 0, num_rows, attachment).ok());
-        uint64_t index_size = 0;
-        uint64_t file_size = 0;
-        ASSERT_TRUE(holder->writer->finalize_columns(&index_size).ok());
-        ASSERT_TRUE(holder->writer->finalize_footer(&file_size).ok());
-        WrittenSegment sparse;
-        ASSERT_NO_FATAL_FAILURE(collect(*holder, schema, mow, &sparse));
-        EXPECT_EQ(sparse.row_count, num_rows);
-        EXPECT_EQ(sparse.rows, dense.rows);
-        EXPECT_EQ(sparse.min_key, dense.min_key);
-        EXPECT_EQ(sparse.max_key, dense.max_key);
-        EXPECT_EQ(sparse.primary_key_entries, dense.primary_key_entries);
-        EXPECT_EQ(sparse.short_key_entries, dense.short_key_entries);
+        // Reuse the attachment for a full segment and a slice that starts
+        // inside a value run and excludes the final run. Column 2 is all NULL.
+        for (const size_t row_pos : {0, 41}) {
+            const size_t count = row_pos == 0 ? num_rows : num_rows - row_pos - 10;
+            MutableBlock slice(schema->create_storage_block());
+            ASSERT_TRUE(slice.add_rows(&block, row_pos, count).ok());
+            WrittenSegment dense;
+            ASSERT_NO_FATAL_FAILURE(
+                    write_whole_block(schema, slice.to_block(), mow, name + "_dense", &dense));
+
+            auto holder = make_writer(schema, mow, name + "_sparse");
+            ASSERT_TRUE(
+                    holder->writer->write_block(&sparse_block, row_pos, count, attachment).ok());
+            uint64_t index_size = 0;
+            uint64_t file_size = 0;
+            ASSERT_TRUE(holder->writer->finalize_columns(&index_size).ok());
+            ASSERT_TRUE(holder->writer->finalize_footer(&file_size).ok());
+            WrittenSegment sparse;
+            ASSERT_NO_FATAL_FAILURE(collect(*holder, schema, mow, &sparse));
+            EXPECT_EQ(sparse.row_count, count);
+            EXPECT_EQ(sparse.rows, dense.rows);
+            EXPECT_EQ(sparse.min_key, dense.min_key);
+            EXPECT_EQ(sparse.max_key, dense.max_key);
+            EXPECT_EQ(sparse.primary_key_entries, dense.primary_key_entries);
+            EXPECT_EQ(sparse.short_key_entries, dense.short_key_entries);
+        }
         EXPECT_EQ(sparse_block.get_by_position(1).column->size(), 0);
         EXPECT_EQ(sparse_block.get_by_position(2).column->size(), 0);
     }
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, SparseScalarAppendsBorrowValuesAndPropagateErrors) {
+    auto schema = create_schema(DUP_KEYS, false, true, false, /*with_complex=*/true);
+    auto holder = make_writer(schema, false, "sparse_runs");
+    ASSERT_TRUE(holder->writer->init({0, 1, 3}, true).ok());
+    const auto& writers = holder->writer->_column_writers;
+    const auto& scalar = static_cast<const ScalarColumnWriter&>(*writers[1]);
+    RecordingScalarWriter writer(scalar._opts, create_int_value(1), holder->file_writer.get());
+
+    SparseFlushOutput::Columns columns(2);
+    auto sparse = std::make_unique<SparseFlushOutput::Column>();
+    sparse->row_count = 12;
+    sparse->rowids = {0, 3, 4, 5, 8, 11};
+    sparse->values = ColumnInt32::create();
+    sparse->values->insert_many_defaults(sparse->rowids.size());
+    writer.expected = sparse->values.get();
+    columns[1] = std::move(sparse);
+    std::shared_ptr<const SparseFlushOutput> attachment;
+    ASSERT_TRUE(SparseFlushOutput::create(std::move(columns), &attachment).ok());
+    auto prototype = ColumnNullable::create(ColumnInt32::create(), ColumnUInt8::create());
+    auto append = [&](size_t pos, size_t count) {
+        return attachment->append_to(1, pos, count, *prototype, writer);
+    };
+    ASSERT_TRUE(append(1, 4).ok());
+    ASSERT_TRUE(append(5, 5).ok());
+    ASSERT_TRUE(append(10, 1).ok());
+    ASSERT_TRUE(append(12, 0).ok());
+    check_invalid_sparse_appends(*attachment, writer, *prototype, *writer.expected);
+    // A non-nullable key and an ARRAY cannot consume scalar gaps.
+    EXPECT_FALSE(attachment->append_to(1, 1, 1, *prototype, *writers[0]).ok());
+    EXPECT_FALSE(attachment->append_to(1, 1, 1, *prototype, *writers[2]).ok());
+    const decltype(writer.calls) expected = {{-1, 2}, {1, 2},  {3, 1}, {-1, 2},
+                                             {4, 1},  {-1, 1}, {-1, 1}};
+    EXPECT_EQ(writer.calls, expected);
+
+    check_sparse_append_errors(*attachment, writer, *prototype);
 }
 
 // A duplicate table without key columns gets no key group from

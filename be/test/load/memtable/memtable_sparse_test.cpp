@@ -34,6 +34,7 @@
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
 #include "storage/sparse_flush_output.h"
+#include "storage/utils.h"
 #include "testutil/desc_tbl_builder.h"
 
 namespace doris {
@@ -56,7 +57,7 @@ protected:
         config::sparse_memtable_max_rows = _old_max_rows;
     }
 
-    std::shared_ptr<TabletSchema> create_schema(KeysType keys_type, bool keyless = false) {
+    TabletSchemaPB create_schema_pb(KeysType keys_type, bool keyless = false) {
         TabletSchemaPB pb;
         pb.set_keys_type(keys_type);
         pb.set_num_short_key_columns(keyless ? 0 : 1);
@@ -93,34 +94,30 @@ protected:
         string->set_index_length(16);
         string->set_aggregation(keys_type == UNIQUE_KEYS ? "REPLACE" : "NONE");
 
+        return pb;
+    }
+
+    std::shared_ptr<TabletSchema> create_schema(KeysType keys_type, bool keyless = false) {
         auto schema = std::make_shared<TabletSchema>();
-        schema->init_from_pb(pb);
+        schema->init_from_pb(create_schema_pb(keys_type, keyless));
         return schema;
     }
 
-    TupleDescriptor* create_tuple() {
+    TupleDescriptor* create_tuple(bool with_sequence = false, bool with_row_lsn = false) {
         auto int_type = std::make_shared<DataTypeInt32>();
         auto bigint_type = std::make_shared<DataTypeInt64>();
         auto string_type = std::make_shared<DataTypeString>();
         DescriptorTblBuilder builder(&_pool);
-        builder.declare_tuple() << std::make_tuple(int_type, "k")
-                                << std::make_tuple(std::make_shared<DataTypeNullable>(bigint_type),
-                                                   "v_fixed")
-                                << std::make_tuple(std::make_shared<DataTypeNullable>(string_type),
-                                                   "v_string");
-        return builder.build()->get_tuple_descriptor(0);
-    }
-
-    TupleDescriptor* create_tuple_with_uids_and_aliases() {
-        auto int_type = std::make_shared<DataTypeInt32>();
-        auto bigint_type = std::make_shared<DataTypeInt64>();
-        auto string_type = std::make_shared<DataTypeString>();
-        DescriptorTblBuilder builder(&_pool);
-        builder.declare_tuple() << std::make_tuple(int_type, "key_alias", int32_t {1})
-                                << std::make_tuple(std::make_shared<DataTypeNullable>(bigint_type),
-                                                   "fixed_alias", int32_t {2})
-                                << std::make_tuple(std::make_shared<DataTypeNullable>(string_type),
-                                                   "string_alias", int32_t {3});
+        auto& tuple = builder.declare_tuple();
+        tuple << std::make_tuple(int_type, "k")
+              << std::make_tuple(std::make_shared<DataTypeNullable>(bigint_type), "v_fixed")
+              << std::make_tuple(std::make_shared<DataTypeNullable>(string_type), "v_string");
+        if (with_sequence) {
+            tuple << std::make_tuple(make_nullable(bigint_type), SEQUENCE_COL);
+        }
+        if (with_row_lsn) {
+            tuple << std::make_tuple(bigint_type, ROW_LSN_COL);
+        }
         return builder.build()->get_tuple_descriptor(0);
     }
 
@@ -225,6 +222,209 @@ protected:
                         << "column=" << col << " row=" << row;
             }
         }
+    }
+
+    // The first batch has only NULL values. In the second batch the largest LSN
+    // for each key belongs to a loser. For key 2 the largest sequence beats a
+    // later row. Key 1 breaks a tie with a NULL value and key 3 ties on NULL.
+    static Block create_duplicate_input(const TabletSchema& schema) {
+        Block input = schema.create_storage_block();
+        {
+            auto guard = input.mutate_columns_scoped();
+            auto& cols = guard.mutable_columns();
+            for (int32_t key = kSparseMemtableSampleRows + 3; key >= 4; --key) {
+                cols[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+            }
+            for (size_t cid = 1; cid < cols.size(); ++cid) {
+                cols[cid]->insert_many_defaults(kSparseMemtableSampleRows);
+            }
+            constexpr int32_t keys[] = {2, 1, 3, 2, 3, 1, 2, 1, 3};
+            constexpr int64_t seq[] = {30, 0, 0, 40, 0, 7, 10, 7, 0};
+            for (size_t i = 0; i < std::size(keys); ++i) {
+                cols[0]->insert_data(reinterpret_cast<const char*>(&keys[i]), sizeof(keys[i]));
+                if (i == 0 || i == 1 || i == 3 || i == 8) {
+                    const int64_t value = i + 100;
+                    cols[1]->insert_data(reinterpret_cast<const char*>(&value), sizeof(value));
+                } else {
+                    cols[1]->insert_default();
+                }
+                if (i == 5 || i == 6 || i == 8) {
+                    const auto text = std::to_string(i);
+                    cols[2]->insert_data(text.data(), text.size());
+                } else {
+                    cols[2]->insert_default();
+                }
+                if (schema.has_sequence_col()) {
+                    if (seq[i] == 0) {
+                        cols[3]->insert_default();
+                    } else {
+                        cols[3]->insert_data(reinterpret_cast<const char*>(&seq[i]),
+                                             sizeof(seq[i]));
+                    }
+                }
+                cols[schema.row_lsn_col_idx()]->insert_default();
+            }
+        }
+        return input;
+    }
+
+    static Status insert_duplicate_batches(MemTable& memtable, const Block& input) {
+        for (size_t offset : {size_t {0}, kSparseMemtableSampleRows}) {
+            TabletAddRowsPayload rows;
+            rows.row_idxs.resize(std::min(kSparseMemtableSampleRows, input.rows() - offset));
+            std::iota(rows.row_idxs.begin(), rows.row_idxs.end(), offset);
+            for (auto row : rows.row_idxs) {
+                rows.allocated_lsns.push_back(input.rows() - row);
+            }
+            RETURN_IF_ERROR(memtable.insert(&input, rows));
+        }
+        return Status::OK();
+    }
+
+    static Block create_rollup_input(const std::vector<SlotDescriptor*>& slots) {
+        Block input;
+        for (const auto* slot : slots) {
+            input.insert({slot->get_empty_mutable_column(), slot->type(), slot->col_name()});
+        }
+        {
+            auto guard = input.mutate_columns_scoped();
+            auto& columns = guard.mutable_columns();
+            for (auto& column : columns) {
+                column->insert_many_defaults(kSparseMemtableSampleRows - 2);
+            }
+            for (int32_t key : {2, 1}) {
+                int64_t value = key * 10;
+                columns[0]->insert_data(reinterpret_cast<const char*>(&value), sizeof(value));
+                columns[1]->insert_default();
+                columns[2]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+            }
+        }
+        return input;
+    }
+
+    static void check_duplicate_stats(const MemTableStat& stat, int64_t merged_rows,
+                                      bool fallback) {
+        EXPECT_EQ(stat.merged_rows, merged_rows);
+        if (fallback) {
+            EXPECT_GT(stat.sparse_materialize_bytes, 0);
+            EXPECT_EQ(stat.agg_times, 1);
+        } else {
+            EXPECT_EQ(stat.sparse_encoded_columns, 2);
+            EXPECT_EQ(stat.sparse_materialize_bytes, 0);
+            EXPECT_EQ(stat.agg_times, 0);
+        }
+    }
+
+    static void check_winner_lsns(const MemTable& dense, const MemTable& sparse,
+                                  const MemTableFlushOutput& actual, bool with_sequence) {
+        ASSERT_EQ(actual.block->rows(), kSparseMemtableSampleRows + 3);
+        ASSERT_EQ(sparse.allocated_lsns()->size(), actual.block->rows());
+        EXPECT_EQ(*sparse.allocated_lsns(), *dense.allocated_lsns());
+        EXPECT_EQ(sparse.allocated_lsns()->at(0), 8);
+        EXPECT_EQ(sparse.allocated_lsns()->at(1), 9);
+        EXPECT_EQ(sparse.allocated_lsns()->at(2), 7);
+        EXPECT_FALSE(actual.sparse_attachment->has_column(3));
+        EXPECT_FALSE(actual.sparse_attachment->has_column(4));
+        // The stored row LSN follows the winner, even though the allocated
+        // LSN sidecar has the maximum from the whole group.
+        const auto& row_lsns = *actual.block->get_by_position(actual.block->columns() - 1).column;
+        ASSERT_EQ(row_lsns.size(), actual.block->rows());
+        EXPECT_EQ(row_lsns.get_int(1), with_sequence ? 6 : 3);
+    }
+
+    static void check_winner_column(MemTableFlushOutput& actual, size_t cid, size_t non_nulls) {
+        ASSERT_TRUE(actual.sparse_attachment->has_column(cid));
+        auto& column = actual.block->get_by_position(cid).column;
+        EXPECT_EQ(column->size(), 0);
+        const auto& sidecar = *actual.sparse_attachment->_columns[cid];
+        EXPECT_EQ(sidecar.row_count, actual.block->rows());
+        EXPECT_EQ(sidecar.values->size(), non_nulls);
+        MutableColumnPtr materialized;
+        ASSERT_TRUE(actual.sparse_attachment
+                            ->materialize(cid, 0, actual.block->rows(), *column, &materialized)
+                            .ok());
+        column = std::move(materialized);
+    }
+
+    void check_winner_rows(const Block& dense, MemTableFlushOutput& actual, bool with_sequence) {
+        const size_t fixed_values = with_sequence ? 2 : 1;
+        const size_t string_values = with_sequence ? 1 : 2;
+        ASSERT_NO_FATAL_FAILURE(check_winner_column(actual, 1, fixed_values));
+        ASSERT_NO_FATAL_FAILURE(check_winner_column(actual, 2, string_values));
+        ASSERT_NO_FATAL_FAILURE(expect_same(dense, *actual.block));
+    }
+
+    void check_unique_winners(bool with_sequence) {
+        SCOPED_ATTACH_TASK(_resource_ctx);
+        auto pb = create_schema_pb(UNIQUE_KEYS);
+        if (with_sequence) {
+            auto* sequence = pb.add_column();
+            sequence->CopyFrom(pb.column(1));
+            sequence->set_unique_id(4);
+            sequence->set_name(SEQUENCE_COL);
+            pb.set_sequence_col_idx(3);
+        }
+        auto* row_lsn = pb.add_column();
+        row_lsn->CopyFrom(pb.column(1));
+        row_lsn->set_name(ROW_LSN_COL);
+        row_lsn->set_unique_id(pb.column_size());
+        row_lsn->set_is_nullable(false);
+        pb.set_row_lsn_col_idx(pb.column_size() - 1);
+        pb.set_next_column_unique_id(pb.column_size() + 1);
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(pb);
+        auto* tuple = create_tuple(with_sequence, /*with_row_lsn=*/true);
+        auto input = create_duplicate_input(*schema);
+        config::enable_sparse_memtable = false;
+        MemTable dense(1, schema, &tuple->slots(), tuple, true, nullptr, _resource_ctx, true);
+        config::enable_sparse_memtable = true;
+        MemTable sparse(1, schema, &tuple->slots(), tuple, true, nullptr, _resource_ctx, true);
+        ASSERT_TRUE(insert_duplicate_batches(dense, input).ok());
+        ASSERT_TRUE(insert_duplicate_batches(sparse, input).ok());
+        MemTableFlushOutput expected;
+        MemTableFlushOutput actual;
+        ASSERT_TRUE(dense.to_flush_output(&expected).ok());
+        ASSERT_TRUE(sparse.to_flush_output(&actual).ok());
+        ASSERT_NE(actual.sparse_attachment, nullptr);
+        check_duplicate_stats(sparse.stat(), 6, /*fallback=*/false);
+        ASSERT_NO_FATAL_FAILURE(check_winner_lsns(dense, sparse, actual, with_sequence));
+        ASSERT_NO_FATAL_FAILURE(check_winner_rows(*expected.block, actual, with_sequence));
+    }
+
+    void check_duplicate_fallback(bool with_map) {
+        auto* tuple = create_tuple();
+        auto input = create_block(tuple, kSparseMemtableSampleRows, 20, true);
+        TabletAddRowsPayload rows;
+        rows.row_idxs.resize(input.rows());
+        std::iota(rows.row_idxs.begin(), rows.row_idxs.end(), 0);
+        SCOPED_ATTACH_TASK(_resource_ctx);
+        auto pb = create_schema_pb(UNIQUE_KEYS);
+        if (with_map) {
+            auto* group = pb.mutable_seq_map()->add_cg();
+            group->set_sequence_column(2);
+            group->add_columns_in_group(3);
+        }
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(pb);
+        config::enable_sparse_memtable = false;
+        MemTable dense(1, schema, &tuple->slots(), tuple, /*enable_unique_key_mow=*/with_map,
+                       nullptr, _resource_ctx);
+        MemTableFlushOutput expected;
+        ASSERT_TRUE(dense.insert(&input, rows).ok());
+        ASSERT_TRUE(dense.to_flush_output(&expected).ok());
+        config::enable_sparse_memtable = true;
+        MemTable memtable(1, schema, &tuple->slots(), tuple, /*enable_unique_key_mow=*/with_map,
+                          nullptr, _resource_ctx);
+        ASSERT_TRUE(memtable.insert(&input, rows).ok());
+        ASSERT_GT(memtable.stat().sparse_encoded_columns, 0);
+        EXPECT_EQ(memtable.sparse_flush_capability_for_test(1).reason,
+                  SparseFlushCapabilityReason::UNIQUE_DUPLICATES);
+        MemTableFlushOutput output;
+        ASSERT_TRUE(memtable.to_flush_output(&output).ok());
+        EXPECT_EQ(output.sparse_attachment, nullptr);
+        EXPECT_EQ(output.block->rows(), 7);
+        check_duplicate_stats(memtable.stat(), input.rows() - 7, /*fallback=*/true);
+        ASSERT_NO_FATAL_FAILURE(expect_same(*expected.block, *output.block));
     }
 
     ObjectPool _pool;
@@ -345,7 +545,7 @@ TEST_F(MemTableSparseTest, DupKeysSparseOutputPreservesSortedPermutation) {
     expect_same(*dense, *sparse);
 }
 
-TEST_F(MemTableSparseTest, UniqueDuplicateKeysAndCapabilityGatesUseDenseOutput) {
+TEST_F(MemTableSparseTest, BelowSampleThresholdAndDisabledUseDenseOutput) {
     auto* tuple = create_tuple();
     auto duplicate_input = create_block(tuple, 140, 20, true);
     std::shared_ptr<const SparseFlushOutput> attachment;
@@ -374,7 +574,7 @@ TEST_F(MemTableSparseTest, CapabilityReportsStaticAndDynamicReasons) {
     };
     check(false, 0, SparseFlushCapabilityReason::CONFIG_DISABLED);
     check(true, 0, SparseFlushCapabilityReason::ELIGIBLE);
-    check(true, 1, SparseFlushCapabilityReason::UNIQUE_DUPLICATES);
+    check(true, 1, SparseFlushCapabilityReason::ELIGIBLE);
 }
 
 TEST_F(MemTableSparseTest, FlushResultIsAtomicForDenseSparseAndError) {
@@ -470,28 +670,44 @@ TEST_F(MemTableSparseTest, EnableConfigurationIsSnapshottedAtConstruction) {
     EXPECT_EQ(memtable.stat().sparse_encoded_columns, 2);
 }
 
-TEST_F(MemTableSparseTest, SchemaLookupPrefersUidAndFallsBackToName) {
+TEST_F(MemTableSparseTest, RollupKeyStaysDenseWhenBaseUidsCollideAndSlotsAreReordered) {
     config::enable_sparse_memtable = true;
-    auto schema = create_schema(DUP_KEYS);
     SCOPED_ATTACH_TASK(_resource_ctx);
+    auto pb = create_schema_pb(DUP_KEYS);
+    pb.mutable_column(0)->set_is_nullable(true);
+    auto schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(pb);
 
-    auto* alias_tuple = create_tuple_with_uids_and_aliases();
-    auto alias_input = create_block(alias_tuple, kSparseMemtableSampleRows, 0, false);
-    MemTable uid_memtable(1, schema, &alias_tuple->slots(), alias_tuple, false, nullptr,
-                          _resource_ctx);
-    DorisVector<uint32_t> rows(kSparseMemtableSampleRows);
-    std::iota(rows.begin(), rows.end(), 0);
-    ASSERT_TRUE(uid_memtable.insert(&alias_input, TabletAddRowsPayload {.row_idxs = rows}).ok());
-    EXPECT_EQ(uid_memtable.stat().sparse_candidate_columns, 2);
-    EXPECT_EQ(uid_memtable.stat().sparse_encoded_columns, 2);
-
-    auto* name_tuple = create_tuple();
-    auto name_input = create_block(name_tuple, kSparseMemtableSampleRows, 0, false);
-    MemTable name_memtable(2, schema, &name_tuple->slots(), name_tuple, false, nullptr,
-                           _resource_ctx);
-    ASSERT_TRUE(name_memtable.insert(&name_input, TabletAddRowsPayload {.row_idxs = rows}).ok());
-    EXPECT_EQ(name_memtable.stat().sparse_candidate_columns, 2);
-    EXPECT_EQ(name_memtable.stat().sparse_encoded_columns, 2);
+    // Base tuple [v_fixed#1, v_string#3, k#2], rollup [k#1, v_fixed#2, v_string#3].
+    // Looking up k by its base UID would clear the key column before sorting.
+    DescriptorTblBuilder builder(&_pool);
+    builder.declare_tuple()
+            << std::make_tuple(make_nullable(std::make_shared<DataTypeInt64>()), "v_fixed", 1)
+            << std::make_tuple(make_nullable(std::make_shared<DataTypeString>()), "v_string", 3)
+            << std::make_tuple(make_nullable(std::make_shared<DataTypeInt32>()), "k", 2);
+    auto* tuple = builder.build()->get_tuple_descriptor(0);
+    const auto& slots = tuple->slots();
+    std::vector<SlotDescriptor*> rollup = {slots[2], slots[0], slots[1]};
+    ASSERT_EQ(schema->field_index(rollup[0]->col_unique_id()), 1);
+    auto input = create_rollup_input(slots);
+    MemTable memtable(1, schema, &rollup, tuple, false, nullptr, _resource_ctx);
+    TabletAddRowsPayload rows;
+    rows.row_idxs.resize(input.rows());
+    std::iota(rows.row_idxs.begin(), rows.row_idxs.end(), 0);
+    ASSERT_TRUE(memtable.insert(&input, rows).ok());
+    ASSERT_EQ(memtable._input_mutable_block.get_column_by_position(0)->size(), input.rows());
+    EXPECT_EQ(memtable.stat().sparse_encoded_columns, 2);
+    MemTableFlushOutput output;
+    ASSERT_TRUE(memtable.to_flush_output(&output).ok());
+    ASSERT_NE(output.sparse_attachment, nullptr);
+    EXPECT_FALSE(output.sparse_attachment->has_column(0));
+    EXPECT_TRUE(output.sparse_attachment->has_column(1));
+    EXPECT_TRUE(output.sparse_attachment->has_column(2));
+    const auto& key = *output.block->get_by_position(0).column;
+    ASSERT_EQ(key.size(), input.rows());
+    const auto& nested = assert_cast<const ColumnNullable&>(key).get_nested_column();
+    EXPECT_EQ(nested.get_int(input.rows() - 2), 1);
+    EXPECT_EQ(nested.get_int(input.rows() - 1), 2);
 }
 
 TEST_F(MemTableSparseTest, DenseRatioFallsBackAndSortedOutputMatches) {
@@ -513,11 +729,49 @@ TEST_F(MemTableSparseTest, UniqueDuplicateKeysMatchDense) {
     MemTableStat sparse_stat;
     auto dense = run(UNIQUE_KEYS, input, false, &dense_stat);
     auto sparse = run(UNIQUE_KEYS, input, true, &sparse_stat);
-    expect_same(*dense, *sparse);
+    ASSERT_NO_FATAL_FAILURE(expect_same(*dense, *sparse));
     EXPECT_EQ(sparse->rows(), 7);
-    EXPECT_GT(sparse_stat.merged_rows, 0);
-    EXPECT_EQ(sparse_stat.sparse_encoded_columns, 2);
-    EXPECT_GT(sparse_stat.sparse_materialize_bytes, 0);
+    check_duplicate_stats(sparse_stat, input.rows() - 7, /*fallback=*/false);
+}
+
+TEST_F(MemTableSparseTest, UniqueLastRowWins) {
+    ASSERT_NO_FATAL_FAILURE(check_unique_winners(false));
+}
+
+TEST_F(MemTableSparseTest, UniqueMaximumSequenceWinsWithLastRowBreakingTies) {
+    ASSERT_NO_FATAL_FAILURE(check_unique_winners(true));
+}
+
+TEST_F(MemTableSparseTest, UniqueDuplicateFallbackForMergeOnReadAndSequenceMap) {
+    ASSERT_NO_FATAL_FAILURE(check_duplicate_fallback(false));
+    ASSERT_NO_FATAL_FAILURE(check_duplicate_fallback(true));
+}
+
+TEST_F(MemTableSparseTest, UniqueSparseFailureDoesNotPublishPartialResults) {
+    config::enable_sparse_memtable = true;
+    auto* tuple = create_tuple();
+    auto schema = create_schema(UNIQUE_KEYS);
+    auto input = create_block(tuple, kSparseMemtableSampleRows, 20, true);
+    SCOPED_ATTACH_TASK(_resource_ctx);
+    MemTable memtable(1, schema, &tuple->slots(), tuple, true, nullptr, _resource_ctx, true);
+    TabletAddRowsPayload rows;
+    rows.row_idxs.resize(input.rows());
+    std::iota(rows.row_idxs.begin(), rows.row_idxs.end(), 0);
+    rows.allocated_lsns.assign(input.rows(), 1);
+    ASSERT_TRUE(memtable.insert(&input, rows).ok());
+    ASSERT_EQ(memtable.stat().sparse_encoded_columns, 2);
+    auto& last = memtable._sparse_columns[2].data;
+    ASSERT_FALSE(last.rowids.empty());
+    last.rowids.back() = static_cast<uint32_t>(input.rows());
+    MemTableFlushOutput output;
+    output.block = std::make_unique<Block>();
+    ASSERT_TRUE(SparseFlushOutput::create({}, &output.sparse_attachment).ok());
+    EXPECT_FALSE(memtable.to_flush_output(&output).ok());
+    EXPECT_EQ(output.block, nullptr);
+    EXPECT_EQ(output.sparse_attachment, nullptr);
+    EXPECT_TRUE(memtable.allocated_lsns()->empty());
+    EXPECT_NE(memtable._sparse_columns[1].data.values.get(), nullptr);
+    EXPECT_NE(last.values.get(), nullptr);
 }
 
 TEST_F(MemTableSparseTest, LaterDenseRowsMaterializeAndPermanentlyFallBack) {
