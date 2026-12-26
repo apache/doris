@@ -62,11 +62,14 @@ suite("test_iceberg_write_void_int_routing",
                 select p, array_sort(collect_list(id)) from routing_${layout}_${fileFormat}
                 group by p order by p
             """
+            // The last two directories preserve the physical field order for each spec.
             "qt_${layout}_${fileFormat}_partitions" """
                 select spec_id, struct_element(`partition`, 'region'), struct_element(`partition`, 'p'),
+                       lower(file_format),
+                       substring_index(substring_index(file_path, '/', -3), '/', 2) as partition_path,
                        sum(record_count)
                 from routing_${layout}_${fileFormat}\$files
-                group by 1, 2, 3 order by 1, 2, 3
+                group by 1, 2, 3, 4, 5 order by 1, 2, 3, 4, 5
             """
         }
     }

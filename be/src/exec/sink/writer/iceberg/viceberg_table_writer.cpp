@@ -36,6 +36,7 @@
 #include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exec/sink/writer/external_file_writer_compatibility.h"
 #include "exec/sink/writer/iceberg/iceberg_partition_path.h"
+#include "exec/sink/writer/iceberg/iceberg_partition_route.h"
 #include "exec/sink/writer/iceberg/iceberg_write_validator.h"
 #include "exec/sink/writer/iceberg/partition_transformers.h"
 #include "exec/sink/writer/iceberg/viceberg_partition_writer.h"
@@ -46,7 +47,6 @@
 #include "format/table/iceberg/schema_parser.h"
 #include "io/fs/file_system.h"
 #include "runtime/runtime_state.h"
-#include "util/hash_util.hpp"
 #include "util/url_coding.h"
 
 namespace doris {
@@ -433,45 +433,6 @@ Status VIcebergTableWriter::_process_row_lineage_columns(Block& block) {
     return Status::OK();
 }
 
-namespace {
-
-// The transformed block owns the data and null maps for the duration of dispatch.
-struct PartitionRouteField {
-    const IColumn* values;
-    const UInt8* nulls;
-
-    std::optional<StringRef> value_at(size_t row) const {
-        if (nulls && nulls[row]) {
-            return std::nullopt;
-        }
-        return values->get_data_at(row);
-    }
-};
-
-// Store only the first row number of each tuple. Check the full tuple on hash collisions,
-// including NULLs and field boundaries (e.g. ("a", "bc") and ("ab", "c")).
-auto make_partition_routes(const DorisVector<PartitionRouteField>& keys) {
-    auto hash = [&keys](size_t row) {
-        size_t seed = 0;
-        for (const auto& field : keys) {
-            HashUtil::hash_combine(seed, field.value_at(row));
-        }
-        return seed;
-    };
-    auto equal = [&keys](size_t lhs, size_t rhs) {
-        for (const auto& field : keys) {
-            if (field.value_at(lhs) != field.value_at(rhs)) {
-                return false;
-            }
-        }
-        return true;
-    };
-    return flat_hash_map<size_t, IColumn::Permutation*, decltype(hash), decltype(equal)>(0, hash,
-                                                                                         equal);
-}
-
-} // namespace
-
 Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
     RETURN_IF_ERROR(_process_row_lineage_columns(output_block));
     RETURN_IF_ERROR(iceberg::validate_write_block(*_schema, output_block));
@@ -617,7 +578,7 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                                                                                      0));
             }
         }
-        DorisVector<PartitionRouteField> fields;
+        DorisVector<iceberg::PartitionRouteField> fields;
         fields.reserve(transformed_block.columns());
         for (size_t i = 0; i < transformed_block.columns(); ++i) {
             // Static and void fields stay in the partition metadata but cannot distinguish rows.
@@ -639,14 +600,12 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
         // A pending list stays in writer_positions through dispatch, including across rehashes.
         // A miss must still use the canonical writer key: different bit patterns can name the
         // same partition (e.g. NaNs), and the first row must check limits and rollover.
+        // An existing writer may be idle for this entire block. Grow on first use of each key.
         flat_hash_map<std::optional<Int32>, IColumn::Permutation*> int_routes;
-        auto routes = make_partition_routes(fields);
-        const auto capacity = std::min(output_block.rows(), _partitions_to_writers.size());
-        if (keys) {
-            int_routes.reserve(capacity);
-        } else {
-            routes.reserve(capacity);
-        }
+        flat_hash_map<size_t, IColumn::Permutation*, iceberg::PartitionRouteHash,
+                      iceberg::PartitionRouteEqual>
+                routes(0, iceberg::PartitionRouteHash {fields},
+                       iceberg::PartitionRouteEqual {fields});
         auto route_at = [&](size_t row) -> IColumn::Permutation*& {
             if (!keys) {
                 return routes[row];
@@ -705,7 +664,7 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                     writer = writer_iter->second;
                 }
             }
-            // Construct the first row in place to avoid a 4 KiB allocation for a short list.
+            // Construct a new row list in place with its first row.
             auto [it, inserted] = writer_positions.try_emplace(writer, 1, static_cast<size_t>(i));
             positions = &it->second;
             if (!inserted) {

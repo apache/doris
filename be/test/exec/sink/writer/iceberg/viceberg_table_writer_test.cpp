@@ -22,7 +22,10 @@
 #include <thrift/protocol/TBinaryProtocol.h>
 #include <thrift/transport/TBufferTransports.h>
 
+#include <array>
 #include <bit>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "common/exception.h"
 #include "core/block/block.h"
@@ -37,6 +40,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "core/data_type/data_type_varbinary.h"
+#include "exec/sink/writer/iceberg/iceberg_partition_route.h"
 #include "exec/sink/writer/iceberg/partition_transformers.h"
 #include "exec/sink/writer/iceberg/viceberg_partition_writer.h"
 #include "exec/sink/writer/iceberg/vpartition_writer_base.h"
@@ -565,7 +569,6 @@ TEST(VIcebergTableWriterTest, ReuseBigintStringAndCompositeRoutes) {
     // Same low 32 bits, NULL vs empty vs "null", and ("a","bc") vs ("ab","c").
     const Int64 big = Int64 {1} << 32;
     const std::vector<std::string> p {"", "", "null", "a", "ab", "a"};
-    // The first two values collide on CRC32 builds: both hash the same first and last 8 bytes.
     const std::vector<std::string> q {"aaaaaaaa", "aaaaaaaaa", "aaaaaaaa", "bc", "c", "b"};
     auto ids = ColumnInt32::create();
     auto longs = ColumnInt64::create();
@@ -623,7 +626,63 @@ TEST(VIcebergTableWriterTest, ReuseBigintStringAndCompositeRoutes) {
             {{0, 6}, {1, 7}, {2, 8}, {3, 9}, {4, 10}, {5, 11}}));
 }
 
-TEST(VIcebergTableWriterTest, RouteReservationFailurePrecedesWriterLookup) {
+TEST(VIcebergTableWriterTest, CompareLaterRouteFieldsOnHashCollision) {
+    auto prefix = ColumnString::create();
+    auto suffix = ColumnString::create();
+    for (int i = 0; i < 18; ++i) {
+        prefix->insert_data("same", 4);
+        const std::string value(8 + i % 9, 'a');
+        suffix->insert_data(value.data(), value.size());
+    }
+    const std::array fields {
+            iceberg::PartitionRouteField {.values = prefix.get(), .nulls = nullptr},
+            iceberg::PartitionRouteField {.values = suffix.get(), .nulls = nullptr}};
+    // Repeated bytes of lengths 8..16 share the same first and last eight bytes.
+    const iceberg::PartitionRouteHash hash {fields};
+    std::unordered_set<size_t> hashes;
+    for (size_t i = 0; i < 9; ++i) {
+        hashes.insert(hash(i));
+        EXPECT_EQ(hash(i), hash(i + 9));
+    }
+    EXPECT_EQ(9, hashes.size());
+
+    // Force every probe to compare keys, regardless of the platform's hash implementation.
+    const auto collide = [](size_t) -> size_t { return 0; };
+    std::unordered_map<size_t, std::vector<size_t>, decltype(collide), iceberg::PartitionRouteEqual>
+            routes(0, collide, iceberg::PartitionRouteEqual {fields});
+    for (size_t i = 0; i < 18; ++i) {
+        routes[i].push_back(i);
+    }
+    ASSERT_EQ(9, routes.size());
+    for (size_t i = 0; i < 9; ++i) {
+        EXPECT_EQ((std::vector<size_t> {i, i + 9}), routes.at(i));
+    }
+}
+
+static void dispatch_with_budget(VIcebergTableWriter& writer, Block& block, int64_t limit,
+                                 Status* result) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "iceberg-route-growth", limit);
+    tracker->set_enable_check_limit(true);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    MemTracker probe;
+    SCOPED_CONSUME_MEM_TRACKER(&probe);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    const bool wait_gc = memory.wait_gc();
+    ++enable_thread_catch_bad_alloc;
+    Defer restore([&] {
+        --enable_thread_catch_bad_alloc;
+        if (wait_gc) {
+            memory.enable_wait_gc();
+        } else {
+            memory.disable_wait_gc();
+        }
+    });
+    ASSERT_NO_THROW(*result = writer._write_prepared_block(block));
+    EXPECT_EQ(0, probe.consumption());
+}
+
+TEST(VIcebergTableWriterTest, GrowRoutesOnlyForKeysInThisBlock) {
     for (bool direct : {true, false}) {
         SCOPED_TRACE(direct ? "INT" : "BIGINT");
         const iceberg::PartitionField field(1, 1000, "p", "identity");
@@ -646,42 +705,44 @@ TEST(VIcebergTableWriterTest, RouteReservationFailurePrecedesWriterLookup) {
         writer._iceberg_partition_columns.emplace_back(
                 field, type->get_primitive_type(), 0, std::vector<size_t> {},
                 std::make_unique<IdentityPartitionColumnTransform>(type));
-        auto values = type->create_column();
-        values->insert_many_defaults(16);
-        Block block({{std::move(values), type, "p"}});
-        auto pending = std::make_shared<CountingRouteWriter>();
-        const auto key = writer._partition_to_writer_key(writer._get_partition_data(&block, 0));
-        writer._partitions_to_writers.emplace(key, pending);
-        for (int i = 1; i < 16; ++i) {
-            writer._partitions_to_writers.emplace(fmt::format("existing-{}", i), pending);
+        auto distinct = type->create_column();
+        for (int i = 0; i < 128; ++i) {
+            if (direct) {
+                distinct->insert(Field::create_field<TYPE_INT>(i));
+            } else {
+                distinct->insert(Field::create_field<TYPE_BIGINT>(i));
+            }
         }
+        Block many({{std::move(distinct), type, "p"}});
+        std::vector<std::shared_ptr<CountingRouteWriter>> writers;
+        for (int i = 0; i < 128; ++i) {
+            const auto key = writer._partition_to_writer_key(writer._get_partition_data(&many, i));
+            writers.push_back(std::make_shared<CountingRouteWriter>());
+            writer._partitions_to_writers.emplace(key, writers.back());
+        }
+        auto zeros = type->create_column();
+        zeros->insert_many_defaults(128);
+        Block one({{std::move(zeros), type, "p"}});
+        Status status;
+        // A field allocation failure must precede the first writer lookup.
+        ASSERT_NO_FATAL_FAILURE(dispatch_with_budget(writer, one, 1, &status));
+        EXPECT_EQ(ErrorCode::MEM_ALLOC_FAILED, status.code()) << status;
+        EXPECT_EQ(0, writers.front()->checks);
 
-        // One byte rejects the field vector. 128 bytes allow one field but not 16 routes.
-        for (int limit : {1, 128}) {
-            SCOPED_TRACE(limit);
-            auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
-                                                            "iceberg-route-reserve", limit);
-            tracker->set_enable_check_limit(true);
-            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
-            MemTracker probe;
-            SCOPED_CONSUME_MEM_TRACKER(&probe);
-            auto& memory = *thread_context()->thread_mem_tracker_mgr;
-            const bool wait_gc = memory.wait_gc();
-            ++enable_thread_catch_bad_alloc;
-            Defer restore([&] {
-                --enable_thread_catch_bad_alloc;
-                if (wait_gc) {
-                    memory.enable_wait_gc();
-                } else {
-                    memory.disable_wait_gc();
-                }
-            });
-            Status status;
-            ASSERT_NO_THROW(status = writer._write_prepared_block(block));
-            EXPECT_EQ(ErrorCode::MEM_ALLOC_FAILED, status.code()) << status;
-            EXPECT_EQ(limit == 128, probe.peak_consumption() > 0);
-            EXPECT_EQ(0, probe.consumption());
-            EXPECT_EQ(0, pending->checks);
+        // A 128-entry reserve alone costs more than 4 KiB. Only one key is used here.
+        ASSERT_NO_FATAL_FAILURE(dispatch_with_budget(writer, one, 4096, &status));
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(1, writers.front()->checks);
+        EXPECT_EQ(128, writers.front()->ids.size());
+        writers.front()->checks = 0;
+        writers.front()->ids.clear();
+
+        // Allow the first route, then fail as more keys arrive. No partial block is written.
+        ASSERT_NO_FATAL_FAILURE(dispatch_with_budget(writer, many, 128, &status));
+        EXPECT_EQ(ErrorCode::MEM_ALLOC_FAILED, status.code()) << status;
+        EXPECT_EQ(1, writers.front()->checks);
+        EXPECT_EQ(0, writers.back()->checks);
+        for (const auto& pending : writers) {
             EXPECT_TRUE(pending->ids.empty());
         }
     }

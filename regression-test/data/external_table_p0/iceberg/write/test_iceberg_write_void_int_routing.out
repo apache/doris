@@ -5,10 +5,10 @@
 7	[1, 2, 5, 7]
 
 -- !void_first_parquet_partitions --
-0	a	7	1
-1	\N	\N	2
-1	\N	0	1
-1	\N	7	3
+0	a	7	parquet	region=a/p=7	1
+1	\N	\N	parquet	region=null/p=null	2
+1	\N	0	parquet	region=null/p=0	1
+1	\N	7	parquet	region=null/p=7	3
 
 -- !void_last_parquet_rows --
 \N	[3, 6]
@@ -16,10 +16,10 @@
 7	[1, 2, 5, 7]
 
 -- !void_last_parquet_partitions --
-0	a	7	1
-1	\N	\N	2
-1	\N	0	1
-1	\N	7	3
+0	a	7	parquet	p=7/region=a	1
+1	\N	\N	parquet	p=null/region=null	2
+1	\N	0	parquet	p=0/region=null	1
+1	\N	7	parquet	p=7/region=null	3
 
 -- !void_first_orc_rows --
 \N	[3, 6]
@@ -27,10 +27,10 @@
 7	[1, 2, 5, 7]
 
 -- !void_first_orc_partitions --
-0	a	7	1
-1	\N	\N	2
-1	\N	0	1
-1	\N	7	3
+0	a	7	orc	region=a/p=7	1
+1	\N	\N	orc	region=null/p=null	2
+1	\N	0	orc	region=null/p=0	1
+1	\N	7	orc	region=null/p=7	3
 
 -- !void_last_orc_rows --
 \N	[3, 6]
@@ -38,7 +38,7 @@
 7	[1, 2, 5, 7]
 
 -- !void_last_orc_partitions --
-0	a	7	1
-1	\N	\N	2
-1	\N	0	1
-1	\N	7	3
+0	a	7	orc	p=7/region=a	1
+1	\N	\N	orc	p=null/region=null	2
+1	\N	0	orc	p=0/region=null	1
+1	\N	7	orc	p=7/region=null	3
