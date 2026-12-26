@@ -17,10 +17,12 @@
 
 package org.apache.doris.dictionary;
 
+import java.util.Locale;
+
 public enum LayoutType {
     IP_TRIE, HASH_MAP;
 
     public static LayoutType of(String name) {
-        return LayoutType.valueOf(name.toUpperCase());
+        return LayoutType.valueOf(name.toUpperCase(Locale.ROOT));
     }
 }
