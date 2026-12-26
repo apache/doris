@@ -5867,11 +5867,19 @@ public class Env {
     }
 
     public void renameTable(Database db, Table table, RenameTableOp renameTableOp) throws DdlException {
-        renameTable(db, table, renameTableOp.getNewTableName());
+        renameTable(db, table, renameTableOp.getNewTableName(), false);
     }
 
     // entry of rename table operation
     public void renameTable(Database db, Table table, String newTableName) throws DdlException {
+        renameTable(db, table, newTableName, true);
+    }
+
+    private void renameTable(Database db, Table table, String newTableName, boolean evictSimpleAgg)
+            throws DdlException {
+        String dbFullName;
+        String oldTableName;
+        FullTableName oldFullName;
         db.writeLockOrDdlException();
         try {
             table.writeLockOrDdlException();
@@ -5881,7 +5889,8 @@ public class Env {
                     olapTable.checkNormalStateForAlter();
                 }
 
-                String oldTableName = table.getName();
+                dbFullName = db.getFullName();
+                oldTableName = table.getName();
                 if (GlobalVariable.isStoredTableNamesLowerCase() && !Strings.isNullOrEmpty(newTableName)) {
                     newTableName = newTableName.toLowerCase();
                 }
@@ -5912,6 +5921,26 @@ public class Env {
                     table.setName(newTableName);
                 }
 
+                oldFullName = new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, oldTableName);
+                final String finalNewTableName = newTableName;
+                FullTableName newFullName = new FullTableName(
+                        InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, finalNewTableName);
+                // Advance SQL revisions and clear sorted-partition entries BEFORE exposing newTableName
+                // so (a) concurrent readers of newTableName observe post-rename revisions and keep fresh
+                // post-unlock ranges, and (b) stale ranges cached under an earlier name before a
+                // rename-back are removed under lock by tableId.
+                getSqlCacheManager().invalidateMetadataVersionsAboutTable(table.getId(), oldFullName);
+                getSqlCacheManager().invalidateMetadataVersionsAboutTable(-1L, newFullName);
+                if (table instanceof OlapTable) {
+                    invalidateCache("sorted partitions", () -> {
+                        getSortedPartitionsCacheManager().invalidateTable(table.getId());
+                        getSortedPartitionsCacheManager().invalidateTable(
+                                InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, oldTableName);
+                        getSortedPartitionsCacheManager().invalidateTable(
+                                InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, finalNewTableName);
+                    });
+                }
+
                 db.registerTable(table);
                 TableInfo tableInfo = TableInfo.createForTableRename(db.getId(), table.getId(), oldTableName,
                         newTableName);
@@ -5925,6 +5954,15 @@ public class Env {
             }
         } finally {
             db.writeUnlock();
+        }
+        // Evict obsolete SQL cache entries after releasing db.writeLock(). Do NOT evict dependent
+        // MTMV rewrite plans here: Alter / AlterMTMVRenameInfo must mark dependent MTMVs stale
+        // first so a NORMAL MTMV cannot rebuild against a replacement object reusing oldTableName.
+        if (table instanceof OlapTable || table instanceof View) {
+            invalidateCache("SQL", () -> getSqlCacheManager().sweepEntriesAboutTable(table.getId(), oldFullName));
+        }
+        if (evictSimpleAgg && table instanceof OlapTable) {
+            invalidateSimpleAggCache(table.getId());
         }
     }
 
@@ -7932,11 +7970,6 @@ public class Env {
         }
     }
 
-    /** O(1) SQL metadata-revision update safe to run under table write locks before batched eviction. */
-    public void invalidateSqlMetadataVersionsAboutTable(long tableId, FullTableName name) {
-        invalidateCache("SQL", () -> getSqlCacheManager().invalidateMetadataVersionsAboutTable(tableId, name));
-    }
-
     /**
      * O(1) per-table fences safe to run under {@code olapTable.writeLock()} as restored metadata
      * becomes readable: advances SQL revisions, evicts the exact sorted-partition key, and fences
@@ -8017,11 +8050,89 @@ public class Env {
         onTableChanged(-1L, new FullTableName(catalog, db, table), false);
     }
 
+    /** Resolved external table DDL/refresh carries the canonical table ID so live aliases stay isolated. */
+    public void onResolvedExternalTableChanged(String catalog, String db, String table, long tableId) {
+        onTableChanged(tableId, new FullTableName(catalog, db, table), false);
+    }
+
     public void onDatabaseChanged(String catalog, String db) {
         invalidateCache("SQL", () -> getSqlCacheManager().invalidateAboutDatabase(catalog, db));
         invalidateCache("sorted partitions", () -> getSortedPartitionsCacheManager().invalidateDatabase(catalog, db));
         invalidateCache("MTMV rewrite", () -> getMtmvService().getRelationManager()
                 .invalidateRewriteCaches(catalog, db, null));
+    }
+
+    /** O(1) SQL metadata-revision update safe to run under metadata write locks. */
+    public void invalidateSqlMetadataVersionsAboutTable(long tableId, FullTableName name) {
+        invalidateCache("SQL", () -> getSqlCacheManager().invalidateMetadataVersionsAboutTable(tableId, name));
+    }
+
+    /** O(1) exact-key sorted-partition eviction safe to run under metadata write locks. */
+    public void invalidateSortedPartitionsCacheKey(FullTableName name) {
+        if (name != null) {
+            invalidateCache("sorted partitions",
+                    () -> getSortedPartitionsCacheManager().invalidateTable(name.catalog, name.db, name.table));
+        }
+    }
+
+    /** Sweep only obsolete SQL cache entries for a database whose revision was already advanced under lock. */
+    public void sweepSqlCacheAboutDatabase(String catalog, String db) {
+        invalidateCache("SQL", () -> getSqlCacheManager().sweepEntriesAboutDatabase(catalog, db));
+    }
+
+    /** Single-pass SQL cache sweep for multiple databases in one catalog whose revisions were advanced. */
+    public void sweepSqlCacheAboutDatabases(String catalog, Set<String> dbs) {
+        invalidateCache("SQL", () -> getSqlCacheManager().sweepEntriesAboutDatabases(catalog, dbs));
+    }
+
+    /** Sweep only obsolete SQL cache entries for a table/view whose revision was already advanced under lock. */
+    public void sweepSqlCacheAboutTable(long tableId, FullTableName name) {
+        invalidateCache("SQL", () -> getSqlCacheManager().sweepEntriesAboutTable(tableId, name));
+    }
+
+    /** Single-pass SQL cache sweep for a batch of tables/views whose revisions were advanced under lock. */
+    public void sweepSqlCacheAboutTables(Set<Long> tableIds, Set<FullTableName> tableNames) {
+        invalidateCache("SQL", () -> getSqlCacheManager().sweepEntriesAboutTables(tableIds, tableNames));
+    }
+
+    /** Evict sorted-partition cache entries for a database while holding the metadata write lock. */
+    public void invalidateSortedPartitionsCacheAboutDatabase(String catalog, String db) {
+        invalidateCache("sorted partitions", () -> getSortedPartitionsCacheManager().invalidateDatabase(catalog, db));
+    }
+
+    /** Evict sorted-partition cache entries for a table while holding the metadata write lock. */
+    public void invalidateSortedPartitionsCacheAboutTable(long tableId, FullTableName name) {
+        invalidateCache("sorted partitions", () -> {
+            if (tableId != -1L) {
+                getSortedPartitionsCacheManager().invalidateTable(tableId);
+            }
+            if (name != null) {
+                getSortedPartitionsCacheManager().invalidateTable(name.catalog, name.db, name.table);
+            }
+        });
+    }
+
+    /** Single-pass sorted-partition cache eviction for a batch of retired table IDs. */
+    public void invalidateSortedPartitionsCacheAboutTables(Set<Long> tableIds) {
+        invalidateCache("sorted partitions", () -> getSortedPartitionsCacheManager().invalidateTables(tableIds));
+    }
+
+    /** Evict only the simple-aggregate cache entry for {@code tableId} without sweeping other caches. */
+    public void invalidateSimpleAggCache(long tableId) {
+        if (tableId != -1L) {
+            invalidateCache("simple aggregates", () -> SimpleAggCacheMgr.internalInstance().invalidateTable(tableId));
+        }
+    }
+
+    /** Single-pass simple-aggregate cache eviction for a batch of retired table IDs. */
+    public void invalidateSimpleAggCache(Set<Long> tableIds) {
+        invalidateCache("simple aggregates", () -> SimpleAggCacheMgr.internalInstance().invalidateTables(tableIds));
+    }
+
+    /** Evict MTMV rewrite caches for {@code (catalog, db, table)} after MTMV state hooks have run. */
+    public void invalidateMtmvRewriteCaches(String catalog, String db, String table) {
+        invalidateCache("MTMV rewrite",
+                () -> getMtmvService().getRelationManager().invalidateRewriteCaches(catalog, db, table));
     }
 
     public void onCatalogChanged(String catalog) {
