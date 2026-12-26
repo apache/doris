@@ -166,6 +166,9 @@ Status BucketedAggLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     _insert_values_to_column_timer = ADD_TIMER(custom_profile(), "InsertValuesToColumnTime");
     _merge_timer = ADD_TIMER(custom_profile(), "MergeTime");
     _replay_timer = ADD_TIMER(custom_profile(), "AdaptiveReplayTime");
+    _reused_tables = ADD_COUNTER(custom_profile(), "ReplayTableReuses", TUnit::UNIT);
+    _reused_arenas = ADD_COUNTER(custom_profile(), "ReplayArenaReuses", TUnit::UNIT);
+    _recycle_timer = ADD_TIMER(custom_profile(), "ReplayRecycleTime");
     _replayed_rows = ADD_COUNTER(custom_profile(), "AdaptiveReplayedRows", TUnit::UNIT);
     _memory_usage_merge_arena =
             ADD_COUNTER(custom_profile(), "MemoryUsageMergeArena", TUnit::BYTES);
@@ -188,6 +191,9 @@ Status BucketedAggLocalState::close(RuntimeState* state) {
     if (_closed) {
         return Status::OK();
     }
+
+    _replay_table.reset();
+    _replay_arena.reset();
 
     // Release any held per-bucket CAS lock. This can happen when the source
     // is closed prematurely (e.g., LIMIT reached via reached_limit() while
@@ -424,7 +430,12 @@ void BucketedAggLocalState::_replay_bucket(int bucket, int merge_target) {
     }
     SCOPED_TIMER(_replay_timer);
     auto& dst = *ss.per_instance_data[merge_target].bucket_agg_data[bucket];
-    dst.replay_arena = std::make_unique<Arena>();
+    if (_replay_arena) {
+        dst.replay_arena = std::move(_replay_arena);
+        COUNTER_UPDATE(_reused_arenas, 1);
+    } else {
+        dst.replay_arena = std::make_unique<Arena>();
+    }
     auto& arena = *dst.replay_arena;
     // Only fixed-width, non-null keys and zero-initializable states can enter
     // this path. Reserve once, with an upper bound in case selectivity changed.
@@ -435,8 +446,26 @@ void BucketedAggLocalState::_replay_bucket(int bucket, int merge_target) {
                              using Method = std::decay_t<decltype(method)>;
                              if constexpr (std::is_same_v<typename Method::HashMapType,
                                                           AggData<typename Method::Key>>) {
-                                 auto& table = *method.hash_table;
-                                 table.reserve(table.size() + std::min<size_t>(total, 1U << 20));
+                                 auto& table = method.hash_table;
+                                 const size_t target =
+                                         table->size() + std::min<size_t>(total, 1U << 20);
+                                 using TablePtr = std::decay_t<decltype(table)>;
+                                 auto* cached = std::any_cast<TablePtr>(&_replay_table);
+                                 // A previous source may have merged several local tables
+                                 // already. Preserve the keys AND their mapped states.
+                                 // Avoid scanning a sparse outlier on a much smaller bucket.
+                                 if (cached && (*cached)->capacity() >= table->capacity() &&
+                                     (*cached)->capacity() / 4 <= target) {
+                                     DCHECK((*cached)->empty());
+                                     (*cached)->reserve(target);
+                                     for (auto it = table->begin(); it != table->end(); ++it) {
+                                         (*cached)->insert(it->get_first(), it->get_second());
+                                     }
+                                     table.swap(*cached);
+                                     COUNTER_UPDATE(_reused_tables, 1);
+                                 } else {
+                                     table->reserve(target);
+                                 }
                                  for (auto& inst : ss.per_instance_data) {
                                      auto buffer =
                                              std::move(inst.bucket_agg_data[bucket]->deferred);
@@ -455,15 +484,38 @@ void BucketedAggLocalState::_replay_bucket(int bucket, int merge_target) {
                              }
                          }},
                dst.method_variant);
+    // Discard the original local table after a swap, or a mismatched cache.
+    _replay_table.reset();
 }
 
 void BucketedAggLocalState::_release_replayed_bucket(int bucket, int merge_target) {
     auto& dst = *_shared_state->per_instance_data[merge_target].bucket_agg_data[bucket];
     if (dst.replay_arena) {
-        // The last output block owns its values. is_trivial() permits skipping
-        // destroy, and non-null keys need no subsequent null-key pass.
+        SCOPED_TIMER(_recycle_timer);
+        // This bucket is fully materialized. Only fixed keys and trivial
+        // states are replayable. Discard all references before rewinding.
+        // Do not pin outlier buffers for the rest of a query.
+        constexpr size_t max_buffer_bytes = 32 * 1024 * 1024;
+        std::visit(Overload {[](std::monostate&) {},
+                             [&](auto& method) {
+                                 using Method = std::decay_t<decltype(method)>;
+                                 if constexpr (std::is_same_v<typename Method::HashMapType,
+                                                              AggData<typename Method::Key>>) {
+                                     auto& table = method.hash_table;
+                                     if (table->get_buffer_size_in_bytes() <= max_buffer_bytes &&
+                                         table->try_clear_keep_capacity()) {
+                                         _replay_table = std::move(table);
+                                     }
+                                 }
+                             }},
+                   dst.method_variant);
         dst.method_variant.emplace<std::monostate>();
-        dst.replay_arena.reset();
+        dst.replay_arena->clear();
+        if (dst.replay_arena->size() <= max_buffer_bytes && dst.replay_arena->size() != 0) {
+            _replay_arena = std::move(dst.replay_arena);
+        } else {
+            dst.replay_arena.reset();
+        }
     }
 }
 
