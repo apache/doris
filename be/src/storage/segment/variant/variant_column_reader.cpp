@@ -1438,9 +1438,13 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
     RETURN_IF_ERROR(_ext_meta_reader->init_from_footer(footer, file_reader, _root_unique_id, stats,
                                                        source_io_ctx));
 
-    // NestedGroup initialization is provider-driven. Disabled providers keep fallback behavior,
-    // while enabled providers populate nested group readers from segment footer.
-    if (_can_use_nested_group_read_path()) {
+    // V3 discovery reads the entire external metadata region. Older roots may lack
+    // the flag, so only an explicit false can rule out nested groups.
+    const bool skip_nested_group_scan =
+            footer->version() >= SEGMENT_FOOTER_VERSION_V3_EXT_COL_META &&
+            self_column_pb.variant_statistics().has_has_nested_group() &&
+            !_statistics->has_nested_group;
+    if (_can_use_nested_group_read_path() && !skip_nested_group_scan) {
         RETURN_IF_ERROR(_nested_group_read_provider->init_readers(opts, footer, file_reader,
                                                                   accessor, _root_unique_id,
                                                                   num_rows, _nested_group_readers));
