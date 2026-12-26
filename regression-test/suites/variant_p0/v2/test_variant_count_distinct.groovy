@@ -28,4 +28,18 @@ suite("test_variant_count_distinct", "p0,nonConcurrent") {
         ) t
     """
 
+    // The 128-row frame fits in 32 MiB. Retaining 41,024 keys across all frames does not.
+    qt_sliding_variant_distinct """
+        SELECT /*+ SET_VAR(exec_mem_limit=33554432, enable_reserve_memory=false) */
+               COUNT(*), SUM(n), MAX(n), SUM(IF(n = LEAST(id + 1, 128), 0, 1))
+        FROM (
+            SELECT id, COUNT(DISTINCT v['s']) OVER (
+                ORDER BY id ROWS BETWEEN 127 PRECEDING AND CURRENT ROW) AS n
+            FROM (
+                SELECT number AS id, ${variantV2Function}(CONCAT(
+                    '{"s":"', REPEAT('a', 2048), CAST(number AS STRING), '"}')) AS v
+                FROM numbers("number"="384")
+            ) src
+        ) win
+    """
 }
