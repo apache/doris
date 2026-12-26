@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -660,7 +661,8 @@ public class MTMVRelationManager implements MTMVHookService {
         ConnectContext previousCtx = ConnectContext.get();
         try {
             analyzedQueryInfo = MTMVPlanUtil.ensureMTMVQueryUsable(mtmv,
-                    MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK));
+                    MTMVPlanUtil.createMTMVRefreshContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK,
+                            null, UserIdentity.ADMIN));
         } catch (Exception e) {
             LOG.info("Invalidate MV, the MV query is no longer usable. baseTable={}, mtmv={}, reason={}",
                     baseTableInfo, mtmv.getName(), e.getMessage());

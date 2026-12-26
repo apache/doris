@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ListPartitionInfo;
 import org.apache.doris.catalog.ListPartitionItem;
@@ -26,12 +27,15 @@ import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.RangePartitionInfo;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateRoutineLoadInfo;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.resource.computegroup.ComputeGroupBindingUtil;
 
@@ -182,17 +186,108 @@ public class MTMVPropertyUtil {
         }
     }
 
+    public static void analyzeComputeGroup(UserIdentity owner, String value) {
+        if (StringUtils.isEmpty(value)) {
+            return;
+        }
+        try {
+            ComputeGroupBindingUtil.validateDeclaredComputeGroup(owner, value);
+        } catch (UserException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+    }
+
     private static void analyzeWorkloadGroup(String value) {
         if (StringUtils.isEmpty(value)) {
             return;
         }
-        if (!StringUtils.isEmpty(value) && !Env.getCurrentEnv().getAccessManager()
-                .checkWorkloadGroupPriv(ConnectContext.get(), value, PrivPredicate.USAGE)) {
+        ConnectContext ctx = ConnectContext.get();
+        if (!Env.getCurrentEnv().getAccessManager()
+                .checkWorkloadGroupPriv(ctx, value, PrivPredicate.USAGE)) {
             String message = String
                     .format("Access denied; you need (at least one of) "
                                     + "the %s privilege(s) to use workload group '%s'.",
                             "USAGE/ADMIN", value);
             throw new AnalysisException(message);
+        }
+    }
+
+    public static void analyzeWorkloadGroup(UserIdentity owner, String value) {
+        if (StringUtils.isEmpty(value)) {
+            return;
+        }
+        if (!Env.getCurrentEnv().getAccessManager()
+                .checkWorkloadGroupPriv(owner, value, PrivPredicate.USAGE)) {
+            String message = String
+                    .format("Access denied; you need (at least one of) "
+                                    + "the %s privilege(s) to use workload group '%s'.",
+                            "USAGE/ADMIN", value);
+            throw new AnalysisException(message);
+        }
+    }
+
+    /**
+     * Validates the resulting {@code (compute_group, workload_group, refresh_hints)} binding for
+     * an MV owner during ALTER. Checks declared compute group, workload group, and privileged
+     * {@code refresh_hints} overrides ({@code cloud_cluster}, {@code workload_group},
+     * {@code default_ai_resource}) against {@code owner}, and in cloud mode cross-validates the
+     * effective runtime {@code (compute_group, workload_group)} pair (with {@code refresh_hints}
+     * taking precedence over MV-level properties).
+     */
+    public static void validateResourceBindingForOwner(UserIdentity owner, String effectiveComputeGroup,
+            String effectiveWorkloadGroup, String effectiveRefreshHints,
+            boolean validateComputeGroup, boolean validateRefreshHints) {
+        // Install a clean owner-only ConnectContext so role resolution uses only the owner's durable
+        // privileges (matching background refresh tasks, never caller session-only authenticated roles)
+        // while keeping a valid thread-local context for downstream cloud compute-group diagnostics.
+        ConnectContext prevCtx = ConnectContext.get();
+        ConnectContext ownerCtx = new ConnectContext();
+        ownerCtx.setEnv(Env.getCurrentEnv());
+        UserIdentity effectiveOwner = owner != null ? owner : UserIdentity.ADMIN;
+        ownerCtx.setCurrentUserIdentity(effectiveOwner);
+        ownerCtx.setSessionVariable(VariableMgr.newSessionVariable());
+        ownerCtx.setThreadLocalInfo();
+        try {
+            String runtimeComputeGroup = effectiveComputeGroup;
+            String runtimeWorkloadGroup = effectiveWorkloadGroup;
+            if (!StringUtils.isEmpty(effectiveRefreshHints)) {
+                Map<String, String> parsedHints = MTMVRefreshHints.parse(effectiveRefreshHints).getSessionVariables();
+                if (validateRefreshHints) {
+                    MTMVPlanUtil.validateRefreshSessionVariables(ownerCtx, parsedHints);
+                }
+                ConnectContext hintCtx = new ConnectContext();
+                hintCtx.setEnv(Env.getCurrentEnv());
+                hintCtx.setCurrentUserIdentity(effectiveOwner);
+                hintCtx.setSessionVariable(VariableMgr.newSessionVariable());
+                MTMVPlanUtil.applyRefreshSessionVariables(hintCtx, null, parsedHints);
+                if (hintCtx.isSessionVarOverridden(SessionVariable.CLOUD_CLUSTER)) {
+                    runtimeComputeGroup = hintCtx.getSessionVariable().getCloudCluster();
+                }
+                if (hintCtx.isSessionVarOverridden(SessionVariable.WORKLOAD_VARIABLE)) {
+                    runtimeWorkloadGroup = hintCtx.getSessionVariable().getWorkloadGroup();
+                }
+            }
+            if (validateComputeGroup && !StringUtils.isEmpty(effectiveComputeGroup)) {
+                analyzeComputeGroup(effectiveOwner, effectiveComputeGroup);
+            }
+            if (!StringUtils.isEmpty(effectiveWorkloadGroup)) {
+                analyzeWorkloadGroup(effectiveOwner, effectiveWorkloadGroup);
+            }
+            if (Config.isCloudMode() && !StringUtils.isEmpty(runtimeComputeGroup)
+                    && !StringUtils.isEmpty(runtimeWorkloadGroup)) {
+                try {
+                    CreateRoutineLoadInfo.checkWorkloadGroup(
+                            effectiveOwner, runtimeWorkloadGroup, runtimeComputeGroup);
+                } catch (UserException e) {
+                    throw new AnalysisException(e.getMessage(), e);
+                }
+            }
+        } finally {
+            if (prevCtx != null) {
+                prevCtx.setThreadLocalInfo();
+            } else {
+                ConnectContext.remove();
+            }
         }
     }
 

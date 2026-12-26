@@ -18,6 +18,7 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.analysis.PartitionKeyDesc;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.OlapTableFactory.MTMVParams;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
@@ -90,12 +91,17 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 
 public class MTMV extends OlapTable {
     private static final Logger LOG = LogManager.getLogger(MTMV.class);
     private ReentrantReadWriteLock mvRwLock;
+    // Serializes live ALTER excluded_trigger_tables transitions (stream create/apply/compensate)
+    // outside db.writeLock and mvRwLock so a failed ALTER cannot compensate a stream adopted by
+    // a concurrent ALTER.
+    private transient ReentrantLock ivmExcludedAlterLock;
     private transient volatile MTMVRefreshHints cachedRefreshHints;
 
     @SerializedName("ri")
@@ -142,11 +148,14 @@ public class MTMV extends OlapTable {
     private long schemaChangeVersion;
     @SerializedName(value = "sv")
     private Map<String, String> sessionVariables;
+    @SerializedName(value = "own")
+    private UserIdentity owner;
 
     // For deserialization
     public MTMV() {
         type = TableType.MATERIALIZED_VIEW;
         mvRwLock = new ReentrantReadWriteLock(true);
+        ivmExcludedAlterLock = new ReentrantLock(true);
     }
 
     MTMV(MTMVParams params) {
@@ -171,7 +180,17 @@ public class MTMV extends OlapTable {
         this.ivmInfo.setEnableIvm(params.enableIvm);
         this.envInfo = new EnvInfo(-1L, -1L);
         this.sessionVariables = params.sessionVariables;
+        this.owner = params.owner != null ? params.owner : UserIdentity.ADMIN;
         mvRwLock = new ReentrantReadWriteLock(true);
+        ivmExcludedAlterLock = new ReentrantLock(true);
+    }
+
+    public void lockIvmExcludedAlter() {
+        ivmExcludedAlterLock.lock();
+    }
+
+    public void unlockIvmExcludedAlter() {
+        ivmExcludedAlterLock.unlock();
     }
 
     @Override
@@ -190,6 +209,10 @@ public class MTMV extends OlapTable {
 
     public String getQuerySql() {
         return querySql;
+    }
+
+    public UserIdentity getOwner() {
+        return owner != null ? owner : UserIdentity.ADMIN;
     }
 
     public MTMVStatus getStatus() {
@@ -519,12 +542,90 @@ public class MTMV extends OlapTable {
         return true;
     }
 
+    private static final class ResourceBinding {
+        private final String computeGroup;
+        private final String workloadGroup;
+        private final String refreshHints;
+        private final UserIdentity owner;
+
+        private ResourceBinding(String computeGroup, String workloadGroup, String refreshHints, UserIdentity owner) {
+            this.computeGroup = computeGroup;
+            this.workloadGroup = workloadGroup;
+            this.refreshHints = refreshHints;
+            this.owner = owner;
+        }
+
+        private boolean matches(String currentCg, String currentWg, String currentRefreshHints,
+                UserIdentity currentOwner) {
+            return Objects.equals(computeGroup, currentCg)
+                    && Objects.equals(workloadGroup, currentWg)
+                    && Objects.equals(refreshHints, currentRefreshHints)
+                    && Objects.equals(owner, currentOwner);
+        }
+    }
+
     public void alterMvProperties(AlterMTMV alterMTMV, boolean isReplay) {
+        Map<String, String> mvProperties = alterMTMV.getMvProperties();
+        boolean changesCg = !isReplay && mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP);
+        boolean changesWg = !isReplay && mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP);
+        boolean changesRefreshHints = !isReplay && mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS);
+        if (changesCg || changesWg || changesRefreshHints) {
+            alterMvPropertiesWithResourceValidation(alterMTMV, changesCg, changesWg, changesRefreshHints);
+            return;
+        }
+        tryApplyMvProperties(alterMTMV, isReplay, null);
+    }
+
+    private void alterMvPropertiesWithResourceValidation(
+            AlterMTMV alterMTMV, boolean changesCg, boolean changesWg, boolean changesRefreshHints) {
+        Map<String, String> mvProperties = alterMTMV.getMvProperties();
+        // Validate outside writeMvLock so potential LDAP directory lookups never block MV readers
+        // or task completion; re-verify the binding did not change once the write lock is acquired.
+        ResourceBinding binding;
+        do {
+            binding = readResourceBinding();
+            String effectiveCg = changesCg
+                    ? mvProperties.get(PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP)
+                    : binding.computeGroup;
+            String effectiveWg = changesWg
+                    ? mvProperties.get(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP)
+                    : binding.workloadGroup;
+            String effectiveRefreshHints = changesRefreshHints
+                    ? mvProperties.get(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS)
+                    : binding.refreshHints;
+            MTMVPropertyUtil.validateResourceBindingForOwner(
+                    binding.owner, effectiveCg, effectiveWg, effectiveRefreshHints,
+                    changesCg, changesRefreshHints);
+        } while (!tryApplyMvProperties(alterMTMV, false, binding));
+    }
+
+    private ResourceBinding readResourceBinding() {
+        readMvLock();
+        try {
+            return new ResourceBinding(
+                    this.mvProperties.get(PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP),
+                    this.mvProperties.get(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP),
+                    this.mvProperties.get(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS),
+                    getOwner());
+        } finally {
+            readMvUnlock();
+        }
+    }
+
+    private boolean tryApplyMvProperties(
+            AlterMTMV alterMTMV, boolean isReplay, ResourceBinding expectedBinding) {
+        Map<String, String> mvProperties = alterMTMV.getMvProperties();
         EditLogItem editLogItem;
         EditLogItem invalidation = null;
         writeMvLock();
         try {
-            Map<String, String> mvProperties = alterMTMV.getMvProperties();
+            if (expectedBinding != null && !expectedBinding.matches(
+                    this.mvProperties.get(PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP),
+                    this.mvProperties.get(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP),
+                    this.mvProperties.get(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS),
+                    getOwner())) {
+                return false;
+            }
             // Read the old values before the properties are applied, and unconditionally: a property that is
             // not part of this ALTER has to be compared against the value the MV actually holds. Reading it
             // only when its key is present would compare an empty default against the real value, report a
@@ -553,7 +654,7 @@ public class MTMV extends OlapTable {
                 // replay: the state, the version and the snapshot a whole-MV invalidation moves come back
                 // from the status record that precedes this one, through MTMV#alterStatus, and this
                 // property record never carried a snapshot.
-                return;
+                return true;
             }
             if (rebuildsWholeMv(oldExcludedTriggerTables, oldWindowLimits, oldSyncWindow, oldMinMaxTopK)) {
                 // Journaled on its own record, ahead of the property change below; a replay applies both
@@ -570,6 +671,7 @@ public class MTMV extends OlapTable {
             invalidation.await();
         }
         editLogItem.await();
+        return true;
     }
 
     /**
@@ -711,7 +813,7 @@ public class MTMV extends OlapTable {
 
     /**
      * The compute group explicitly declared on this MV, empty when the user did not declare one.
-     * An empty result keeps the existing implicit resolution (admin's group for auto refresh,
+     * An empty result keeps the existing implicit resolution (owner's group for auto refresh,
      * the session's group for a manual REFRESH).
      */
     public Optional<String> getComputeGroup() {
@@ -1737,9 +1839,27 @@ public class MTMV extends OlapTable {
 
     protected MTMVCache createRewriteCache(ConnectContext currentContext, boolean needLock,
             boolean addSessionVarGuard) {
+        // Resolve caller's cloud cluster BEFORE createMTMVContext overwrites ConnectContext.threadLocal
+        // so session-only roles and noAuth flags on currentContext remain visible during policy lookup.
+        String callerCluster = null;
+        if (Config.isCloudMode() && currentContext != null) {
+            try {
+                callerCluster = currentContext.getCloudCluster(false);
+            } catch (Exception e) {
+                LOG.debug("Failed to inherit caller cloud cluster for rewrite cache, mv={}", name, e);
+            }
+        }
+        // Build rewrite cache under ADMIN so non-table auth checks (DB UDFs, AI resources, TVFs)
+        // and cloud cluster resolution never block on or diverge due to owner privilege changes;
+        // pass getOwner() strictly for FoldConstantRuleOnFE identity-expression evaluation.
+        ConnectContext cacheCtx = MTMVPlanUtil.createMTMVContext(
+                this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE, UserIdentity.ADMIN);
+        if (!StringUtils.isEmpty(callerCluster)) {
+            cacheCtx.setCloudCluster(callerCluster);
+        }
         return MTMVCache.from(this.getQuerySql(),
-                MTMVPlanUtil.createMTMVContext(this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE),
-                true, needLock, currentContext, addSessionVarGuard);
+                cacheCtx,
+                true, needLock, currentContext, addSessionVarGuard, this.getOwner());
     }
 
     /**
@@ -1963,6 +2083,11 @@ public class MTMV extends OlapTable {
         super.gsonPostProcess();
         if (sessionVariables == null) {
             sessionVariables = Maps.newHashMap();
+        }
+        if (owner == null) {
+            owner = UserIdentity.ADMIN;
+        } else {
+            owner.setIsAnalyzed();
         }
         if (ivmInfo == null) {
             // Created with the MV as well; this covers an image that carries the member as null.

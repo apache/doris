@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.exploration.mv;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.AggStateType;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
@@ -205,6 +206,7 @@ public class InitMaterializationContextHook implements PlannerHook {
                     + "is {}", cascadesContext.getConnectContext().getQueryIdentifier());
             return ImmutableList.of();
         }
+        ConnectContext previousContext = ConnectContext.get();
         List<MaterializationContext> asyncMaterializationContext = new ArrayList<>();
         for (MTMV materializedView : availableMTMVs) {
             MTMVCache mtmvCache = null;
@@ -231,6 +233,12 @@ public class InitMaterializationContextHook implements PlannerHook {
             } catch (Exception e) {
                 LOG.warn(String.format("MaterializationContext init mv cache generate fail, current queryId is %s",
                         cascadesContext.getConnectContext().getQueryIdentifier()), e);
+            } finally {
+                if (previousContext != null) {
+                    previousContext.setThreadLocalInfo();
+                } else {
+                    ConnectContext.remove();
+                }
             }
         }
         return getMaterializationContextByHint(asyncMaterializationContext);
@@ -288,7 +296,9 @@ public class InitMaterializationContextHook implements PlannerHook {
                         }
                         ConnectContext basicMvContext = MTMVPlanUtil.createBasicMvContext(
                                 cascadesContext.getConnectContext(),
-                                MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE, meta.getSessionVariables());
+                                MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE,
+                                meta.getSessionVariables(),
+                                UserIdentity.ADMIN);
                         basicMvContext.setDatabase(meta.getDbName());
 
                         boolean sessionVarMatch = SessionVarGuardRewriter.checkSessionVariablesMatchForSyncMv(

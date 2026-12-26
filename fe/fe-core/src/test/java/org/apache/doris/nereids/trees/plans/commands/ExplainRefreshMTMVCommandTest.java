@@ -31,6 +31,7 @@ import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.MTMVRefreshInfo;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -600,6 +601,9 @@ public class ExplainRefreshMTMVCommandTest {
         Mockito.when(env.getAccessManager()).thenReturn(accessManager);
         Mockito.when(accessManager.checkTblPriv(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
                 Mockito.anyString(), Mockito.anyString(), Mockito.any())).thenReturn(true);
+        Auth auth = Mockito.mock(Auth.class);
+        Mockito.when(auth.doesUserExist(Mockito.any())).thenReturn(true);
+        Mockito.when(env.getAuth()).thenReturn(auth);
         Mockito.when(catalog.getDbOrDdlException("db1")).thenReturn(db);
         Mockito.when(catalog.getDbOrAnalysisException("db1")).thenReturn(db);
         Mockito.when(db.getTableOrMetaException("mv1", TableType.MATERIALIZED_VIEW)).thenReturn(mtmv);
@@ -619,6 +623,9 @@ public class ExplainRefreshMTMVCommandTest {
         Mockito.when(env.getAccessManager()).thenReturn(accessManager);
         Mockito.when(accessManager.checkTblPriv(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
                 Mockito.anyString(), Mockito.anyString(), Mockito.any())).thenReturn(true);
+        Auth auth = Mockito.mock(Auth.class);
+        Mockito.when(auth.doesUserExist(Mockito.any())).thenReturn(true);
+        Mockito.when(env.getAuth()).thenReturn(auth);
         Mockito.when(catalog.getDbOrDdlException("db1")).thenReturn(db);
         Mockito.when(db.getTableOrMetaException("mv1", TableType.MATERIALIZED_VIEW))
                 .thenThrow(new MetaNotFoundException("mv not found"));

@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
@@ -150,7 +151,7 @@ public final class IvmPlanSignEvaluator {
         ConnectContext previousCtx = ConnectContext.get();
         try {
             ConnectContext internalCtx = MTMVPlanUtil.createMTMVContext(
-                    mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
+                    mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, UserIdentity.ADMIN);
             internalCtx.getSessionVariable().setEnableMaterializedViewRewrite(false);
             internalCtx.getSessionVariable().setEnableDmlMaterializedViewRewrite(false);
             try (StatementContext stmtCtx = new StatementContext(
@@ -159,6 +160,7 @@ public final class IvmPlanSignEvaluator {
                 stmtCtx.setConnectContext(internalCtx);
                 stmtCtx.setIvmRewriteContext(Optional.of(IvmRewriteContext.normalize(mtmv)));
                 stmtCtx.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
+                stmtCtx.setMvCacheOwnerIdentity(mtmv.getOwner());
 
                 LogicalPlan sinkPlan = new IvmIncrRefreshManager().buildInsertCommand(mtmv).getLogicalQuery();
                 NereidsPlanner planner = new NereidsPlanner(stmtCtx);

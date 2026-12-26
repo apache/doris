@@ -97,6 +97,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.ReplaceTableOp;
 import org.apache.doris.persist.AlterMTMV;
 import org.apache.doris.persist.AlterViewInfo;
 import org.apache.doris.persist.BatchModifyPartitionsInfo;
+import org.apache.doris.persist.DropInfo;
 import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.ModifyCommentOperationLog;
 import org.apache.doris.persist.ModifyPartitionInfo;
@@ -1488,53 +1489,65 @@ public class Alter {
         mtmv = (MTMV) db.getTableOrMetaException(alterMTMV.getMvName().getTbl(), TableType.MATERIALIZED_VIEW);
         if (mtmv.isIvm() && alterMTMV.getMvProperties().containsKey(
                 PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES)) {
-            Set<TableNameInfo> oldExcludedTriggerTables = mtmv.getExcludedTriggerTables();
             Set<TableNameInfo> newExcludedTriggerTables = MTMVPropertyUtil.parseTableNameInfos(
                     alterMTMV.getMvProperties().get(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES));
-            alterIvmExcludedTriggerTables(db, mtmv, oldExcludedTriggerTables,
-                    newExcludedTriggerTables, alterMTMV, isReplay);
+            alterIvmExcludedTriggerTables(db, mtmv, newExcludedTriggerTables, alterMTMV, isReplay);
             return;
         }
         mtmv.alterMvProperties(alterMTMV, isReplay);
     }
 
     private void alterIvmExcludedTriggerTables(Database db, MTMV mtmv,
-            Set<TableNameInfo> oldExcludedTriggerTables, Set<TableNameInfo> newExcludedTriggerTables,
+            Set<TableNameInfo> newExcludedTriggerTables,
             AlterMTMV alterMTMV, boolean isReplay) throws UserException {
-        // Step 1: create streams for base tables leaving the excluded set (skipped on
-        // replay, each create journals itself). A mid-loop failure is compensated by
-        // dropping exactly the streams created here, leaving the previous property in
-        // effect without stray streams.
-        List<String> createdStreamNames = new ArrayList<>();
         if (!isReplay) {
-            try {
-                createStreamsForUnExcludedTables(db, mtmv, oldExcludedTriggerTables,
-                        newExcludedTriggerTables, createdStreamNames);
-            } catch (UserException e) {
-                try {
-                    dropStreamsByNames(db, createdStreamNames, false);
-                } catch (UserException compensateException) {
-                    // Keep the original failure for the client; a failed compensation
-                    // leaves stray streams that the idempotent retry of the ALTER
-                    // cleans up.
-                    LOG.error("failed to compensate streams created for mv={} after create failure",
-                            mtmv.getName(), compensateException);
-                }
-                throw e;
-            }
+            mtmv.lockIvmExcludedAlter();
         }
-        // Step 2: apply the property, the source of truth for refresh.
-        mtmv.alterMvProperties(alterMTMV, isReplay);
-        // Step 3: drop streams of base tables that just joined the excluded set. This
-        // runs after the property on purpose: a failed drop then only leaks the stream
-        // of a table that is already excluded (harmless, and stream leaks are a
-        // pre-existing risk), whereas dropping first could remove the stream of a table
-        // that is still active under the old property.
         try {
-            dropStreamsForExcludedTables(db, mtmv, newExcludedTriggerTables, isReplay);
-        } catch (UserException e) {
-            LOG.warn("failed to drop IVM streams for excluded trigger tables of mv={}, "
-                    + "the streams may leak: {}", mtmv.getName(), e.getMessage());
+            Set<TableNameInfo> oldExcludedTriggerTables = mtmv.getExcludedTriggerTables();
+            // Step 1: create streams for base tables leaving the excluded set (skipped on
+            // replay, each create journals itself). A mid-loop failure is compensated by
+            // dropping exactly the streams created here, leaving the previous property in
+            // effect without stray streams.
+            List<String> createdStreamNames = new ArrayList<>();
+            if (!isReplay) {
+                try {
+                    createStreamsForUnExcludedTables(db, mtmv, oldExcludedTriggerTables,
+                            newExcludedTriggerTables, createdStreamNames);
+                    // Step 2: apply the property, the source of truth for refresh. Compensate newly
+                    // created streams if property validation (e.g., owner CG/WG recheck) rejects the ALTER.
+                    mtmv.alterMvProperties(alterMTMV, false);
+                } catch (UserException | RuntimeException e) {
+                    try {
+                        dropStreamsByNames(db, createdStreamNames, false);
+                    } catch (UserException compensateException) {
+                        // Keep the original failure for the client; a failed compensation
+                        // leaves stray streams that the idempotent retry of the ALTER
+                        // cleans up.
+                        LOG.error("failed to compensate streams created for mv={} after alter failure",
+                                mtmv.getName(), compensateException);
+                    }
+                    throw e;
+                }
+            } else {
+                // Step 2 (replay): apply the property directly; streams were journaled separately.
+                mtmv.alterMvProperties(alterMTMV, true);
+            }
+            // Step 3: drop streams of base tables that just joined the excluded set. This
+            // runs after the property on purpose: a failed drop then only leaks the stream
+            // of a table that is already excluded (harmless, and stream leaks are a
+            // pre-existing risk), whereas dropping first could remove the stream of a table
+            // that is still active under the old property.
+            try {
+                dropStreamsForExcludedTables(db, mtmv, newExcludedTriggerTables, isReplay);
+            } catch (UserException e) {
+                LOG.warn("failed to drop IVM streams for excluded trigger tables of mv={}, "
+                        + "the streams may leak: {}", mtmv.getName(), e.getMessage());
+            }
+        } finally {
+            if (!isReplay) {
+                mtmv.unlockIvmExcludedAlter();
+            }
         }
     }
 
@@ -1555,8 +1568,10 @@ public class Alter {
             }
             failCreateStreamIfDebugPointed(createdCount);
             TableIf baseTable = MTMVUtil.getTable(baseTableInfo);
-            CreateMTMVCommand.createTableStream(ConnectContext.get(), db, mtmv, baseTable);
-            createdStreamNames.add(IvmUtil.streamName(mtmv.getId(), baseTable.getFullQualifiers()));
+            String streamName = IvmUtil.streamName(mtmv.getId(), baseTable.getFullQualifiers());
+            if (CreateMTMVCommand.createTableStream(ConnectContext.get(), db, mtmv, baseTable)) {
+                createdStreamNames.add(streamName);
+            }
             createdCount++;
         }
     }
@@ -1589,6 +1604,10 @@ public class Alter {
                     Env.getCurrentEnv().unprotectDropTable(db, table, true, isReplay, 0L);
                 } finally {
                     table.writeUnlock();
+                }
+                if (!isReplay) {
+                    Env.getCurrentEnv().getEditLog().logDropTable(
+                            new DropInfo(db.getId(), table.getId(), streamName, false, true, 0L));
                 }
                 LOG.info("dropped IVM stream {}", streamName);
             }

@@ -456,6 +456,11 @@ public class StatementContext implements Closeable {
 
     private boolean isInsert = false;
     private Optional<Map<TableIf, Set<Expression>>> mvRefreshPredicates = Optional.empty();
+    // Target MTMV table id set only by internal MTMV refresh/dry-run paths; -1 for all other statements.
+    private long mtmvRefreshTargetId = -1L;
+    // MV owner identity override used strictly by FoldConstantRuleOnFE when building MTMV rewrite cache
+    // under UserIdentity.ADMIN so identity-dependent expressions match the materialized rows.
+    private UserIdentity mvCacheOwnerIdentity;
 
     // The RAW data-file paths a distributed rewrite_data_files group must scope its scan to.
     // PluginDrivenScanNode reads it and pins it onto the connector scan handle
@@ -2623,6 +2628,22 @@ public class StatementContext implements Closeable {
 
     public void markQueryStatsRecorded() {
         queryStatsRecorded = true;
+    }
+
+    public long getMtmvRefreshTargetId() {
+        return mtmvRefreshTargetId;
+    }
+
+    public void setMtmvRefreshTargetId(long mtmvRefreshTargetId) {
+        this.mtmvRefreshTargetId = mtmvRefreshTargetId;
+    }
+
+    public UserIdentity getMvCacheOwnerIdentity() {
+        return mvCacheOwnerIdentity;
+    }
+
+    public void setMvCacheOwnerIdentity(UserIdentity mvCacheOwnerIdentity) {
+        this.mvCacheOwnerIdentity = mvCacheOwnerIdentity;
     }
 
     public Optional<Map<TableIf, Set<Expression>>> getMvRefreshPredicates() {

@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.expression.rules;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.EncryptKey;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.ErrorCode;
@@ -427,7 +428,10 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         if (!foldContextDependentExpressions) {
             return currentUser;
         }
-        String res = context.cascadesContext.getConnectContext().getCurrentUserIdentity().toString();
+        UserIdentity evalUser = context.cascadesContext.getStatementContext().getMvCacheOwnerIdentity();
+        String res = evalUser != null
+                ? evalUser.toString()
+                : context.cascadesContext.getConnectContext().getCurrentUserIdentity().toString();
         return new VarcharLiteral(res);
     }
 
@@ -445,7 +449,10 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         if (!foldContextDependentExpressions) {
             return user;
         }
-        String res = context.cascadesContext.getConnectContext().getUserWithLoginRemoteIpString();
+        UserIdentity evalUser = context.cascadesContext.getStatementContext().getMvCacheOwnerIdentity();
+        String res = evalUser != null
+                ? UserIdentity.createAnalyzedUserIdentWithIp(evalUser.getQualifiedUser(), "").toString()
+                : context.cascadesContext.getConnectContext().getUserWithLoginRemoteIpString();
         return new VarcharLiteral(res);
     }
 
@@ -454,7 +461,10 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         if (!foldContextDependentExpressions) {
             return user;
         }
-        String res = context.cascadesContext.getConnectContext().getUserWithLoginRemoteIpString();
+        UserIdentity evalUser = context.cascadesContext.getStatementContext().getMvCacheOwnerIdentity();
+        String res = evalUser != null
+                ? UserIdentity.createAnalyzedUserIdentWithIp(evalUser.getQualifiedUser(), "").toString()
+                : context.cascadesContext.getConnectContext().getUserWithLoginRemoteIpString();
         return new VarcharLiteral(res);
     }
 

@@ -21,6 +21,7 @@ import org.apache.doris.analysis.AllPartitionDesc;
 import org.apache.doris.analysis.ListPartitionDesc;
 import org.apache.doris.analysis.PartitionDesc;
 import org.apache.doris.analysis.RangePartitionDesc;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
@@ -106,6 +107,7 @@ public class CreateMTMVInfo extends CreateTableInfo {
     private MTMVRelation relation;
     private MTMVPartitionInfo mvPartitionInfo;
     private final Map<String, String> sessionVariables;
+    private UserIdentity owner;
     private boolean enableIvm;
     private DataType sequenceDataType = BigIntType.INSTANCE;
     /**
@@ -152,6 +154,16 @@ public class CreateMTMVInfo extends CreateTableInfo {
      * analyze create table info
      */
     public void analyze(ConnectContext ctx) throws Exception {
+        if (ctx.getAuthenticatedRoles() != null && !ctx.getAuthenticatedRoles().isEmpty()) {
+            throw new AnalysisException("User '" + ctx.getQualifiedUser()
+                    + "' authenticated with session-only integration roles cannot create asynchronous materialized "
+                    + "view because background refreshes cannot restore session-scoped roles");
+        }
+        // Verify durability via local/LDAP lookup: allows directory-only LDAP accounts (which set
+        // isTempUser=true but are durably resolvable via LDAP) while rejecting unresolvable temporary
+        // or follower-forwarded external identities.
+        MTMVPlanUtil.checkOwnerExists(ctx.getCurrentUserIdentity());
+        this.owner = ctx.getCurrentUserIdentity();
         // analyze table name
         tableNameInfo.analyze(ctx.getNameSpaceContext());
         if (!InternalCatalog.INTERNAL_CATALOG_NAME.equals(tableNameInfo.getCtl())) {
@@ -610,6 +622,10 @@ public class CreateMTMVInfo extends CreateTableInfo {
 
     public Map<String, String> getSessionVariables() {
         return sessionVariables;
+    }
+
+    public UserIdentity getOwner() {
+        return owner;
     }
 
     private static class AnalyzeQueryState {
