@@ -277,7 +277,7 @@ TextAnalyzerPtr InvertedIndexAnalyzer::create_analyzer(const InvertedIndexAnalyz
 
 AnalyzerProviderPtr InvertedIndexAnalyzer::create_analyzer_provider(
         const InvertedIndexAnalyzerConfig* config, std::string* resolved_name,
-        std::string* legacy_name) {
+        std::string* legacy_name, int64_t* resolved_policy_id) {
     DCHECK(config != nullptr);
     if (legacy_name != nullptr) {
         legacy_name->clear();
@@ -287,6 +287,9 @@ AnalyzerProviderPtr InvertedIndexAnalyzer::create_analyzer_provider(
         if (resolved_name != nullptr) {
             *resolved_name = config->analyzer_name;
         }
+        if (resolved_policy_id != nullptr) {
+            *resolved_policy_id = 0;
+        }
         provider = std::make_shared<BuiltinAnalyzerProvider>(*config);
     } else {
         auto* index_policy_mgr = doris::ExecEnv::GetInstance()->index_policy_mgr();
@@ -294,8 +297,8 @@ AnalyzerProviderPtr InvertedIndexAnalyzer::create_analyzer_provider(
             throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR,
                             "Index policy manager is not initialized");
         }
-        provider = index_policy_mgr->get_analyzer_provider_by_name(config->analyzer_name,
-                                                                   resolved_name, legacy_name);
+        provider = index_policy_mgr->get_analyzer_provider_by_name(
+                config->analyzer_name, resolved_name, legacy_name, resolved_policy_id);
     }
     if (config->char_filter_map.empty()) {
         return provider;
