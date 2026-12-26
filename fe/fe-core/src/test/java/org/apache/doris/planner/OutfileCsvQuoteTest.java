@@ -20,7 +20,7 @@ package org.apache.doris.planner;
 import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.StorageBackend;
-import org.apache.doris.common.Config;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
@@ -30,9 +30,7 @@ import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TResultFileSinkOptions;
 
 import com.google.gson.JsonObject;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -47,27 +45,16 @@ import java.util.HashMap;
 import java.util.Map;
 
 public class OutfileCsvQuoteTest {
-    private boolean oldEnableOutfileToLocal;
-
-    @BeforeEach
-    public void setUp() {
-        oldEnableOutfileToLocal = Config.enable_outfile_to_local;
-        Config.enable_outfile_to_local = true;
-    }
-
-    @AfterEach
-    public void tearDown() {
-        Config.enable_outfile_to_local = oldEnableOutfileToLocal;
-    }
+    private static final String EXPORT_PATH = "hdfs://nn/export/csv_quote_";
 
     @Test
     public void testOutfileThriftAndQuotedHeader() throws UserException {
         Map<String, String> properties = new HashMap<>();
+        properties.put("hadoop.username", "doris");
         properties.put(CsvFileFormatProperties.PROP_CSV_QUOTE, "true");
         properties.put(CsvFileFormatProperties.PROP_COLUMN_SEPARATOR, "||");
         properties.put(CsvFileFormatProperties.PROP_LINE_DELIMITER, "\r\n");
-        OutFileClause clause = new OutFileClause("file:///tmp/outfile-csv-quote", "csv_with_names",
-                properties);
+        OutFileClause clause = new OutFileClause(EXPORT_PATH, "csv_with_names", properties);
         clause.analyze(Collections.emptyList(), Collections.emptyList());
 
         TResultFileSinkOptions sinkOptions = clause.toSinkOptions();
@@ -87,13 +74,12 @@ public class OutfileCsvQuoteTest {
 
     @Test
     public void testCsvQuoteRejectedForNonCsvOutfile() {
-        Map<String, String> properties = new HashMap<>();
-        properties.put(CsvFileFormatProperties.PROP_CSV_QUOTE, "true");
-        OutFileClause clause = new OutFileClause("file:///tmp/outfile-csv-quote", "parquet", properties);
+        OutFileClause clause = new OutFileClause(EXPORT_PATH, "parquet",
+                Map.of("hadoop.username", "doris", CsvFileFormatProperties.PROP_CSV_QUOTE, "true"));
 
-        Exception exception = Assertions.assertThrows(Exception.class,
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
                 () -> clause.analyze(Collections.emptyList(), Collections.emptyList()));
-        Assertions.assertTrue(exception.getMessage().contains("csv_quote is only supported for CSV format"));
+        Assertions.assertEquals("csv_quote is only supported for CSV format", exception.getDetailMessage());
     }
 
     @SuppressWarnings("unchecked")
