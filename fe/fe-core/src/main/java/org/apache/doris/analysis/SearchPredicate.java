@@ -21,10 +21,12 @@ import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.SearchDslParser;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.SearchDslParser.QsPlan;
+import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TExprNode;
 import org.apache.doris.thrift.TExprNodeType;
+import org.apache.doris.thrift.TSearchAnalyzer;
 import org.apache.doris.thrift.TSearchClause;
 import org.apache.doris.thrift.TSearchFieldBinding;
 import org.apache.doris.thrift.TSearchOccur;
@@ -34,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.IntStream;
 
 /**
@@ -44,6 +47,8 @@ public class SearchPredicate extends Predicate {
     private final String dslString;
     private final QsPlan qsPlan;
     private final List<Index> fieldIndexes;
+    private final String optionsJson;
+    private final TSearchAnalyzer searchAnalyzer;
 
     public SearchPredicate(String dslString, QsPlan qsPlan, List<Expr> children) {
         this(dslString, qsPlan, children, Collections.emptyList());
@@ -51,7 +56,14 @@ public class SearchPredicate extends Predicate {
 
     public SearchPredicate(String dslString, QsPlan qsPlan, List<Expr> children,
             List<Index> fieldIndexes) {
+        this(dslString, qsPlan, children, fieldIndexes, null, null);
+    }
+
+    public SearchPredicate(String dslString, QsPlan qsPlan, List<Expr> children,
+            List<Index> fieldIndexes, String optionsJson, TSearchAnalyzer searchAnalyzer) {
         super();
+        this.optionsJson = optionsJson;
+        this.searchAnalyzer = searchAnalyzer;
         this.dslString = dslString;
         this.qsPlan = qsPlan;
         this.fieldIndexes = fieldIndexes != null ? fieldIndexes : Collections.emptyList();
@@ -68,6 +80,8 @@ public class SearchPredicate extends Predicate {
         this.dslString = other.dslString;
         this.qsPlan = other.qsPlan;
         this.fieldIndexes = other.fieldIndexes;
+        this.optionsJson = other.optionsJson;
+        this.searchAnalyzer = other.searchAnalyzer;
     }
 
     @Override
@@ -84,7 +98,8 @@ public class SearchPredicate extends Predicate {
 
     @Override
     protected void toThrift(TExprNode msg) {
-        msg.node_type = TExprNodeType.SEARCH_EXPR;
+        msg.node_type = qsPlan.hasAnalyzerOptions()
+                ? TExprNodeType.SEARCH_EXPR_WITH_ANALYZERS : TExprNodeType.SEARCH_EXPR;
         msg.setSearchParam(buildThriftParam());
     }
 
@@ -105,17 +120,20 @@ public class SearchPredicate extends Predicate {
             return false;
         }
         SearchPredicate that = (SearchPredicate) obj;
-        return dslString.equals(that.dslString);
+        return dslString.equals(that.dslString) && Objects.equals(qsPlan, that.qsPlan)
+                && Objects.equals(searchAnalyzer, that.searchAnalyzer)
+                && Objects.equals(fieldIndexes, that.fieldIndexes);
     }
 
     @Override
     public int hashCode() {
-        return java.util.Objects.hash(super.hashCode(), dslString);
+        return Objects.hash(super.hashCode(), dslString, qsPlan, searchAnalyzer, fieldIndexes);
     }
 
     private TSearchParam buildThriftParam() {
         TSearchParam param = new TSearchParam();
         param.setOriginalDsl(dslString);
+        param.setSearchAnalyzer(searchAnalyzer);
         param.setRoot(convertQsNodeToThrift(qsPlan.getRoot()));
 
         List<TSearchFieldBinding> bindings = new ArrayList<>();
@@ -176,11 +194,17 @@ public class SearchPredicate extends Predicate {
     }
 
     private String buildSqlForExplain() {
-        if (!isExplainVerboseContext()) {
-            return "search('" + dslString + "')";
+        StringBuilder sb = new StringBuilder("search(");
+        if (qsPlan.hasAnalyzerOptions() && optionsJson != null) {
+            sb.append(SqlLiteralUtils.quoteStringLiteral(dslString))
+                    .append(", ").append(SqlLiteralUtils.quoteStringLiteral(optionsJson));
+        } else {
+            sb.append("'").append(dslString).append("'");
         }
-
-        StringBuilder sb = new StringBuilder("search('" + dslString + "')");
+        sb.append(')');
+        if (!isExplainVerboseContext()) {
+            return sb.toString();
+        }
 
         List<String> astLines = buildDslAstExplainLines();
         if (!astLines.isEmpty()) {

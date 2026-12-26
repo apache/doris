@@ -47,7 +47,9 @@
 #include "storage/index/inverted/analyzer/analyzer.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/schema.h"
+#include "util/hash_util.hpp"
 #include "util/json/path_in_data.h"
+#include "util/thrift_util.h"
 
 namespace doris {
 class RowDescriptor;
@@ -59,7 +61,9 @@ namespace doris {
 
 using namespace doris::segment_v2;
 
-VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
+VMatchPredicate::VMatchPredicate(const TExprNode& node)
+        : VExpr(node),
+          _has_analyzer_options(node.node_type == TExprNodeType::MATCH_PRED_WITH_OPTIONS) {
     const auto resolved = AnalyzerConfigParser::parse(
             node.match_predicate.analyzer_name, node.match_predicate.parser_type,
             node.match_predicate.parser_mode, node.match_predicate.parser_lowercase,
@@ -84,11 +88,12 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
     _analyzer_ctx->analyzer_name = resolved.provider_name;
     _analyzer_ctx->parser_type = resolved.parser_type;
 
+    int64_t policy_id = 0;
     if (_analyzer_ctx->requires_analysis()) {
         std::string bound_name;
         std::string legacy_name;
         _analyzer_provider = inverted_index::InvertedIndexAnalyzer::create_analyzer_provider(
-                &config, &bound_name, &legacy_name);
+                &config, &bound_name, &legacy_name, &policy_id);
         _analyzer = _analyzer_provider->get_analyzer();
         if (!legacy_name.empty() && legacy_name != bound_name) {
             _analyzer_ctx->legacy_analyzer_key =
@@ -99,7 +104,7 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
                             .analyzer_key;
         }
         if (bound_name != resolved.provider_name) {
-            // Reader selection and query tokenization must use the same policy binding.
+            // Reader selection and row tokenization must use the same policy binding.
             _analyzer_ctx->analyzer_key =
                     AnalyzerConfigParser::parse(bound_name, node.match_predicate.parser_type,
                                                 node.match_predicate.parser_mode,
@@ -113,9 +118,40 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
     _analyzer_ctx->char_filter_map = std::move(config.char_filter_map);
     _analyzer_ctx->analyzer = _analyzer;
     _analyzer_ctx->analyzer_provider = _analyzer_provider;
+
+    // MATCH children identify the column and text. USING ANALYZER and settings such as
+    // lower_case live in TMatchPredicate and can change which row groups contain matches.
+    ThriftSerializer serializer(false, 256);
+    Status st = serializer.serialize(&node.match_predicate, &_match_predicate_key);
+    if (!st.ok()) {
+        // An incomplete key could let one analyzer prune another's matches.
+        LOG(WARNING) << "Cannot serialize MATCH predicate, condition cache disabled: " << st;
+        _match_predicate_key.clear();
+    } else if (policy_id != 0) {
+        // A light index change can leave old segments in place across a same-name policy
+        // recreation. Use the ID captured with the provider, not a second lookup by name.
+        _match_predicate_key.append(reinterpret_cast<const char*>(&policy_id), sizeof(policy_id));
+    }
+    if (node.match_predicate.__isset.search_analyzer) {
+        // Raw query results and in-flight requests also depend on the override.
+        THROW_IF_ERROR(st);
+        _analyzer_ctx->match_predicate_key = _match_predicate_key;
+        _analyzer_ctx->search_analyzer =
+                inverted_index::InvertedIndexAnalyzer::create_search_analyzer(
+                        node.match_predicate.search_analyzer);
+    }
 }
 
 VMatchPredicate::~VMatchPredicate() = default;
+
+uint64_t VMatchPredicate::get_digest(uint64_t seed) const {
+    const auto digest = VExpr::get_digest(seed);
+    // A virtual column can disable caching by returning zero. Preserve that decision.
+    if (digest == 0 || _match_predicate_key.empty()) {
+        return 0;
+    }
+    return HashUtil::hash64(_match_predicate_key.data(), _match_predicate_key.size(), digest);
+}
 
 Status VMatchPredicate::prepare(RuntimeState* state, const RowDescriptor& desc,
                                 VExprContext* context) {

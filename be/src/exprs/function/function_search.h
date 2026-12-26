@@ -47,6 +47,8 @@ class FunctionSearch : public IFunction {
 public:
     static constexpr auto name = "search";
 
+    static std::string dsl_cache_signature(const TSearchParam& param, bool has_analyzer_options);
+
     static FunctionPtr create() { return std::make_shared<FunctionSearch>(); }
 
     String get_name() const override { return name; }
@@ -91,7 +93,8 @@ public:
             InvertedIndexResultBitmap& bitmap_result, bool enable_cache,
             const IndexExecContext* index_exec_ctx,
             const std::unordered_map<std::string, int>& field_name_to_column_id,
-            const std::shared_ptr<IndexQueryContext>& index_query_context = nullptr) const;
+            const std::shared_ptr<IndexQueryContext>& index_query_context = nullptr,
+            const SearchAnalyzerBinding* analyzers = nullptr) const;
 
     // The body of the overload above; it may throw, so only that overload calls it.
     Status evaluate_inverted_index_with_search_param_unguarded(
@@ -101,7 +104,8 @@ public:
             InvertedIndexResultBitmap& bitmap_result, bool enable_cache,
             const IndexExecContext* index_exec_ctx,
             const std::unordered_map<std::string, int>& field_name_to_column_id,
-            const std::shared_ptr<IndexQueryContext>& index_query_context) const;
+            const std::shared_ptr<IndexQueryContext>& index_query_context,
+            const SearchAnalyzerBinding* analyzers) const;
 
     // Public methods for testing
     enum class ClauseTypeCategory {

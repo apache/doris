@@ -95,13 +95,28 @@ struct FieldReaderBinding {
 Result<InvertedIndexAnalyzerCtxSPtr> build_search_analyzer_context(
         const std::map<std::string, std::string>& properties, const std::string& analyzer_key);
 
+// Shared by the SEARCH evaluator and BM25 statistics collection. Only options
+// tagged by the FE are allowed to change ordinary column reader selection.
+struct SearchAnalyzerBinding {
+    explicit SearchAnalyzerBinding(const TSearchParam& param);
+    std::string index_key(const std::string& field, InvertedIndexQueryType type) const;
+
+    std::shared_ptr<const InvertedIndexAnalyzerCtx> query;
+    std::unordered_map<std::string, std::string> index_analyzers;
+};
+
 class FieldReaderResolver {
 public:
     FieldReaderResolver(
             const std::unordered_map<std::string, IndexFieldNameAndTypePair>& data_type_with_names,
             const std::unordered_map<std::string, IndexIterator*>& iterators,
             std::shared_ptr<IndexQueryContext> context,
-            const std::vector<TSearchFieldBinding>& field_bindings = {});
+            const std::vector<TSearchFieldBinding>& field_bindings = {},
+            const SearchAnalyzerBinding* analyzers = nullptr);
+
+    const InvertedIndexAnalyzerCtx* query_analyzer() const {
+        return _analyzers ? _analyzers->query.get() : nullptr;
+    }
 
     Status resolve(const std::string& field_name, InvertedIndexQueryType query_type,
                    FieldReaderBinding* binding);
@@ -162,6 +177,7 @@ private:
     const std::unordered_map<std::string, IndexFieldNameAndTypePair>& _data_type_with_names;
     const std::unordered_map<std::string, IndexIterator*>& _iterators;
     std::shared_ptr<IndexQueryContext> _context;
+    const SearchAnalyzerBinding* _analyzers;
     std::vector<TSearchFieldBinding> _field_bindings;
     std::unordered_map<std::string, const TSearchFieldBinding*> _field_binding_map;
     std::unordered_set<std::string> _variant_subcolumn_fields;

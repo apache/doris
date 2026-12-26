@@ -3890,10 +3890,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getInvertedIndex(column, subPath, null);
     }
 
-    public Index getInvertedIndex(Column column, List<String> subPath, String analyzer) {
-        if (indexes == null) {
-            return null;
-        }
+    private List<Index> getInvertedIndexes(Column column) {
         List<Index> invertedIndexes = new ArrayList<>();
         for (Index index : indexes.getIndexes()) {
             if (index.getIndexType() == IndexDef.IndexType.INVERTED) {
@@ -3903,7 +3900,34 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 }
             }
         }
+        return invertedIndexes;
+    }
 
+    /** Return every eligible text index before the legacy lookup chooses the first one. */
+    public List<Index> getMatchingTextIndexes(Column column, String analyzer) {
+        if (indexes == null) {
+            return Collections.emptyList();
+        }
+        List<Index> textIndexes = getInvertedIndexes(column).stream()
+                .filter(Index::isAnalyzedInvertedIndex)
+                .filter(index -> !index.getProperties().containsKey(
+                        InvertedIndexUtil.INVERTED_INDEX_NORMALIZER_NAME_KEY))
+                .filter(index -> {
+                    Map<String, String> properties = index.getProperties();
+                    String name = InvertedIndexUtil.getPreferredAnalyzer(properties);
+                    if (name.isEmpty()) {
+                        name = InvertedIndexUtil.getInvertedIndexParser(properties);
+                    }
+                    return !name.isEmpty() && !InvertedIndexUtil.INVERTED_INDEX_PARSER_NONE.equalsIgnoreCase(name);
+                }).collect(Collectors.toList());
+        return filterIndexesByAnalyzer(textIndexes, analyzer);
+    }
+
+    public Index getInvertedIndex(Column column, List<String> subPath, String analyzer) {
+        if (indexes == null) {
+            return null;
+        }
+        List<Index> invertedIndexes = getInvertedIndexes(column);
         List<Index> filteredInvertedIndexes = filterIndexesByAnalyzer(invertedIndexes, analyzer);
 
         if (subPath == null || subPath.isEmpty()) {

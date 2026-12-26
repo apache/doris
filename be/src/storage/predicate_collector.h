@@ -33,6 +33,7 @@
 namespace doris {
 
 struct InvertedIndexAnalyzerCtx;
+struct SearchAnalyzerBinding;
 
 // Build the analyzer context of an index, converting a failure to build the analyzer provider
 // into a Status instead of letting the exception escape a Status-returning caller.
@@ -55,6 +56,8 @@ struct CollectInfo {
     std::set<segment_v2::TermInfo, TermInfoComparer> term_infos;
     std::shared_ptr<const TabletIndex> owned_index_meta;
     const TabletIndex* index_meta = nullptr;
+    bool has_analyzer_options = false;
+    bool has_multiple_indexes = false;
 };
 using CollectInfoMap = std::unordered_map<std::wstring, CollectInfo>;
 
@@ -85,10 +88,11 @@ private:
     enum class ClauseTypeCategory { NON_TOKENIZED, TOKENIZED, COMPOUND };
 
     Status collect_from_clause(const TSearchClause& clause, RuntimeState* state,
-                               const TabletSchemaSPtr& tablet_schema,
-                               CollectInfoMap* collect_infos);
+                               const TabletSchemaSPtr& tablet_schema, CollectInfoMap* collect_infos,
+                               const SearchAnalyzerBinding* analyzers);
     Status collect_from_leaf(const TSearchClause& clause, RuntimeState* state,
-                             const TabletSchemaSPtr& tablet_schema, CollectInfoMap* collect_infos);
+                             const TabletSchemaSPtr& tablet_schema, CollectInfoMap* collect_infos,
+                             const SearchAnalyzerBinding* analyzers);
     bool is_score_query_type(const std::string& clause_type) const;
     ClauseTypeCategory get_clause_type_category(const std::string& clause_type) const;
 };

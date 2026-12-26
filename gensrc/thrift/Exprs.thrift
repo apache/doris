@@ -92,6 +92,10 @@ enum TExprNodeType {
   PREDICATE = 43,
   // Normal literal
   LITERAL = 44,
+  // A backend restarted on an older binary after its heartbeat must reject these
+  // predicates instead of silently ignoring a query analyzer it cannot decode.
+  MATCH_PRED_WITH_OPTIONS = 46,
+  SEARCH_EXPR_WITH_ANALYZERS = 47,
 }
 
 //enum TAggregationOp {
@@ -169,6 +173,14 @@ struct TLikePredicate {
   1: required string escape_char;
 }
 
+// A built-in is identified by its canonical name. Custom policies are immutable:
+// recreating the analyzer or one of its components assigns a different id.
+struct TSearchAnalyzer {
+  1: optional string name
+  2: optional i64 policy_id
+  3: optional map<string, i64> component_ids // referenced name -> id, zero for a built-in
+}
+
 struct TMatchPredicate {
   1: required string parser_type;
   2: required string parser_mode;
@@ -176,6 +188,7 @@ struct TMatchPredicate {
   4: optional bool parser_lowercase = true;
   5: optional string parser_stopwords = "";
   6: optional string analyzer_name = "";
+  7: optional TSearchAnalyzer search_analyzer
 }
 
 struct TLiteralPredicate {
@@ -275,6 +288,7 @@ struct TSearchParam {
   3: required list<TSearchFieldBinding> field_bindings  // Field to slot mappings
   4: optional string default_operator     // "and" or "or" for TERM tokenization (default: "or")
   5: optional i32 minimum_should_match    // Minimum number of SHOULD clauses that must match (for Lucene mode TERM tokenization)
+  6: optional TSearchAnalyzer search_analyzer
 }
 
 // This is essentially a union over the subclasses of Expr.

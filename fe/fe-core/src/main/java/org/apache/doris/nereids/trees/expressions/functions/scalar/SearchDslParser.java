@@ -17,15 +17,20 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
+import org.apache.doris.analysis.MatchOptions;
 import org.apache.doris.nereids.search.SearchLexer;
 import org.apache.doris.nereids.search.SearchParser;
 import org.apache.doris.nereids.search.SearchParserBaseVisitor;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
@@ -37,8 +42,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -99,6 +108,8 @@ public class SearchDslParser {
      *                    - minimum_should_match: integer for Lucene mode
      *                    - fields: array of field names for multi-field search
      *                    - type: "best_fields" (default) or "cross_fields" for multi-field semantics
+     *                    - index_analyzers: analyzer names selecting text indexes by field
+     *                    - search_analyzer: one named analyzer for all TERM, ANY and ALL query values
      *                    Example: '{"default_field":"title","mode":"lucene","minimum_should_match":0}'
      *                    Example: '{"fields":["title","content"],"default_operator":"and"}'
      *                    Example: '{"fields":["title","content"],"type":"cross_fields"}'
@@ -135,7 +146,7 @@ public class SearchDslParser {
         // default_operator case-sensitively against lowercase "and"/"or"
         return new QsPlan(plan.getRoot(), plan.getFieldBindings(),
                 normalizeDefaultOperator(searchOptions.getDefaultOperator()),
-                searchOptions.getMinimumShouldMatch());
+                searchOptions.getMinimumShouldMatch(), searchOptions.indexAnalyzers, searchOptions.searchAnalyzer);
     }
 
     /**
@@ -1168,9 +1179,14 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
         @JsonProperty("minimumShouldMatch")
         private final Integer minimumShouldMatch;
 
-        @JsonCreator
-        public QsPlan(@JsonProperty("root") QsNode root,
-                @JsonProperty("fieldBindings") List<QsFieldBinding> fieldBindings) {
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        private final Map<String, String> indexAnalyzers;
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private final String searchAnalyzer;
+        // Only TERM, ANY and ALL consume analyzed query text, even on a field shared with EXACT.
+        private final Set<String> analyzedFields;
+
+        public QsPlan(QsNode root, List<QsFieldBinding> fieldBindings) {
             this(root, fieldBindings, null, null);
         }
 
@@ -1180,10 +1196,82 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
 
         public QsPlan(QsNode root, List<QsFieldBinding> fieldBindings, String defaultOperator,
                 Integer minimumShouldMatch) {
+            this(root, fieldBindings, defaultOperator, minimumShouldMatch, null, null);
+        }
+
+        @JsonCreator
+        private QsPlan(@JsonProperty("root") QsNode root,
+                @JsonProperty("fieldBindings") List<QsFieldBinding> fieldBindings,
+                @JsonProperty("defaultOperator") String defaultOperator,
+                @JsonProperty("minimumShouldMatch") Integer minimumShouldMatch,
+                @JsonProperty("indexAnalyzers") Map<String, String> indexAnalyzers,
+                @JsonProperty("searchAnalyzer") String searchAnalyzer) {
             this.root = Objects.requireNonNull(root, "root cannot be null");
             this.fieldBindings = fieldBindings != null ? new ArrayList<>(fieldBindings) : new ArrayList<>();
             this.defaultOperator = defaultOperator;
             this.minimumShouldMatch = minimumShouldMatch;
+            this.searchAnalyzer = searchAnalyzer;
+            if (indexAnalyzers == null && searchAnalyzer == null) {
+                this.indexAnalyzers = Collections.emptyMap();
+                this.analyzedFields = Collections.emptySet();
+                return;
+            }
+            this.analyzedFields = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            collectAnalyzedFields(root);
+            if (searchAnalyzer != null && analyzedFields.isEmpty()) {
+                throw new IllegalArgumentException("search_analyzer requires a TERM, ANY or ALL clause");
+            }
+            Map<String, String> byField = new TreeMap<>();
+            if (indexAnalyzers != null) {
+                indexAnalyzers.forEach((field, analyzer) -> {
+                    if (!analyzedFields.contains(field)) {
+                        throw new IllegalArgumentException("index_analyzers field '" + field
+                                + "' must occur in a TERM, ANY or ALL clause");
+                    }
+                    if (byField.put(field.toLowerCase(Locale.ROOT), analyzer) != null) {
+                        throw new IllegalArgumentException("Duplicate index_analyzers field '" + field + "'");
+                    }
+                });
+            }
+            this.indexAnalyzers = Collections.unmodifiableMap(byField);
+        }
+
+        private void collectAnalyzedFields(QsNode node) {
+            switch (node.getType()) {
+                case PHRASE:
+                case NESTED:
+                    throw new IllegalArgumentException(node.getType()
+                            + " is not supported with index_analyzers or search_analyzer");
+                case TERM:
+                case ANY:
+                case ALL:
+                    if (node.getField() != null && !fieldBindings.isEmpty()) {
+                        analyzedFields.add(node.getField());
+                    }
+                    break;
+                default:
+                    node.getChildren().forEach(this::collectAnalyzedFields);
+            }
+        }
+
+        public Map<String, String> getIndexAnalyzers() {
+            return indexAnalyzers;
+        }
+
+        public String getSearchAnalyzer() {
+            return searchAnalyzer;
+        }
+
+        public boolean hasAnalyzerOptions() {
+            return searchAnalyzer != null || !indexAnalyzers.isEmpty();
+        }
+
+        public String getIndexAnalyzer(String field) {
+            return indexAnalyzers.get(field.toLowerCase(Locale.ROOT));
+        }
+
+        public boolean requiresAnalyzerBinding(String field) {
+            return getIndexAnalyzer(field) != null || (searchAnalyzer != null && analyzedFields.contains(field));
         }
 
         public QsNode getRoot() {
@@ -1227,7 +1315,8 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
 
         @Override
         public int hashCode() {
-            return Objects.hash(root, fieldBindings, defaultOperator, minimumShouldMatch);
+            return Objects.hash(root, fieldBindings, defaultOperator, minimumShouldMatch,
+                    indexAnalyzers, searchAnalyzer);
         }
 
         @Override
@@ -1242,7 +1331,9 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
             return Objects.equals(root, qsPlan.getRoot())
                     && Objects.equals(fieldBindings, qsPlan.getFieldBindings())
                     && Objects.equals(defaultOperator, qsPlan.getDefaultOperator())
-                    && Objects.equals(minimumShouldMatch, qsPlan.getMinimumShouldMatch());
+                    && Objects.equals(minimumShouldMatch, qsPlan.getMinimumShouldMatch())
+                    && Objects.equals(indexAnalyzers, qsPlan.indexAnalyzers)
+                    && Objects.equals(searchAnalyzer, qsPlan.searchAnalyzer);
         }
     }
 
@@ -1775,6 +1866,9 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
      * - fields: array of field names for multi-field search (mutually exclusive with default_field)
      */
     public static class SearchOptions {
+        private Map<String, String> indexAnalyzers;
+        private String searchAnalyzer;
+
         @JsonProperty("default_field")
         private String defaultField = null;
 
@@ -1791,6 +1885,27 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
 
         @JsonProperty("type")
         private String type = "best_fields";  // "best_fields" (default) or "cross_fields"
+
+        @JsonSetter("search_analyzer")
+        public void setSearchAnalyzer(JsonNode name) {
+            searchAnalyzer = MatchOptions.analyzerName("search_analyzer", name);
+        }
+
+        /** Select a named index analyzer for each explicitly bound field. */
+        @JsonSetter("index_analyzers")
+        public void setIndexAnalyzers(JsonNode names) {
+            if (names == null || !names.isObject() || names.isEmpty()) {
+                throw new IllegalArgumentException("index_analyzers must be a non-empty field-to-analyzer object");
+            }
+            indexAnalyzers = new TreeMap<>();
+            names.fields().forEachRemaining(entry -> {
+                String field = entry.getKey();
+                if (field.trim().isEmpty() || field.contains("*") || field.contains("?")) {
+                    throw new IllegalArgumentException("index_analyzers requires an exact field name: '" + field + "'");
+                }
+                indexAnalyzers.put(field, MatchOptions.analyzerName("index_analyzers." + field, entry.getValue()));
+            });
+        }
 
         public String getDefaultField() {
             return defaultField;
@@ -1966,6 +2081,15 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
             // @JsonProperty annotations handle field mapping
             // @JsonSetter on setFields() handles empty element filtering
             SearchOptions options = JSON_MAPPER.readValue(optionsJson, SearchOptions.class);
+            if (options == null) {
+                throw new IllegalArgumentException("SEARCH options must be a JSON object");
+            }
+            // Only opt-in queries require unambiguous JSON. Legacy options have always used
+            // Jackson's default handling of duplicate keys and trailing input.
+            if (options.searchAnalyzer != null || options.indexAnalyzers != null) {
+                JSON_MAPPER.reader().with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                        .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(optionsJson);
+            }
             // Run validation checks (mutual exclusion, range checks, etc.)
             options.validate();
             return options;
