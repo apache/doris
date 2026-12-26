@@ -35,7 +35,7 @@ suite("test_multi_match_variant_path") {
     """
     // Row 3 matches only y. Row 4 splits the terms between x and s.
     sql """INSERT INTO test_multi_match_variant_path SELECT id, doc,
-        parse_to_variant(IF(id = 3, '{"x":"alpha beta"}', '{"x":"other"}')), doc, body, body FROM (
+        parse_to_variant(IF(id = 3, '{"x":"alpha beta"}', '{"x":"other"}')), doc, body, IF(id = 1, 'any', body) FROM (
         SELECT 1 id, parse_to_variant('{"x":"alpha beta","y":"other"}') doc, 'other' body
         UNION ALL SELECT 2, parse_to_variant('{"x":"other","y":"other"}'), 'alpha beta'
         UNION ALL SELECT 3, parse_to_variant('{"x":"other","y":"alpha beta"}'), 'other'
@@ -43,6 +43,11 @@ suite("test_multi_match_variant_path") {
     ) src"""
     qt_single """SELECT id FROM test_multi_match_variant_path
                  WHERE multi_match(v['x'], 'any', 'alpha beta') ORDER BY id"""
+    qt_fixed_mode """SELECT id FROM test_multi_match_variant_path
+                     WHERE raw_text = 'any' AND s = 'other'
+                       AND multi_match(v['x'], s, raw_text, 'alpha beta') ORDER BY id"""
+    qt_string_mode """SELECT id FROM test_multi_match_variant_path
+                      WHERE raw_text = 'any' AND multi_match(s, raw_text, 'other') ORDER BY id"""
     qt_unfolded """SELECT /*+ SET_VAR(enable_fold_constant_by_be=false) */ id
                    FROM test_multi_match_variant_path WHERE multi_match(v['x'], 'any',
                        substring('alpha', cast(map_size(map('x', 1)) AS INT), 5)) ORDER BY id"""
