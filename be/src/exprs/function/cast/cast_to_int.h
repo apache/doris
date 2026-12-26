@@ -53,66 +53,69 @@ template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl<CastMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const IColumn& unwrapped_col = peel_nullable(*source_column.column, 0, &null_map);
         const auto* col_from =
-                check_and_get_column<typename FromDataType::ColumnType>(source_column.column.get());
+                check_and_get_column<typename FromDataType::ColumnType>(&unwrapped_col);
         if (!col_from) {
             return Status::InternalError(fmt::format("Column type mismatch: expected {}, got {}",
                                                      type_to_string(FromDataType::PType),
-                                                     source_column.column->get_name()));
+                                                     unwrapped_col.get_name()));
         }
         auto col_to = ToDataType::ColumnType::create(input_rows_count);
-        const auto& vec_from = col_from->get_data();
-        auto& vec_to = col_to->get_data();
-        ColumnBool::MutablePtr col_null_map_to = ColumnBool::create(input_rows_count, 0);
-        NullMap::value_type* vec_null_map_to = col_null_map_to->get_data().data();
-
+        const auto* from_data = col_from->get_data().data();
+        auto* to_data = col_to->get_data().data();
         CastParameters params;
         params.is_strict = (CastMode == CastModeType::StrictMode);
-        for (size_t i = 0; i < input_rows_count; ++i) {
-            // The source value of a row marked as null by the input null map is a hidden
-            // payload and has no SQL semantics, so it must not be checked.
-            if (parent_null_map && parent_null_map[i]) {
-                continue;
-            }
+        const auto default_val = ToDataType::ColumnType::default_value();
+
+        auto convert_one = [&](const auto& from_val, auto& to_val) -> bool {
             if constexpr (IsDataTypeInt<FromDataType>) {
-                // although always nullable output, but only set null when overflow in non-strict mode.
-                // in strict mode, just raise error on overflow.
-                if (!CastToInt::from_int(vec_from[i], vec_to[i], params)) {
-                    if constexpr (CastMode == CastModeType::NonStrictMode) {
-                        vec_null_map_to[i] = 1;
-                        continue;
-                    } else {
-                        return params.status;
-                    }
-                }
+                return CastToInt::from_int(from_val, to_val, params);
             } else if constexpr (IsDataTypeFloat<FromDataType>) {
-                if (!CastToInt::from_float(vec_from[i], vec_to[i], params)) {
-                    if constexpr (CastMode == CastModeType::NonStrictMode) {
-                        vec_null_map_to[i] = 1;
-                        continue;
-                    } else {
-                        return params.status;
-                    }
-                }
+                return CastToInt::from_float(from_val, to_val, params);
             } else if constexpr (std::is_same_v<FromDataType, DataTypeTimeV2>) {
-                if (!CastToInt::from_time(vec_from[i], vec_to[i], params)) {
-                    if constexpr (CastMode == CastModeType::NonStrictMode) {
-                        vec_null_map_to[i] = 1;
-                        continue;
-                    } else {
-                        return params.status;
-                    }
-                }
+                return CastToInt::from_time(from_val, to_val, params);
             } else {
-                return Status::InternalError(fmt::format("Unsupported cast from {} to {}",
-                                                         type_to_string(FromDataType::PType),
-                                                         type_to_string(ToDataType::PType)));
+                static_assert(std::is_same_v<FromDataType, void>, "Unsupported cast source type");
+                return false;
             }
+        };
+
+        if constexpr (CastMode == CastModeType::NonStrictMode) {
+            auto col_null_map_to = ColumnBool::create(input_rows_count, 0);
+            NullMap::value_type* vec_null_map_to = col_null_map_to->get_data().data();
+            for (size_t i = 0; i < input_rows_count; ++i) {
+                // The source value of a row marked as null by the input null map is a hidden
+                // payload and has no SQL semantics, so it must not be checked.
+                if (null_map && null_map[i]) {
+                    to_data[i] = default_val;
+                    vec_null_map_to[i] = 1;
+                    continue;
+                }
+                if (!convert_one(from_data[i], to_data[i])) {
+                    to_data[i] = default_val;
+                    vec_null_map_to[i] = 1;
+                }
+            }
+            target_column.column =
+                    ColumnNullable::create(std::move(col_to), std::move(col_null_map_to));
+        } else {
+            for (size_t i = 0; i < input_rows_count; ++i) {
+                // The source value of a row marked as null by the input null map is a hidden
+                // payload and has no SQL semantics, so it must not be checked.
+                if (null_map && null_map[i]) {
+                    to_data[i] = default_val;
+                    continue;
+                }
+                if (!convert_one(from_data[i], to_data[i])) {
+                    return params.status;
+                }
+            }
+            target_column.column = std::move(col_to);
         }
-        target_column.column =
-                ColumnNullable::create(std::move(col_to), std::move(col_null_map_to));
 
         return Status::OK();
     }
@@ -129,10 +132,10 @@ template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl<CastMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        return static_cast_no_overflow<FromDataType, ToDataType>(
-                state, source_column, target_column, input_rows_count, parent_null_map);
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        return static_cast_no_overflow<FromDataType, ToDataType>(state, source_column,
+                                                                 target_column, input_rows_count);
     }
 };
 
@@ -142,19 +145,22 @@ template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl<CastMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const IColumn& unwrapped_col = peel_nullable(*source_column.column, 0, &null_map);
         using ToFieldType = typename ToDataType::FieldType;
 
         const ColumnWithTypeAndName& named_from = source_column;
         const auto* col_from =
-                check_and_get_column<typename FromDataType::ColumnType>(named_from.column.get());
+                check_and_get_column<typename FromDataType::ColumnType>(&unwrapped_col);
         if (!col_from) {
             return Status::InternalError(fmt::format("Column type mismatch: expected {}, got {}",
                                                      type_to_string(FromDataType::PType),
-                                                     named_from.column->get_name()));
+                                                     unwrapped_col.get_name()));
         }
-        const auto& from_decimal_type = assert_cast<const FromDataType&>(*named_from.type);
+        const auto from_type = remove_nullable(named_from.type);
+        const auto& from_decimal_type = assert_cast<const FromDataType&>(*from_type);
         UInt32 from_precision = from_decimal_type.get_precision();
         UInt32 from_scale = from_decimal_type.get_scale();
 
@@ -183,13 +189,18 @@ public:
         size_t size = vec_from.size();
         for (size_t i = 0; i < size; i++) {
             // Skip hidden payload of rows marked as null by the input null map.
-            if (parent_null_map && parent_null_map[i]) {
+            if (null_map && null_map[i]) {
+                vec_to_data[i] = ToDataType::ColumnType::default_value();
+                if (null_map_data) {
+                    null_map_data[i] = 1;
+                }
                 continue;
             }
             if (!CastToInt::from_decimal<typename FromDataType::FieldType,
                                          typename ToDataType::FieldType>(
                         vec_from_data[i], from_precision, from_scale, vec_to_data[i], params)) {
                 if (set_nullable) {
+                    vec_to_data[i] = ToDataType::ColumnType::default_value();
                     null_map_data[i] = 1;
                 } else {
                     return params.status;
@@ -226,10 +237,10 @@ template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl<CastMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        return static_cast_no_overflow<FromDataType, ToDataType>(
-                state, source_column, target_column, input_rows_count, parent_null_map);
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        return static_cast_no_overflow<FromDataType, ToDataType>(state, source_column,
+                                                                 target_column, input_rows_count);
     }
 };
 } // namespace doris

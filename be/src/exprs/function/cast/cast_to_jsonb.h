@@ -33,7 +33,9 @@ namespace doris::CastWrapper {
 struct ConvertImplGenericFromJsonb {
     static Status execute(RuntimeState* state, const ColumnWithTypeAndName& source_column,
                           ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                          const NullMap::value_type* null_map, bool jsonb_string_as_string) {
+                          bool jsonb_string_as_string) {
+        const NullMap::value_type* null_map = nullptr;
+        const IColumn& col_from = peel_nullable(*source_column.column, 0, &null_map);
         auto data_type_to = target_column.type;
         auto data_type_serde_to = data_type_to->get_serde();
 
@@ -42,7 +44,6 @@ struct ConvertImplGenericFromJsonb {
         options.escape_char = '\\';
         options.timezone = &state->timezone_obj();
 
-        const IColumn& col_from = *source_column.column;
         if (const ColumnString* col_from_string = check_and_get_column<ColumnString>(&col_from)) {
             auto col_to = data_type_to->create_column();
 
@@ -134,31 +135,30 @@ WrapperType create_cast_from_jsonb_wrapper(const DataTypeJsonb& from_type,
     if (is_string_type(to_type->get_primitive_type()) && options.jsonb_string_as_string) {
         return [jsonb_string_as_string = options.jsonb_string_as_string](
                        RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                       ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                       const NullMap::value_type* null_map) {
+                       ColumnWithTypeAndName& target_column, size_t input_rows_count) {
             return ConvertImplGenericFromJsonb::execute(state, source_column, target_column,
-                                                        input_rows_count, null_map,
-                                                        jsonb_string_as_string);
+                                                        input_rows_count, jsonb_string_as_string);
         };
     }
 
     return [strict_mode = options.strict_mode](
                    RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                   ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                   const NullMap::value_type* parent_null_map) {
+                   ColumnWithTypeAndName& target_column, size_t input_rows_count) {
         CastParameters params;
         params.is_strict = strict_mode;
 
+        const NullMap::value_type* null_map = nullptr;
         auto data_type_to = remove_nullable(target_column.type);
         auto serde_to = data_type_to->get_serde();
 
-        const auto& col_from_json = assert_cast<const ColumnString&>(*source_column.column);
+        const auto& col_from_json = assert_cast<const ColumnString&>(
+                peel_nullable(*source_column.column, 0, &null_map));
 
         auto column_to = make_nullable(data_type_to)->create_column();
         auto& column_to_nullable = assert_cast<ColumnNullable&>(*column_to);
 
         RETURN_IF_ERROR(serde_to->deserialize_column_from_jsonb_vector(
-                column_to_nullable, col_from_json, params, parent_null_map));
+                column_to_nullable, col_from_json, params, null_map));
 
         target_column.column = std::move(column_to);
         return Status::OK();
@@ -180,7 +180,8 @@ struct ParseJsonbFromString {
         return Status::OK();
     }
 
-    static Status execute_non_strict(const ColumnString& col_from, size_t size,
+    static Status execute_non_strict(const ColumnString& col_from,
+                                     const NullMap::value_type* null_map, size_t size,
                                      ColumnPtr& column_result) {
         auto col_to = ColumnString::create();
         auto col_null = ColumnBool::create(size, 0);
@@ -188,6 +189,11 @@ struct ParseJsonbFromString {
         JsonBinaryValue value;
 
         for (size_t i = 0; i < size; ++i) {
+            if (null_map && null_map[i]) {
+                vec_null_map_to[i] = 1;
+                col_to->insert_default();
+                continue;
+            }
             Status st = parse_json(col_from.get_data_at(i), *col_to, value);
             vec_null_map_to[i] = !st.ok();
             if (!st.ok()) [[unlikely]] {
@@ -198,7 +204,6 @@ struct ParseJsonbFromString {
         return Status::OK();
     }
 
-    // in both strict or non-strict mode, the return type is nullable column
     static Status execute_strict(const ColumnString& col_from, const NullMap::value_type* null_map,
                                  size_t size, ColumnPtr& column_result) {
         auto col_to = ColumnString::create();
@@ -210,22 +215,24 @@ struct ParseJsonbFromString {
             }
             RETURN_IF_ERROR(parse_json(col_from.get_data_at(i), *col_to, value));
         }
-        column_result = ColumnNullable::create(std::move(col_to), ColumnBool::create(size, 0));
+        column_result = std::move(col_to);
         return Status::OK();
     }
 
     static Status execute(const ColumnWithTypeAndName& source_column,
                           ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                          const NullMap::value_type* null_map, bool strict_mode) {
-        const auto& col_from = assert_cast<const ColumnString&>(*source_column.column);
+                          bool strict_mode) {
+        const NullMap::value_type* null_map_data = nullptr;
+        const auto& col_from = assert_cast<const ColumnString&>(
+                peel_nullable(*source_column.column, 0, &null_map_data));
         const auto size = col_from.size();
 
         ColumnPtr column_result;
         if (strict_mode) {
-            RETURN_IF_ERROR(execute_strict(col_from, null_map, size, column_result));
+            RETURN_IF_ERROR(execute_strict(col_from, null_map_data, size, column_result));
 
         } else {
-            RETURN_IF_ERROR(execute_non_strict(col_from, size, column_result));
+            RETURN_IF_ERROR(execute_non_strict(col_from, null_map_data, size, column_result));
         }
         target_column.column = std::move(column_result);
 
@@ -241,23 +248,22 @@ WrapperType create_cast_to_jsonb_wrapper(const DataTypePtr& from_type, const Dat
     if (is_string_type(from_type->get_primitive_type()) && !options.string_as_jsonb_string) {
         return [strict_mode = options.strict_mode](
                        RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                       ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                       const NullMap::value_type* null_map) {
+                       ColumnWithTypeAndName& target_column, size_t input_rows_count) {
             return ParseJsonbFromString::execute(source_column, target_column, input_rows_count,
-                                                 null_map, strict_mode);
+                                                 strict_mode);
         };
     }
 
     return [](RuntimeState* state, const ColumnWithTypeAndName& source_column,
-              ColumnWithTypeAndName& target_column, size_t input_rows_count,
-              const NullMap::value_type* null_map) {
+              ColumnWithTypeAndName& target_column, size_t input_rows_count) {
         // same as to_json function
+        const NullMap::value_type* null_map = nullptr;
+        const IColumn& from_column = peel_nullable(*source_column.column, 0, &null_map);
         auto to_column = ColumnString::create();
-        auto from_type_serde = source_column.type->get_serde();
-        auto from_column = source_column.column;
+        auto from_type_serde = remove_nullable(source_column.type)->get_serde();
         DataTypeSerDe::FormatOptions options;
         options.timezone = &state->timezone_obj();
-        RETURN_IF_ERROR(from_type_serde->serialize_column_to_jsonb_vector(*from_column, *to_column,
+        RETURN_IF_ERROR(from_type_serde->serialize_column_to_jsonb_vector(from_column, *to_column,
                                                                           options, null_map));
         target_column.column = std::move(to_column);
         return Status::OK();

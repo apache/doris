@@ -786,6 +786,7 @@ public:
             double v = value_col->get_element(index_check_const(i, col_const[2]));
 
             if (!check_argument(sd)) [[unlikely]] {
+                result_data[i] = 0;
                 result_null_map[i] = true;
                 continue;
             }

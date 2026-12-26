@@ -36,11 +36,8 @@ template <CastModeType Mode>
 class CastToImpl<Mode, DataTypeString, DataTypeTimeStampTz> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        const auto& col_from =
-                assert_cast<const DataTypeString::ColumnType&>(*source_column.column);
-
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
         auto to_type = target_column.type;
         auto serde = remove_nullable(to_type)->get_serde();
         MutableColumnPtr column_to;
@@ -52,11 +49,12 @@ public:
             auto to_nullable_type = make_nullable(to_type);
             column_to = to_nullable_type->create_column();
             auto& nullable_col_to = assert_cast<ColumnNullable&>(*column_to);
-            RETURN_IF_ERROR(serde->from_string_batch(col_from, nullable_col_to, options));
+            RETURN_IF_ERROR(
+                    serde->from_string_batch(source_column.column, nullable_col_to, options));
         } else if constexpr (Mode == CastModeType::StrictMode) {
             column_to = to_type->create_column();
-            RETURN_IF_ERROR(serde->from_string_strict_mode_batch(col_from, *column_to, options,
-                                                                 parent_null_map));
+            RETURN_IF_ERROR(serde->from_string_strict_mode_batch(source_column.column, *column_to,
+                                                                 options));
         }
 
         target_column.column = std::move(column_to);
@@ -69,20 +67,23 @@ class CastToImpl<CastModeType::StrictMode, DataTypeDateTimeV2, DataTypeTimeStamp
         : public CastToBase {
 public:
     Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        const auto& col_from =
-                assert_cast<const ColumnDateTimeV2&>(*source_column.column).get_data();
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const auto& col_from = assert_cast<const ColumnDateTimeV2&>(
+                                       peel_nullable(*source_column.column, 0, &null_map))
+                                       .get_data();
 
         auto col_to = ColumnTimeStampTz::create(input_rows_count);
         auto& col_to_data = col_to->get_data();
         const auto& local_time_zone = state->timezone_obj();
 
-        const auto dt_scale = source_column.type->get_scale();
+        const auto dt_scale = remove_nullable(source_column.type)->get_scale();
         const auto tz_scale = target_column.type->get_scale();
 
         for (int i = 0; i < input_rows_count; ++i) {
-            if (parent_null_map && parent_null_map[i]) {
+            if (null_map && null_map[i]) {
+                col_to_data[i] = ColumnTimeStampTz::default_value();
                 continue;
             }
 
@@ -107,10 +108,12 @@ class CastToImpl<CastModeType::NonStrictMode, DataTypeDateTimeV2, DataTypeTimeSt
         : public CastToBase {
 public:
     Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        const auto& col_from =
-                assert_cast<const ColumnDateTimeV2&>(*source_column.column).get_data();
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const auto& col_from = assert_cast<const ColumnDateTimeV2&>(
+                                       peel_nullable(*source_column.column, 0, &null_map))
+                                       .get_data();
 
         auto col_to = ColumnTimeStampTz::create(input_rows_count);
         auto& col_to_data = col_to->get_data();
@@ -118,11 +121,13 @@ public:
         auto& col_null_map = col_null->get_data();
         const auto& local_time_zone = state->timezone_obj();
 
-        const auto dt_scale = source_column.type->get_scale();
+        const auto dt_scale = remove_nullable(source_column.type)->get_scale();
         const auto tz_scale = target_column.type->get_scale();
 
         for (int i = 0; i < input_rows_count; ++i) {
-            if (parent_null_map && parent_null_map[i]) {
+            if (null_map && null_map[i]) {
+                col_to_data[i] = ColumnTimeStampTz::default_value();
+                col_null_map[i] = 1;
                 continue;
             }
             DateV2Value<DateTimeV2ValueType> from_dt {col_from[i]};
@@ -131,6 +136,7 @@ public:
             if (tz_value.from_datetime(from_dt, local_time_zone, dt_scale, tz_scale)) {
                 col_to_data[i] = tz_value;
             } else {
+                col_to_data[i] = ColumnTimeStampTz::default_value();
                 col_null_map[i] = true;
             }
         }
@@ -144,17 +150,23 @@ template <CastModeType CastMode>
 class CastToImpl<CastMode, DataTypeTimeStampNs, DataTypeTimeStampTz> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        const auto& col_from =
-                assert_cast<const ColumnTimeStampNs&>(*source_column.column).get_data();
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const auto& col_from = assert_cast<const ColumnTimeStampNs&>(
+                                       peel_nullable(*source_column.column, 0, &null_map))
+                                       .get_data();
         auto col_to = ColumnTimeStampTz::create(input_rows_count);
         auto col_null = ColumnBool::create(input_rows_count, 0);
         const auto& local_time_zone = state->timezone_obj();
         const auto target_scale = target_column.type->get_scale();
 
         for (size_t i = 0; i < input_rows_count; ++i) {
-            if (parent_null_map && parent_null_map[i]) {
+            if (null_map && null_map[i]) {
+                col_to->get_data()[i] = ColumnTimeStampTz::default_value();
+                if constexpr (CastMode == CastModeType::NonStrictMode) {
+                    col_null->get_data()[i] = 1;
+                }
                 continue;
             }
             DateV2Value<DateTimeV2ValueType> rounded_datetime;
@@ -170,6 +182,7 @@ public:
                             "can not cast TIMESTAMP_NS {} to timestamptz in timezone {}",
                             col_from[i].to_string(), state->timezone());
                 }
+                col_to->get_data()[i] = ColumnTimeStampTz::default_value();
                 col_null->get_data()[i] = true;
                 continue;
             }
@@ -190,19 +203,22 @@ class CastToImpl<CastModeType::StrictMode, DataTypeTimeStampTz, DataTypeTimeStam
         : public CastToBase {
 public:
     Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        const auto& col_from =
-                assert_cast<const ColumnTimeStampTz&>(*source_column.column).get_data();
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const auto& col_from = assert_cast<const ColumnTimeStampTz&>(
+                                       peel_nullable(*source_column.column, 0, &null_map))
+                                       .get_data();
 
         auto col_to = ColumnTimeStampTz::create(input_rows_count);
         auto& col_to_data = col_to->get_data();
 
-        const auto from_scale = source_column.type->get_scale();
+        const auto from_scale = remove_nullable(source_column.type)->get_scale();
         const auto to_scale = target_column.type->get_scale();
 
         for (int i = 0; i < input_rows_count; ++i) {
-            if (parent_null_map && parent_null_map[i]) {
+            if (null_map && null_map[i]) {
+                col_to_data[i] = ColumnTimeStampTz::default_value();
                 continue;
             }
 
@@ -227,21 +243,25 @@ class CastToImpl<CastModeType::NonStrictMode, DataTypeTimeStampTz, DataTypeTimeS
         : public CastToBase {
 public:
     Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        const auto& col_from =
-                assert_cast<const ColumnTimeStampTz&>(*source_column.column).get_data();
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const auto& col_from = assert_cast<const ColumnTimeStampTz&>(
+                                       peel_nullable(*source_column.column, 0, &null_map))
+                                       .get_data();
 
         auto col_to = ColumnTimeStampTz::create(input_rows_count);
         auto& col_to_data = col_to->get_data();
         auto col_null = ColumnBool::create(input_rows_count, 0);
         auto& col_null_map = col_null->get_data();
 
-        const auto from_scale = source_column.type->get_scale();
+        const auto from_scale = remove_nullable(source_column.type)->get_scale();
         const auto to_scale = target_column.type->get_scale();
 
         for (int i = 0; i < input_rows_count; ++i) {
-            if (parent_null_map && parent_null_map[i]) {
+            if (null_map && null_map[i]) {
+                col_to_data[i] = ColumnTimeStampTz::default_value();
+                col_null_map[i] = 1;
                 continue;
             }
             const auto& from_tz = col_from[i];

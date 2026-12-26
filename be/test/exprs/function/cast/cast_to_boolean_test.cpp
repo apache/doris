@@ -449,7 +449,7 @@ TEST_F(FunctionCastTest, BoundColumnCastReusesKernelAndKeepsBlockCompatibility) 
         }
         ColumnWithTypeAndName source {std::move(input), source_type, "source"};
         ColumnWithTypeAndName target {nullptr, target_type, "target"};
-        ASSERT_TRUE(wrapper(context.get(), source, target, values.size(), nullptr).ok());
+        ASSERT_TRUE(wrapper(context.get(), source, target, values.size()).ok());
         const auto& nullable = assert_cast<const ColumnNullable&>(*target.column);
         for (size_t row = 0; row < values.size(); ++row) {
             EXPECT_FALSE(nullable.is_null_at(row));
@@ -458,7 +458,7 @@ TEST_F(FunctionCastTest, BoundColumnCastReusesKernelAndKeepsBlockCompatibility) 
 
         Block block {source, {nullptr, target_type, "target"}};
         ASSERT_TRUE(wrapper(context.get(), block.get_by_position(0), block.get_by_position(1),
-                            values.size(), nullptr)
+                            values.size())
                             .ok());
         for (size_t row = 0; row < values.size(); ++row) {
             EXPECT_EQ(target.column->compare_at(row, row, *block.get_by_position(1).column, 1), 0);
@@ -478,7 +478,7 @@ TEST_F(FunctionCastTest, BoundColumnCastPreservesConstNullAndLogicalRows) {
                 ColumnNullable::create(std::move(input), ColumnUInt8::create(1, is_null));
         ColumnWithTypeAndName source {ColumnConst::create(nullable, 5), source_type, "source"};
         ColumnWithTypeAndName target {nullptr, target_type, "target"};
-        ASSERT_TRUE(wrapper(context.get(), source, target, 5, nullptr).ok());
+        ASSERT_TRUE(wrapper(context.get(), source, target, 5).ok());
         ASSERT_TRUE(is_column_const(*target.column));
         ASSERT_EQ(target.column->size(), 5);
         auto materialized = target.column->convert_to_full_column_if_const();
@@ -509,7 +509,7 @@ TEST_F(FunctionCastTest, BoundColumnCastMergesSourceAndConversionNulls) {
         ColumnWithTypeAndName source {ColumnNullable::create(std::move(strings), std::move(nulls)),
                                       source_type, "source"};
         ColumnWithTypeAndName target {nullptr, target_type, "target"};
-        ASSERT_TRUE(wrapper(context.get(), source, target, 3, nullptr).ok());
+        ASSERT_TRUE(wrapper(context.get(), source, target, 3).ok());
         const auto& result = assert_cast<const ColumnNullable&>(*target.column);
         EXPECT_FALSE(result.is_null_at(0));
         EXPECT_EQ(result.get_nested_column().get_int(0), 1);

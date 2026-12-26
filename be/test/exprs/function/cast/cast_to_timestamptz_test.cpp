@@ -224,7 +224,7 @@ TEST_F(CastTimeStampTzTest, from_datetime_non_strict_mode_to_timestamptz) {
                 nullptr, make_nullable(std::make_shared<DataTypeTimeStampTz>()), "result"});
 
         auto st = cast.execute_impl(context.state(), block.get_by_position(arguments[0]),
-                                    block.get_by_position(result), block.rows(), nullptr);
+                                    block.get_by_position(result), block.rows());
 
         EXPECT_TRUE(st.ok()) << st.to_string();
 
@@ -255,7 +255,7 @@ TEST_F(CastTimeStampTzTest, from_datetime_non_strict_mode_to_timestamptz) {
                 nullptr, make_nullable(std::make_shared<DataTypeTimeStampTz>()), "result"});
 
         auto st = cast.execute_impl(context.state(), block.get_by_position(arguments[0]),
-                                    block.get_by_position(result), block.rows(), nullptr);
+                                    block.get_by_position(result), block.rows());
 
         EXPECT_TRUE(st.ok()) << st.to_string();
 
@@ -267,6 +267,7 @@ TEST_F(CastTimeStampTzTest, from_datetime_non_strict_mode_to_timestamptz) {
         const auto& null_map = column_nullable.get_null_map_data();
 
         EXPECT_TRUE(null_map[0]);
+        EXPECT_EQ(col_res.get_element(0), ColumnTimeStampTz::default_value());
         EXPECT_EQ(TimestampTzValue {col_res.get_element(1)}.to_string(time_zone),
                   "2024-06-20 12:12:12.000000+08:00");
         EXPECT_EQ(TimestampTzValue {col_res.get_element(2)}.to_string(time_zone),
@@ -294,9 +295,9 @@ TEST_F(CastTimeStampTzTest, timestamp_ns_and_timestamptz_round_trip) {
 
     auto to_timestamptz = CastWrapper::create_timestamptz_wrapper(
             CastOptions {}, timestamp_ns_block.get_by_position(0).type);
-    auto status = to_timestamptz(context.state(), timestamp_ns_block.get_by_position(arguments[0]),
-                                 timestamp_ns_block.get_by_position(result),
-                                 timestamp_ns_block.rows(), nullptr);
+    auto status =
+            to_timestamptz(context.state(), timestamp_ns_block.get_by_position(arguments[0]),
+                           timestamp_ns_block.get_by_position(result), timestamp_ns_block.rows());
     ASSERT_TRUE(status.ok()) << status.to_string();
     const auto& nullable_timestamptz =
             assert_cast<const ColumnNullable&>(*timestamp_ns_block.get_by_position(result).column);
@@ -358,9 +359,13 @@ TEST_F(CastTimeStampTzTest, timestamptz_to_timestamp_ns_range_overflow) {
                 assert_cast<const ColumnNullable&>(*block.get_by_position(result).column);
         const auto& values = assert_cast<const ColumnTimeStampNs&>(nullable.get_nested_column());
         EXPECT_TRUE(nullable.is_null_at(0));
+        EXPECT_EQ(values.get_element(0).epoch_nanos(),
+                  ColumnTimeStampNs::default_value().epoch_nanos());
         EXPECT_FALSE(nullable.is_null_at(1));
         EXPECT_FALSE(nullable.is_null_at(2));
         EXPECT_TRUE(nullable.is_null_at(3));
+        EXPECT_EQ(values.get_element(3).epoch_nanos(),
+                  ColumnTimeStampNs::default_value().epoch_nanos());
         EXPECT_EQ(values.get_element(1).to_string(), "1677-09-21 00:12:43.145225000");
         EXPECT_EQ(values.get_element(2).to_string(), "2262-04-11 23:47:16.854775000");
     }
@@ -436,7 +441,7 @@ TEST_F(CastTimeStampTzTest, from_timestamptz_non_strict_mode_to_datetime) {
                 nullptr, make_nullable(std::make_shared<DataTypeDateTimeV2>()), "result"});
 
         auto st = cast.execute_impl(context.state(), block.get_by_position(arguments[0]),
-                                    block.get_by_position(result), block.rows(), nullptr);
+                                    block.get_by_position(result), block.rows());
 
         EXPECT_TRUE(st.ok()) << st.to_string();
 
@@ -462,7 +467,7 @@ TEST_F(CastTimeStampTzTest, from_timestamptz_non_strict_mode_to_datetime) {
         block.insert(ColumnWithTypeAndName {
                 nullptr, make_nullable(std::make_shared<DataTypeDateTimeV2>()), "result"});
         auto st = cast.execute_impl(context.state(), block.get_by_position(arguments[0]),
-                                    block.get_by_position(result), block.rows(), nullptr);
+                                    block.get_by_position(result), block.rows());
         EXPECT_TRUE(st.ok()) << st.to_string();
         const auto& column_nullable =
                 assert_cast<const ColumnNullable&>(*block.get_by_position(result).column);
@@ -513,12 +518,12 @@ TEST_F(CastTimeStampTzTest, boundary_cast_errors_preserve_status_and_null_semant
             CastToImpl<CastModeType::NonStrictMode, DataTypeTimeStampTz, DataTypeDateTimeV2> cast;
             status =
                     cast.execute_impl(context.state(), nullable_block.get_by_position(arguments[0]),
-                                      nullable_block.get_by_position(result), 1, nullptr);
+                                      nullable_block.get_by_position(result), 1);
         } else {
             CastToImpl<CastModeType::NonStrictMode, DataTypeTimeStampTz, DataTypeTimeStampTz> cast;
             status =
                     cast.execute_impl(context.state(), nullable_block.get_by_position(arguments[0]),
-                                      nullable_block.get_by_position(result), 1, nullptr);
+                                      nullable_block.get_by_position(result), 1);
         }
         ASSERT_TRUE(status.ok()) << status;
         const auto& nullable =

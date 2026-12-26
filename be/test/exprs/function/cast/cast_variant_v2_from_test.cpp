@@ -62,13 +62,20 @@ struct CastResult {
 CastResult execute_from_variant(const ColumnPtr& source, const DataTypePtr& target_type,
                                 const NullMap::value_type* null_map = nullptr,
                                 std::string_view timezone = "UTC") {
-    auto variant_type = std::make_shared<DataTypeVariantV2>();
+    DataTypePtr variant_type = std::make_shared<DataTypeVariantV2>();
+    ColumnPtr source_col = source;
+    if (null_map != nullptr) {
+        auto col = ColumnUInt8::create(source->size());
+        std::copy_n(null_map, source->size(), col->get_data().data());
+        source_col = ColumnNullable::create(source, std::move(col));
+        variant_type = make_nullable(variant_type);
+    }
     ColumnPtr initial_result = target_type->create_column();
-    Block block {{source, variant_type, "source"}, {initial_result, target_type, "result"}};
+    Block block {{source_col, variant_type, "source"}, {initial_result, target_type, "result"}};
     RuntimeState state;
     state.set_timezone(std::string(timezone));
     Status status = create_cast_from_variant_v2_wrapper(target_type, CastOptions {})(
-            &state, block.get_by_position(0), block.get_by_position(1), source->size(), null_map);
+            &state, block.get_by_position(0), block.get_by_position(1), source->size());
     return CastResult {.status = std::move(status),
                        .column = block.get_by_position(1).column,
                        .initial_result = std::move(initial_result)};
@@ -759,8 +766,7 @@ TEST(CastVariantV2FromTest, NestedArrayRoundTripPreservesNullAndEmptyArray) {
                     {variant_type->create_column(), variant_type, "result"}};
     RuntimeState state;
     ASSERT_TRUE(create_cast_to_variant_v2_wrapper(outer_type)(&state, to_block.get_by_position(0),
-                                                              to_block.get_by_position(1), 1,
-                                                              nullptr)
+                                                              to_block.get_by_position(1), 1)
                         .ok());
     ColumnPtr encoded = to_block.get_by_position(1).column;
     VariantRef root = assert_cast<const ColumnVariantV2&>(*encoded).get_value_ref(0);
@@ -798,8 +804,8 @@ TEST(CastVariantV2FromTest, NullOnlyArrayEncodesNonEmptyElements) {
     Block block {{source->get_ptr(), array_type, "source"},
                  {variant_type->create_column(), variant_type, "result"}};
     RuntimeState state;
-    Status status = create_cast_to_variant_v2_wrapper(array_type)(
-            &state, block.get_by_position(0), block.get_by_position(1), 1, nullptr);
+    Status status = create_cast_to_variant_v2_wrapper(array_type)(&state, block.get_by_position(0),
+                                                                  block.get_by_position(1), 1);
     ASSERT_TRUE(status.ok()) << status;
 
     VariantRef encoded =

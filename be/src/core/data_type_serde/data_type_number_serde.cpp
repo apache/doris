@@ -32,6 +32,7 @@
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/status.h"
+#include "core/column/column_execute_util.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
@@ -1322,6 +1323,7 @@ Status DataTypeNumberSerDe<T>::deserialize_column_from_jsonb_vector(
             auto* jsonb_value = handle_jsonb_value(val);
             if (!jsonb_value) {
                 null_map[i] = true;
+                data[i] = {};
                 continue;
             }
 
@@ -1347,6 +1349,7 @@ Status DataTypeNumberSerDe<T>::deserialize_column_from_jsonb_vector(
                     return JsonbCast::report_error(jsonb_value, T);
                 } else {
                     null_map[i] = true;
+                    data[i] = {};
                     continue;
                 }
             }
@@ -1703,37 +1706,37 @@ Status DataTypeNumberSerDe<T>::from_string_strict_mode(StringRef& str, IColumn& 
 }
 
 template <PrimitiveType T>
-Status DataTypeNumberSerDe<T>::from_string_batch(const ColumnString& str, ColumnNullable& column,
+Status DataTypeNumberSerDe<T>::from_string_batch(const ColumnPtr& str, ColumnNullable& column,
                                                  const FormatOptions& options) const {
-    const auto size = str.size();
+    const auto str_view = ColumnView<TYPE_STRING>::create(str);
+    const auto size = str_view.size();
     column.resize(size);
 
     auto& column_to = assert_cast<ColumnType&>(column.get_nested_column());
     auto& vec_to = column_to.get_data();
     auto& null_map = column.get_null_map_data();
 
-    size_t current_offset = 0;
-    const ColumnString::Chars* chars = &str.get_chars();
-    const IColumn::Offsets* offsets = &str.get_offsets();
-
     CastParameters params;
     params.is_strict = false;
     for (size_t i = 0; i < size; ++i) {
-        size_t next_offset = (*offsets)[i];
-        size_t string_size = next_offset - current_offset;
-
-        StringRef str_ref(&(*chars)[current_offset], string_size);
-        null_map[i] = !try_parse_impl<T, false>(vec_to[i], str_ref, params);
-        current_offset = next_offset;
+        if (str_view.is_null_at(i)) {
+            vec_to[i] = ColumnType::default_value();
+            null_map[i] = 1;
+            continue;
+        }
+        auto val = ColumnType::default_value();
+        const bool ok = try_parse_impl<T, false>(val, str_view.value_at(i), params);
+        vec_to[i] = ok ? val : ColumnType::default_value();
+        null_map[i] = !ok;
     }
     return Status::OK();
 }
 
 template <PrimitiveType T>
-Status DataTypeNumberSerDe<T>::from_string_strict_mode_batch(
-        const ColumnString& str, IColumn& column, const FormatOptions& options,
-        const NullMap::value_type* null_map) const {
-    const auto size = str.size();
+Status DataTypeNumberSerDe<T>::from_string_strict_mode_batch(const ColumnPtr& str, IColumn& column,
+                                                             const FormatOptions& options) const {
+    const auto str_view = ColumnView<TYPE_STRING>::create(str);
+    const auto size = str_view.size();
     column.resize(size);
 
     auto& column_to = assert_cast<ColumnType&>(column);
@@ -1741,10 +1744,11 @@ Status DataTypeNumberSerDe<T>::from_string_strict_mode_batch(
     CastParameters params;
     params.is_strict = true;
     for (size_t i = 0; i < size; ++i) {
-        if (null_map && null_map[i]) {
+        if (str_view.is_null_at(i)) {
+            vec_to[i] = ColumnType::default_value();
             continue;
         }
-        const auto str_ref = str.get_data_at(i);
+        const auto str_ref = str_view.value_at(i);
         if (!try_parse_impl<T, true>(vec_to[i], str_ref, params)) {
             return Status::InvalidArgument("parse number fail, string: '{}'", str_ref.to_string());
         }

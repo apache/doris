@@ -319,6 +319,7 @@ private:
         for (size_t i = 0; i < input_rows_count; ++i) {
             const auto& ref_data = materialized_column->get_data_at(index_check_const(i, Const));
             if (ref_data.data == nullptr) {
+                vec_res[i] = 0;
                 vec_null_map_to[i] = true;
                 continue;
             }

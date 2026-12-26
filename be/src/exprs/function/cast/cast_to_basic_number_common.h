@@ -371,22 +371,23 @@ struct CastToFloat {
 
 template <typename FromDataType, typename ToDataType>
 Status static_cast_no_overflow(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                               ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                               const NullMap::value_type* parent_null_map = nullptr) {
-    const auto* col_from =
-            check_and_get_column<typename FromDataType::ColumnType>(source_column.column.get());
+                               ColumnWithTypeAndName& target_column, size_t input_rows_count) {
+    const NullMap::value_type* null_map = nullptr;
+    const IColumn& unwrapped_col = peel_nullable(*source_column.column, 0, &null_map);
+    const auto* col_from = check_and_get_column<typename FromDataType::ColumnType>(&unwrapped_col);
     if (!col_from) {
         return Status::InternalError(fmt::format("Column type mismatch: expected {}, got {}",
                                                  type_to_string(FromDataType::PType),
-                                                 source_column.column->get_name()));
+                                                 unwrapped_col.get_name()));
     }
     auto col_to = ToDataType::ColumnType::create(input_rows_count);
-    const auto& vec_from = col_from->get_data();
-    auto& vec_to = col_to->get_data();
+    const auto* vec_from = col_from->get_data().data();
+    auto* vec_to = col_to->get_data().data();
 
     CastParameters params;
     for (size_t i = 0; i < input_rows_count; ++i) {
-        if (parent_null_map != nullptr && parent_null_map[i] != 0) {
+        if (null_map != nullptr && null_map[i] != 0) {
+            vec_to[i] = ToDataType::ColumnType::default_value();
             continue;
         }
         if constexpr (IsDataTypeInt<ToDataType>) {
@@ -465,10 +466,8 @@ template <CastModeType Mode, typename ToDataType>
 class CastToImpl<Mode, DataTypeString, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        const auto* col_from =
-                assert_cast<const DataTypeString::ColumnType*>(source_column.column.get());
+                        ColumnWithTypeAndName& target_column,
+                        size_t /*input_rows_count*/) const override {
         auto to_type = target_column.type;
         auto nested_to_type = remove_nullable(to_type);
         auto serde = nested_to_type->get_serde();
@@ -479,13 +478,14 @@ public:
         if constexpr (Mode == CastModeType::NonStrictMode) {
             auto nullable_col_to = create_empty_nullable_column(nested_to_type);
             // may write nulls to nullable_col_to
-            RETURN_IF_ERROR(serde->from_string_batch(*col_from, *nullable_col_to, format_options));
+            RETURN_IF_ERROR(serde->from_string_batch(source_column.column, *nullable_col_to,
+                                                     format_options));
             target_column.column = std::move(nullable_col_to);
         } else if constexpr (Mode == CastModeType::StrictMode) {
             MutableColumnPtr column_to = nested_to_type->create_column();
-            // WON'T write nulls to the result column, just raise errors. null_map is only used to skip invalid rows
-            RETURN_IF_ERROR(serde->from_string_strict_mode_batch(*col_from, *column_to,
-                                                                 format_options, parent_null_map));
+            // WON'T write nulls to the result column, just raise errors. Nullable source skips masked rows
+            RETURN_IF_ERROR(serde->from_string_strict_mode_batch(source_column.column, *column_to,
+                                                                 format_options));
             target_column.column = std::move(column_to);
         } else {
             return Status::InternalError("Unsupported cast mode");

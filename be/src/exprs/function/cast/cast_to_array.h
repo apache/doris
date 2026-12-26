@@ -63,19 +63,26 @@ WrapperType create_array_wrapper(const CastOptions& options, const DataTypePtr& 
 
     return [nested_function, from_nested_type, to_nested_type](
                    RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                   ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
-                   const NullMap::value_type* parent_null_map = nullptr) -> Status {
-        const auto* from_col_array = check_and_get_column<ColumnArray>(source_column.column.get());
+                   ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/) -> Status {
+        const auto* nullable = check_and_get_column<ColumnNullable>(source_column.column.get());
+        const auto* from_col_array = check_and_get_column<ColumnArray>(
+                nullable ? &nullable->get_nested_column() : source_column.column.get());
 
         if (from_col_array) {
             /// The elements of a row that is NULL are hidden payloads, so the NULL of the row has to
             /// be inherited by the elements that belong to it before they are cast.
-            auto child_mask = build_child_null_mask(parent_null_map, &from_col_array->get_offsets(),
-                                                    from_col_array->get_data_ptr());
-            ColumnWithTypeAndName from_nested_column {child_mask.column, from_nested_type, ""};
+            const ColumnPtr outer_null_map = (nullable && nullable->has_null())
+                                                     ? nullable->get_null_map_column_ptr()
+                                                     : nullptr;
+            ColumnPtr child_col = merge_parent_null_map_to_child(
+                    outer_null_map, &from_col_array->get_offsets(), from_col_array->get_data_ptr());
+            const DataTypePtr child_type = is_column_nullable(*child_col)
+                                                   ? make_nullable(from_nested_type)
+                                                   : from_nested_type;
+            ColumnWithTypeAndName from_nested_column {child_col, child_type, ""};
             ColumnWithTypeAndName nested_result {nullptr, to_nested_type, ""};
-            RETURN_IF_ERROR(nested_function(state, from_nested_column, nested_result,
-                                            child_mask.column->size(), child_mask.null_map));
+            RETURN_IF_ERROR(
+                    nested_function(state, from_nested_column, nested_result, child_col->size()));
             target_column.column =
                     ColumnArray::create(nested_result.column, from_col_array->get_offsets_ptr());
         } else {
