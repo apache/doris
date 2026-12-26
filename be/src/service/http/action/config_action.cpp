@@ -27,6 +27,7 @@
 #include <map>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -108,13 +109,18 @@ void ConfigAction::handle_update_config(HttpRequest* req) {
             if (key == PERSIST_PARAM) {
                 continue;
             }
+            const bool is_sensitive = key == "cloud_unique_id" || key == "http_token" ||
+                                      key == "tls_private_key_password";
+            const std::string_view log_value =
+                    is_sensitive ? std::string_view("******") : std::string_view(value);
             s = config::set_config(key, value, need_persist);
             if (s.ok()) {
-                LOG(INFO) << "set_config " << key << "=" << value
+                LOG(INFO) << "set_config " << key << "=" << log_value
                           << " success. persist: " << need_persist;
             } else {
-                LOG(WARNING) << "set_config " << key << "=" << value << " failed";
-                msg = absl::Substitute("set $0=$1 failed, reason: $2.", key, value, s.to_string());
+                LOG(WARNING) << "set_config " << key << "=" << log_value << " failed";
+                msg = absl::Substitute("set $0=$1 failed, reason: $2.", key, log_value,
+                                       s.to_string());
             }
             std::string status(s.ok() ? "OK" : "BAD");
             rapidjson::Value result;

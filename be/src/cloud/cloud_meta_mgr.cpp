@@ -817,7 +817,11 @@ Status CloudMetaMgr::sync_tablet_rowsets_unlocked(CloudTablet* tablet,
             // tablet, see CloudTablet::has_active_alter_job()
             req.set_need_alter_job_info(true);
         }
-        VLOG_DEBUG << "send GetRowsetRequest: " << req.ShortDebugString();
+        if (VLOG_DEBUG_IS_ON) {
+            GetRowsetRequest req_for_log = req;
+            req_for_log.clear_cloud_unique_id();
+            VLOG_DEBUG << "send GetRowsetRequest: " << req_for_log.ShortDebugString();
+        }
 
         // Host-level rate limiting for get_rowset
         if (host_level_ms_rpc_rate_limiters_) {
@@ -1084,7 +1088,11 @@ bool CloudMetaMgr::sync_tablet_delete_bitmap_by_cache(CloudTablet* tablet,
 
 Status CloudMetaMgr::_get_delete_bitmap_from_ms(GetDeleteBitmapRequest& req,
                                                 GetDeleteBitmapResponse& res) {
-    VLOG_DEBUG << "send GetDeleteBitmapRequest: " << req.ShortDebugString();
+    if (VLOG_DEBUG_IS_ON) {
+        GetDeleteBitmapRequest req_for_log = req;
+        req_for_log.clear_cloud_unique_id();
+        VLOG_DEBUG << "send GetDeleteBitmapRequest: " << req_for_log.ShortDebugString();
+    }
     TEST_SYNC_POINT_CALLBACK("CloudMetaMgr::_get_delete_bitmap_from_ms", &req, &res);
 
     auto st = retry_rpc(MetaServiceRPC::GET_DELETE_BITMAP, req, &res,
