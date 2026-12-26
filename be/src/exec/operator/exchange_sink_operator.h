@@ -116,6 +116,10 @@ private:
 
     MOCK_FUNCTION void _create_channels();
 
+    bool _uses_broadcast_buffer() const {
+        return _part_type == TPartitionType::UNPARTITIONED && !_only_local_exchange;
+    }
+
     std::shared_ptr<ExchangeSinkBuffer> _sink_buffer = nullptr;
     RuntimeProfile::Counter* _serialize_batch_timer = nullptr;
     RuntimeProfile::Counter* _compress_timer = nullptr;

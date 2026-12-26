@@ -22,7 +22,10 @@
 namespace doris {
 
 RecCTESourceLocalState::RecCTESourceLocalState(RuntimeState* state, OperatorXBase* parent)
-        : Base(state, parent) {}
+        : Base(state, parent) {
+    _anchor_dependency = Dependency::create_shared(parent->operator_id(), parent->node_id(),
+                                                   parent->get_name() + "_ANCHOR_DEPENDENCY");
+}
 
 Status RecCTESourceLocalState::open(RuntimeState* state) {
     SCOPED_TIMER(exec_time_counter());
@@ -37,8 +40,6 @@ Status RecCTESourceLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     _shared_state->max_recursion_depth =
             _parent->cast<RecCTESourceOperatorX>()._max_recursion_depth;
     _shared_state->source_dep = _dependency;
-    _anchor_dependency = Dependency::create_shared(_parent->operator_id(), _parent->node_id(),
-                                                   _parent->get_name() + "_ANCHOR_DEPENDENCY");
     _shared_state->anchor_dep = _anchor_dependency.get();
 
     auto& p = _parent->cast<Parent>();

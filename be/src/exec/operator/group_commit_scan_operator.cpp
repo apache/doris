@@ -41,8 +41,6 @@ Status GroupCommitLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     RETURN_IF_ERROR(ScanLocalState<GroupCommitLocalState>::init(state, info));
     SCOPED_TIMER(_init_timer);
     auto& p = _parent->cast<GroupCommitOperatorX>();
-    _get_block_dependency = Dependency::create_shared(_parent->operator_id(), _parent->node_id(),
-                                                      "GroupCommitGetBlockDependency", true);
     auto st = state->exec_env()->group_commit_mgr()->get_load_block_queue(
             p._table_id, state->fragment_instance_id(), load_block_queue, _get_block_dependency);
     if (st.ok()) {

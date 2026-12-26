@@ -79,10 +79,6 @@ Status GroupCommitBlockSinkLocalState::open(RuntimeState* state) {
     for (size_t i = 0; i < _output_vexpr_ctxs.size(); i++) {
         RETURN_IF_ERROR(p._output_vexpr_ctxs[i]->clone(state, _output_vexpr_ctxs[i]));
     }
-    _create_plan_dependency = Dependency::create_shared(_parent->operator_id(), _parent->node_id(),
-                                                        "CreateGroupCommitPlanDependency", true);
-    _put_block_dependency = Dependency::create_shared(_parent->operator_id(), _parent->node_id(),
-                                                      "GroupCommitPutBlockDependency", true);
     auto st = _initialize_load_queue();
     if (st.is<ErrorCode::EXCEEDED_LIMIT>()) {
         return st;

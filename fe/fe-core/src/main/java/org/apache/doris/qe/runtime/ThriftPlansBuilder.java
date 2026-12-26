@@ -23,6 +23,7 @@ import org.apache.doris.catalog.AIResource;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.common.Config;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.scan.BlobReadResourcePlanner;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.datasource.split.FileScanRangeCompactor;
@@ -132,6 +133,7 @@ public class ThriftPlansBuilder {
                 = topNFilterToThrift(coordinatorContext.topnFilters);
 
         Multiset<DistributedPlanWorker> workerProcessInstanceNum = computeInstanceNumPerWorker(distributedPlans);
+        disableLocalExchangeForRemoteWorkers(coordinatorContext.queryOptions, workerProcessInstanceNum.elementSet());
         Map<DistributedPlanWorker, TPipelineFragmentParamsList> fragmentsGroupByWorker = Maps.newLinkedHashMap();
         int currentInstanceIndex = 0;
         // Freeze resource IDs before serializing any scan or consumer fragment.
@@ -339,6 +341,14 @@ public class ThriftPlansBuilder {
         TDataSink copiedOutputSink = sinkParam.getFragment().getOutputSink().deepCopy();
         sinkParam.getFragment().setOutputSink(copiedOutputSink);
         return copiedOutputSink.getOlapTableSink();
+    }
+
+    static void disableLocalExchangeForRemoteWorkers(TQueryOptions options, Collection<DistributedPlanWorker> workers) {
+        // A remote Doris catalog can point to the same BE as the internal catalog. Separate prepare
+        // RPCs for the two workers cannot guarantee that the receiver is ready before the sender.
+        if (workers.stream().anyMatch(worker -> worker.getCatalogId() != InternalCatalog.INTERNAL_CATALOG_ID)) {
+            options.setEnableLocalExchange(false);
+        }
     }
 
     private static Multiset<DistributedPlanWorker> computeInstanceNumPerWorker(

@@ -157,17 +157,9 @@ Status PipelineTask::prepare(const std::vector<TScanRangeParams>& scan_range, co
         RETURN_IF_ERROR(op->setup_local_state(_state, info));
         parent_profile = _state->get_local_state(op->operator_id())->operator_profile();
     }
-    {
-        const auto& deps =
-                _state->get_local_state(_source->operator_id())->execution_dependencies();
-        std::unique_lock<std::mutex> lc(_dependency_lifecycle_lock);
-        for (auto* dep : deps) {
-            _execution_dependencies.push_back(dep->shared_from_this());
-        }
-    }
+    RETURN_IF_ERROR(_extract_dependencies());
     if (auto fragment = _fragment_context.lock()) {
         if (fragment->get_query_ctx()->is_cancelled()) {
-            unblock_all_dependencies();
             return fragment->get_query_ctx()->exec_status();
         }
     } else {
@@ -185,11 +177,9 @@ Status PipelineTask::prepare(const std::vector<TScanRangeParams>& scan_range, co
 }
 
 Status PipelineTask::_extract_dependencies() {
-    std::vector<std::vector<DependencySPtr>> read_dependencies(_operators.size());
-    std::vector<DependencySPtr> write_dependencies;
-    std::vector<DependencySPtr> finish_dependencies;
-    // Local states expose borrowed dependencies. Retain them once, outside the scheduling loop.
-    auto collect = [&](auto* local_state, std::vector<DependencySPtr>& deps) {
+    // The fragment is registered for cancellation and submitted only after all tasks
+    // finish prepare(). Retain the local states' borrowed dependencies before then.
+    auto collect = [this](auto* local_state, std::vector<DependencySPtr>& deps) {
         DCHECK(local_state);
         const auto borrowed = local_state->dependencies();
         deps.reserve(borrowed.size());
@@ -197,23 +187,23 @@ Status PipelineTask::_extract_dependencies() {
             deps.push_back(dep->shared_from_this());
         }
         if (auto* finish = local_state->finishdependency()) {
-            finish_dependencies.push_back(finish->shared_from_this());
+            _finish_dependencies.push_back(finish->shared_from_this());
         }
     };
+    _read_dependencies.resize(_operators.size());
     for (size_t i = 0; i < _operators.size(); ++i) {
-        collect(_state->get_local_state(_operators[i]->operator_id()), read_dependencies[i]);
+        collect(_state->get_local_state(_operators[i]->operator_id()), _read_dependencies[i]);
     }
     DBUG_EXECUTE_IF("fault_inject::PipelineXTask::_extract_dependencies", {
         Status status = Status::Error<INTERNAL_ERROR>(
                 "fault_inject pipeline_task _extract_dependencies failed");
         return status;
     });
-    collect(_state->get_sink_local_state(), write_dependencies);
-    {
-        std::unique_lock<std::mutex> lc(_dependency_lifecycle_lock);
-        read_dependencies.swap(_read_dependencies);
-        write_dependencies.swap(_write_dependencies);
-        finish_dependencies.swap(_finish_dependencies);
+    collect(_state->get_sink_local_state(), _write_dependencies);
+    const auto execution_dependencies =
+            _state->get_local_state(_source->operator_id())->execution_dependencies();
+    for (auto* dep : execution_dependencies) {
+        _execution_dependencies.push_back(dep->shared_from_this());
     }
     return Status::OK();
 }
@@ -274,7 +264,6 @@ Status PipelineTask::_open() {
         RETURN_IF_ERROR(_state->get_local_state(o->operator_id())->open(_state));
     }
     RETURN_IF_ERROR(_state->get_sink_local_state()->open(_state));
-    RETURN_IF_ERROR(_extract_dependencies());
     DBUG_EXECUTE_IF("fault_inject::PipelineXTask::open", {
         Status status = Status::Error<INTERNAL_ERROR>("fault_inject pipeline_task open failed");
         return status;
@@ -354,7 +343,7 @@ bool PipelineTask::_is_blocked() {
 }
 
 void PipelineTask::unblock_all_dependencies(std::optional<PipelineId> downstream_pipeline) {
-    // Serialize forced signals with dependency publication and terminal close.
+    // Serialize forced signals with close() and finalize().
     std::unique_lock<std::mutex> lock(_dependency_lifecycle_lock);
     auto fragment = _fragment_context.lock();
     if (!is_finalized() && fragment) {
