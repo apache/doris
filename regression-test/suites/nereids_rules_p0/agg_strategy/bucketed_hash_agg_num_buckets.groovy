@@ -213,6 +213,27 @@ suite("bucketed_hash_agg_num_buckets") {
     }
     assertEquals(expectedSlices, order_sql(sliced))
 
+    // Interleave variable-length keys across buckets and grow the tables across batches.
+    // A 17-row batch exercises both the 16-row lookahead and the unprefetched tail.
+    sql "set bucketed_agg_num_buckets=4"
+    sql "set batch_size=17"
+    String interleavedStrings = """
+        SELECT CASE WHEN grp IS NULL THEN NULL
+                    WHEN grp = '0' THEN ''
+                    ELSE CONCAT(REPEAT('x', numeric_grp * 9), CAST(id % 257 AS STRING)) END AS k,
+               COUNT(*), SUM(val), MAX(id)
+        FROM bucketed_agg_num_buckets_test GROUP BY k
+    """
+    sql "set enable_bucketed_hash_agg=false"
+    def expectedStrings = order_sql(interleavedStrings)
+    sql "set enable_bucketed_hash_agg=true"
+    explain {
+        sql interleavedStrings
+        contains "VBUCKETED AGGREGATE"
+    }
+    assertEquals(expectedStrings, order_sql(interleavedStrings))
+    sql "set batch_size=65535"
+
     // Give the first 32 groups distinct counts from 5 to 36. The OFFSET and
     // LIMIT boundaries are unambiguous for both inline and stored counts.
     sql """
