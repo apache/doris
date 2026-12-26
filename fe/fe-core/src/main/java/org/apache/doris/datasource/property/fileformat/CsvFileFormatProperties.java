@@ -56,6 +56,7 @@ public class CsvFileFormatProperties extends FileFormatProperties {
 
     public static final String PROP_COLUMN_SEPARATOR = "column_separator";
     public static final String PROP_LINE_DELIMITER = "line_delimiter";
+    public static final String PROP_CSV_QUOTE = "csv_quote";
 
     public static final String PROP_SKIP_LINES = "skip_lines";
     public static final String PROP_CSV_SCHEMA = "csv_schema";
@@ -245,5 +246,20 @@ public class CsvFileFormatProperties extends FileFormatProperties {
 
     public boolean getEmptyFieldAsNull() {
         return emptyFieldAsNull;
+    }
+
+    public static boolean parseCsvQuote(String value) {
+        if (!value.equalsIgnoreCase("true") && !value.equalsIgnoreCase("false")) {
+            throw new AnalysisException(PROP_CSV_QUOTE + " must be true or false");
+        }
+        return Boolean.parseBoolean(value);
+    }
+
+    public static void validateCsvQuoteSeparators(
+            boolean csvQuote, String columnSeparator, String lineDelimiter) {
+        if (csvQuote && (columnSeparator.indexOf('"') >= 0 || lineDelimiter.indexOf('"') >= 0)) {
+            throw new AnalysisException(
+                    "column_separator and line_delimiter must not contain double quote when csv_quote is true");
+        }
     }
 }
