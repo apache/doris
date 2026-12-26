@@ -24,6 +24,7 @@ import org.apache.doris.nereids.processor.post.TopnFilterPushDownVisitor.PushDow
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.NullToNonNullFunction;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitors;
@@ -284,11 +285,7 @@ public class TopnFilterPushDownVisitor extends AbstractRuntimeFilterPushDownVisi
     @Override
     public Boolean visitPhysicalHashJoin(PhysicalHashJoin<? extends Plan, ? extends Plan> join,
             PushDownContext ctx) {
-        if (ctx.nullsFirst && (join.getJoinType().isOuterJoin() || join.getJoinType().isAsofOuterJoin())) {
-            // topn-filter can be pushed down to the left child of leftOuterJoin
-            // and to the right child of rightOuterJoin,
-            // but PushDownTopNThroughJoin rule already pushes topn to the left and right side.
-            // the topn-filter will be generated according to the inferred topn node.
+        if (!canPushToJoinLeft(join.getJoinType(), ctx)) {
             return false;
         }
         if (!canPushDownToLeftChild(join, ctx.probeExpr)) {
@@ -303,10 +300,17 @@ public class TopnFilterPushDownVisitor extends AbstractRuntimeFilterPushDownVisi
             // expand expr to the other side of hash join condition:
             // T1 join T2 on T1.x = T2.y order by T2.y limit 10
             // we rewrite probeExpr from T2.y to T1.x and try to push T1.x to left side
+            if (join.getJoinType().isRightSideNullable() && ctx.probeExpr.anyMatch(e ->
+                    NullToNonNullFunction.canConvertNullToNonNull((Expression) e))) {
+                return false;
+            }
             for (Expression conj : join.getHashJoinConjuncts()) {
                 if (ctx.probeExpr.equals(conj.child(1))) {
                     // push to left child. right child is blocking operator, do not need topn-filter
                     PushDownContext ctxOnLeftChild = ctx.withNewProbeExpression(conj.child(0));
+                    if (!canPushToJoinLeft(join.getJoinType(), ctxOnLeftChild)) {
+                        continue;
+                    }
                     PushDownContext childPushDownContext = adjustProbeExprNullableThroughOuterJoin(join.left(),
                             ctxOnLeftChild);
                     return pushDown(join.left(), childPushDownContext);
@@ -321,11 +325,7 @@ public class TopnFilterPushDownVisitor extends AbstractRuntimeFilterPushDownVisi
     @Override
     public Boolean visitPhysicalNestedLoopJoin(PhysicalNestedLoopJoin<? extends Plan, ? extends Plan> join,
             PushDownContext ctx) {
-        if (ctx.nullsFirst && join.getJoinType().isOuterJoin()) {
-            // topn-filter can be pushed down to the left child of leftOuterJoin
-            // and to the right child of rightOuterJoin,
-            // but PushDownTopNThroughJoin rule already pushes topn to the left and right side.
-            // the topn-filter will be generated according to the inferred topn node.
+        if (!canPushToJoinLeft(join.getJoinType(), ctx)) {
             return false;
         }
         // push to left child. right child is blocking operator, do not need topn-filter
@@ -334,6 +334,18 @@ public class TopnFilterPushDownVisitor extends AbstractRuntimeFilterPushDownVisi
             return pushDown(join.left(), strictJoinContext(join, ctx));
         }
         return false;
+    }
+
+    private boolean canPushToJoinLeft(JoinType joinType, PushDownContext ctx) {
+        if (ctx.nullsFirst && (joinType.isOuterJoin() || joinType.isAsofOuterJoin())) {
+            // PushDownTopNThroughJoin already creates a child TopN for safe preserved-side pushdown.
+            // Its filter is generated separately; the parent filter must not create leading NULL rows.
+            return false;
+        }
+        // Filtering a left match may make a RIGHT/FULL join emit a new null-extended row.
+        // NULLS LAST cannot protect expressions such as COALESCE that turn those NULLs into values.
+        return !joinType.isLeftSideNullable()
+                || !ctx.probeExpr.anyMatch(e -> NullToNonNullFunction.canConvertNullToNonNull((Expression) e));
     }
 
     @Override
