@@ -36,7 +36,9 @@ import org.apache.doris.nereids.trees.expressions.functions.Udf;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregatePhase;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.agg.SupportMultiDistinct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -55,6 +57,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalStorageLayerAggregate;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.system.Backend;
@@ -316,6 +319,34 @@ public class AggregateUtils {
             return false;
         }
         return true;
+    }
+
+    /**
+     * For an otherwise fusible aggregate, can the BE bound the local hash tables and replay
+     * excess rows? Keep this conservative subset in sync with BucketedAggSinkLocalState::_can_defer
+     * and get_hash_key_type_fixed. The BE still checks the actual sink count and key layout.
+     */
+    public static boolean canFreezeBucketedAgg(PhysicalHashAggregate<? extends Plan> aggregate,
+            SessionVariable session) {
+        if (!session.enableAdaptiveBucketedAgg || session.bucketedAggFreezeThreshold <= 0
+                || (session.bucketedAggNumBuckets != 0 && session.bucketedAggNumBuckets < 64)) {
+            return false;
+        }
+        // Eight or more slots or a key wider than UInt256 use the serialized hash method.
+        List<Expression> keys = aggregate.getGroupByExpressions();
+        if (keys.size() >= 8 || !keys.stream().allMatch(AggregateUtils::isNonNullableIntegerSlot)
+                || keys.stream().mapToInt(key -> key.getDataType().width()).sum() > 32) {
+            return false;
+        }
+        Set<AggregateFunction> functions = aggregate.getAggregateFunctions();
+        return !functions.isEmpty() && functions.stream().allMatch(function -> !function.isDistinct()
+                && (function instanceof Count || function instanceof Sum || function instanceof Avg)
+                && (function.arity() == 0 ? function instanceof Count
+                        : function.arity() == 1 && isNonNullableIntegerSlot(function.child(0))));
+    }
+
+    private static boolean isNonNullableIntegerSlot(Expression expr) {
+        return expr instanceof SlotReference && !expr.nullable() && expr.getDataType().isIntegerLikeType();
     }
 
     /**
