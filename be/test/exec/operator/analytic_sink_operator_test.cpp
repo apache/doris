@@ -38,12 +38,15 @@
 #include "core/column/column_dummy.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/cow.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_variant_v2.h"
+#include "core/value/variant/variant_batch_builder.h"
 #include "exec/operator/analytic_source_operator.h"
 #include "exec/operator/repeat_operator.h"
 #include "exec/operator/sort_source_operator.h"
@@ -2536,6 +2539,54 @@ void AnalyticSinkOperatorTest::prepare_collect_set_window(bool range) {
     create_local_state();
 }
 
+TEST_F(AnalyticSinkOperatorTest, SlidingVariantDistinctAvoidsOversizedTailGrowth) {
+    Initialize(3);
+    const auto type = std::make_shared<DataTypeVariantV2>();
+    create_operator(true, 1, "multi_distinct_count", {type}, std::make_shared<DataTypeInt64>());
+    sink->_agg_expr_ctxs.push_back(MockSlotRef::create_mock_contexts(0, type));
+    sink->_total_size_of_aggregate_states = sink->_agg_functions[0]->size_of_data();
+    sink->_align_aggregate_states = sink->_agg_functions[0]->align_of_data();
+    TAnalyticWindow window;
+    window.type = TAnalyticWindowType::ROWS;
+    TAnalyticWindowBoundary start, end;
+    start.type = TAnalyticWindowBoundaryType::PRECEDING;
+    start.__set_rows_offset_value(2);
+    end.type = TAnalyticWindowBoundaryType::CURRENT_ROW;
+    window.__set_window_start(start);
+    window.__set_window_end(end);
+    create_window_type(true, true, window);
+    create_local_state();
+
+    // Reusing the 48 KiB tail of frame AB would grow frame ABC to 48 + 96 + 192 KiB.
+    auto& frames = sink_local_state->_frame_arena;
+    size_t used = 0;
+    auto consume = [&](size_t width_kib, int64_t expected) {
+        VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = 1});
+        auto row = builder.begin_row();
+        const std::string value(width_kib * 1024 - 76, 'x');
+        row.add_string(StringRef(value));
+        row.finish();
+        auto batch = builder.finish_batch();
+        auto column = ColumnVariantV2::create();
+        column->insert_encoded_batch(batch);
+        Block input {{std::move(column), type, "v"}};
+        ASSERT_TRUE(sink->sink(state.get(), &input, false).ok());
+        used += value.size() + 12;
+        EXPECT_EQ(frames.used_size(), used);
+        Block result;
+        bool eos = false;
+        ASSERT_TRUE(source->get_block(state.get(), &result, &eos).ok());
+        ASSERT_EQ(result.rows(), 1);
+        EXPECT_EQ(result.get_by_position(1).column->get_int(0), expected);
+    };
+    ASSERT_NO_FATAL_FAILURE(consume(16, 1));
+    ASSERT_NO_FATAL_FAILURE(consume(48, 2));
+    ASSERT_NO_FATAL_FAILURE(consume(64, 3));
+    EXPECT_LE(frames.size(), 164 * 1024);
+    ASSERT_TRUE(sink_local_state->close(state.get(), Status::OK()).ok());
+    ASSERT_TRUE(source_local_state->close(state.get()).ok());
+}
+
 TEST_F(AnalyticSinkOperatorTest, SlidingRowsReusesSmallFramesAndDropsOversizedChunks) {
     ASSERT_NO_FATAL_FAILURE(prepare_collect_set_window(false));
     auto& local = *sink_local_state;
@@ -2551,17 +2602,15 @@ TEST_F(AnalyticSinkOperatorTest, SlidingRowsReusesSmallFramesAndDropsOversizedCh
         EXPECT_TRUE(states.contains(local._fn_place_ptr, sink->_total_size_of_aggregate_states));
     };
 
-    // One initial 4 KiB chunk and a page-rounded second chunk reach the retention limit exactly.
-    constexpr size_t limit = 4 * 1024 * 1024;
-    ASSERT_NO_FATAL_FAILURE(consume(std::string(limit - 4096 - 64, 'a')));
-    EXPECT_EQ(frames.size(), limit);
+    // With one byte in the first column and 15 bytes of Arena padding, the next
+    // byte after 4080 forces a second chunk.
+    ASSERT_NO_FATAL_FAILURE(consume(std::string(4080, 'a')));
+    EXPECT_EQ(frames.size(), 4096);
     local._reset_agg_status();
     EXPECT_EQ(frames.used_size(), 0);
-    EXPECT_EQ(frames.size(), limit - 4096);
-    ASSERT_NO_FATAL_FAILURE(consume("small"));
-    EXPECT_EQ(frames.size(), limit - 4096);
-    ASSERT_NO_FATAL_FAILURE(consume(std::string(limit, 'b')));
-    EXPECT_GT(frames.size(), limit);
+    EXPECT_EQ(frames.size(), 4096);
+    ASSERT_NO_FATAL_FAILURE(consume(std::string(4081, 'b')));
+    EXPECT_GT(frames.size(), 4096);
     local._reset_agg_status();
     EXPECT_EQ(frames.size(), 0);
     EXPECT_EQ(frames.used_size(), 0);
