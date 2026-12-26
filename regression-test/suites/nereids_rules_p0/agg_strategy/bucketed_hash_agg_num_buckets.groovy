@@ -213,6 +213,27 @@ suite("bucketed_hash_agg_num_buckets") {
     }
     assertEquals(expectedSlices, order_sql(sliced))
 
+    // Each group occurs twice. With about 256 groups per bucket, output
+    // resumes across blocks before the same source reuses its buffers.
+    sql "set bucketed_agg_num_buckets=64"
+    sql "set batch_size=127"
+    sql "set bucketed_agg_freeze_threshold=1"
+    String replayReuse = """
+        SELECT id & 16383 AS g, COUNT(*), SUM(id), AVG(id)
+        FROM bucketed_agg_num_buckets_test GROUP BY g
+    """
+    sql "set enable_bucketed_hash_agg=false"
+    def reuseExpected = order_sql(replayReuse)
+    sql "set enable_bucketed_hash_agg=true"
+    explain {
+        sql replayReuse
+        contains "VBUCKETED AGGREGATE"
+        contains "adaptive aggregation: enabled"
+    }
+    assertEquals(16384, reuseExpected.size())
+    assertEquals(reuseExpected, order_sql(replayReuse))
+    sql "set bucketed_agg_freeze_threshold=0"
+
     // Interleave variable-length keys across buckets and grow the tables across batches.
     // A 17-row batch exercises both the 16-row lookahead and the unprefetched tail.
     sql "set bucketed_agg_num_buckets=4"

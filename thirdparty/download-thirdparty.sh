@@ -834,6 +834,11 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " PARALLEL_HASHMAP " ]]; then
             patch --batch --forward --fuzz=0 -p1 <"${neon_patch}"
         fi
         touch "${PATCHED_MARK}_arm_neon"
+        reuse_patch="${TP_PATCH_DIR}/parallel-hashmap-1.3.8-clear-keep-capacity.patch"
+        if ! patch --dry-run --batch --forward --reverse --fuzz=0 -p1 \
+            <"${reuse_patch}" >/dev/null 2>&1; then
+            patch --batch --forward --fuzz=0 -p1 <"${reuse_patch}"
+        fi
     )
     echo "Finished patching ${PARALLEL_HASHMAP_SOURCE} (AArch64 int128 and ARM NEON)"
 fi

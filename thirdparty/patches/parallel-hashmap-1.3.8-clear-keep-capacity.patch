@@ -1,0 +1,21 @@
+--- a/parallel_hashmap/phmap.h
++++ b/parallel_hashmap/phmap.h
+@@ -1316,4 +1316,17 @@
+     size_t max_size() const { return (std::numeric_limits<size_t>::max)(); }
+-
++
++    // Reset a dense scratch table between batches without releasing its slots.
++    // Use the same destruction and control-byte reset as clear() on a small table.
++    void clear_keep_capacity() {
++        if (!capacity_) return;
++        for (size_t i = 0; i != capacity_; ++i) {
++            if (IsFull(ctrl_[i])) PolicyTraits::destroy(&alloc_ref(), slots_ + i);
++        }
++        size_ = 0;
++        reset_ctrl(capacity_);
++        reset_growth_left(capacity_);
++        infoz_.RecordStorageChanged(0, capacity_);
++    }
++
+     PHMAP_ATTRIBUTE_REINITIALIZES void clear() {
+         // Iterating over this container is O(bucket_count()). When bucket_count()
