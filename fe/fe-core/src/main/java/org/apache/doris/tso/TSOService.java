@@ -37,6 +37,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -346,6 +347,29 @@ public class TSOService extends MasterDaemon {
             TSOServiceState state = durableState;
             return new TSOStatusSnapshot(isInitialized.get(), globalTimestamp.composeTimestamp(),
                     state.getWindowEndPhysicalTimeMs(), state.getCommittedTso());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Get the live safe read TSO watermark for each requested {@code (dbId, tableId)} pair without allocating a new
+     * TSO. Every in-flight commit registered in {@link TSOTransactionTracker} for a table strictly bounds that table's
+     * returned TSO to {@code oldestPendingTso - 1}, so any commit not yet visible in MetaService must have a strictly
+     * greater commit TSO.
+     *
+     * @return map of {@code (dbId, tableId)} to live safe read TSO, or an empty map when TSO is not initialized
+     */
+    public Map<Pair<Long, Long>, Long> getLiveCommittedTsos(Collection<Pair<Long, Long>> dbTablePairs) {
+        if (dbTablePairs == null || dbTablePairs.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        lock.lock();
+        try {
+            if (!isInitialized.get()) {
+                return Collections.emptyMap();
+            }
+            return transactionTracker.liveCommittedTsos(globalTimestamp.composeTimestamp(), dbTablePairs);
         } finally {
             lock.unlock();
         }

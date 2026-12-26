@@ -483,6 +483,11 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
         return getDatabaseTransactionMgr(dbId).getCommittedTxnList();
     }
 
+    @Override
+    public boolean hasCommittedTxnForTable(long dbId, long tableId) throws AnalysisException {
+        return getDatabaseTransactionMgr(dbId).hasCommittedTxnForTable(tableId);
+    }
+
     public boolean existCommittedTxns(Long dbId, Long tableId, Long partitionId) {
         DatabaseTransactionMgr dbTransactionMgr = dbIdToDatabaseTransactionMgrs.get(dbId);
         if (tableId == null && partitionId == null) {
