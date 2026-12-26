@@ -48,7 +48,7 @@ public class TaskDisruptor implements Closeable {
     private Disruptor<TaskEvent> disruptor;
     private static final int DEFAULT_RING_BUFFER_SIZE = Config.async_task_queen_size;
 
-    private static final int consumerThreadCount = Config.async_task_consumer_thread_num;
+    private final int consumerThreadCount;
 
     /**
      * The default timeout for {@link #close()} in seconds.
@@ -75,7 +75,18 @@ public class TaskDisruptor implements Closeable {
                 event.setTaskType(taskType);
             };
 
+    public TaskDisruptor() {
+        this(Config.async_task_consumer_thread_num);
+    }
+
+    TaskDisruptor(int consumerThreadCount) {
+        this.consumerThreadCount = consumerThreadCount;
+    }
+
     public void start() {
+        if (consumerThreadCount <= 0) {
+            return;
+        }
         CustomThreadFactory exportTaskThreadFactory = new CustomThreadFactory("export-task-consumer");
         disruptor = new Disruptor<>(TaskEvent.FACTORY, DEFAULT_RING_BUFFER_SIZE, exportTaskThreadFactory,
                 ProducerType.MULTI, new LiteTimeoutBlockingWaitStrategy(10, TimeUnit.MILLISECONDS));
@@ -97,6 +108,9 @@ public class TaskDisruptor implements Closeable {
         synchronized (publishLock) {
             if (isClosed) {
                 throw new JobException("Disruptor is closed, cannot publish transient task: " + taskId);
+            }
+            if (consumerThreadCount <= 0) {
+                throw new JobException("Transient task scheduler has no workers, cannot publish task: " + taskId);
             }
             if (disruptor == null) {
                 throw new JobException("Disruptor is not started, cannot publish transient task: " + taskId);

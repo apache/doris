@@ -18,6 +18,7 @@
 package org.apache.doris.scheduler.disruptor;
 
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.scheduler.constants.TaskType;
 import org.apache.doris.scheduler.exception.JobException;
 
 import com.lmax.disruptor.BlockingWaitStrategy;
@@ -273,6 +274,15 @@ public class TaskDisruptorTest {
                 () -> scheduler.tryPublishTask(2L)).getMessage().contains("closed"));
     }
 
+    @Test
+    public void schedulerWithoutWorkersRejectsTasks() {
+        try (TaskDisruptor scheduler = new TaskDisruptor(0)) {
+            scheduler.start();
+            Assertions.assertTrue(Assertions.assertThrows(JobException.class,
+                    () -> scheduler.tryPublishTask(1L)).getMessage().contains("no workers"));
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private static Disruptor<TaskEvent> mockDisruptor() {
         return Mockito.mock(Disruptor.class);
@@ -312,7 +322,10 @@ public class TaskDisruptorTest {
                 threads.add(thread);
                 return thread;
             }, ProducerType.MULTI, new BlockingWaitStrategy());
-            raw.handleEventsWithWorkerPool(handler);
+            raw.handleEventsWithWorkerPool(event -> {
+                Assertions.assertEquals(TaskType.TRANSIENT_TASK, event.getTaskType());
+                handler.onEvent(event);
+            });
             raw.start();
             scheduler = bind(raw);
         }

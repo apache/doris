@@ -30,12 +30,12 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Guards the register-then-publish contract of {@link TransientTaskManager}: {@code addMemoryTask}
- * inserts the task before it publishes the event, but {@code TaskHandler} only removes tasks it actually
- * runs. A publication failure must therefore unregister the task instead of leaking it for the FE lifetime.
+ * inserts the task before it publishes the event. A worker retires an accepted event,
+ * and a publication failure must retire its own registration.
  */
 public class TransientTaskManagerTest {
     @Test
@@ -98,12 +98,15 @@ public class TransientTaskManagerTest {
         TransientTaskManager manager = new TransientTaskManager();
         TaskDisruptor disruptor = Mockito.mock(TaskDisruptor.class);
         Deencapsulation.setField(manager, "disruptor", disruptor);
-        ConcurrentHashMap<Long, TransientTaskExecutor> tasks = Deencapsulation.getField(manager, "taskExecutorMap");
         TransientTaskExecutor other = executor(1L);
+        AtomicBoolean replace = new AtomicBoolean(true);
         Mockito.doAnswer(invocation -> {
-            // Exercise comparison deletion directly; production task IDs are not reused.
-            tasks.put(1L, other);
-            throw new JobException("rejected");
+            if (replace.getAndSet(false)) {
+                manager.executeMemoryTask(1L);
+                manager.addMemoryTask(other);
+                throw new JobException("rejected");
+            }
+            return null;
         }).when(disruptor).tryPublishTask(1L);
         Assertions.assertThrows(JobException.class, () -> manager.addMemoryTask(executor(1L)));
         Assertions.assertSame(other, manager.getMemoryTaskExecutor(1L));
@@ -115,11 +118,32 @@ public class TransientTaskManagerTest {
         TaskDisruptor disruptor = Mockito.mock(TaskDisruptor.class);
         Deencapsulation.setField(manager, "disruptor", disruptor);
         Mockito.doAnswer(invocation -> {
-            manager.removeMemoryTask(1L);
+            manager.executeMemoryTask(1L);
             return null;
         }).when(disruptor).tryPublishTask(1L);
         Assertions.assertEquals(Long.valueOf(1L), manager.addMemoryTask(executor(1L)));
         Assertions.assertNull(manager.getMemoryTaskExecutor(1L));
+    }
+
+    @Test
+    public void cancelledIdStaysReservedUntilItsQueuedEventIsRetired() throws Exception {
+        TransientTaskManager manager = new TransientTaskManager();
+        TaskDisruptor disruptor = Mockito.mock(TaskDisruptor.class);
+        Deencapsulation.setField(manager, "disruptor", disruptor);
+        TransientTaskExecutor cancelled = executor(9L);
+        TransientTaskExecutor next = executor(9L);
+        manager.addMemoryTask(cancelled);
+        manager.cancelMemoryTask(cancelled);
+        manager.cancelMemoryTask(cancelled);
+        Assertions.assertThrows(JobException.class, () -> manager.addMemoryTask(next));
+
+        manager.executeMemoryTask(9L);
+        Mockito.verify(cancelled, Mockito.never()).execute();
+        Mockito.verify(cancelled).cancel();
+        manager.addMemoryTask(next);
+        manager.executeMemoryTask(9L);
+        Mockito.verify(next).execute();
+        Mockito.verify(disruptor, Mockito.times(2)).tryPublishTask(9L);
     }
 
     @Test
