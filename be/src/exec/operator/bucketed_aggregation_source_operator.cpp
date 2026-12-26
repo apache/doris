@@ -381,21 +381,30 @@ static void replay_deferred_chunk(Method& method, const BucketedAggSharedState& 
     typename Method::State state(keys);
     method.init_serialized_keys(keys, rows);
     places.resize(rows);
+    uint32_t row = 0;
+    bool inserted = false;
     auto creator = [&](const auto& ctor, auto& key, auto&) {
         AggregateDataPtr mapped = nullptr;
         if (!ss.use_simple_count) {
             mapped = arena.aligned_alloc(ss.total_size_of_aggregate_states,
                                          ss.align_aggregate_states);
             memset(mapped, 0, ss.total_size_of_aggregate_states);
+            // Forward a new state before the hash table returns its slot.
+            places[row] = mapped;
+            inserted = true;
         }
         ctor(key, mapped);
     };
     lazy_emplace_batch(
             method, state, rows, creator, [](auto&) { DCHECK(false); },
+            [&](uint32_t i) {
+                row = i;
+                inserted = false;
+            },
             [&](uint32_t i, auto& mapped) {
                 if (ss.use_simple_count) {
                     reinterpret_cast<UInt64&>(mapped) += counts ? counts[i] : 1;
-                } else {
+                } else if (!inserted) {
                     places[i] = mapped;
                 }
             });
