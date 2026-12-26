@@ -47,6 +47,37 @@ if [[ "${1:-}" == "info" ]]; then
     exit 0
 fi
 printf 'docker %s\n' "$*" >>"${TEST_LOG}"
+if [[ "${1:-}" == "run" && -n "${DOCKER_TEST_CID:-}" ]]; then
+    cidfile=""
+    prev=""
+    for arg in "$@"; do
+        if [[ "$prev" == "--cidfile" ]]; then
+            cidfile="$arg"
+            break
+        fi
+        prev="$arg"
+    done
+    [[ -n "$cidfile" && ! -e "$cidfile" ]] || exit 98
+    printf '%s\n' "${DOCKER_TEST_CID}" >"$cidfile"
+    if [[ -n "${DOCKER_TEST_WAIT_PID:-}" ]]; then
+        trap '' TERM
+        printf '%s\n' "$$" >"${DOCKER_TEST_WAIT_PID}"
+        # Ignore TERM until docker rm removes this container, modeling a stuck payload.
+        for _ in $(seq 1 600); do
+            [[ -f "${DOCKER_TEST_REMOVED_DIR:-}/${DOCKER_TEST_CID}" ]] && exit 137
+            sleep 0.05
+        done
+        exit 99
+    fi
+    exit "${DOCKER_RUN_EXIT:-0}"
+fi
+if [[ "${1:-}" == "rm" && -n "${DOCKER_TEST_REMOVED_DIR:-}" ]]; then
+    mkdir -p "${DOCKER_TEST_REMOVED_DIR}"
+    : >"${DOCKER_TEST_REMOVED_DIR}/${!#}"
+fi
+if [[ "${1:-}" == "inspect" && -n "${DOCKER_INSPECT_OUT:-}" ]]; then
+    printf '%s\n' "${DOCKER_INSPECT_OUT}"
+fi
 EOF
 
 cat >"${TEST_DIR}/bin/sudo" <<'EOF'
@@ -175,5 +206,62 @@ EOF
     esac
     export DOCKER_INFO_EXIT=17
 done
+
+# Ephemeral containers must always force-remove a recorded cidfile on exit,
+# failed start (e.g. stuck in status=created) and signal cancellation.
+: >"${TEST_LOG}"
+DOCKER_TEST_CID="1111222233334444" DOCKER_RUN_EXIT=0 docker_run_ephemeral --network none alpine:3.20 true
+grep -Fq 'docker rm -fv 1111222233334444' "${TEST_LOG}" || fail "normal ephemeral run did not ensure cleanup"
+if grep -q '^docker inspect ' "${TEST_LOG}"; then
+    fail "successful ephemeral run should not inspect container"
+fi
+
+: >"${TEST_LOG}"
+status=0
+DOCKER_TEST_CID="deadbeefcafe0001" DOCKER_RUN_EXIT=125 DOCKER_INSPECT_OUT="created|simulated mount failure" \
+    docker_run_ephemeral --network none alpine:3.20 true 2>"${TEST_DIR}/ephemeral.err" || status=$?
+[[ "${status}" -eq 125 ]] || fail "failed ephemeral run lost exit code: ${status}"
+grep -Fq 'Removing leftover ephemeral container deadbeefcafe (created|simulated mount failure)' "${TEST_DIR}/ephemeral.err" \
+    || fail "failed ephemeral run did not log diagnostic state"
+grep -Fq 'docker rm -fv deadbeefcafe0001' "${TEST_LOG}" || fail "failed ephemeral run leaked created container"
+
+: >"${TEST_LOG}"
+wait_pid_file="${TEST_DIR}/wait.pid"
+removed_dir="${TEST_DIR}/removed"
+python3 - "${ROOT}" "${wait_pid_file}" "${removed_dir}" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+root, wait_pid_file, removed_dir = sys.argv[1:4]
+env = dict(os.environ, DOCKER_TEST_CID="feedface12345678",
+           DOCKER_TEST_WAIT_PID=wait_pid_file, DOCKER_TEST_REMOVED_DIR=removed_dir)
+# Model real launcher cancellation: send SIGTERM to the worker's process group
+# while the docker stub ignores TERM. docker_run_ephemeral must interrupt wait
+# and issue docker rm -fv immediately without waiting for docker run to exit.
+proc = subprocess.Popen(
+    ["bash", "-c", 'trap "exit 143" TERM; . "$1/docker-command.sh"; docker_run_ephemeral --network none alpine:3.20 true',
+     "_", root],
+    env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+for _ in range(100):
+    if Path(wait_pid_file).is_file() and Path(wait_pid_file).stat().st_size > 0:
+        break
+    time.sleep(0.05)
+else:
+    proc.kill()
+    sys.exit("FAIL: ephemeral signal test did not start docker stub")
+os.killpg(proc.pid, signal.SIGTERM)
+try:
+    rc = proc.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    sys.exit("FAIL: interrupted ephemeral run hung instead of removing container")
+assert rc == 143, f"expected exit 143, got {rc}"
+PY
+grep -Fq 'docker rm -fv feedface12345678' "${TEST_LOG}" || fail "interrupted ephemeral run leaked container"
 
 echo "PASS"
