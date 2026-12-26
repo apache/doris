@@ -145,6 +145,22 @@ public class ThriftPlansBuilderTest {
         assertRfMergeParams(List.of(firstPlan, secondPlan), filters, true);
     }
 
+    @Test
+    public void testLocalExchangeWithRemoteDorisWorkers() {
+        BackendWorker internal = newBackendWorker(0, 1, "127.0.0.1");
+        BackendWorker catalog = newBackendWorker(1, 1, "127.0.0.1");
+        TQueryOptions options = new TQueryOptions().setEnableLocalExchange(true);
+
+        ThriftPlansBuilder.disableLocalExchangeForRemoteWorkers(options, Set.of(internal));
+        Assertions.assertTrue(options.isEnableLocalExchange());
+
+        ThriftPlansBuilder.disableLocalExchangeForRemoteWorkers(options, Set.of(internal, catalog));
+        Assertions.assertFalse(options.isEnableLocalExchange());
+
+        ThriftPlansBuilder.disableLocalExchangeForRemoteWorkers(options, Set.of(internal));
+        Assertions.assertFalse(options.isEnableLocalExchange());
+    }
+
     private BackendWorker newBackendWorker(long catalogId, long backendId, String host) {
         Backend backend = new Backend(backendId, host, 9050);
         backend.setBrpcPort(8060);
