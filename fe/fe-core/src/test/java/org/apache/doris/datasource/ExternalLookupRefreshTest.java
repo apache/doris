@@ -19,6 +19,7 @@ package org.apache.doris.datasource;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.RefreshManager;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.metacache.CacheSpec;
 import org.apache.doris.datasource.metacache.MetaCache;
@@ -28,6 +29,8 @@ import org.apache.doris.persist.gson.GsonUtils;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -171,7 +174,7 @@ class ExternalLookupRefreshTest {
                         refresh.handleRefreshDb("catalog", "db");
                         break;
                     case 1:
-                        refresh.handleRefreshTable("catalog", "db", "t", false);
+                        refresh.handleRefreshTable("catalog", "db", "t");
                         break;
                     case 2:
                         refresh.refreshExternalTableFromEvent("catalog", "db", "t", 1L);
@@ -509,7 +512,7 @@ class ExternalLookupRefreshTest {
         Mockito.when(env.getEditLog()).thenReturn(editLog);
         Mockito.doReturn(catalog).when(catalogMgr).getCatalog("catalog");
         Mockito.doReturn(db).when(catalog).getDbNullable("db");
-        Mockito.doReturn(table).when(db).getTableNullable("Foo");
+        Mockito.doReturn(Optional.of(table)).when(db).getTableForReplay("Foo");
         Mockito.when(catalog.getId()).thenReturn(1L);
         Mockito.when(catalog.getName()).thenReturn("catalog");
         Mockito.when(catalog.getLowerCaseTableNames()).thenReturn(2);
@@ -522,7 +525,7 @@ class ExternalLookupRefreshTest {
         try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class)) {
             mocked.when(Env::getCurrentEnv).thenReturn(env);
             if (explicit) {
-                new RefreshManager().handleRefreshTable("catalog", "db", "Foo", false);
+                new RefreshManager().handleRefreshTable("catalog", "db", "Foo");
                 Mockito.verify(db).invalidateTableLookup("Foo");
                 Mockito.verify(caches).invalidateDb(db);
                 Mockito.verify(caches, Mockito.times(2)).invalidateRowCountCache(1L, 0L);
@@ -534,6 +537,66 @@ class ExternalLookupRefreshTest {
             ArgumentCaptor<ExternalObjectLog> log = ArgumentCaptor.forClass(ExternalObjectLog.class);
             Mockito.verify(editLog).logRefreshExternalTable(log.capture());
             Assertions.assertEquals(explicit, log.getValue().isInvalidateTableLookup());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void coldMasterJournalsDroppedTableForWarmFollower(int mode) throws Exception {
+        ExternalCatalog catalog = Mockito.mock(ExternalCatalog.class);
+        ExternalDatabase<?> master = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase<?> follower = Mockito.mock(ExternalDatabase.class);
+        ExternalTable stale = Mockito.mock(ExternalTable.class);
+        CatalogMgr manager = Mockito.mock(CatalogMgr.class);
+        ExternalMetaCacheMgr caches = Mockito.mock(ExternalMetaCacheMgr.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getCatalogMgr()).thenReturn(manager);
+        Mockito.when(env.getExtMetaCacheMgr()).thenReturn(caches);
+        Mockito.when(env.getEditLog()).thenReturn(editLog);
+        Mockito.doReturn(catalog).when(manager).getCatalog("catalog");
+        Mockito.doReturn(catalog).when(manager).getCatalog(1L);
+        Mockito.when(catalog.getId()).thenReturn(1L);
+        Mockito.when(catalog.getLowerCaseTableNames()).thenReturn(mode);
+        Mockito.doReturn(master).when(catalog).getDbNullable("db");
+        Mockito.when(master.getFullName()).thenReturn("db");
+        Mockito.when(master.getCatalog()).thenReturn(catalog);
+        Mockito.doReturn(Optional.empty()).when(master).getTableForReplay("foo");
+        Mockito.doReturn(Optional.of(follower)).when(catalog).getDbForReplay("db");
+        Mockito.when(follower.getCatalog()).thenReturn(catalog);
+        Mockito.doReturn(Optional.of(stale)).when(follower).getTableForReplay("foo");
+        String localName = mode == 2 ? "Foo" : "foo";
+        Mockito.when(stale.getName()).thenReturn(localName);
+        Mockito.when(stale.getCatalog()).thenReturn(catalog);
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class)) {
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            RefreshManager refresh = new RefreshManager();
+            Assertions.assertThrows(DdlException.class, () ->
+                    refresh.handleRefreshTable("catalog", "missing_db", "foo"));
+            Mockito.verifyNoInteractions(editLog);
+
+            refresh.handleRefreshTable("catalog", "db", "foo");
+            refresh.handleRefreshTable("catalog", "db", "foo");
+            Mockito.verify(master, Mockito.never()).getTableNullable(Mockito.anyString());
+            Mockito.verify(master, Mockito.times(2)).invalidateTableLookup("foo");
+            if (mode == 0) {
+                Mockito.verify(caches, Mockito.times(2)).invalidateTableByNameOrWider(1L, "db", "foo");
+            } else {
+                Mockito.verify(master, Mockito.times(2)).invalidateTableLookupDependencies();
+            }
+            ArgumentCaptor<ExternalObjectLog> logs = ArgumentCaptor.forClass(ExternalObjectLog.class);
+            Mockito.verify(editLog, Mockito.times(2)).logRefreshExternalTable(logs.capture());
+            ExternalObjectLog log = GsonUtils.GSON.fromJson(
+                    GsonUtils.GSON.toJson(logs.getValue()), ExternalObjectLog.class);
+            Assertions.assertTrue(log.isInvalidateTableLookup());
+            Assertions.assertEquals(1L, log.getCatalogId());
+            Assertions.assertEquals("db", log.getDbName());
+            Assertions.assertEquals("foo", log.getTableName());
+
+            refresh.replayRefreshTable(log);
+            Mockito.verify(follower).invalidateTableLookup(localName);
+            Mockito.verify(caches).invalidateTableCache(stale);
+            Mockito.verify(follower, Mockito.never()).getTableNullable(Mockito.anyString());
         }
     }
 
