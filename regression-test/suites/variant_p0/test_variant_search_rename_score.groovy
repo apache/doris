@@ -30,7 +30,7 @@ suite("test_variant_search_rename_score", "p0") {
         sql "DROP TABLE IF EXISTS ${tableName}"
         sql """CREATE TABLE ${tableName} (
             id INT NOT NULL,
-            v VARIANT<PROPERTIES("variant_max_subcolumns_count"="2",
+            v VARIANT<PROPERTIES("variant_max_subcolumns_count"="3",
                 "variant_doc_materialization_min_rows"="0", "variant_enable_doc_mode"="false")>,
             INDEX idx(v) USING INVERTED PROPERTIES("parser"="english", "norms"="true")
         ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
@@ -40,9 +40,10 @@ suite("test_variant_search_rename_score", "p0") {
         // Each document has one term, so BM25 reduces to IDF. Check the value as
         // well as the row IDs: dropping the old segment from the statistics alone
         // changes a two-row result from 0.693147 to 0.287682 on both hits.
-        def check = { String root, String term, List ids, int docs ->
+        def check = { String root, String term, List ids, int docs, String key = "s" ->
             double expected = Math.log((docs + 1.0d) / (ids.size() + 0.5d))
-            ["SEARCH('${root}.s:${term}')", "${root}['s'] MATCH_ANY '${term}'"].each { pred ->
+            def field = key.isEmpty() ? "\"${root}.\"" : "${root}.${key}"
+            ["SEARCH('${field}:${term}')", "${root}['${key}'] MATCH_ANY '${term}'"].each { pred ->
                 def count = sql "SELECT count(*) FROM ${tableName} WHERE ${pred}"
                 assertEquals(ids.size(), count[0][0].toInteger())
                 def plain = sql "SELECT id FROM ${tableName} WHERE ${pred} ORDER BY id"
@@ -57,10 +58,12 @@ suite("test_variant_search_rename_score", "p0") {
             }
         }
         sql """INSERT INTO ${tableName} VALUES
-            (1, parse_to_variant('{"s":"hit","x":7}')),
-            (2, parse_to_variant('{"s":"other"}')),
-            (3, parse_to_variant('{"s":"other"}'))"""
+            (1, parse_to_variant('{"s":"hit","x":7,"":"other"}')),
+            (2, parse_to_variant('{"s":"other","":"hit"}')),
+            (3, parse_to_variant('{"s":"other","":"other"}'))"""
         check("v", "hit", [1], 3)
+        // The quoted field "v." selects the empty JSON member. It matches a different row.
+        check("v", "hit", [2], 3, "")
         sql "ALTER TABLE ${tableName} RENAME COLUMN v mixedRoot"
         if (format != "SNII") {
             // A CLucene term frequency gives the number of hits but not their row IDs.
@@ -71,8 +74,9 @@ suite("test_variant_search_rename_score", "p0") {
             sql "SET enable_inverted_index_query_cache = true"
         }
         check("mixedRoot", "hit", [1], 3)
-        sql """INSERT INTO ${tableName} VALUES (4, parse_to_variant('{"s":"hit"}'))"""
+        sql """INSERT INTO ${tableName} VALUES (4, parse_to_variant('{"s":"hit","":"hit"}'))"""
         check("mixedRoot", "hit", [1, 4], 4)
+        check("mixedRoot", "hit", [2, 4], 4, "")
         def filtered = sql """SELECT id, score() AS s FROM ${tableName}
             WHERE SEARCH('mixedRoot.s:hit') AND score() > 0.5 ORDER BY s DESC LIMIT 10"""
         assertEquals([1, 4], filtered.collect { it[0] }.sort())
