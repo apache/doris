@@ -32,6 +32,7 @@ import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.thrift.TAnalyticNode;
+import org.apache.doris.thrift.TAnalyticWindow;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
@@ -61,11 +62,23 @@ public class AnalyticEvalNode extends PlanNode {
 
     private boolean isColocate = false;
 
-    // constructor used in Nereids
+    // [start, end] boundary value expressions of a RANGE window with INTERVAL offsets,
+    // e.g. [days_sub(ts, 7), hours_add(ts, 1)]; null for other window types
+    private final List<Expr> rangeBetweenOffsetExprs;
+
     public AnalyticEvalNode(
             PlanNodeId id, PlanNode input, List<Expr> analyticFnCalls,
             List<Expr> partitionExprs, List<OrderByElement> orderByElements,
             AnalyticWindow analyticWindow, TupleDescriptor outputTupleDesc) {
+        this(id, input, analyticFnCalls, partitionExprs, orderByElements, analyticWindow, outputTupleDesc, null);
+    }
+
+    // constructor used in Nereids
+    public AnalyticEvalNode(
+            PlanNodeId id, PlanNode input, List<Expr> analyticFnCalls,
+            List<Expr> partitionExprs, List<OrderByElement> orderByElements,
+            AnalyticWindow analyticWindow, TupleDescriptor outputTupleDesc,
+            List<Expr> rangeBetweenOffsetExprs) {
         super(id, input.getOutputTupleIds(), "ANALYTIC");
         Preconditions.checkState(!tupleIds.contains(outputTupleDesc.getId()));
         // we're materializing the input row augmented with the analytic output tuple
@@ -75,6 +88,7 @@ public class AnalyticEvalNode extends PlanNode {
         this.orderByElements = orderByElements;
         this.analyticWindow = analyticWindow;
         this.outputTupleDesc = outputTupleDesc;
+        this.rangeBetweenOffsetExprs = rangeBetweenOffsetExprs;
         children.add(input);
     }
 
@@ -94,7 +108,16 @@ public class AnalyticEvalNode extends PlanNode {
         msg.analytic_node.setAnalyticFunctions(ExprToThriftVisitor.treesToThrift(analyticFnCalls));
         msg.analytic_node.setIsColocate(isColocate);
         // TODO: Window boundaries should have range_offset_predicate set
-        msg.analytic_node.setWindow(analyticWindow.toThrift());
+        TAnalyticWindow thriftWindow = analyticWindow.toThrift();
+        if (!orderByElements.isEmpty()) {
+            // the backend needs the order by direction to advance RANGE windows
+            // with INTERVAL offsets
+            thriftWindow.setOrderByIsAscending(orderByElements.get(0).getIsAsc());
+        }
+        msg.analytic_node.setWindow(thriftWindow);
+        if (rangeBetweenOffsetExprs != null && !rangeBetweenOffsetExprs.isEmpty()) {
+            msg.analytic_node.setRangeBetweenOffsetExprs(ExprToThriftVisitor.treesToThrift(rangeBetweenOffsetExprs));
+        }
     }
 
     @Override

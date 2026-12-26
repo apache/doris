@@ -3861,10 +3861,16 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         Optional<Expression> expression = Optional.empty();
         if (ctx.expression() != null) {
             expression = Optional.of(getExpression(ctx.expression()));
-            // todo: use isConstant() to resolve Function in expression; currently we only
-            //  support literal expression
-            if (!expression.get().isLiteral()) {
-                throw new ParseException("Unsupported expression in WindowFrame : " + expression, ctx);
+            if (expression.get() instanceof Interval) {
+                // interval offset of a RANGE frame; semantic checks (unit, order by
+                // type, ...) are done in WindowFunctionChecker
+                expression = Optional.of(normalizeIntervalOffset((Interval) expression.get(), ctx));
+            } else {
+                // todo: use isConstant() to resolve Function in expression; currently we only
+                //  support literal expression
+                if (!expression.get().isLiteral()) {
+                    throw new ParseException("Unsupported expression in WindowFrame : " + expression, ctx);
+                }
             }
         }
 
@@ -3890,6 +3896,34 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             default:
         }
         return new WindowFrame.FrameBoundary(expression, frameBoundType);
+    }
+
+    /**
+     * Normalize the value of an interval offset to an integral literal, e.g. INTERVAL '7' DAY
+     * to INTERVAL 7 DAY. Negative values are rejected later by WindowFunctionChecker.
+     */
+    private Expression normalizeIntervalOffset(Interval interval, ParserRuleContext ctx) {
+        Expression value = interval.value();
+        // parse the text: getLongValue() would silently narrow a LARGEINT literal
+        String text = value instanceof IntegerLikeLiteral ? ((Literal) value).getStringValue()
+                : value instanceof StringLikeLiteral ? ((StringLikeLiteral) value).getValue()
+                : null;
+        Long longValue = null;
+        if (text != null) {
+            try {
+                longValue = Long.parseLong(text);
+            } catch (NumberFormatException ignored) {
+                // fall through to the error below
+            }
+        }
+        if (longValue == null) {
+            throw new ParseException("Unsupported interval value in WindowFrame : " + interval.toSql()
+                    + ", the value must be an integer", ctx);
+        }
+        Expression normalized = (longValue >= Integer.MIN_VALUE && longValue <= Integer.MAX_VALUE)
+                ? new IntegerLiteral(longValue.intValue())
+                : new BigIntLiteral(longValue);
+        return new Interval(normalized, interval.timeUnit());
     }
 
     @Override

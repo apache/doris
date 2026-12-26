@@ -42,6 +42,7 @@ public class PlanConstructor {
     public static final OlapTable score;
     public static final OlapTable course;
     public static final OlapTable salary;
+    public static final OlapTable event;
 
     private static final IdGenerator<RelationId> RELATION_ID_GENERATOR = RelationId.createGenerator();
 
@@ -72,6 +73,13 @@ public class PlanConstructor {
                                 false, AggregateType.NONE, "", ""),
                         new Column("age", Type.BIGINT, false, AggregateType.NONE, "", "")),
                 KeysType.PRIMARY_KEYS, new PartitionInfo(), null);
+        event = new OlapTable(4L, "event",
+                ImmutableList.of(new Column("id", Type.INT, true, AggregateType.NONE, "0", ""),
+                        new Column("grp", Type.INT, true, AggregateType.NONE, "0", ""),
+                        new Column("event_date", Type.DATEV2, true, AggregateType.NONE, "0", ""),
+                        new Column("event_ts", Type.DATETIMEV2, true, AggregateType.NONE, "0", ""),
+                        new Column("val", Type.INT, true, AggregateType.NONE, "", "")),
+                KeysType.PRIMARY_KEYS, new PartitionInfo(), null);
 
         student.setIndexMeta(-1,
                 "student",
@@ -94,6 +102,12 @@ public class PlanConstructor {
         salary.setIndexMeta(-1,
                 "salary",
                 salary.getFullSchema(),
+                0, 0, (short) 0,
+                TStorageType.COLUMN,
+                KeysType.PRIMARY_KEYS);
+        event.setIndexMeta(-1,
+                "event",
+                event.getFullSchema(),
                 0, 0, (short) 0,
                 TStorageType.COLUMN,
                 KeysType.PRIMARY_KEYS);
