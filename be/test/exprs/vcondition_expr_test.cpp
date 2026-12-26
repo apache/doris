@@ -554,6 +554,48 @@ TEST_F(VConditionExprIfTest, ShortCircuitPreservesUniformConstantBranch) {
     st = if_expr->execute_column_impl(&context, nullptr, &empty, empty.size(), result);
     ASSERT_TRUE(st.ok()) << st.to_string();
     EXPECT_EQ(result->size(), 0);
+    EXPECT_TRUE(result->is_nullable());
+}
+
+TEST_F(VConditionExprIfTest, ShortCircuitReusesNonConstantBranch) {
+    auto if_expr = ShortCircuitIfExpr::create_shared(
+            make_function_node("if", TPrimitiveType::DOUBLE, /*is_nullable=*/true));
+    auto values = make_float64_column({3.0, 1.0});
+    auto result = if_expr->dispatch_fill_columns(values, Selector {0, 1}, make_float64_column({}),
+                                                 Selector {}, 2);
+    ASSERT_TRUE(result->is_nullable());
+    EXPECT_EQ(remove_nullable(result).get(), values.get());
+    EXPECT_FALSE(result->is_null_at(0));
+    EXPECT_FALSE(result->is_null_at(1));
+}
+
+TEST_F(VConditionExprIfTest, ShortCircuitIfNullUniformBranches) {
+    auto ifnull_expr = ShortCircuitIfNullExpr::create_shared(
+            make_function_node("ifnull", TPrimitiveType::DOUBLE, /*is_nullable=*/false));
+    auto type = std::make_shared<DataTypeFloat64>();
+    auto values = make_nullable_float64_column({{1, false}, {0, true}, {0, true}, {3, false}});
+    ifnull_expr->add_child(std::make_shared<MockChildVExpr>(values, make_nullable(type)));
+    ifnull_expr->add_child(VLiteral::create_shared(type, Field::create_field<TYPE_DOUBLE>(7.0)));
+
+    VExprContext context(ifnull_expr);
+    ColumnPtr result;
+    Selector not_null {3, 0};
+    auto st =
+            ifnull_expr->execute_column_impl(&context, nullptr, &not_null, not_null.size(), result);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_EQ(result->size(), 2);
+    ASSERT_FALSE(result->is_nullable());
+    EXPECT_EQ(get_float64_value(result, 0), 3.0);
+    EXPECT_EQ(get_float64_value(result, 1), 1.0);
+
+    Selector nulls {1, 2};
+    st = ifnull_expr->execute_column_impl(&context, nullptr, &nulls, nulls.size(), result);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_EQ(result->size(), 2);
+    ASSERT_TRUE(is_column_const(*result));
+    const auto& value = assert_cast<const ColumnConst&>(*result).get_data_column_ptr();
+    ASSERT_FALSE(value->is_nullable());
+    EXPECT_EQ(get_float64_value(value, 0), 7.0);
 }
 
 // Same shape as `IF(NULLIF(b, p), f, b)`: NULLIF wraps b's column itself as the nested

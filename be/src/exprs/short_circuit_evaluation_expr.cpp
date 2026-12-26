@@ -108,6 +108,13 @@ ColumnPtr ShortCircuitExpr::dispatch_fill_columns(const ColumnPtr& true_column,
                                                   const ColumnPtr& false_column,
                                                   const Selector& false_selector,
                                                   size_t count) const {
+    // A single branch already has all rows in result order. Filling again can expand
+    // a constant string past the column size limit. IFNULL may need to drop nullability.
+    if (count > 0 && (true_selector.empty() || false_selector.empty())) {
+        const auto& selected = true_selector.empty() ? false_column : true_column;
+        return _data_type->is_nullable() ? make_nullable(selected) : remove_nullable(selected);
+    }
+
     ColumnPtr result_column;
     auto scalar_fill = [&](const auto& type) -> bool {
         using DataType = std::decay_t<decltype(type)>;
@@ -203,14 +210,6 @@ Status ShortCircuitIfExpr::execute_column_impl(VExprContext* context, const Bloc
     RETURN_IF_ERROR(try_early_return_on_empty(_children[2], context, block,
                                               &false_executor_selector,
                                               false_executor_selector.size(), false_column));
-
-    if (count > 0 && (true_self_selector.empty() || false_self_selector.empty())) {
-        const auto& selected = true_self_selector.empty() ? false_column : true_column;
-        if (is_column_const(*selected)) {
-            result_column = _data_type->is_nullable() ? make_nullable(selected) : selected;
-            return Status::OK();
-        }
-    }
 
     result_column = dispatch_fill_columns(true_column, true_self_selector, false_column,
                                           false_self_selector, count);
