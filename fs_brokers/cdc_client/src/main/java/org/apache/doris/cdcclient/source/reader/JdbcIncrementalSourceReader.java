@@ -276,7 +276,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
             List<org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit> splits,
             JobBaseRecordRequest baseReq)
             throws Exception {
-
+        checkNotReleased();
         LOG.info("Preparing {} snapshot split(s) for reading", splits.size());
 
         // Cancel any active poll operations
@@ -387,6 +387,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     /** Prepare stream split */
     private synchronized SplitReadResult prepareStreamSplit(
             Map<String, Object> offsetMeta, JobBaseRecordRequest baseReq) throws Exception {
+        checkNotReleased();
         // If still null (incremental-only startup, or snapshot→binlog transition where FE never
         // persisted schema), do a JDBC discover so the deserializer has a baseline to diff against.
         if (this.tableSchemas == null) {

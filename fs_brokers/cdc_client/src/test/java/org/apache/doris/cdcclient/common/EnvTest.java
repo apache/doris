@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import org.apache.doris.cdcclient.exception.CommonException;
 import org.apache.doris.cdcclient.service.PipelineCoordinator;
 import org.apache.doris.cdcclient.source.reader.SourceReader;
+import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.FetchRecordRequest;
 import org.apache.doris.job.cdc.request.WriteRecordRequest;
 
@@ -33,6 +34,7 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.Map;
 
 class EnvTest {
 
@@ -79,6 +81,42 @@ class EnvTest {
             if (reader != null) {
                 reader.release(request);
             }
+            env.close(request.getJobId());
+        }
+    }
+
+    @Test
+    void staleMysqlReaderIsReplacedEvenIfAnotherBackendHandledTheRebuild() {
+        Env env = Env.getCurrentEnv();
+        WriteRecordRequest request = new WriteRecordRequest();
+        request.setJobId("mysql-reader-settings");
+        request.setDataSource("MYSQL");
+        request.setConfig(Map.of(DataSourceConfigKeys.INCLUDE_TABLES, "t"));
+        SourceReader original = env.getReaderAndClaim(request, "first");
+        try {
+            assertSame(original, env.getReaderAndClaim(request, "second"));
+            request.setConfig(Map.of(DataSourceConfigKeys.INCLUDE_TABLES, "t",
+                    DataSourceConfigKeys.EVENT_PARSER_THREADS, "4"));
+            SourceReader parallel = env.getReaderAndClaim(request, "third");
+            assertNotSame(original, parallel);
+            request.setConfig(Map.of(DataSourceConfigKeys.INCLUDE_TABLES, "t",
+                    DataSourceConfigKeys.EVENT_PARSER_THREADS, "4",
+                    DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, "true"));
+            SourceReader filtered = env.getReaderAndClaim(request, "fourth");
+            assertNotSame(parallel, filtered);
+            request.setConfig(Map.of(DataSourceConfigKeys.INCLUDE_TABLES, "t,u",
+                    DataSourceConfigKeys.EVENT_PARSER_THREADS, "4",
+                    DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, "true"));
+            SourceReader expanded = env.getReaderAndClaim(request, "fifth");
+            assertNotSame(filtered, expanded);
+            request.setConfig(Map.of(DataSourceConfigKeys.INCLUDE_TABLES, "t,u",
+                    DataSourceConfigKeys.EVENT_PARSER_THREADS, "4",
+                    DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, "true",
+                    DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY, "32"));
+            SourceReader resized = env.getReaderAndClaim(request, "sixth");
+            assertNotSame(expanded, resized);
+            assertSame(resized, env.getReaderAndClaim(request, "seventh"));
+        } finally {
             env.close(request.getJobId());
         }
     }

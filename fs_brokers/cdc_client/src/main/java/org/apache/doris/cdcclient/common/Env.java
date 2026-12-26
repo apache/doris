@@ -21,10 +21,12 @@ import org.apache.doris.cdcclient.source.factory.DataSource;
 import org.apache.doris.cdcclient.source.factory.SourceReaderFactory;
 import org.apache.doris.cdcclient.source.reader.AbstractCdcSourceReader;
 import org.apache.doris.cdcclient.source.reader.SourceReader;
+import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.FetchRecordRequest;
 import org.apache.doris.job.cdc.request.JobBaseConfig;
 import org.apache.doris.job.cdc.request.WriteRecordRequest;
 
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -140,10 +142,7 @@ public class Env {
         lock.lock();
         try {
             JobContext context = jobContexts.get(jobId);
-            if (context != null
-                    && (jobConfig instanceof FetchRecordRequest
-                            || (jobConfig instanceof WriteRecordRequest
-                                    && ((WriteRecordRequest) jobConfig).isRebuildReader()))) {
+            if (context != null && context.shouldRebuildReader(jobConfig)) {
                 // Swap in a fresh reader instance so the old task's thread
                 // can never reach the new fetcher.
                 LOG.info(
@@ -409,6 +408,15 @@ public class Env {
     }
 
     private static final class JobContext {
+        private static final List<String> MYSQL_READER_KEYS =
+                List.of(
+                        DataSourceConfigKeys.EVENT_PARSER_THREADS,
+                        DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY,
+                        DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES,
+                        DataSourceConfigKeys.DATABASE,
+                        DataSourceConfigKeys.INCLUDE_TABLES,
+                        DataSourceConfigKeys.TABLE);
+
         private final String jobId;
         private volatile SourceReader reader;
         private volatile String ownerTaskId;
@@ -422,6 +430,24 @@ public class Env {
             this.jobId = jobId;
             this.dataSource = dataSource;
             this.config = config;
+        }
+
+        private boolean shouldRebuildReader(JobBaseConfig incomingJobConfig) {
+            if (!(incomingJobConfig instanceof WriteRecordRequest request)) {
+                return incomingJobConfig instanceof FetchRecordRequest;
+            }
+            if (request.isRebuildReader()) {
+                return true;
+            }
+            // A task on a different BE may already have consumed the FE's rebuild flag.
+            if (dataSource == DataSource.MYSQL) {
+                for (String key : MYSQL_READER_KEYS) {
+                    if (!Objects.equals(config.get(key), request.getConfig().get(key))) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private SourceReader initializeReader() {

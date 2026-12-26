@@ -58,6 +58,9 @@ public class DataSourceConfigValidator {
             DataSourceConfigKeys.EXCLUDE_TABLES,
             DataSourceConfigKeys.SNAPSHOT_SPLIT_SIZE,
             DataSourceConfigKeys.SNAPSHOT_PARALLELISM,
+            DataSourceConfigKeys.EVENT_PARSER_THREADS,
+            DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY,
+            DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES,
             DataSourceConfigKeys.SKIP_SNAPSHOT_BACKFILL,
             DataSourceConfigKeys.SCHEMA_CHANGE_BEHAVIOR,
             DataSourceConfigKeys.SSL_MODE,
@@ -135,9 +138,37 @@ public class DataSourceConfigValidator {
             }
         }
 
+        validateMySqlBinlogOptions(input, dataSourceType);
         validateOceanBaseSource(input, dataSourceType);
         validateSslVerifyCaPair(input);
         validateServerIdConfig(input);
+    }
+
+    public static void validateMySqlBinlogOptions(Map<String, String> input, String dataSourceType) {
+        if (!DataSourceType.MYSQL.name().equalsIgnoreCase(dataSourceType)
+                && (input.containsKey(DataSourceConfigKeys.EVENT_PARSER_THREADS)
+                || input.containsKey(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY)
+                || input.containsKey(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES))) {
+            throw new IllegalArgumentException(
+                    "event_parser_threads, event_parser_queue_capacity and parse_only_included_tables require MySQL");
+        }
+        validatePositiveIntOption(input, DataSourceConfigKeys.EVENT_PARSER_THREADS,
+                DataSourceConfigKeys.MAX_EVENT_PARSER_THREADS);
+        validatePositiveIntOption(input, DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY,
+                DataSourceConfigKeys.MAX_EVENT_PARSER_QUEUE_CAPACITY);
+        String parseOnlyIncludedTables = input.get(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES);
+        if (input.containsKey(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES)
+                && !isValidBoolean(parseOnlyIncludedTables)) {
+            throw new IllegalArgumentException(
+                    invalidValueMessage(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, parseOnlyIncludedTables));
+        }
+    }
+
+    private static void validatePositiveIntOption(Map<String, String> input, String key, int max) {
+        String value = input.get(key);
+        if (input.containsKey(key) && (!isPositiveInt(value) || Integer.parseInt(value) > max)) {
+            throw new IllegalArgumentException(invalidValueMessage(key, value));
+        }
     }
 
     private static void validateOceanBaseSource(Map<String, String> input, String dataSourceType) {
@@ -307,11 +338,18 @@ public class DataSourceConfigValidator {
         if (DataSourceConfigKeys.SSL_MODE.equals(key)) {
             return message + " Use disable, require, or verify-ca.";
         }
+        if (DataSourceConfigKeys.EVENT_PARSER_THREADS.equals(key)) {
+            return message + " Use an integer from 1 to " + DataSourceConfigKeys.MAX_EVENT_PARSER_THREADS + ".";
+        }
+        if (DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY.equals(key)) {
+            return message + " Use an integer from 1 to " + DataSourceConfigKeys.MAX_EVENT_PARSER_QUEUE_CAPACITY + ".";
+        }
         if (DataSourceConfigKeys.SNAPSHOT_SPLIT_SIZE.equals(key)
                 || DataSourceConfigKeys.SNAPSHOT_PARALLELISM.equals(key)) {
             return message + " Use a positive integer.";
         }
-        if (DataSourceConfigKeys.SKIP_SNAPSHOT_BACKFILL.equals(key)) {
+        if (DataSourceConfigKeys.SKIP_SNAPSHOT_BACKFILL.equals(key)
+                || DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES.equals(key)) {
             return message + " Use true or false.";
         }
         return message;
