@@ -176,6 +176,7 @@ Status ColumnWriter::create_struct_writer(const ColumnWriterOptions& opts,
         column_options.need_zone_map = false;
         column_options.need_bloom_filter = sub_column.is_bf_column();
         column_options.storage_format = opts.storage_format;
+        column_options.enable_narrow_dictionary_ids = opts.enable_narrow_dictionary_ids;
         std::unique_ptr<ColumnWriter> sub_column_writer;
         RETURN_IF_ERROR(
                 ColumnWriter::create(column_options, &sub_column, file_writer, &sub_column_writer));
@@ -203,6 +204,7 @@ Status ColumnWriter::create_array_writer(const ColumnWriterOptions& opts,
     item_options.need_zone_map = false;
     item_options.need_bloom_filter = item_column.is_bf_column();
     item_options.storage_format = opts.storage_format;
+    item_options.enable_narrow_dictionary_ids = opts.enable_narrow_dictionary_ids;
     std::unique_ptr<ColumnWriter> item_writer;
     RETURN_IF_ERROR(ColumnWriter::create(item_options, &item_column, file_writer, &item_writer));
 
@@ -263,6 +265,7 @@ Status ColumnWriter::create_map_writer(const ColumnWriterOptions& opts, const Ta
         item_options.need_zone_map = false;
         item_options.need_bloom_filter = item_column.is_bf_column();
         item_options.storage_format = opts.storage_format;
+        item_options.enable_narrow_dictionary_ids = opts.enable_narrow_dictionary_ids;
         std::unique_ptr<ColumnWriter> item_writer;
         RETURN_IF_ERROR(
                 ColumnWriter::create(item_options, &item_column, file_writer, &item_writer));
@@ -455,6 +458,8 @@ Status ScalarColumnWriter::init() {
     PageBuilderOptions opts;
     opts.data_page_size = _opts.data_page_size;
     opts.dict_page_size = _opts.dict_page_size;
+    opts.enable_narrow_dictionary_ids =
+            _encoding_info->encoding() == DICT_ENCODING && _opts.enable_narrow_dictionary_ids;
     // V3 segments store the dictionary word page (and the dict-overflow fallback plain page)
     // with the V3 binary plain layout; pre-V3 segments keep V1.
     opts.dict_binary_plain_encoding =

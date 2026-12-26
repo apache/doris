@@ -345,6 +345,13 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
         }
     }
 
+    if (master_info.epoch == _fe_epoch) {
+        // An older FE omits the field, including after a master transition.
+        _cluster_info->set_adaptive_dictionary_ids_enabled(
+                master_info.__isset.enable_adaptive_dictionary_ids &&
+                master_info.enable_adaptive_dictionary_ids);
+    }
+
     // A delayed epoch from the same master address must not authorize cleanup.
     if (master_info.epoch == _fe_epoch && master_info.__isset.changelog_ttl_reference_tso) {
         _cluster_info->advance_changelog_ttl_reference_tso(master_info.changelog_ttl_reference_tso);

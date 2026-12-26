@@ -63,6 +63,7 @@
 #include "cpp/sync_point.h"
 #include "exprs/function/parse/variant_string_parse.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_profile.h"
 #include "storage/changelog.h"
@@ -109,6 +110,7 @@ namespace doris {
 namespace {
 
 constexpr std::string_view kTestDir = "./ut_dir/segment_flusher_format_test";
+// The checked-in Segment files were written with four-byte dictionary IDs.
 constexpr std::string_view kGoldenDir = "./be/test/storage/test_data/segment_flusher_format";
 constexpr std::string_view kGoldenOutputDirEnv = "DORIS_SEGMENT_FLUSHER_GOLDEN_OUTPUT_DIR";
 // BE exec version is encoded in the checked-in golden Segments. Change it only when intentionally
@@ -3858,6 +3860,93 @@ TEST_F(SegmentFlusherFormatTest, WideKeyTableModelsKeepTheirSegmentBytes) {
         };
         ASSERT_TRUE(
                 run_case(fmt::format("all_keys_sequence_{}", sequence_type.name), options, false));
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions keep the write-toggle-read sequence together for both Segment formats.
+TEST_F(SegmentFlusherFormatTest, NarrowDictionaryIdsFollowClusterSetting) {
+    ClusterInfo cluster;
+    auto* env = ExecEnv::GetInstance();
+    auto* previous_cluster = env->cluster_info();
+    env->set_cluster_info(&cluster);
+    Defer restore_cluster([&] { env->set_cluster_info(previous_cluster); });
+
+    for (auto storage_format : {TABLET_STORAGE_FORMAT_V2, TABLET_STORAGE_FORMAT_V3}) {
+        TabletSchemaPB schema_pb;
+        schema_pb.set_keys_type(DUP_KEYS);
+        schema_pb.set_num_short_key_columns(1);
+        schema_pb.set_num_rows_per_row_block(2);
+        schema_pb.set_compression_type(LZ4F);
+        schema_pb.set_storage_format(storage_format);
+        add_column(&schema_pb, 0, "k", kKeyTypes[3], true, false);
+        const TypeCase varchar {.name = "varchar",
+                                .storage_type = "VARCHAR",
+                                .length = 66,
+                                .index_length = 20,
+                                .precision = 0,
+                                .scale = 0,
+                                .values = {"alpha", "beta", ""}};
+        add_column(&schema_pb, 1, "v", varchar, false, true);
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(schema_pb);
+
+        Block input = schema->create_storage_block();
+        const std::array<const char*, 6> values {"", "alpha", nullptr, "beta", "alpha", ""};
+        for (size_t row = 0; row < values.size(); ++row) {
+            ASSERT_TRUE(append_text_value(&input, 0, std::to_string(row)).ok());
+            if (values[row] == nullptr) {
+                input.get_by_position(1).column->assert_mutable()->insert_default();
+            } else {
+                ASSERT_TRUE(append_text_value(&input, 1, values[row]).ok());
+            }
+        }
+
+        const bool vertical = storage_format == TABLET_STORAGE_FORMAT_V3;
+        const auto write_type =
+                vertical ? DataWriteType::TYPE_COMPACTION : DataWriteType::TYPE_DIRECT;
+        const auto wide_name = fmt::format("wide_dictionary_{}_repeat", int(storage_format));
+        const auto narrow_name = fmt::format("narrow_dictionary_{}_repeat", int(storage_format));
+
+        cluster.set_adaptive_dictionary_ids_enabled(false);
+        auto wide = flush_blocks(wide_name, schema, {input}, vertical, 0, write_type);
+        ASSERT_TRUE(wide.has_value()) << wide.error();
+        ASSERT_EQ(wide.value().size(), 1);
+
+        cluster.set_adaptive_dictionary_ids_enabled(true);
+        auto narrow = flush_blocks(narrow_name, schema, {input}, vertical, 0, write_type);
+        ASSERT_TRUE(narrow.has_value()) << narrow.error();
+        ASSERT_EQ(narrow.value().size(), 1);
+        EXPECT_NE(wide.value()[0].bytes, narrow.value()[0].bytes);
+
+        cluster.set_adaptive_dictionary_ids_enabled(false);
+
+        RowsetId rowset_id;
+        rowset_id.init(10002);
+        auto read_schema = std::make_shared<ReadSchema>(schema->columns());
+        for (const auto& name : {wide_name, narrow_name}) {
+            const auto path = fmt::format("{}/{}/segment_0.dat", kTestDir, name);
+            std::shared_ptr<segment_v2::Segment> segment;
+            ASSERT_TRUE(segment_v2::Segment::open(io::global_local_filesystem(), path, 10001, 0,
+                                                  rowset_id, schema, io::FileReaderOptions {},
+                                                  &segment)
+                                .ok());
+            OlapReaderStatistics stats;
+            StorageReadOptions read_options(stats);
+            std::unique_ptr<RowwiseIterator> iterator;
+            ASSERT_TRUE(segment->new_iterator(read_schema, read_options, &iterator).ok());
+            auto actual = schema->create_storage_block();
+            ASSERT_TRUE(iterator->next_batch(&actual).ok());
+            ASSERT_EQ(actual.rows(), input.rows());
+            for (size_t row = 0; row < input.rows(); ++row) {
+                for (size_t col = 0; col < input.columns(); ++col) {
+                    Field expected;
+                    Field decoded;
+                    input.get_by_position(col).column->get(row, expected);
+                    actual.get_by_position(col).column->get(row, decoded);
+                    EXPECT_TRUE(logical_field_equal(decoded, expected)) << name << " row " << row;
+                }
+            }
+        }
     }
 }
 
