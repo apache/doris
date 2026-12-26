@@ -1194,7 +1194,7 @@ TEST_F(AvroReaderTest, CountCarrierPromotedToPredicateRetainsItsValue) {
 }
 
 TEST_F(AvroReaderTest, WideRowsRespectTheBlockByteBudget) {
-    const auto previous = config::enable_adaptive_batch_size;
+    const auto previous = config::enable_adaptive_batch_size.load();
     config::enable_adaptive_batch_size = true;
     Defer restore([previous] { config::enable_adaptive_batch_size = previous; });
     TQueryOptions options;

@@ -60,7 +60,7 @@ struct IOContext;
 class RuntimeFilter;
 
 inline int32_t get_execution_rpc_timeout_ms(int32_t execution_timeout_sec) {
-    return std::min(config::execution_max_rpc_timeout_sec, execution_timeout_sec) * 1000;
+    return std::min(config::execution_max_rpc_timeout_sec.load(), execution_timeout_sec) * 1000;
 }
 
 class PipelineXLocalStateBase;

@@ -457,10 +457,10 @@ void run_peer_race(std::shared_ptr<RaceState> race, std::vector<FileBlock::Range
         peer_read_counter << 1;
         PeerFileCacheReader peer_reader(file_path, is_doris, cand.host, cand.brpc_port);
         PeerFetchResult local_peer_res;
-        const bool request_fill =
-                !config::peer_cache_fill_compute_group_id.empty() &&
-                cand.compute_group_id == config::peer_cache_fill_compute_group_id &&
-                !resource_id.empty() && !file_path.empty();
+        const std::string fill_compute_group_id = config::peer_cache_fill_compute_group_id.get();
+        const bool request_fill = !fill_compute_group_id.empty() &&
+                                  cand.compute_group_id == fill_compute_group_id &&
+                                  !resource_id.empty() && !file_path.empty();
         MonotonicStopWatch cand_sw;
         cand_sw.start();
         auto st = peer_reader.fetch_blocks(empty_ranges, &local_peer_res, file_sz,

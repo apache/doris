@@ -183,10 +183,11 @@ size_t AnalyticLocalState::_spill_replay_reserve_bytes(RuntimeState* state) cons
         // The footer offsets also outlive the serialized read window. Remote reads may fetch
         // a whole small part or coalesce adjacent records up to the configured read window.
         const size_t coalesce_bytes =
-                file.is_remote() ? static_cast<size_t>(std::max<int64_t>(
-                                           0, std::min(config::spill_remote_read_coalesce_bytes,
-                                                       state->spill_buffer_size_bytes())))
-                                 : 0;
+                file.is_remote()
+                        ? static_cast<size_t>(std::max<int64_t>(
+                                  0, std::min(config::spill_remote_read_coalesce_bytes.load(),
+                                              state->spill_buffer_size_bytes())))
+                        : 0;
         return std::max({memory.serialized_bytes, memory.footer_bytes, coalesce_bytes}) +
                memory.footer_bytes + memory.serialized_bytes + 2 * memory.decoded_bytes;
     };

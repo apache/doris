@@ -648,7 +648,7 @@ Status get_least_common_schema(const std::vector<TabletSchemaSPtr>& schemas,
     if (check_schema_size &&
         output_schema->columns().size() > config::variant_max_merged_tablet_schema_size) {
         return Status::DataQualityError("Reached max column size limit {}",
-                                        config::variant_max_merged_tablet_schema_size);
+                                        config::variant_max_merged_tablet_schema_size.load());
     }
 
     return Status::OK();

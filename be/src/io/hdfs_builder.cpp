@@ -108,7 +108,7 @@ Status HDFSCommonBuilder::init_hdfs_builder() {
 }
 
 Status HDFSCommonBuilder::check_krb_params() {
-    std::string ticket_path = doris::config::kerberos_ccache_path;
+    std::string ticket_path = doris::config::kerberos_ccache_path.get();
     if (!ticket_path.empty()) {
         hdfsBuilderConfSetStr(hdfs_builder, "hadoop.security.kerberos.ticket.cache.path",
                               ticket_path.c_str());
@@ -214,7 +214,8 @@ Status create_hdfs_builder(const THdfsParams& hdfsParams, const std::string& fs_
         builder->hdfs_kerberos_principal = hdfsParams.hdfs_kerberos_principal;
         builder->hdfs_kerberos_keytab = hdfsParams.hdfs_kerberos_keytab;
         hdfsBuilderSetPrincipal(builder->get(), builder->hdfs_kerberos_principal.c_str());
-        hdfsBuilderSetKerb5Conf(builder->get(), doris::config::kerberos_krb5_conf_path.c_str());
+        builder->hdfs_kerberos_krb5_conf = doris::config::kerberos_krb5_conf_path.get();
+        hdfsBuilderSetKerb5Conf(builder->get(), builder->hdfs_kerberos_krb5_conf.c_str());
         hdfsBuilderSetKeyTabFile(builder->get(), builder->hdfs_kerberos_keytab.c_str());
     } else {
         if (hdfsParams.__isset.user) {

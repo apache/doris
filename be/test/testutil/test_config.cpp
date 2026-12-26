@@ -78,6 +78,7 @@ struct Field {
     std::string name;
     size_t type = 0; // the index of the field's type in ConfigValue
     void* storage = nullptr;
+    bool valmutable = false;
 };
 
 // Every registered config field, copied the first time it is needed. ConfigTest swaps
@@ -115,7 +116,8 @@ private:
             _by_name.emplace(name, _all.size());
             _all.push_back({.name = name,
                             .type = static_cast<size_t>(type - kTypeNames.begin()),
-                            .storage = field.storage});
+                            .storage = field.storage,
+                            .valmutable = field.valmutable});
         }
     }
 
@@ -126,15 +128,49 @@ private:
 
 using Snapshot = std::vector<ConfigValue>;
 
+template <typename T>
+T read_storage(const Field& field) {
+    if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, int16_t> ||
+                  std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t> ||
+                  std::is_same_v<T, double>) {
+        if (field.valmutable) {
+            return static_cast<const config::AtomicConfig<T>*>(field.storage)->load();
+        }
+    } else if constexpr (std::is_same_v<T, std::string>) {
+        if (field.valmutable) {
+            return static_cast<const config::MutableStringConfig*>(field.storage)->get();
+        }
+    }
+    return *static_cast<const T*>(field.storage);
+}
+
+template <typename T>
+void write_storage(const Field& field, const T& value) {
+    if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, int16_t> ||
+                  std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t> ||
+                  std::is_same_v<T, double>) {
+        if (field.valmutable) {
+            static_cast<config::AtomicConfig<T>*>(field.storage)->store(value);
+            return;
+        }
+    } else if constexpr (std::is_same_v<T, std::string>) {
+        if (field.valmutable) {
+            static_cast<config::MutableStringConfig*>(field.storage)->set(value);
+            return;
+        }
+    }
+    *static_cast<T*>(field.storage) = value;
+}
+
 ConfigValue read(const Field& field) {
     ConfigValue value = kValueMakers[field.type]();
-    std::visit([&]<typename T>(T& v) { v = *static_cast<const T*>(field.storage); }, value);
+    std::visit([&]<typename T>(T& v) { v = read_storage<T>(field); }, value);
     return value;
 }
 
 void assign(const Field& field, const ConfigValue& value) {
     DORIS_CHECK(value.index() == field.type);
-    std::visit([&]<typename T>(const T& v) { *static_cast<T*>(field.storage) = v; }, value);
+    std::visit([&]<typename T>(const T& v) { write_storage<T>(field, v); }, value);
 }
 
 // Doubles compare by their bits: a NaN equals itself, and a -0.0 that a test wrote over 0.0 is a
@@ -151,9 +187,8 @@ bool same(const T& a, const T& b) {
 }
 
 bool holds(const Field& field, const ConfigValue& value) {
-    return std::visit(
-            [&]<typename T>(const T& v) { return same(*static_cast<const T*>(field.storage), v); },
-            value);
+    return std::visit([&]<typename T>(const T& v) { return same(read_storage<T>(field), v); },
+                      value);
 }
 
 Snapshot take() {
@@ -213,13 +248,16 @@ std::string conf_map_string(const ConfigValue& value) {
     return out.str();
 }
 
-bool passes_validator(const Field& field) {
+bool passes_validator(const Field& field, const ConfigValue& candidate) {
     const auto* validators = config::RegisterConfValidator::_s_field_validator;
     if (validators == nullptr) {
         return true;
     }
     const auto it = validators->find(field.name);
-    return it == validators->end() || it->second();
+    if (it == validators->end()) {
+        return true;
+    }
+    return std::visit([&]<typename T>(const T& v) { return it->second(&v); }, candidate);
 }
 
 // Whether config::update_config() for the field reaches the storage engine: for these it resizes
@@ -301,9 +339,10 @@ std::string declare(ConfigIsolation::Declaration declaration, const Snapshot& ba
     std::scoped_lock lock(*config::get_mutable_string_config_lock());
     std::vector<std::string> rejected;
     for (size_t i : changed) {
-        if (!passes_validator(fields[i])) {
+        const ConfigValue current = read(fields[i]);
+        if (!passes_validator(fields[i], current)) {
             rejected.push_back(
-                    fmt::format("config::{} = {}", fields[i].name, config_string(read(fields[i]))));
+                    fmt::format("config::{} = {}", fields[i].name, config_string(current)));
         }
     }
     if (!rejected.empty()) {
@@ -601,13 +640,12 @@ std::string ConfigIsolation::set_config(void* field, ConfigValue value) {
     DORIS_CHECK(value.index() == target.type);
     {
         std::scoped_lock lock(*config::get_mutable_string_config_lock());
-        const ConfigValue old_value = read(target);
-        assign(target, value);
-        if (!passes_validator(target)) {
-            assign(target, old_value);
+        if (!passes_validator(target, value)) {
             return fmt::format("test::set_config(config::{}, {}): the validator rejects the value",
                                target.name, config_string(value));
         }
+        const ConfigValue old_value = read(target);
+        assign(target, value);
         publish(target, old_value, value);
     }
     (*s.test_expected)[i] = std::move(value);

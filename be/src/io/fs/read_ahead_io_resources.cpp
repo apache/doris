@@ -59,9 +59,9 @@ Status QueryReadAheadResources::create(FileRangeReadScheduler* scheduler,
     }
     FileRangePlanOptions options {
             .coalesce_options = {.max_gap_bytes =
-                                         cast_set<size_t>(config::read_ahead_max_gap_bytes),
-                                 .max_range_bytes =
-                                         cast_set<size_t>(config::read_ahead_max_range_bytes),
+                                         cast_set<size_t>(config::read_ahead_max_gap_bytes.load()),
+                                 .max_range_bytes = cast_set<size_t>(
+                                         config::read_ahead_max_range_bytes.load()),
                                  .max_read_amplification_ratio =
                                          config::read_ahead_max_read_amplification_ratio},
             .cache_block_size = cast_set<size_t>(config::file_cache_each_block_size),
@@ -69,8 +69,8 @@ Status QueryReadAheadResources::create(FileRangeReadScheduler* scheduler,
     };
     *output = std::make_shared<QueryReadAheadResources>(
             scheduler, writeback_manager, std::move(options),
-            cast_set<size_t>(config::read_ahead_eager_window_bytes),
-            cast_set<size_t>(config::read_ahead_lazy_window_bytes));
+            cast_set<size_t>(config::read_ahead_eager_window_bytes.load()),
+            cast_set<size_t>(config::read_ahead_lazy_window_bytes.load()));
     return Status::OK();
 }
 

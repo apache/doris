@@ -78,7 +78,7 @@ public:
         LOG(INFO) << fmt::format(
                 "[MemoryGC] cache no prune {}, last prune less than interval {}, now {}, last "
                 "timestamp {}",
-                type, config::cache_prune_interval_sec, now, *last_timestamp);
+                type, config::cache_prune_interval_sec.load(), now, *last_timestamp);
         return false;
     }
 

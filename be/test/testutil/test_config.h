@@ -94,6 +94,12 @@ class TestEventListener;
                     __FILE__, __LINE__);                                                    \
     static void doris_test_config_##suite_name##_##test_name()
 
+namespace doris::config {
+template <typename T>
+class AtomicConfig;
+class MutableStringConfig;
+} // namespace doris::config
+
 namespace doris::test {
 
 // The value of a config field, one alternative per type that DEFINE_FIELD supports.
@@ -125,6 +131,15 @@ void set_config(T& field, std::type_identity_t<T> value) {
     set_config_value(&field, ConfigValue(std::in_place_type<T>, std::move(value)));
 }
 
+template <ConfigFieldType T>
+void set_config(config::AtomicConfig<T>& field, std::type_identity_t<T> value) {
+    set_config_value(&field, ConfigValue(std::in_place_type<T>, std::move(value)));
+}
+
+inline void set_config(config::MutableStringConfig& field, std::string value) {
+    set_config_value(&field, ConfigValue(std::in_place_type<std::string>, std::move(value)));
+}
+
 // The same by the field's name, with the value as config::set_config() takes it, for a test that
 // has only the name.
 void set_config_by_name(const std::string& name, const std::string& value);
@@ -142,6 +157,15 @@ void expect_config_change_of(const void* field);
 //   EXPECT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "1").ok());
 template <ConfigFieldType T>
 void expect_config_change(T& field) {
+    expect_config_change_of(&field);
+}
+
+template <ConfigFieldType T>
+void expect_config_change(config::AtomicConfig<T>& field) {
+    expect_config_change_of(&field);
+}
+
+inline void expect_config_change(config::MutableStringConfig& field) {
     expect_config_change_of(&field);
 }
 

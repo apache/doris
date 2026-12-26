@@ -1064,7 +1064,7 @@ void VNodeChannel::_refresh_back_pressure_version_wait_time(
     // then then max gap is 1800 - (max tablet version * config::load_back_pressure_version_threshold / 100) = 200,
     // we would make the whole send procesure sleep
     // 1200ms for compaction to be done toe reduce the high pressure
-    auto max_time = config::max_load_back_pressure_version_wait_time_ms;
+    auto max_time = config::max_load_back_pressure_version_wait_time_ms.load();
     if (UNLIKELY(max_rowset_num_gap > 0)) {
         _load_back_pressure_version_wait_time_ms.store(
                 std::min(max_rowset_num_gap + 1000, max_time));
@@ -1504,10 +1504,11 @@ void VTabletWriter::_send_batch_process() {
     SCOPED_ATTACH_TASK(_state);
     SCOPED_CONSUME_MEM_TRACKER(_mem_tracker);
 
-    int sleep_time = int(config::olap_table_sink_send_interval_microseconds *
-                         (_vpartition->is_auto_partition()
-                                  ? config::olap_table_sink_send_interval_auto_partition_factor
-                                  : 1));
+    int sleep_time =
+            int(config::olap_table_sink_send_interval_microseconds *
+                (_vpartition->is_auto_partition()
+                         ? config::olap_table_sink_send_interval_auto_partition_factor.load()
+                         : 1));
 
     while (true) {
         // incremental open will temporarily make channels into abnormal state. stop checking when this.

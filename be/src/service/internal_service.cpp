@@ -951,8 +951,8 @@ void PInternalService::fetch_arrow_flight_schema(google::protobuf::RpcController
         st = serialize_arrow_schema(&schema, &schema_str);
         if (st.ok()) {
             result->set_schema(std::move(schema_str));
-            if (!config::public_host.empty()) {
-                result->set_be_arrow_flight_ip(config::public_host);
+            if (std::string public_host = config::public_host.get(); !public_host.empty()) {
+                result->set_be_arrow_flight_ip(std::move(public_host));
             }
             if (config::arrow_flight_sql_proxy_port != -1) {
                 result->set_be_arrow_flight_port(config::arrow_flight_sql_proxy_port);
@@ -1409,7 +1409,7 @@ Status collect_local_variant_schemas(const PFetchRemoteSchemaRequest& request,
                                      std::chrono::steady_clock::time_point request_start) {
     const auto backend = BackendOptions::get_local_backend();
     const auto timeout_ms =
-            config::is_cloud_mode() ? config::fetch_remote_schema_rpc_timeout_ms : -1;
+            config::is_cloud_mode() ? config::fetch_remote_schema_rpc_timeout_ms.load() : -1;
     for (const auto& location : request.tablet_location()) {
         if (backend.host != location.host() || config::brpc_port != location.brpc_port()) {
             continue;

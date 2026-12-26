@@ -141,7 +141,7 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
                     "Task:{} waiting for enough memory in thread id:{}, maximum {}ms, {}.",
                     thread_mem_ctx->limiter_mem_tracker()->label(),
                     doris::ThreadContext::get_thread_id(),
-                    doris::config::thread_wait_gc_max_milliseconds, err_msg);
+                    doris::config::thread_wait_gc_max_milliseconds.load(), err_msg);
 
             // only task thread exceeded memory limit for the first time and wait_gc is true.
             // TODO, in the future, try to free memory and waiting for memory to be freed in pipeline scheduling.

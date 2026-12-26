@@ -116,7 +116,7 @@ void collect_at(ActiveTabletCollector& collector, const std::shared_ptr<BaseTabl
 // one. Also pins that the two dimensions are truncated independently -- a load-only
 // tablet must not be crowded out by query traffic.
 TEST(ActiveTabletStatsTest, TakesIndependentTopListsByRate) {
-    const auto old_cap = config::report_active_tablet_max_num;
+    const auto old_cap = config::report_active_tablet_max_num.load();
     test::set_config(config::report_active_tablet_max_num, 1);
 
     // Same shape as the report walk: one start(), then one collect() per tablet.

@@ -1526,7 +1526,7 @@ Status CloudTablet::calc_delete_bitmap_for_compaction(
     // 3. store delete bitmap
     DeleteBitmapPtr delete_bitmap_v2 = nullptr;
     auto delete_bitmap_size = output_rowset_delete_bitmap->delete_bitmap.size();
-    auto store_version = config::delete_bitmap_store_write_version;
+    auto store_version = config::delete_bitmap_store_write_version.load();
     if (store_version == 2 || store_version == 3) {
         delete_bitmap_v2 = std::make_shared<DeleteBitmap>(*output_rowset_delete_bitmap);
         std::vector<DeleteBitmap::RowsetIdWithSegmentIds> retained_rowsets;

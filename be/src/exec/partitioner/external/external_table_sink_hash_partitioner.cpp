@@ -36,8 +36,8 @@ ExternalTableSinkHashPartitioner::ExternalTableSinkHashPartitioner(
 
 Status ExternalTableSinkHashPartitioner::init(const std::vector<TExpr>& texprs) {
     if (_partition_info.writer_assignment == TExternalTableSinkWriterAssignment::SKEWED) {
-        const auto partitions_per_writer = cast_set<uint32_t>(
-                std::max(1, config::table_sink_partition_write_max_partition_nums_per_writer));
+        const auto partitions_per_writer = cast_set<uint32_t>(std::max(
+                1, config::table_sink_partition_write_max_partition_nums_per_writer.load()));
         if (_partition_count > std::numeric_limits<uint32_t>::max() / partitions_per_writer) {
             return Status::InvalidArgument("External sink logical partition count overflows");
         }

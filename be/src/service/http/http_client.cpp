@@ -322,11 +322,7 @@ std::string HttpClient::_get_ca_certificate_path(const std::string& configured_p
 }
 
 Status HttpClient::_set_ca_certificate_from_config() {
-    std::string configured_paths;
-    {
-        std::scoped_lock lock(*config::get_mutable_string_config_lock());
-        configured_paths = config::ca_cert_file_paths;
-    }
+    const std::string configured_paths = config::ca_cert_file_paths.get();
     const auto path = _get_ca_certificate_path(configured_paths);
     if (path.empty()) {
         // No usable candidate: retain libcurl's default CA settings and verification.
@@ -493,7 +489,7 @@ void HttpClient::set_abort_callback(std::function<bool()> callback) {
 
 void HttpClient::set_speed_limit() {
     curl_easy_setopt(_curl, CURLOPT_LOW_SPEED_LIMIT, config::download_low_speed_limit_kbps * 1024);
-    curl_easy_setopt(_curl, CURLOPT_LOW_SPEED_TIME, config::download_low_speed_time);
+    curl_easy_setopt(_curl, CURLOPT_LOW_SPEED_TIME, config::download_low_speed_time.load());
     curl_easy_setopt(_curl, CURLOPT_MAX_RECV_SPEED_LARGE, config::max_download_speed_kbps * 1024);
 }
 

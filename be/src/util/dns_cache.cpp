@@ -190,7 +190,7 @@ std::string DNSCache::_resolve_hostname(const std::string& hostname, bool* is_fr
             }
             // Throttle the log: only every N failures or the first failure.
             if (failures > 0) {
-                int32_t every_n = std::max(1, config::dns_cache_log_every_n_failures);
+                int32_t every_n = std::max(1, config::dns_cache_log_every_n_failures.load());
                 if (failures == 1 || failures % static_cast<uint32_t>(every_n) == 0) {
                     LOG(WARNING) << "Failed to resolve hostname " << hostname
                                  << " (consecutive failures: " << failures << ", error: "
@@ -209,7 +209,7 @@ std::string DNSCache::_resolve_hostname(const std::string& hostname, bool* is_fr
             // all hostnames hitting this code path.
             static std::atomic<uint64_t> no_cache_warn_counter {0};
             uint64_t n = no_cache_warn_counter.fetch_add(1, std::memory_order_relaxed) + 1;
-            int32_t every_n = std::max(1, config::dns_cache_log_every_n_failures);
+            int32_t every_n = std::max(1, config::dns_cache_log_every_n_failures.load());
             if (n == 1 || n % static_cast<uint64_t>(every_n) == 0) {
                 LOG(WARNING) << "Failed to resolve hostname " << hostname
                              << ", no cached ip available";
@@ -433,10 +433,8 @@ void DNSCache::_refresh_pending() {
 
 void DNSCache::_refresh_cache() {
     auto next_deadline = [] {
-        // set_config can roll back the proposed interval if persistence fails.
-        std::lock_guard<std::mutex> lock(*config::get_mutable_string_config_lock());
         return std::chrono::steady_clock::now() +
-               std::chrono::seconds(config::dns_cache_refresh_interval_seconds);
+               std::chrono::seconds(config::dns_cache_refresh_interval_seconds.load());
     };
     auto next_refresh = next_deadline();
     while (!stop_refresh) {

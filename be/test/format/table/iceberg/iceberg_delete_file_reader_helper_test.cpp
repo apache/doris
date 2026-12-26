@@ -76,7 +76,7 @@ constexpr const char* kTargetDataFilePath =
 class CloudFileCacheConfigGuard {
 public:
     CloudFileCacheConfigGuard()
-            : _cloud_unique_id(config::cloud_unique_id),
+            : _cloud_unique_id(config::cloud_unique_id.get()),
               _enable_file_cache(config::enable_file_cache) {}
 
     ~CloudFileCacheConfigGuard() {

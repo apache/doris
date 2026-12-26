@@ -1554,7 +1554,8 @@ TEST_F(AvroLoadSourceTest, QueryStringCastsStillUseTheSessionTimezone) {
 }
 
 TEST(FileScannerV2Test, AvroUsesAdaptiveProbeAndLearnsNarrowAndWideRows) {
-    const bool original = std::exchange(config::enable_adaptive_batch_size, true);
+    const bool original = config::enable_adaptive_batch_size.load();
+    config::enable_adaptive_batch_size = true;
     Defer restore([&] { config::enable_adaptive_batch_size = original; });
     TQueryOptions options;
     options.__set_batch_size(8192);
@@ -2413,7 +2414,7 @@ VExprContextSPtr runtime_filter_context(VExprSPtr impl, int filter_id) {
 class CloudFileCacheConfigGuard {
 public:
     CloudFileCacheConfigGuard()
-            : _cloud_unique_id(config::cloud_unique_id),
+            : _cloud_unique_id(config::cloud_unique_id.get()),
               _enable_file_cache(config::enable_file_cache) {}
 
     ~CloudFileCacheConfigGuard() {

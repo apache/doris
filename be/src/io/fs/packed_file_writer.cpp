@@ -226,7 +226,7 @@ Status PackedFileWriter::_send_to_packed_manager() {
         // instead of closing successfully on a file that does not exist.
         return Status::InternalError(
                 "Packed file did not accept the buffered data for {}, size={}, threshold={}",
-                _file_path, data_slice.get_size(), config::small_file_threshold_bytes);
+                _file_path, data_slice.get_size(), config::small_file_threshold_bytes.load());
     }
     _release_buffer();
     return Status::OK();

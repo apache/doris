@@ -772,7 +772,7 @@ TEST_F(SegmentIteratorCandidatePushdownTest, last_conjunct_engages_candidate_for
 TEST_F(SegmentIteratorCandidatePushdownTest, non_finite_runtime_ratio_is_not_published) {
     set_ratio("0");
     EXPECT_FALSE(config::set_config("inverted_index_candidate_pushdown_ratio", "inf").ok());
-    EXPECT_EQ(config::get_inverted_index_candidate_pushdown_ratio(), 0);
+    EXPECT_EQ(config::inverted_index_candidate_pushdown_ratio.load(), 0);
     _iter->_row_bitmap.add(0); // 1 row, far below any finite threshold
 
     ASSERT_TRUE(_iter->_get_row_ranges_by_column_conditions().ok());
@@ -798,7 +798,7 @@ TEST_F(SegmentIteratorCandidatePushdownTest, failed_persistent_ratio_update_is_n
 
     EXPECT_FALSE(status.ok());
     EXPECT_DOUBLE_EQ(config::inverted_index_candidate_pushdown_ratio, 0.2);
-    EXPECT_DOUBLE_EQ(config::get_inverted_index_candidate_pushdown_ratio(), 0.2);
+    EXPECT_DOUBLE_EQ(config::inverted_index_candidate_pushdown_ratio.load(), 0.2);
     EXPECT_EQ(conf_map.at(field), "0.2");
 }
 
@@ -836,7 +836,7 @@ TEST_F(SegmentIteratorCandidatePushdownTest, concurrent_updates_reject_non_finit
 
     EXPECT_FALSE(invalid_accepted.load());
     EXPECT_FALSE(valid_rejected.load());
-    EXPECT_EQ(config::get_inverted_index_candidate_pushdown_ratio(), 0.3);
+    EXPECT_EQ(config::inverted_index_candidate_pushdown_ratio.load(), 0.3);
 }
 
 TEST_F(SegmentIteratorCandidatePushdownTest, runtime_ratio_update_changes_candidate_decision) {

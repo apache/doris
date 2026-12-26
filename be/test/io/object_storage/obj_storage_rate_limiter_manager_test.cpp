@@ -100,7 +100,8 @@ void expect_only_qps_sleep_grows(const RateLimiterMetricSnapshot& before,
 
 void verify_cpu_aware_bytes_and_legacy_qps_metrics(ObjStorageRateLimitType type,
                                                    ObjStorageRateLimitType other_type,
-                                                   int64_t& qps_per_core, int64_t& bytes_per_core) {
+                                                   config::AtomicConfig<int64_t>& qps_per_core,
+                                                   config::AtomicConfig<int64_t>& bytes_per_core) {
     test::set_config(config::enable_s3_rate_limiter, true);
     test::set_config(config::s3_rate_limiter_cpu_cores_override, 1);
     test::set_config(config::s3_get_requests_per_second_max, 0);

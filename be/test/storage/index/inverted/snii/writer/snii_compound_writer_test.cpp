@@ -1502,7 +1502,7 @@ std::vector<uint8_t> WriteFixtureAtBlockSize(int64_t block_size, bool cloud_mode
     const int64_t saved_block = doris::config::file_cache_each_block_size;
     const bool saved_cache = doris::config::enable_file_cache;
     const std::string saved_deploy_mode = doris::config::deploy_mode;
-    const std::string saved_cloud_unique_id = doris::config::cloud_unique_id;
+    const std::string saved_cloud_unique_id = doris::config::cloud_unique_id.get();
     doris::test::set_config(doris::config::file_cache_each_block_size, block_size);
     doris::test::set_config(doris::config::enable_file_cache, true);
     doris::test::set_config(doris::config::deploy_mode, cloud_mode ? "cloud" : "");

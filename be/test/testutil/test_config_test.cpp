@@ -38,16 +38,18 @@
 
 namespace doris {
 
-// The fields these tests change. lookup_connection_cache_block_pool_size has a validator
-// (1..32) and an update callback that caches the value; config::
-// get_lookup_connection_cache_block_pool_size() reads the cache, which shows whether the
-// callback ran. inverted_index_candidate_pushdown_ratio is a double with the same two. Nothing
-// reads them while these tests run.
+// The fields these tests change. lookup_connection_cache_block_pool_size (int32_t, [1..32]) and
+// inverted_index_candidate_pushdown_ratio (double, <= 1.0) are AtomicConfig fields with
+// validators; group_commit_stream_load_plan_mode is a MutableStringConfig field with both a
+// validator and a DEFINE_ON_UPDATE callback whose published value is read by
+// config::get_group_commit_stream_load_plan_mode(). Nothing reads them while these tests run.
 static int32_t pool_size() {
     return config::lookup_connection_cache_block_pool_size;
 }
-static int64_t cached_pool_size() {
-    return static_cast<int64_t>(config::get_lookup_connection_cache_block_pool_size());
+using config::GroupCommitPlanMode;
+
+static GroupCommitPlanMode cached_plan_mode() {
+    return config::get_group_commit_stream_load_plan_mode();
 }
 
 // Drives a ConfigIsolation of its own, through a pretend suite, and records what it reports.
@@ -58,6 +60,8 @@ protected:
     ConfigIsolationTest()
             : _start_pool_size(pool_size()),
               _start_ratio(config::inverted_index_candidate_pushdown_ratio),
+              _start_plan_mode(config::group_commit_stream_load_plan_mode.get()),
+              _start_cached_plan_mode(cached_plan_mode()),
               _isolation([this](const test::ConfigWrite& write) { _writes.push_back(write); }) {}
 
     void SetUp() override {
@@ -68,11 +72,15 @@ protected:
         for (double value : {0.25, 0.5, 0.75}) {
             ASSERT_NE(value, _start_ratio);
         }
+        ASSERT_EQ("round_robin", _start_plan_mode);
+        ASSERT_EQ(GroupCommitPlanMode::ROUND_ROBIN, _start_cached_plan_mode);
         _isolation.begin_program();
     }
 
     const int32_t _start_pool_size;
     const double _start_ratio;
+    const std::string _start_plan_mode;
+    const GroupCommitPlanMode _start_cached_plan_mode;
     std::vector<test::ConfigWrite> _writes;
     test::ConfigIsolation _isolation;
 };
@@ -86,48 +94,54 @@ TEST_F(ConfigIsolationTest, EndOfTestReportsWritesAndUndoesThemWithTheirCallback
 
     // config::set_config() runs the update callback; undoing the write has to run it again.
     ASSERT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "9").ok());
-    ASSERT_EQ(9, cached_pool_size());
+    ASSERT_TRUE(config::set_config("group_commit_stream_load_plan_mode", "master").ok());
+    ASSERT_EQ(GroupCommitPlanMode::MASTER, cached_plan_mode());
     config::test_s3_bucket = "a\tb";
     config::enable_set_in_bitmap_value = !start_bitmap;
     config::sys_log_verbose_modules = {"x", "y"};
     _isolation.end_test();
 
     EXPECT_EQ(_start_pool_size, pool_size());
-    EXPECT_EQ(_start_pool_size, cached_pool_size());
+    EXPECT_EQ(_start_plan_mode, config::group_commit_stream_load_plan_mode.get());
+    EXPECT_EQ(_start_cached_plan_mode, cached_plan_mode());
     EXPECT_EQ(start_bucket, config::test_s3_bucket);
     EXPECT_EQ(start_bitmap, config::enable_set_in_bitmap_value);
     EXPECT_EQ(start_modules, config::sys_log_verbose_modules);
     // One per field, in the order of the field names.
-    ASSERT_EQ(4, _writes.size());
+    ASSERT_EQ(5, _writes.size());
     EXPECT_EQ("test", _writes[0].scope);
     EXPECT_EQ("FakeSuite.fake", _writes[0].name);
     EXPECT_EQ("enable_set_in_bitmap_value", _writes[0].field);
     EXPECT_EQ(start_bitmap ? "true" : "false", _writes[0].expected);
     EXPECT_EQ(start_bitmap ? "false" : "true", _writes[0].actual);
-    EXPECT_EQ("lookup_connection_cache_block_pool_size", _writes[1].field);
-    EXPECT_EQ(std::to_string(_start_pool_size), _writes[1].expected);
-    EXPECT_EQ("9", _writes[1].actual);
-    EXPECT_EQ("sys_log_verbose_modules", _writes[2].field);
-    EXPECT_EQ("x,y", _writes[2].actual);
-    EXPECT_EQ("test_s3_bucket", _writes[3].field);
-    EXPECT_EQ(start_bucket, _writes[3].expected);
-    EXPECT_EQ("a\tb", _writes[3].actual);
+    EXPECT_EQ("group_commit_stream_load_plan_mode", _writes[1].field);
+    EXPECT_EQ(_start_plan_mode, _writes[1].expected);
+    EXPECT_EQ("master", _writes[1].actual);
+    EXPECT_EQ("lookup_connection_cache_block_pool_size", _writes[2].field);
+    EXPECT_EQ(std::to_string(_start_pool_size), _writes[2].expected);
+    EXPECT_EQ("9", _writes[2].actual);
+    EXPECT_EQ("sys_log_verbose_modules", _writes[3].field);
+    EXPECT_EQ("x,y", _writes[3].actual);
+    EXPECT_EQ("test_s3_bucket", _writes[4].field);
+    EXPECT_EQ(start_bucket, _writes[4].expected);
+    EXPECT_EQ("a\tb", _writes[4].actual);
     EXPECT_EQ("config_write\ttest\tFakeSuite.fake\ttest_s3_bucket\t" + start_bucket + "\ta\\tb",
-              test::format_config_write(_writes[3]));
+              test::format_config_write(_writes[4]));
 
     _isolation.end_suite();
-    EXPECT_EQ(4, _writes.size());
+    EXPECT_EQ(5, _writes.size());
 }
 
 TEST_F(ConfigIsolationTest, TestsStartFromTheBaselinePlusTheirDeclarations) {
     _isolation.begin_suite("FakeSuite", [] {
         config::lookup_connection_cache_block_pool_size = 7;
         config::inverted_index_candidate_pushdown_ratio = 0.5;
+        config::group_commit_stream_load_plan_mode = "master";
     });
     // The declaration ran, and so did the update callbacks of the fields it set.
     EXPECT_EQ(7, pool_size());
-    EXPECT_EQ(7, cached_pool_size());
-    EXPECT_EQ(0.5, config::get_inverted_index_candidate_pushdown_ratio());
+    EXPECT_EQ(0.5, config::inverted_index_candidate_pushdown_ratio);
+    EXPECT_EQ(GroupCommitPlanMode::MASTER, cached_plan_mode());
 
     // What SetUpTestSuite() writes is undone before the first test starts.
     config::lookup_connection_cache_block_pool_size = 9;
@@ -144,15 +158,16 @@ TEST_F(ConfigIsolationTest, TestsStartFromTheBaselinePlusTheirDeclarations) {
     // A test's declaration goes on top of its suite's, and is no write to report.
     ASSERT_EQ("", _isolation.begin_test("FakeSuite.second", [] {
         config::lookup_connection_cache_block_pool_size = 3;
+        config::group_commit_stream_load_plan_mode = "non_master_round_robin";
     }));
     EXPECT_EQ(3, pool_size());
-    EXPECT_EQ(3, cached_pool_size());
+    EXPECT_EQ(GroupCommitPlanMode::NON_MASTER_ROUND_ROBIN, cached_plan_mode());
     EXPECT_EQ(0.5, config::inverted_index_candidate_pushdown_ratio);
     _isolation.end_test();
     EXPECT_EQ(1, _writes.size());
     // After a test, every field is back where the suite's tests start.
     EXPECT_EQ(7, pool_size());
-    EXPECT_EQ(7, cached_pool_size());
+    EXPECT_EQ(GroupCommitPlanMode::MASTER, cached_plan_mode());
 
     // What TearDownTestSuite() writes is reported; after the suite, all is back to the baseline.
     config::inverted_index_candidate_pushdown_ratio = 0.25;
@@ -163,9 +178,8 @@ TEST_F(ConfigIsolationTest, TestsStartFromTheBaselinePlusTheirDeclarations) {
     EXPECT_EQ("0.5", _writes[1].expected);
     EXPECT_EQ("0.25", _writes[1].actual);
     EXPECT_EQ(_start_pool_size, pool_size());
-    EXPECT_EQ(_start_pool_size, cached_pool_size());
     EXPECT_EQ(_start_ratio, config::inverted_index_candidate_pushdown_ratio);
-    EXPECT_EQ(_start_ratio, config::get_inverted_index_candidate_pushdown_ratio());
+    EXPECT_EQ(_start_cached_plan_mode, cached_plan_mode());
 }
 
 TEST_F(ConfigIsolationTest, SetConfigMovesWhatTheTestMayLeave) {
@@ -174,15 +188,17 @@ TEST_F(ConfigIsolationTest, SetConfigMovesWhatTheTestMayLeave) {
     ASSERT_EQ("", _isolation.set_config(&config::lookup_connection_cache_block_pool_size,
                                         test::ConfigValue(std::in_place_type<int32_t>, 5)));
     EXPECT_EQ(5, pool_size());
-    EXPECT_EQ(5, cached_pool_size());
+    ASSERT_EQ("",
+              _isolation.set_config(&config::group_commit_stream_load_plan_mode,
+                                    test::ConfigValue(std::in_place_type<std::string>, "master")));
+    EXPECT_EQ(GroupCommitPlanMode::MASTER, cached_plan_mode());
     ASSERT_EQ("", _isolation.set_config_by_name("inverted_index_candidate_pushdown_ratio", "0.75"));
     EXPECT_EQ(0.75, config::inverted_index_candidate_pushdown_ratio);
-    EXPECT_EQ(0.75, config::get_inverted_index_candidate_pushdown_ratio());
     _isolation.end_test();
     EXPECT_TRUE(_writes.empty());
     EXPECT_EQ(_start_pool_size, pool_size());
-    EXPECT_EQ(_start_pool_size, cached_pool_size());
-    EXPECT_EQ(_start_ratio, config::get_inverted_index_candidate_pushdown_ratio());
+    EXPECT_EQ(_start_ratio, config::inverted_index_candidate_pushdown_ratio);
+    EXPECT_EQ(_start_cached_plan_mode, cached_plan_mode());
 
     // A direct write after set_config() is still a write.
     ASSERT_EQ("", _isolation.begin_test("FakeSuite.second", nullptr));
@@ -202,9 +218,11 @@ TEST_F(ConfigIsolationTest, ExpectedChangesAreUndoneButNotReported) {
     _isolation.begin_suite("FakeSuite", nullptr);
     ASSERT_EQ("", _isolation.begin_test("FakeSuite.first", nullptr));
     _isolation.expect_config_change(&config::lookup_connection_cache_block_pool_size);
+    _isolation.expect_config_change(&config::group_commit_stream_load_plan_mode);
     // The code under test changes the field the way a running BE does.
     ASSERT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "9").ok());
-    ASSERT_EQ(9, cached_pool_size());
+    ASSERT_TRUE(config::set_config("group_commit_stream_load_plan_mode", "master").ok());
+    ASSERT_EQ(GroupCommitPlanMode::MASTER, cached_plan_mode());
     // The other fields are still checked.
     config::inverted_index_candidate_pushdown_ratio = 0.25;
     _isolation.end_test();
@@ -213,7 +231,7 @@ TEST_F(ConfigIsolationTest, ExpectedChangesAreUndoneButNotReported) {
     EXPECT_EQ("inverted_index_candidate_pushdown_ratio", _writes[0].field);
     // The expected change is undone like any other write, callback included.
     EXPECT_EQ(_start_pool_size, pool_size());
-    EXPECT_EQ(_start_pool_size, cached_pool_size());
+    EXPECT_EQ(_start_cached_plan_mode, cached_plan_mode());
     EXPECT_EQ(_start_ratio, config::inverted_index_candidate_pushdown_ratio);
 
     // The expectation ends with its test: a change after it, from a thread that outlived the
@@ -231,7 +249,7 @@ TEST_F(ConfigIsolationTest, ExpectedChangesAreUndoneButNotReported) {
     EXPECT_EQ("FakeSuite.second", _writes[2].name);
     EXPECT_EQ("lookup_connection_cache_block_pool_size", _writes[2].field);
     EXPECT_EQ("5", _writes[2].actual);
-    EXPECT_EQ(_start_pool_size, cached_pool_size());
+    EXPECT_EQ(_start_pool_size, pool_size());
     _isolation.end_suite();
     EXPECT_EQ(3, _writes.size());
 }
@@ -240,9 +258,9 @@ TEST_F(ConfigIsolationTest, ResetHooksRunOnceAfterTheResetAtTheEndOfTheirTest) {
     _isolation.begin_suite("FakeSuite", nullptr);
     ASSERT_EQ("", _isolation.begin_test("FakeSuite.first", nullptr));
     std::vector<int64_t> seen;
-    // Each records the pool size its callback cached when the hook runs.
-    _isolation.on_config_reset([&] { seen.push_back(cached_pool_size()); });
-    _isolation.on_config_reset([&] { seen.push_back(-cached_pool_size()); });
+    // Each records the pool size when the hook runs.
+    _isolation.on_config_reset([&] { seen.push_back(pool_size()); });
+    _isolation.on_config_reset([&] { seen.push_back(-pool_size()); });
     ASSERT_EQ("", _isolation.set_config(&config::lookup_connection_cache_block_pool_size,
                                         test::ConfigValue(std::in_place_type<int32_t>, 5)));
     EXPECT_TRUE(seen.empty());
@@ -286,13 +304,15 @@ TEST_F(ConfigIsolationTest, ValidatorsRejectDeclarationsAndSetConfig) {
             "= 0, which the validator rejects",
             error);
     EXPECT_EQ(_start_pool_size, pool_size());
-    EXPECT_EQ(_start_pool_size, cached_pool_size());
     EXPECT_NE("", _isolation.set_config(&config::lookup_connection_cache_block_pool_size,
                                         test::ConfigValue(std::in_place_type<int32_t>, 33)));
+    EXPECT_NE("",
+              _isolation.set_config(&config::group_commit_stream_load_plan_mode,
+                                    test::ConfigValue(std::in_place_type<std::string>, "invalid")));
     EXPECT_NE("", _isolation.set_config_by_name("lookup_connection_cache_block_pool_size", "33"));
     EXPECT_NE("", _isolation.set_config_by_name("no_such_config", "1"));
     EXPECT_EQ(_start_pool_size, pool_size());
-    EXPECT_EQ(_start_pool_size, cached_pool_size());
+    EXPECT_EQ(_start_cached_plan_mode, cached_plan_mode());
     _isolation.end_test();
     _isolation.end_suite();
 
@@ -384,48 +404,55 @@ protected:
 
     static inline int32_t _seen_by_set_up_test_suite = 0;
     const int32_t _seen_by_constructor = pool_size();
-    const int64_t _cached_seen_by_constructor = cached_pool_size();
+    const GroupCommitPlanMode _cached_mode_seen_by_constructor = cached_plan_mode();
 };
 
 DORIS_TEST_SUITE_CONFIG(TestConfigDeclarationTest) {
     config::lookup_connection_cache_block_pool_size = 11;
+    config::group_commit_stream_load_plan_mode = "master";
 }
 
 TEST_F(TestConfigDeclarationTest, SuiteDeclarationRunsBeforeTheSuiteAndTheFixtureAreSetUp) {
     EXPECT_EQ(11, _seen_by_set_up_test_suite);
     EXPECT_EQ(11, _seen_by_constructor);
-    EXPECT_EQ(11, _cached_seen_by_constructor);
+    EXPECT_EQ(GroupCommitPlanMode::MASTER, _cached_mode_seen_by_constructor);
 }
 
 DORIS_TEST_CONFIG(TestConfigDeclarationTest, TestDeclarationGoesOnTopOfTheSuiteDeclaration) {
     config::lookup_connection_cache_block_pool_size = 12;
+    config::group_commit_stream_load_plan_mode = "non_master_round_robin";
 }
 
 TEST_F(TestConfigDeclarationTest, TestDeclarationGoesOnTopOfTheSuiteDeclaration) {
     EXPECT_EQ(12, _seen_by_constructor);
-    EXPECT_EQ(12, _cached_seen_by_constructor);
+    EXPECT_EQ(GroupCommitPlanMode::NON_MASTER_ROUND_ROBIN, _cached_mode_seen_by_constructor);
 }
 
 TEST_F(TestConfigDeclarationTest, SetConfigChangesTheValueForTheRestOfTheTest) {
     test::set_config(config::lookup_connection_cache_block_pool_size, 13);
     EXPECT_EQ(13, pool_size());
-    EXPECT_EQ(13, cached_pool_size());
+    test::set_config(config::group_commit_stream_load_plan_mode, "non_master_round_robin");
+    EXPECT_EQ(GroupCommitPlanMode::NON_MASTER_ROUND_ROBIN, cached_plan_mode());
     test::set_config_by_name("lookup_connection_cache_block_pool_size", "14");
     EXPECT_EQ(14, pool_size());
-    EXPECT_EQ(14, cached_pool_size());
+    test::set_config_by_name("group_commit_stream_load_plan_mode", "round_robin");
+    EXPECT_EQ(GroupCommitPlanMode::ROUND_ROBIN, cached_plan_mode());
 }
 
 // The listener does not report the field after this test (the run's report shows it).
 TEST_F(TestConfigDeclarationTest, CodeUnderTestMayChangeAnExpectedField) {
     test::expect_config_change(config::lookup_connection_cache_block_pool_size);
+    test::expect_config_change(config::group_commit_stream_load_plan_mode);
     ASSERT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "13").ok());
-    EXPECT_EQ(13, cached_pool_size());
+    ASSERT_TRUE(config::set_config("group_commit_stream_load_plan_mode", "round_robin").ok());
+    EXPECT_EQ(13, pool_size());
+    EXPECT_EQ(GroupCommitPlanMode::ROUND_ROBIN, cached_plan_mode());
 }
 
 // After the tests above in source order (no GTEST_SHUFFLE), which ended with other values.
 TEST_F(TestConfigDeclarationTest, EachTestStartsFromTheSuiteDeclaration) {
     EXPECT_EQ(11, _seen_by_constructor);
-    EXPECT_EQ(11, _cached_seen_by_constructor);
+    EXPECT_EQ(GroupCommitPlanMode::MASTER, _cached_mode_seen_by_constructor);
 }
 
 // A thread-safe death test runs doris_be_test again in a child process for its statement, where
@@ -440,6 +467,7 @@ protected:
 
 DORIS_TEST_SUITE_CONFIG(TestConfigDeathTestChildTest) {
     config::lookup_connection_cache_block_pool_size = 17;
+    config::group_commit_stream_load_plan_mode = "master";
 }
 
 TEST_F(TestConfigDeathTestChildTest, DeclarationsAndSetConfigHoldInTheChild) {
@@ -447,9 +475,16 @@ TEST_F(TestConfigDeathTestChildTest, DeclarationsAndSetConfigHoldInTheChild) {
             {
                 // Exit code 0 only if the child started from the declaration (with its callback)
                 // and test::set_config() found a running test; it stops the process otherwise.
-                const bool declared = pool_size() == 17 && cached_pool_size() == 17;
+                const bool declared =
+                        pool_size() == 17 && cached_plan_mode() == GroupCommitPlanMode::MASTER;
                 test::set_config(config::lookup_connection_cache_block_pool_size, 18);
-                std::_Exit(declared && cached_pool_size() == 18 ? 0 : 2);
+                test::set_config(config::group_commit_stream_load_plan_mode,
+                                 "non_master_round_robin");
+                std::_Exit(declared && pool_size() == 18 &&
+                                           cached_plan_mode() ==
+                                                   GroupCommitPlanMode::NON_MASTER_ROUND_ROBIN
+                                   ? 0
+                                   : 2);
             },
             testing::ExitedWithCode(0), "");
 }

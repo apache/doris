@@ -1599,7 +1599,7 @@ void init_common_components() {
     if (doris::config::sys_log_dir == "") {
         doris::config::sys_log_dir = ".";
     }
-    if (doris::config::sys_log_level == "") {
+    if (doris::config::sys_log_level.empty()) {
         doris::config::sys_log_level = "INFO";
     }
     if (doris::config::sys_log_roll_mode == "") {

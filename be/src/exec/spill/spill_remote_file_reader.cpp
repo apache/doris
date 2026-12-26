@@ -35,7 +35,7 @@ SpillRemoteFileReader::SpillRemoteFileReader(RuntimeState* state, RuntimeProfile
         : SpillFileReader(state, profile, data_dir, std::move(fs), std::move(spill_dir),
                           std::move(part_sizes)),
           _coalesce_bytes(static_cast<size_t>(
-                  std::max<int64_t>(0, std::min(config::spill_remote_read_coalesce_bytes,
+                  std::max<int64_t>(0, std::min(config::spill_remote_read_coalesce_bytes.load(),
                                                 state->spill_buffer_size_bytes())))) {
     RuntimeProfile* custom_profile = profile->get_child(profile::CUSTOM_COUNTERS);
     _remote_read_requests = custom_profile->get_counter(profile::SPILL_REMOTE_READ_REQUESTS);

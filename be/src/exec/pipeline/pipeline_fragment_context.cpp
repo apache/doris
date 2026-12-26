@@ -640,7 +640,7 @@ Status PipelineFragmentContext::_build_pipeline_tasks(ThreadPool* thread_pool) {
 }
 
 void PipelineFragmentContext::_init_next_report_time() {
-    auto interval_s = config::pipeline_status_report_interval;
+    auto interval_s = config::pipeline_status_report_interval.load();
     if (_is_report_success && interval_s > 0 && _timeout > interval_s) {
         VLOG_FILE << "enable period report: fragment id=" << _fragment_id;
         uint64_t report_fragment_offset = (uint64_t)(rand() % interval_s) * NANOS_PER_SEC;

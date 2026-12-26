@@ -101,7 +101,7 @@ void apply_be_obj_storage_defaults(ObjStorageClientConfig& client) {
 
 std::string be_ca_bundle_path() {
     static CaBundleCache cache;
-    return cache.path(config::ca_cert_file_paths);
+    return cache.path(config::ca_cert_file_paths.get());
 }
 
 Aws::Client::ClientConfiguration be_default_aws_client_configuration() {

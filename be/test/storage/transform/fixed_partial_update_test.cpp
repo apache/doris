@@ -92,7 +92,7 @@ protected:
     // Runs the fixed-PU fill stage with the correctness sentinel disabled (it
     // requires real visible rowsets), restoring the config afterwards.
     static Status run_stage(TransformExecContext& ctx, Block* block) {
-        auto saved = config::enable_merge_on_write_correctness_check;
+        auto saved = config::enable_merge_on_write_correctness_check.load();
         test::set_config(config::enable_merge_on_write_correctness_check, false);
         FixedPartialUpdateFillStage stage;
         auto st = stage.apply(ctx, block);
@@ -364,7 +364,7 @@ TEST_F(FixedPartialUpdateTest, SentinelMarkAddedWhenCorrectnessCheckOn) {
 
     // run WITH the correctness check on -- the sentinel only needs the snapshot's
     // rowset ids, which the fixture populates
-    auto saved = config::enable_merge_on_write_correctness_check;
+    auto saved = config::enable_merge_on_write_correctness_check.load();
     test::set_config(config::enable_merge_on_write_correctness_check, true);
     FixedPartialUpdateFillStage stage;
     auto st = stage.apply(ctx, &block);

@@ -931,11 +931,7 @@ void PythonServerManager::_refresh_memory_stats() {
     _mem_tracker.set_consumption(total_rss);
     LOG(INFO) << _mem_tracker.log_usage();
 
-    int64_t memory_limit_bytes = 0;
-    {
-        std::scoped_lock lock(*config::get_mutable_string_config_lock());
-        memory_limit_bytes = config::python_udf_processes_memory_limit_bytes;
-    }
+    const int64_t memory_limit_bytes = config::python_udf_processes_memory_limit_bytes.load();
     if (memory_limit_bytes > 0 && total_rss > memory_limit_bytes) {
         LOG(WARNING) << "Python UDF process memory usage exceeds limit: rss_bytes=" << total_rss
                      << ", limit_bytes=" << memory_limit_bytes;

@@ -123,7 +123,7 @@ std::map<std::string, std::string> VMCTableWriter::_build_base_writer_params() {
     }
     params["fe_host"] = master_fe_addr.hostname;
     params["fe_port"] = std::to_string(master_fe_addr.port);
-    params["fe_rpc_timeout_ms"] = std::to_string(config::thrift_rpc_timeout_ms);
+    params["fe_rpc_timeout_ms"] = std::to_string(config::thrift_rpc_timeout_ms.load());
     params["fe_thrift_server_type"] = config::thrift_server_type_of_fe;
     // This JNI callback reaches our FE, not MaxCompute. Sink properties cannot override node trust.
     const bool private_tls = rpc_tls::enabled_for_java_thrift();

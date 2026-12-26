@@ -931,9 +931,9 @@ void BM_VariantCumulativeCompaction(benchmark::State& state, CompactionScenario 
     state.counters["mixed_physical_placement"] =
             scenario.workload == VariantWorkload::MIXED_PLACEMENT;
     state.counters["variant_subcolumn_writer_paths"] = variant_subcolumn_writer_paths;
-    state.counters["compaction_batch_size"] = config::compaction_batch_size;
+    state.counters["compaction_batch_size"] = config::compaction_batch_size.load();
     state.counters["vertical_columns_per_group"] =
-            config::vertical_compaction_num_columns_per_group;
+            config::vertical_compaction_num_columns_per_group.load();
     state.counters["fresh_input_fixture"] = 1;
     state.counters["input_footers_prevalidated"] = 1;
     state.counters["validation_route_leaf"] =

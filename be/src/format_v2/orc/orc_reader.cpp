@@ -1372,7 +1372,7 @@ Status OrcReader::init(RuntimeState* state) {
     const bool cache_enabled = meta_cache != nullptr && meta_cache->enabled();
     cache_key.append("\0orc-v2-tail", 12);
     OrcFileInputStreamOptions input_stream_options;
-    const auto natural_read_size_mb = config::orc_natural_read_size_mb;
+    const auto natural_read_size_mb = config::orc_natural_read_size_mb.load();
     if (natural_read_size_mb <= 0 || natural_read_size_mb > 1024) {
         return Status::InvalidArgument(
                 "Invalid orc_natural_read_size_mb {}, valid range is [1, 1024]",
