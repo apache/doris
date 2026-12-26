@@ -914,7 +914,7 @@ public class Rewriter extends AbstractBatchJobExecutor {
                 ),
                 topic("rewrite cte sub-tree before sub path push down",
                         custom(RuleType.REWRITE_CTE_CHILDREN,
-                                () -> new RewriteCteChildren(beforePushDownJobs, runCboRules)
+                                () -> new RewriteCteChildren(beforePushDownJobs, runCboRules, true)
                         )
                 )));
         builder.addAll(jobs(topic("convert outer join to anti",

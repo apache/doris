@@ -17,6 +17,9 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.trees.copier.DeepCopierContext;
 import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
@@ -30,8 +33,13 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.NondeterministicFunctionCollector;
@@ -42,6 +50,7 @@ import com.google.common.collect.Lists;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -135,27 +144,93 @@ public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implem
     @Override
     public Plan visitLogicalCTEConsumer(LogicalCTEConsumer cteConsumer, LogicalCTEProducer<?> producer) {
         if (producer != null && cteConsumer.getCteId().equals(producer.getCteId())) {
-            DeepCopierContext deepCopierContext = new DeepCopierContext();
-            Plan inlinedPlan = LogicalPlanDeepCopier.INSTANCE
-                    .deepCopy((LogicalPlan) producer.child(), deepCopierContext);
-            List<NamedExpression> projects = Lists.newArrayList();
-            for (Slot consumerSlot : cteConsumer.getOutput()) {
-                Slot producerSlot = cteConsumer.getProducerSlot(consumerSlot);
-                ExprId inlineExprId = deepCopierContext.exprIdReplaceMap.get(producerSlot.getExprId());
-                List<Expression> childrenExprs = new ArrayList<>();
-                childrenExprs.add(producerSlot.withExprId(inlineExprId));
-                Alias alias = new Alias(consumerSlot.getExprId(), childrenExprs, consumerSlot.getName(),
-                        producerSlot.getQualifier(), false);
-                projects.add(alias);
-            }
-            return new LogicalProject<>(projects, inlinedPlan);
+            return inlineConsumer(cteConsumer, producer);
         }
         return cteConsumer;
+    }
+
+    static Plan inlineConsumer(LogicalCTEConsumer cteConsumer, LogicalCTEProducer<?> producer) {
+        DeepCopierContext deepCopierContext = new DeepCopierContext();
+        Plan inlinedPlan = LogicalPlanDeepCopier.INSTANCE
+                .deepCopy((LogicalPlan) producer.child(), deepCopierContext);
+        List<NamedExpression> projects = Lists.newArrayList();
+        for (Slot consumerSlot : cteConsumer.getOutput()) {
+            Slot producerSlot = cteConsumer.getProducerSlot(consumerSlot);
+            ExprId inlineExprId = deepCopierContext.exprIdReplaceMap.get(producerSlot.getExprId());
+            List<Expression> childrenExprs = new ArrayList<>();
+            childrenExprs.add(producerSlot.withExprId(inlineExprId));
+            Alias alias = new Alias(consumerSlot.getExprId(), childrenExprs, consumerSlot.getName(),
+                    producerSlot.getQualifier(), false);
+            projects.add(alias);
+        }
+        return new LogicalProject<>(projects, inlinedPlan);
     }
 
     private boolean containsNondeterministicFunction(LogicalCTEProducer<?> producer) {
         List<Expression> nondeterministicFunctions = new ArrayList<>();
         producer.accept(NondeterministicFunctionCollector.INSTANCE, nondeterministicFunctions);
         return !nondeterministicFunctions.isEmpty();
+    }
+
+    /**
+     * Inlines only the given CTE producers in a single traversal, including references inside
+     * other CTE producers, without reconsidering materialization for unrelated CTEs.
+     * Eligible producer bodies contain no CTE consumers, so no dependency expansion is needed.
+     */
+    static Plan inlineSpecificProducers(Plan plan, Map<CTEId, LogicalCTEProducer<?>> producersToInline) {
+        if (producersToInline.isEmpty()) {
+            return plan;
+        }
+        return plan.accept(new DefaultPlanRewriter<Void>() {
+            @Override
+            public Plan visitLogicalCTEAnchor(LogicalCTEAnchor<? extends Plan, ? extends Plan> cteAnchor,
+                    Void context) {
+                if (producersToInline.containsKey(cteAnchor.getCteId())) {
+                    return cteAnchor.right().accept(this, context);
+                }
+                Plan left = cteAnchor.left().accept(this, context);
+                Plan right = cteAnchor.right().accept(this, context);
+                return cteAnchor.withChildren(left, right);
+            }
+
+            @Override
+            public Plan visitLogicalCTEConsumer(LogicalCTEConsumer cteConsumer, Void context) {
+                LogicalCTEProducer<?> producer = producersToInline.get(cteConsumer.getCteId());
+                if (producer != null) {
+                    return inlineConsumer(cteConsumer, producer);
+                }
+                return cteConsumer;
+            }
+        }, null);
+    }
+
+    /**
+     * Clears CTE rewrite caches and rebuilds producer and consumer maps from {@code plan}.
+     */
+    public static void refreshCteContext(CascadesContext cascadesContext, Plan plan) {
+        StatementContext statementContext = cascadesContext.getStatementContext();
+        statementContext.clearCteEnvironment();
+        plan.foreach(p -> {
+            if (p instanceof LogicalCTEAnchor) {
+                LogicalCTEAnchor<?, ?> anchor = (LogicalCTEAnchor<?, ?>) p;
+                statementContext.setCteProducer(anchor.getCteId(), (LogicalCTEProducer<?>) anchor.left());
+            } else if (p instanceof LogicalCTEConsumer) {
+                cascadesContext.putCTEIdToConsumer((LogicalCTEConsumer) p);
+            }
+            return false;
+        });
+    }
+
+    static boolean isSimpleScanForIvmCte(Plan plan) {
+        if (plan instanceof LogicalProject || plan instanceof LogicalFilter || plan instanceof LogicalSubQueryAlias) {
+            return isSimpleScanForIvmCte(plan.child(0));
+        }
+        if (plan instanceof LogicalEmptyRelation) {
+            return true;
+        }
+        if (plan instanceof LogicalOlapScan && !(plan instanceof LogicalOlapTableStreamScan)) {
+            return !(((LogicalOlapScan) plan).getTable() instanceof OlapChangelogTableWrapper);
+        }
+        return false;
     }
 }
