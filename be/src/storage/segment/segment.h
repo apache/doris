@@ -262,6 +262,10 @@ public:
 
     const TabletSchemaSPtr& tablet_schema() const { return _tablet_schema; }
 
+    // Called by the writing rowset before publishing the newly opened segment.
+    void mark_schema_from_rowset() { _has_rowset_schema = true; }
+    bool has_rowset_schema() const { return _has_rowset_schema; }
+
     Status traverse_column_meta_pbs(const std::function<void(const ColumnMetaPB&)>& visitor);
 
     static StoragePageCache::CacheKey get_segment_footer_cache_key(
@@ -336,6 +340,7 @@ private:
 
     RowsetId _rowset_id;
     TabletSchemaSPtr _tablet_schema;
+    bool _has_rowset_schema = false;
 
     std::unique_ptr<PrimaryKeyIndexMetaPB> _pk_index_meta;
     PagePointerPB _sk_index_page;

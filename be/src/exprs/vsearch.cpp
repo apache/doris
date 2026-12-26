@@ -72,8 +72,9 @@ Status verify_missing_variant_path(const TSearchFieldBinding& binding, int colum
                 "SEARCH cannot establish missing path '{}'", binding.field_name);
     }
     bool absent = false;
-    RETURN_IF_ERROR(index_context->is_variant_path_absent(
-            column_index, PathInData(binding.subcolumn_path), &absent));
+    RETURN_IF_ERROR(index_context->is_variant_path_absent(column_index,
+                                                          PathInData(binding.subcolumn_path),
+                                                          &absent, /*use_rowset_template=*/true));
     if (!absent) {
         return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                 "SEARCH index unavailable for Variant field '{}'", binding.field_name);
@@ -146,6 +147,9 @@ Status collect_slot_search_input(const VSearchExpr& expr, const VSlotRef& slot_r
                     "SEARCH index unavailable for field '{}'", field_name);
         }
         RETURN_IF_ERROR(verify_missing_variant_path(*binding, column_index, index_context));
+        // A proven absent direct slot needs no sparse value read, even under NOT.
+        // Mark it with the other slots only once the whole SEARCH succeeds.
+        bundle->column_indexes.emplace_back(column_index);
         return Status::OK();
     }
 

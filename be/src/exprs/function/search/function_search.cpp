@@ -508,6 +508,24 @@ Status FunctionSearch::_evaluate_search_param(
     if (dsl_cache != nullptr || coalesce) {
         seg_prefix = extract_segment_prefix(iterators);
         dsl_sig = dsl_cache_signature(search_param, index_query_context.get());
+        // A mixed SEARCH can reuse the same slots after either the VARIANT or
+        // a scalar column is renamed. Include every resolved storage name in
+        // both the bitmap and single-flight key. Keep scalar-only keys unchanged.
+        if (!dsl_sig.empty() && std::ranges::any_of(search_param.field_bindings, [](const auto& b) {
+                return b.__isset.is_variant_subcolumn && b.is_variant_subcolumn;
+            })) {
+            for (const auto& binding : search_param.field_bindings) {
+                // A missing leaf in a multi-field SEARCH has no storage name.
+                auto it = data_type_with_names.find(binding.field_name);
+                if (it == data_type_with_names.end()) {
+                    dsl_sig += "|v1M";
+                } else {
+                    const auto& storage_name = it->second.first;
+                    fmt::format_to(std::back_inserter(dsl_sig), "|v1P{}:{}", storage_name.size(),
+                                   storage_name);
+                }
+            }
+        }
     }
     if (dsl_cache) {
         if (!seg_prefix.empty() && !dsl_sig.empty()) {

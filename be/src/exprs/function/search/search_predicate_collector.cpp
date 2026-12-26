@@ -55,16 +55,16 @@ InvertedIndexQueryType search_query_type(std::string_view clause_type) {
 Result<ScoringIndexCandidates> resolve_search_scoring_index_candidates(
         const TabletSchemaSPtr& tablet_schema, const std::string& field_name,
         const TSearchFieldBinding* field_binding) {
-    const int32_t column_index = tablet_schema->field_index(field_name);
+    const bool variant_binding = field_binding && field_binding->__isset.is_variant_subcolumn &&
+                                 field_binding->is_variant_subcolumn;
+    const int32_t column_index = variant_binding ? -1 : tablet_schema->field_index(field_name);
     if (column_index >= 0) {
         return resolve_text_scoring_index_candidates(tablet_schema,
                                                      tablet_schema->column(column_index));
     }
 
-    if (field_binding == nullptr || !field_binding->__isset.is_variant_subcolumn ||
-        !field_binding->is_variant_subcolumn || !field_binding->__isset.parent_field_name ||
-        field_binding->parent_field_name.empty() || !field_binding->__isset.subcolumn_path ||
-        field_binding->subcolumn_path.empty()) {
+    if (!variant_binding || !field_binding->__isset.parent_field_name ||
+        field_binding->parent_field_name.empty() || !field_binding->__isset.subcolumn_path) {
         return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                 "Index statistics collection failed: Cannot resolve search field={}", field_name));
     }
@@ -83,13 +83,34 @@ Result<ScoringIndexCandidates> resolve_search_scoring_index_candidates(
                 field_name, field_binding->parent_field_name));
     }
 
+    // Only V2 can recover the old physical root. Lowercasing a V1 field after a
+    // rename to mixedRoot can find only the new rowsets and silently undercount N.
+    const bool v2 =
+            parent_column.variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    const auto path = (v2 ? parent_column.name_lower_case() : field_binding->parent_field_name) +
+                      "." + field_binding->subcolumn_path;
+    const auto& storage_name = v2 ? path : field_name;
+    const int32_t storage_index = tablet_schema->field_index(storage_name);
+    const bool empty_member = field_binding->subcolumn_path.empty();
+    // A dotted scalar can have the very same name as a V2 extracted column.
+    if (storage_index >= 0 && (v2 || !empty_member)) {
+        const auto& stored = tablet_schema->column(storage_index);
+        if (!v2 || (stored.is_extracted_column() &&
+                    stored.parent_unique_id() == parent_column.unique_id())) {
+            return resolve_text_scoring_index_candidates(tablet_schema, stored);
+        }
+    }
+    // A quoted field "v." can bind v[''] above. Never infer it from an empty path.
+    if (empty_member) {
+        return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
+                "Index statistics collection failed: Cannot resolve search field={}", field_name));
+    }
     TabletColumn dynamic_column;
     dynamic_column.set_unique_id(-1);
-    dynamic_column.set_name(field_name);
+    dynamic_column.set_name(storage_name);
     dynamic_column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
     dynamic_column.set_parent_unique_id(parent_column.unique_id());
-    dynamic_column.set_path_info(
-            PathInData(field_binding->parent_field_name + "." + field_binding->subcolumn_path));
+    dynamic_column.set_path_info(PathInData(path));
     return resolve_text_scoring_index_candidates(tablet_schema, dynamic_column);
 }
 

@@ -495,7 +495,17 @@ protected:
         add_column("v1.key0", FieldType::OLAP_FIELD_TYPE_INT)->set_none_null_size(123);
         add_column("v1.parent.branch.child", FieldType::OLAP_FIELD_TYPE_INT)
                 ->set_none_null_size(42);
-        auto* sparse = add_column("v1.__DORIS_VARIANT_SPARSE__", FieldType::OLAP_FIELD_TYPE_STRING);
+        // The sparse column is a MAP with key, value and offset streams. A STRING
+        // with the same name can be an ordinary user field.
+        auto* sparse = add_column("v1.__DORIS_VARIANT_SPARSE__", FieldType::OLAP_FIELD_TYPE_MAP);
+        for (int i = 0; i < 2; ++i) {
+            auto* child = sparse->add_children_columns();
+            child->set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_STRING));
+            child->set_encoding(PLAIN_ENCODING);
+        }
+        auto* offsets = sparse->add_children_columns();
+        offsets->set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT));
+        offsets->set_encoding(BIT_SHUFFLE);
         (*sparse->mutable_variant_statistics()->mutable_sparse_column_non_null_size())["a"] = 1;
 
         io::FileWriterPtr fw;

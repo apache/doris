@@ -861,6 +861,31 @@ TEST_F(BetaRowsetTest, GetNumSegmentRowsAPI) {
     ASSERT_EQ(segment_rows[2], 300);
 }
 
+TEST_F(BetaRowsetTest, SegmentPreservesSchemaSource) {
+    auto schema = std::make_shared<TabletSchema>();
+    create_unique_tablet_schema(schema);
+    EngineOptions options;
+    StorageEngine engine(options);
+    RowsetSharedPtr written;
+    ASSERT_NO_FATAL_FAILURE(write_overlapping_rowset(engine, schema, {{{1, 2, 3}}}, &written));
+
+    // Reopen the same segment with and without the writer's schema in rowset metadata.
+    for (bool skip_schema : {false, true}) {
+        SCOPED_TRACE(skip_schema);
+        RowsetMetaPB pb;
+        written->rowset_meta()->to_rowset_pb(&pb, skip_schema);
+        auto meta = std::make_shared<RowsetMeta>();
+        ASSERT_TRUE(meta->init_from_pb(pb));
+        ASSERT_EQ(!skip_schema, meta->tablet_schema() != nullptr);
+        BetaRowset rowset(schema, meta, written->tablet_path());
+        std::vector<segment_v2::SegmentSharedPtr> segments;
+        auto st = rowset.load_segments(&segments);
+        ASSERT_TRUE(st.ok()) << st;
+        ASSERT_EQ(1, segments.size());
+        EXPECT_EQ(!skip_schema, segments.front()->has_rowset_schema());
+    }
+}
+
 // A merge-on-write SELECT ... ORDER BY k1 LIMIT n is read by a storage TopN, which merges the
 // overlapping segments of a rowset by the ORDER BY prefix (read_orderby_key_columns). Rows equal
 // on k1 are different keys, so the merge keeps all of them although the table is UNIQUE_KEYS:

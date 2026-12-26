@@ -185,6 +185,7 @@ public:
     Status healthy_status() const override;
 
     uint32_t path_encoding() const { return _path_encoding; }
+    const std::string& stored_root_name() const { return _stored_root_name; }
 
     VariantColumnReader() = default;
 
@@ -225,6 +226,10 @@ public:
     bool exist_in_sparse_column(const PathInData& path) const;
 
     bool is_exceeded_sparse_column_limit() const;
+
+    Result<bool> sparse_stats_may_hide_path(const PathInData& path,
+                                            const ColumnIteratorOptions& options,
+                                            bool use_rowset_template) const;
 
     const SubcolumnColumnMetaInfo* get_subcolumns_meta_info() const {
         return _subcolumns_meta_info.get();
@@ -304,6 +309,8 @@ public:
     const NestedGroupReaders& get_nested_group_readers() const { return _nested_group_readers; }
 
 private:
+    bool _has_literal_text_template(const PathInData& path) const;
+
     // Legacy external keys flatten literal dots, so a tree miss alone is inconclusive.
     bool _has_complete_path_tree() const {
         return _path_encoding == 1 && _external_meta_loaded.load(std::memory_order_acquire);
@@ -433,8 +440,10 @@ private:
     mutable std::shared_mutex _subcolumns_meta_mutex;
     std::atomic<bool> _external_meta_loaded {false};
     std::unique_ptr<SubcolumnColumnMetaInfo> _subcolumns_meta_info;
+    std::vector<std::string> _omitted_materialized_paths;
     // Sparse column readers (single or bucketized)
     std::shared_ptr<BinaryColumnReader> _binary_column_reader;
+    std::string _stored_root_name;
     uint32_t _path_encoding = 0;
     std::shared_ptr<ColumnReader> _root_column_reader;
     std::unique_ptr<VariantStatistics> _statistics;

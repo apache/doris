@@ -55,7 +55,9 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_loader.h"
+#include "storage/segment/variant/variant_column_reader.h"
 #include "storage/tablet/tablet_meta.h"
+#include "storage/utils.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
 
@@ -242,10 +244,11 @@ Status read_snii_null_docs( // NOLINT(readability-function-cognitive-complexity)
 // as segments of {"a": 1} hold no path b. Any other missing index was not built, and the caller
 // refuses to score the collection without it.
 Result<bool> snii_field_has_no_terms(const segment_v2::IndexFileReader& file_reader,
-                                     const TabletIndex& index) {
+                                     const TabletIndex& index, bool* missing) {
     const auto kind = DORIS_TRY(file_reader.snii_logical_index_kind(
             static_cast<uint64_t>(index.index_id()), index.get_index_suffix()));
-    if (!kind.has_value()) {
+    *missing = !kind.has_value();
+    if (*missing) {
         return !index.get_index_suffix().empty();
     }
     return *kind == ::doris::snii::format::LogicalIndexKind::kBkd;
@@ -475,6 +478,112 @@ VisibleDocFreq cached_visible_doc_freq(index_query::IndexSource& source,
 
 namespace {
 
+VariantScoringIndex physical_variant_index(const CollectInfo& info, const std::string& root,
+                                           bool escape_percent) {
+    auto index = std::make_shared<TabletIndex>(*info.index_meta);
+    const std::string path = root + info.variant_relative_path;
+    // Only the file suffix is escaped. CLucene indexed the original uid.path field.
+    index->set_escaped_escaped_index_suffix_path(path, escape_percent);
+    auto field = segment_v2::inverted_index::StringHelper::to_wstring(
+            std::to_string(index->col_unique_ids()[0]) + "." + path);
+    return {.index = std::move(index), .lucene_field = std::move(field)};
+}
+
+void bind_rowset_indexes(const TabletSchema& query_schema, const TabletSchema& written_schema,
+                         CollectInfoMap& infos) {
+    for (auto& [_, info] : infos) {
+        // A scalar or a V1 VARIANT keeps its original binding.
+        if (info.variant_relative_path.empty()) {
+            continue;
+        }
+        info.rowset_index = {};
+        const auto uid = info.index_meta->col_unique_ids()[0];
+        // DROP followed by ADD can reuse a name but never the old root uid.
+        if (!written_schema.has_column_unique_id(uid)) {
+            continue;
+        }
+        const auto& root = written_schema.column_by_uid(uid);
+        // Reuse the selected index for the common case. Copy only its physical binding
+        // for all segments of an old rowset, never the terms or the query's statistics key.
+        if (root.is_variant_type() &&
+            (root.name_lower_case() != query_schema.column_by_uid(uid).name_lower_case() ||
+             written_schema.variant_escape_dots_in_keys() !=
+                     query_schema.variant_escape_dots_in_keys())) {
+            info.rowset_index = physical_variant_index(
+                    info, root.name_lower_case(), written_schema.variant_escape_dots_in_keys());
+        }
+    }
+}
+
+// Called only after a VARIANT index miss. An old rowset can have a backfilled schema,
+// so the absence of payload.s alone does not prove the segment never indexed v.s.
+Status recover_variant_index(const RowsetSharedPtr& rowset, const RowsetSegmentView& seg,
+                             const CollectInfo& info, const io::IOContext* io_ctx, size_t hidden,
+                             SegmentCacheHandle* handle, VariantScoringIndex* recovered) {
+    const auto& schema = *rowset->tablet_schema();
+    const auto uid = info.index_meta->col_unique_ids()[0];
+    // The column or index may have been added after this rowset was written.
+    if (!schema.has_column_unique_id(uid) ||
+        !schema.has_inverted_index_with_index_id(info.index_meta->index_id())) {
+        return Status::OK();
+    }
+    OlapReaderStatistics stats;
+    StorageReadOptions options(stats);
+    if (io_ctx != nullptr) {
+        options.io_ctx = *io_ctx;
+    }
+    options.io_ctx.is_inverted_index = false;
+    // Share the loaded segment and its UID-keyed root reader across all missing fields.
+    if (handle->get_segments().empty()) {
+        RETURN_IF_ERROR(SegmentLoader::instance()->load_segment(
+                std::static_pointer_cast<BetaRowset>(rowset), seg.ref(), handle, false, false,
+                &stats, &options.io_ctx));
+    }
+    const auto& segment = handle->get_segments().front();
+    if (hidden == segment->num_rows()) {
+        return Status::OK();
+    }
+    std::shared_ptr<segment_v2::VariantColumnReader> reader;
+    const auto& root = schema.column_by_uid(uid);
+    auto status = segment->get_variant_root_reader(root, options, &reader);
+    if (status.is<ErrorCode::NOT_FOUND>()) {
+        return Status::OK(); // No physical column with this UID.
+    }
+    RETURN_IF_ERROR(status);
+    const auto& stored = reader->stored_root_name();
+    if (!stored.empty()) {
+        // A matching footer confirms the original lookup. A different one supplies
+        // the physical suffix and field without searching unrelated index entries.
+        if (stored != root.name_lower_case() ||
+            (reader->path_encoding() == 1) != schema.variant_escape_dots_in_keys()) {
+            *recovered = physical_variant_index(info, stored, reader->path_encoding() == 1);
+        }
+        return Status::OK();
+    }
+
+    // Without a stored root, a missing physical leaf and a numeric BKD leaf still
+    // cannot contribute text statistics. An existing text leaf may contribute even
+    // when it contains none of the requested terms, so never report a partial N.
+    TabletColumn leaf;
+    leaf.set_parent_unique_id(uid);
+    leaf.set_path_info(PathInData(root.name_lower_case() + info.variant_relative_path));
+    std::shared_ptr<segment_v2::ColumnReader> column;
+    status = segment->get_column_reader_for_pruning(leaf, options, &column);
+    if (status.is<ErrorCode::NOT_FOUND>()) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(status);
+    if (!is_string_type(column->get_meta_type()) &&
+        column->get_meta_type() != FieldType::OLAP_FIELD_TYPE_ARRAY) {
+        return Status::OK();
+    }
+    return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
+            "Cannot identify VARIANT text index for scoring: tablet={}, rowset={}, segment={}, "
+            "uid={}, index_id={}",
+            rowset->rowset_meta()->tablet_id(), rowset->rowset_id().to_string(), seg.id(), uid,
+            info.index_meta->index_id());
+}
+
 // The rows of a segment that a scan with `hidden_rows` does not return, ascending.
 Status collect_hidden_docs(const RowsetSharedPtr& rowset, const RowsetSegmentView& seg,
                            const TabletSchema& tablet_schema, const MowHiddenRows& hidden_rows,
@@ -593,6 +702,7 @@ Status CollectionStatistics::collect_full_collection(
     const bool use_searcher_cache = state->query_options().enable_inverted_index_searcher_cache;
     for (const auto& rowset : rowsets) {
         DORIS_CHECK(rowset != nullptr);
+        bind_rowset_indexes(*tablet_schema, *rowset->tablet_schema(), collect_infos);
         for (auto seg : rowset->segments()) {
             auto status = process_segment(rowset, seg, tablet_schema.get(), collect_infos,
                                           hidden_rows, io_ctx, use_searcher_cache);
@@ -743,18 +853,34 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset,
                                             &hidden_docs));
     }
 
+    SegmentCacheHandle segment_handle;
     if (is_snii) {
         segment_v2::snii_doris::DorisSniiFileReader::ScopedIOContext io_context_scope(io_ctx);
         SniiScoringSegmentAccumulator segment_accumulator;
         for (const auto& [ws_field_name, collect_info] : collect_infos) {
-            const bool no_terms =
-                    DORIS_TRY(snii_field_has_no_terms(*idx_file_reader, *collect_info.index_meta));
+            const auto* physical = &collect_info.rowset_index;
+            const auto* index = physical->index ? physical->index.get() : collect_info.index_meta;
+            bool missing = false;
+            bool no_terms = DORIS_TRY(snii_field_has_no_terms(*idx_file_reader, *index, &missing));
+            VariantScoringIndex recovered;
+            // A present BKD index has no terms and needs no footer lookup.
+            if (missing && !collect_info.variant_relative_path.empty()) {
+                RETURN_IF_ERROR(recover_variant_index(rowset, seg, collect_info, io_ctx,
+                                                      hidden_docs.size(), &segment_handle,
+                                                      &recovered));
+                if (recovered.index) {
+                    physical = &recovered;
+                    index = recovered.index.get();
+                    no_terms =
+                            DORIS_TRY(snii_field_has_no_terms(*idx_file_reader, *index, &missing));
+                }
+            }
             if (no_terms) {
                 continue;
             }
             SniiStatsReader stats_reader;
-            RETURN_IF_ERROR(open_snii_stats_reader(*idx_file_reader, collect_info.index_meta,
-                                                   io_ctx, use_searcher_cache, &stats_reader));
+            RETURN_IF_ERROR(open_snii_stats_reader(*idx_file_reader, index, io_ctx,
+                                                   use_searcher_cache, &stats_reader));
             const auto& logical_reader = *stats_reader.reader;
             ::doris::snii::reader::SniiIndexSource source(logical_reader);
             index_query::IndexScoringStats scoring_stats;
@@ -765,8 +891,10 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset,
                             return read_snii_null_docs(logical_reader, out);
                         };
                 RETURN_IF_ERROR(collection_statistics_detail::exclude_hidden_docs(
-                        source, ws_field_name, hidden_docs, read_null_docs,
-                        stats_reader.norm_length_sums, &scoring_stats));
+                        source,
+                        physical->index ? physical->lucene_field : collect_info.lucene_field,
+                        hidden_docs, read_null_docs, stats_reader.norm_length_sums,
+                        &scoring_stats));
             }
             const uint64_t segment_doc_count = scoring_stats.doc_count;
             RETURN_IF_ERROR(admit_snii_scoring_segment(
@@ -808,31 +936,52 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset,
     int32_t total_segment_docs = 0;
 
     for (const auto& [ws_field_name, collect_info] : collect_infos) {
+        const auto* physical = &collect_info.rowset_index;
+        const auto* index = physical->index ? physical->index.get() : collect_info.index_meta;
         CluceneStatsSearcher stats_searcher;
-        RETURN_IF_ERROR(open_clucene_stats_searcher(*idx_file_reader, collect_info.index_meta,
-                                                    io_ctx, use_searcher_cache, &stats_searcher));
+        RETURN_IF_ERROR(open_clucene_stats_searcher(*idx_file_reader, index, io_ctx,
+                                                    use_searcher_cache, &stats_searcher));
+        VariantScoringIndex recovered;
+        // A null searcher also represents BKD. Consult only the already-open CLucene
+        // compound directory before loading the segment on an actual suffix miss.
+        if (!stats_searcher.searcher && !collect_info.variant_relative_path.empty() &&
+            idx_file_reader->get_storage_format() != InvertedIndexStorageFormatPB::V1) {
+            bool exists = false;
+            RETURN_IF_ERROR(idx_file_reader->index_file_exist(index, &exists));
+            if (!exists) {
+                RETURN_IF_ERROR(recover_variant_index(rowset, seg, collect_info, io_ctx,
+                                                      hidden_docs.size(), &segment_handle,
+                                                      &recovered));
+                if (recovered.index) {
+                    physical = &recovered;
+                    index = recovered.index.get();
+                    RETURN_IF_ERROR(open_clucene_stats_searcher(
+                            *idx_file_reader, index, io_ctx, use_searcher_cache, &stats_searcher));
+                }
+            }
+        }
         if (stats_searcher.searcher == nullptr) {
             continue; // This field has no terms in this segment; collect the other fields.
         }
+        const auto& field = physical->index ? physical->lucene_field : collect_info.lucene_field;
         lucene::index::IndexReader* index_reader = stats_searcher.searcher->getReader();
         auto source = segment_v2::clucene_index_source(segment_v2::non_owning_reader(index_reader),
-                                                       collect_info.lucene_field, io_ctx);
+                                                       field, io_ctx);
         index_query::IndexScoringStats scoring_stats;
         RETURN_IF_ERROR(source->scoring_stats(&scoring_stats));
         if (hidden_rows != nullptr) {
             segment_v2::InvertedIndexQueryCacheHandle null_bitmap_cache_handle;
             auto read_null_docs = [&](std::shared_ptr<const roaring::Roaring>* out) {
                 RETURN_IF_ERROR(segment_v2::read_clucene_null_bitmap(
-                        *idx_file_reader, *collect_info.index_meta, io_ctx,
-                        &null_bitmap_cache_handle));
+                        *idx_file_reader, *index, io_ctx, &null_bitmap_cache_handle));
                 *out = null_bitmap_cache_handle.get_bitmap();
                 return Status::OK();
             };
             // The statistics keep no norms, so the norm length sums of a segment are summed once
             // and kept with the searcher.
             RETURN_IF_ERROR(collection_statistics_detail::exclude_hidden_docs(
-                    *source, ws_field_name, hidden_docs, read_null_docs,
-                    stats_searcher.norm_length_sums, &scoring_stats));
+                    *source, field, hidden_docs, read_null_docs, stats_searcher.norm_length_sums,
+                    &scoring_stats));
         }
         total_segment_docs =
                 std::max(total_segment_docs, static_cast<int32_t>(scoring_stats.doc_count));
