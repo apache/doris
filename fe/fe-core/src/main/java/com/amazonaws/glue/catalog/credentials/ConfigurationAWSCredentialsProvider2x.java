@@ -20,6 +20,7 @@ package com.amazonaws.glue.catalog.credentials;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 
 import java.util.Map;
 
@@ -30,21 +31,23 @@ import java.util.Map;
  */
 public class ConfigurationAWSCredentialsProvider2x implements AwsCredentialsProvider {
 
-    private AwsBasicCredentials awsBasicCredentials;
+    private final AwsCredentials credentials;
 
-    private ConfigurationAWSCredentialsProvider2x(AwsBasicCredentials awsBasicCredentials) {
-        this.awsBasicCredentials = awsBasicCredentials;
+    private ConfigurationAWSCredentialsProvider2x(AwsCredentials credentials) {
+        this.credentials = credentials;
     }
 
     @Override
     public AwsCredentials resolveCredentials() {
-        return awsBasicCredentials;
+        return credentials;
     }
 
     public static AwsCredentialsProvider create(Map<String, String> config) {
         String ak = config.get("glue.access_key");
         String sk = config.get("glue.secret_key");
-        AwsBasicCredentials awsBasicCredentials = AwsBasicCredentials.create(ak, sk);
-        return new ConfigurationAWSCredentialsProvider2x(awsBasicCredentials);
+        // Iceberg strips the provider prefix. Temporary Glue credentials require their original token.
+        String token = config.get("glue.session_token");
+        return new ConfigurationAWSCredentialsProvider2x(token == null || token.trim().isEmpty()
+                ? AwsBasicCredentials.create(ak, sk) : AwsSessionCredentials.create(ak, sk, token));
     }
 }

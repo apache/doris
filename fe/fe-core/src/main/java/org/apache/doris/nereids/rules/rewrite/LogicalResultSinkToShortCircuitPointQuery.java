@@ -25,13 +25,16 @@ import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.types.coercion.ComplexDataType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
 
@@ -86,6 +89,23 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                         && olapTable.storeRowColumn();
     }
 
+    @VisibleForTesting
+    boolean supportsProjection(Set<Slot> slots) {
+        // Row-store blobs can predate a nested schema change. Check input columns, since even
+        // a scalar result can decode an old layout. Binary aggregate states have no nested fields.
+        for (Slot slot : slots) {
+            if (!(slot instanceof SlotReference)) {
+                return false;
+            }
+            SlotReference ref = (SlotReference) slot;
+            if (!ref.isVisible() || ref.hasSubColPath() || ref.getDataType() instanceof ComplexDataType
+                    || ref.getOriginalColumn().map(c -> c.getType().isComplexType()).orElse(false)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // set short circuit flag and return the original plan
     private Plan shortCircuit(Plan root, OlapTable olapTable,
                 Set<Expression> conjuncts, StatementContext statementContext) {
@@ -110,7 +130,8 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                 RuleType.SHOR_CIRCUIT_POINT_QUERY.build(
                         logicalResultSink(logicalProject(logicalFilter(logicalOlapScan()
                             .when(this::scanMatchShortCircuitCondition)
-                    ).when(this::filterMatchShortCircuitCondition)))
+                    ).when(this::filterMatchShortCircuitCondition))
+                        .when(project -> supportsProjection(project.getInputSlots())))
                         .thenApply(ctx -> {
                             return shortCircuit(ctx.root, ctx.root.child().child().child().getTable(),
 
@@ -120,6 +141,7 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                         logicalResultSink(logicalFilter(logicalOlapScan()
                                 .when(this::scanMatchShortCircuitCondition)
                         ).when(this::filterMatchShortCircuitCondition))
+                                .when(sink -> supportsProjection(sink.getInputSlots()))
                                 .thenApply(ctx -> {
                                     return shortCircuit(ctx.root, ctx.root.child().child().getTable(),
                                             ctx.root.child().getConjuncts(), ctx.statementContext);

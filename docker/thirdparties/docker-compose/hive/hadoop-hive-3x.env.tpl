@@ -27,6 +27,13 @@ HIVE_SITE_CONF_juicefs_cluster_meta=${JFS_CLUSTER_META}
 HIVE_SITE_CONF_fs_s3a_access_key=${AWSAk}
 HIVE_SITE_CONF_fs_s3a_secret_key=${AWSSk}
 HIVE_SITE_CONF_fs_s3a_endpoint=${AWSEndpoint}
+
+# Paimon registration uses the Spark fixture's warehouse bucket, independently of cloud test storage.
+HIVE_SITE_CONF_fs_s3a_bucket_warehouse_endpoint=${PAIMON_HMS_MINIO_ENDPOINT}
+HIVE_SITE_CONF_fs_s3a_bucket_warehouse_access_key=admin
+HIVE_SITE_CONF_fs_s3a_bucket_warehouse_secret_key=password
+HIVE_SITE_CONF_fs_s3a_bucket_warehouse_path_style_access=true
+HIVE_SITE_CONF_fs_s3a_bucket_warehouse_connection_ssl_enabled=false
 HIVE_SITE_CONF_fs_AbstractFileSystem_obs_impl=org.apache.hadoop.fs.obs.OBS
 HIVE_SITE_CONF_fs_obs_access_key=${OBSAk}
 HIVE_SITE_CONF_fs_obs_secret_key=${OBSSk}

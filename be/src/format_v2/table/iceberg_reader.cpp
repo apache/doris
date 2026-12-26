@@ -1095,7 +1095,7 @@ std::string IcebergTableReader::debug_string() const {
     return out.str();
 }
 
-Status IcebergTableReader::materialize_virtual_columns(Block* table_block) {
+Status IcebergTableReader::fill_virtual_columns(Block* table_block) {
     const auto& mappings = _data_reader.column_mapper->mappings();
     for (size_t column_idx = 0; column_idx < mappings.size(); ++column_idx) {
         const auto& mapping = mappings[column_idx];

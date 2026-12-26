@@ -88,28 +88,14 @@ suite("test_paimon_orc_ltz_encoding", "p0,external,paimon") {
                 (5, NULL, NULL)
         """
         sql "REFRESH TABLE t_modern"
-        def expectedUtc = [
-            [1, "2024-01-15 02:30:00.123456+00:00", "2024-03-10 02:30:00.123456"],
-            [2, "2024-07-15 02:30:00.654321+00:00", "2024-07-15 10:30:00.654321"],
-            [3, "2023-11-05 08:30:00.123456+00:00", "2023-11-05 01:30:00.123456"],
-            [4, "2023-11-05 09:30:00.654321+00:00", "2023-11-05 01:30:00.654321"],
-            [5, null, null]
-        ]
-        def expectedShanghai = [
-            [1, "2024-01-15 10:30:00.123456+08:00", "2024-03-10 02:30:00.123456"],
-            [2, "2024-07-15 10:30:00.654321+08:00", "2024-07-15 10:30:00.654321"],
-            [3, "2023-11-05 16:30:00.123456+08:00", "2023-11-05 01:30:00.123456"],
-            [4, "2023-11-05 17:30:00.654321+08:00", "2023-11-05 01:30:00.654321"],
-            [5, null, null]
-        ]
         for (boolean jni : [false, true]) {
             sql "SET force_jni_scanner = ${jni}"
             for (String zone : ["UTC", "Asia/Shanghai"]) {
                 sql "SET time_zone = '${zone}'"
-                assertEquals(zone == "UTC" ? expectedUtc : expectedShanghai, sql("""
+                "qt_ltz_jni_${jni}_${zone.replace('/', '_')}" """
                     SELECT id, CAST(event_time AS STRING), CAST(local_time AS STRING)
                     FROM t_modern ORDER BY id
-                """))
+                """
             }
         }
     } finally {

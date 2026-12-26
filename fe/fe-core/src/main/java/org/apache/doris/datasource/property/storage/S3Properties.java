@@ -44,7 +44,12 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
 
+import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -110,8 +115,11 @@ public class S3Properties extends AbstractS3CompatibleProperties {
     protected String secretKey = "";
 
     @Getter
-    @ConnectorProperty(names = {"s3.session_token", "session_token", "s3.session-token", "iceberg.rest.session-token"},
+    @ConnectorProperty(names = {"s3.session_token", "session_token", "s3.session-token", "AWS_TOKEN",
+            "aws.glue.session-token", "client.credentials-provider.glue.session_token", "glue.session_token",
+            "iceberg.rest.session-token"},
             required = false,
+            sensitive = true,
             description = "The session token of S3.")
     protected String sessionToken = "";
 
@@ -190,9 +198,80 @@ public class S3Properties extends AbstractS3CompatibleProperties {
     @Getter
     private AwsCredentialsProviderMode awsCredentialsProviderMode;
 
+    private enum CredentialSource {
+        STORAGE, GLUE, REST
+    }
+
+    private static final List<String> CREDENTIAL_ALIASES = credentialAliases();
+
+    private static List<String> credentialAliases() {
+        List<String> aliases = new ArrayList<>();
+        for (Field field : ConnectorPropertiesUtils.getConnectorProperties(S3Properties.class)) {
+            ConnectorProperty property = field.getAnnotation(ConnectorProperty.class);
+            String key = property.names()[0];
+            if ("s3.access_key".equals(key) || "s3.secret_key".equals(key) || "s3.session_token".equals(key)) {
+                Collections.addAll(aliases, property.names());
+            }
+        }
+        return Collections.unmodifiableList(aliases);
+    }
+
+    private static CredentialSource credentialSource(String alias) {
+        if (alias.startsWith("glue.") || alias.startsWith("aws.glue.")
+                || alias.startsWith("client.credentials-provider.glue.")) {
+            return CredentialSource.GLUE;
+        }
+        return alias.startsWith("iceberg.rest.") ? CredentialSource.REST : CredentialSource.STORAGE;
+    }
+
+    private static Optional<CredentialSource> selectedCredentialSource(Map<String, String> raw) {
+        // The key pair and token must have one owner. Never complete a partial storage pair from metadata.
+        return CREDENTIAL_ALIASES.stream()
+                .filter(alias -> StringUtils.isNotBlank(raw.get(alias)))
+                .map(S3Properties::credentialSource)
+                .min(Comparator.naturalOrder());
+    }
+
+    private static Map<String, String> credentialProperties(Map<String, String> raw, CredentialSource source) {
+        Map<String, String> selected = new HashMap<>(raw);
+        for (String alias : CREDENTIAL_ALIASES) {
+            // The cache fingerprint must reflect the same nonblank alias that the binder selects.
+            if (credentialSource(alias) != source || StringUtils.isBlank(raw.get(alias))) {
+                selected.remove(alias);
+            }
+        }
+        return selected;
+    }
+
+    public static void validateCredentialTuple(Map<String, String> properties) {
+        // Vending can skip storage initialization, so DDL must also validate a selected metadata fallback.
+        Optional<CredentialSource> source = selectedCredentialSource(properties);
+        if (!source.isPresent()) {
+            return;
+        }
+        S3Properties storage = new S3Properties(properties);
+        ConnectorPropertiesUtils.bindConnectorProperties(storage, credentialProperties(properties, source.get()));
+        if (StringUtils.isBlank(storage.accessKey) != StringUtils.isBlank(storage.secretKey)) {
+            if (source.get() == CredentialSource.REST) {
+                throw new IllegalArgumentException(
+                        "iceberg.rest.access-key-id and iceberg.rest.secret-access-key must be set together");
+            }
+            if (source.get() == CredentialSource.GLUE) {
+                throw new IllegalArgumentException("glue.access_key and glue.secret_key must be set together");
+            }
+            throw new IllegalArgumentException("s3.access_key and s3.secret_key must be set together");
+        }
+        storage.validateSessionToken();
+    }
+
+    private void validateSessionToken() {
+        if (StringUtils.isNotBlank(sessionToken) && StringUtils.isBlank(accessKey)) {
+            throw new IllegalArgumentException("s3.session_token requires s3.access_key and s3.secret_key");
+        }
+    }
+
     public static S3Properties of(Map<String, String> properties) {
         S3Properties propertiesObj = new S3Properties(properties);
-        ConnectorPropertiesUtils.bindConnectorProperties(propertiesObj, properties);
         propertiesObj.initNormalizeAndCheckProps();
         return propertiesObj;
     }
@@ -230,7 +309,14 @@ public class S3Properties extends AbstractS3CompatibleProperties {
 
     @Override
     public void initNormalizeAndCheckProps() {
-        super.initNormalizeAndCheckProps();
+        Map<String, String> raw = origProps;
+        try {
+            origProps = credentialProperties(raw, selectedCredentialSource(raw).orElse(CredentialSource.STORAGE));
+            super.initNormalizeAndCheckProps();
+        } finally {
+            origProps = raw;
+        }
+        validateSessionToken();
         if (StringUtils.isNotBlank(s3ExternalId) && StringUtils.isBlank(s3IAMRole)) {
             throw new IllegalArgumentException("s3.external_id must be used with s3.role_arn");
         }
@@ -377,6 +463,12 @@ public class S3Properties extends AbstractS3CompatibleProperties {
     public void initializeHadoopStorageConfig() {
         super.initializeHadoopStorageConfig();
         if (StringUtils.isNotBlank(accessKey)) {
+            // S3A's simple provider discards the session token even when the selected tuple supplies it.
+            if (StringUtils.isNotBlank(sessionToken)
+                    && StringUtils.isBlank(origProps.get("fs.s3a.aws.credentials.provider"))) {
+                hadoopStorageConfig.set("fs.s3a.aws.credentials.provider",
+                        "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider");
+            }
             return;
         }
         //Set assumed_roles
