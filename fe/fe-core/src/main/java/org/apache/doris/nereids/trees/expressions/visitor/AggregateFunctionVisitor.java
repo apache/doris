@@ -42,6 +42,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.CountByEnum;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Covar;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CovarSamp;
 import org.apache.doris.nereids.trees.expressions.functions.agg.DataSketchesHllUnionAgg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.DataSketchesQuantilesDoublesUnionAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.ExponentialMovingAverage;
 import org.apache.doris.nereids.trees.expressions.functions.agg.GroupArrayIntersect;
 import org.apache.doris.nereids.trees.expressions.functions.agg.GroupArrayUnion;
@@ -262,6 +263,10 @@ public interface AggregateFunctionVisitor<R, C> {
 
     default R visitDataSketchesHllUnionAgg(DataSketchesHllUnionAgg datasketchesHllUnionAgg, C context) {
         return visitAggregateFunction(datasketchesHllUnionAgg, context);
+    }
+
+    default R visitDataSketchesQuantilesDoublesUnionAgg(DataSketchesQuantilesDoublesUnionAgg agg, C context) {
+        return visitAggregateFunction(agg, context);
     }
 
     default R visitHllUnion(HllUnion hllUnion, C context) {

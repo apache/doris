@@ -27,6 +27,8 @@ import org.apache.doris.nereids.trees.expressions.WindowFrame;
 import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameBoundType;
 import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameBoundary;
 import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameUnitsType;
+import org.apache.doris.nereids.trees.expressions.functions.agg.DataSketchesQuantilesDoublesUnionAgg;
+import org.apache.doris.nereids.trees.expressions.functions.combinator.Combinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.window.CumeDist;
 import org.apache.doris.nereids.trees.expressions.functions.window.DenseRank;
@@ -96,7 +98,18 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
             throw new AnalysisException("Window function does not support aggregate combine function: "
                     + ((CombineCombinator) windowExpression.getFunction()).getName());
         }
+        checkWindowFunctionSupport(windowExpression.getFunction());
         windowExpression.accept(this, null);
+    }
+
+    static void checkWindowFunctionSupport(Expression function) {
+        Expression nested = function;
+        while (nested instanceof Combinator) {
+            nested = ((Combinator) nested).getNestedFunction();
+        }
+        if (nested instanceof DataSketchesQuantilesDoublesUnionAgg) {
+            throw new AnalysisException(DataSketchesQuantilesDoublesUnionAgg.NAME + " does not support window calls");
+        }
     }
 
     /**
