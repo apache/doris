@@ -1632,13 +1632,17 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                 setTableLastTxnId(dbId, tableId, transactionId);
             }
 
+            long timeoutMs = calculateDeleteBitmapTaskTimeoutSeconds > 0
+                    ? TimeUnit.SECONDS.toMillis(calculateDeleteBitmapTaskTimeoutSeconds)
+                    : 0L;
             for (Map.Entry<Long, List<TCalcDeleteBitmapPartitionInfo>> entry : backendToPartitionInfos.entrySet()) {
                 CalcDeleteBitmapTask task = new CalcDeleteBitmapTask(entry.getKey(),
                         transactionId,
                         dbId,
                         entry.getValue(),
                         signature,
-                        countDownLatch);
+                        countDownLatch,
+                        timeoutMs);
                 countDownLatch.addMark(entry.getKey(), transactionId);
                 // add to AgentTaskQueue for handling finish report.
                 // not check return value, because the add will success

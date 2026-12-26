@@ -102,6 +102,9 @@ public:
     ThreadPool& calc_tablet_delete_bitmap_task_thread_pool() const {
         return *_calc_tablet_delete_bitmap_task_thread_pool;
     }
+    ThreadPool* calc_tablet_delete_bitmap_task_thread_pool_ptr() const {
+        return _calc_tablet_delete_bitmap_task_thread_pool.get();
+    }
     ThreadPool& sync_delete_bitmap_thread_pool() const { return *_sync_delete_bitmap_thread_pool; }
 
     std::optional<StorageResource> get_storage_resource(const std::string& vault_id) {

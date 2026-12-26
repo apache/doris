@@ -37,16 +37,24 @@ public class CalcDeleteBitmapTask extends AgentTask  {
     private long transactionId;
     private List<TCalcDeleteBitmapPartitionInfo> partitionInfos;
     private List<Long> errorTablets;
+    private long timeoutMs;
 
     public CalcDeleteBitmapTask(long backendId, long transactionId, long dbId,
             List<TCalcDeleteBitmapPartitionInfo> partitionInfos, long signature,
             MarkedCountDownLatch<Long, Long> latch) {
+        this(backendId, transactionId, dbId, partitionInfos, signature, latch, 0L);
+    }
+
+    public CalcDeleteBitmapTask(long backendId, long transactionId, long dbId,
+            List<TCalcDeleteBitmapPartitionInfo> partitionInfos, long signature,
+            MarkedCountDownLatch<Long, Long> latch, long timeoutMs) {
         super(null, backendId, TTaskType.CALCULATE_DELETE_BITMAP, dbId, -1L, -1L, -1L, -1L, signature);
         this.transactionId = transactionId;
         this.partitionInfos = partitionInfos;
         this.errorTablets = new ArrayList<Long>();
         this.isFinished = false;
         this.latch = latch;
+        this.timeoutMs = timeoutMs;
     }
 
     public void countDownLatch(long backendId, long transactionId) {
@@ -90,6 +98,9 @@ public class CalcDeleteBitmapTask extends AgentTask  {
     public TCalcDeleteBitmapRequest toThrift() {
         TCalcDeleteBitmapRequest calcDeleteBitmapRequest = new TCalcDeleteBitmapRequest(transactionId,
                 partitionInfos);
+        if (timeoutMs > 0) {
+            calcDeleteBitmapRequest.setTimeoutMs(timeoutMs);
+        }
         return calcDeleteBitmapRequest;
     }
 
