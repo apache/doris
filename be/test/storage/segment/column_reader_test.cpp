@@ -1057,13 +1057,16 @@ TEST_F(ColumnReaderTest, VariantSparseStatsRequiresRowsetSchemaAndLiteralPrefix)
     EXPECT_FALSE(reader._has_literal_text_template(PathInData("exact_key")));
     EXPECT_FALSE(reader._has_literal_text_template(PathInData("number_1")));
     EXPECT_FALSE(reader._has_literal_text_template(PathInData("string_nested.leaf")));
-    // Two buckets with the same physical key count. The aggregate reaches
-    // the cap, but each bucket accounts for all its keys below that cap.
+    // Bucket zero is empty. Two nonempty buckets reach the cap only
+    // in aggregate, so extrapolating from the first bucket would be wrong.
     root.set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
     reader._binary_column_reader = std::make_shared<MultipleSparseColumnReader>();
     reader._variant_sparse_column_statistics_size = 2;
     reader._statistics = std::make_unique<VariantStatistics>();
-    for (uint32_t bucket = 0; bucket < 2; ++bucket) {
+    auto empty = create_test_reader(false, 1, FieldType::OLAP_FIELD_TYPE_MAP);
+    empty->_sub_readers.push_back(create_test_reader(false, 0, FieldType::OLAP_FIELD_TYPE_VARCHAR));
+    ASSERT_TRUE(reader._binary_column_reader->add_binary_column_reader(empty, 0).ok());
+    for (uint32_t bucket = 1; bucket < 3; ++bucket) {
         ASSERT_TRUE(reader._binary_column_reader->add_binary_column_reader(map, bucket).ok());
         VariantStatisticsPB bucket_stats;
         (*bucket_stats.mutable_sparse_column_non_null_size())[std::to_string(bucket)] = num_keys;
@@ -1077,7 +1080,7 @@ TEST_F(ColumnReaderTest, VariantSparseStatsRequiresRowsetSchemaAndLiteralPrefix)
 
     // A higher cap in a reconstructed schema cannot prove completeness.
     // Missing occurrences require checking the key column.
-    --reader._statistics->sparse_column_non_null_size.at("0");
+    --reader._statistics->sparse_column_non_null_size.at("1");
     auto partial = reader.sparse_stats_may_hide_path(field, opts, /*use_rowset_template=*/true);
     ASSERT_TRUE(partial.has_value()) << partial.error();
     EXPECT_FALSE(*partial);

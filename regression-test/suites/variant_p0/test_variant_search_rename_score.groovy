@@ -135,6 +135,17 @@ suite("test_variant_search_rename_score", "p0") {
         sql """INSERT INTO ${reuse} (id, payload, x) VALUES
             (2, parse_to_variant('{"s":"hit","other":"ok"}'), NULL),
             (3, parse_to_variant('{"other":"hit"}'), 'third')"""
+        // SQL OR also combines distinct index predicates. Row 2 has no x,
+        // while row 3 has no s. Each can still survive through the other side.
+        ["payload['s'] MATCH_ANY 'hit'", "SEARCH('payload.s:hit')"].each { left ->
+            assertEquals([[3L, 2L, 2L]], sql("""SELECT COUNT(*), COUNT(payload['s']), COUNT(x)
+                FROM ${reuse} WHERE ${left} OR x MATCH_ANY 'third'"""))
+        }
+        assertEquals([[3L, 2L, 2L]], sql("""SELECT COUNT(*), COUNT(payload['s']), COUNT(payload['other'])
+            FROM ${reuse} WHERE payload['s'] MATCH_ANY 'hit' OR payload['other'] MATCH_ANY 'hit'"""))
+        // AND can push the MATCH and SEARCH into separate conjuncts. NOT keeps row 2's NULL.
+        assertEquals([[2L, 2L, 1L]], sql("""SELECT COUNT(*), COUNT(payload['s']), COUNT(x)
+            FROM ${reuse} WHERE payload['s'] MATCH_ANY 'hit' AND SEARCH('NOT x:third')"""))
         assertEquals([[2L, 1L]], sql("""SELECT COUNT(*), COUNT(x) FROM ${reuse}
             WHERE SEARCH('payload.s:hit OR x:other')"""))
         assertEquals([[3L, 2L]], sql("""SELECT COUNT(*), COUNT(payload['s']) FROM ${reuse}
