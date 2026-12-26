@@ -108,10 +108,10 @@ public class BackupHandler extends MasterDaemon implements Writable {
 
     private Env env;
 
-    // map to store backup info, key is label name, value is the BackupJob
+    // map to store backup info, key is (dbId, label name), value is the BackupJob
     // this map not present in persist && only in fe memory
     // one table only keep one snapshot info, only keep last
-    private final Map<String, BackupJob> localSnapshots = new HashMap<>();
+    private final Map<Pair<Long, String>, BackupJob> localSnapshots = new HashMap<>();
     private ReadWriteLock localSnapshotsLock = new ReentrantReadWriteLock();
 
     public BackupHandler() {
@@ -682,14 +682,14 @@ public class BackupHandler extends MasterDaemon implements Writable {
             return;
         }
 
-        List<String> removedLabels = Lists.newArrayList();
+        List<AbstractJob> removedJobs = Lists.newArrayList();
         jobLock.lock();
         try {
             Deque<AbstractJob> jobs = dbIdToBackupOrRestoreJobs.computeIfAbsent(dbId, k -> Lists.newLinkedList());
             while (jobs.size() >= Config.max_backup_restore_job_num_per_db) {
                 AbstractJob removedJob = jobs.removeFirst();
                 if (removedJob instanceof BackupJob && ((BackupJob) removedJob).isLocalSnapshot()) {
-                    removedLabels.add(removedJob.getLabel());
+                    removedJobs.add(removedJob);
                 }
             }
             AbstractJob lastJob = jobs.peekLast();
@@ -708,11 +708,11 @@ public class BackupHandler extends MasterDaemon implements Writable {
             // Save snapshot to local repo, when reload backupHandler from image.
             BackupJob backupJob = (BackupJob) job;
             if (backupJob.isLocalSnapshot()) {
-                addSnapshot(backupJob.getLabel(), backupJob);
+                addSnapshot(backupJob.getDbId(), backupJob.getLabel(), backupJob);
             }
         }
-        for (String label : removedLabels) {
-            removeSnapshot(label);
+        for (AbstractJob removedJob : removedJobs) {
+            removeSnapshot(removedJob.getDbId(), removedJob.getLabel());
         }
     }
 
@@ -969,33 +969,33 @@ public class BackupHandler extends MasterDaemon implements Writable {
         return false;
     }
 
-    public void addSnapshot(String labelName, BackupJob backupJob) {
+    public void addSnapshot(long dbId, String labelName, BackupJob backupJob) {
         assert backupJob.isFinished();
 
-        LOG.info("add snapshot {} to local repo", labelName);
+        LOG.info("add snapshot {} of db {} to local repo", labelName, dbId);
         localSnapshotsLock.writeLock().lock();
         try {
-            localSnapshots.put(labelName, backupJob);
+            localSnapshots.put(Pair.of(dbId, labelName), backupJob);
         } finally {
             localSnapshotsLock.writeLock().unlock();
         }
     }
 
-    public void removeSnapshot(String labelName) {
-        LOG.info("remove snapshot {} from local repo", labelName);
+    public void removeSnapshot(long dbId, String labelName) {
+        LOG.info("remove snapshot {} of db {} from local repo", labelName, dbId);
         localSnapshotsLock.writeLock().lock();
         try {
-            localSnapshots.remove(labelName);
+            localSnapshots.remove(Pair.of(dbId, labelName));
         } finally {
             localSnapshotsLock.writeLock().unlock();
         }
     }
 
-    public Snapshot getSnapshot(String labelName) {
+    public Snapshot getSnapshot(long dbId, String labelName) {
         BackupJob backupJob;
         localSnapshotsLock.readLock().lock();
         try {
-            backupJob = localSnapshots.get(labelName);
+            backupJob = localSnapshots.get(Pair.of(dbId, labelName));
         } finally {
             localSnapshotsLock.readLock().unlock();
         }
