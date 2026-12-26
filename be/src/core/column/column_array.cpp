@@ -636,6 +636,11 @@ void ColumnArray::insert_range_from_ignore_overflow(const IColumn& src, size_t s
                                std::to_string(src_concrete.get_offsets().size()));
     }
 
+    // Only skip zero rows. An empty array still needs an offset.
+    if (length == 0) {
+        return;
+    }
+
     size_t nested_offset = src_concrete.offset_at(start);
     size_t nested_length = src_concrete.get_offsets()[start + length - 1] - nested_offset;
 

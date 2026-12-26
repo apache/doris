@@ -414,6 +414,11 @@ void ColumnDecimal<T>::insert_data(const char* src, size_t /*length*/) {
 
 template <PrimitiveType T>
 void ColumnDecimal<T>::insert_many_from(const IColumn& src, size_t position, size_t length) {
+    // Avoid binding vals[position] when the source can be empty.
+    if (length == 0) {
+        return;
+    }
+
     auto old_size = data.size();
     data.resize(old_size + length);
     auto& vals = assert_cast<const Self&>(src).get_data();
