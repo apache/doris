@@ -29,12 +29,10 @@
 #include <string>
 
 #include "agent/be_exec_version_manager.h"
-#include "common/config.h"
 #include "common/status.h"
 #include "core/column/column_const.h"
 #include "exec/exchange/exchange_writer.h"
 #include "exec/exchange/local_exchange_sink_operator.h"
-#include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/operator/exchange_sink_buffer.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/sort_source_operator.h"
@@ -45,9 +43,7 @@
 #include "exec/sink/tablet_sink_hash_partitioner.h"
 #include "exprs/vexpr.h"
 #include "format/transformer/merge_partitioner.h"
-#include "runtime/exec_env.h"
 #include "runtime/runtime_profile.h"
-#include "service/backend_options.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -229,8 +225,7 @@ void ExchangeSinkLocalState::_create_channels() {
         const auto& fragment_instance_id = p._dests[i].fragment_instance_id;
         if (!fragment_id_to_channel_index.contains(fragment_instance_id.lo)) {
             channels.push_back(std::make_shared<Channel>(this, p._dests[i].brpc_server,
-                                                         fragment_instance_id, p._dest_node_id,
-                                                         p._get_local_receiver(i)));
+                                                         fragment_instance_id, p._dest_node_id));
             fragment_id_to_channel_index.emplace(fragment_instance_id.lo, channels.size() - 1);
 
             if (fragment_instance_id.hi != -1 && fragment_instance_id.lo != -1) {
@@ -332,7 +327,6 @@ ExchangeSinkOperatorX::ExchangeSinkOperatorX(
           _row_desc(row_desc),
           _part_type(sink.output_partition.type),
           _dests(destinations),
-          _local_receivers(destinations.size()),
           _dest_node_id(sink.dest_node_id),
           _transfer_large_data_by_brpc(config::transfer_large_data_by_brpc),
           _tablet_sink_schema(sink.tablet_sink_schema),
@@ -414,29 +408,6 @@ Status ExchangeSinkOperatorX::prepare(RuntimeState* state) {
 
     _init_sink_buffer();
     return Status::OK();
-}
-
-std::shared_ptr<VDataStreamRecvr> ExchangeSinkOperatorX::_get_local_receiver(size_t index) {
-    const auto& dest = _dests[index];
-    const auto& addr = dest.brpc_server;
-    if (!_state->enable_local_exchange() || addr.hostname != BackendOptions::get_localhost() ||
-        addr.port != config::brpc_port) {
-        return nullptr;
-    }
-
-    // Two catalogs can dispatch separate prepare RPCs to the same BE. If the receiver
-    // is still missing, use BRPC after the execution barrier. All senders must agree
-    // because the shared RPC buffer expects an EOS from every sender for this destination.
-    auto& local = _local_receivers[index];
-    std::call_once(local.initialized, [&] {
-        auto st = _state->exec_env()->vstream_mgr()->find_recvr(dest.fragment_instance_id,
-                                                                _dest_node_id, &local.recvr);
-        if (!st.ok()) {
-            VLOG_QUERY << "Query " << print_id(_state->query_id())
-                       << " falling back to BRPC: " << st;
-        }
-    });
-    return local.recvr;
 }
 
 void ExchangeSinkOperatorX::_init_sink_buffer() {

@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/config.h"
 #include "common/global_types.h"
 #include "common/logging.h"
 #include "common/status.h"
@@ -46,6 +47,7 @@
 #include "exec/sink/vtablet_finder.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/runtime_profile.h"
+#include "service/backend_options.h"
 #include "storage/tablet_info.h"
 #include "util/brpc_closure.h"
 #include "util/uid_util.h"
@@ -107,14 +109,13 @@ public:
     // how much tuple data is getting accumulated before being sent; it only applies
     // when data is added via add_row() and not sent directly via send_batch().
     Channel(ExchangeSinkLocalState* parent, TNetworkAddress brpc_dest,
-            TUniqueId fragment_instance_id, PlanNodeId dest_node_id,
-            std::shared_ptr<VDataStreamRecvr> local_recvr = nullptr)
+            TUniqueId fragment_instance_id, PlanNodeId dest_node_id)
             : _parent(parent),
               _fragment_instance_id(std::move(fragment_instance_id)),
               _dest_node_id(dest_node_id),
               _brpc_dest_addr(std::move(brpc_dest)),
-              _is_local(local_recvr != nullptr),
-              _local_recvr(std::move(local_recvr)),
+              _is_local((_brpc_dest_addr.hostname == BackendOptions::get_localhost()) &&
+                        (_brpc_dest_addr.port == config::brpc_port)),
               _serializer(_parent, _is_local) {}
 
     virtual ~Channel() = default;
@@ -178,6 +179,7 @@ private:
     Status _send_current_block(bool eos);
 
     MOCK_FUNCTION Status _init_brpc_stub(RuntimeState* state);
+    MOCK_FUNCTION Status _find_local_recvr(RuntimeState* state);
 
     Status _recvr_status() const {
         if (_local_recvr && !_local_recvr->is_closed()) {
