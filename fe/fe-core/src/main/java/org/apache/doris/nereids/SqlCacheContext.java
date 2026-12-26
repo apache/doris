@@ -268,7 +268,8 @@ public class SqlCacheContext {
                                 && ((OlapTable) tableIf).isPartitionedTable()
                                 ? new OlapTableSqlCacheVersion((OlapTable) tableIf, version) : null,
                         tableIf instanceof OlapTable ? ((OlapTable) tableIf).getBaseIndexId() : -1L,
-                        tableIf instanceof OlapTable ? ((OlapTable) tableIf).getBaseSchemaVersion() : -1
+                        tableIf instanceof OlapTable ? ((OlapTable) tableIf).getBaseSchemaVersion() : -1,
+                        tableIf instanceof OlapTable ? ((OlapTable) tableIf).getSqlCacheTopologyVersion() : -1L
                 )
         );
     }
@@ -720,10 +721,16 @@ public class SqlCacheContext {
         public final OlapTableSqlCacheVersion olapVersion;
         public final long baseIndexId;
         public final int schemaVersion;
+        public final long sqlCacheTopologyVersion;
+
+        public TableVersion(long id, long version, TableType type, ConnectorSqlCacheVersion sqlCacheVersion,
+                OlapTableSqlCacheVersion olapVersion, long baseIndexId, int schemaVersion) {
+            this(id, version, type, sqlCacheVersion, olapVersion, baseIndexId, schemaVersion, -1L);
+        }
 
         public TableVersion(long id, long version, TableType type, ConnectorSqlCacheVersion sqlCacheVersion,
                 OlapTableSqlCacheVersion olapVersion) {
-            this(id, version, type, sqlCacheVersion, olapVersion, -1L, -1);
+            this(id, version, type, sqlCacheVersion, olapVersion, -1L, -1, -1L);
         }
 
         public TableVersion(long id, long version, TableType type, ConnectorSqlCacheVersion sqlCacheVersion) {

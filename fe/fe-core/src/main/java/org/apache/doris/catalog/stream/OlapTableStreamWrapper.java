@@ -24,10 +24,13 @@ import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
+import org.apache.doris.rpc.RpcException;
 import org.apache.doris.statistics.analysis.TableStatsMeta;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TPrimitiveType;
@@ -207,6 +210,37 @@ public class OlapTableStreamWrapper extends OlapTable {
     }
 
     // override all partition methods, olap table stream inherit all partitions from base table
+    @Override
+    public Map<Long, PartitionItem> getOriginPartitions(CatalogRelation scan) {
+        return baseTable.getOriginPartitions(scan);
+    }
+
+    @Override
+    public long getPartitionTopologyVersion() {
+        return baseTable.getPartitionTopologyVersion();
+    }
+
+    @Override
+    public long getSqlCacheTopologyVersion() {
+        return baseTable.getSqlCacheTopologyVersion();
+    }
+
+    @Override
+    public Object getPartitionMetaVersion(CatalogRelation scan) throws RpcException {
+        return baseTable.getPartitionMetaVersion(scan);
+    }
+
+    @Override
+    public long getPartitionMetaLoadTimeMillis(CatalogRelation scan) {
+        return baseTable.getPartitionMetaLoadTimeMillis(scan);
+    }
+
+    @Override
+    public Pair<Object, Map<Long, PartitionItem>> getOriginPartitionsWithVersion(CatalogRelation scan)
+            throws RpcException {
+        return baseTable.getOriginPartitionsWithVersion(scan);
+    }
+
     @Override
     public Partition getPartition(String partitionName) {
         return baseTable.getPartition(partitionName);

@@ -1014,6 +1014,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 RecoverInfo recoverInfo = new RecoverInfo(db.getId(), table.getId(),
                                                     -1L, "", table.getName(), newTableName, "", "");
                 Env.getCurrentEnv().getEditLog().logRecoverTable(recoverInfo);
+                Env.getCurrentEnv().onTableChanged(table);
             }
             // Only olap table need recover dynamic partition, other table like jdbc odbc view.. do not need it
             if (table.isManagedTable()) {

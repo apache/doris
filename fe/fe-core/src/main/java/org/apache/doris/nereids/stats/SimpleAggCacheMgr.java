@@ -26,6 +26,9 @@ import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.ThreadPoolManager;
+import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.planner.Planner;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -42,6 +45,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.checkerframework.checker.nullness.qual.NonNull;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -150,7 +154,6 @@ public class SimpleAggCacheMgr {
         private final ColumnMinMax minMax;
         private final long version;
         private final long versionTime;
-        // Strong reference keeps the weak-value revision cell alive in tableRevisions while cached.
         private final AtomicLong revisionCell;
         private final long revision;
 
@@ -176,7 +179,7 @@ public class SimpleAggCacheMgr {
         }
 
         boolean isStale() {
-            return revisionCell.get() != revision;
+            return revisionCell != null && revisionCell.get() != revision;
         }
     }
 
@@ -212,7 +215,7 @@ public class SimpleAggCacheMgr {
         }
 
         boolean isStale() {
-            return revisionCell.get() != revision;
+            return revisionCell != null && revisionCell.get() != revision;
         }
     }
 
@@ -223,9 +226,9 @@ public class SimpleAggCacheMgr {
 
     private final AsyncLoadingCache<ColumnMinMaxKey, Optional<CacheValue>> cache;
     private final AsyncLoadingCache<Long, Optional<RowCountValue>> rowCountCache;
-    // Per-table freshness fence for O(1) lock-scoped invalidation (e.g. Cloud restore replay
-    // where table visibleVersion is pushed asynchronously). Weak values are automatically reclaimed
-    // once no cached entry or in-flight loader references the cell.
+    // Per-table freshness fence for O(1) lock-scoped invalidation without scanning up to
+    // Config.stats_cache_size entries. Weak values are automatically reclaimed once no cached
+    // entry or in-flight loader references the cell.
     private final Cache<Long, AtomicLong> tableRevisions = Caffeine.newBuilder().weakValues().build();
 
     /**
@@ -265,6 +268,11 @@ public class SimpleAggCacheMgr {
     }
 
     @VisibleForTesting
+    public void putMinMaxForTest(ColumnMinMaxKey key, ColumnMinMax value, long version, long versionTime) {
+        putStatsForTest(key, value, version, versionTime);
+    }
+
+    @VisibleForTesting
     public void putRowCountForTest(long tableId, long rowCount, long version, long versionTime) {
         AtomicLong cell = getOrCreateRevisionCell(tableId);
         rowCountCache.put(tableId, CompletableFuture.completedFuture(
@@ -274,6 +282,11 @@ public class SimpleAggCacheMgr {
     @VisibleForTesting
     public boolean hasCachedStatsForTest(ColumnMinMaxKey key) {
         return cache != null && cache.asMap().containsKey(key);
+    }
+
+    @VisibleForTesting
+    public boolean hasMinMaxForTest(ColumnMinMaxKey key) {
+        return hasCachedStatsForTest(key);
     }
 
     @VisibleForTesting
@@ -399,13 +412,10 @@ public class SimpleAggCacheMgr {
     }
 
     /**
-     * Evict all cached simple aggregate values for a table.
+     * Invalidate all cached simple aggregate values for a table in O(1) via revision fencing.
      */
     public void invalidateTable(long tableId) {
         invalidateTableRevision(tableId);
-        if (cache != null) {
-            cache.synchronous().asMap().keySet().removeIf(key -> key.getTableId() == tableId);
-        }
     }
 
     /** Single-pass eviction for a batch of modified tables. */
@@ -601,6 +611,23 @@ public class SimpleAggCacheMgr {
     }
 
     /**
+     * Verify that the executed internal query bound only the expected table ID, guarding against
+     * concurrent table rename/swap races between SQL generation and name binding.
+     */
+    @VisibleForTesting
+    public static boolean boundExpectedTable(Planner planner, long expectedTableId) {
+        if (!(planner instanceof NereidsPlanner)) {
+            return false;
+        }
+        StatementContext statementContext = ((NereidsPlanner) planner).getStatementContext();
+        if (statementContext == null) {
+            return false;
+        }
+        Collection<TableIf> boundTables = statementContext.getTables().values();
+        return boundTables.size() == 1 && boundTables.iterator().next().getId() == expectedTableId;
+    }
+
+    /**
      * Async cache loader that issues internal SQL queries to compute exact min/max.
      */
     protected static final class CacheLoader
@@ -661,6 +688,9 @@ public class SimpleAggCacheMgr {
             try (AutoCloseConnectContext r = buildConnectContext()) {
                 StmtExecutor stmtExecutor = new StmtExecutor(r.connectContext, sql);
                 rows = stmtExecutor.executeInternalQuery();
+                if (!boundExpectedTable(stmtExecutor.planner(), olapTable.getId())) {
+                    return Optional.empty();
+                }
             }
             if (rows == null || rows.isEmpty()) {
                 return Optional.empty();
@@ -679,10 +709,7 @@ public class SimpleAggCacheMgr {
             // Definitive check: compare version before and after the query.
             // A same-millisecond write would not be caught by versionTime alone but shows up here.
             long versionAfter = olapTable.getVisibleVersion();
-            if (versionAfter != versionBefore) {
-                return Optional.empty();
-            }
-            if (revisionCell.get() != revisionBefore) {
+            if (versionAfter != versionBefore || revisionCell.get() != revisionBefore) {
                 return Optional.empty();
             }
             return Optional.of(new CacheValue(
@@ -736,6 +763,9 @@ public class SimpleAggCacheMgr {
             try (AutoCloseConnectContext r = buildConnectContext()) {
                 StmtExecutor stmtExecutor = new StmtExecutor(r.connectContext, sql);
                 rows = stmtExecutor.executeInternalQuery();
+                if (!boundExpectedTable(stmtExecutor.planner(), olapTable.getId())) {
+                    return Optional.empty();
+                }
             }
             if (rows == null || rows.isEmpty()) {
                 return Optional.empty();
@@ -753,10 +783,7 @@ public class SimpleAggCacheMgr {
             // Definitive check: compare version before and after the query.
             // A same-millisecond write would not be caught by versionTime alone but shows up here.
             long versionAfter = olapTable.getVisibleVersion();
-            if (versionAfter != versionBefore) {
-                return Optional.empty();
-            }
-            if (revisionCell.get() != revisionBefore) {
+            if (versionAfter != versionBefore || revisionCell.get() != revisionBefore) {
                 return Optional.empty();
             }
             return Optional.of(new RowCountValue(count, versionAfter, versionTimeBefore, revisionCell, revisionBefore));
