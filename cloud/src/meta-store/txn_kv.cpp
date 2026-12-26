@@ -125,43 +125,52 @@ static std::tuple<fdb_bool_t, int> apply_key_selector(RangeKeySelector selector)
 }
 
 int FdbTxnKv::init() {
-    network_ = std::make_shared<fdb::Network>();
-    int ret = network_->init();
+    // FoundationDB accepts values in [1, 1024] on Unix.
+    if (client_threads_ < 1 || client_threads_ > 1024) {
+        LOG(WARNING) << "invalid fdb client_threads_per_version: " << client_threads_;
+        return 1;
+    }
+    int64_t client_threads = (config::enable_fdb_external_client_directory &&
+                              !config::fdb_external_client_directory.empty())
+                                     ? client_threads_
+                                     : 1;
+    auto network = std::make_shared<fdb::Network>(client_threads);
+    int ret = network->init();
     if (ret != 0) {
         LOG(WARNING) << "failed to init network";
         return ret;
     }
-    database_ = std::make_shared<fdb::Database>(network_, config::fdb_cluster_file_path,
-                                                FDBDatabaseOption {});
-    ret = database_->init();
+    auto database =
+            std::make_shared<fdb::Database>(std::move(network), config::fdb_cluster_file_path,
+                                            FDBDatabaseOption {}, client_threads);
+    ret = database->init();
     if (ret != 0) {
         LOG(WARNING) << "failed to init database";
         return ret;
     }
 
-    // Access the database to ensure the cluster file is valid, and eat the first cluster_version_changed error if any.
-    while (true) {
-        std::unique_ptr<Transaction> txn;
-        TxnErrorCode err = create_txn(&txn);
+    // Each handle connects independently. Retry cluster_version_changed on the same handle.
+    for (int64_t i = 0; i < client_threads; ++i) {
+        auto* handle = database->next_database();
+        TxnErrorCode err;
+        do {
+            fdb::Transaction txn(database);
+            err = txn.init(handle);
+            if (err != TxnErrorCode::TXN_OK) {
+                LOG(WARNING) << "failed to create fdb transaction on handle " << i << ": " << err;
+                return -1;
+            }
+            std::string value;
+            err = txn.get("\xff\xff/status/json", &value, true);
+        } while (err == TxnErrorCode::TXN_RETRYABLE_NOT_COMMITTED);
         if (err != TxnErrorCode::TXN_OK) {
-            LOG(WARNING) << "init fdb txn kv failed, create txn: " << err;
+            LOG(WARNING) << "failed to probe fdb database handle " << i << ": " << err;
             return -1;
         }
-
-        std::string status_json_key = "\xff\xff/status/json";
-        std::string value;
-        err = txn->get(status_json_key, &value, true);
-        if (err == TxnErrorCode::TXN_RETRYABLE_NOT_COMMITTED) {
-            continue;
-        }
-        if (err != TxnErrorCode::TXN_OK) {
-            LOG(WARNING) << "init fdb txn kv failed, get status json key: " << err;
-            return -1;
-        }
-
-        LOG(INFO) << "fdb txn kv is initialized";
-        return 0;
     }
+    database_ = std::move(database);
+    LOG(INFO) << "fdb txn kv is initialized";
+    return 0;
 }
 
 TxnErrorCode FdbTxnKv::create_txn(std::unique_ptr<Transaction>* txn) {
@@ -245,7 +254,7 @@ TxnErrorCode FdbTxnKv::get_partition_boundaries(std::vector<std::string>* bounda
 }
 
 double FdbTxnKv::get_client_thread_busyness() const {
-    return fdb_database_get_main_thread_busyness(database_->db());
+    return database_->get_client_thread_busyness();
 }
 
 TxnErrorCode Transaction::batch_scan(
@@ -395,7 +404,6 @@ int Network::init() {
 
     LOG(INFO) << "select fdb api version: " << fdb_get_max_api_version();
 
-    // Setup network thread
     if (config::enable_fdb_external_client_directory &&
         !config::fdb_external_client_directory.empty()) {
         err = fdb_network_set_option(FDB_NET_OPTION_EXTERNAL_CLIENT_DIRECTORY,
@@ -408,6 +416,24 @@ int Network::init() {
             return 1;
         }
         LOG(INFO) << "set fdb external client directory: " << config::fdb_external_client_directory;
+        if (client_threads_ > 1) {
+            err = fdb_network_set_option(FDB_NET_OPTION_CLIENT_THREADS_PER_VERSION,
+                                         reinterpret_cast<const uint8_t*>(&client_threads_),
+                                         sizeof(int64_t));
+            if (err) {
+                LOG(WARNING) << "failed to set fdb client_threads_per_version: " << client_threads_
+                             << ", err: " << fdb_get_error(err);
+                return 1;
+            }
+            err = fdb_network_set_option(FDB_NET_OPTION_CALLBACKS_ON_EXTERNAL_THREADS, nullptr, 0);
+            if (err) {
+                LOG(WARNING) << "failed to set fdb callbacks_on_external_threads, err: "
+                             << fdb_get_error(err);
+                return 1;
+            }
+            LOG(INFO) << "set fdb client_threads_per_version: " << client_threads_
+                      << ", callbacks_on_external_threads: true";
+        }
     }
 
     if (config::enable_fdb_locality_load_balance) {
@@ -488,49 +514,87 @@ void Network::stop() {
 // =============================================================================
 
 int Database::init() {
-    fdb_error_t err = fdb_create_database(cluster_file_path_.c_str(), &db_);
-    if (err) {
-        LOG(WARNING) << __PRETTY_FUNCTION__ << " fdb_create_database error: " << fdb_get_error(err)
-                     << " conf: " << cluster_file_path_;
-        return 1;
-    }
+    DCHECK_GE(client_threads_, 1);
+    databases_.reserve(client_threads_);
+    // The FDB multi-version client assigns successive handles to successive network threads.
+    for (int64_t i = 0; i < client_threads_; ++i) {
+        FDBDatabase* db = nullptr;
+        fdb_error_t err = fdb_create_database(cluster_file_path_.c_str(), &db);
+        if (err) {
+            LOG(WARNING) << __PRETTY_FUNCTION__
+                         << " fdb_create_database error: " << fdb_get_error(err)
+                         << " conf: " << cluster_file_path_;
+            return 1;
+        }
+        DORIS_CLOUD_DEFER {
+            if (db != nullptr) {
+                fdb_database_destroy(db);
+            }
+        };
 
-    if (config::enable_fdb_locality_load_balance) {
-        if (!config::fdb_zone_id.empty()) {
-            err = fdb_database_set_option(db_, FDB_DB_OPTION_MACHINE_ID,
-                                          (const uint8_t*)config::fdb_zone_id.c_str(),
-                                          config::fdb_zone_id.size());
-            if (err) {
-                LOG(WARNING) << "failed to set FDB_DB_OPTION_MACHINE_ID: " << fdb_get_error(err)
-                             << ", zone_id: " << config::fdb_zone_id;
-                return 1;
+        if (config::enable_fdb_locality_load_balance) {
+            if (!config::fdb_zone_id.empty()) {
+                err = fdb_database_set_option(db, FDB_DB_OPTION_MACHINE_ID,
+                                              (const uint8_t*)config::fdb_zone_id.c_str(),
+                                              config::fdb_zone_id.size());
+                if (err) {
+                    LOG(WARNING) << "failed to set FDB_DB_OPTION_MACHINE_ID: " << fdb_get_error(err)
+                                 << ", zone_id: " << config::fdb_zone_id;
+                    return 1;
+                }
+                LOG(INFO) << "set FDB_DB_OPTION_MACHINE_ID (zone_id): " << config::fdb_zone_id;
             }
-            LOG(INFO) << "set FDB_DB_OPTION_MACHINE_ID (zone_id): " << config::fdb_zone_id;
-        }
-        if (!config::fdb_dc_id.empty()) {
-            err = fdb_database_set_option(db_, FDB_DB_OPTION_DATACENTER_ID,
-                                          (const uint8_t*)config::fdb_dc_id.c_str(),
-                                          config::fdb_dc_id.size());
-            if (err) {
-                LOG(WARNING) << "failed to set FDB_DB_OPTION_DATACENTER_ID: " << fdb_get_error(err)
-                             << ", dc_id: " << config::fdb_dc_id;
-                return 1;
+            if (!config::fdb_dc_id.empty()) {
+                err = fdb_database_set_option(db, FDB_DB_OPTION_DATACENTER_ID,
+                                              (const uint8_t*)config::fdb_dc_id.c_str(),
+                                              config::fdb_dc_id.size());
+                if (err) {
+                    LOG(WARNING) << "failed to set FDB_DB_OPTION_DATACENTER_ID: "
+                                 << fdb_get_error(err) << ", dc_id: " << config::fdb_dc_id;
+                    return 1;
+                }
+                LOG(INFO) << "set FDB_DB_OPTION_DATACENTER_ID (dc_id): " << config::fdb_dc_id;
             }
-            LOG(INFO) << "set FDB_DB_OPTION_DATACENTER_ID (dc_id): " << config::fdb_dc_id;
         }
+        databases_.push_back(db);
+        db = nullptr;
     }
 
     return 0;
+}
+
+Database::~Database() {
+    // Keep the network alive until every database handle has been destroyed.
+    for (auto* db : databases_) {
+        fdb_database_destroy(db);
+    }
+}
+
+FDBDatabase* Database::next_database() {
+    DCHECK(!databases_.empty());
+    if (databases_.size() == 1) {
+        return databases_.front();
+    }
+    const auto index = next_database_index_.fetch_add(1, std::memory_order_relaxed);
+    return databases_[index % databases_.size()];
+}
+
+double Database::get_client_thread_busyness() const {
+    double busyness = 0;
+    for (auto* db : databases_) {
+        busyness = std::max(busyness, fdb_database_get_main_thread_busyness(db));
+    }
+    return busyness;
 }
 
 // =============================================================================
 // Impl of Transaction
 // =============================================================================
 
-TxnErrorCode Transaction::init() {
+TxnErrorCode Transaction::init(FDBDatabase* handle) {
     // TODO: process opt
-    fdb_error_t err = fdb_database_create_transaction(db_->db(), &txn_);
-    TEST_SYNC_POINT_CALLBACK("transaction:init:create_transaction_err", &err);
+    fdb_error_t err = fdb_database_create_transaction(handle, &txn_);
+    TEST_SYNC_POINT_CALLBACK("transaction:init:create_transaction_err", &err, handle);
     if (err) {
         LOG(WARNING) << __PRETTY_FUNCTION__
                      << " fdb_database_create_transaction error:" << fdb_get_error(err);
