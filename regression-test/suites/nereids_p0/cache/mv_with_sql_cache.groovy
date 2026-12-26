@@ -43,8 +43,6 @@ suite("mv_with_sql_cache") {
         sql """ADMIN SET ALL FRONTENDS CONFIG ('sql_cache_manage_num' = '100000')"""
         sql "set enable_nereids_planner=true"
         sql "set enable_fallback_to_original_planner=false"
-        sql "set enable_sql_cache=true"
-        sql "set enable_strong_consistency_read=true"
 
         def assertHasCache = { String sqlStr ->
             try {
@@ -74,6 +72,9 @@ suite("mv_with_sql_cache") {
         }
 
         def retryTestSqlCache = { int executeTimes, long intervalMillis, Closure<Integer> closure ->
+            // Each extraThread opens a new JDBC session and does not inherit the parent session's SETs.
+            sql "set enable_sql_cache=true"
+            sql "set enable_strong_consistency_read=true"
             Throwable throwable = null
             for (int i = 1; i <= executeTimes; ++i) {
                 try {
