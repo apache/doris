@@ -777,12 +777,14 @@ TEST(VIcebergTableWriterTest, GrowRoutesOnlyForKeysInThisBlock) {
     }
 }
 
-TEST(VIcebergTableWriterTest, BypassFullProbesAndWideKeysWithoutReplayingRows) {
-    // Nine INT keys with the same initial slot. Repeat the first key before and after
-    // exhausting the probe window, and revisit the uncached key in between.
-    const std::array<Int32, 13> keys {0, 0, 170, 422, 568, 577, 1221, 1256, 1282, 1337, 0, 1337, 0};
-    const std::vector<std::vector<Int64>> groups {{0, 1, 10, 12}, {2}, {3}, {4}, {5}, {6}, {7}, {8},
-                                                  {9, 11}};
+TEST(VIcebergTableWriterTest, ReuseOverflowRoutesAndBypassWideKeysWithoutReplayingRows) {
+    // All INT keys start at slot zero. After eight primary entries, 1337 and 1612
+    // use different overflow slots. 2203 replaces 1337, which must then be resolved
+    // again without losing its earlier rows or disturbing the primary entry for 0.
+    const std::array<Int32, 18> keys {0,    0,    170,  422,  568,  577,  1221, 1256, 1282,
+                                      1337, 1612, 1337, 1612, 2203, 2203, 1337, 1337, 0};
+    const std::vector<std::vector<Int64>> groups {
+            {0, 1, 17}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9, 11, 15, 16}, {10, 12}, {13, 14}};
     auto type = std::make_shared<DataTypeInt32>();
     for (int width : {1, 8, 9}) {
         SCOPED_TRACE(width);
@@ -833,8 +835,10 @@ TEST(VIcebergTableWriterTest, BypassFullProbesAndWideKeysWithoutReplayingRows) {
         for (size_t i = 0; i < groups.size(); ++i) {
             EXPECT_EQ(groups[i], writers[i]->ids);
         }
-        EXPECT_EQ(width == 9 ? 4 : 1, writers.front()->checks);
-        EXPECT_EQ(width == 8 ? 1 : 2, writers.back()->checks);
+        EXPECT_EQ(width == 9 ? 3 : 1, writers.front()->checks);
+        EXPECT_EQ(width == 9 ? 4 : (width == 1 ? 2 : 1), writers[8]->checks);
+        EXPECT_EQ(width == 9 ? 2 : 1, writers[9]->checks);
+        EXPECT_EQ(width == 9 ? 2 : 1, writers[10]->checks);
     }
 }
 

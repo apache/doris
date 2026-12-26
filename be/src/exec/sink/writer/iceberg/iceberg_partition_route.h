@@ -130,7 +130,10 @@ public:
             hash = PartitionRouteHash {fields}(row);
             tag = static_cast<uint32_t>(hash);
         }
-        // Bound work even on a full table. Keep existing hits when a probe runs out.
+        // The tag is the entire non-null INT key. Tuple hashes only filter candidates.
+        auto matches = [&](const Slot& slot) {
+            return slot.tag == tag && (_int_keys || PartitionRouteEqual {fields}(slot.row, row));
+        };
         for (size_t i = 0; i < MAX_PROBES; ++i) {
             auto& slot = _slots[(hash + i) % _slots.size()];
             if (!slot.positions) {
@@ -138,18 +141,25 @@ public:
                 slot.tag = tag;
                 return &slot;
             }
-            // The tag is the entire non-null INT key. Tuple hashes only filter candidates.
-            if (slot.tag == tag && (_int_keys || PartitionRouteEqual {fields}(slot.row, row))) {
+            if (matches(slot)) {
                 return &slot;
             }
         }
-        return nullptr;
+
+        // Give hot keys outside the probe window a second chance without evicting
+        // primary entries. Use different hash bits for keys sharing a starting slot.
+        auto& overflow = _overflow[(hash / _slots.size()) % _overflow.size()];
+        if (!overflow.positions || !matches(overflow)) {
+            overflow = {.row = row, .tag = tag};
+        }
+        return &overflow;
     }
 
 private:
-    // Two KiB of slots on 64-bit builds, independent of block size and writer limits.
+    // Fixed storage independent of block size and writer limits.
     static constexpr size_t MAX_PROBES = 8;
     std::array<Slot, 128> _slots;
+    std::array<Slot, 8> _overflow;
     Slot _null_slot;
     std::array<PartitionRouteField, 8> _fields {};
     size_t _field_count = 0;
