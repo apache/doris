@@ -118,6 +118,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalBlackholeSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEProducer;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalConnectorTableSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDictionarySink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
@@ -218,6 +219,8 @@ import org.apache.doris.planner.UnionNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.StatisticConstants;
+import org.apache.doris.statistics.model.ColumnStatistic;
+import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.tablefunction.FileTableValuedFunction;
 import org.apache.doris.tablefunction.HdfsTableValuedFunction;
 import org.apache.doris.tablefunction.HttpTableValuedFunction;
@@ -1322,16 +1325,116 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             aggregationNode.setSortByGroupKey(null);
         }
         setPlanRoot(inputPlanFragment, aggregationNode, aggregate);
+        SessionVariable sv = ConnectContext.get().getSessionVariable();
         if (aggregate.getStats() != null) {
             aggregationNode.setCardinality((long) aggregate.getStats().getRowCount());
+            if (aggregate.getAggPhase() == AggPhase.LOCAL
+                    && aggregate.getAggMode() == AggMode.INPUT_TO_BUFFER
+                    && aggregate.isMaybeUsingStream()
+                    && sv.isEnableLocalShufflePlanner()
+                    && !sv.enableLocalExchangeBeforeStreamingAgg
+                    && sv.streamingAggPassthroughNdvThreshold > 0) {
+                setEstimatedKnownGroupCount(aggregate, aggregationNode);
+            }
         }
         updateLegacyPlanIdToPhysicalPlan(inputPlanFragment.getPlanRoot(), aggregate);
 
-        if (ConnectContext.get().getSessionVariable().getEnableQueryCache()) {
+        if (sv.getEnableQueryCache()) {
             setQueryCacheCandidate(aggregate, aggregationNode);
         }
 
         return inputPlanFragment;
+    }
+
+    /**
+     * Record a conservative upper bound on the group count only when every grouping key is a
+     * direct physical table column (possibly through Project column/alias passthrough and Filter)
+     * backed by a catalog scan with known column statistics. Uses the undiscounted product of
+     * scan-level column NDVs (including NULL if present) so multi-column discounting, correlated
+     * filter selectivity, derived expressions, and scan virtual columns conservatively keep HASH.
+     */
+    private void setEstimatedKnownGroupCount(
+            PhysicalHashAggregate<? extends Plan> aggregate, AggregationNode aggregationNode) {
+        List<Expression> groupByExpressions = aggregate.getGroupByExpressions();
+        if (groupByExpressions.isEmpty() || !(aggregate.child(0) instanceof AbstractPhysicalPlan)) {
+            return;
+        }
+        Set<Slot> slots = new HashSet<>();
+        for (Expression groupByExpr : groupByExpressions) {
+            if (!(groupByExpr instanceof Slot)) {
+                return;
+            }
+            slots.add((Slot) groupByExpr);
+        }
+        AbstractPhysicalPlan current = (AbstractPhysicalPlan) aggregate.child(0);
+        while (true) {
+            if (current instanceof PhysicalProject) {
+                PhysicalProject<?> project = (PhysicalProject<?>) current;
+                Map<Slot, Expression> projectMap = new HashMap<>();
+                for (NamedExpression proj : project.getProjects()) {
+                    projectMap.put(proj.toSlot(), proj instanceof Alias ? ((Alias) proj).child() : proj);
+                }
+                Set<Slot> nextSlots = new HashSet<>();
+                for (Slot slot : slots) {
+                    Expression mapped = projectMap.get(slot);
+                    if (mapped != null) {
+                        if (!(mapped instanceof Slot)) {
+                            return;
+                        }
+                        nextSlots.add((Slot) mapped);
+                    } else {
+                        nextSlots.add(slot);
+                    }
+                }
+                slots = nextSlots;
+                if (!(project.child(0) instanceof AbstractPhysicalPlan)) {
+                    return;
+                }
+                current = (AbstractPhysicalPlan) project.child(0);
+            } else if (current instanceof PhysicalFilter) {
+                if (!(current.child(0) instanceof AbstractPhysicalPlan)) {
+                    return;
+                }
+                current = (AbstractPhysicalPlan) current.child(0);
+            } else {
+                break;
+            }
+        }
+        if (!(current instanceof PhysicalCatalogRelation)) {
+            return;
+        }
+        Set<ExprId> virtualSlotIds = Collections.emptySet();
+        if (current instanceof PhysicalOlapScan) {
+            List<NamedExpression> virtualCols = ((PhysicalOlapScan) current).getVirtualColumns();
+            if (!virtualCols.isEmpty()) {
+                virtualSlotIds = virtualCols.stream()
+                        .map(NamedExpression::getExprId)
+                        .collect(Collectors.toSet());
+            }
+        }
+        Statistics scanStats = current.getStats();
+        if (scanStats == null) {
+            return;
+        }
+        long threshold = ConnectContext.get().getSessionVariable().streamingAggPassthroughNdvThreshold;
+        double jointNdvUpperBound = 1.0;
+        for (Slot slot : slots) {
+            if (!(slot instanceof SlotReference)
+                    || !((SlotReference) slot).getOriginalColumn().isPresent()
+                    || virtualSlotIds.contains(slot.getExprId())) {
+                return;
+            }
+            ColumnStatistic colStats = scanStats.findColumnStatistics(slot);
+            if (colStats == null || colStats.isUnKnown() || colStats.ndv < 0) {
+                return;
+            }
+            double distinctWithNull = Math.max(1.0, colStats.ndv + (colStats.numNulls != 0 ? 1.0 : 0.0));
+            jointNdvUpperBound *= distinctWithNull;
+            if (!Double.isFinite(jointNdvUpperBound) || jointNdvUpperBound > threshold) {
+                return;
+            }
+        }
+        aggregationNode.setEstimatedKnownGroupCount(jointNdvUpperBound);
     }
 
     /** Match only row-count aggregates over an unfiltered external file TVF. */
