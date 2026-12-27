@@ -31,13 +31,13 @@ suite("test_match_query_cache_key", "p0") {
         DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num"="1")
     """
-    // The BE may not have the analyzer yet. A failed INSERT writes nothing, so it can be retried.
+    // The BE may not have the analyzer yet.
     for (int i = 0; ; i++) {
         try {
             sql "INSERT INTO test_match_query_cache_key VALUES (1, 'a,b1 c'), (2, 'a1 b,c')"
             break
         } catch (Exception e) {
-            if (i == 30) {
+            if (i == 30 || !e.message.contains("Policy not found")) {
                 throw e
             }
             sleep(1000)
@@ -60,4 +60,9 @@ suite("test_match_query_cache_key", "p0") {
         order_qt_phrase_first "SELECT id FROM test_match_query_cache_key WHERE txt MATCH_PHRASE_EDGE 'a,b1 c'"
         order_qt_phrase_second "SELECT id FROM test_match_query_cache_key WHERE txt MATCH_PHRASE_EDGE 'a1 b,c'"
     }
+
+    // All suites share the limit of 100 index policies, so give these back.
+    sql "DROP TABLE test_match_query_cache_key"
+    sql "DROP INVERTED INDEX ANALYZER match_cache_key_analyzer"
+    sql "DROP INVERTED INDEX TOKENIZER match_cache_key_tokenizer"
 }
