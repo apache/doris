@@ -26,6 +26,7 @@ suite("test_ivm_agg_not_null_group_delete") {
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_expr_over_agg"""
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_variant_agg"""
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_struct_agg"""
+    sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_domain_expr"""
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_nn_scalar_max"""
     sql """DROP TABLE IF EXISTS ivm_nn_agg_src"""
 
@@ -101,7 +102,16 @@ suite("test_ivm_agg_not_null_group_delete") {
         BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
         DISTRIBUTED BY HASH(k) BUCKETS 1
         PROPERTIES ('replication_num' = '1')
-        AS SELECT k, named_struct('lo', MIN(n)) AS s FROM ivm_nn_agg_src GROUP BY k
+        AS SELECT k, named_struct('lo', MIN(n), 'av', AVG(n)) AS s FROM ivm_nn_agg_src GROUP BY k
+    """
+    sql """
+        CREATE MATERIALIZED VIEW ivm_nn_domain_expr
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES ('replication_num' = '1')
+        AS SELECT k, DATE_SUB(MAX(d), INTERVAL 1 DAY) AS prev_d,
+                  IF(k > 0, from_days(MIN(n)), NULL) AS fd
+           FROM ivm_nn_agg_src GROUP BY k
     """
     sql """
         CREATE MATERIALIZED VIEW ivm_nn_scalar_max
@@ -119,6 +129,7 @@ suite("test_ivm_agg_not_null_group_delete") {
         "ivm_nn_expr_over_agg",
         "ivm_nn_variant_agg",
         "ivm_nn_struct_agg",
+        "ivm_nn_domain_expr",
         "ivm_nn_scalar_max"
     ]
 
@@ -146,6 +157,7 @@ suite("test_ivm_agg_not_null_group_delete") {
     order_qt_after_group_delete_expr """SELECT k, mx_plus, mn_str, av_r FROM ivm_nn_expr_over_agg"""
     order_qt_after_group_delete_variant """SELECT k, CAST(r AS INT) FROM ivm_nn_variant_agg"""
     order_qt_after_group_delete_struct """SELECT k, s FROM ivm_nn_struct_agg"""
+    order_qt_after_group_delete_domain """SELECT k, prev_d, fd FROM ivm_nn_domain_expr"""
 
     // Step 3: UPDATE group key of the sole remaining row in k=1 to k=3 (empties k=1, creates k=3).
     sql """UPDATE ivm_nn_agg_src SET k = 3, n = 45, d = '2026-01-15 08:09:10.123', s = 'bb' WHERE id = 1"""
@@ -162,15 +174,19 @@ suite("test_ivm_agg_not_null_group_delete") {
     order_qt_after_reinsert_expr """SELECT k, mx_plus, mn_str, av_r FROM ivm_nn_expr_over_agg"""
     order_qt_after_reinsert_variant """SELECT k, CAST(r AS INT) FROM ivm_nn_variant_agg"""
     order_qt_after_reinsert_struct """SELECT k, s FROM ivm_nn_struct_agg"""
+    order_qt_after_reinsert_domain """SELECT k, prev_d, fd FROM ivm_nn_domain_expr"""
 
     // Step 5: Delete all rows; grouped MVs become empty while scalar agg MV must still return NULL (not 0).
     sql """DELETE FROM ivm_nn_agg_src WHERE id IN (1, 4)"""
     refreshAll("INCREMENTAL")
 
     order_qt_empty_max_int """SELECT k, mx FROM ivm_nn_max_int"""
+    order_qt_empty_min_str """SELECT k, mn FROM ivm_nn_min_str"""
+    order_qt_empty_max_dt """SELECT k, md FROM ivm_nn_max_dt"""
     order_qt_empty_avg """SELECT k, av FROM ivm_nn_avg"""
     order_qt_empty_expr """SELECT k, mx_plus, mn_str, av_r FROM ivm_nn_expr_over_agg"""
     order_qt_empty_variant """SELECT k, CAST(r AS INT) FROM ivm_nn_variant_agg"""
     order_qt_empty_struct """SELECT k, s FROM ivm_nn_struct_agg"""
+    order_qt_empty_domain """SELECT k, prev_d, fd FROM ivm_nn_domain_expr"""
     order_qt_empty_scalar_max """SELECT mx FROM ivm_nn_scalar_max"""
 }

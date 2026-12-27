@@ -327,11 +327,18 @@ abstract class IvmAggExtremalProcessor extends IvmAggFunctionProcessor {
         applyContext.putFinalExpression(target, stateSlot.getName(), stateExpr);
         applyContext.putFinalExpression(target, boundSlot.getName(), boundExpr);
         applyContext.putFinalExpression(target, countSlot.getName(), newCount);
+        Expression emptyValue = target.getVisibleSlot().nullable()
+                ? new NullLiteral(target.getVisibleSlot().getDataType())
+                : new Coalesce(
+                        TypeCoercionUtils.castIfNotMatchType(
+                                elementAt(elementAt(oldValues, 1L), "value"),
+                                target.getVisibleSlot().getDataType()),
+                        ctx.emptyAggValue(target.getVisibleSlot()));
         applyContext.putFinalExpression(target, target.getVisibleSlot().getName(),
                 new If(ctx.isPositive(newCount),
                         TypeCoercionUtils.castIfNotMatchType(extreme,
                                 target.getVisibleSlot().getDataType()),
-                        ctx.emptyAggValue(target.getVisibleSlot())));
+                        emptyValue));
     }
 
     private static Expression guarded(Expression guard, Expression value, DataType type) {

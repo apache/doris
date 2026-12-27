@@ -57,6 +57,7 @@ import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TStorageType;
 
@@ -327,9 +328,10 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         Column avgCol = new Column("av", Type.DOUBLE, false, AggregateType.NONE, false, null, "");
         Column nonNullSlotCol = new Column("cnt", Type.BIGINT, false, AggregateType.NONE, false, null, "");
         Column nullableCol = new Column("opt_mx", Type.INT, false, AggregateType.NONE, true, null, "");
+        Column variantCol = new Column("var_col", Type.VARIANT, false, AggregateType.NONE, false, null, "");
 
         Mockito.when(mtmv.getInsertedColumnNames()).thenReturn(
-                ImmutableList.of("k", "mx", "mn", "md", "av", "cnt", "opt_mx"));
+                ImmutableList.of("k", "mx", "mn", "md", "av", "cnt", "opt_mx", "var_col"));
         Mockito.when(mtmv.getColumn("k")).thenReturn(keyCol);
         Mockito.when(mtmv.getColumn("mx")).thenReturn(maxIntCol);
         Mockito.when(mtmv.getColumn("mn")).thenReturn(minStrCol);
@@ -337,6 +339,7 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         Mockito.when(mtmv.getColumn("av")).thenReturn(avgCol);
         Mockito.when(mtmv.getColumn("cnt")).thenReturn(nonNullSlotCol);
         Mockito.when(mtmv.getColumn("opt_mx")).thenReturn(nullableCol);
+        Mockito.when(mtmv.getColumn("var_col")).thenReturn(variantCol);
 
         Slot keySlot = new SlotReference("k", IntegerType.INSTANCE, true);
         Slot maxIntSlot = new SlotReference("mx", IntegerType.INSTANCE, true);
@@ -345,11 +348,12 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         Slot avgSlot = new SlotReference("av", DoubleType.INSTANCE, true);
         Slot nonNullSlot = new SlotReference("cnt", BigIntType.INSTANCE, false);
         Slot nullableSlot = new SlotReference("opt_mx", IntegerType.INSTANCE, true);
+        Slot variantSlot = new SlotReference("var_col", VariantType.INSTANCE, true);
         Slot dmlFactorSlot = new SlotReference(Column.IVM_DML_FACTOR_COL, TinyIntType.INSTANCE, false);
         Slot sequenceSlot = new SlotReference(Column.SEQUENCE_COL, BigIntType.INSTANCE, false);
 
         LogicalEmptyRelation source = new LogicalEmptyRelation(new RelationId(201), ImmutableList.of(
-                keySlot, maxIntSlot, minStrSlot, maxDtSlot, avgSlot, nonNullSlot, nullableSlot,
+                keySlot, maxIntSlot, minStrSlot, maxDtSlot, avgSlot, nonNullSlot, nullableSlot, variantSlot,
                 dmlFactorSlot, sequenceSlot));
         IvmDeltaRewriteResult deltaResult = new IvmDeltaRewriteResult(source, dmlFactorSlot, sequenceSlot, 0);
         IvmIncrRefreshContext ctx = new IvmIncrRefreshContext(mtmv, newConnectContext(), null, false);
@@ -357,10 +361,29 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         LogicalProject<?> finalProject = (LogicalProject<?>) helper.finalizeQuery(
                 Pair.of(source, ImmutableList.of()), deltaResult, ctx);
 
-        // Key column, already non-null slot, and nullable target column must stay unwrapped.
+        // Key column, already non-null slot, nullable target column, and type without zeroValue stay unwrapped.
         Assertions.assertSame(keySlot, findProjectExpr(finalProject, "k"));
         Assertions.assertSame(nonNullSlot, findProjectExpr(finalProject, "cnt"));
         Assertions.assertSame(nullableSlot, findProjectExpr(finalProject, "opt_mx"));
+        Assertions.assertSame(variantSlot, findProjectExpr(finalProject, "var_col"));
+
+        // Non-empty prefixChain (attachAdapterProject) must rebind to the guarded Alias ExprId.
+        LogicalProject<?> adapter = new LogicalProject<>(ImmutableList.of(
+                new Alias(keySlot, "k"),
+                new Alias(maxIntSlot, "mx"),
+                new Alias(minStrSlot, "mn"),
+                new Alias(maxDtSlot, "md"),
+                new Alias(avgSlot, "av"),
+                new Alias(nonNullSlot, "cnt"),
+                new Alias(nullableSlot, "opt_mx"),
+                new Alias(variantSlot, "var_col"),
+                new Alias(new TinyIntLiteral((byte) 0), Column.DELETE_SIGN),
+                new Alias(new BigIntLiteral(0L), Column.SEQUENCE_COL)), source);
+        LogicalProject<?> adapted = (LogicalProject<?>) helper.finalizeQuery(
+                Pair.of(source, ImmutableList.of(adapter)), deltaResult, ctx);
+        Slot guardedMxOutput = helper.findSlotByName(adapted.child().getOutput(), "mx");
+        Assertions.assertEquals(guardedMxOutput.getExprId(),
+                ((Slot) findAliasChild(adapted, "mx")).getExprId());
 
         // Non-key NOT NULL target columns with nullable upstream slots must be guarded only when
         // both dml_factor < 0 and slot IS NULL, preserving original slots on live rows.

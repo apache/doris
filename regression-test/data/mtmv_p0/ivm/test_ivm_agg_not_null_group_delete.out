@@ -18,7 +18,10 @@
 1	10
 
 -- !after_group_delete_struct --
-1	{"lo":10}
+1	{"lo":10, "av":10}
+
+-- !after_group_delete_domain --
+1	2025-12-31T00:00	0000-01-10
 
 -- !after_reinsert_max_int --
 2	77
@@ -45,10 +48,18 @@
 3	45
 
 -- !after_reinsert_struct --
-2	{"lo":77}
-3	{"lo":45}
+2	{"lo":77, "av":77}
+3	{"lo":45, "av":45}
+
+-- !after_reinsert_domain --
+2	2026-02-01T12:34:56.789	0000-03-18
+3	2026-01-14T08:09:10.123	0000-02-14
 
 -- !empty_max_int --
+
+-- !empty_min_str --
+
+-- !empty_max_dt --
 
 -- !empty_avg --
 
@@ -57,6 +68,8 @@
 -- !empty_variant --
 
 -- !empty_struct --
+
+-- !empty_domain --
 
 -- !empty_scalar_max --
 \N

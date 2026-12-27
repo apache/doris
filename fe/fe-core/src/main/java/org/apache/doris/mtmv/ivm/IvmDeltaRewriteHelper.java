@@ -57,6 +57,7 @@ import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 
 import java.util.Collections;
@@ -402,7 +403,8 @@ public class IvmDeltaRewriteHelper {
      * columns untouched so real NULL bugs are never masked.
      */
     private NamedExpression guardDeleteRowNotNullColumn(Slot slot, Column targetCol, Expression isDeleteRow) {
-        if (targetCol == null || targetCol.isKey() || targetCol.isAllowNull() || !slot.nullable()) {
+        Preconditions.checkNotNull(targetCol, "target column not found: %s", slot.getName());
+        if (targetCol.isKey() || targetCol.isAllowNull() || !slot.nullable()) {
             return slot;
         }
         Optional<Expression> placeholder = slot.getDataType().zeroValue();

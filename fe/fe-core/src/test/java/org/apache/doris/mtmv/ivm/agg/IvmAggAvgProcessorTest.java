@@ -25,6 +25,7 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Truncate;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -123,9 +124,34 @@ class IvmAggAvgProcessorTest extends IvmAggProcessorTestBase {
                 mappedDeltaSlots(processor, target, outputs), slot("delta_group_count", BigIntType.INSTANCE));
 
         Expression avgExpr = finalByName.get("avg_v");
-        Assertions.assertInstanceOf(If.class, avgExpr);
-        If ifExpr = (If) avgExpr;
-        Assertions.assertFalse(ifExpr.getFalseValue().isNullLiteral(),
-                "non-null visible AVG slot must use typed zero placeholder on empty group");
+        Assertions.assertInstanceOf(Coalesce.class, avgExpr);
+        Coalesce coalesce = (Coalesce) avgExpr;
+        Assertions.assertEquals(2, coalesce.arity());
+        Assertions.assertEquals(DoubleType.INSTANCE, coalesce.child(1).getDataType());
+        Assertions.assertFalse(coalesce.child(1).nullable());
+        Assertions.assertFalse(coalesce.child(1).isNullLiteral(),
+                "non-null visible AVG slot must fall back to typed zero placeholder");
+        Assertions.assertEquals(1, coalesce.child(0).collectToList(node -> node instanceof Divide).size());
+        // Nullable slot uses NullLiteral in emptyAggValue
+        Assertions.assertTrue(IvmAggExpressionBuilder.INSTANCE
+                .emptyAggValue(slot("avg_nullable", DoubleType.INSTANCE)).isNullLiteral());
+
+        // Non-null DecimalV3 visible slot keeps Truncate + Coalesce fallback
+        DecimalV3Type decType = DecimalV3Type.createDecimalV3Type(18, 4);
+        DecimalV3Type decSumType = DecimalV3Type.createDecimalV3Type(28, 4);
+        SlotReference nonNullDecVisible = new SlotReference("avg_dec", decType, false);
+        IvmAggTarget decTarget = new IvmAggTarget(2, IvmAggFunctionKind.AVG, nonNullDecVisible,
+                ImmutableMap.of(
+                        IvmAggStateKey.SUM, slot("__ivm_sum_d", decSumType),
+                        IvmAggStateKey.COUNT, slot("__ivm_count_d", BigIntType.INSTANCE)),
+                null, false, ImmutableList.of(slot("v_d", decType)), IvmUtil.DEFAULT_MINMAX_TOP_K);
+        Map<String, Expression> decFinal = apply(processor, decTarget,
+                ImmutableList.of(nonNullDecVisible,
+                        slot("__ivm_sum_d", decSumType),
+                        slot("__ivm_count_d", BigIntType.INSTANCE)),
+                mappedDeltaSlots(processor, decTarget, deltaOutputs(processor, decTarget)),
+                slot("delta_group_count", BigIntType.INSTANCE));
+        Assertions.assertInstanceOf(Coalesce.class, decFinal.get("avg_dec"));
+        Assertions.assertEquals(1, decFinal.get("avg_dec").collectToList(node -> node instanceof Truncate).size());
     }
 }

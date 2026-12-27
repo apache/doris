@@ -34,6 +34,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortedMerge;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
@@ -234,8 +235,15 @@ class IvmAggMinProcessorTest extends IvmAggProcessorTestBase {
         Expression minExpr = finalByName.get("min_v");
         Assertions.assertInstanceOf(If.class, minExpr);
         If ifExpr = (If) minExpr;
-        Assertions.assertFalse(ifExpr.getFalseValue().isNullLiteral(),
-                "non-null visible MIN slot must use typed zero placeholder on empty group");
+        Assertions.assertInstanceOf(GreaterThan.class, ifExpr.getCondition());
+        Assertions.assertInstanceOf(Coalesce.class, ifExpr.getFalseValue(),
+                "non-null visible MIN slot must retain prior value with typed zero fallback on empty group");
+        Coalesce emptyFallback = (Coalesce) ifExpr.getFalseValue();
+        Assertions.assertEquals(2, emptyFallback.arity());
+        Assertions.assertInstanceOf(ElementAt.class, emptyFallback.child(0));
+        Assertions.assertEquals(IntegerType.INSTANCE, emptyFallback.child(1).getDataType());
+        Assertions.assertFalse(emptyFallback.child(1).nullable());
+        Assertions.assertFalse(emptyFallback.child(1).isNullLiteral());
     }
 
     private Expression derivedOutput(IvmAggTargetSpec spec, IvmAggStateKey stateKey) {
