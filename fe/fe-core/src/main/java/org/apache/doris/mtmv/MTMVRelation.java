@@ -71,7 +71,7 @@ public class MTMVRelation implements GsonPostProcessable {
 
     public Set<BaseTableInfo> getBaseTablesOneLevelAndFromView() {
         // For compatibility, previously created MTMV may not have baseTablesOneLevelAndFromView
-        return CollectionUtils.isEmpty(baseTablesOneLevelAndFromView) ? getBaseTablesOneLevel()
+        return CollectionUtils.isEmpty(baseTablesOneLevelAndFromView) ? baseTablesOneLevel
                 : baseTablesOneLevelAndFromView;
     }
 

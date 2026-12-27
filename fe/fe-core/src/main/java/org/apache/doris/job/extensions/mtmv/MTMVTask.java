@@ -1688,7 +1688,7 @@ public class MTMVTask extends AbstractTask {
         try {
             Database mvDb = (Database) mtmv.getDatabase();
             Set<TableNameInfo> excluded = mtmv.getExcludedTriggerTables();
-            for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
+            for (BaseTableInfo baseTableInfo : relation.getBaseTablesOneLevelAndFromView()) {
                 OlapTable baseTable = (OlapTable) MTMVUtil.getTable(baseTableInfo);
                 if (MTMVPartitionUtil.isTableExcluded(excluded,
                         new TableNameInfo(baseTable.getFullQualifiers()))) {

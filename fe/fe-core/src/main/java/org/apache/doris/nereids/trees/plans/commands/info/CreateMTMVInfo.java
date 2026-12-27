@@ -232,11 +232,14 @@ public class CreateMTMVInfo extends CreateTableInfo {
         // Creation does not reject the property on a non-IVM MV: REFRESH AUTO may probe IVM
         // and fall back to a regular MTMV, so rejecting here would break AUTO creation. The
         // property is simply ineffective on the non-IVM MV; ALTER is the enforcement point.
-        Set<BaseTableInfo> directBaseTables = relation == null ? null : relation.getBaseTablesOneLevelAndFromView();
-        if (directBaseTables == null) {
+        // An IVM MV only reads its direct inputs; a non-IVM MV keeps the transitive membership
+        // check so existing definitions stay creatable.
+        Set<BaseTableInfo> baseTables = relation == null ? null
+                : isEnableIvm() ? relation.getBaseTablesOneLevelAndFromView() : relation.getBaseTables();
+        if (baseTables == null) {
             return;
         }
-        Set<TableNameInfo> baseTableNames = directBaseTables.stream()
+        Set<TableNameInfo> baseTableNames = baseTables.stream()
                 .map(baseTableInfo -> new TableNameInfo(baseTableInfo.getCtlName(),
                         baseTableInfo.getDbName(), baseTableInfo.getTableName()))
                 .collect(Collectors.toSet());
@@ -397,7 +400,7 @@ public class CreateMTMVInfo extends CreateTableInfo {
         Set<TableNameInfo> excludedTables = MTMVPropertyUtil.parseTableNameInfos(
                 mvProperties.get(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES));
         try {
-            for (BaseTableInfo base : relation.getBaseTables()) {
+            for (BaseTableInfo base : relation.getBaseTablesOneLevelAndFromView()) {
                 if (MTMVPartitionUtil.isTableExcluded(excludedTables,
                         new TableNameInfo(base.getCtlName(), base.getDbName(), base.getTableName()))) {
                     continue;
