@@ -166,6 +166,10 @@ public class FunctionRegistry {
 
         boolean preferUdfOverBuiltin = ConnectContext.get() == null ? false
                 : ConnectContext.get().getSessionVariable().preferUdfOverBuiltin;
+        if (FunctionLookupScope.current() != null) {
+            // Inside a data policy's expression the built-in function comes first in every session.
+            preferUdfOverBuiltin = false;
+        }
 
         if (StringUtils.isEmpty(dbName) && isBuiltinAggStateCombinator(name)) {
             functionBuilders = findBuiltinFunctionBuilder(name, arguments);
@@ -275,14 +279,27 @@ public class FunctionRegistry {
      */
     public List<FunctionBuilder> findUdfBuilder(String dbName, String name) {
         List<String> scopes = ImmutableList.of(GLOBAL_FUNCTION);
+        // Inside a data policy's expression a function has a database of its own to resolve in: the one a qualified
+        // name gives, else the database of the table the policy is on (neither: global functions only).
+        FunctionLookupScope policyScope = FunctionLookupScope.current();
         // In the body of a view whose names resolve in the view's saved namespace, an unqualified function has no
         // database of the view to resolve in; the reader's current database would make it depend on who reads it.
-        if (ConnectContext.get() != null && (dbName != null || ConnectContext.get().getStatementContext() == null
+        if (policyScope != null) {
+            // Whether that database is searched does not depend on any privilege of the account that reads the table.
+            String policyDb = dbName != null ? dbName : policyScope.getDatabase();
+            if (policyDb != null) {
+                scopes = ImmutableList.of(policyDb, GLOBAL_FUNCTION);
+            }
+        } else if (ConnectContext.get() != null && (dbName != null
+                || ConnectContext.get().getStatementContext() == null
                 || !ConnectContext.get().getStatementContext().inExternalViewScope())) {
+            // In the body of an alias function that a policy's expression calls, whether the database a qualified
+            // name gives is searched does not depend on any privilege of the account that reads the table either.
+            boolean qualifiedInPolicyAliasBody = dbName != null && !FunctionLookupScope.readerPrivilegeApplies();
             dbName = dbName == null ? ConnectContext.get().getDatabase() : dbName;
-            if (dbName == null || !Env.getCurrentEnv().getAccessManager()
+            if (dbName == null || (!qualifiedInPolicyAliasBody && !Env.getCurrentEnv().getAccessManager()
                     .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
-                            PrivPredicate.SELECT)) {
+                            PrivPredicate.SELECT))) {
                 scopes = ImmutableList.of(GLOBAL_FUNCTION);
             } else {
                 scopes = ImmutableList.of(dbName, GLOBAL_FUNCTION);

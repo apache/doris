@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.udf;
 
+import org.apache.doris.catalog.FunctionLookupScope;
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.ReflectionUtils;
@@ -120,7 +121,11 @@ public class AliasUdfBuilder extends UdfBuilder {
                     return paramSlotToRealInput.get(unboundSlot);
                 }
             };
-            analyzedExpression = udfAnalyzer.analyze(aliasUdf.getUnboundFunction());
+            // Inside a policy an alias function's body is bound with the policy's lookup scope suspended, and a
+            // qualified name in it with no privilege test of the reading account.
+            try (FunctionLookupScope.Suspension ignored = FunctionLookupScope.suspendForAliasBody()) {
+                analyzedExpression = udfAnalyzer.analyze(aliasUdf.getUnboundFunction());
+            }
             if (!SessionVarGuardRewriter.checkSessionVariablesMatch(currentSessionVars, sessionVariables)) {
                 analyzedExpression = analyzedExpression.accept(
                         new AddSessionVarGuardRewriter(sessionVariables), Boolean.FALSE);
