@@ -485,12 +485,10 @@ TEST(SniiDictGramSummaryWalk, GramCollectionDoesNotConsumePostingsWorkspace) {
                 writer::StreamedTermPostings {.term = std::move(terms[i].term),
                                               .retain_positions = terms[i].retain_positions,
                                               .source = &source}));
-        if (i == 0) {
-            // DictGramSet holds >= 64 KiB after the first term; postings_current_bytes() must
-            // reflect only block metadata and inline postings, not gram collection.
-            EXPECT_LT(reporter.postings_current_bytes(), 16ULL * 1024);
-        }
+        // Only block metadata and inline postings, not the grams.
+        ASSERT_LT(reporter.postings_current_bytes(), 16ULL * 1024) << i;
     }
+    EXPECT_GT(reporter.current_bytes(), 48LL * 1024);
     assert_ok(session->finish());
     assert_ok(compound.finish());
 

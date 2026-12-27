@@ -97,6 +97,7 @@ public:
 
     // Number of entries.
     uint32_t n_entries() const { return n_entries_; }
+    std::span<const DictEntry> entries() const { return entries_; }
 
     // Serialize the entire block and append it to sink.
     void finish(ByteSink* sink) const;

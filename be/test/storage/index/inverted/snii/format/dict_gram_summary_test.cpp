@@ -25,11 +25,16 @@
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <map>
+#include <set>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include "common/status.h"
 #include "storage/index/inverted/snii/encoding/byte_sink.h"
+#include "storage/index/inverted/snii/encoding/crc32c.h"
+#include "storage/index/inverted/snii/format/dict_entry.h"
 
 namespace doris::snii::format {
 namespace {
@@ -76,31 +81,87 @@ private:
 
 constexpr uint32_t kSpreadBlocks = 300;
 
+std::vector<DictEntry> entries_of(const std::vector<std::string>& keys) {
+    std::vector<DictEntry> entries(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        entries[i].term = keys[i];
+    }
+    return entries;
+}
+
+// The three-byte key whose only gram is `code`.
+std::string key_of(uint32_t code) {
+    return {static_cast<char>(code >> 16), static_cast<char>(code >> 8), static_cast<char>(code)};
+}
+
 // A block of kSpreadBlocks over 6000 grams: it holds about two sevenths of them and twenty of its
 // own, so the blocks add rows while runs open and close.
-std::vector<uint32_t> spread_block_codes(uint32_t ordinal) {
-    std::vector<uint32_t> codes;
+std::vector<DictEntry> spread_block(uint32_t ordinal) {
+    std::vector<std::string> keys;
     for (uint32_t gram = 0; gram < 6000; ++gram) {
         if ((gram * 2654435761U + ordinal * 40503U) % 7 < 2 || gram / 20 == ordinal) {
-            codes.push_back(0x10000U + gram);
+            keys.push_back(key_of(0x10000U + gram));
         }
     }
-    return codes;
+    return entries_of(keys);
+}
+
+size_t reserve_any(size_t bytes) {
+    return bytes;
 }
 
 void add_block(DictGramSummaryBuilder* builder, uint32_t ordinal,
                std::initializer_list<std::string_view> keys) {
-    std::vector<uint32_t> codes;
-    for (std::string_view key : keys) {
-        append_dict_gram_codes(key, &codes);
-    }
-    builder->add_block(ordinal, &codes);
+    EXPECT_TRUE(builder->add_block(ordinal, entries_of({keys.begin(), keys.end()}), reserve_any));
 }
 
 std::vector<uint8_t> finish(const DictGramSummaryBuilder& builder) {
     ByteSink sink;
     builder.finish(&sink);
     return sink.buffer();
+}
+
+// Encodes the section as dict_gram_summary.h documents it, from the blocks that hold each gram.
+std::vector<uint8_t> reference_section(const std::vector<std::vector<std::string>>& blocks) {
+    std::map<uint32_t, std::set<uint32_t>> blocks_of;
+    for (uint32_t ordinal = 0; ordinal < blocks.size(); ++ordinal) {
+        for (const std::string& key : blocks[ordinal]) {
+            std::vector<uint32_t> codes;
+            append_dict_gram_codes(key, &codes);
+            for (const uint32_t code : codes) {
+                blocks_of[code].insert(ordinal);
+            }
+        }
+    }
+    ByteSink table;
+    ByteSink rows;
+    for (const auto& [code, ordinals] : blocks_of) {
+        table.put_fixed32(code);
+        table.put_fixed32(static_cast<uint32_t>(rows.size()));
+        std::vector<std::pair<uint32_t, uint32_t>> runs;
+        for (const uint32_t ordinal : ordinals) {
+            if (runs.empty() || runs.back().second != ordinal) {
+                runs.emplace_back(ordinal, ordinal);
+            }
+            ++runs.back().second;
+        }
+        rows.put_varint32(static_cast<uint32_t>(runs.size()));
+        uint32_t previous_end = 0;
+        for (const auto& [begin, end] : runs) {
+            rows.put_varint32(begin - previous_end);
+            rows.put_varint32(end - begin - 1);
+            previous_end = end;
+        }
+    }
+    ByteSink section;
+    section.put_u8(kDictGramSummaryVersion);
+    section.put_varint32(static_cast<uint32_t>(blocks.size()));
+    section.put_varint32(static_cast<uint32_t>(blocks_of.size()));
+    section.put_bytes(table.view());
+    section.put_fixed32(static_cast<uint32_t>(rows.size()));
+    section.put_bytes(rows.view());
+    section.put_fixed32(crc32c(section.view()));
+    return section.buffer();
 }
 
 uint64_t candidates(const DictGramSummaryReader& reader, std::string_view text, bool* any) {
@@ -184,31 +245,33 @@ TEST(SniiDictGramSummary, RunsSpanConsecutiveBlocks) {
     EXPECT_EQ(blocks[3], 0U);
 }
 
-// The per-block set collects each gram once, grows past its first size and starts over on clear.
-TEST(SniiDictGramSummary, GramSetCollectsEachGramOnce) {
-    DictGramSet set;
-    std::vector<uint32_t> codes;
-    set.reserve(16);
-    codes.reserve(16);
-    collect_dict_gram_codes("cache", &set, &codes);
-    collect_dict_gram_codes("cached", &set, &codes);
-    collect_dict_gram_codes("ab", &set, &codes);
-    std::vector<uint32_t> expected;
-    append_dict_gram_codes("cached", &expected);
-    EXPECT_EQ(codes, expected);
-    EXPECT_EQ(set.size(), 4U);
-
-    set.reserve(50004);
-    for (uint32_t code = 0; code < 50000; ++code) {
-        EXPECT_TRUE(set.insert(code * 7919U % 0xFFFFFFU)) << code;
+// Keys repeat grams within a key and within a block, hold more grams than one batch, and bring in
+// enough new ones for the builder to grow in the middle of a block.
+TEST(SniiDictGramSummary, SectionMatchesTheReferenceEncoding) {
+    uint64_t state = 0x9E3779B97F4A7C15ULL;
+    const auto next = [&state](uint32_t bound) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>(state >> 33) % bound;
+    };
+    std::vector<std::vector<std::string>> blocks(150);
+    DictGramSummaryBuilder builder;
+    for (uint32_t ordinal = 0; ordinal < blocks.size(); ++ordinal) {
+        // Block 40 has no key long enough for a gram, and later blocks draw from more letters.
+        const uint32_t letters = ordinal < 75 ? 8 : 24;
+        const uint32_t n_keys = ordinal == 40 ? 0 : 1 + next(60);
+        blocks[ordinal].emplace_back("ab");
+        for (uint32_t i = 0; i < n_keys; ++i) {
+            std::string key;
+            const uint32_t length = next(20) == 0 ? 700 : 1 + next(12);
+            for (uint32_t j = 0; j < length; ++j) {
+                key.push_back(static_cast<char>(0xF0 + next(letters)));
+            }
+            blocks[ordinal].push_back(std::move(key));
+        }
+        ASSERT_TRUE(builder.add_block(ordinal, entries_of(blocks[ordinal]), reserve_any));
     }
-    EXPECT_EQ(set.size(), 50004U);
-    EXPECT_FALSE(set.insert(7919U));
-    set.clear();
-    EXPECT_EQ(set.size(), 0U);
-    codes.clear();
-    collect_dict_gram_codes("cache", &set, &codes);
-    EXPECT_EQ(codes.size(), 3U);
+    EXPECT_GT(builder.n_grams(), 5000U);
+    EXPECT_EQ(finish(builder), reference_section(blocks));
 }
 
 // A writer charges resident_bytes() to its memory reporter, so it must be every heap byte the
@@ -221,85 +284,89 @@ TEST(SniiDictGramSummary, ResidentBytesAreTheHeapTheBuilderHolds) {
     ASSERT_TRUE(heap.installed());
     DictGramSummaryBuilder builder;
     for (uint32_t ordinal = 0; ordinal < kSpreadBlocks; ++ordinal) {
-        std::vector<uint32_t> codes = spread_block_codes(ordinal);
+        const std::vector<DictEntry> entries = spread_block(ordinal);
         heap.start();
-        builder.add_block(ordinal, &codes);
+        const bool added = builder.add_block(ordinal, entries, reserve_any);
         heap.stop();
+        ASSERT_TRUE(added);
         ASSERT_EQ(static_cast<int64_t>(builder.resident_bytes()), heap.live())
                 << "after block " << ordinal;
     }
 #endif
 }
 
-// A writer charges the set's growth to its memory reporter before it happens, so the set grows
-// only in reserve(), to what reserved_bytes() names.
-TEST(SniiDictGramSummary, GramSetGrowsOnlyWhenReserved) {
-    DictGramSet set;
-    EXPECT_EQ(set.resident_bytes(), 0U);
-    EXPECT_FALSE(set.has_room(1));
-    EXPECT_TRUE(set.has_room(0));
-
-    const size_t bytes = set.reserved_bytes(40000);
-    set.reserve(40000);
-    EXPECT_EQ(set.resident_bytes(), bytes);
-    EXPECT_TRUE(set.has_room(40000));
-    EXPECT_EQ(set.reserved_bytes(40000), bytes);
-    size_t inserted = 0;
-    for (uint32_t code = 0; code < 40000; ++code) {
-        inserted += set.insert(code * 7919U % 0xFFFFFFU) ? 1 : 0;
-    }
-    EXPECT_EQ(inserted, 40000U);
-    EXPECT_EQ(set.resident_bytes(), bytes);
-    EXPECT_GT(set.reserved_bytes(set.size() * 4), bytes);
-}
-
-// Collecting a term into a set and codes with room for its grams allocates nothing.
-TEST(SniiDictGramSummary, CollectingIntoReservedRoomAllocatesNothing) {
-    constexpr std::string_view kTerm = "a key long enough to hold a few dozen grams";
-    DictGramSet set;
-    std::vector<uint32_t> codes;
-    set.reserve(dict_gram_count(kTerm));
-    codes.reserve(dict_gram_count(kTerm));
-    const size_t bytes = set.resident_bytes();
-#ifdef ADDRESS_SANITIZER
-    HeapWatch heap;
-    ASSERT_TRUE(heap.installed());
-    heap.start();
-#endif
-    collect_dict_gram_codes(kTerm, &set, &codes);
-#ifdef ADDRESS_SANITIZER
-    heap.stop();
-    EXPECT_EQ(heap.peak(), 0);
-#endif
-    EXPECT_EQ(codes.size(), dict_gram_count(kTerm));
-    EXPECT_EQ(set.resident_bytes(), bytes);
-}
-
-// A writer reserves add_block_peak_bytes() before add_block allocates, so the builder must never
-// hold more than that while the block goes in, the old storage of a growing array included.
-TEST(SniiDictGramSummary, AddBlockStaysWithinItsPeak) {
+// The builder must hold no more than it has reserved while a block goes in, the old storage of a
+// growing array included.
+TEST(SniiDictGramSummary, ReservesMemoryBeforeAllocatingIt) {
 #ifdef ADDRESS_SANITIZER
     HeapWatch heap;
     ASSERT_TRUE(heap.installed());
 #endif
     DictGramSummaryBuilder builder;
+    size_t reserved = 0;
+    const auto reserve = [&](size_t bytes) {
+        EXPECT_GT(bytes, reserved);
+#ifdef ADDRESS_SANITIZER
+        EXPECT_LE(heap.peak(), static_cast<int64_t>(reserved));
+#endif
+        reserved = bytes;
+        return bytes;
+    };
     for (uint32_t ordinal = 0; ordinal < kSpreadBlocks; ++ordinal) {
-        const std::vector<uint32_t> distinct = spread_block_codes(ordinal);
-        std::vector<uint32_t> codes(distinct.rbegin(), distinct.rend());
-        codes.insert(codes.end(), distinct.begin(), distinct.end());
-        const size_t peak = builder.add_block_peak_bytes(ordinal, &codes);
-        EXPECT_EQ(codes, distinct);
+        const std::vector<DictEntry> entries = spread_block(ordinal);
 #ifdef ADDRESS_SANITIZER
         heap.start();
 #endif
-        builder.add_block(ordinal, &codes);
+        const bool added = builder.add_block(ordinal, entries, reserve);
 #ifdef ADDRESS_SANITIZER
         heap.stop();
-        ASSERT_LE(heap.peak(), static_cast<int64_t>(peak)) << "block " << ordinal;
+        ASSERT_LE(heap.peak(), static_cast<int64_t>(reserved)) << "block " << ordinal;
 #endif
-        ASSERT_LE(builder.resident_bytes(), peak) << "block " << ordinal;
+        ASSERT_TRUE(added);
+        ASSERT_LE(builder.resident_bytes(), reserved) << "block " << ordinal;
     }
     EXPECT_EQ(builder.n_grams(), 6000U);
+}
+
+TEST(SniiDictGramSummary, StopsWhenAReservationIsRefused) {
+    // The most bytes of the summary of the spread blocks.
+    size_t all_bytes = 0;
+    DictGramSummaryBuilder roomy;
+    for (uint32_t ordinal = 0; ordinal < kSpreadBlocks; ++ordinal) {
+        ASSERT_TRUE(roomy.add_block(ordinal, spread_block(ordinal), [&](size_t bytes) {
+            all_bytes = bytes;
+            return bytes;
+        }));
+    }
+    // A cap on the first row, on the growth for more rows, and on the runs that close at the end.
+    for (const size_t cap : {size_t {0}, all_bytes / 2, all_bytes - 1}) {
+        SCOPED_TRACE(cap);
+        DictGramSummaryBuilder builder;
+        const auto reserve = [cap](size_t bytes) { return bytes <= cap ? bytes : 0; };
+        uint32_t ordinal = 0;
+        while (ordinal < kSpreadBlocks &&
+               builder.add_block(ordinal, spread_block(ordinal), reserve)) {
+            ++ordinal;
+        }
+        EXPECT_LT(ordinal, kSpreadBlocks);
+        EXPECT_LE(builder.resident_bytes(), cap);
+    }
+}
+
+TEST(SniiDictGramSummary, StopsPastTheGramLimit) {
+    std::vector<std::string> keys;
+    for (uint32_t code = 0; code < kDictGramSummaryMaxGrams; ++code) {
+        keys.push_back(key_of(code * 101));
+    }
+    DictGramSummaryBuilder builder;
+    ASSERT_TRUE(builder.add_block(0, entries_of(keys), reserve_any));
+    EXPECT_EQ(builder.n_grams(), kDictGramSummaryMaxGrams);
+    const size_t bytes = builder.resident_bytes();
+    // Grams it has still go in, one more does not.
+    ASSERT_TRUE(builder.add_block(1, entries_of({keys.front(), keys.back()}), reserve_any));
+    EXPECT_FALSE(builder.add_block(2, entries_of({key_of(1)}), reserve_any));
+    EXPECT_EQ(builder.n_grams(), kDictGramSummaryMaxGrams);
+    EXPECT_EQ(builder.resident_bytes(), bytes);
 }
 
 TEST(SniiDictGramSummary, DoesNotPruneUniformOrSingleBlockKeys) {
@@ -326,12 +393,11 @@ TEST(SniiDictGramSummary, SerializationSizesMatchTheSection) {
     // "aaa" sits in the first and the last of 400 blocks: a two-byte gap and a run still open at
     // the end. "bbb" sits in every other block: two hundred runs, a two-byte run count.
     for (uint32_t ordinal = 0; ordinal < 400; ++ordinal) {
-        std::vector<uint32_t> codes;
-        append_dict_gram_codes(ordinal % 2 == 0 ? "bbb" : "ccc", &codes);
+        std::vector<std::string> keys {ordinal % 2 == 0 ? "bbb" : "ccc"};
         if (ordinal == 0 || ordinal == 399) {
-            append_dict_gram_codes("aaa", &codes);
+            keys.emplace_back("aaa");
         }
-        builder.add_block(ordinal, &codes);
+        ASSERT_TRUE(builder.add_block(ordinal, entries_of(keys), reserve_any));
     }
     const DictGramSummarySizes sizes = builder.serialization_sizes();
 

@@ -542,6 +542,7 @@ namespace {
 // section never pushes a merge near its budget over it: 8 MiB of the default 512 MiB, which a
 // text index needs a few of, while a 1 MiB test cap leaves the summary nothing.
 constexpr uint64_t kDictGramSummaryHardCapShare = 64;
+constexpr uint64_t kDictGramSummaryMinSpareBytes = 16 * 1024;
 
 uint64_t dict_gram_summary_budget_bytes(const MemoryReporter* reporter) {
     if (reporter == nullptr || reporter->cap_policy() != MemoryReporter::CapPolicy::kHardLimit ||
@@ -587,7 +588,6 @@ LogicalIndexWriter::LogicalIndexWriter(const SniiIndexInput& in, TrackedNullDoci
                                            : in.mem_reporter->make_reservation()),
           bsbf_bytes_reservation_(in.mem_reporter == nullptr ? MemoryReporter::Reservation()
                                                              : in.mem_reporter->make_reservation()),
-          dict_gram_summary_enabled_(in.dict_gram_summary),
           gram_summary_reservation_(in.mem_reporter == nullptr
                                             ? MemoryReporter::Reservation()
                                             : in.mem_reporter->make_reservation()),
@@ -596,6 +596,9 @@ LogicalIndexWriter::LogicalIndexWriter(const SniiIndexInput& in, TrackedNullDoci
                                                   : in.mem_reporter->make_reservation()) {
     prx_window_limits_.zstd_budget = in.prx_zstd_budget ? &prx_zstd_budget_ : nullptr;
     gram_summary_budget_bytes_ = dict_gram_summary_budget_bytes(memory_reporter_);
+    if (in.dict_gram_summary) {
+        gram_summary_.emplace();
+    }
 }
 
 Status LogicalIndexWriter::reserve_term_hash_for_append() {
@@ -611,7 +614,7 @@ Status LogicalIndexWriter::reserve_term_hash_for_append() {
     MemoryReporter::Reservation replacement;
     Status status = term_hashes_reservation_.prepare_replacement(target_capacity * sizeof(uint64_t),
                                                                  &replacement);
-    if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>() && try_reclaim_gram_summary(nullptr)) {
+    if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>() && try_reclaim_gram_summary()) {
         status = term_hashes_reservation_.prepare_replacement(target_capacity * sizeof(uint64_t),
                                                               &replacement);
     }
@@ -662,20 +665,12 @@ struct LogicalIndexWriter::BlockState {
     explicit BlockState(MemoryReporter* memory_reporter)
             : metadata(memory_reporter == nullptr ? MemoryReporter::Reservation()
                                                   : memory_reporter->make_postings_reservation()),
-              gram_codes_reservation(memory_reporter == nullptr
-                                             ? MemoryReporter::Reservation()
-                                             : memory_reporter->make_reservation()),
               inline_bytes(memory_reporter),
               inline_lengths(memory_reporter),
               transfer_buffer(memory_reporter) {}
 
     std::unique_ptr<DictBlockBuilder> block;
     MemoryReporter::Reservation metadata;
-    // The gram codes of the block's keys so far, each once, folded into the summary when the
-    // block is cut; the set keeps them distinct while the keys stream past.
-    std::vector<uint32_t> gram_codes;
-    format::DictGramSet gram_set;
-    MemoryReporter::Reservation gram_codes_reservation;
     // One pair of bounded streams covers both inline DD and PRX, including
     // small payloads that would otherwise accumulate inside DictEntry.
     PostingByteBuffer inline_bytes;
@@ -723,10 +718,8 @@ Status LogicalIndexWriter::build_streamed_dictionary(BlockState* state, PostingB
     auto scratch = memory_reporter_ == nullptr ? MemoryReporter::Reservation()
                                                : memory_reporter_->make_reservation();
     RETURN_IF_ERROR(reserve_required_bytes(
-            &scratch,
-            4 * (state->block->estimated_bytes() - state->inline_bytes.size()) +
-                    state->block->n_entries() * sizeof(uint32_t),
-            state));
+            &scratch, 4 * (state->block->estimated_bytes() - state->inline_bytes.size()) +
+                              state->block->n_entries() * sizeof(uint32_t)));
     PostingByteCursor lengths(&state->inline_lengths);
     PostingByteCursor payloads(&state->inline_bytes);
     std::array<uint8_t, format::kDefaultInlineThreshold> inline_frq {};
@@ -734,7 +727,7 @@ Status LogicalIndexWriter::build_streamed_dictionary(BlockState* state, PostingB
                                    ? MemoryReporter::Reservation()
                                    : memory_reporter_->make_postings_reservation();
     // One fixed DD field plus its copies in the entry/body encoder scratch.
-    RETURN_IF_ERROR(reserve_required_bytes(&posting_scratch, 4 * inline_frq.size(), state));
+    RETURN_IF_ERROR(reserve_required_bytes(&posting_scratch, 4 * inline_frq.size()));
     RETURN_IF_ERROR(lengths.reset());
     RETURN_IF_ERROR(payloads.reset());
     uint64_t remaining_payload = 0;
@@ -759,154 +752,63 @@ Status LogicalIndexWriter::build_streamed_dictionary(BlockState* state, PostingB
 
 Status LogicalIndexWriter::flush_streamed_block(BlockState* state) {
     RETURN_IF_ERROR(flush_streamed_block_bytes(state));
-    return fold_block_grams(state);
+    return add_block_grams(*state->block);
 }
 
 // Gives the summary up for this index and frees what it held. The summary is optional: a build
 // that cannot afford it (the gram limit, or a reservation refused under a memory cap) goes on
 // without it, and the dictionary is walked in full as before.
-void LogicalIndexWriter::abandon_gram_summary(BlockState* state) {
-    dict_gram_summary_enabled_ = false;
-    gram_summary_ = format::DictGramSummaryBuilder {};
+void LogicalIndexWriter::abandon_gram_summary() {
+    gram_summary_.reset();
     gram_summary_reservation_.reset();
-    if (state != nullptr) {
-        std::vector<uint32_t>().swap(state->gram_codes);
-        state->gram_set = format::DictGramSet {};
-        state->gram_codes_reservation.reset();
-    }
 }
 
-bool LogicalIndexWriter::try_reclaim_gram_summary(BlockState* state) {
-    if (!dict_gram_summary_enabled_ && gram_summary_reservation_.bytes() == 0 &&
-        (state == nullptr || state->gram_codes_reservation.bytes() == 0)) {
+bool LogicalIndexWriter::try_reclaim_gram_summary() {
+    if (!gram_summary_.has_value()) {
         return false;
     }
-    abandon_gram_summary(state);
+    abandon_gram_summary();
     return true;
 }
 
 Status LogicalIndexWriter::reserve_required_bytes(MemoryReporter::Reservation* reservation,
-                                                  uint64_t bytes, BlockState* state) {
+                                                  uint64_t bytes) {
     if (memory_reporter_ == nullptr) {
         return Status::OK();
     }
     Status status = reservation->set_bytes(bytes);
-    if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>() && try_reclaim_gram_summary(state)) {
+    if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>() && try_reclaim_gram_summary()) {
         status = reservation->set_bytes(bytes);
     }
     return status;
 }
 
-size_t LogicalIndexWriter::block_gram_bytes(const BlockState& state) {
-    return state.gram_set.resident_bytes() + state.gram_codes.capacity() * sizeof(uint32_t);
-}
-
-// Reserves `peak` bytes on `reservation` before the summary or the block's grams grow to hold
-// `summary_bytes` in all. When the summary's budget or the memory cap refuses them, the summary is
-// given up instead and *reserved is false.
-Status LogicalIndexWriter::reserve_gram_bytes(MemoryReporter::Reservation* reservation,
-                                              uint64_t peak, uint64_t summary_bytes,
-                                              BlockState* state, bool* reserved) {
-    *reserved = false;
-    if (summary_bytes > gram_summary_budget_bytes_) {
-        abandon_gram_summary(state);
+Status LogicalIndexWriter::add_block_grams(const DictBlockBuilder& block) {
+    if (!gram_summary_.has_value()) {
         return Status::OK();
     }
-    if (memory_reporter_ != nullptr) {
-        const Status status = reservation->set_bytes(peak);
-        if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
-            abandon_gram_summary(state);
-            return Status::OK();
+    Status status;
+    const auto reserve = [this, &status](size_t needed) -> size_t {
+        if (needed > gram_summary_budget_bytes_) {
+            return 0;
         }
-        RETURN_IF_ERROR(status);
-    }
-    *reserved = true;
-    return Status::OK();
-}
-
-Status LogicalIndexWriter::collect_term_grams(std::string_view term, BlockState* state) {
-    const size_t term_grams = format::dict_gram_count(term);
-    if (term_grams == 0) {
-        return Status::OK();
-    }
-    format::DictGramSet& set = state->gram_set;
-    std::vector<uint32_t>& codes = state->gram_codes;
-    const auto* bytes = reinterpret_cast<const uint8_t*>(term.data());
-    for (size_t i = 0; i < term_grams; ++i) {
-        const uint32_t code = format::dict_gram_code(bytes + i);
-        if (set.contains(code)) {
-            continue;
+        // The spare bytes keep the many small growths of the summary from each reserving again.
+        const uint64_t reserved = std::min<uint64_t>(
+                gram_summary_budget_bytes_,
+                needed + std::max<uint64_t>(needed / 8, kDictGramSummaryMinSpareBytes));
+        if (memory_reporter_ != nullptr) {
+            status = gram_summary_reservation_.set_bytes(reserved);
         }
-        const size_t next_set_count = set.size() + 1;
-        if (next_set_count > format::kDictGramSummaryMaxGrams) {
-            abandon_gram_summary(state);
-            return Status::OK();
-        }
-        if (!set.has_room(1) || codes.size() == codes.capacity()) {
-            // Grow lazily only when a previously unseen gram needs a slot, so a long repetitive
-            // term never pre-reserves storage for all of its duplicate 3-byte windows.
-            const size_t set_bytes = set.resident_bytes();
-            const size_t codes_bytes = codes.capacity() * sizeof(uint32_t);
-            const size_t grown_set_bytes = set.reserved_bytes(next_set_count);
-            const size_t codes_capacity = codes.size() < codes.capacity()
-                                                  ? codes.capacity()
-                                                  : std::max<size_t>(64, codes.capacity() * 2);
-            const size_t grown_codes_bytes = codes_capacity * sizeof(uint32_t);
-            const size_t grown = grown_set_bytes + grown_codes_bytes;
-            const size_t peak = set_bytes + codes_bytes +
-                                (grown_set_bytes != set_bytes ? grown_set_bytes : 0) +
-                                (grown_codes_bytes != codes_bytes ? grown_codes_bytes : 0);
-            bool reserved = false;
-            RETURN_IF_ERROR(reserve_gram_bytes(&state->gram_codes_reservation, peak,
-                                               grown + gram_summary_.resident_bytes(), state,
-                                               &reserved));
-            if (!reserved) {
-                return Status::OK();
-            }
-            set.reserve(next_set_count);
-            codes.reserve(codes_capacity);
-            DORIS_CHECK_EQ(block_gram_bytes(*state), grown);
-            if (memory_reporter_ != nullptr) {
-                RETURN_IF_ERROR(state->gram_codes_reservation.set_bytes(grown));
-            }
-        }
-        const bool inserted = set.insert(code);
-        DCHECK(inserted);
-        codes.push_back(code);
+        return status.ok() ? reserved : 0;
+    };
+    if (!gram_summary_->add_block(static_cast<uint32_t>(blocks_.size() - 1), block.entries(),
+                                  reserve)) {
+        abandon_gram_summary();
     }
-    return Status::OK();
-}
-
-Status LogicalIndexWriter::fold_block_grams(BlockState* state) {
-    if (!dict_gram_summary_enabled_) {
+    if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
         return Status::OK();
     }
-    // The block's new rows and closed runs are reserved before add_block allocates them.
-    const auto ordinal = static_cast<uint32_t>(blocks_.size() - 1);
-    size_t prospective_grams = 0;
-    const size_t peak =
-            gram_summary_.add_block_peak_bytes(ordinal, &state->gram_codes, &prospective_grams);
-    if (prospective_grams > format::kDictGramSummaryMaxGrams) {
-        // Keys without literal structure (random ids, ideographic pairs): the summary would be
-        // dropped at finish, so abandon before reserving or growing rows_ / row_slots_.
-        abandon_gram_summary(state);
-        return Status::OK();
-    }
-    bool reserved = false;
-    RETURN_IF_ERROR(reserve_gram_bytes(&gram_summary_reservation_, peak,
-                                       peak + block_gram_bytes(*state), state, &reserved));
-    if (!reserved) {
-        return Status::OK();
-    }
-    gram_summary_.add_block(ordinal, &state->gram_codes);
-    DORIS_CHECK(!gram_summary_.over_gram_limit());
-    DORIS_CHECK_LE(gram_summary_.resident_bytes(), peak);
-    state->gram_codes.clear();
-    state->gram_set.clear();
-    if (memory_reporter_ != nullptr) {
-        RETURN_IF_ERROR(gram_summary_reservation_.set_bytes(gram_summary_.resident_bytes()));
-    }
-    return Status::OK();
+    return status;
 }
 
 Status LogicalIndexWriter::flush_streamed_block_bytes(BlockState* state) {
@@ -917,7 +819,7 @@ Status LogicalIndexWriter::flush_streamed_block_bytes(BlockState* state) {
     PostingByteBuffer plain(memory_reporter_);
     PostingByteBuffer compressed(memory_reporter_);
     Status dict_status = build_streamed_dictionary(state, &plain);
-    if (dict_status.is<ErrorCode::MEM_LIMIT_EXCEEDED>() && try_reclaim_gram_summary(state)) {
+    if (dict_status.is<ErrorCode::MEM_LIMIT_EXCEEDED>() && try_reclaim_gram_summary()) {
         RETURN_IF_ERROR(plain.clear_reuse());
         dict_status = build_streamed_dictionary(state, &plain);
     }
@@ -929,9 +831,9 @@ Status LogicalIndexWriter::flush_streamed_block_bytes(BlockState* state) {
     record.n_entries = state->block->n_entries();
     record.first_term = state->block_first_term;
     RETURN_IF_ERROR(plain.checksum(&record.checksum));
-    RETURN_IF_ERROR(compress_inline_dictionary_bytes(
-            &plain, dict_block_zstd_level_, &compressed,
-            [this, state]() { return try_reclaim_gram_summary(state); }));
+    RETURN_IF_ERROR(
+            compress_inline_dictionary_bytes(&plain, dict_block_zstd_level_, &compressed,
+                                             [this]() { return try_reclaim_gram_summary(); }));
     PostingByteBuffer* selected = &plain;
     if (compressed.size() < plain.size()) {
         selected = &compressed;
@@ -1063,9 +965,6 @@ Status LogicalIndexWriter::process_term(StreamedTermPostings& tp, BlockState* st
 
     RETURN_IF_ERROR(reserve_term_hash_for_append());
     const uint64_t term_hash = format::bsbf_hash(tp.term);
-    if (dict_gram_summary_enabled_) {
-        RETURN_IF_ERROR(collect_term_grams(tp.term, st));
-    }
     DictEntry entry;
     FreqStats stats;
     StreamingTermEncoder encoder(this, &tp, term_has_prx, &st->transfer_buffer, st->frq_base,
@@ -1282,10 +1181,10 @@ Status LogicalIndexWriter::finalize_build() {
     // The gram summary is written only where it can skip blocks (dict_gram_summary.h).
     gram_summary_bytes_.clear();
     gram_summary_built_ = false;
-    if (dict_gram_summary_enabled_ && gram_summary_.prunes()) {
+    if (gram_summary_.has_value() && gram_summary_->prunes()) {
         RETURN_IF_ERROR(build_dict_gram_summary_section());
     }
-    gram_summary_ = format::DictGramSummaryBuilder {};
+    gram_summary_.reset();
     gram_summary_reservation_.reset();
 
     return Status::OK();
@@ -1295,7 +1194,7 @@ Status LogicalIndexWriter::finalize_build() {
 // finish() takes are reserved first; the summary is optional, so a memory cap that refuses them
 // leaves it out instead of failing the build.
 Status LogicalIndexWriter::build_dict_gram_summary_section() {
-    const format::DictGramSummarySizes sizes = gram_summary_.serialization_sizes();
+    const format::DictGramSummarySizes sizes = gram_summary_->serialization_sizes();
     if (sizes.section_bytes * 100 > dict_buf_.size() * format::kDictGramSummaryMaxDictPercent) {
         return Status::OK();
     }
@@ -1314,7 +1213,7 @@ Status LogicalIndexWriter::build_dict_gram_summary_section() {
     }
     ByteSink sink;
     sink.reserve(sizes.section_bytes);
-    gram_summary_.finish(&sink);
+    gram_summary_->finish(&sink);
     gram_summary_bytes_ = sink.take();
     DORIS_CHECK_EQ(gram_summary_bytes_.size(), sizes.section_bytes);
     if (memory_reporter_ != nullptr) {
