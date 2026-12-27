@@ -588,10 +588,16 @@ LogicalIndexWriter::LogicalIndexWriter(const SniiIndexInput& in, TrackedNullDoci
                                                   : in.mem_reporter->make_optional_reservation()) {
     prx_window_limits_.zstd_budget = in.prx_zstd_budget ? &prx_zstd_budget_ : nullptr;
     gram_summary_budget_bytes_ = dict_gram_summary_budget_bytes(memory_reporter_);
-    if (memory_reporter_ != nullptr &&
+    if (dict_gram_summary_enabled_ && memory_reporter_ != nullptr &&
         memory_reporter_->cap_policy() == MemoryReporter::CapPolicy::kHardLimit) {
-        optional_memory_reporter_ = memory_reporter_;
-        optional_memory_reporter_->add_optional_holder(this, [this]() { abandon_gram_summary(); });
+        optional_holder_ = memory_reporter_->add_optional_holder([this]() {
+            // An index that holds nothing yet cannot help, so it keeps its chance of a summary.
+            if (gram_summary_reservation_.bytes() + block_gram_reservation_.bytes() +
+                        gram_summary_bytes_reservation_.bytes() !=
+                0) {
+                abandon_gram_summary();
+            }
+        });
     }
 }
 
@@ -753,7 +759,8 @@ void LogicalIndexWriter::abandon_gram_summary() {
     gram_summary_reservation_.reset();
     release_block_grams();
     gram_summary_built_ = false;
-    release_dict_gram_summary_bytes();
+    std::vector<uint8_t>().swap(gram_summary_bytes_);
+    gram_summary_bytes_reservation_.reset();
 }
 
 void LogicalIndexWriter::release_block_grams() {
@@ -886,8 +893,11 @@ Status LogicalIndexWriter::flush_streamed_block_bytes(BlockState* state) {
     PostingByteBuffer plain(memory_reporter_);
     PostingByteBuffer compressed(memory_reporter_);
     RETURN_IF_ERROR(build_streamed_dictionary(state, &plain));
+    // Free the staged postings: compression needs the most posting memory of all steps.
     RETURN_IF_ERROR(state->inline_bytes.clear_reuse());
     RETURN_IF_ERROR(state->inline_lengths.clear_reuse());
+    state->inline_bytes.release();
+    state->inline_lengths.release();
     BlockRecord record;
     record.rel_offset = dict_buf_.size();
     record.n_entries = state->block->n_entries();
@@ -920,8 +930,13 @@ Status LogicalIndexWriter::flush_streamed_block_bytes(BlockState* state) {
 
 // Out-of-line so unique_ptr<BlockState> sees the complete type (see header).
 LogicalIndexWriter::~LogicalIndexWriter() {
-    if (optional_memory_reporter_ != nullptr) {
-        optional_memory_reporter_->remove_optional_holder(this);
+    remove_optional_holder();
+}
+
+void LogicalIndexWriter::remove_optional_holder() {
+    if (optional_holder_.has_value()) {
+        memory_reporter_->remove_optional_holder(*optional_holder_);
+        optional_holder_.reset();
     }
 }
 
@@ -1300,6 +1315,7 @@ void LogicalIndexWriter::release_bsbf_bytes() {
 void LogicalIndexWriter::release_dict_gram_summary_bytes() {
     std::vector<uint8_t>().swap(gram_summary_bytes_);
     gram_summary_bytes_reservation_.reset();
+    remove_optional_holder();
 }
 
 void LogicalIndexWriter::release_null_bitmap_bytes() {

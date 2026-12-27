@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <list>
 #include <utility>
 #include <vector>
 
@@ -77,7 +78,10 @@ public:
         Reservation& operator=(Reservation&& other) noexcept;
         ~Reservation();
 
-        Status set_bytes(uint64_t target_bytes);
+        Status set_bytes(uint64_t target_bytes) { return resize(target_bytes, true); }
+        // The same for a caller that can do with less: it is refused rather than given the room of
+        // optional memory.
+        Status try_set_bytes(uint64_t target_bytes) { return resize(target_bytes, false); }
         // Pre-charges an independent allocation while this Reservation keeps
         // covering the old one. After the physical replacement succeeds, move
         // `replacement` back into this Reservation to release the old charge.
@@ -90,6 +94,7 @@ public:
         enum class Kind : uint8_t { kRequired, kPostings, kOptional };
         explicit Reservation(MemoryReporter* owner, Kind kind = Kind::kRequired)
                 : owner_(owner), kind_(kind) {}
+        Status resize(uint64_t target_bytes, bool take_optional);
 
         MemoryReporter* owner_ = nullptr;
         uint64_t bytes_ = 0;
@@ -145,21 +150,20 @@ public:
         return Reservation(this, Reservation::Kind::kPostings);
     }
 
-    // Memory the build can do without. Under a hard limit the other reservations are admitted as
-    // if these bytes were free: when they need the room, the reporter calls the holders' release
-    // functions until they fit.
+    // Memory the build can do without. Under a hard limit set_bytes() of the other reservations is
+    // admitted as if these bytes were free: when it needs the room, the reporter calls the holders'
+    // release functions until it fits.
     Reservation make_optional_reservation() {
         return Reservation(this, Reservation::Kind::kOptional);
     }
-    // `release` must free all the optional memory of `holder`. It runs on the thread that reserves,
-    // so the writers sharing a hard-limit reporter must run on one thread.
-    void add_optional_holder(const void* holder, std::function<void()> release) {
-        optional_holders_.emplace_back(holder, std::move(release));
+    // `release` must free all the optional memory of one holder and must not remove the holder. It
+    // runs on the thread that reserves, so the writers sharing a hard-limit reporter must run on
+    // one thread.
+    using OptionalHolder = std::list<std::function<void()>>::iterator;
+    OptionalHolder add_optional_holder(std::function<void()> release) {
+        return optional_holders_.insert(optional_holders_.end(), std::move(release));
     }
-    void remove_optional_holder(const void* holder) {
-        std::erase_if(optional_holders_,
-                      [holder](const auto& entry) { return entry.first == holder; });
-    }
+    void remove_optional_holder(OptionalHolder holder) { optional_holders_.erase(holder); }
 
     uint64_t postings_cap_bytes() const { return postings_cap_bytes_; }
     CapPolicy cap_policy() const { return cap_policy_; }
@@ -218,7 +222,7 @@ public:
     uint64_t cap_bytes() const { return cap_bytes_; }
 
 private:
-    Status try_acquire(uint64_t bytes, Reservation::Kind kind);
+    Status try_acquire(uint64_t bytes, Reservation::Kind kind, bool take_optional);
     void release(uint64_t bytes, Reservation::Kind kind);
     bool fits_cap(uint64_t used, uint64_t bytes) const {
         return used <= cap_bytes_ && bytes <= cap_bytes_ - used;
@@ -232,7 +236,7 @@ private:
 
     std::atomic<int64_t> current_ {0};
     std::atomic<uint64_t> optional_current_ {0};
-    std::vector<std::pair<const void*, std::function<void()>>> optional_holders_;
+    std::list<std::function<void()>> optional_holders_;
     ConsumeReleaseFn consume_release_;
     uint64_t cap_bytes_ = 0;
     CapPolicy cap_policy_ = CapPolicy::kHardLimit;
@@ -263,10 +267,10 @@ inline MemoryReporter::Reservation::~Reservation() {
     reset();
 }
 
-inline Status MemoryReporter::Reservation::set_bytes(uint64_t target_bytes) {
+inline Status MemoryReporter::Reservation::resize(uint64_t target_bytes, bool take_optional) {
     DORIS_CHECK(owner_ != nullptr);
     if (target_bytes > bytes_) {
-        RETURN_IF_ERROR(owner_->try_acquire(target_bytes - bytes_, kind_));
+        RETURN_IF_ERROR(owner_->try_acquire(target_bytes - bytes_, kind_, take_optional));
     } else if (target_bytes < bytes_) {
         owner_->release(bytes_ - target_bytes, kind_);
     }
@@ -298,7 +302,7 @@ inline bool MemoryReporter::release_optional_for(uint64_t bytes) {
     if (!fits_cap(required_bytes(), bytes)) {
         return false;
     }
-    for (const auto& [holder, release_holder] : optional_holders_) {
+    for (const auto& release_holder : optional_holders_) {
         if (fits_cap(static_cast<uint64_t>(current_bytes()), bytes)) {
             break;
         }
@@ -307,7 +311,8 @@ inline bool MemoryReporter::release_optional_for(uint64_t bytes) {
     return fits_cap(static_cast<uint64_t>(current_bytes()), bytes);
 }
 
-inline Status MemoryReporter::try_acquire(uint64_t bytes, Reservation::Kind kind) {
+inline Status MemoryReporter::try_acquire(uint64_t bytes, Reservation::Kind kind,
+                                          bool take_optional) {
     if (bytes == 0) {
         return Status::OK();
     }
@@ -334,7 +339,8 @@ inline Status MemoryReporter::try_acquire(uint64_t bytes, Reservation::Kind kind
         const uint64_t current_bytes = static_cast<uint64_t>(current);
         const bool exceeds_cap = cap_policy_ == CapPolicy::kHardLimit && cap_bytes_ != 0 &&
                                  !fits_cap(current_bytes, bytes);
-        if (exceeds_cap && kind != Reservation::Kind::kOptional && release_optional_for(bytes)) {
+        if (exceeds_cap && take_optional && kind != Reservation::Kind::kOptional &&
+            release_optional_for(bytes)) {
             current = current_.load(std::memory_order_relaxed);
             continue;
         }

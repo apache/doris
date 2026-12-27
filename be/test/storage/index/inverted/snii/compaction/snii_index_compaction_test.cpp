@@ -888,7 +888,8 @@ TEST(SniiIndexCompactionTest, GramSummaryFailsNoMergeThatFitsWithoutIt) {
     auto validated = make_validated_conversion(&conversion, {kDocs, kDocs}, destination_rows);
     ASSERT_NE(validated, nullptr);
 
-    const auto merge = [&](uint64_t left, bool with_summary, bool* has_summary) -> Status {
+    const auto merge = [&](uint64_t left, bool with_summary,
+                           std::array<bool, 2>* has_summary) -> Status {
         constexpr uint64_t kCap = uint64_t {1} << 40;
         auto reporter = std::make_shared<MemoryReporter>(nullptr, kCap);
         MemoryReporter::Reservation taken = reporter->make_reservation();
@@ -911,33 +912,39 @@ TEST(SniiIndexCompactionTest, GramSummaryFailsNoMergeThatFitsWithoutIt) {
             RETURN_IF_ERROR(compounds[i]->begin_streamed_index(std::move(input), &sessions[i]));
         }
         RETURN_IF_ERROR(plan->execute(sessions));
-        *has_summary = true;
         for (size_t i = 0; i < compounds.size(); ++i) {
             RETURN_IF_ERROR(compounds[i]->finish());
             reader::SniiSegmentReader segment;
             reader::LogicalIndexReader index;
             RETURN_IF_ERROR(reader::SniiSegmentReader::open(&files[i], &segment));
             RETURN_IF_ERROR(segment.open_index(kIndexId, kIndexSuffix, &index));
-            *has_summary &= index.section_refs().dict_gram_summary.length > 0;
+            (*has_summary)[i] = index.section_refs().dict_gram_summary.length > 0;
         }
         return Status::OK();
     };
-    uint32_t kept = 0;
-    uint32_t dropped = 0;
+    std::array<uint32_t, 2> kept = {0, 0};
+    std::array<uint32_t, 2> dropped = {0, 0};
     for (uint64_t left = 4096; left <= 768 * 1024; left += 4096) {
         SCOPED_TRACE(left);
-        bool has_summary = false;
+        std::array<bool, 2> has_summary = {true, true};
         const Status without = merge(left, /*with_summary=*/false, &has_summary);
+        if (without.ok()) {
+            EXPECT_EQ(has_summary, (std::array<bool, 2> {false, false}));
+        }
         const Status with = merge(left, /*with_summary=*/true, &has_summary);
         EXPECT_EQ(with.ok(), without.ok()) << with;
-        if (with.ok()) {
-            ++(has_summary ? kept : dropped);
-        } else {
+        if (!with.ok()) {
             EXPECT_TRUE(with.is<doris::ErrorCode::MEM_LIMIT_EXCEEDED>()) << with;
+            continue;
+        }
+        for (size_t i = 0; i < has_summary.size(); ++i) {
+            ++(has_summary[i] ? kept[i] : dropped[i]);
         }
     }
-    EXPECT_GT(kept, 0U);
-    EXPECT_GT(dropped, 0U);
+    for (size_t i = 0; i < kept.size(); ++i) {
+        EXPECT_GT(kept[i], 0U) << i;
+        EXPECT_GT(dropped[i], 0U) << i;
+    }
 }
 
 TEST(SniiIndexCompactionTest, DecodesWindowedSourceAndReencodesEachDestination) {

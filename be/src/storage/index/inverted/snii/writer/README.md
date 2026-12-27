@@ -29,9 +29,12 @@ overall cap. A reservation checks both applicable limits before allocating; an
 insufficient budget returns `MEM_LIMIT_EXCEEDED` rather than increasing the limit.
 
 A build can also hold optional memory, today only the DICT gram summary. Under a hard
-overall cap the other reservations are admitted as if that memory were free: when they
-need its room, the reporter has the holders release it first. An index therefore builds
-under every cap that is enough for the same index without its optional parts.
+overall cap, a reservation that the build cannot do without is admitted as if that
+memory were free: when it needs the room, the reporter has the holders release it
+first. Keeping the DICT in memory and reading it back in large pieces have a fallback,
+so they never take optional memory. A cap that admits the reservations of an index
+without its optional parts thus also admits those of the same index with them. More of
+its DICT may then go through a temporary file.
 
 The budget must accommodate the configured compression context as well as posting
 buffers. The default accommodates ordinary level-3 encoding. High ZSTD levels can

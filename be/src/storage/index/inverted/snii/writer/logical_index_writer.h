@@ -264,6 +264,8 @@ public:
     // DICT gram summary section; absent when disabled or when it could not skip blocks.
     const std::vector<uint8_t>& dict_gram_summary_bytes() const { return gram_summary_bytes_; }
     bool has_dict_gram_summary() const { return gram_summary_built_; }
+    // Called once the section is placed or known to be absent. The index holds no optional memory
+    // from then on.
     void release_dict_gram_summary_bytes();
     void release_null_bitmap_bytes();
     void release_norms_bytes();
@@ -351,6 +353,7 @@ private:
     Status fold_block_grams();
     // Drops the summary for this index (the gram limit, or memory it cannot get or keep).
     void abandon_gram_summary();
+    void remove_optional_holder();
     // Reserves mandatory build/finalize memory; a null reporter charges nothing.
     Status reserve_required_bytes(MemoryReporter::Reservation* reservation, uint64_t bytes);
     // Serializes the summary at finalize, or leaves it out (see the definition).
@@ -441,9 +444,9 @@ private:
     format::DictGramSet block_gram_set_;
     MemoryReporter::Reservation block_gram_reservation_;
     MemoryReporter::Reservation gram_summary_bytes_reservation_;
-    // The reporter that may ask for the summary's memory back. Only a hard limit does; the reporter
+    // Lets the reporter ask for the summary's memory back. Set only under a hard limit; the reporter
     // of an import may be gone before this writer.
-    MemoryReporter* optional_memory_reporter_ = nullptr;
+    std::optional<MemoryReporter::OptionalHolder> optional_holder_;
     std::vector<uint8_t> gram_summary_bytes_;
     bool gram_summary_built_ = false;
 

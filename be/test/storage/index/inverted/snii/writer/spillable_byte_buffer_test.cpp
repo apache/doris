@@ -25,7 +25,9 @@
 #include "common/status.h"
 #include "storage/index/inverted/snii/common/slice.h"
 #include "storage/index/inverted/snii/io/file_writer.h"
+#include "storage/index/inverted/snii/writer/memory_reporter.h"
 
+using doris::snii::writer::MemoryReporter;
 using doris::snii::writer::SpillableByteBuffer;
 using doris::snii::Slice;
 using doris::Status;
@@ -115,6 +117,39 @@ TEST(SniiSpillableByteBuffer, MoveAppendStaysInRam) {
 
 TEST(SniiSpillableByteBuffer, MoveAppendSpillsAndRoundTrips) {
     RoundTripMove(/*cap=*/8192, /*block=*/4096, /*blocks=*/8, /*expect_spill=*/true);
+}
+
+// Writes and reads back a buffer while optional memory fills all but `left` bytes of the limit.
+void RoundTripBesideOptionalMemory(uint64_t left, bool expect_optional_kept) {
+    SCOPED_TRACE(left);
+    constexpr uint64_t kCap = 1U << 20;
+    constexpr uint64_t kOptional = 512U << 10;
+    MemoryReporter reporter(nullptr, kCap);
+    auto optional = reporter.make_optional_reservation();
+    reporter.add_optional_holder([&] { optional.reset(); });
+    ASSERT_TRUE(optional.set_bytes(kOptional).ok());
+    auto taken = reporter.make_reservation();
+    ASSERT_TRUE(taken.set_bytes(kCap - kOptional - left).ok());
+
+    SpillableByteBuffer buf(/*cap_bytes=*/UINT64_MAX, "optional", &reporter);
+    const auto bytes = Pattern(200U << 10, 5);
+    ASSERT_TRUE(buf.append(Slice(bytes)).ok());
+    EXPECT_TRUE(buf.spilled());
+    EXPECT_EQ(optional.bytes(), kOptional);
+
+    ASSERT_TRUE(buf.seal().ok());
+    CollectWriter out;
+    ASSERT_TRUE(buf.stream_into(&out).ok());
+    EXPECT_EQ(out.bytes(), bytes);
+    EXPECT_EQ(optional.bytes(), expect_optional_kept ? kOptional : 0);
+}
+
+// Optional memory stays while the buffer can go to disk or read itself back in smaller pieces. Only
+// when not even a small piece fits does the buffer take it.
+TEST(SniiSpillableByteBuffer, TakesOptionalMemoryOnlyAsTheLastResort) {
+    RoundTripBesideOptionalMemory(64U << 10, /*expect_optional_kept=*/true);
+    RoundTripBesideOptionalMemory(5000, /*expect_optional_kept=*/true);
+    RoundTripBesideOptionalMemory(100, /*expect_optional_kept=*/false);
 }
 
 TEST(SniiSpillableByteBuffer, EmptyBufferStreamsNothing) {

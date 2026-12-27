@@ -18,8 +18,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -613,6 +615,37 @@ std::vector<writer::TermPostings> short_terms_then_a_long_one(uint32_t count) {
     return terms;
 }
 
+Status push_all(const std::vector<writer::TermPostings>& terms,
+                writer::SniiStreamedIndexSession* session) {
+    for (const writer::TermPostings& term : terms) {
+        writer::SpanTermPostingSource source(term.docids, term.freqs, term.positions_flat);
+        RETURN_IF_ERROR(session->push_term(writer::StreamedTermPostings {
+                .term = term.term, .retain_positions = term.retain_positions, .source = &source}));
+    }
+    return Status::OK();
+}
+
+writer::SniiIndexInput streamed_input(uint32_t dict_block_bytes, bool with_summary,
+                                      writer::MemoryReporter* reporter) {
+    writer::SniiIndexInput input;
+    input.index_id = kIndexId;
+    input.index_suffix = kIndexSuffix;
+    input.config = format::IndexConfig::kDocsPositions;
+    input.doc_count = 100000;
+    input.target_dict_block_bytes = dict_block_bytes;
+    input.dict_gram_summary = with_summary;
+    input.mem_reporter = reporter;
+    return input;
+}
+
+bool has_summary(MemoryFile* file) {
+    SniiSegmentReader segment_reader;
+    LogicalIndexReader index_reader;
+    assert_ok(SniiSegmentReader::open(file, &segment_reader));
+    assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
+    return index_reader.section_refs().dict_gram_summary.length > 0;
+}
+
 // Streams `terms` into an index while a hard limit leaves `left` bytes for it.
 Status build_with_memory_left(const std::vector<writer::TermPostings>& terms,
                               uint32_t dict_block_bytes, uint64_t left, bool with_summary,
@@ -622,22 +655,11 @@ Status build_with_memory_left(const std::vector<writer::TermPostings>& terms,
     writer::MemoryReporter::Reservation taken = reporter.make_reservation();
     RETURN_IF_ERROR(taken.set_bytes(kCap - left));
 
-    writer::SniiIndexInput input;
-    input.index_id = kIndexId;
-    input.index_suffix = kIndexSuffix;
-    input.config = format::IndexConfig::kDocsPositions;
-    input.doc_count = 100000;
-    input.target_dict_block_bytes = dict_block_bytes;
-    input.dict_gram_summary = with_summary;
-    input.mem_reporter = &reporter;
     writer::SniiCompoundWriter compound(file);
     writer::SniiStreamedIndexSession* session = nullptr;
-    RETURN_IF_ERROR(compound.begin_streamed_index(std::move(input), &session));
-    for (const writer::TermPostings& term : terms) {
-        writer::SpanTermPostingSource source(term.docids, term.freqs, term.positions_flat);
-        RETURN_IF_ERROR(session->push_term(writer::StreamedTermPostings {
-                .term = term.term, .retain_positions = term.retain_positions, .source = &source}));
-    }
+    RETURN_IF_ERROR(compound.begin_streamed_index(
+            streamed_input(dict_block_bytes, with_summary, &reporter), &session));
+    RETURN_IF_ERROR(push_all(terms, session));
     RETURN_IF_ERROR(session->finish());
     return compound.finish();
 }
@@ -666,16 +688,100 @@ TEST(SniiDictGramSummaryWalk, SummaryFailsNoBuildThatFitsWithoutIt) {
                 EXPECT_TRUE(with.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << with;
                 continue;
             }
-            SniiSegmentReader segment_reader;
-            LogicalIndexReader index_reader;
-            assert_ok(SniiSegmentReader::open(&summarized, &segment_reader));
-            assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
-            const bool has_summary = index_reader.section_refs().dict_gram_summary.length > 0;
-            ++(has_summary ? kept : dropped);
+            EXPECT_FALSE(has_summary(&plain));
+            ++(has_summary(&summarized) ? kept : dropped);
         }
         EXPECT_GT(kept, 0U);
         EXPECT_GT(dropped, 0U);
     }
+}
+
+// A merge opens all its destinations before it routes the first term. One that is still empty when
+// another needs memory has none to give, so it keeps its chance of a summary.
+TEST(SniiDictGramSummaryWalk, AnEmptyIndexKeepsItsSummaryWhenAnotherNeedsRoom) {
+    constexpr uint64_t kCap = uint64_t {1} << 40;
+    writer::MemoryReporter reporter(nullptr, kCap);
+    const std::vector<writer::TermPostings> terms = short_terms_then_a_long_one(40);
+    std::array<MemoryFile, 2> files;
+    std::array<std::unique_ptr<writer::SniiCompoundWriter>, 2> compounds;
+    std::array<writer::SniiStreamedIndexSession*, 2> sessions = {nullptr, nullptr};
+    for (size_t i = 0; i < files.size(); ++i) {
+        compounds[i] = std::make_unique<writer::SniiCompoundWriter>(&files[i]);
+        assert_ok(compounds[i]->begin_streamed_index(
+                streamed_input(256, /*with_summary=*/true, &reporter), &sessions[i]));
+    }
+    assert_ok(push_all(terms, sessions[1]));
+    {
+        writer::MemoryReporter::Reservation pressure = reporter.make_reservation();
+        assert_ok(pressure.set_bytes(kCap - reporter.current_bytes()));
+        assert_ok(pressure.set_bytes(pressure.bytes() + 1));
+    }
+    assert_ok(push_all(terms, sessions[0]));
+    for (size_t i = 0; i < files.size(); ++i) {
+        assert_ok(sessions[i]->finish());
+        assert_ok(compounds[i]->finish());
+    }
+    EXPECT_TRUE(has_summary(files.data()));
+    EXPECT_FALSE(has_summary(&files[1]));
+}
+
+// The reporter of a merge serves many indexes, so one that is written leaves its list of holders.
+TEST(SniiDictGramSummaryWalk, AWrittenIndexHoldsNoOptionalMemory) {
+    const std::vector<writer::TermPostings> terms = short_terms_then_a_long_one(40);
+    for (const bool with_summary : {false, true}) {
+        // A block of 1 MiB takes all the terms, and a single block needs no summary.
+        for (const uint32_t dict_block_bytes : {256U, 1U << 20}) {
+            SCOPED_TRACE(::testing::Message() << with_summary << " " << dict_block_bytes);
+            writer::MemoryReporter reporter(nullptr, uint64_t {1} << 40);
+            MemoryFile file;
+            writer::SniiCompoundWriter compound(&file);
+            writer::SniiStreamedIndexSession* session = nullptr;
+            assert_ok(compound.begin_streamed_index(
+                    streamed_input(dict_block_bytes, with_summary, &reporter), &session));
+            EXPECT_EQ(reporter.optional_holders_.size(), with_summary ? 1 : 0);
+            assert_ok(push_all(terms, session));
+            assert_ok(session->finish());
+            EXPECT_TRUE(reporter.optional_holders_.empty());
+            assert_ok(compound.finish());
+            EXPECT_EQ(has_summary(&file), with_summary && dict_block_bytes == 256);
+        }
+    }
+}
+
+// Compressing a dictionary block makes the largest reservation of this build. The postings staged
+// for the block must be free by then, so little more than its 64 KiB of plain bytes is held.
+TEST(SniiDictGramSummaryWalk, StagedPostingsAreFreedBeforeCompression) {
+    int64_t largest = 0;
+    int64_t held_postings = 0;
+    writer::MemoryReporter reporter(
+            [&](int64_t delta) {
+                if (delta > largest) {
+                    largest = delta;
+                    held_postings = static_cast<int64_t>(reporter.postings_current_bytes()) - delta;
+                }
+            },
+            uint64_t {1} << 40);
+    // Each term brings about 200 bytes of postings to its dictionary entry.
+    std::vector<writer::TermPostings> terms(200);
+    for (uint32_t i = 0; i < terms.size(); ++i) {
+        terms[i].term = {'k', static_cast<char>('a' + i / 26), static_cast<char>('a' + i % 26)};
+        terms[i].retain_positions = false;
+        for (uint32_t doc = 0; doc < 110; ++doc) {
+            terms[i].docids.push_back(i + doc * 20011);
+        }
+    }
+    writer::SniiIndexInput input = streamed_input(32 * 1024, /*with_summary=*/true, &reporter);
+    input.config = format::IndexConfig::kDocsOnly;
+    input.doc_count = 3'000'000;
+    MemoryFile file;
+    writer::SniiCompoundWriter compound(&file);
+    writer::SniiStreamedIndexSession* session = nullptr;
+    assert_ok(compound.begin_streamed_index(std::move(input), &session));
+    assert_ok(push_all(terms, session));
+    assert_ok(session->finish());
+    assert_ok(compound.finish());
+    EXPECT_GT(held_postings, 0);
+    EXPECT_LT(held_postings, 96 * 1024);
 }
 
 // An import hands its reporter over only after the index is added, so the writer that the compound

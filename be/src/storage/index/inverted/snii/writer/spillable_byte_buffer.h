@@ -172,16 +172,21 @@ public:
         RETURN_IF_ERROR(
                 to_snii(::doris::io::global_local_filesystem()->open_file(temp_path_, &reader)));
         constexpr uint64_t kMaxChunk = 1u << 20; // bounded copy window (no whole-section reload)
+        constexpr size_t kMinChunk = 4096;       // smaller reads are not worth optional memory
         size_t read_capacity = static_cast<size_t>(std::min(kMaxChunk, spilled_bytes_));
         MemoryReporter::Reservation read_reservation = reporter_ == nullptr
                                                                ? MemoryReporter::Reservation()
                                                                : reporter_->make_reservation();
         if (reporter_ != nullptr) {
-            Status reserve_status = read_reservation.set_bytes(read_capacity);
+            const auto reserve = [&] {
+                return read_capacity > kMinChunk ? read_reservation.try_set_bytes(read_capacity)
+                                                 : read_reservation.set_bytes(read_capacity);
+            };
+            Status reserve_status = reserve();
             while (!reserve_status.ok() && reserve_status.is<ErrorCode::MEM_LIMIT_EXCEEDED>() &&
                    read_capacity > 1) {
                 read_capacity = std::max<size_t>(1, read_capacity / 2);
-                reserve_status = read_reservation.set_bytes(read_capacity);
+                reserve_status = reserve();
             }
             RETURN_IF_ERROR(reserve_status);
         }
@@ -227,7 +232,8 @@ private:
             return Status::Error<ErrorCode::MEM_LIMIT_EXCEEDED, false>(
                     "spillable buffer: resident capacity overflows uint64");
         }
-        const Status reserved = reservation_.set_bytes(ram_capacity_bytes_ + additional_capacity);
+        const Status reserved =
+                reservation_.try_set_bytes(ram_capacity_bytes_ + additional_capacity);
         if (reserved.ok()) return Status::OK();
         if (!reserved.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) return reserved;
         RETURN_IF_ERROR(spill_to_disk());

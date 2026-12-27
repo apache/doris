@@ -542,8 +542,8 @@ Status SniiCompoundWriter::write_index_aux_sections(LogicalIndexWriter& writer,
         placement.gram_summary_off = out_->bytes_written();
         RETURN_IF_ERROR(append(writer.dict_gram_summary_bytes()));
         placement.gram_summary_len = out_->bytes_written() - placement.gram_summary_off;
-        writer.release_dict_gram_summary_bytes();
     }
+    writer.release_dict_gram_summary_bytes();
     if (writer.has_bsbf()) {
         placement.bsbf_off = out_->bytes_written();
         RETURN_IF_ERROR(append(writer.bsbf_bytes()));
