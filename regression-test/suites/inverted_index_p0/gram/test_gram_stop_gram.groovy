@@ -41,10 +41,6 @@ suite("test_gram_stop_gram", "p0") {
     def runId = UUID.randomUUID().toString().replace("-", "")
     def tokenizer = "gram_stop_tok_${runId}"
     def analyzer = "gram_stop_ana_${runId}"
-    sql """CREATE INVERTED INDEX TOKENIZER ${tokenizer} PROPERTIES (
-        "type"="ngram", "mode"="sparse", "min_gram"="3", "max_gram"="8", "density"="0.5")"""
-    sql """CREATE INVERTED INDEX ANALYZER ${analyzer}
-        PROPERTIES ("tokenizer"="${tokenizer}")"""
 
     def rows = 4000
     def values = []
@@ -84,20 +80,24 @@ suite("test_gram_stop_gram", "p0") {
                    'disable_auto_compaction'='true')"""
     }
 
-    // Index size of a replica that holds every row, read from its rowsets. The size in
-    // information_schema.tables is refreshed only once a minute, so it can miss the last loads.
+    // Index bytes of the rows that queries see. The size in information_schema.tables is refreshed
+    // only once a minute, so it can miss the last loads.
+    def dbName = context.config.getDbNameByFile(context.file)
     def indexBytes = { String table ->
-        def tabletId = sql_return_maparray("SHOW TABLETS FROM ${table}")[0].TabletId
-        def sizes = sql """SELECT SUM(INDEX_DISK_SIZE) FROM information_schema.rowsets
-                           WHERE TABLET_ID = ${tabletId}
-                           GROUP BY BACKEND_ID HAVING SUM(ROWSET_NUM_ROWS) = ${rows}"""
-        assertFalse(sizes.isEmpty(), "no replica of ${table} holds all ${rows} rows")
-        return sizes[0][0] as long
+        def usage = sql """SELECT SUM(total_bytes)
+                           FROM index_disk_usage("database" = "${dbName}", "table" = "${table}")"""
+        def bytes = (usage[0][0] ?: 0) as long
+        assertTrue(bytes > 0, "index_disk_usage reports no index bytes for ${table}")
+        return bytes
     }
 
     def oneSegment = "test_gram_stop_gram_one"
     def fiveSegments = "test_gram_stop_gram_five"
     try {
+        sql """CREATE INVERTED INDEX TOKENIZER ${tokenizer} PROPERTIES (
+            "type"="ngram", "mode"="sparse", "min_gram"="3", "max_gram"="8", "density"="0.5")"""
+        sql """CREATE INVERTED INDEX ANALYZER ${analyzer}
+            PROPERTIES ("tokenizer"="${tokenizer}")"""
         waitAnalyzerReady(analyzer)
 
         sql "SET enable_sql_cache=false"
