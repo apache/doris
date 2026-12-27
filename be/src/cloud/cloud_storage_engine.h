@@ -190,11 +190,11 @@ public:
 
     Status unregister_compaction_stop_token(CloudTabletSPtr tablet, bool clear_ms);
 
-    // Waits up to `timeout` for the compactions that hold the tablet, and fails if one still does.
-    bool register_index_change_compaction(
-            std::shared_ptr<CloudIndexChangeCompaction> compact, int64_t tablet_id,
-            bool is_base_compact, std::string& err_reason,
-            std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
+    // Waits until `deadline` for the compactions that hold the tablet, and fails if one still does.
+    bool register_index_change_compaction(std::shared_ptr<CloudIndexChangeCompaction> compact,
+                                          int64_t tablet_id, bool is_base_compact,
+                                          std::string& err_reason,
+                                          std::chrono::steady_clock::time_point deadline = {});
 
     void unregister_index_change_compaction(int64_t tablet_id, bool is_base_compact);
 

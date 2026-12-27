@@ -24,11 +24,13 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -588,6 +590,40 @@ static void mock_tablet_of_index_change(SyncPoint* sync_point, const CloudTablet
     });
 }
 
+using WaitDeadline = std::chrono::steady_clock::time_point;
+
+// Calls `on_held` when an index change finds its tablet held and may wait for it until a deadline.
+// The tablet cannot be released before the wait has begun.
+static void when_tablet_is_held(SyncPoint* sync_point, std::function<void(WaitDeadline)> on_held) {
+    sync_point->set_call_back("CloudStorageEngine::register_index_change_compaction",
+                              [on_held = std::move(on_held)](auto&& args) {
+                                  if (*try_any_cast<const bool*>(args[0])) {
+                                      on_held(*try_any_cast<WaitDeadline*>(args[1]));
+                                  }
+                              });
+}
+
+// A mocked call that a compaction blocks in. Callbacks share it, as they may outlive a failed test.
+struct BlockedCall {
+    static void set(SyncPoint* sync_point, const std::string& point,
+                    const std::shared_ptr<BlockedCall>& call, Status result) {
+        sync_point->set_call_back(point, [call, result](auto&& outcome) {
+            call->entered.count_down();
+            call->end.wait();
+            auto* ret = try_any_cast_ret<Status>(outcome);
+            ret->second = true;
+            ret->first = result;
+        });
+    }
+
+    CountDownLatch entered {1};
+    CountDownLatch end {1};
+};
+
+DORIS_TEST_CONFIG(CloudCompactionTest, index_change_task_resumes_when_conflicting_compaction_ends) {
+    config::cloud_index_change_task_timeout_second = 20;
+}
+
 TEST_F(CloudCompactionTest, index_change_task_resumes_when_conflicting_compaction_ends) {
     CloudTabletSPtr tablet = create_tablet_to_compact(_engine, *_tablet_meta, 13000);
     ASSERT_TRUE(ThreadPoolBuilder("CumuCompactionTaskThreadPoolTest")
@@ -596,38 +632,42 @@ TEST_F(CloudCompactionTest, index_change_task_resumes_when_conflicting_compactio
                         .build(&_engine._cumu_compaction_thread_pool)
                         .ok());
 
-    CountDownLatch compaction_started(1);
-    CountDownLatch end_compaction(1);
+    auto compaction = std::make_shared<BlockedCall>();
+    auto index_change_waits = std::make_shared<CountDownLatch>(1);
+    std::future<Status> index_change;
     auto* sync_point = SyncPoint::get_instance();
     sync_point->enable_processing();
-    Defer clear_sync_point {[&] {
+    Defer clean_up {[&] {
+        compaction->end.count_down();
+        _engine._cumu_compaction_thread_pool->shutdown();
+        if (index_change.valid()) {
+            index_change.wait();
+        }
         sync_point->clear_all_call_backs();
         sync_point->disable_processing();
     }};
     mock_tablet_of_index_change(sync_point, tablet);
-    sync_point->set_call_back("CloudMetaMgr::prepare_tablet_job", [&](auto&& outcome) {
-        compaction_started.count_down();
-        end_compaction.wait();
-        auto* result = try_any_cast_ret<Status>(outcome);
-        result->second = true;
-        result->first = Status::InternalError<false>("mock global compaction lock failure");
-    });
+    BlockedCall::set(sync_point, "CloudMetaMgr::prepare_tablet_job", compaction,
+                     Status::InternalError<false>("mock global compaction lock failure"));
+    when_tablet_is_held(sync_point,
+                        [index_change_waits](auto) { index_change_waits->count_down(); });
     // An index change that finds no rowset to convert is finished.
     sync_point->set_call_back("CloudIndexChangeCompaction::prepare_compact", [](auto&& outcome) {
         try_any_cast_ret<Status>(outcome)->second = true;
     });
 
-    Defer always_end_compaction {[&] { end_compaction.count_down(); }};
     ASSERT_TRUE(_engine.submit_compaction_task(tablet, CompactionType::CUMULATIVE_COMPACTION).ok());
-    ASSERT_TRUE(compaction_started.wait_for(std::chrono::seconds(10)));
+    ASSERT_TRUE(compaction->entered.wait_for(std::chrono::seconds(10)));
     TAlterInvertedIndexReq request = create_index_change_request(tablet->tablet_id());
-    auto index_change = std::async(std::launch::async, [&] {
+    index_change = std::async(std::launch::async, [this, request] {
         return EngineCloudIndexChangeTask(_engine, request).execute();
     });
-    EXPECT_EQ(index_change.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+    ASSERT_TRUE(index_change_waits->wait_for(std::chrono::seconds(10)));
+    EXPECT_EQ(index_change.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
 
-    end_compaction.count_down();
-    EXPECT_EQ(index_change.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    compaction->end.count_down();
+    // Without a notification the task waits until its timeout.
+    ASSERT_EQ(index_change.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     Status status = index_change.get();
     EXPECT_TRUE(status.ok()) << status;
 }
@@ -649,88 +689,257 @@ TEST_F(CloudCompactionTest, refused_index_change_task_keeps_registration_of_anot
 
     std::string reason;
     ASSERT_TRUE(_engine.register_index_change_compaction(nullptr, tablet_id, false, reason));
+    bool is_refused = false;
+    when_tablet_is_held(sync_point, [&](WaitDeadline deadline) {
+        is_refused = true;
+        // The wait for the tablet ends with the task.
+        EXPECT_LE(deadline - std::chrono::steady_clock::now(), std::chrono::seconds(1));
+    });
     TAlterInvertedIndexReq request = create_index_change_request(tablet_id);
     Status status = EngineCloudIndexChangeTask(_engine, request).execute();
+    EXPECT_TRUE(is_refused);
     EXPECT_NE(status.to_string().find("timeout"), std::string::npos) << status;
     EXPECT_FALSE(_engine.register_index_change_compaction(nullptr, tablet_id, false, reason));
 }
 
-// A base compaction asks the file cache, which the test does not have, for the size of its input.
-DORIS_TEST_CONFIG(CloudCompactionTest,
-                  waiting_index_change_registers_when_compaction_releases_tablet) {
-    config::enable_file_cache = false;
+DORIS_TEST_CONFIG(CloudCompactionTest, index_change_task_prepares_nothing_after_its_timeout) {
+    config::cloud_index_change_task_timeout_second = 1;
 }
 
-TEST_F(CloudCompactionTest, waiting_index_change_registers_when_compaction_releases_tablet) {
-    for (auto* pool :
-         {&_engine._cumu_compaction_thread_pool, &_engine._base_compaction_thread_pool}) {
-        ASSERT_TRUE(ThreadPoolBuilder("CompactionTaskThreadPoolTest")
-                            .set_min_threads(1)
-                            .set_max_threads(1)
-                            .build(pool)
-                            .ok());
-    }
+TEST_F(CloudCompactionTest, index_change_task_prepares_nothing_after_its_timeout) {
+    CloudTabletSPtr tablet = create_tablet_to_compact(_engine, *_tablet_meta, 13003);
+    const int64_t tablet_id = tablet->tablet_id();
     auto* sync_point = SyncPoint::get_instance();
     sync_point->enable_processing();
     Defer clear_sync_point {[&] {
         sync_point->clear_all_call_backs();
         sync_point->disable_processing();
     }};
+    mock_tablet_of_index_change(sync_point, tablet);
+    // The task loads the rowsets once at its start and once before it registers.
+    int loads = 0;
+    sync_point->set_call_back("CloudMetaMgr::sync_tablet_rowsets", [&](auto&& outcome) {
+        if (++loads == 2) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        }
+        try_any_cast_ret<Status>(outcome)->second = true;
+    });
+    bool is_prepared = false;
+    sync_point->set_call_back("CloudIndexChangeCompaction::prepare_compact", [&](auto&& outcome) {
+        is_prepared = true;
+        try_any_cast_ret<Status>(outcome)->second = true;
+    });
 
-    int64_t tablet_id = 13100;
-    for (auto type : {CompactionType::CUMULATIVE_COMPACTION, CompactionType::BASE_COMPACTION,
-                      CompactionType::FULL_COMPACTION}) {
-        // A compaction holds its tablet both while it is prepared and while it runs.
-        for (bool ends_in_preparation : {true, false}) {
-            SCOPED_TRACE(fmt::format("compaction type {}, ends in preparation: {}",
-                                     static_cast<int>(type), ends_in_preparation));
-            CloudTabletSPtr tablet = create_tablet_to_compact(_engine, *_tablet_meta, ++tablet_id);
-            const bool is_base = type != CompactionType::CUMULATIVE_COMPACTION;
-            if (is_base) {
-                tablet->set_cumulative_layer_point(8);
-            }
+    TAlterInvertedIndexReq request = create_index_change_request(tablet_id);
+    Status status = EngineCloudIndexChangeTask(_engine, request).execute();
+    EXPECT_NE(status.to_string().find("timeout"), std::string::npos) << status;
+    EXPECT_FALSE(is_prepared);
+    std::string reason;
+    EXPECT_TRUE(_engine.register_index_change_compaction(nullptr, tablet_id, false, reason))
+            << reason;
+}
 
-            CountDownLatch compaction_started(1);
-            CountDownLatch end_compaction(1);
-            sync_point->clear_all_call_backs();
-            sync_point->set_call_back("CloudMetaMgr::sync_tablet_rowsets", [](auto&& outcome) {
+// FE cancels an index change after three failures, but after ten if a lock was not obtained.
+TEST_F(CloudCompactionTest, index_change_task_obtains_no_lock_when_another_backend_compacts) {
+    CloudTabletSPtr tablet = create_tablet_to_compact(_engine, *_tablet_meta, 13002);
+    const int64_t tablet_id = tablet->tablet_id();
+    auto* sync_point = SyncPoint::get_instance();
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&] {
+        sync_point->clear_all_call_backs();
+        sync_point->disable_processing();
+    }};
+    mock_tablet_of_index_change(sync_point, tablet);
+    sync_point->set_call_back("CloudMetaMgr::prepare_tablet_job", [](auto&& args) {
+        auto* response = try_any_cast<cloud::StartTabletJobResponse*>(args[1]);
+        response->mutable_status()->set_code(cloud::JOB_TABLET_BUSY);
+        auto* result = try_any_cast_ret<Status>(args);
+        result->second = true;
+        result->first = Status::InternalError<false>("mock compaction of another backend");
+    });
+
+    TAlterInvertedIndexReq request = create_index_change_request(tablet_id);
+    Status status = EngineCloudIndexChangeTask(_engine, request).execute();
+    EXPECT_EQ(status.to_thrift().status_code, TStatusCode::OBTAIN_LOCK_FAILED) << status;
+    std::string reason;
+    EXPECT_TRUE(_engine.register_index_change_compaction(nullptr, tablet_id, false, reason))
+            << reason;
+}
+
+// Expects an index change that waits for a held tablet to register as soon as `release` ends that.
+static void expect_registration_after(CloudStorageEngine& engine, int64_t tablet_id, bool is_base,
+                                      const std::function<void()>& release) {
+    auto is_waiting = std::make_shared<CountDownLatch>(1);
+    when_tablet_is_held(SyncPoint::get_instance(),
+                        [is_waiting](auto) { is_waiting->count_down(); });
+    auto index_change = std::async(std::launch::async, [&] {
+        std::string reason;
+        return engine.register_index_change_compaction(
+                nullptr, tablet_id, is_base, reason,
+                std::chrono::steady_clock::now() + std::chrono::seconds(30));
+    });
+    EXPECT_TRUE(is_waiting->wait_for(std::chrono::seconds(10)));
+    release();
+    // Without a notification the index change waits for 30 seconds.
+    EXPECT_EQ(index_change.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_TRUE(index_change.get());
+    engine.unregister_index_change_compaction(tablet_id, is_base);
+}
+
+enum class CompactionEnd { PREPARATION_FAILS, THREAD_POOL_REFUSES, EXECUTION_ENDS };
+
+// Lets an index change wait for a compaction that ends in the given way.
+static void expect_registration_after_compaction(CloudStorageEngine& engine,
+                                                 const CloudTabletSPtr& tablet, CompactionType type,
+                                                 CompactionEnd end, bool is_base) {
+    auto& pool = type == CompactionType::CUMULATIVE_COMPACTION
+                         ? engine._cumu_compaction_thread_pool
+                         : engine._base_compaction_thread_pool;
+    ASSERT_TRUE(ThreadPoolBuilder("CompactionTaskThreadPoolTest")
+                        .set_min_threads(1)
+                        .set_max_threads(1)
+                        .build(&pool)
+                        .ok());
+    auto blocked_call = std::make_shared<BlockedCall>();
+    std::future<Status> submission;
+    Defer clean_up {[&] {
+        blocked_call->end.count_down();
+        if (submission.valid()) {
+            submission.wait();
+        }
+        pool->shutdown();
+    }};
+
+    auto* sync_point = SyncPoint::get_instance();
+    sync_point->clear_all_call_backs();
+    const Status failure = Status::InternalError<false>("mock failure");
+    if (end == CompactionEnd::EXECUTION_ENDS) {
+        sync_point->set_call_back("CloudMetaMgr::sync_tablet_rowsets", [](auto&& outcome) {
+            try_any_cast_ret<Status>(outcome)->second = true;
+        });
+        if (type == CompactionType::FULL_COMPACTION) {
+            sync_point->set_call_back("CloudMetaMgr::prepare_tablet_job", [](auto&& outcome) {
                 try_any_cast_ret<Status>(outcome)->second = true;
             });
-            sync_point->set_call_back(ends_in_preparation ? "CloudMetaMgr::sync_tablet_rowsets"
-                                                          : "CloudMetaMgr::prepare_tablet_job",
-                                      [&](auto&& outcome) {
-                                          compaction_started.count_down();
-                                          end_compaction.wait();
-                                          auto* result = try_any_cast_ret<Status>(outcome);
-                                          result->second = true;
-                                          result->first =
-                                                  Status::InternalError<false>("mock failure");
-                                      });
-            auto compaction = std::async(std::launch::async, [&] {
-                return _engine.submit_compaction_task(tablet, type);
-            });
-            Defer always_end_compaction {[&] { end_compaction.count_down(); }};
-            ASSERT_TRUE(compaction_started.wait_for(std::chrono::seconds(10)));
+            BlockedCall::set(sync_point, "CloudFullCompaction::execute_compact_impl", blocked_call,
+                             failure);
+        } else {
+            BlockedCall::set(sync_point, "CloudMetaMgr::prepare_tablet_job", blocked_call, failure);
+        }
+        Status status = engine.submit_compaction_task(tablet, type);
+        ASSERT_TRUE(status.ok()) << status;
+    } else {
+        BlockedCall::set(sync_point, "CloudMetaMgr::sync_tablet_rowsets", blocked_call,
+                         end == CompactionEnd::PREPARATION_FAILS ? failure : Status::OK());
+        if (end == CompactionEnd::THREAD_POOL_REFUSES) {
+            pool->shutdown();
+        }
+        submission = std::async(std::launch::async, [&engine, tablet, type] {
+            return engine.submit_compaction_task(tablet, type);
+        });
+    }
+    ASSERT_TRUE(blocked_call->entered.wait_for(std::chrono::seconds(10)));
 
-            std::string reason;
-            EXPECT_FALSE(
-                    _engine.register_index_change_compaction(nullptr, tablet_id, is_base, reason));
-            EXPECT_FALSE(reason.empty());
-            auto index_change = std::async(std::launch::async, [&] {
-                std::string ignored;
-                return _engine.register_index_change_compaction(nullptr, tablet_id, is_base,
-                                                                ignored, std::chrono::seconds(30));
-            });
-            EXPECT_EQ(index_change.wait_for(std::chrono::milliseconds(50)),
-                      std::future_status::timeout);
+    expect_registration_after(engine, tablet->tablet_id(), is_base,
+                              [&] { blocked_call->end.count_down(); });
+    if (submission.valid()) {
+        const std::string status = submission.get().to_string();
+        const std::string expected =
+                end == CompactionEnd::PREPARATION_FAILS ? "mock failure" : "failed to submit";
+        EXPECT_NE(status.find(expected), std::string::npos) << status;
+    }
+}
 
-            end_compaction.count_down();
-            EXPECT_EQ(compaction.get().ok(), !ends_in_preparation);
-            EXPECT_EQ(index_change.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-            EXPECT_TRUE(index_change.get());
+TEST_F(CloudCompactionTest, waiting_index_change_registers_when_another_index_change_ends) {
+    auto* sync_point = SyncPoint::get_instance();
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&] {
+        sync_point->clear_all_call_backs();
+        sync_point->disable_processing();
+    }};
+    const int64_t tablet_id = 13100;
+    for (bool is_base : {false, true}) {
+        SCOPED_TRACE(fmt::format("base: {}", is_base));
+        std::string reason;
+        ASSERT_TRUE(_engine.register_index_change_compaction(nullptr, tablet_id, is_base, reason));
+        expect_registration_after(_engine, tablet_id, is_base, [&] {
             _engine.unregister_index_change_compaction(tablet_id, is_base);
+        });
+    }
+}
+
+// A base compaction asks the file cache, which the test does not have, for the size of its input.
+DORIS_TEST_CONFIG(CloudCompactionTest, waiting_index_change_registers_when_compaction_ends) {
+    config::enable_file_cache = false;
+}
+
+TEST_F(CloudCompactionTest, waiting_index_change_registers_when_compaction_ends) {
+    auto* sync_point = SyncPoint::get_instance();
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&] {
+        sync_point->clear_all_call_backs();
+        sync_point->disable_processing();
+    }};
+    int64_t tablet_id = 13110;
+    const std::vector<CompactionEnd> all_ends {CompactionEnd::PREPARATION_FAILS,
+                                               CompactionEnd::THREAD_POOL_REFUSES,
+                                               CompactionEnd::EXECUTION_ENDS};
+    const std::vector<std::tuple<CompactionType, bool, std::vector<CompactionEnd>>> conflicts {
+            {CompactionType::CUMULATIVE_COMPACTION, false, all_ends},
+            {CompactionType::BASE_COMPACTION, true, all_ends},
+            {CompactionType::FULL_COMPACTION, true, all_ends},
+            {CompactionType::FULL_COMPACTION, false, {CompactionEnd::EXECUTION_ENDS}}};
+    for (const auto& [type, is_base, ends] : conflicts) {
+        for (auto end : ends) {
+            SCOPED_TRACE(fmt::format("compaction type {}, base index change {}, end {}",
+                                     static_cast<int>(type), is_base, static_cast<int>(end)));
+            CloudTabletSPtr tablet = create_tablet_to_compact(_engine, *_tablet_meta, ++tablet_id);
+            if (type != CompactionType::CUMULATIVE_COMPACTION) {
+                tablet->set_cumulative_layer_point(8);
+            }
+            expect_registration_after_compaction(_engine, tablet, type, end, is_base);
         }
     }
+}
+
+// A full compaction without a thread has no job in the meta service yet.
+TEST_F(CloudCompactionTest, queued_full_compaction_holds_back_only_base_index_change) {
+    ASSERT_TRUE(ThreadPoolBuilder("CompactionTaskThreadPoolTest")
+                        .set_min_threads(1)
+                        .set_max_threads(1)
+                        .build(&_engine._base_compaction_thread_pool)
+                        .ok());
+    auto other_task_ends = std::make_shared<CountDownLatch>(1);
+    auto* sync_point = SyncPoint::get_instance();
+    sync_point->enable_processing();
+    Defer clean_up {[&] {
+        other_task_ends->count_down();
+        _engine._base_compaction_thread_pool->shutdown();
+        sync_point->clear_all_call_backs();
+        sync_point->disable_processing();
+    }};
+    sync_point->set_call_back("CloudMetaMgr::sync_tablet_rowsets", [](auto&& outcome) {
+        try_any_cast_ret<Status>(outcome)->second = true;
+    });
+    sync_point->set_call_back("CloudMetaMgr::prepare_tablet_job", [](auto&& outcome) {
+        auto* result = try_any_cast_ret<Status>(outcome);
+        result->second = true;
+        result->first = Status::InternalError<false>("mock failure");
+    });
+
+    CloudTabletSPtr tablet = create_tablet_to_compact(_engine, *_tablet_meta, 13130);
+    ASSERT_TRUE(_engine._base_compaction_thread_pool
+                        ->submit_func([other_task_ends] { other_task_ends->wait(); })
+                        .ok());
+    Status status = _engine.submit_compaction_task(tablet, CompactionType::FULL_COMPACTION);
+    ASSERT_TRUE(status.ok()) << status;
+
+    std::string reason;
+    EXPECT_FALSE(
+            _engine.register_index_change_compaction(nullptr, tablet->tablet_id(), true, reason));
+    EXPECT_TRUE(
+            _engine.register_index_change_compaction(nullptr, tablet->tablet_id(), false, reason))
+            << reason;
 }
 
 static RowsetSharedPtr create_delete_rowset(Version version) {

@@ -52,6 +52,7 @@
 #include "common/signal_handler.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
+#include "cpp/sync_point.h"
 #include "io/cache/block_file_cache_downloader.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/file_cache_common.h"
@@ -750,22 +751,29 @@ void CloudStorageEngine::unregister_index_change_compaction(int64_t tablet_id,
 
 bool CloudStorageEngine::register_index_change_compaction(
         std::shared_ptr<CloudIndexChangeCompaction> compact, int64_t tablet_id,
-        bool is_base_compact, std::string& err_reason, std::chrono::milliseconds timeout) {
+        bool is_base_compact, std::string& err_reason,
+        std::chrono::steady_clock::time_point deadline) {
     std::unique_lock lock(_compaction_mtx);
     auto& index_changes = is_base_compact ? _submitted_index_change_base_compaction
                                           : _submitted_index_change_cumu_compaction;
     std::array<bool, 3> holders {};
-    const bool released = _tablet_released_cv.wait_for(lock, timeout, [&] {
+    const bool released = _tablet_released_cv.wait_until(lock, deadline, [&] {
         if (is_base_compact) {
             holders = {_submitted_base_compactions.contains(tablet_id),
                        _submitted_full_compactions.contains(tablet_id),
                        index_changes.contains(tablet_id)};
         } else {
-            holders = {_tablet_preparing_cumu_compaction.contains(tablet_id),
-                       _submitted_cumu_compactions.contains(tablet_id),
+            // The meta service refuses an index change beside a running full compaction, but not
+            // beside a queued one.
+            holders = {_tablet_preparing_cumu_compaction.contains(tablet_id) ||
+                               _submitted_cumu_compactions.contains(tablet_id),
+                       _executing_full_compactions.contains(tablet_id),
                        index_changes.contains(tablet_id)};
         }
-        return !holders[0] && !holders[1] && !holders[2];
+        const bool is_held = holders[0] || holders[1] || holders[2];
+        TEST_SYNC_POINT_CALLBACK("CloudStorageEngine::register_index_change_compaction", &is_held,
+                                 &deadline);
+        return !is_held;
     });
     if (!released) {
         err_reason = fmt::format("reason:{:d}, {:d}, {:d}", holders[0], holders[1], holders[2]);
