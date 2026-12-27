@@ -43,11 +43,14 @@ import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.CollectList;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -715,9 +718,24 @@ class IvmAggDeltaHandler {
                 } else if (expr instanceof CreateStruct) {
                     CreateStruct struct = (CreateStruct) expr;
                     return new CreateStruct(struct.children().toArray(new Expression[0]));
+                } else if (expr instanceof CreateNamedStruct) {
+                    CreateNamedStruct namedStruct = (CreateNamedStruct) expr;
+                    return new CreateNamedStruct(namedStruct.children().toArray(new Expression[0]));
+                } else if (expr instanceof If) {
+                    If ifExpr = (If) expr;
+                    if (ifExpr.getFalseValue() instanceof NullLiteral
+                            && !ifExpr.getTrueValue().getDataType().equals(ifExpr.getFalseValue().getDataType())) {
+                        return new If(ifExpr.getCondition(), ifExpr.getTrueValue(),
+                                new NullLiteral(ifExpr.getTrueValue().getDataType()));
+                    }
                 } else if (expr instanceof ArrayAgg) {
                     ArrayAgg arrayAgg = (ArrayAgg) expr;
                     return new ArrayAgg(arrayAgg.isDistinct(), arrayAgg.child(0));
+                } else if (expr instanceof CollectList) {
+                    CollectList collectList = (CollectList) expr;
+                    return collectList.arity() == 1
+                            ? new CollectList(collectList.isDistinct(), collectList.child(0))
+                            : new CollectList(collectList.isDistinct(), collectList.child(0), collectList.child(1));
                 }
                 return expr;
             }));

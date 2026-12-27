@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.CollectList;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
@@ -52,6 +53,8 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedStruct;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -999,6 +1002,76 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
             Assertions.assertFalse(pairStruct.getField("col1").isNullable());
             Assertions.assertFalse(pairStruct.getField("col2").isNullable(),
                     "key NOT NULL column must stay non-nullable col2 in ArrayFilter");
+        }
+    }
+
+    @Test
+    void testArrayAggNamedStructAndCollectListStructRefreshNullability() {
+        List<Column> columns = ImmutableList.of(
+                new Column("id", Type.INT, true, AggregateType.NONE, false, null, ""),
+                new Column("nn", Type.INT, false, AggregateType.NONE, false, null, ""));
+        OlapTable table = new OlapTable(51L, "t_arr_named_struct", columns, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        table.setIndexMeta(-1L, table.getName(), table.getFullSchema(), 0, 0, (short) 1,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        Partition partition = new Partition(5002L, "p1",
+                new MaterializedIndex(table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL),
+                new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        partition.setVisibleVersionAndTime(Partition.PARTITION_INIT_VERSION + 1, 50020L, 50020L);
+        partition.setNextVersion(Partition.PARTITION_INIT_VERSION + 2);
+        table.addPartition(partition);
+        table.setEnableUniqueKeyMergeOnWrite(true);
+        enableChangelog(table);
+        table.setQualifiedDbName("test_db");
+        registerTestStreams(table);
+        LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
+                ImmutableList.of("test_db"));
+        Slot idKeySlot = scan.getOutput().get(0);
+        Slot nonKeySlot = scan.getOutput().get(1);
+
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idKeySlot),
+                ImmutableList.of(
+                        idKeySlot,
+                        new Alias(new ArrayAgg(new CreateNamedStruct(
+                                new StringLiteral("a"), nonKeySlot)), "arr_named"),
+                        new Alias(new CollectList(new CreateStruct(nonKeySlot)), "cl_struct")),
+                true, Optional.empty(), scan);
+
+        AggRewriteResult result = rewriteAgg(agg);
+        LogicalProject<?> deltaTop = getDeltaTopProject(result);
+
+        List<ArrayFilter> filters = new ArrayList<>();
+        for (NamedExpression proj : deltaTop.getProjects()) {
+            proj.foreach(expr -> {
+                if (expr instanceof ArrayFilter) {
+                    filters.add((ArrayFilter) expr);
+                }
+            });
+        }
+        Assertions.assertEquals(2, filters.size());
+        for (ArrayFilter filter : filters) {
+            StructType pairStruct = (StructType) ((ArrayType) filter.getDataType()).getItemType();
+            StructType innerNamed = (StructType) pairStruct.getField("col2").getDataType();
+            Assertions.assertTrue(innerNamed.getField("a").isNullable(),
+                    "CreateNamedStruct inner field must be widened to nullable=true");
+        }
+
+        // Verify CollectList delta outputs also widen inner CreateStruct field to nullable=true.
+        LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) deltaTop.child();
+        List<CollectList> collectLists = new ArrayList<>();
+        for (NamedExpression out : deltaAgg.getOutputExpressions()) {
+            out.foreach(expr -> {
+                if (expr instanceof CollectList) {
+                    collectLists.add((CollectList) expr);
+                }
+            });
+        }
+        Assertions.assertEquals(2, collectLists.size());
+        for (CollectList cl : collectLists) {
+            StructType innerStruct = (StructType) ((ArrayType) cl.getDataType()).getItemType();
+            Assertions.assertTrue(innerStruct.getField("col1").isNullable(),
+                    "CollectList(CreateStruct(nn)) inner field must be widened to nullable=true");
         }
     }
 
