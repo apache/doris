@@ -97,8 +97,11 @@ class IvmAggCollectListProcessorTest extends IvmAggProcessorTestBase {
                 new SlotReference("bm", BitmapType.INSTANCE, true),
                 new SlotReference("t", TimeV2Type.SYSTEM_DEFAULT, true),
                 new SlotReference("d1", DateType.INSTANCE, true),
+                new SlotReference("d1_nc", DateType.NOT_CONVERSION, true),
                 new SlotReference("dt1", DateTimeType.INSTANCE, true),
+                new SlotReference("dt1_nc", DateTimeType.NOT_CONVERSION, true),
                 new SlotReference("dec2", DecimalV2Type.SYSTEM_DEFAULT, true),
+                new SlotReference("dec2_nc", DecimalV2Type.CATALOG_DEFAULT_NOT_CONVERSION, true),
                 new SlotReference("nl", NullType.INSTANCE, true))) {
             IvmException ex = Assertions.assertThrows(IvmException.class,
                     () -> processor.supportsOriginalFunction(new CollectList(unsupportedSlot)));
@@ -107,6 +110,15 @@ class IvmAggCollectListProcessorTest extends IvmAggProcessorTestBase {
                     "unexpected message: " + ex.getMessage());
             Assertions.assertTrue(ex.getMessage().contains("not incrementally maintainable"),
                     "unexpected message: " + ex.getMessage());
+            Assertions.assertFalse(ex.getMessage().contains("COMPLETE refresh instead"),
+                    "diagnostic must not blindly recommend COMPLETE: " + ex.getMessage());
+        }
+
+        for (Slot legacySlot : ImmutableList.of(
+                new SlotReference("d1", DateType.INSTANCE, true),
+                new SlotReference("dt1", DateTimeType.INSTANCE, true),
+                new SlotReference("dec2", DecimalV2Type.SYSTEM_DEFAULT, true))) {
+            Assertions.assertTrue(processor.supportsOriginalFunction(new CollectList(legacySlot), true));
         }
     }
 }

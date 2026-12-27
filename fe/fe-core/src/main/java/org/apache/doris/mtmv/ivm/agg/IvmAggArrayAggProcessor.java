@@ -73,10 +73,15 @@ class IvmAggArrayAggProcessor extends IvmAggArrayProcessor {
 
     @Override
     public boolean supportsOriginalFunction(AggregateFunction function) {
+        return supportsOriginalFunction(function, false);
+    }
+
+    @Override
+    public boolean supportsOriginalFunction(AggregateFunction function, boolean allowLegacyTypes) {
         if (!(function instanceof ArrayAgg)) {
             return false;
         }
-        validateSupportedElementType(function);
+        validateSupportedElementType(function, allowLegacyTypes);
         return true;
     }
 

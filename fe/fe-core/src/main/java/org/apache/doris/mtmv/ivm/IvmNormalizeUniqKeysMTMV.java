@@ -883,6 +883,12 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // skips them, which only stays aligned when they trail every other column.
         List<NamedExpression> internalAggOutputs = new ArrayList<>();
 
+        // Legacy v1/v2 element types (DATE/DATETIME/DECIMALV2) are rejected at CREATE and
+        // INCREMENTAL time, but allowed during COMPLETE/PARTITIONS/NORMALIZE rebuilds of an
+        // existing IVM so toggling enable_date_conversion / enable_decimal_conversion does not
+        // block full rebuilds where BindSink coerces the recomputed array to the stored type.
+        boolean allowLegacyTypes = !ivmRewriteContext.isCreate() && !ivmRewriteContext.isIncrementalRefresh();
+
         // Pass 1: register every visible aggregate output into the unified column pool, so a later
         // target can reuse an existing visible column as its hidden state (e.g. AVG(x) reuses the
         // visible SUM(x) column) instead of creating a duplicate hidden column.
@@ -892,7 +898,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             Expression arg = (func instanceof Count && ((Count) func).isCountStar())
                     ? null : func.child(0);
             aggColumnPool.putIfAbsent(
-                    IvmAggColumnKey.of(aggFunctionRegistry.kindOf(func), arg),
+                    IvmAggColumnKey.of(aggFunctionRegistry.kindOf(func, allowLegacyTypes), arg),
                     aggAliases.get(i).toSlot());
         }
 
@@ -907,7 +913,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             // function, so adding a new aggregate function should only require a new processor registration.
             IvmAggTargetSpec aggTargetSpec = aggFunctionRegistry.buildTargetSpec(
                     i, aggFunc, origAlias, aggColumnPool, hiddenAggOutputs, internalAggOutputs,
-                    minMaxTopK);
+                    minMaxTopK, allowLegacyTypes);
             aggTargetSpecs.add(aggTargetSpec);
             aggTargets.add(aggTargetSpec.toPlaceholderTarget());
         }

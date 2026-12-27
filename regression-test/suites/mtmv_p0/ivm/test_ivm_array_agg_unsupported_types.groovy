@@ -101,6 +101,16 @@ suite("test_ivm_array_agg_unsupported_types") {
         AS SELECT k, ARRAY_AGG(m) AS am FROM t_ivm_arr_complex GROUP BY k
     """
 
+    // Verify both REFRESH AUTO MVs were created as regular async MVs (not IVM)
+    test {
+        sql """EXPLAIN REFRESH MATERIALIZED VIEW mv_auto_collect_arr INCREMENTAL"""
+        exception "Cannot use INCREMENTAL refresh on a materialized view with AUTO refresh policy"
+    }
+    test {
+        sql """EXPLAIN REFRESH MATERIALIZED VIEW mv_auto_array_agg_map INCREMENTAL"""
+        exception "Cannot use INCREMENTAL refresh on a materialized view with AUTO refresh policy"
+    }
+
     def job1 = getJobName(dbName, "mv_auto_collect_arr")
     def job2 = getJobName(dbName, "mv_auto_array_agg_map")
 

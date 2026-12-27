@@ -67,7 +67,7 @@ abstract class IvmAggArrayProcessor extends IvmAggFunctionProcessor {
      * {@code CREATE MATERIALIZED VIEW} analyzes the query, so {@code REFRESH INCREMENTAL} reports
      * the exact cause at create time and {@code REFRESH AUTO} falls back to a regular async MV.
      */
-    protected void validateSupportedElementType(AggregateFunction function) {
+    protected void validateSupportedElementType(AggregateFunction function, boolean allowLegacyTypes) {
         DataType elemType = function.child(0).getDataType();
         // Reject element types that cannot be persisted or merged in the IVM apply stage:
         // 1. Types unsupported by array_except_all (e.g., complex types, JSON, VARIANT, BITMAP, HLL).
@@ -77,16 +77,20 @@ abstract class IvmAggArrayProcessor extends IvmAggFunctionProcessor {
         // 4. Legacy v1/v2 types (DATEV1, DATETIMEV1, DECIMALV2): MTMVPlanUtil converts persisted MV
         //    columns to v2/v3 via DataType.conversion() while appendApplyExpressions merges delta
         //    arrays without casts, and explicit NOT_CONVERSION legacy types are not supported.
+        //    During COMPLETE/PARTITIONS/NORMALIZE rebuilds of an existing IVM, legacy types are
+        //    allowed so toggling enable_date_conversion / enable_decimal_conversion does not break
+        //    full rebuilds where BindSink coerces the recomputed array to the stored column type.
+        boolean isLegacyType = elemType.isDateType()
+                || elemType.isDateTimeType()
+                || elemType.isDecimalV2Type();
         if (!ArrayExceptAll.supportsElementType(elemType)
                 || elemType.isNullType()
                 || elemType.isTimeType()
-                || elemType.isDateType()
-                || elemType.isDateTimeType()
-                || elemType.isDecimalV2Type()) {
+                || (!allowLegacyTypes && isLegacyType)) {
             throw new IvmException(IvmFailureReason.AGG_UNSUPPORTED,
                     "IVM: " + function.getName().toUpperCase(Locale.ROOT)
                             + " over element type " + elemType.toSql()
-                            + " is not incrementally maintainable, create the MV with a COMPLETE refresh instead: "
+                            + " is not incrementally maintainable: "
                             + function.toSql());
         }
     }

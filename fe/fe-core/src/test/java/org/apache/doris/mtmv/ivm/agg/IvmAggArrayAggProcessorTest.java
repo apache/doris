@@ -148,12 +148,33 @@ class IvmAggArrayAggProcessorTest extends IvmAggProcessorTestBase {
                 new SlotReference("dt1", DateTimeType.INSTANCE, true),
                 new SlotReference("dt1_nc", DateTimeType.NOT_CONVERSION, true),
                 new SlotReference("dec2", DecimalV2Type.SYSTEM_DEFAULT, true),
+                new SlotReference("dec2_nc", DecimalV2Type.CATALOG_DEFAULT_NOT_CONVERSION, true),
                 new SlotReference("nl", NullType.INSTANCE, true))) {
             IvmException ex = Assertions.assertThrows(IvmException.class,
                     () -> processor.supportsOriginalFunction(new ArrayAgg(unsupportedSlot)));
             Assertions.assertEquals(IvmFailureReason.AGG_UNSUPPORTED, ex.getFailureReason());
             Assertions.assertTrue(ex.getMessage().contains("not incrementally maintainable"),
                     "unexpected message: " + ex.getMessage());
+            Assertions.assertFalse(ex.getMessage().contains("COMPLETE refresh instead"),
+                    "diagnostic must not blindly recommend COMPLETE: " + ex.getMessage());
+        }
+
+        // During COMPLETE/PARTITIONS rebuilds of an existing IVM, legacy v1/v2 types rebound after
+        // a conversion config toggle are allowed so BindSink can coerce them to the stored v2/v3
+        // column type, while non-legacy unsupported types remain rejected.
+        for (Slot legacySlot : ImmutableList.of(
+                new SlotReference("d1", DateType.INSTANCE, true),
+                new SlotReference("dt1", DateTimeType.INSTANCE, true),
+                new SlotReference("dec2", DecimalV2Type.SYSTEM_DEFAULT, true))) {
+            Assertions.assertTrue(processor.supportsOriginalFunction(new ArrayAgg(legacySlot), true));
+        }
+        for (Slot alwaysUnsupportedSlot : ImmutableList.of(
+                new SlotReference("jb", JsonType.INSTANCE, true),
+                new SlotReference("arr", ArrayType.of(IntegerType.INSTANCE), true),
+                new SlotReference("t", TimeV2Type.SYSTEM_DEFAULT, true),
+                new SlotReference("nl", NullType.INSTANCE, true))) {
+            Assertions.assertThrows(IvmException.class,
+                    () -> processor.supportsOriginalFunction(new ArrayAgg(alwaysUnsupportedSlot), true));
         }
     }
 }

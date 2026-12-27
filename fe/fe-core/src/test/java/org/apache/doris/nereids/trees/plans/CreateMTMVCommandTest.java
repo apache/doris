@@ -438,6 +438,14 @@ public class CreateMTMVCommandTest extends TestWithFeService {
         assertCreateMtmvFails(mvArrayAggDateV1, "ARRAY_AGG over element type DATE"
                 + " is not incrementally maintainable");
 
+        String mvCollectDecimalV2 = "CREATE MATERIALIZED VIEW mtmv_collect_decimalv2\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, collect_list(cast(k1 as decimalv2(12, 2))) AS arr\n"
+                + " FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
+        assertCreateMtmvFails(mvCollectDecimalV2, "COLLECT_LIST over element type DECIMAL(12, 2)"
+                + " is not incrementally maintainable");
+
         String mvAutoTime = "CREATE MATERIALIZED VIEW mtmv_arr_agg_time_auto\n"
                 + " BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
                 + " PROPERTIES ('replication_num' = '1')\n"
@@ -447,6 +455,79 @@ public class CreateMTMVCommandTest extends TestWithFeService {
         MTMV autoTimeMv = getMtmv("mtmv_arr_agg_time_auto");
         Assertions.assertEquals(RefreshMethod.AUTO, autoTimeMv.getRefreshInfo().getRefreshMethod());
         Assertions.assertFalse(autoTimeMv.isIvm());
+
+        String mvAutoCollectArr = "CREATE MATERIALIZED VIEW mtmv_collect_arr_auto\n"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, collect_list(v_arr) AS arr\n"
+                + " FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
+        createMvByNereids(mvAutoCollectArr);
+        MTMV autoCollectArrMv = getMtmv("mtmv_collect_arr_auto");
+        Assertions.assertEquals(RefreshMethod.AUTO, autoCollectArrMv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertFalse(autoCollectArrMv.isIvm());
+
+        String mvAutoArrayAggMap = "CREATE MATERIALIZED VIEW mtmv_arr_agg_map_auto\n"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, array_agg(v_map) AS arr\n"
+                + " FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
+        createMvByNereids(mvAutoArrayAggMap);
+        MTMV autoArrayAggMapMv = getMtmv("mtmv_arr_agg_map_auto");
+        Assertions.assertEquals(RefreshMethod.AUTO, autoArrayAggMapMv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertFalse(autoArrayAggMapMv.isIvm());
+    }
+
+    @Test
+    public void testCompleteRefreshSucceedsAfterDateConversionDisabledForExistingCollectListIvm() throws Exception {
+        createTable("create table test.mtmv_collect_date_toggle_base (\n"
+                + " k1 int, v varchar(32))\n"
+                + "duplicate key(k1)\n"
+                + "distributed by hash(k1) buckets 1\n"
+                + "properties('replication_num' = '1', 'changelog.enable' = 'true');");
+        boolean originalEnableDateConversion = Config.enable_date_conversion;
+        boolean originalEnableFeatureChangelog = Config.enable_feature_changelog;
+        try {
+            Config.enable_feature_changelog = true;
+            Config.enable_date_conversion = true;
+            String mvSql = "CREATE MATERIALIZED VIEW mtmv_collect_date_toggle\n"
+                    + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                    + " PROPERTIES ('replication_num' = '1')\n"
+                    + " AS SELECT k1, collect_list(cast(v as date)) AS arr\n"
+                    + " FROM mtmv_collect_date_toggle_base GROUP BY k1;";
+            createMvByNereids(mvSql);
+            MTMV mv = getMtmv("mtmv_collect_date_toggle");
+            Assertions.assertTrue(mv.isIvm());
+
+            Config.enable_date_conversion = false;
+
+            // Existing IVM can still run COMPLETE refresh when conversion is later disabled:
+            // legacy DATE is accepted on rebuild and coerced to the stored ARRAY<DATEV2> column.
+            String completeExplain = getSQLPlanOrErrorMsg(
+                    "EXPLAIN REFRESH MATERIALIZED VIEW mtmv_collect_date_toggle COMPLETE");
+            Assertions.assertFalse(completeExplain.contains("not incrementally maintainable"),
+                    "COMPLETE refresh should not be rejected after toggling enable_date_conversion: "
+                            + completeExplain);
+            Assertions.assertTrue(completeExplain.contains("PLAN FRAGMENT"),
+                    "expected COMPLETE refresh plan, got: " + completeExplain);
+
+            // Incremental refresh and new strict CREATE still reject legacy DATE.
+            String incrExplain = getSQLPlanOrErrorMsg(
+                    "EXPLAIN REFRESH MATERIALIZED VIEW mtmv_collect_date_toggle INCREMENTAL");
+            Assertions.assertTrue(incrExplain.contains("COLLECT_LIST over element type DATE"
+                    + " is not incrementally maintainable"),
+                    "unexpected incremental explain: " + incrExplain);
+
+            String newMvSql = "CREATE MATERIALIZED VIEW mtmv_collect_date_toggle_new\n"
+                    + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                    + " PROPERTIES ('replication_num' = '1')\n"
+                    + " AS SELECT k1, collect_list(cast(v as date)) AS arr\n"
+                    + " FROM mtmv_collect_date_toggle_base GROUP BY k1;";
+            assertCreateMtmvFails(newMvSql, "COLLECT_LIST over element type DATE"
+                    + " is not incrementally maintainable");
+        } finally {
+            Config.enable_date_conversion = originalEnableDateConversion;
+            Config.enable_feature_changelog = originalEnableFeatureChangelog;
+        }
     }
 
     @Test
