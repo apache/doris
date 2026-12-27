@@ -79,6 +79,7 @@ import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.SearchExpression;
 import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.UnaryArithmetic;
@@ -241,11 +242,26 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         return visitScalarFunction(elementAt, context);
     }
 
+    /** The first input slot outside boolean subexpressions, because a condition such as IF's is not matched text. */
+    private static Optional<Slot> findTextSlot(Expression expression) {
+        if (expression.getDataType().isBooleanType()) {
+            return Optional.empty();
+        }
+        if (expression instanceof ArrayItemReference.ArrayItemSlot) {
+            return Optional.empty();
+        }
+        if (expression instanceof Slot) {
+            return Optional.of((Slot) expression);
+        }
+        return expression.children().stream().map(ExpressionTranslator::findTextSlot)
+                .flatMap(Optional::stream).findFirst();
+    }
+
     @Override
     public Expr visitMatch(Match match, PlanTranslatorContext context) {
-        // Get the first slot from match's left expr
-        SlotReference slot = match.left().getInputSlots().stream()
-                        .findFirst()
+        // The column whose text is matched decides the analyzer.
+        SlotReference slot = findTextSlot(match.left())
+                        .or(() -> match.left().getInputSlots().stream().findFirst())
                         .filter(SlotReference.class::isInstance)
                         .map(SlotReference.class::cast)
                         .orElseThrow(() -> new AnalysisException(

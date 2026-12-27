@@ -45,12 +45,18 @@ import org.apache.doris.indexpolicy.IndexPolicyTypeEnum;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
 import org.apache.doris.nereids.trees.expressions.BitNot;
+import org.apache.doris.nereids.trees.expressions.CaseWhen;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.MatchAny;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SearchExpression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySort;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Concat;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
@@ -91,6 +97,43 @@ public class ExpressionTranslatorTest {
         MatchAny matchAny = new MatchAny(new VarcharLiteral("collections"), new NullLiteral());
         ExpressionTranslator translator = ExpressionTranslator.INSTANCE;
         Assertions.assertThrows(AnalysisException.class, () -> translator.visitMatch(matchAny, null));
+    }
+
+    @Test
+    public void testDerivedMatchUsesTheAnalyzerOfItsText() {
+        OlapTable table = new OlapTable();
+        PlanTranslatorContext context = new PlanTranslatorContext();
+        List<Index> indexes = new ArrayList<>();
+        List<SlotReference> slots = new ArrayList<>();
+        for (String parser : List.of("english", "standard", "unicode")) {
+            Column column = new Column(parser + "_text", Type.STRING);
+            indexes.add(new Index(indexes.size() + 1, "idx_" + parser, List.of(column.getName()),
+                    IndexType.INVERTED, Map.of("parser", parser), ""));
+            SlotReference slot = SlotReference.fromColumn(
+                    StatementScopeIdGenerator.newExprId(), table, column, ImmutableList.of());
+            context.addExprIdSlotRefPair(slot.getExprId(), new SlotRef(Type.STRING, true));
+            slots.add(slot);
+        }
+        table.setIndexes(indexes);
+        SlotReference english = slots.get(0);
+        SlotReference standard = slots.get(1);
+        SlotReference unicode = slots.get(2);
+        NullLiteral none = new NullLiteral(StringType.INSTANCE);
+        Map<Expression, String> inputs = Map.of(
+                english, "english",
+                new If(new IsNull(english), standard, none), "standard",
+                new If(new IsNull(english), none, unicode), "unicode",
+                new If(new IsNull(english), standard, unicode), "standard",
+                new CaseWhen(List.of(new WhenClause(new IsNull(english), none)), standard), "standard",
+                new Concat(standard, english), "standard",
+                // Only a condition reads a column, so its column is still the source.
+                new If(new IsNull(english), new VarcharLiteral("x"), none), "english");
+        for (Map.Entry<Expression, String> input : inputs.entrySet()) {
+            MatchPredicate predicate = Assertions.assertInstanceOf(MatchPredicate.class,
+                    ExpressionTranslator.INSTANCE.visitMatch(
+                            new MatchAny(input.getKey(), new VarcharLiteral("foo")), context));
+            Assertions.assertEquals(input.getValue(), predicate.getInvertedIndexParser(), input.getKey().toSql());
+        }
     }
 
     @Test
