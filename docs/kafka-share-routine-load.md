@@ -89,3 +89,7 @@ enabled and a broker with share groups. Set `enableKafkaTest`, `externalEnvIp`,
 ```bash
 ./run-regression-test.sh --run -d load_p0/routine_load -s test_kafka_share_at_least_once
 ```
+
+To also test a BE crash and a broker restart, set `kafkaShareRestartBeCommand` and
+`kafkaShareRestartKafkaCommand` to a JSON array, for example
+`'["bash", "/path/to/restart_be.sh"]'`.

@@ -240,13 +240,18 @@ suite("test_kafka_share_at_least_once", "kafka_share,nonConcurrent") {
                         if (status[0].State == "PAUSED") {
                             sql "RESUME ROUTINE LOAD FOR ${job}"
                         }
-                        def duplicated = sql """
-                            SELECT count(*) FROM (
-                                SELECT id FROM test_kafka_share_at_least_once
-                                WHERE id BETWEEN 46 AND 60 GROUP BY id HAVING count(*) > 1
-                            ) replayed
-                        """
-                        duplicated[0][0] > 0
+                        try {
+                            def duplicated = sql """
+                                SELECT count(*) FROM (
+                                    SELECT id FROM test_kafka_share_at_least_once
+                                    WHERE id BETWEEN 46 AND 60 GROUP BY id HAVING count(*) > 1
+                                ) replayed
+                            """
+                            return duplicated[0][0] > 0
+                        } catch (java.sql.SQLException e) {
+                            logger.info("The restarted BE is not queryable yet: ${e.message}")
+                            return false
+                        }
                     }
                     waitForRows(60)
                     expected = 60
