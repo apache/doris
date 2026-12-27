@@ -14,3 +14,28 @@
 2	true	true
 3	\N	true
 
+-- !elt --
+1	false
+2	\N
+3	true
+
+-- !lambda --
+1	true
+2	false
+3	true
+
+-- !boolean --
+1	true
+2	true
+3	true
+
+-- !repeated --
+1	foo.bar.bar	0
+2	foo.bar	0
+3	foo.bar	0
+
+-- !named --
+1	true	false
+2	\N	\N
+3	true	true
+
